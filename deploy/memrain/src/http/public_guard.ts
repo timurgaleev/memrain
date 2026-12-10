@@ -394,7 +394,9 @@ export function publicAuthMode(env: Env = process.env): "oauth" | null {
  * Refuse to start on an ingress that would be open or ambiguous:
  *   - MEMRAIN_PUBLIC_AUTH must be unset or `oauth`;
  *   - `oauth` means there is no static public bearer, so one configured
- *     alongside it is a mistake, not a fallback.
+ *     alongside it is a mistake, not a fallback;
+ *   - `oauth` needs an internal token or MEMRAIN_ASSUME_PUBLIC=1, so a
+ *     request that lacks Cf-Connecting-Ip never reaches /mcp unauthenticated.
  */
 export function assertIngressConfig(
   opts: { publicBearerToken?: string; internalToken?: string },
@@ -404,6 +406,14 @@ export function assertIngressConfig(
     throw new Error(
       "MEMRAIN_PUBLIC_AUTH=oauth takes no static public bearer; unset MEMRAIN_PUBLIC_BEARER " +
         "(clients sign in with OAuth or a personal access token)",
+    );
+  }
+  // A request without Cf-Connecting-Ip classifies as internal; with no internal token that path is open.
+  const assumePublic = ["1", "true"].includes((env["MEMRAIN_ASSUME_PUBLIC"] ?? "").trim().toLowerCase());
+  if (publicAuthMode(env) === "oauth" && !opts.internalToken && !assumePublic) {
+    throw new Error(
+      "MEMRAIN_PUBLIC_AUTH=oauth needs MEMRAIN_INTERNAL_TOKEN or MEMRAIN_ASSUME_PUBLIC=1: a request " +
+        "without the Cf-Connecting-Ip header is treated as internal and would reach /mcp with no credential",
     );
   }
 }
