@@ -48,6 +48,10 @@ keep their names.
 
 ## [Unreleased]
 
+### Fixed
+
+- On Postgres, restoring a secret store backup keeps its timestamps to the microsecond. They were bound as timestamptz parameters, which the driver cut to milliseconds.
+
 ## [0.26.1] — 2026-12-10
 
 ### Fixed

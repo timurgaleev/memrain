@@ -129,6 +129,24 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(await restoreSecretStoreBackup(storage.engine(), b.file)).toMatchObject({ inserted: 0, existing: 1, occurrences: 0 });
     });
 
+    it("a restore keeps the backed-up timestamps to the microsecond", async () => {
+      await putPage(storage, { slug: "notes/precise", markdown_body: `k ${AWS}\n` });
+      const e = storage.engine();
+      const at = `date_trunc('second', now()) + interval '1.123456 seconds'`;
+      await e.query(`UPDATE secret_store SET created_at = ${at}, updated_at = ${at}`);
+      await e.query(`UPDATE secret_store_occurrences SET created_at = ${at}`);
+      const us = async () => (await e.query<{ c: string; u: string; o: string }>(
+        `SELECT (SELECT to_char(created_at, 'US') FROM secret_store) AS c, (SELECT to_char(updated_at, 'US') FROM secret_store) AS u,
+                (SELECT to_char(created_at, 'US') FROM secret_store_occurrences) AS o`,
+      )).rows[0]!;
+      const before = await us();
+      expect(before).toEqual({ c: "123456", u: "123456", o: "123456" });
+      const b = await backupSecretStore(e);
+      await e.query(`DELETE FROM secret_store`);
+      expect((await restoreSecretStoreBackup(e, b.file)).inserted).toBe(1);
+      expect(await us()).toEqual(before);
+    });
+
     it("never ties a backed-up original to a page created at its slug after the purge", async () => {
       await putPage(storage, { slug: "notes/reused", markdown_body: `k ${AWS}\n` });
       const marker = MARKER.exec((await getPage(storage, "notes/reused"))!.markdown_body)![0];

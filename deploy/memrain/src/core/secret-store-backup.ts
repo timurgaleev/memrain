@@ -207,7 +207,7 @@ export async function restoreSecretStoreBackup(engine: Engine, file: string): Pr
       }
       const inserted = await tx.query<{ id: string }>(
         `INSERT INTO secret_store (source_id, fingerprint, kind, kek_id, nonce, ciphertext, status, created_at, updated_at)
-         SELECT $1, $2, $3, $4, $5, $6, $7, $8::timestamptz, $9::timestamptz WHERE EXISTS (SELECT 1 FROM sources WHERE id = $1)
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8::text::timestamptz, $9::text::timestamptz WHERE EXISTS (SELECT 1 FROM sources WHERE id = $1)
          ON CONFLICT (source_id, fingerprint) DO NOTHING RETURNING id::text AS id`,
         [row.source_id, row.fingerprint, row.kind, row.kek_id, row.nonce, row.ciphertext, row.status, row.created_at, row.updated_at],
       );
@@ -221,7 +221,7 @@ export async function restoreSecretStoreBackup(engine: Engine, file: string): Pr
       else result.existing++;
       for (const o of held) {
         const r = await tx.query(
-          `INSERT INTO secret_store_occurrences (entry_id, slug, field, marker, created_at) VALUES ($1, $2, $3, $4, $5::timestamptz)
+          `INSERT INTO secret_store_occurrences (entry_id, slug, field, marker, created_at) VALUES ($1, $2, $3, $4, $5::text::timestamptz)
            ON CONFLICT DO NOTHING RETURNING 1`,
           [id, o.slug, o.field, o.marker, o.created_at],
         );
