@@ -288,7 +288,8 @@ For each claim output an object:
    "weight": (0..1 from hedging language: "I bet"=0.7-0.85, "I think"=0.5-0.7,
    "maybe"=0.3-0.5), "domain": (short tag, e.g. "tactics","macro","hiring")}
 
-Output ONLY a JSON array. No prose. If no gradeable claims, return [].`;
+Output ONLY a JSON array. No prose, no explanation. If no gradeable claims (or the note
+holds only file metadata), return exactly [].`;
 
 export function takeKey(
   sourceRef: string,

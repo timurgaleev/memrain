@@ -99,7 +99,7 @@ An atom is a single-source, self-contained idea. Each atom must:
 - Have a clear point (not merely descriptive).
 - Be specific (not a generic platitude).
 
-Output a JSON array of 1-3 atoms (never more than 3). Each atom is an object:
+Output a JSON array of 0-3 atoms (never more than 3). A note with nothing to extract (for example one that holds only file metadata: a name, links, dates, ids) gets an empty array: []. Each atom is an object:
   {"title": (<=80 chars), "atom_type": (one of: ${ATOM_TYPES.join(", ")}),
    "body": (2-4 sentences), "concepts": (array of 1-3 short lowercase topic tags),
    "source_quote": (verbatim quote from the note, <=200 chars),
@@ -108,7 +108,7 @@ Output a JSON array of 1-3 atoms (never more than 3). Each atom is an object:
 The message gives the note's observation date. Relative time words in the note ("yesterday", "last week", "next month") are relative to that date: write the absolute date in the body when the note supports one, and never treat the observation date as today.
 "source_quote" must be copied word for word from the note; omit it rather than paraphrase.
 
-Output ONLY the JSON array. No prose, no markdown fences.`;
+Output ONLY the JSON array, even when it is empty. No prose, no explanation, no markdown fences.`;
 
 /** Page mirror gate — default ON; MEMRAIN_SYNTH_PAGES=0 turns synth page writes off. */
 export function synthPagesEnabled(
