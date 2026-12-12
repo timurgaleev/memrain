@@ -101,22 +101,9 @@ function endlessServer() {
   return { server, end: () => { for (const c of open.splice(0)) c.close(); } };
 }
 
-describe("Bun server.stop(true) after a pending stop()", () => {
-  // Why the drain cannot fall back to stop(true): once a graceful stop is pending, Bun 1.3 ignores the
-  // force and the open stream stays open. The process exit at the end of shutdown is what cuts it.
-  // If a Bun upgrade makes this fail, stop(true) could become the drain's fallback.
-  it("does not close a stream a graceful stop is waiting on", async () => {
-    const { server, end } = endlessServer();
-    const res = await fetch(`http://127.0.0.1:${server.port}/`);
-    const reader = res.body!.getReader();
-    void server.stop();
-    await Bun.sleep(100);
-    const forced = await Promise.race([server.stop(true).then(() => "closed"), Bun.sleep(500).then(() => "still open")]);
-    expect(forced).toBe("still open");
-    end();
-    await reader.cancel();
-  });
-});
+// No test pins what Bun does to stop(true) while a graceful stop is pending: it differs by Bun version and
+// platform (Bun 1.3 keeps the stream open; Bun 1.4 closes it on amd64 and not always on arm64). The drain
+// relies on neither (stopHttpGracefully), and the process exit at the end of shutdown cuts what is left.
 
 describe("adminEventBus.closeAll", () => {
   it("ends every live feed so it does not hold the drain open", async () => {

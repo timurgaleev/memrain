@@ -239,8 +239,9 @@ export const HTTP_DRAIN_MS = 10_000;
  * Stop accepting connections and let in-flight requests finish, for at most
  * `drainMs`. Bun's `stop()` closes idle keep-alive connections at once and
  * each busy one after its response. Past the window it stops waiting rather
- * than forcing: once a graceful stop is pending Bun ignores `stop(true)`
- * (tests/serve_shutdown.test.ts), and the process exit cuts what is left.
+ * than forcing: once a graceful stop is pending, what Bun does with
+ * `stop(true)` differs by version and platform, so the process exit cuts
+ * what is left.
  */
 export async function stopHttpGracefully(
   server: { stop: (force?: boolean) => Promise<void> },
