@@ -48,6 +48,12 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.27.1] — 2026-12-12
+
+### Fixed
+
+- Atom extraction and claim proposal no longer fail on notes that hold only file metadata (a document stub with a name, links and dates but no text). The model answered those in prose instead of an empty JSON array, so the document was logged as unparseable and paid for again after each backoff. Both prompts now say that such a note gets `[]` and that no explanation goes with it; the atom prompt allowed only 1 to 3 atoms before.
+
 ## [0.27.0] — 2026-12-12
 
 Memrain Lite 0.27.0: every single-person feature comes back, built from the same code as Memrain Pro. The MCP surface grows from 29 to 108 tools. Every feature that calls a Claude model stays off until you switch it on, and the background ones also wait for a daily cap. Migrations 197 to 223 apply on the first start. Read [UPGRADING.md](UPGRADING.md#026x--0270) before deploying.
