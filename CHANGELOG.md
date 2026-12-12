@@ -48,6 +48,8 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.27.0] — 2026-12-12
+
 Memrain Lite 0.27.0: every single-person feature comes back, built from the same code as Memrain Pro. The MCP surface grows from 29 to 108 tools. Every feature that calls a Claude model stays off until you switch it on, and the background ones also wait for a daily cap. Migrations 197 to 223 apply on the first start. Read [UPGRADING.md](UPGRADING.md#026x--0270) before deploying.
 
 ### Added

@@ -175,7 +175,7 @@ for (const baseline of BASELINES) for (const { name, open } of ENGINES) {
         const pending = discoverMigrations()
           .map((m) => m.id)
           .filter((id) => id > baseline.lastMigration);
-        // A brain holding data upgrades past 221 only after the switch to collections (UPGRADING.md, 0.54 to 0.55).
+        // A brain holding data upgrades past 221 only after the switch to collections (UPGRADING.md, 0.26 to 0.27).
         const result = await runMigrationsSwitched(db.engine);
         expect(result.applied.map((m) => m.id)).toEqual(pending);
 
