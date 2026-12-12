@@ -25,7 +25,7 @@ import type { OpsCheckResult } from "./doctor-ops.ts";
 import { lockPageSlugs } from "./pages.ts";
 import { bumpClock, bumpPageGeneration } from "./generation.ts";
 import { OperationError } from "./operation-error.ts";
-import { applyDerivedCleanup, planDerivedCleanup, type DerivedCleanupPlan, type DerivedCleanupResult } from "./derived-cleanup.ts";
+import { applyDerivedCleanup, planDerivedCleanup, type DerivedCleanupPlan, type DerivedCleanupResult } from "./synthesis/derived-cleanup.ts";
 
 const EXPORT_KIND = "memrain-purge-leftovers-export";
 const RESTORE_WRITER = "purge-leftovers:restore";
@@ -93,7 +93,7 @@ async function afterState(tx: Engine, rows: Record<string, unknown[]>): Promise<
 
 export interface MirrorRebuild {
   mirrored: string[];
-  /** Pages whose mirror could not be rebuilt now: the hourly housekeeping retries them. */
+  /** Pages whose mirror could not be rebuilt now: `memrain cycle --phases mirror-pages` retries them. */
   failed: string[];
 }
 

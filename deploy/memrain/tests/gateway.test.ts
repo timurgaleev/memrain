@@ -67,8 +67,17 @@ describe("generationFields", () => {
     });
   });
 
-  it("leaves thinking at the model default where it cannot be turned off", () => {
-    expect(generationFields("eu.anthropic.claude-opus-5-5", 64, 0)).toEqual({ inferenceConfig: { maxTokens: 64 } });
+  it("asks Opus 5.5, which cannot turn thinking off, for low effort", () => {
+    // Its thinking counts against maxTokens; at the default (medium) effort it
+    // can spend a short structured-output cap before the answer starts.
+    expect(generationFields("eu.anthropic.claude-opus-5-5", 64, 0)).toEqual({
+      inferenceConfig: { maxTokens: 64 },
+      additionalModelRequestFields: { output_config: { effort: "low" } },
+    });
+  });
+
+  it("leaves thinking at the model default on Fable, which takes neither switch here", () => {
+    expect(generationFields("eu.anthropic.claude-fable-5-2", 64, 0)).toEqual({ inferenceConfig: { maxTokens: 64 } });
   });
 });
 

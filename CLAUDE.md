@@ -70,11 +70,17 @@ lost disk data is high.
 ## Conventions
 
 ### AWS model selection
-- Memrain calls Bedrock only for embeddings (Amazon Titan Text Embeddings
-  v2). Search uses no LLM; answer synthesis is the MCP client's job.
-- The instance role may invoke the Titan embedding model only
-  (`terraform/iam.tf`); widen it there, region- and model-scoped, if that
-  ever changes.
+- Memrain calls Bedrock for embeddings (Amazon Titan Text Embeddings v2)
+  and for Claude models: Haiku for cheap utility calls (query expansion,
+  rerank, connector facts) and, by default, the Ask chat; Sonnet for facts,
+  synthesis and `think`; Opus for the deep synthesis tier. Every Claude call is an opt-in paid
+  feature, off by default, and held against its own budget. Ask, the paid
+  daemons and connectors also need the brain's daily spend cap
+  (`MEMRAIN_DAILY_BUDGET_USD`) and refuse without it; other paid paths count
+  against that cap only when it is set.
+- A default search makes one embedding call and no chat-model call.
+- The instance role may invoke only those models (`terraform/iam.tf`),
+  region- and model-scoped. A new model goes there, scoped the same way.
 
 ### Secret naming
 - Every secret is prefixed by `var.secrets_prefix` (default: `memrain`,
@@ -269,6 +275,14 @@ internet — because it is.
   agent-sync, manual `cp`, copy-paste, anything. The audit gates are
   the safety net, not the policy. The policy is: content provenance
   from a public source only.
+- **One exception: single-person code from Memrain Pro.** Under the
+  operator's decision of 2026-12-11, code for features that serve one person
+  may be taken from the private Pro edition, together with the public user
+  docs for that code (setup, configuration, tools). Hosting code, team code
+  (members beyond the owner, groups, invites, the member portal,
+  offboarding), private docs (plans, pricing, legal, operations), Pro commit
+  messages and private identifiers never come over. Whatever comes over passes `make audit`,
+  `make scrub-audit` and a manual sweep for names, domains and ids first.
 - Terraform state belongs in the S3 backend (see `backend.hcl.example`),
   never in a private working copy. A local working dir that holds the
   filled-in `backend.hcl` + `terraform.tfvars` is fine for running

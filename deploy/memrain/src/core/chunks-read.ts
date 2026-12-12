@@ -10,6 +10,7 @@
  * Chunks come back ordered by `chunk_index` so the caller can stitch the
  * original text back together. READ-only — no Bedrock, no writes.
  */
+import { andFolderDoc } from "./folder-access.ts";
 import type { Storage } from "./storage.ts";
 import { andSourceScope } from "./source-scope.ts";
 import { pageSourcePath } from "./page-index.ts";
@@ -73,7 +74,7 @@ export async function getChunksForSource(
     `SELECT c.id, c.chunk_index, c.content, c.symbol_name
        FROM chunks c
        JOIN documents d ON d.id = c.document_id
-      WHERE d.source_path = $1 AND d.deleted_at IS NULL${scopeFilter}${quarantineFilter}
+      WHERE d.source_path = $1 AND d.deleted_at IS NULL${scopeFilter}${quarantineFilter}${andFolderDoc("d")}
       ORDER BY c.chunk_index, c.id${limitSql}${offsetSql}`,
     params,
   );

@@ -55,7 +55,7 @@ describe("migration 099 — obsidian-vault becomes memory", () => {
     );
     await engine.query(
       `INSERT INTO access_tokens (name, token_hash, permissions)
-       VALUES ('t', 'hash', '{"source_id":["timur","obsidian-vault","gcal"]}'::jsonb)`,
+       VALUES ('t', 'hash', '{"source_id":["tom","obsidian-vault","gcal"]}'::jsonb)`,
     );
   };
 
@@ -98,7 +98,7 @@ describe("migration 099 — obsidian-vault becomes memory", () => {
       `SELECT permissions->'source_id' AS ids FROM access_tokens WHERE name = 't'`,
     );
     expect(JSON.parse(JSON.stringify(tok.ids))).toEqual([
-      "timur",
+      "tom",
       "memory",
       "gcal",
     ]);

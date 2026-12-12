@@ -2,6 +2,7 @@
  * Migration 172 (member web sign-in tables).
  */
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
+import { runMigrationsSwitched } from "./helpers/collections.ts";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { discoverMigrations, revertMigration, runMigrations } from "../src/core/migrate.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
@@ -30,7 +31,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await e.query(`DELETE FROM member_audit`);
       await e.query(`DELETE FROM members WHERE id = 'alice'`);
       expect((await e.query<{ n: number }>(`SELECT count(*)::int AS n FROM member_web_sessions`)).rows[0]!.n).toBe(0);
-      expect((await runMigrations(e)).applied).toEqual([]);
+      expect((await runMigrationsSwitched(e)).applied).toEqual([]);
     } finally { await db.close(); }
   });
 
@@ -46,7 +47,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await revertMigration(e, ID);
       for (const t of ["member_passkeys", "member_invites", "member_web_sessions"]) expect(await table(e, t)).toBe(false);
       await expect(e.query(`INSERT INTO member_audit (member_id, action, actor, via) VALUES ('alice', 'bind', 'x', 'app')`)).rejects.toThrow();
-      expect((await runMigrations(e)).applied.map(m => m.id)).toContain(ID);
+      expect((await runMigrationsSwitched(e)).applied.map(m => m.id)).toContain(ID);
       expect(await table(e, "member_web_sessions")).toBe(true);
     } finally { await db.close(); }
   });

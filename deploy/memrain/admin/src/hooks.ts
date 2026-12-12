@@ -104,3 +104,71 @@ export function useNow(ms = 5000): number {
   }, [ms]);
   return now;
 }
+
+/** The most rows a list route serves in one page. */
+export const PAGE_MAX = 500;
+
+export interface PagedList<T> extends AsyncState<{ items: T[] }> {
+  /** The server has more rows after the last one shown. */
+  hasMore: boolean;
+  loadingMore: boolean;
+  loadMore: () => void;
+}
+
+/**
+ * A list read a page at a time. The first page loads when `deps` change (a new
+ * search starts over); `loadMore` appends the next page; `reload` and the poll
+ * read again as many rows as are shown (up to PAGE_MAX), so a change made
+ * further down the list does not drop the rows below the first page.
+ */
+export function usePagedList<T>(
+  fetchPage: (cursor: string | null, limit: number, signal: AbortSignal | null) => Promise<{ items: T[]; next: string | null }>,
+  deps: readonly unknown[],
+  opts: { pageSize?: number; intervalMs?: number } = {},
+): PagedList<T> {
+  const pageSize = opts.pageSize ?? 50;
+  const fetchRef = useRef(fetchPage);
+  fetchRef.current = fetchPage;
+  const shown = useRef(pageSize);
+  const [extra, setExtra] = useState<{ items: T[]; next: string | null; base: number | null } | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  // Declared before the first page's load, so a new search starts from one page again.
+  useEffect(() => { shown.current = pageSize; }, deps);
+  const first = useAsync(
+    (signal) => fetchRef.current(null, Math.min(Math.max(shown.current, pageSize), PAGE_MAX), signal),
+    deps,
+    opts.intervalMs !== undefined ? { intervalMs: opts.intervalMs } : {},
+  );
+  // Rows appended to an older first page do not belong to the new one.
+  const tail = extra !== null && extra.base === first.updatedAt ? extra : null;
+  const items = first.data === null ? null : [...first.data.items, ...(tail?.items ?? [])];
+  const next = tail ? tail.next : first.data?.next ?? null;
+
+  const loadMore = useCallback(() => {
+    if (next === null || items === null || loadingMore) return;
+    const base = first.updatedAt;
+    setLoadingMore(true);
+    fetchRef.current(next, pageSize, null).then(
+      (page) => {
+        setExtra((prev) => {
+          const kept = prev !== null && prev.base === base ? prev.items : [];
+          shown.current = items.length + page.items.length;
+          return { items: [...kept, ...page.items], next: page.next, base };
+        });
+      },
+      // A failed page appends nothing; the button stays for another try.
+      () => undefined,
+    ).finally(() => setLoadingMore(false));
+  }, [next, items, loadingMore, first.updatedAt, pageSize]);
+
+  return {
+    status: first.status,
+    error: first.error,
+    updatedAt: first.updatedAt,
+    reload: first.reload,
+    data: items === null ? null : { items },
+    hasMore: next !== null,
+    loadingMore,
+    loadMore,
+  };
+}

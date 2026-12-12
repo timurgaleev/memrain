@@ -3,8 +3,9 @@
  *
  * Bundles the three signals an operator usually wants at a glance into a single
  * JSON object: index counts (`stats`), data/ingest health (embed coverage,
- * staleness lag). Read-only — unlike `doctor` it makes no pass/fail judgement
- * and, without `--quiescent`, sets no exit code; it just reports the numbers.
+ * staleness lag, job queue), and the query-cache state. Read-only — unlike
+ * `doctor` it makes no pass/fail judgement and, without `--quiescent`, sets no
+ * exit code; it just reports the numbers. Reuses the same primitives `doctor` and `cache` use.
  *
  * `stats.pages` (every pages row), `oauth_self_issued` and `oauth_clients_live`
  * are what a deploy checks before it opens ingress: an empty corpus, or the
@@ -19,7 +20,13 @@
 import { Storage } from "../core/storage.ts";
 import { withStorage } from "./with-storage.ts";
 import { loadConfig } from "../core/config.ts";
+import { currentDocumentClock } from "../core/generation.ts";
 import { brainHealthMetrics, collectPerSourceHealth } from "../core/source-health.ts";
+import { cacheStats } from "../core/search/query-cache.ts";
+import {
+  readWorkerLock,
+  DEFAULT_WORKER_LOCK_ID,
+} from "../core/jobs/worker-lock.ts";
 import { VERSION } from "../version.ts";
 import type { Engine } from "../core/engine/interface.ts";
 import { isQuiet, resolveQuiescence } from "../core/quiescence.ts";
@@ -27,12 +34,11 @@ import { CYCLE_LOCK_ID } from "../core/db-lock.ts";
 import { LEGACY_CYCLE_LOCK_ID, LEGACY_WORKER_LOCK_ID } from "../core/brand.ts";
 
 /**
- * Cycle-lock namespaces and worker-lock ids of both brands. The worker ids are
- * the ones a pre-Lite job worker heartbeats under, and the legacy ones are only read
- * here, so a live older process still blocks `--quiescent`.
+ * Cycle-lock namespaces and worker-lock ids of both brands. The legacy ones are
+ * only read here, so a live pre-rename process blocks `--quiescent`.
  */
 const CYCLE_LOCK_NAMESPACES = [CYCLE_LOCK_ID, LEGACY_CYCLE_LOCK_ID];
-const WORKER_LOCK_IDS = ["memrain-jobs-worker", LEGACY_WORKER_LOCK_ID];
+const WORKER_LOCK_IDS = [DEFAULT_WORKER_LOCK_ID, LEGACY_WORKER_LOCK_ID];
 
 export interface QuiescenceStatus {
   maintenance: boolean;
@@ -137,10 +143,17 @@ export async function runStatus(opts: StatusCmdOptions = {}): Promise<number> {
   return withStorage(storage, async () => {
     const engine = storage.raw();
     // Sequential: the engine may be a single PGLite connection that serializes
-    // queries anyway, and these are cheap reads.
+    // queries anyway, these are cheap reads, and cacheStats needs the clock
+    // first (data dependency).
     const stats = { ...(await storage.stats()), pages: await storage.pageCount() };
     const oauthClientsLive = await storage.liveOauthClientCount();
     const health = await brainHealthMetrics(engine);
+    const clock = await currentDocumentClock(engine);
+    const cache = await cacheStats(engine, clock);
+    // Active job worker: holder + heartbeat staleness. `null` = no worker has
+    // ever acquired the lock; `stale: true` = the holder crashed or wedged
+    // (heartbeat older than its TTL) and a survivor will steal on next tick.
+    const worker = await readWorkerLock(engine, DEFAULT_WORKER_LOCK_ID);
     // Unscoped (no sourceIds) → whole-brain breakdown incl. '(unclassified)'.
     const perSource = opts.perSource
       ? await collectPerSourceHealth(engine)
@@ -156,6 +169,8 @@ export async function runStatus(opts: StatusCmdOptions = {}): Promise<number> {
           stats,
           health,
           ...(perSource ? { perSource } : {}),
+          cache,
+          worker,
           quiescence,
         },
         null,

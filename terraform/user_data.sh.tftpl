@@ -9,12 +9,16 @@ STACK_EFS_ID=${efs_id}
 STACK_REPO_URL=${repo_url}
 STACK_PROJECT=${project_name}
 STACK_USE_SSH_DEPLOY_KEY=${use_ssh_deploy_key}
+STACK_DEPLOY_KEY_STORE=${deploy_key_store}
 STACK_SECRETS_PREFIX=${secrets_prefix}
 STACK_AWS_REGION=${aws_region}
 STACK_DOMAIN=${domain}
 STACK_SUBDOMAIN=${subdomain}
 STACK_MEMEX_SUBDOMAIN=${subdomain}
 STACK_INGRESS_MODE=${ingress_mode}
+%{ if !enable_public_bearer_secret ~}
+MEMRAIN_PUBLIC_AUTH=oauth
+%{ endif ~}
 EOF
 chmod 0600 /etc/stack-env
 

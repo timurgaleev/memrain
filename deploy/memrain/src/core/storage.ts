@@ -66,7 +66,12 @@ export class Storage {
     return this._config;
   }
 
-  async init(): Promise<MigrationResult> {
+  /**
+   * `beforeOverlay` runs after the migrations and before the stored settings
+   * are applied; what it returns is passed to the overlay (serve's safe boot,
+   * core/settings-boot.ts).
+   */
+  async init(opts: { beforeOverlay?: (engine: Engine) => Promise<{ rows?: readonly { key: string; value: string }[] }> } = {}): Promise<MigrationResult> {
     assertNotWrapped();
     // Behind a transaction pooler migrations go over the direct URL; without
     // one this throws pooler_migration_refused before any SQL is sent.
@@ -83,7 +88,7 @@ export class Storage {
     // DB-plane knob overlay (`memrain config set`, migration 088): stored
     // MEMRAIN_* keys fill env gaps the container did not set. Fail-open, env
     // wins, MEMRAIN_NO_DB_CONFIG=1 skips. See core/runtime-config.ts.
-    await applyRuntimeEnvOverlay(this._engine);
+    await applyRuntimeEnvOverlay(this._engine, opts.beforeOverlay ? await opts.beforeOverlay(this._engine) : {});
     // Give the spend chokepoint somewhere to write. Without this every paid
     // Bedrock call still routes through `trackedInvoke`, computes its cost, and
     // then drops it — the accounting would be a silent no-op on the live host,

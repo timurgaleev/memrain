@@ -21,6 +21,8 @@ import {
   type DoctorCredentials,
 } from "../src/commands/remote-doctor.ts";
 import { NO_SOURCE_SENTINEL } from "../src/core/auth-info.ts";
+import { registerSource } from "../src/core/sources.ts";
+import { readsExactly } from "./helpers/collections.ts";
 
 type FetchLike = typeof fetch;
 
@@ -524,6 +526,12 @@ describe("runRemoteDoctor — scope probe against the real whoami contract", () 
         [name, hash, ["read", "write"], permissions],
       );
     }
+    // A PAT reads only the collections it is granted: grant the source its permissions pin (default when none).
+    const source = typeof permissions?.["source_id"] === "string" ? permissions["source_id"] : "default";
+    if ((await storage.raw().query(`SELECT 1 FROM sources WHERE id = $1`, [source])).rows.length === 0) {
+      await registerSource(storage.raw(), { id: source, kind: "other", pathPrefix: `tenant:${source}` });
+    }
+    await readsExactly(storage.raw(), { kind: "token", id: name }, [source]);
     return token;
   };
 

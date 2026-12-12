@@ -6,6 +6,7 @@
  * every reason code at once and writes nothing.
  */
 import { afterEach, beforeEach, describe, expect, it, test } from "bun:test";
+import { readsExactly } from "./helpers/collections.ts";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,6 +22,7 @@ import {
 } from "../src/core/oauth-provider.ts";
 import type { ClientGrantSnapshot, GrantMutationOptions } from "../src/core/oauth-provider.ts";
 import { registerSource } from "../src/core/sources.ts";
+import { setCredentialMinTrust } from "../src/core/token-min-trust.ts";
 
 let tmp: string;
 let storage: Storage;
@@ -131,16 +133,18 @@ describe("rescopeClient — apply", () => {
     const { clientId } = await register();
     const res = await provider.rescopeClient(
       clientId,
-      { sourceId: "acme", federatedRead: ["acme", "beta"], boundSlugPrefixes: ["inbox"], tenantMode: "enrollment" },
+      { sourceId: "acme", boundSlugPrefixes: ["inbox"], tenantMode: "enrollment" },
       { ...CLI, expectedRevision: 0 },
     );
     expect(res.revision).toBe(1);
     expect(res.dryRun).toBe(false);
-    expect(res.changed).toEqual(["source_id", "federated_read", "bound_slug_prefixes", "tenant_mode"]);
+    expect(res.changed).toEqual(["source_id", "bound_slug_prefixes", "tenant_mode"]);
 
     const row = await clientRow(clientId);
     expect(row.source_id).toBe("acme");
-    expect(row.federated_read).toEqual(["acme", "beta"]);
+    // Collections decide what the client reads: its old read list stays as it was, and a new one is refused.
+    expect(row.federated_read).toEqual(["default"]);
+    await expect(provider.rescopeClient(clientId, { sourceId: "acme", federatedRead: ["acme", "beta"] }, CLI)).rejects.toThrow("access_model_collections");
     expect(row.bound_slug_prefixes).toEqual(["inbox"]);
     expect(row.tenant_mode).toBe("enrollment");
     expect(Number(row.grant_revision)).toBe(1);
@@ -253,11 +257,11 @@ describe("rescopeClient — revision conflicts", () => {
 describe("rescopeClient — dry run", () => {
   it("writes nothing, and its diff equals the audit diff of the apply that follows", async () => {
     const { clientId } = await register(["inbox"]);
-    const change = { sourceId: "acme", federatedRead: ["beta", "acme"], boundSlugPrefixes: [] };
+    const change = { sourceId: "acme", boundSlugPrefixes: [] };
     const dry = await provider.rescopeClient(clientId, change, { ...CLI, dryRun: true });
     expect(dry.dryRun).toBe(true);
     expect(dry.revision).toBe(0);
-    expect(dry.changed).toEqual(["source_id", "federated_read", "bound_slug_prefixes"]);
+    expect(dry.changed).toEqual(["source_id", "bound_slug_prefixes"]);
     const untouched = await clientRow(clientId);
     expect(untouched.source_id).toBe("default");
     expect(untouched.bound_slug_prefixes).toEqual(["inbox"]);
@@ -283,18 +287,12 @@ describe("rescopeClient — validation", () => {
     throw new Error("expected a validation failure");
   }
 
-  it("rejects an unknown write source, an unknown read source and a bad prefix", async () => {
+  it("rejects an unknown write source and a bad prefix", async () => {
     const { clientId } = await register();
     expect(await reasonsOf(provider.rescopeClient(clientId, { sourceId: "ghost" }, CLI))).toEqual(["unknown_source"]);
     expect(
-      await reasonsOf(provider.rescopeClient(clientId, { sourceId: "acme", federatedRead: ["acme", "ghost"] }, CLI)),
-    ).toEqual(["unknown_source"]);
-    expect(
       await reasonsOf(provider.rescopeClient(clientId, { sourceId: "acme", boundSlugPrefixes: ["NOT A SLUG"] }, CLI)),
     ).toEqual(["invalid_prefix"]);
-    expect(await reasonsOf(provider.rescopeClient(clientId, { sourceId: "acme", federatedRead: [] }, CLI))).toContain(
-      "empty_read_set",
-    );
   });
 
   it("returns every reason at once and writes nothing", async () => {
@@ -302,11 +300,11 @@ describe("rescopeClient — validation", () => {
     const codes = await reasonsOf(
       provider.rescopeClient(
         clientId,
-        { sourceId: "ghost", federatedRead: ["phantom"], boundSlugPrefixes: ["Bad Prefix", "inbox"] },
+        { sourceId: "ghost", boundSlugPrefixes: ["Bad Prefix", "inbox"] },
         { ...CLI, expectedRevision: 0 },
       ),
     );
-    expect(codes).toEqual(["unknown_source", "unknown_source", "invalid_prefix"]);
+    expect(codes).toEqual(["unknown_source", "invalid_prefix"]);
     const row = await clientRow(clientId);
     expect(row.source_id).toBe("default");
     expect(Number(row.grant_revision)).toBe(0);
@@ -387,11 +385,13 @@ describe("rescopeClient — field semantics are unchanged", () => {
 
   it("a token issued before the rescope verifies with the new grant", async () => {
     const { clientId, clientSecret } = await register();
+    // The client reads acme and beta through collections; the rescope moves where it writes.
+    await readsExactly(storage.engine(), { kind: "client", id: clientId }, ["acme", "beta"]);
     const tokens = await provider.exchangeClientCredentials(clientId, clientSecret);
     const beforeInfo = await provider.verifyAccessToken(tokens.access_token);
     expect(beforeInfo.sourceId).toBe("default");
 
-    await provider.rescopeClient(clientId, { sourceId: "acme", federatedRead: ["acme", "beta"] }, CLI);
+    await provider.rescopeClient(clientId, { sourceId: "acme" }, CLI);
     const afterInfo = await provider.verifyAccessToken(tokens.access_token);
     expect(afterInfo.sourceId).toBe("acme");
     expect(afterInfo.allowedSources).toEqual(["acme", "beta"]);
@@ -484,3 +484,20 @@ describe("grantWidens", () => {
   });
 });
 
+describe("setCredentialMinTrust — OAuth client", () => {
+  // protects: the trust floor is part of the grant revision, so a grant editor
+  // that previewed the old floor cannot overwrite a CLI change.
+  // fails_when: the CLI writer skips the revision bump or the audit row.
+  it("bumps the revision and writes one audit row with the floor before and after", async () => {
+    const { clientId } = await register();
+    const change = await setCredentialMinTrust(storage.raw(), clientId, "owner", { actor: "ops", via: "cli" });
+    expect(change).toMatchObject({ kind: "oauth_client", id: clientId, before: null, after: "owner" });
+    expect(Number((await clientRow(clientId)).grant_revision)).toBe(1);
+    const [row] = await provider.listGrantAudit(clientId);
+    expect(row).toMatchObject({ revision: 1, actor: "ops", via: "cli" });
+    expect((row!.before as ClientGrantSnapshot).min_trust).toBeNull();
+    expect(row!.after).toMatchObject({ min_trust: "owner", action: "set_min_trust" });
+    await expect(provider.rescopeClient(clientId, { minTrust: "agent" }, { ...CLI, expectedRevision: 0 }))
+      .rejects.toBeInstanceOf(GrantConflictError);
+  });
+});

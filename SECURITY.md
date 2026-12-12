@@ -28,13 +28,16 @@ scope. Examples:
 - Secret leakage via committed files.
 - Bedrock IAM privilege escalation.
 - MCP bearer-token bypass on `brain.<domain>`.
-- A credential reading or writing outside its sources, or seeing an
-  owner-only source it should not.
+- A credential reading or writing outside its collections and write source,
+  or seeing an owner-only source it should not.
+- A paid model call made while its feature is off, or past a spend cap.
+- A connector token, webhook secret or Telegram secret readable in clear, or
+  a hook endpoint accepting a request without its secret.
+- A share link readable without its password, or after it was revoked.
+- A second member added or enabled on a Lite brain.
 - Cloudflare Tunnel auth bypass.
 - Reading a kept secret original out of the database, a log or a response
   without the admin passkey session.
-- A credential refused by this build (bound to a non-owner member, or carrying
-  a trust floor) being accepted.
 
 ## Out of scope
 
@@ -55,6 +58,11 @@ scope. Examples:
   not), otherwise the token is static.
 - `MEMRAIN_PUBLIC_WRITE` defaults to `0` — a fresh clone cannot accept
   mutating MCP traffic without an explicit opt-in.
+- Every feature that calls a Claude model is off by default. Each paid call
+  is held at its maximum cost before it is sent; paid daemons, connectors
+  and Ask refuse to call a model until `MEMRAIN_DAILY_BUDGET_USD` is set. The
+  instance role can invoke only the Titan and Claude models the code uses, in
+  the configured region (`terraform/iam.tf`).
 - Admin-panel passkeys are bound to the `MEMRAIN_PUBLIC_URL` origin; every
   passkey POST checks `Origin`, and challenges are single-use and expire after
   5 minutes. A passkey added through a setup link or recovery code spends 24
@@ -62,10 +70,59 @@ scope. Examples:
   refused sign-ins (401) take a fixed minimum time. Sign-out-everywhere waits
   for in-flight passkey operations, so none of them outlives it.
 
+## Connector credentials and notifications
+
+Connectors are off until the operator sets a
+connector key and `MEMRAIN_CONNECTORS_ENABLED=1`, connects an account from the
+admin panel and switches its sync on. With the switch off no credential is
+opened and nothing is synced or queued.
+
+- **Token vault.** Refresh and access tokens, Fireflies API keys and
+  bring-your-own OAuth client secrets are sealed with AES-256-GCM before they
+  reach the database. Each sealed row records only the key's id. Routes and
+  logs never return or print a credential; a token a provider echoes into
+  synced text is redacted before the page is written.
+- **The connector key** is described under [The secret-store key](#the-secret-store-key).
+- **Least access.** Google is asked only for `openid email` plus
+  `calendar.readonly` for a calendar source, `gmail.readonly` for a mailbox
+  source and `drive.readonly` for a drive source. Google merges the scopes a
+  user granted one client, so a connect also asks for the read-only scopes the
+  brain's other Google accounts already hold, except `drive.readonly`, which
+  only a Drive connect asks for; nothing beyond those three read scopes is
+  ever requested, and the Drive adapter only sends GET requests. A grant other
+  than the request, or than exactly the connected service's own scopes, is
+  refused and revoked. OneDrive (`Files.Read.All`) and SharePoint
+  (`Sites.Read.All`) are asked for only by their own Microsoft connect, never
+  by an Outlook or Teams one; SharePoint reads only the sites the account
+  lists, and a file download's redirect is followed once, to Microsoft storage
+  hosts only, without the Graph access token. Connector text has credentials redacted
+  before it is written, whatever `MEMRAIN_SECRET_SCAN_DISPOSITION` says.
+  Fireflies keys carry the owner's full API access (Fireflies offers no scoped
+  key); Memrain only sends read queries with one.
+- **Outside text.** Everything a connector syncs is stored as untrusted
+  outside text, passes the write gate and is read back inside a trust frame;
+  nothing in it is acted on.
+- **Hook endpoints.** `/hooks/telegram/…` and `/hooks/<integration>/<token>` (VoiceNotes and
+  other webhooks) each check their own random secret; Memrain stores only its
+  SHA-256 hash, and a wrong secret is a `404`.
+- **Admin routes** for connectors, notifications, autonomy and approvals sit
+  behind the admin passkey session and its same-origin check on writes.
+  Disconnect and delete everything need the account's name typed back, and
+  delete everything also needs the hash of the preview it deletes.
+- **Notification webhook.** `MEMRAIN_NOTIFY_WEBHOOK_URL` must be https to a
+  host that is not loopback, private, link-local or `localhost`, with no
+  credentials in the URL. Each POST resolves the host name once, refuses it
+  when any address is one of those, and connects to the address it checked,
+  so a name that changes its answer cannot redirect the POST (no DNS
+  rebinding); redirects are not followed. Each POST is signed
+  (HMAC-SHA256 over the timestamp and raw body, secret from
+  `<prefix>/memrain-notify-webhook`) and carries only a pointer: kind, id,
+  admin link and time.
+
 ## The secret-store key
 
-Redacted originals are sealed with AES-256-GCM under one key, the secret-store
-key (KEK). It keeps its pre-Lite name, the connector key: `MEMRAIN_CONNECTOR_KEK`,
+Redacted originals and connector credentials are sealed with AES-256-GCM
+under one key, the connector key (KEK): `MEMRAIN_CONNECTOR_KEK`,
 `MEMRAIN_CONNECTOR_KEK_FILE`, the Secrets Manager secret
 `<prefix>/memrain-connector-kek` and the Terraform resource `connector_kek`.
 
@@ -73,7 +130,8 @@ key (KEK). It keeps its pre-Lite name, the connector key: `MEMRAIN_CONNECTOR_KEK
   key's id, never the key. It is never stored in the database (`memrain config
   set` refuses it), a log, `/health` or an error message.
 - Without a usable key no original is kept and the write goes ahead with the
-  marker; nothing is ever stored in the clear.
+  marker, and connectors stay closed; nothing is ever stored in the clear.
+  `memrain connectors rotate-kek` replaces the key.
 - On AWS, set `enable_connector_kek_secret = true` in `terraform.tfvars`;
   Terraform creates the secret empty, so the value never sits in Terraform
   state. Generate the key into a private file and put it in from that file:
@@ -92,11 +150,9 @@ key (KEK). It keeps its pre-Lite name, the connector key: `MEMRAIN_CONNECTOR_KEK
   empty one, replaces the fetched value.
 - Without AWS, point `MEMRAIN_CONNECTOR_KEK_FILE` at a file only its owner can
   read (mode 0400 or 0600). Set one of the two variables, never both.
-- Losing the key loses the kept originals, not the pages: every page keeps its
-  markers.
-
-A pre-Lite brain's sealed connector credentials stay in the database under the
-same key; this build never opens them.
+- Losing the key loses the kept originals and the connector credentials, not
+  the pages: every page keeps its markers, and each account can be connected
+  again.
 
 ## Software bill of materials
 
@@ -155,7 +211,7 @@ keeps what it carried. If you find a live credential in the brain:
    ```
 
    It rescans pages, page versions, chunks, and the facts, timeline events,
-   synthesis rows and raw data a pre-Lite brain left, with the current rules and lists each hit by store,
+   synthesis rows and raw data, with the current rules and lists each hit by store,
    row, field, kind, fingerprint and line. It never prints the value. The
    fingerprint is the one in the `[REDACTED:<kind>:<fingerprint>]` marker.
    Jobs are also scanned, including JSON keys, but reported only as aggregate

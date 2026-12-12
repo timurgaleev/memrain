@@ -119,6 +119,11 @@ export interface AuthInfo {
    * or client row, migration 186); absent means no floor (mcp/read-floor.ts).
    */
   minTrust?: TrustTier;
+  /**
+   * Set by the verifier once the brain reads through collections: the read set
+   * is exactly `allowedSources`, and the write source no longer counts as read.
+   */
+  collectionScoped?: true;
 }
 
 /**
@@ -323,7 +328,7 @@ export function resolveRequestedScope(
       const allowed = auth?.allowedSources ?? [];
       const own = auth?.sourceId;
       const permitted =
-        allowed.includes(sourceIdParam) || sourceIdParam === own;
+        allowed.includes(sourceIdParam) || (sourceIdParam === own && auth?.collectionScoped !== true);
       if (!permitted) {
         throw new OperationError(
           "permission_denied",

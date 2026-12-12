@@ -68,7 +68,7 @@ client.
 `tools/list` returns every Memrain tool to an OAuth caller, each with
 `annotations`: `readOnlyHint: true` on the read tools, and on the others
 `readOnlyHint: false`, `destructiveHint` (true for tools that delete or
-overwrite, such as `page_put` and `page_delete`) and `idempotentHint` where it
+overwrite, such as `page_put`, `page_delete` and `forget_fact`) and `idempotentHint` where it
 holds. ChatGPT asks you to confirm write actions. The list is not narrowed by
 scope: a call the token's scope does not cover is refused with
 `insufficient_scope`, and the operator tools (`stats`, `run_doctor`) with

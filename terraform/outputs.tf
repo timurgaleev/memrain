@@ -24,7 +24,7 @@ output "ssh_access" {
 }
 
 output "bedrock_model" {
-  description = "The Bedrock model this build calls (Titan text embeddings; informational)"
+  description = "Active Bedrock model (CRIS inference profile)"
   value       = var.bedrock_model_id
 }
 
@@ -46,14 +46,15 @@ output "cloudtrail" {
 output "secret_arns" {
   description = "Secrets Manager ARNs — fill the empty placeholders after deploy"
   value = {
-    cloudflared         = one(aws_secretsmanager_secret.cloudflared_tunnel_token[*].arn)
-    github_deploy_key   = var.use_ssh_deploy_key ? aws_secretsmanager_secret.github_deploy_key[0].arn : null
-    postgres_url        = aws_secretsmanager_secret.memrain_postgres_url.arn
-    public_bearer       = aws_secretsmanager_secret.memrain_public_bearer.arn
-    connector_kek       = one(aws_secretsmanager_secret.connector_kek[*].arn)
-    notify_webhook      = one(aws_secretsmanager_secret.notify_webhook[*].arn)
-    memex_postgres_url  = aws_secretsmanager_secret.memrain_postgres_url.arn
-    memex_public_bearer = aws_secretsmanager_secret.memrain_public_bearer.arn
+    cloudflared                 = one(aws_secretsmanager_secret.cloudflared_tunnel_token[*].arn)
+    github_deploy_key           = one(aws_secretsmanager_secret.github_deploy_key[*].arn)
+    github_deploy_key_parameter = one(aws_ssm_parameter.github_deploy_key[*].arn)
+    postgres_url                = aws_secretsmanager_secret.memrain_postgres_url.arn
+    public_bearer               = one(aws_secretsmanager_secret.memrain_public_bearer[*].arn)
+    connector_kek               = one(aws_secretsmanager_secret.connector_kek[*].arn)
+    notify_webhook              = one(aws_secretsmanager_secret.notify_webhook[*].arn)
+    memex_postgres_url          = aws_secretsmanager_secret.memrain_postgres_url.arn
+    memex_public_bearer         = one(aws_secretsmanager_secret.memrain_public_bearer[*].arn)
     # memex_* are deprecated aliases of postgres_url / public_bearer.
   }
 }

@@ -6,6 +6,7 @@ import { putPage } from "../src/core/pages.ts";
 import { OAuthProvider } from "../src/core/oauth-provider.ts";
 import { inspectPageReaders } from "../src/core/reader-audit.ts";
 import { dispatchTool } from "../src/mcp/dispatch.ts";
+import { readsExactly } from "./helpers/collections.ts";
 
 for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) {
   describe(`reader audit (${engine.name})`, () => {
@@ -25,11 +26,13 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) {
         tokens.set(name, token);
         await s.engine().query("INSERT INTO access_tokens (name, token_hash, scopes, permissions) VALUES ($1, $2, $3, $4::text::jsonb)",
           [name, createHash("sha256").update(token).digest("hex"), scopes, JSON.stringify({ source_id: source })]);
+        await readsExactly(s.engine(), { kind: "token", id: name }, [source]);
       }
       const registered = await provider.registerClientManual("shared", ["authorization_code", "refresh_token"], "read", ["https://example.invalid/cb"], "default", undefined, undefined, undefined, "enrollment");
       const client = (await provider.getClient(registered.clientId))!;
       for (const source of ["a", "b"]) {
         const enrollment = await provider.issueEnrollment({ sourceId: source, clientId: registered.clientId, label: `member-${source}` });
+        await readsExactly(s.engine(), { kind: "enrollment", id: enrollment.id }, [source]);
         const grant = await provider.claimEnrollment(enrollment.code, registered.clientId);
         const { redirectUrl } = await provider.authorize(client, { redirectUri: "https://example.invalid/cb", codeChallenge: "fixture-challenge", scopes: ["read"] }, grant);
         const issued = await provider.exchangeAuthorizationCode(client, new URL(redirectUrl).searchParams.get("code")!, undefined, "https://example.invalid/cb");

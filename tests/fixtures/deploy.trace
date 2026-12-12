@@ -3,6 +3,7 @@ docker compose --env-file .env -f deploy/docker-compose.yml config -q
 docker ps --filter label=com.docker.compose.service=memex --format {{.Names}}
 docker ps --filter name=^deploy-memex-1$ --format {{.Names}}
 git describe --tags --match v[0-9]* --always --dirty
+docker builder prune -f --filter until=24h
 docker compose --env-file .env -f deploy/docker-compose.yml build memrain
 docker compose --env-file .env -f deploy/docker-compose.yml config --services
 docker compose --env-file .env -f deploy/docker-compose.yml stop cloudflared
@@ -21,6 +22,8 @@ docker exec deploy-memrain-1 bun run src/cli.ts status
 docker compose --env-file .env -f deploy/docker-compose.yml up -d --no-build
 docker compose --env-file .env -f deploy/docker-compose.yml ps --status running --services
 docker compose --env-file .env -f deploy/docker-compose.yml config --services
+docker builder prune -f --filter until=24h
+docker image prune -f
 --- exit 0
 ==> building memrain stamped v1.0.0
 ==> stopping the ingress (cloudflared) until the new app passes its gates
@@ -31,6 +34,7 @@ docker compose --env-file .env -f deploy/docker-compose.yml -f /etc/memrain/comp
 docker ps --filter label=com.docker.compose.service=memex --format {{.Names}}
 docker ps --filter name=^deploy-memex-1$ --format {{.Names}}
 git describe --tags --match v[0-9]* --always --dirty
+docker builder prune -f --filter until=24h
 docker compose --env-file .env -f deploy/docker-compose.yml -f /etc/memrain/compose.caddy.yml build memrain
 docker compose --env-file .env -f deploy/docker-compose.yml -f /etc/memrain/compose.caddy.yml config --services
 docker compose --env-file .env -f deploy/docker-compose.yml -f /etc/memrain/compose.caddy.yml stop caddy
@@ -45,6 +49,8 @@ docker exec deploy-memrain-1 bun run src/cli.ts status
 docker compose --env-file .env -f deploy/docker-compose.yml -f /etc/memrain/compose.caddy.yml up -d --no-build
 docker compose --env-file .env -f deploy/docker-compose.yml -f /etc/memrain/compose.caddy.yml ps --status running --services
 docker compose --env-file .env -f deploy/docker-compose.yml -f /etc/memrain/compose.caddy.yml config --services
+docker builder prune -f --filter until=24h
+docker image prune -f
 --- exit 0
 ==> building memrain stamped v1.0.0
 ==> stopping the ingress (caddy) until the new app passes its gates
@@ -55,6 +61,7 @@ docker compose --env-file .env -f deploy/docker-compose.yml config -q
 docker ps --filter label=com.docker.compose.service=memex --format {{.Names}}
 docker ps --filter name=^deploy-memex-1$ --format {{.Names}}
 git describe --tags --match v[0-9]* --always --dirty
+docker builder prune -f --filter until=24h
 docker compose --env-file .env -f deploy/docker-compose.yml build memrain
 docker compose --env-file .env -f deploy/docker-compose.yml config --services
 docker compose --env-file .env -f deploy/docker-compose.yml stop cloudflared
@@ -81,6 +88,7 @@ docker compose --env-file .env -f deploy/docker-compose.yml config -q
 docker ps --filter label=com.docker.compose.service=memex --format {{.Names}}
 docker ps --filter name=^deploy-memex-1$ --format {{.Names}}
 git describe --tags --match v[0-9]* --always --dirty
+docker builder prune -f --filter until=24h
 docker compose --env-file .env -f deploy/docker-compose.yml build memrain
 docker compose --env-file .env -f deploy/docker-compose.yml config --services
 docker compose --env-file .env -f deploy/docker-compose.yml stop cloudflared

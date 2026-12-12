@@ -1,9 +1,10 @@
 /**
  * The verifier on a schema stopped between migrations 162 and 164.
  *
- * Member bindings exist (162) but the tool_surface column does not (164).
- * The verifier retries its read without the missing column only; it must not
- * drop member_id with it, or a disabled member's key would verify again.
+ * Member bindings exist (162) but the tool_surface column does not (164), and
+ * there is no access state (218) yet. Since 221 the verifier reads only
+ * through collections, so on such a schema it refuses every key (fail
+ * closed); above all, a disabled member's key never verifies.
  */
 import { afterAll, beforeAll, expect, it } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
@@ -31,16 +32,17 @@ afterAll(async () => {
   rmSync(tmp, { recursive: true, force: true });
 }, 30_000);
 
-it("still refuses a disabled member's token when only tool_surface is missing", async () => {
+it("refuses every key, a disabled member's included, on a schema from before collections", async () => {
   const e = storage.engine();
   const token = "memrain_" + randomBytes(24).toString("hex");
   await e.query(`INSERT INTO access_tokens (name, token_hash, scopes) VALUES ('k', $1, ARRAY['read'])`, [
     createHash("sha256").update(token).digest("hex"),
   ]);
-  await e.exec(`INSERT INTO members (id, status) VALUES ('alice', 'enabled'); INSERT INTO config (key, value) VALUES ('access.owner_member', 'alice');`);
+  // The member commands read tables added after 164, so the rows are written directly.
+  await e.query(`INSERT INTO members (id) VALUES ('alice')`);
   await e.query(`UPDATE access_tokens SET member_id = 'alice' WHERE name = 'k'`);
   const provider = new OAuthProvider({ engine: e });
-  expect((await provider.verifyAccessToken(token)).clientId).toBe("k");
-  await e.query(`UPDATE members SET status = 'disabled' WHERE id = 'alice'`);
+  await expect(provider.verifyAccessToken(token)).rejects.toThrow("access_unresolved");
+  await e.query(`UPDATE members SET status = 'disabled', updated_at = now() WHERE id = 'alice'`);
   await expect(provider.verifyAccessToken(token)).rejects.toBeInstanceOf(InvalidTokenError);
 });

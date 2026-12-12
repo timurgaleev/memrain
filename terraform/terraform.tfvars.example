@@ -52,13 +52,17 @@ ssh_allowed_cidr  = ""           # ingress 22 from this CIDR (use SSM instead!)
 
 ssh_public_key    = ""           # ssh-rsa / ssh-ed25519 key to register as the EC2 key pair
 
-# The secret-store key that seals redacted originals. true creates an EMPTY
-# secret; you put the value in by hand (SECURITY.md, "The secret-store key").
+# Connectors (Google Calendar, Fireflies, ...). true creates an EMPTY secret;
+# you put the value in by hand (docs/connectors/KEY.md and ENABLE.md).
 enable_connector_kek_secret  = false  # <secrets_prefix>/memrain-connector-kek
 enable_notify_webhook_secret = false  # <secrets_prefix>/memrain-notify-webhook
+# enable_public_bearer_secret = true  # false deletes <secrets_prefix>/memrain-public-bearer (MEMRAIN_PUBLIC_AUTH=oauth installs)
 
 # ---------------------------------------------------------------------------
 # Legacy — only set true while migrating from a private SSH-clone deploy.
 # Public-repo deploys leave this at false.
 # ---------------------------------------------------------------------------
 use_ssh_deploy_key = false
+# Where the key lives when true: "secretsmanager" (default) or "ssm" (a free
+# SecureString parameter /<secrets_prefix>/github-deploy-key).
+deploy_key_store = "secretsmanager"

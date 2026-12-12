@@ -1,0 +1,876 @@
+/**
+ * The Google Drive adapter: every file the connected account can read (its
+ * own drive, files shared with it, and the shared drives it belongs to) as
+ * one page per file, keyed by the file id. One stream per account.
+ *
+ *   - The first pass takes the Changes API start token before anything is
+ *     listed, then lists every file that is not trashed (`files.list`, all
+ *     drives, paged). Once the listing is through, the stream rests on that
+ *     token, so nothing changed during the listing is missed.
+ *   - Later passes read `changes.list` from the stored token. Each page's
+ *     `nextPageToken` is a resume point and the last page's
+ *     `newStartPageToken` is the next run's start; the engine moves the
+ *     cursor only once every item of a page is settled.
+ *   - A change that says the file was removed (deleted, or the account lost
+ *     access) or trashed goes through the engine's upstream deletion path, a
+ *     recoverable soft delete, behind the mass-delete guard.
+ *   - Once a week, and whenever Google says the stored token is not a valid
+ *     page token, the whole drive is listed again; every stored file the
+ *     relist did not touch is then deleted as gone upstream, under the same
+ *     guard. Any other error of the change feed fails the run like any other
+ *     request. An unchanged file is not downloaded again: the adapter reads
+ *     its stored item back and sends it without a body (UnchangedSyncItem).
+ *   - The listing spans every drive (`corpora=allDrives`), where Google may
+ *     answer `incompleteSearch` and leave files out. Such a listing still
+ *     syncs the files it returned, but deletes nothing it did not see: the
+ *     reconcile is skipped, a warning is logged and the relist is tried again
+ *     a day later. (`corpora=user` would not list a shared drive's files that
+ *     were never shared with the account itself, and one listing per shared
+ *     drive would need a cursor per drive; the skipped reconcile keeps the
+ *     single listing safe.) A listing entry without its id or type counts the
+ *     same: it fails without a hold and the listing retires nothing. A file
+ *     that once had a page and is now left out or refused is held, which
+ *     keeps its page.
+ *
+ * Reading a file:
+ *
+ *   - Google Docs and Slides are exported as text/plain; Sheets as an xlsx
+ *     workbook, read by the document extractor so every sheet is kept (a CSV
+ *     export holds only the first sheet).
+ *   - PDF, Office, OpenDocument, RTF and text files are downloaded
+ *     (`alt=media`) and read by the document extractor (core/file-extract.ts),
+ *     which runs documents in a child process with size, time and memory caps.
+ *   - Folders, shortcuts, other Google types (Forms, Sites, Drawings, Maps)
+ *     and media (images, audio, video, fonts) are not documents and are left
+ *     out without a record.
+ *   - Any other type, a file over MEMRAIN_FILE_EXTRACT_MAX_BYTES, one its
+ *     owner blocked from download, an export Google refuses as too large, and
+ *     an encrypted, damaged or textless file is one failing item held at once
+ *     with its reason (the connector's refusal ledger), until the file changes.
+ *
+ * `config.shared_drives`, when set, is the list of shared drive ids to read;
+ * files of the account's own drive and files shared with it are always read,
+ * and an empty list reads no shared drive. Unset (or null) reads every shared
+ * drive the account can. The Connections page picks them from listSharedDrives.
+ *
+ * `config.drive_excluded_folders` lists folder ids not to read. A file is out
+ * of scope when every chain of its parents reaches one of them (a file also
+ * placed in a folder that is read stays). Parents are read with files.get per
+ * folder, cached for the run and counted in its request allowance; a folder
+ * whose parents cannot be read counts as not excluded. The listing leaves an
+ * out-of-scope file out, and the change feed holds it for the owner's confirm
+ * of the current scope change (scopeDeletions), so a folder moved into an
+ * excluded one takes its files out as each of them changes, and the next
+ * relist takes out the rest. Saving another set (changeDriveScope)
+ * raises `config.drive_scope_revision`; the stream then lists the drive again,
+ * and the files that listing no longer shows are held for the owner, tagged
+ * with that revision, instead of deleted.
+ *
+ * Read-only: the adapter only ever sends GET requests, and the scope it asks
+ * for (drive.readonly) cannot change a file. Rate limits and server errors are
+ * waited out and retried by the connector client; past its cap the run stops
+ * partial and the next one resumes from the same cursor.
+ */
+import { extname } from "node:path";
+import type { ConnectorClient, ConnectorResponse } from "../client.ts";
+import { driveFileSlug, renderDriveFile } from "../render.ts";
+import { syncItemFromPage } from "../sync-item.ts";
+import { getItem, oversizeSkipMessage, priorSkip, readCursor, releaseScopeHolds, skipStillHolds, writeCursor } from "../sync-store.ts";
+import { shortHash, type ConnectorContext, type DriveFile } from "../model.ts";
+import { settledOn, type FailedSyncItem, type ItemBudget, type PageResult, type SyncAccount, type SyncAdapter, type SyncItem } from "../sync-engine.ts";
+import type { AdapterContext } from "../providers.ts";
+import type { Engine } from "../../engine/interface.ts";
+import { EXTRACT_FORMATS_REVISION, extractLimitsFromEnv, type ExtractFailureCode, type ExtractLimits, withFormatsRevision } from "../../file-extract.ts";
+import { extractFailureIsFinal, fileText } from "../../folder-files.ts";
+
+/** The account service this adapter syncs. */
+export const GOOGLE_DRIVE_SERVICE = "drive";
+export const DRIVE_STREAM = "gdrive";
+/** Every item id of this adapter starts with it; a relist reconciles by it. */
+export const DRIVE_ITEM_PREFIX = "gdrive:";
+
+const DAY_MS = 86_400_000;
+/**
+ * Files per page. Each one may be downloaded and extracted before the page
+ * is handed to the engine, so a page stays small enough to finish well
+ * inside the run lock.
+ */
+const PAGE_SIZE = 20;
+const RELIST_EVERY_MS = 7 * DAY_MS;
+const RECONCILE_CLOCK_MARGIN_MS = 5 * 60_000;
+const MAX_CURSOR_FIELD = 4096;
+export const MAX_SHARED_DRIVES = 200;
+const SHARED_DRIVE_ID_RE = /^[\w-]{1,200}$/;
+const SHARED_DRIVE_LIST_PAGE_SIZE = 100;
+const SHARED_DRIVE_LIST_PAGES = 10;
+const SHARED_DRIVE_LIST_MAX_BYTES = 4 * 1024 * 1024;
+/** How soon a relist is tried again after Google answered one incompletely. */
+const INCOMPLETE_RETRY_MS = DAY_MS;
+const FILE_FIELDS = "id,name,mimeType,createdTime,modifiedTime,size,md5Checksum,webViewLink,trashed,driveId,parents,capabilities/canDownload";
+export const MAX_EXCLUDED_FOLDERS = 200;
+/** Parent lookups one run may send; past it the run stops like a spent request allowance and the next one goes on. */
+const MAX_FOLDER_LOOKUPS = 1000;
+const FOLDER_MIME = "application/vnd.google-apps.folder";
+const FOLDER_LIST_PAGE_SIZE = 100;
+const FOLDER_LIST_PAGES = 10;
+const ALL_DRIVES = { supportsAllDrives: "true", includeItemsFromAllDrives: "true" } as const;
+
+const GOOGLE_APPS = "application/vnd.google-apps.";
+const XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+/** Google's own formats and what each is exported as, with the extension the extractor reads it by. */
+const EXPORTS: Readonly<Record<string, { mime: string; ext: string }>> = {
+  "application/vnd.google-apps.document": { mime: "text/plain", ext: ".txt" },
+  "application/vnd.google-apps.spreadsheet": { mime: XLSX, ext: ".xlsx" },
+  "application/vnd.google-apps.presentation": { mime: "text/plain", ext: ".txt" },
+};
+
+/** Uploaded files the extractor reads, with the extension a nameless one is read by. */
+const DOWNLOADS: Readonly<Record<string, string>> = {
+  "application/pdf": ".pdf",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+  [XLSX]: ".xlsx",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+  "application/vnd.oasis.opendocument.text": ".odt",
+  "application/vnd.oasis.opendocument.spreadsheet": ".ods",
+  "application/vnd.oasis.opendocument.presentation": ".odp",
+  "application/msword": ".doc",
+  "application/vnd.ms-excel": ".xls",
+  "application/vnd.ms-powerpoint": ".ppt",
+  "application/vnd.ms-outlook": ".msg",
+  "application/rtf": ".rtf",
+  "text/rtf": ".rtf",
+  "text/plain": ".txt",
+  "text/markdown": ".md",
+  "text/x-markdown": ".md",
+  "text/csv": ".csv",
+  "text/tab-separated-values": ".tsv",
+  "text/html": ".html",
+};
+
+const MEDIA_PREFIXES = ["image/", "video/", "audio/", "font/"];
+
+/** Fixed text per extraction failure: the extractor's own detail can quote the file. */
+const EXTRACT_MESSAGES: Readonly<Record<ExtractFailureCode, string>> = {
+  // Marked with the extractor's formats revision, so a skip under an older one is read again (skipStillHolds).
+  unsupported: withFormatsRevision("the file is not in a format the extractor reads"),
+  oversize: "the file is larger than the extraction cap",
+  encrypted: "the file is password-protected",
+  corrupt: "the file is damaged and could not be read",
+  timeout: "reading the file ran past the extraction time limit; it is tried again",
+  empty: "the file holds no text (a scanned PDF has no text layer)",
+};
+
+type Json = Record<string, unknown>;
+
+function isRecord(v: unknown): v is Json {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+
+function str(v: unknown): string | null {
+  return typeof v === "string" && v !== "" ? v : null;
+}
+
+/**
+ * The stream's cursor.
+ *
+ *   full  — listing every file; `token` is the change token taken before the
+ *           listing began, `pageToken` the listing's next page, `since`, on a
+ *           relist, when it began, for the reconcile at its end, and
+ *           `incomplete` whether Google left files out of any page so far;
+ *   delta — reading changes from `token`; `listedAt` is when the last full
+ *           listing finished, so the weekly relist knows when it is due.
+ */
+export interface DriveCursor {
+  v: 1;
+  mode: "full" | "delta";
+  token: string;
+  pageToken: string | null;
+  since: string | null;
+  listedAt: string | null;
+  incomplete: boolean;
+  /** On a delta cursor: the extractor formats revision the last full listing read under (1 when absent). */
+  formats?: number;
+  /** On a full listing: it reads again files skipped under an older formats revision (SyncAdapter.rereadListing). */
+  reread?: boolean;
+  /** The drive_scope_revision the stream reads under (0 when absent). */
+  scope?: number;
+  /** A scope change's revision whose relist has not completed yet: its reconcile holds what it did not list. */
+  retire?: number;
+}
+
+function cursorField(v: unknown): string | null | undefined {
+  if (v === null || v === undefined) return null;
+  return typeof v === "string" && v !== "" && v.length <= MAX_CURSOR_FIELD ? v : undefined;
+}
+
+/** The stored cursor; null for none, or for one this version cannot read. */
+export function parseDriveCursor(cursor: string | null): DriveCursor | null {
+  if (cursor === null || cursor === "") return null;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(cursor);
+  } catch {
+    return null;
+  }
+  if (!isRecord(raw) || raw.v !== 1 || (raw.mode !== "full" && raw.mode !== "delta")) return null;
+  const token = cursorField(raw.token);
+  const pageToken = cursorField(raw.pageToken);
+  const since = cursorField(raw.since);
+  const listedAt = cursorField(raw.listedAt);
+  if (token === undefined || token === null || pageToken === undefined || since === undefined || listedAt === undefined) return null;
+  if ((since !== null && Number.isNaN(Date.parse(since))) || (listedAt !== null && Number.isNaN(Date.parse(listedAt)))) return null;
+  if (raw.incomplete !== undefined && typeof raw.incomplete !== "boolean") return null;
+  if (raw.formats !== undefined && !(Number.isSafeInteger(raw.formats) && (raw.formats as number) > 0)) return null;
+  if (raw.reread !== undefined && typeof raw.reread !== "boolean") return null;
+  for (const k of ["scope", "retire"] as const) if (raw[k] !== undefined && !(Number.isSafeInteger(raw[k]) && (raw[k] as number) > 0)) return null;
+  return {
+    v: 1, mode: raw.mode, token, pageToken, since, listedAt, incomplete: raw.incomplete === true,
+    ...(raw.formats !== undefined ? { formats: raw.formats as number } : {}),
+    ...(raw.reread === true ? { reread: true } : {}),
+    ...scopeOf(raw as Partial<DriveCursor>),
+  };
+}
+
+/** A cursor's scope fields, to carry into the next one. */
+function scopeOf(st: Partial<DriveCursor>): Pick<DriveCursor, "scope" | "retire"> {
+  return { ...(st.scope ? { scope: st.scope } : {}), ...(st.retire ? { retire: st.retire } : {}) };
+}
+
+/** A delta cursor whose last full listing read under an older extractor: the next run lists the drive again. */
+function formatsStale(st: DriveCursor): boolean {
+  return st.mode === "delta" && (st.formats ?? 1) < EXTRACT_FORMATS_REVISION;
+}
+
+/** Whether a value has the shape of a shared drive id. */
+export function isSharedDriveId(v: unknown): v is string {
+  return typeof v === "string" && SHARED_DRIVE_ID_RE.test(v);
+}
+
+/** The shared drives to read: null for all of them. */
+export function sharedDriveAllowlist(account: SyncAccount): ReadonlySet<string> | null {
+  const raw = account.config?.["shared_drives"];
+  if (!Array.isArray(raw)) return null;
+  const ids = raw.filter(isSharedDriveId);
+  return new Set(ids.slice(0, MAX_SHARED_DRIVES));
+}
+
+/** The folder ids the account does not read. */
+export function driveExcludedFolders(account: Pick<SyncAccount, "config">): ReadonlySet<string> {
+  const raw = account.config?.["drive_excluded_folders"];
+  return new Set(Array.isArray(raw) ? raw.filter(isSharedDriveId).slice(0, MAX_EXCLUDED_FOLDERS) : []);
+}
+
+/** How many times the account's set of excluded folders changed. */
+export function driveScopeRevision(account: Pick<SyncAccount, "config">): number {
+  const raw = account.config?.["drive_scope_revision"];
+  return Number.isSafeInteger(raw) && (raw as number) > 0 ? raw as number : 0;
+}
+
+function parentIds(file: Json): string[] {
+  return Array.isArray(file.parents) ? file.parents.filter(isSharedDriveId) : [];
+}
+
+/**
+ * The cursor that starts a scope change of `revision` over a stored one: a
+ * relist from its change token whose reconcile holds, tagged with the
+ * revision, what it does not list. Null without a stored cursor: the first
+ * listing reads the new scope anyway and has nothing to take out.
+ */
+export function scopeRelistCursor(cursor: string | null, revision: number, now: number): string | null {
+  const st = parseDriveCursor(cursor);
+  if (st === null) return null;
+  const since = new Date(now - RECONCILE_CLOCK_MARGIN_MS).toISOString();
+  const next: DriveCursor = {
+    v: 1, mode: "full", token: st.token, pageToken: null, since, listedAt: null, incomplete: false,
+    ...(st.reread === true || formatsStale(st) ? { reread: true } : {}),
+    ...(revision > 0 ? { scope: revision, retire: revision } : {}),
+  };
+  return JSON.stringify(next);
+}
+
+/**
+ * Save the account's excluded folders as a scope change, in one transaction:
+ * the set and a raised drive_scope_revision go into its config, the earlier
+ * changes' holds read as live again (releaseScopeHolds), and a stored gdrive
+ * cursor becomes a relist (scopeRelistCursor), which holds again under the new
+ * revision what is still out of scope. A run in flight that
+ * writes its older cursor back is caught by the adapter, which starts the
+ * same relist whenever the cursor's revision is not the config's. Returns the
+ * new revision, or null for no such account.
+ */
+export async function changeDriveScope(engine: Engine, accountId: string, folders: readonly string[], now: Date): Promise<number | null> {
+  return engine.transaction(async (tx) => {
+    const r = await tx.query<{ rev: number | string }>(
+      `UPDATE connector_accounts
+          SET config = config || jsonb_build_object('drive_excluded_folders', $2::text::jsonb,
+                'drive_scope_revision', COALESCE((config->>'drive_scope_revision')::int, 0) + 1),
+              updated_at = NOW()
+        WHERE id = $1 RETURNING (config->>'drive_scope_revision')::int AS rev`,
+      [accountId, JSON.stringify(folders)],
+    );
+    if (r.rows.length === 0) return null;
+    const rev = Number(r.rows[0]!.rev);
+    await releaseScopeHolds(tx, accountId);
+    const relist = scopeRelistCursor(await readCursor(tx, accountId, DRIVE_STREAM), rev, now.getTime());
+    if (relist !== null) await writeCursor(tx, accountId, DRIVE_STREAM, relist, now);
+    return rev;
+  });
+}
+
+export interface DriveFolderEntry {
+  id: string;
+  name: string;
+}
+
+/**
+ * The folders directly under `parent` (a folder id, or "root" for My Drive),
+ * following `nextPageToken` for FOLDER_LIST_PAGES pages at most, sorted by
+ * name. `complete` is false when Google has more. GET only.
+ */
+export async function listDriveFolders(
+  client: ConnectorClient,
+  parent: string,
+): Promise<{ ok: true; folders: DriveFolderEntry[]; complete: boolean } | { ok: false; response: ConnectorResponse }> {
+  if (!isSharedDriveId(parent)) throw new Error("listDriveFolders: invalid parent id");
+  const folders: DriveFolderEntry[] = [];
+  const seen = new Set<string>();
+  let pageToken: string | null = null;
+  for (let page = 0; page < FOLDER_LIST_PAGES; page++) {
+    const q = new URLSearchParams({
+      q: `'${parent}' in parents and mimeType = '${FOLDER_MIME}' and trashed = false`,
+      corpora: "allDrives", ...ALL_DRIVES, pageSize: String(FOLDER_LIST_PAGE_SIZE), fields: "nextPageToken,files(id,name)",
+    });
+    if (pageToken !== null) q.set("pageToken", pageToken);
+    const res = await client.get(`/drive/v3/files?${q.toString()}`, { maxBytes: SHARED_DRIVE_LIST_MAX_BYTES });
+    if (res.class !== "ok") return { ok: false, response: res };
+    if (!isRecord(res.body) || !Array.isArray(res.body.files) || !pageTokenField(res.body.nextPageToken)) {
+      return { ok: false, response: { ...res, class: "challenge", body: null, error: "unexpected folder list response" } };
+    }
+    pageToken = str(res.body.nextPageToken);
+    for (const f of res.body.files as unknown[]) {
+      if (!isRecord(f) || !isSharedDriveId(f.id) || seen.has(f.id)) continue;
+      seen.add(f.id);
+      folders.push({ id: f.id, name: (str(f.name) ?? f.id).slice(0, 200) });
+    }
+    if (pageToken === null) break;
+  }
+  return { ok: true, folders: folders.sort((a, b) => a.name.localeCompare(b.name)), complete: pageToken === null };
+}
+
+export interface SharedDriveEntry {
+  id: string;
+  name: string;
+}
+
+/**
+ * The shared drives the account is a member of (`drives.list` with its own
+ * access), following `nextPageToken` up to MAX_SHARED_DRIVES of them. Entries
+ * without a usable id are left out. `complete` is false when Google has more
+ * than the list holds, so a caller never takes a drive missing from it for
+ * one the account cannot read. GET only.
+ */
+export async function listSharedDrives(
+  client: ConnectorClient,
+): Promise<{ ok: true; drives: SharedDriveEntry[]; complete: boolean } | { ok: false; response: ConnectorResponse }> {
+  const drives: SharedDriveEntry[] = [];
+  const seen = new Set<string>();
+  let pageToken: string | null = null;
+  let complete = true;
+  for (let page = 0; page < SHARED_DRIVE_LIST_PAGES; page++) {
+    const q = new URLSearchParams({ pageSize: String(SHARED_DRIVE_LIST_PAGE_SIZE), fields: "nextPageToken,drives(id,name)" });
+    if (pageToken !== null) q.set("pageToken", pageToken);
+    const res = await client.get(`/drive/v3/drives?${q.toString()}`, { maxBytes: SHARED_DRIVE_LIST_MAX_BYTES });
+    if (res.class !== "ok") return { ok: false, response: res };
+    if (!isRecord(res.body) || !Array.isArray(res.body.drives) || !pageTokenField(res.body.nextPageToken)) {
+      return { ok: false, response: { ...res, class: "challenge", body: null, error: "unexpected shared drive list response" } };
+    }
+    pageToken = str(res.body.nextPageToken);
+    for (const d of res.body.drives as unknown[]) {
+      if (!isRecord(d) || !isSharedDriveId(d.id) || seen.has(d.id)) continue;
+      if (drives.length >= MAX_SHARED_DRIVES) {
+        complete = false;
+        break;
+      }
+      seen.add(d.id);
+      drives.push({ id: d.id, name: (str(d.name) ?? d.id).slice(0, 200) });
+    }
+    if (pageToken === null || !complete) break;
+  }
+  // Stopped at the cap or the page limit with pages left: Google has more.
+  if (pageToken !== null) complete = false;
+  return { ok: true, drives: drives.sort((a, b) => a.name.localeCompare(b.name)), complete };
+}
+
+/** How a file of this type is read: exported, downloaded, refused with a reason, or left out. */
+type ReadPlan =
+  | { how: "export"; mime: string; ext: string }
+  | { how: "download"; ext: string }
+  | { how: "refuse" }
+  | { how: "skip" };
+
+export function drivePlan(mimeType: string): ReadPlan {
+  const exported = EXPORTS[mimeType];
+  if (exported) return { how: "export", ...exported };
+  if (mimeType.startsWith(GOOGLE_APPS)) return { how: "skip" };
+  if (MEDIA_PREFIXES.some(p => mimeType.startsWith(p))) return { how: "skip" };
+  const ext = DOWNLOADS[mimeType];
+  if (ext !== undefined) return { how: "download", ext };
+  if (mimeType.startsWith("text/")) return { how: "download", ext: ".txt" };
+  return { how: "refuse" };
+}
+
+function invalid(res: ConnectorResponse, what: string): PageResult {
+  return { ok: false, response: { ...res, class: "challenge", body: null, error: `unexpected ${what} response` } };
+}
+
+/**
+ * Google's answer that the page token sent is not one it takes: an `errors`
+ * entry located at the `pageToken` parameter, or, with one of `bareStatuses`,
+ * errors none of which names a location (what Google answers, as a bare
+ * `badRequest`, for a token issued under a grant that has since lapsed).
+ * Callers read it only for a request that sent a token, and start over once.
+ * Nothing else (a missing file, a revoked scope, an API that is off) is read as
+ * a token to start over from.
+ */
+export function invalidPageToken(res: ConnectorResponse, bareStatuses: readonly number[] = [400, 410]): boolean {
+  if (res.status !== 400 && res.status !== 404 && res.status !== 410) return false;
+  const body = res.errorBody;
+  if (!isRecord(body) || !isRecord(body.error) || !Array.isArray(body.error.errors)) return false;
+  const errors = body.error.errors.filter(isRecord);
+  if (errors.some(e => e.location === "pageToken")) return true;
+  if (!bareStatuses.includes(res.status) || errors.length === 0) return false;
+  return errors.every(e => e.location === undefined);
+}
+
+/** A page token field: absent, or a non-empty string. */
+function pageTokenField(v: unknown): boolean {
+  return v === undefined || v === null || (typeof v === "string" && v !== "");
+}
+
+/** The reason Google gives in an error body (`errors[0].reason`), when it gives one. */
+function errorReason(body: unknown): string | null {
+  if (!isRecord(body) || !isRecord(body.error) || !Array.isArray(body.error.errors)) return null;
+  const first: unknown = body.error.errors[0];
+  return isRecord(first) ? str(first.reason) : null;
+}
+
+/**
+ * Extraction failures the same bytes always repeat: the file is skipped with
+ * its reason until it changes. A timeout or a damaged file (which also stands
+ * for a crashed or unavailable extractor) stays a failure and is retried.
+ */
+const PERMANENT_EXTRACT: ReadonlySet<ExtractFailureCode> = new Set(["unsupported", "oversize", "encrypted", "empty"]);
+
+type FileOutcome = SyncItem | { deleted: string } | { response: ConnectorResponse } | null;
+
+class Adapter implements SyncAdapter {
+  private readonly ctx: ConnectorContext;
+  private readonly allowlist: ReadonlySet<string> | null;
+  private readonly limits: ExtractLimits;
+  private readonly excludedFolders: ReadonlySet<string>;
+  private readonly scopeRevision: number;
+  /** Each folder's parents, as listed or looked up this run. */
+  private readonly folderParents = new Map<string, readonly string[]>();
+  /** Whether every chain of a folder's parents reaches an excluded folder, as worked out this run. */
+  private readonly folderExcluded = new Map<string, boolean>();
+  private folderLookups = 0;
+
+  constructor(
+    private readonly account: SyncAccount,
+    private readonly now: () => number,
+    env: NodeJS.ProcessEnv,
+    private readonly engine: Engine | null,
+  ) {
+    this.ctx = { service: "google_drive", accountLabel: account.accountLabel ?? "" };
+    this.allowlist = sharedDriveAllowlist(account);
+    this.limits = extractLimitsFromEnv(env);
+    this.excludedFolders = driveExcludedFolders(account);
+    this.scopeRevision = driveScopeRevision(account);
+  }
+
+  streams(): string[] {
+    return (this.account.services ?? []).includes(GOOGLE_DRIVE_SERVICE) ? [DRIVE_STREAM] : [];
+  }
+
+  private pageSize(budget: ItemBudget | undefined): string {
+    return String(Math.max(1, Math.min(PAGE_SIZE, budget?.perRun ?? PAGE_SIZE)));
+  }
+
+  /** The first listing of the drive: a full listing with no relist start. */
+  firstListing(cursor: string): boolean {
+    const st = parseDriveCursor(cursor);
+    return st !== null && st.mode === "full" && st.since === null;
+  }
+
+  /** A listing of the drive again because the extractor reads more formats than when it was last listed. */
+  rereadListing(cursor: string): boolean {
+    const st = parseDriveCursor(cursor);
+    return st !== null && (st.reread === true || formatsStale(st));
+  }
+
+  private relistDue(st: DriveCursor): boolean {
+    return st.mode === "delta" && st.listedAt !== null && this.now() - Date.parse(st.listedAt) >= RELIST_EVERY_MS;
+  }
+
+  /** A full listing that ends on `token`; a relist (with `since`) deletes what it did not touch. */
+  private listing(token: string, relist: boolean): DriveCursor {
+    // Set early, so a touch stamped after a small clock step back still reads as seen.
+    const since = relist ? new Date(this.now() - RECONCILE_CLOCK_MARGIN_MS).toISOString() : null;
+    return { v: 1, mode: "full", token, pageToken: null, since, listedAt: null, incomplete: false };
+  }
+
+  private async startToken(client: ConnectorClient): Promise<string | ConnectorResponse> {
+    const res = await client.get(`/drive/v3/changes/startPageToken?${new URLSearchParams(ALL_DRIVES).toString()}`);
+    if (res.class !== "ok") return res;
+    const token = isRecord(res.body) ? str(res.body.startPageToken) : null;
+    if (token === null || token.length > MAX_CURSOR_FIELD) return { ...res, class: "challenge", body: null, error: "unexpected startPageToken response" };
+    return token;
+  }
+
+  async page({ client, stream, cursor, budget }: Parameters<SyncAdapter["page"]>[0]): Promise<PageResult> {
+    if (stream !== DRIVE_STREAM) throw new Error(`google drive adapter has no stream ${stream}`);
+    let st = parseDriveCursor(cursor);
+    if (st === null) {
+      const token = await this.startToken(client);
+      if (typeof token !== "string") return { ok: false, response: token };
+      st = { ...this.listing(token, false), ...(this.scopeRevision > 0 ? { scope: this.scopeRevision } : {}) };
+    } else if ((st.scope ?? 0) !== this.scopeRevision) {
+      st = parseDriveCursor(scopeRelistCursor(JSON.stringify(st), this.scopeRevision, this.now()))!;
+    } else if (formatsStale(st)) {
+      // Files skipped as unreadable may read now: the drive is listed again, paced like a backfill.
+      st = { ...this.listing(st.token, true), reread: true, ...scopeOf(st) };
+    } else if (this.relistDue(st)) {
+      st = { ...this.listing(st.token, true), ...scopeOf(st) };
+    }
+    if (st.mode === "full") return this.listPage(client, st, budget);
+    return this.changesPage(client, st, budget);
+  }
+
+  private listPath(st: DriveCursor, budget: ItemBudget | undefined): string {
+    const q = new URLSearchParams({
+      q: "trashed = false",
+      corpora: this.allowlist !== null && this.allowlist.size === 0 ? "user" : "allDrives",
+      ...ALL_DRIVES,
+      pageSize: this.pageSize(budget),
+      fields: `nextPageToken,incompleteSearch,files(${FILE_FIELDS})`,
+    });
+    if (st.pageToken !== null) q.set("pageToken", st.pageToken);
+    return `/drive/v3/files?${q.toString()}`;
+  }
+
+  private async listPage(client: ConnectorClient, start: DriveCursor, budget: ItemBudget | undefined): Promise<PageResult> {
+    let st = start;
+    let res = await client.get(this.listPath(st, budget));
+    if (st.pageToken !== null && invalidPageToken(res, [400, 404, 410])) {
+      // A listing page token Google no longer takes: the listing starts over.
+      st = { ...st, pageToken: null, incomplete: false };
+      res = await client.get(this.listPath(st, budget));
+    }
+    if (res.class !== "ok") return { ok: false, response: res };
+    // A page without its files, or with a page token that is not one, is no listing: read as empty or last it
+    // would end a relist and retire every file it never showed.
+    if (!isRecord(res.body) || !Array.isArray(res.body.files) || !pageTokenField(res.body.nextPageToken)) return invalid(res, "files");
+    const items: SyncItem[] = [];
+    let undescribed = false;
+    for (const file of res.body.files as unknown[]) {
+      // An entry without its id or type cannot be told apart from a file: the listing retires nothing.
+      if (!isRecord(file) || str(file.id) === null || str(file.mimeType) === null) undescribed = true;
+      if (!isRecord(file)) continue;
+      this.noteFolder(file);
+      // A file outside the selected shared drives or in excluded folders is simply not listed; a relist reconciles it away.
+      if (!this.driveAllowed(file)) continue;
+      const excluded = await this.outOfScope(client, file);
+      if (excluded === true) continue;
+      if (excluded !== false) return { ok: false, response: excluded };
+      const out = await this.fileItem(client, file);
+      if (out === null || "deleted" in out) continue;
+      if ("response" in out) return { ok: false, response: out.response };
+      items.push(out);
+    }
+    const incomplete = st.incomplete || res.body.incompleteSearch === true || undescribed;
+    const next = str(res.body.nextPageToken);
+    if (next !== null) {
+      if (next.length > MAX_CURSOR_FIELD) return invalid(res, "files (page token too long)");
+      return { ok: true, items, deletions: [], checkpoint: JSON.stringify({ ...st, pageToken: next, incomplete }), done: false };
+    }
+    if (incomplete) {
+      console.warn(`[connectors] google drive account ${this.account.id}: Google returned an incomplete listing (or entries without their type); nothing was deleted for files it left out, and the drive is listed again in a day`);
+    }
+    // An incomplete listing counts as listed long enough ago that the next relist comes a day later.
+    const listedAt = new Date(this.now() - (incomplete ? RELIST_EVERY_MS - INCOMPLETE_RETRY_MS : 0)).toISOString();
+    const rest: DriveCursor = {
+      v: 1, mode: "delta", token: st.token, pageToken: null, since: null, listedAt, incomplete: false, formats: EXTRACT_FORMATS_REVISION,
+      // A scope change whose listing came back incomplete is retired by the next relist.
+      ...scopeOf({ scope: st.scope, ...(incomplete ? { retire: st.retire } : {}) }),
+    };
+    // Files an incomplete listing left out are unknown, not gone.
+    const reconcile = st.since !== null && !incomplete
+      ? { prefix: DRIVE_ITEM_PREFIX, unseenSince: st.since, ...(st.retire ? { scopeRevision: st.retire } : {}) }
+      : null;
+    return { ok: true, items, deletions: [], checkpoint: JSON.stringify(rest), done: true, ...(reconcile ? { reconcile } : {}) };
+  }
+
+  private changesPath(token: string, budget: ItemBudget | undefined): string {
+    const q = new URLSearchParams({
+      pageToken: token,
+      ...ALL_DRIVES,
+      includeRemoved: "true",
+      spaces: "drive",
+      pageSize: this.pageSize(budget),
+      fields: `nextPageToken,newStartPageToken,changes(changeType,removed,fileId,file(${FILE_FIELDS}))`,
+    });
+    return `/drive/v3/changes?${q.toString()}`;
+  }
+
+  private async changesPage(client: ConnectorClient, st: DriveCursor, budget: ItemBudget | undefined): Promise<PageResult> {
+    const res = await client.get(this.changesPath(st.token, budget));
+    if (invalidPageToken(res)) {
+      // Google no longer takes the stored token: changes since it are lost, so
+      // the whole drive is listed again and what it lacks is deleted.
+      const token = await this.startToken(client);
+      if (typeof token !== "string") return { ok: false, response: token };
+      return this.listPage(client, { ...this.listing(token, true), ...scopeOf(st) }, budget);
+    }
+    if (res.class !== "ok") return { ok: false, response: res };
+    if (!isRecord(res.body) || !Array.isArray(res.body.changes) || !pageTokenField(res.body.nextPageToken) || !pageTokenField(res.body.newStartPageToken)) {
+      return invalid(res, "changes");
+    }
+    const items: SyncItem[] = [];
+    const deletions = new Set<string>();
+    // Out of scope now: held for the owner's confirm of the current scope change, as its relist holds them.
+    const scoped = new Set<string>();
+    for (const change of (res.body.changes as unknown[]).filter(isRecord)) {
+      // A shared drive's own changes (renamed, removed) are not about a file: ignored, whatever else they carry.
+      if (change.changeType !== undefined && change.changeType !== "file") continue;
+      const fileId = str(change.fileId) ?? (isRecord(change.file) ? str(change.file.id) : null);
+      if (fileId === null) continue;
+      const key = `${DRIVE_ITEM_PREFIX}${fileId}`;
+      // Only Google saying the file is gone deletes it; a trashed file is handled by fileItem.
+      if (change.removed === true) {
+        deletions.add(key);
+        continue;
+      }
+      // A file change that came without its file is read with files.get rather than taken for a deletion.
+      const read = isRecord(change.file) ? { file: change.file } : await this.fileById(client, fileId, key);
+      if ("response" in read) return { ok: false, response: read.response };
+      if ("item" in read) {
+        items.push(read.item);
+        continue;
+      }
+      const file = read.file;
+      this.noteFolder(file);
+      // A file moved out of the selected shared drives, or into excluded folders, leaves the brain too.
+      if (!this.driveAllowed(file)) {
+        deletions.add(key);
+        continue;
+      }
+      const excluded = await this.outOfScope(client, file);
+      if (excluded !== false) {
+        if (excluded !== true) return { ok: false, response: excluded };
+        (this.scopeRevision > 0 ? scoped : deletions).add(key);
+        continue;
+      }
+      const out = await this.fileItem(client, file);
+      if (out === null) continue;
+      if ("deleted" in out) deletions.add(out.deleted);
+      else if ("response" in out) return { ok: false, response: out.response };
+      else items.push(out);
+    }
+    const next = str(res.body.nextPageToken);
+    const fresh = str(res.body.newStartPageToken);
+    const token = next ?? fresh;
+    // Without either the next run could only read this page again.
+    if (token === null || token.length > MAX_CURSOR_FIELD) return invalid(res, "changes (no usable page token)");
+    const rest: DriveCursor = { ...st, token, pageToken: null, since: null };
+    return {
+      ok: true, items, deletions: [...deletions], checkpoint: JSON.stringify(rest), done: next === null,
+      ...(scoped.size > 0 ? { scopeDeletions: { ids: [...scoped], revision: this.scopeRevision } } : {}),
+    };
+  }
+
+  /**
+   * A file's metadata from files.get, for a change that came without it. A
+   * 404 fails the item without a hold, so the page stays and the cursor waits
+   * for the next run; any other error stops the page.
+   */
+  private async fileById(client: ConnectorClient, fileId: string, key: string): Promise<{ file: Json } | { item: FailedSyncItem } | { response: ConnectorResponse }> {
+    const q = new URLSearchParams({ fields: FILE_FIELDS, supportsAllDrives: "true" });
+    const res = await client.get(`/drive/v3/files/${encodeURIComponent(fileId)}?${q.toString()}`);
+    if (res.status === 404) {
+      const message = "a change named the file but Google could not return it; it is tried again";
+      return { item: { externalId: key, version: null, failure: { code: "change_without_file", message, holdNow: false } } };
+    }
+    if (res.class !== "ok") return { response: res };
+    if (!isRecord(res.body) || str(res.body.id) !== fileId) return { response: { ...res, class: "challenge", body: null, error: "unexpected file response" } };
+    return { file: res.body };
+  }
+
+  private driveAllowed(file: Json): boolean {
+    const driveId = str(file.driveId);
+    return driveId === null || this.allowlist === null || this.allowlist.has(driveId);
+  }
+
+  /** A folder Google just described: its parents are known for the run without a lookup. */
+  private noteFolder(file: Json): void {
+    const id = str(file.id);
+    if (id === null || file.mimeType !== FOLDER_MIME || this.excludedFolders.size === 0) return;
+    const parents = parentIds(file);
+    const known = this.folderParents.get(id);
+    if (known !== undefined && known.join("/") === parents.join("/")) return;
+    this.folderParents.set(id, parents);
+    // A folder that moved changes what lies under it.
+    if (known !== undefined) this.folderExcluded.clear();
+  }
+
+  /** Whether the file is in excluded folders only, or the response that stops the page. */
+  private async outOfScope(client: ConnectorClient, file: Json): Promise<boolean | ConnectorResponse> {
+    if (this.excludedFolders.size === 0) return false;
+    return this.allExcluded(client, parentIds(file), []);
+  }
+
+  /** True when there are parents and each of their chains reaches an excluded folder. */
+  private async allExcluded(client: ConnectorClient, parents: readonly string[], path: readonly string[]): Promise<boolean | ConnectorResponse> {
+    if (parents.length === 0) return false;
+    for (const id of parents) {
+      const r = await this.folderOut(client, id, path);
+      if (r !== true) return r;
+    }
+    return true;
+  }
+
+  private async folderOut(client: ConnectorClient, id: string, path: readonly string[]): Promise<boolean | ConnectorResponse> {
+    if (this.excludedFolders.has(id)) return true;
+    const known = this.folderExcluded.get(id);
+    if (known !== undefined) return known;
+    // A cycle never reaches an excluded folder.
+    if (path.includes(id)) return false;
+    const parents = await this.parentsOf(client, id);
+    if (!Array.isArray(parents)) return parents as ConnectorResponse;
+    const out = await this.allExcluded(client, parents, [...path, id]);
+    if (typeof out === "boolean") this.folderExcluded.set(id, out);
+    return out;
+  }
+
+  /** A folder's parents; none when Google does not return them, so the file stays (fail open). */
+  private async parentsOf(client: ConnectorClient, id: string): Promise<readonly string[] | ConnectorResponse> {
+    const known = this.folderParents.get(id);
+    if (known !== undefined) return known;
+    if (this.folderLookups >= MAX_FOLDER_LOOKUPS) {
+      return { class: "rate_limited", status: 0, body: null, next: null, error: "this run's folder lookups are spent; the next run goes on", allowanceSpent: true };
+    }
+    this.folderLookups++;
+    const res = await client.get(`/drive/v3/files/${encodeURIComponent(id)}?${new URLSearchParams({ fields: "id,parents", supportsAllDrives: "true" }).toString()}`);
+    if (res.allowanceSpent === true) return res;
+    const parents = res.class === "ok" && isRecord(res.body) && str(res.body.id) === id ? parentIds(res.body) : [];
+    if (res.class !== "ok") console.warn(`[connectors] google drive account ${this.account.id}: a folder's parents could not be read (${res.error ?? res.status}); its files are kept`);
+    this.folderParents.set(id, parents);
+    return parents;
+  }
+
+  /**
+   * A file this adapter leaves out (folders, shortcuts, other Google types,
+   * media). Nothing is recorded for it, unless it once had a page: then it is
+   * held with a reason, which keeps that page out of a relist's reconcile.
+   * The page stays as it was: the file still exists, and only its removal or
+   * trashing retires it.
+   */
+  private async noLongerRead(externalId: string, version: string): Promise<SyncItem | null> {
+    if (this.engine === null) return null;
+    const row = await getItem(this.engine, this.account.id, externalId);
+    if (row === null || row.page_slug === null) return null;
+    return { externalId, version, failure: { code: "not_read", message: "the file is now a type Memrain does not read; its earlier page is kept", holdNow: true } };
+  }
+
+  /**
+   * One file as an item: rendered, sent as unchanged, refused with its
+   * reason, deleted (trashed), left out (null), or the response that stops
+   * the page. A failed download never deletes.
+   */
+  private async fileItem(client: ConnectorClient, file: Json): Promise<FileOutcome> {
+    const id = str(file.id);
+    const mimeType = str(file.mimeType);
+    const modifiedTime = str(file.modifiedTime);
+    if (id === null) return null;
+    const externalId = `${DRIVE_ITEM_PREFIX}${id}`;
+    // A file Google did not describe blocks the page instead of going unseen.
+    if (mimeType === null) {
+      return { externalId, version: null, failure: { code: "unknown_entry", message: "Google returned the file without its type; it is read again", holdNow: false } };
+    }
+    if (file.trashed === true) return { deleted: externalId };
+    const plan = drivePlan(mimeType);
+    if (plan.how === "skip") return this.noLongerRead(externalId, shortHash([modifiedTime ?? "", str(file.name) ?? "", mimeType].join("|")));
+    const name = str(file.name) ?? "";
+    // Content and what the page shows of it; a sharing change alone does not re-read the file.
+    const version = shortHash([modifiedTime ?? "", str(file.md5Checksum) ?? "", str(file.size) ?? "", name, mimeType, str(file.driveId) ?? "", str(file.webViewLink) ?? ""].join("|"));
+    const fail = (code: string, message: string, holdNow = true): SyncItem => ({ externalId, version, failure: { code, message, holdNow } });
+    // What cannot be read until the file itself changes is skipped with its reason, never held or retried; one that
+    // had a page is held by the engine instead, which keeps the page (SkippedSyncItem).
+    const skip = (code: string, message: string): SyncItem => ({ externalId, version, skipped: { code, message } });
+    if (plan.how === "refuse") return skip("unsupported_type", "files of this type are not read");
+    if (modifiedTime === null || Number.isNaN(Date.parse(modifiedTime))) return fail("invalid_file", "the file has no valid modified time");
+
+    const slug = driveFileSlug(this.ctx, externalId);
+    if (this.engine !== null) {
+      const row = await getItem(this.engine, this.account.id, externalId);
+      if (row !== null && row.external_version === version && settledOn(row, slug)) return { externalId, version, slug, unchanged: true };
+    }
+    if (isRecord(file.capabilities) && file.capabilities.canDownload === false) {
+      return skip("download_refused", "the file's owner does not allow it to be downloaded");
+    }
+    const size = Number(str(file.size) ?? "0");
+    if (Number.isFinite(size) && size > this.limits.maxBytes) return skip("oversize", oversizeSkipMessage(this.limits.maxBytes));
+    // Skipped at this very version for a reason that still holds: skipped again, not downloaded again.
+    if (this.engine !== null) {
+      const prior = await priorSkip(this.engine, this.account.id, externalId, version);
+      if (prior !== null && skipStillHolds(prior, this.limits.maxBytes)) return skip(prior.code, prior.message);
+    }
+
+    const path = plan.how === "export"
+      ? `/drive/v3/files/${encodeURIComponent(id)}/export?${new URLSearchParams({ mimeType: plan.mime }).toString()}`
+      : `/drive/v3/files/${encodeURIComponent(id)}?${new URLSearchParams({ alt: "media", supportsAllDrives: "true" }).toString()}`;
+    const res = await client.get(path, { binary: true, maxBytes: this.limits.maxBytes });
+    // The listing or the change feed has the file, so one failed read is not a deletion: it fails
+    // without a hold and is read again, and the cursor waits for it.
+    if (res.status === 404) return fail("not_found", "Google could not find the file to read (HTTP 404); it is tried again", false);
+    // Only a successful download past the cap is an oversized file; a capped error body (a large rate-limit or
+    // server-error page) says nothing about the file and fails the page like any other error response.
+    if (res.tooLarge === true && res.status >= 200 && res.status < 300) return skip("oversize", oversizeSkipMessage(this.limits.maxBytes));
+    if (res.tooLarge === true) return { response: res };
+    if (res.class === "forbidden") {
+      const reason = errorReason(res.errorBody);
+      if (reason === "exportSizeLimitExceeded") return skip("export_too_large", "Google refused to export the document: it is too large to export");
+      if (reason === "cannotDownloadFile" || reason === "cannotExportFile") return skip("download_refused", "the file's owner does not allow it to be downloaded");
+      return fail("forbidden", `Google refused to read the file (${res.error ?? "forbidden"})`);
+    }
+    if (res.class !== "ok") return { response: res };
+    if (!(res.body instanceof Uint8Array)) return { response: { ...res, class: "challenge", body: null, error: "unexpected file download response" } };
+
+    const filename = extname(name) === "" || plan.how === "export" ? `${name || "file"}${plan.ext}` : name;
+    const text = await fileText(res.body, filename, this.limits);
+    if (!text.ok && PERMANENT_EXTRACT.has(text.code)) return skip(`extract_${text.code}`, EXTRACT_MESSAGES[text.code]);
+    if (!text.ok) return fail(`extract_${text.code}`, EXTRACT_MESSAGES[text.code], extractFailureIsFinal(text.code));
+    const driveFile: DriveFile = {
+      id: externalId,
+      name,
+      mimeType,
+      createdTime: str(file.createdTime),
+      modifiedTime,
+      webViewLink: str(file.webViewLink),
+      driveId: str(file.driveId),
+      format: plan.how === "export" && plan.mime === "text/plain" ? "export" : text.format,
+      text: text.text,
+      truncated: text.truncated === true,
+    };
+    try {
+      return syncItemFromPage(renderDriveFile(this.ctx, driveFile), version);
+    } catch (e) {
+      // The message can quote file text; only the error's kind is kept.
+      return fail("render_failed", `the file could not be rendered (${e instanceof Error ? e.name : "error"})`, false);
+    }
+  }
+}
+
+export function googleDriveAdapter(account: SyncAccount, opts: Partial<AdapterContext> = {}): SyncAdapter {
+  return new Adapter(account, opts.now ?? Date.now, opts.env ?? process.env, opts.engine ?? null);
+}

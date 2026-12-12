@@ -4,7 +4,7 @@
  * In quarantine mode a gated row is not inserted: it lands here as the row its
  * writer would have inserted, so it is invisible to every reader of
  * entity_facts, synth_takes and timeline_events without any filter. The owner
- * decides through the local CLI (`memrain write-gate rows|release|drop`):
+ * decides through the local CLI or the admin Approvals page:
  *
  *   release  the row is inserted as written (same principal and source, so
  *            readers frame it exactly as they would have) and carries a flag
@@ -14,7 +14,6 @@
  * A hold keeps the row's text, like the row would have; its receipt names
  * families and a hash only.
  */
-import { OperationError } from "./operation-error.ts";
 import { createHash } from "node:crypto";
 import type { Engine } from "./engine/interface.ts";
 import { logIngest } from "./ingest-log.ts";
@@ -284,18 +283,58 @@ function writerPath(hold: RowHold): WriterPath | null {
   return null;
 }
 
-async function publishReleased(_storage: Storage, _hold: RowHold, path: WriterPath): Promise<string | null> {
-  // A released fence take is stored by the takes writer the next time it
-  // syncs the page, which finds the content released; nothing here writes
-  // synth_takes.
-  if (path === "fence_take") return null;
-  // A held fact needs the facts writer to store it, and this build has none:
-  // the hold goes back to held, so its row is neither lost nor half-released.
-  throw new OperationError(
-    "unsupported",
-    "this held row is a fact, and this build does not store facts",
-    "Drop it with memrain write-gate drop <id>, or release it on a build that stores facts.",
-  );
+async function publishReleased(storage: Storage, hold: RowHold, path: WriterPath): Promise<string | null> {
+  const engine = storage.engine();
+  const p = hold.payload;
+  const rowNum = typeof p["row_num"] === "number" ? p["row_num"] : null;
+  if (path === "fence_take" && rowNum !== null) {
+    const { getPage, lockPageSlugs } = await import("./pages.ts");
+    const { syncTakesFromFence } = await import("./synthesis/takes-canon.ts");
+    const page = await getPage(storage, p["source_ref"] as string);
+    if (!page) return null;
+    // Under the page's lock, and only while the page is still the one read: a
+    // page edit that commits meanwhile ran its own sync, which found the
+    // content released.
+    const current = await engine.transaction(async (tx) => {
+      await lockPageSlugs(tx, page.slug);
+      // scope: upstream the page slug comes from the released hold's own payload
+      const now = await tx.query<{ content_hash: string }>(`SELECT content_hash FROM pages WHERE slug = $1 AND deleted_at IS NULL`, [page.slug]);
+      if (now.rows[0]?.content_hash !== page.content_hash) return false;
+      await syncTakesFromFence(tx, page.slug, page.markdown_body, { changedRowNums: [rowNum], deactivateMissing: false });
+      return true;
+    });
+    if (!current) return null;
+    // scope: upstream the take key comes from the released hold's own payload
+    const r = await engine.query<{ take_key: string }>(
+      `SELECT take_key FROM synth_takes WHERE take_key = $1 AND claim_text = $2`, [p["take_key"], p["claim_text"]]);
+    return r.rows[0]?.take_key ?? null;
+  }
+  if (path === "fence_fact" && rowNum !== null) {
+    const { getPage } = await import("./pages.ts");
+    const { reconcileFactsForPage } = await import("./facts-reconcile.ts");
+    const slug = p["source_markdown_slug"] as string;
+    const page = await getPage(storage, slug);
+    if (!page) return null;
+    await reconcileFactsForPage(storage, slug, page.content_hash, str(p["source_id"]) ?? undefined);
+    // scope: upstream the page and row number come from the released hold's own payload
+    const r = await engine.query<{ id: number }>(
+      `SELECT id FROM entity_facts WHERE source_markdown_slug = $1 AND row_num = $2 AND fact = $3 AND forgotten_at IS NULL
+        ORDER BY id DESC LIMIT 1`, [slug, rowNum, p["fact"]]);
+    const id = r.rows[0]?.id;
+    return id === undefined ? null : String(id);
+  }
+  const { mergeOntologyFact } = await import("./ontology-facts.ts");
+  const merged = await mergeOntologyFact(storage, {
+    entitySlug: p["entity_slug"] as string, dimension: p["dimension"] as string, value: p["value"] as string,
+    sourceId: str(p["source_id"]) ?? "default", principal: str(p["written_by_principal"]),
+    ...(typeof p["confidence"] === "number" ? { confidence: p["confidence"] } : {}),
+    ...(str(p["source_slug"]) ? { source_slug: p["source_slug"] as string } : {}),
+    ...(str(p["valid_from"]) ? { validFrom: p["valid_from"] as string } : {}),
+    ...(str(p["valid_until"]) ? { validTo: p["valid_until"] as string } : {}),
+    ...(p["visibility"] === "world" || p["visibility"] === "private" ? { visibility: p["visibility"] } : {}),
+    ...(p["dim_status"] === "active" || p["dim_status"] === "quarantined" ? { status: p["dim_status"] } : {}),
+  });
+  return merged.factId === null ? null : String(merged.factId);
 }
 
 /** The gated text of a held row, read back from its payload for the release's flag receipt. */

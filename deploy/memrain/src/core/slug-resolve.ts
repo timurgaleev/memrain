@@ -18,6 +18,7 @@
  *
  * Soft-deleted pages (`deleted_at IS NOT NULL`) are never candidates.
  */
+import { andFolderPage } from "./folder-access.ts";
 import type { Storage } from "./storage.ts";
 import { andSourceScope } from "./source-scope.ts";
 import { normalizeAlias } from "./page-aliases.ts";
@@ -69,7 +70,7 @@ export async function slugReferenceCounts(
   const rows = await storage.engine().query<{ slug: string; n: number }>(
     `SELECT l.target_slug AS slug, count(DISTINCT l.source_slug)::int AS n FROM links l
       JOIN pages p ON p.slug = l.source_slug AND p.source_id = l.source_id AND p.deleted_at IS NULL
-      WHERE l.target_slug = ANY($1::text[])${scope}${diary} AND ${liveEdgeSql("l")}
+      WHERE l.target_slug = ANY($1::text[])${scope}${diary}${andFolderPage("p.slug")} AND ${liveEdgeSql("l")}
       GROUP BY l.target_slug`, params,
   );
   return new Map(rows.rows.map(r => [r.slug, Number(r.n)]));
@@ -112,7 +113,7 @@ export async function resolveSlugs(
     const email = opts.matchEmail === false ? "" : ` OR lower(btrim(p.compiled_truth->>'email')) = lower($1)
       OR lower(btrim(p.compiled_truth#>>'{identity,email}')) = lower($1)`;
     const rows = await db.query<{ slug: string; title: string | null }>(
-      `SELECT p.slug, p.title FROM pages p WHERE p.deleted_at IS NULL${scope}${diary}
+      `SELECT p.slug, p.title FROM pages p WHERE p.deleted_at IS NULL${scope}${diary}${andFolderPage("p.slug")}
         AND (p.slug = $1 OR lower(btrim(p.title)) = lower($1)
           OR regexp_replace(p.slug, '^.*/', '') = lower($1)
           OR EXISTS (SELECT 1 FROM page_aliases pa WHERE pa.slug = p.slug AND pa.source_id = p.source_id AND pa.alias_norm = $2)
@@ -128,7 +129,7 @@ export async function resolveSlugs(
   const exactDiary = diaryFilter("p", exactParams, opts.excludeDiary);
   const exact = await db.query<{ slug: string; title: string | null }>(
     `SELECT slug, title FROM pages p
-      WHERE slug = $1 AND deleted_at IS NULL${exactScope}${exactDiary}
+      WHERE slug = $1 AND deleted_at IS NULL${exactScope}${exactDiary}${andFolderPage("p.slug")}
       LIMIT 1`,
     exactParams,
   );
@@ -151,7 +152,7 @@ export async function resolveSlugs(
               similarity(slug, lower($1))
             ) AS score
        FROM pages p
-      WHERE deleted_at IS NULL${fuzzyScope}${fuzzyDiary}
+      WHERE deleted_at IS NULL${fuzzyScope}${fuzzyDiary}${andFolderPage("p.slug")}
         AND GREATEST(
               similarity(lower(COALESCE(title, '')), lower($1)),
               similarity(slug, lower($1))

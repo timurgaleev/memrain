@@ -103,7 +103,7 @@ tests/doctor_code_grammars.test.ts	0.10
 tests/doctor_connectors.test.ts	1.07
 tests/doctor_mcp_status.test.ts	0.84
 tests/doctor_ops.test.ts	4.12
-tests/doctor_tenancy.test.ts	2.61
+tests/doctor_oauth.test.ts	2.61
 tests/doctor.test.ts	1.39
 tests/document_clock.test.ts	0.67
 tests/document_id_heal_pg.test.ts	0.08

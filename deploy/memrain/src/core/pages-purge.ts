@@ -13,7 +13,7 @@
  * purged old name to a live page is the rename redirect and stays. Facts
  * written on or about a purged page are retired (cause 'purge') in that
  * transaction too, before the row goes, with a receipt naming the retired ids,
- * and so is what synthesis derived from the page (core/derived-cleanup.ts).
+ * and so is what synthesis derived from the page (synthesis/derived-cleanup.ts).
  * An explicit purge of named pages also tombstones their content hashes, so no
  * later write brings the text back.
  *
@@ -31,8 +31,9 @@ import { OperationError } from "./operation-error.ts";
 import { andSourceScope } from "./source-scope.ts";
 import { deadlockSafeTransaction } from "./retry.ts";
 import { hashBody, tombstoneLockKey } from "./pages.ts";
+import { assertMemberWritable, currentWriteFence } from "./member-isolation.ts";
 import { purgeSecretOriginals } from "./secret-store.ts";
-import { applyDerivedCleanup, pageMirrorDocIds, planDerivedCleanup, type DerivedCleanupPlan, type DerivedCleanupResult } from "./derived-cleanup.ts";
+import { applyDerivedCleanup, pageMirrorDocIds, planDerivedCleanup, type DerivedCleanupPlan, type DerivedCleanupResult } from "./synthesis/derived-cleanup.ts";
 
 export interface PurgeDeletedPagesResult {
   /** Number of pages hard-deleted. */
@@ -183,9 +184,18 @@ const NO_LEFTOVERS: Leftovers = {
  * purged page had never been written, and it reads as current again.
  */
 async function repointReplacedObservations(engine: Engine, slugs: string[]): Promise<void> {
+  await repointGone(engine, `SELECT id FROM hot_memory WHERE source_slug = ANY($1::text[])`, [slugs]);
+}
+
+/** The same repointing for the observations with the given ids, which are about to be deleted. */
+export async function repointObservations(engine: Engine, ids: string[]): Promise<void> {
+  if (ids.length > 0) await repointGone(engine, `SELECT id FROM hot_memory WHERE id::text = ANY($1::text[])`, [ids]);
+}
+
+async function repointGone(engine: Engine, gone: string, params: unknown[]): Promise<void> {
   await engine.query(
     `WITH RECURSIVE gone AS (
-       SELECT id FROM hot_memory WHERE source_slug = ANY($1::text[])
+       ${gone}
      ), chain AS (
        SELECT g.id AS start, h.superseded_by AS next, 0 AS depth
          FROM gone g JOIN hot_memory h ON h.id = g.id
@@ -199,7 +209,7 @@ async function repointReplacedObservations(engine: Engine, slugs: string[]): Pro
      UPDATE hot_memory h SET superseded_by = heir.next
        FROM heir
       WHERE h.superseded_by = heir.start AND h.id NOT IN (SELECT id FROM gone)`,
-    [slugs],
+    params,
   );
 }
 
@@ -360,6 +370,8 @@ export async function purgeDeletedPages(
     expiredWhere += ` AND (slug, deleted_at::text) IN (SELECT * FROM unnest($${params.length - 1}::text[], $${params.length}::text[]))`;
   }
   const purgeId = randomUUID();
+  // A remote caller purges a member's page only when bound to that member (core/member-isolation.ts).
+  const memberFence = currentWriteFence();
   // Fast path: one set-based DELETE plus the leftovers, in one transaction.
   // Every table referencing pages cascades today, so this almost always
   // succeeds; a violation rolls the whole transaction back, fact retirement
@@ -371,6 +383,7 @@ export async function purgeDeletedPages(
         `SELECT slug, source_id FROM pages WHERE ${expiredWhere} ORDER BY slug FOR UPDATE`,
         params,
       );
+      for (const page of locked.rows) assertMemberWritable(memberFence, page.slug, page.source_id);
       const derived = await retireDerived(tx, locked.rows, purgeId, opts.tombstone === true);
       const r = await tx.query<{ slug: string }>(
         `DELETE FROM pages WHERE slug = ANY($1::text[]) RETURNING slug`,
@@ -417,6 +430,7 @@ export async function purgeDeletedPages(
           rowParams,
         );
         if (locked.rows.length === 0) return null;
+        assertMemberWritable(memberFence, slug, locked.rows[0]!.source_id);
         const derived = await retireDerived(tx, locked.rows, purgeId, opts.tombstone === true);
         await tx.query(`DELETE FROM pages WHERE slug = $1`, [slug]);
         return { ...(await leftovers(tx, [slug], true)), ...derived };

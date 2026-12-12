@@ -48,6 +48,41 @@ keep their names.
 
 ## [Unreleased]
 
+Memrain Lite 0.27.0: every single-person feature comes back, built from the same code as Memrain Pro. The MCP surface grows from 29 to 108 tools. Every feature that calls a Claude model stays off until you switch it on, and the background ones also wait for a daily cap. Migrations 197 to 223 apply on the first start. Read [UPGRADING.md](UPGRADING.md#026x--0270) before deploying.
+
+### Added
+
+- Facts about people, companies and projects, with supersession, contested values and on-demand or on-write extraction.
+- Synthesis: concepts, takes and their grading, reflections, patterns, deep synthesis and the `think` tool.
+- Timelines and the chronicle: what happened on a day, since a date, or when you last saw someone.
+- The Ask chat in the admin panel, with numbered sources, cost per answer and share links.
+- Optional query expansion and model rerank for search.
+- The code index: definitions, callers, references and blast radius for TypeScript, Python and Go.
+- The maintenance cycle, the jobs worker and scheduled daemons, with approvals for what they would write.
+- Connectors: Gmail, Google Calendar and Drive, Outlook mail and calendar, OneDrive and SharePoint with admin consent, Teams, Slack, Fireflies, GitHub, folders and webhooks such as VoiceNotes.
+- Text extraction from PDF, Word, Excel, PowerPoint, OpenDocument, Outlook and RTF files.
+- Open loops found in mail, chats and calendars without a model call.
+- The Telegram bot, the morning digest and owner notifications.
+- Skills served over MCP and the skill pack, plus eval and bench commands and the nightly eval probe timer.
+- `/ingest` and the capture hooks for agent sessions.
+- The 3D agent Office page in the admin panel.
+
+### Changed
+
+- A brain holds one member, the owner. Adding a member while one exists, or enabling a second one, is refused with `lite_single_member`.
+- Reads go through collections. On the first start the migrator moves a 0.26 brain's per-credential source lists to collections, proves every credential reads what it read before, and revokes the credentials 0.26.2 already refused (bound to a member who is not the owner, or carrying `min_trust`). If it cannot prove it, nothing changes and the start stops with the steps to fix it.
+- Collections can no longer be granted to a group; revoking a group grant a Pro database holds still works.
+- `/health` keeps reporting `"edition": "lite"`.
+- The instance role in `terraform/iam.tf` may now invoke Claude Haiku, Sonnet and Opus next to Titan embeddings, still region- and model-scoped.
+
+### Removed
+
+- Nothing that serves one person. Members beyond the owner, groups, invites, the member portal, offboarding and managed hosting stay in Memrain Pro.
+
+### Upgrade notes
+
+- See [UPGRADING.md](UPGRADING.md#026x--0270): apply the IAM change, back up, deploy, then switch features on one at a time after setting `MEMRAIN_DAILY_BUDGET_USD`.
+
 ## [0.26.2] — 2026-12-11
 
 ### Fixed

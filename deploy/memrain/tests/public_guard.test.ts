@@ -10,7 +10,6 @@ import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
 import { startServer, type ServerHandle } from "../src/http/server.ts";
 import {
-  assertIngressConfig,
   evaluatePublicGuard,
   isPublicMcpToolForbidden,
 } from "../src/http/public_guard.ts";
@@ -390,7 +389,7 @@ describe("HTTP server end-to-end with public guard", () => {
     const body = (await r.json()) as { result: { tools: { name: string }[] } };
     const names = body.result.tools.map((t) => t.name).sort();
     expect(names).toContain("index");
-    expect(names).toContain("page_put");
+    expect(names).toContain("log_friction");
   });
 
   it("public MCP tools/call name=index → JSON-RPC error", async () => {
@@ -633,22 +632,5 @@ describe("MEMRAIN_ASSUME_PUBLIC — non-Cloudflare ingress", () => {
     );
     expect(r.allow).toBe(true);
     if (r.allow) expect(r.isPublic).toBe(true);
-  });
-});
-
-describe("assertIngressConfig — oauth ingress", () => {
-  it("refuses oauth mode when a header-less request would reach /mcp with no credential", () => {
-    // Without Cf-Connecting-Ip a request is internal; with no internal token that path is open.
-    expect(() => assertIngressConfig({}, { MEMRAIN_PUBLIC_AUTH: "oauth" })).toThrow(/MEMRAIN_INTERNAL_TOKEN/);
-  });
-
-  it("starts in oauth mode with an internal token or MEMRAIN_ASSUME_PUBLIC=1", () => {
-    expect(() => assertIngressConfig({ internalToken: "int" }, { MEMRAIN_PUBLIC_AUTH: "oauth" })).not.toThrow();
-    expect(() => assertIngressConfig({}, { MEMRAIN_PUBLIC_AUTH: "oauth", MEMRAIN_ASSUME_PUBLIC: "true" })).not.toThrow();
-  });
-
-  it("leaves bearer mode as it was", () => {
-    expect(() => assertIngressConfig({}, {})).not.toThrow();
-    expect(() => assertIngressConfig({ publicBearerToken: "pub" }, {})).not.toThrow();
   });
 });

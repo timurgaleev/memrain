@@ -1,11 +1,8 @@
 /**
- * `auth permissions <name> set-read-sources a,b,c` changes a personal access
- * token's read set in place.
- *
- * The write source never moves and is always readable; every named source
- * must exist; a dry run shows the change and writes nothing; a real change is
- * revision-bumped and audited as `pat:<id>` like every other PAT grant change,
- * and the next verification reads the new set.
+ * `auth permissions <name> set-read-sources a,b,c` changed a personal access
+ * token's read list. Every brain reads through collections since migration
+ * 221, so the list no longer decides what a token reads: the command refuses,
+ * dry run or not, and changes nothing.
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
@@ -45,50 +42,16 @@ async function mint(name: string, permissions: Record<string, unknown>) {
   return { token, id: Number(r.rows[0]!.id) };
 }
 
-const auditRows = async (id: number) => (await storage.raw().query<{ after: Record<string, unknown> }>(
-  `SELECT after FROM oauth_grant_audit WHERE client_id = $1 ORDER BY revision`, [`pat:${id}`])).rows;
-
 describe("set-read-sources", () => {
-  it("adds a source to an unscoped token's read set, keeping its write source", async () => {
-    const pat = await mint("laptop", { takes_holders: ["world"] });
-    expect((await provider.verifyAccessToken(pat.token)).allowedSources).toBeUndefined();
-
-    const [change] = await provider.setPatReadSources("laptop", ["default", "calendar"], OPS);
-    expect(change!.before.source_id).toBeNull();
-    expect(change!.after.source_id).toEqual(["default", "calendar"]);
-    const info = await provider.verifyAccessToken(pat.token);
-    expect(info.sourceId).toBe("default");
-    expect(info.allowedSources).toEqual(["default", "calendar"]);
-    // The takes-holder knob next to it survives the merge.
-    const perms = (await storage.raw().query<{ permissions: Record<string, unknown> }>(
-      `SELECT permissions FROM access_tokens WHERE id = $1`, [pat.id])).rows[0]!.permissions;
-    expect(perms.takes_holders).toEqual(["world"]);
-    expect((await auditRows(pat.id)).at(-1)!.after).toMatchObject({ action: "set_read_sources", source_id: ["default", "calendar"] });
-  });
-
-  it("always keeps the write source first and readable", async () => {
-    const pat = await mint("agent", { source_id: "team" });
-    const [change] = await provider.setPatReadSources("agent", ["mail"], OPS);
-    expect(change!.after.source_id).toEqual(["team", "mail"]);
-    expect((await provider.verifyAccessToken(pat.token)).sourceId).toBe("team");
-    // Back to the write source alone stores the scalar form.
-    const [narrow] = await provider.setPatReadSources("agent", ["team"], OPS);
-    expect(narrow!.after.source_id).toBe("team");
-    expect((await provider.verifyAccessToken(pat.token)).allowedSources).toEqual(["team"]);
-  });
-
-  it("a dry run reports the change and writes nothing", async () => {
-    const pat = await mint("preview", { source_id: "team" });
-    const [change] = await provider.setPatReadSources("preview", ["calendar"], OPS, { dryRun: true });
-    expect(change!.after.source_id).toEqual(["team", "calendar"]);
-    expect((await provider.verifyAccessToken(pat.token)).allowedSources).toEqual(["team"]);
-    expect(await auditRows(pat.id)).toEqual([]);
-  });
-
-  it("refuses an unknown source, an empty list and an unknown token", async () => {
-    await mint("strict", { source_id: "team" });
-    await expect(provider.setPatReadSources("strict", ["team", "nope"], OPS)).rejects.toThrow("Unknown source 'nope'");
-    await expect(provider.setPatReadSources("strict", [" "], OPS)).rejects.toThrow("cannot be empty");
-    expect(await provider.setPatReadSources("no-such-token", ["team"], OPS)).toEqual([]);
+  // Value: protects=the old per-token read list cannot be edited into meaning anything again: a change and its dry run
+  // are both refused with access_model_collections and leave the row and its revision as they were; fails_when=the
+  // list is written (and read by a stale path) or the refusal changes a row.
+  it("refuses, dry run or not, and changes nothing", async () => {
+    await mint("laptop", { takes_holders: ["world"], source_id: ["team"] });
+    const row = async () => (await storage.raw().query(`SELECT permissions, grant_revision FROM access_tokens WHERE name = 'laptop'`)).rows;
+    const before = await row();
+    await expect(provider.setPatReadSources("laptop", ["team", "calendar"], OPS)).rejects.toThrow("access_model_collections");
+    await expect(provider.setPatReadSources("laptop", ["team", "calendar"], OPS, { dryRun: true })).rejects.toThrow("access_model_collections");
+    expect(await row()).toEqual(before);
   });
 });

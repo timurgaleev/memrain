@@ -4,7 +4,8 @@
 # terraform.tfvars to namespace per-environment (e.g. "stack-staging").
 #
 # recovery_window_in_days = 0 deletes a secret at once, so every secret is
-# prevent_destroy: a rename that would replace one fails at plan instead.
+# prevent_destroy (except the terraform-generated public bearer, see below):
+# a rename that would replace one fails at plan instead.
 
 # Only the Cloudflare Tunnel ingress needs a tunnel token. An
 # ingress_mode="caddy" install has no tunnel, and a placeholder secret that
@@ -40,9 +41,15 @@ moved {
 
 # Conditional — only when the stack uses the SSH deploy-key flow for a
 # private repo. The default install leaves use_ssh_deploy_key=false and
-# HTTPS-clones a public repo without auth.
+# HTTPS-clones a public repo without auth. deploy_key_store picks the one
+# placeholder that holds the key: this secret, or the SSM parameter below.
+locals {
+  deploy_key_in_secrets_manager = var.use_ssh_deploy_key && var.deploy_key_store == "secretsmanager"
+  deploy_key_in_ssm             = var.use_ssh_deploy_key && var.deploy_key_store == "ssm"
+}
+
 resource "aws_secretsmanager_secret" "github_deploy_key" {
-  count = var.use_ssh_deploy_key ? 1 : 0
+  count = local.deploy_key_in_secrets_manager ? 1 : 0
 
   name                    = local.deploy_key_secret_name
   description             = "SSH private key (passphrase-less) the EC2 uses to git clone a private repo"
@@ -54,12 +61,43 @@ resource "aws_secretsmanager_secret" "github_deploy_key" {
   }
 }
 
+# The same deploy key as a standard-tier SecureString parameter (free; a
+# Secrets Manager secret is billed per month). The parameter needs a value to
+# exist, so terraform writes a placeholder through the write-only value_wo:
+# neither it nor the key that later replaces it (`aws ssm put-parameter
+# --type SecureString --overwrite`) is ever stored in terraform state, and
+# refresh does not read it back. Terraform writes value_wo again only when
+# value_wo_version changes, so never bump it: that would put the placeholder
+# back over the key. No KMS grant is needed: the AWS-managed aws/ssm key lets
+# any principal in the account decrypt through SSM.
+resource "aws_ssm_parameter" "github_deploy_key" {
+  count = local.deploy_key_in_ssm ? 1 : 0
+
+  name             = local.deploy_key_parameter_name
+  description      = "SSH private key (passphrase-less) the EC2 uses to git clone a private repo"
+  type             = "SecureString"
+  tier             = "Standard"
+  value_wo         = "placeholder"
+  value_wo_version = 1
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
 # Bearer token for the public Cloudflare Tunnel ingress to Memrain
 # (brain.<domain>). Read-side only — /index and /friction are blocked
 # from public regardless of bearer; mutating MCP tools are filtered
 # server-side. Generated as a random 48-char string at apply time and
 # stored as the secret value in one shot.
+#
+# enable_public_bearer_secret=false (an install on MEMRAIN_PUBLIC_AUTH=oauth)
+# deletes all three. Unlike the other secrets this one is not prevent_destroy:
+# terraform generates the value and rotation replaces it, so nothing is lost
+# that a new apply cannot make again, and the switch has to be able to delete it.
 resource "random_password" "memrain_public_bearer" {
+  count = var.enable_public_bearer_secret ? 1 : 0
+
   length  = 48
   special = false # URL-safe; carried in Authorization header
 
@@ -72,19 +110,22 @@ resource "random_password" "memrain_public_bearer" {
 }
 
 resource "aws_secretsmanager_secret" "memrain_public_bearer" {
+  count = var.enable_public_bearer_secret ? 1 : 0
+
   name                    = local.public_bearer_secret_name
   description             = "Bearer token for the public Cloudflare Tunnel ingress (read-only routes)"
   recovery_window_in_days = 0
 
   lifecycle {
-    prevent_destroy = true
-    ignore_changes  = [description]
+    ignore_changes = [description]
   }
 }
 
 resource "aws_secretsmanager_secret_version" "memrain_public_bearer" {
-  secret_id     = aws_secretsmanager_secret.memrain_public_bearer.id
-  secret_string = random_password.memrain_public_bearer.result
+  count = var.enable_public_bearer_secret ? 1 : 0
+
+  secret_id     = aws_secretsmanager_secret.memrain_public_bearer[0].id
+  secret_string = random_password.memrain_public_bearer[0].result
 
   lifecycle {
     # Daily rotation owns secret_string after first apply; never let
@@ -92,6 +133,23 @@ resource "aws_secretsmanager_secret_version" "memrain_public_bearer" {
     # AWSCURRENT.
     ignore_changes = [secret_string, version_stages]
   }
+}
+
+# Existing installs hold the three un-counted; re-address them so the default
+# (enable_public_bearer_secret = true) plans a state move, not destroy+create.
+moved {
+  from = random_password.memrain_public_bearer
+  to   = random_password.memrain_public_bearer[0]
+}
+
+moved {
+  from = aws_secretsmanager_secret.memrain_public_bearer
+  to   = aws_secretsmanager_secret.memrain_public_bearer[0]
+}
+
+moved {
+  from = aws_secretsmanager_secret_version.memrain_public_bearer
+  to   = aws_secretsmanager_secret_version.memrain_public_bearer[0]
 }
 
 # memrain-internal-token — shared secret authenticating any future peer
@@ -129,13 +187,11 @@ resource "aws_secretsmanager_secret_version" "memrain_internal_token" {
   }
 }
 
-# Secret-store key (KEK) and notification-webhook HMAC secret. Both are opt-in
+# Connector key (KEK) and notification-webhook HMAC secret. Both are opt-in
 # empty placeholders: terraform creates the secret, the operator puts the value
-# in with `aws secretsmanager put-secret-value` (SECURITY.md, "The secret-store
-# key"). The resource keeps its pre-Lite name, connector_kek: renaming it would
-# destroy the secret. The key seals the originals the secret scan redacts (and
-# any pre-Lite connector credentials still in the database). No secret version and
-# no random_password here: the key must not also live in terraform state.
+# in with `aws secretsmanager put-secret-value` (docs/connectors/KEY.md). No
+# secret version and no random_password here: the KEK opens every connector
+# token stored in the database, so it must not also live in terraform state.
 # fetch-secrets.sh treats "no version yet" as not provisioned.
 resource "aws_secretsmanager_secret" "connector_kek" {
   count = var.enable_connector_kek_secret ? 1 : 0

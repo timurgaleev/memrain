@@ -1,13 +1,13 @@
 import { Storage } from "../core/storage.ts";
 import { loadConfig } from "../core/config.ts";
-import { planDerivedCleanup } from "../core/derived-cleanup.ts";
+import { planDerivedCleanup } from "../core/synthesis/derived-cleanup.ts";
 import { applyPurgeLeftovers, restorePurgeLeftovers } from "../core/purge-leftovers.ts";
 import { clearPageTombstones } from "../core/pages-purge.ts";
 import { withStorage } from "./with-storage.ts";
 
 /** What to run when some page could not be mirrored back into search right away. */
 function mirrorNext(failed: readonly string[]): { next?: string } {
-  return failed.length > 0 ? { next: "the hourly housekeeping of memrain serve re-mirrors them" } : {};
+  return failed.length > 0 ? { next: "memrain cycle --phases mirror-pages" } : {};
 }
 
 export interface PurgeLeftoversOptions {

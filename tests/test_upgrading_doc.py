@@ -1,5 +1,5 @@
 """
-UPGRADING.md takes a pre-rename install to Memrain 0.1 in the one order that
+UPGRADING.md takes a pre-rename install to Memrain 1.0 in the one order that
 loses nothing: pin the Terraform names before pulling, stop with the old
 checkout, move directories on one filesystem, start the new release in
 maintenance, prove with the data manifest that only migration 120 changed, and
@@ -115,8 +115,9 @@ def test_rollback_is_only_inside_the_window():
     rollback = decide.index("**B. Roll back**")
     assert "no rollback to the old version" in decide[reopen:rollback]
     assert "only before A" in decide[rollback:]
-    # Nothing after the decision step tells anyone to run a down.
-    assert "--down" not in text()[pos("## 15. "):]
+    # Nothing after the decision step of the 0.1 guide tells anyone to run a down. Later "From X to Y" sections
+    # have their own upgrade windows and may name their own down file.
+    assert "--down" not in text()[pos("## 15. "):pos("## From 0.1.x to 0.2")]
     assert "rollback exists **only inside that window, before the service" in text()
 
 
@@ -158,7 +159,7 @@ def test_no_manifest_cli():
     assert "memrain manifest" not in text()
 
 
-def test_before_0_2_0_lists_every_legacy_name():
+def test_before_1_1_0_lists_every_legacy_name():
     before = " ".join(step(17).split())
     assert "refuses to start" in before
     for item in ("`MEMRAIN_*` keys only", "legacy-only `runtime_config` row",

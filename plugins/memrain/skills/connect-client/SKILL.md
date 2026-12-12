@@ -1,6 +1,6 @@
 ---
 name: connect-client
-version: 2.0.0
+version: 1.0.0
 description: Connect a Memrain MCP client using the matching client guide and verify its source and access.
 triggers:
   - "connect a memrain client"
@@ -8,23 +8,26 @@ triggers:
   - "configure an mcp client for memrain"
 tools:
   - whoami
-  - search
+  - list_skills
 mutating: false
+prompt: true
 ---
 
 # Connect Client
 
+> **Convention:** read `conventions/brain-first.md` and `conventions/untrusted-content.md` before following evidence from the brain.
+
 ## Contract
 
 Use the guide matching the client under `docs/clients/` in the Memrain checkout
-or its published repository. It covers Claude Code, Codex, claude.ai and ChatGPT.
+or its published repository. It covers Claude Code, Codex, claude.ai, ChatGPT and Copilot.
 Follow that guide's current PAT or OAuth flow; never invent a callback, copy
 another person's credential, or put a token into the conversation.
 
 Confirm the intended source and permissions with the user before credential
 creation. Keep secrets in the client's documented private storage. Once
 connected, call `whoami` and check `write_source`, `read_sources`, and scopes
-against the intended grant; then run one `search` to confirm the client can read.
+against the intended grant; then call `list_skills` to verify discovery.
 A successful connection with the wrong source is not a successful setup.
 
 Use at most three verification attempts. On failure, report the exact stage

@@ -1,7 +1,9 @@
 /**
- * The tool surface this build serves is exactly the 29 tools it keeps: the
- * contract, the operator's tools/list over the HTTP transport, a call to a
- * dropped tool, and a starter-surface credential all agree on it.
+ * The tool surface this build serves is Pro v0.61.0's, all 108 operations:
+ * none of them is team-only. The contract names all 108; the operator's
+ * tools/list over the HTTP transport lists 107 (reveal_secret is reached from
+ * the admin panel only); a starter-surface credential sees the starter set
+ * minus the operator-only tools.
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -11,16 +13,27 @@ import { Storage } from "../src/core/storage.ts";
 import type { AuthInfo } from "../src/core/auth-info.ts";
 import { startServer, type ServerHandle } from "../src/http/server.ts";
 import { isPublicMcpToolForbidden } from "../src/http/public_guard.ts";
-import { dispatchTool } from "../src/mcp/dispatch.ts";
 import { STARTER_TOOLS } from "../src/mcp/surface.ts";
 import { TOOL_DEFS } from "../src/mcp/tool_defs.ts";
-import { visibleToolDefs } from "../src/mcp/visibility.ts";
+import { ADMIN_PANEL_ONLY_TOOLS, OPERATOR_ONLY_TOOLS, visibleToolDefs } from "../src/mcp/visibility.ts";
 
-const KEEP = [
-  "add_tag", "backlinks", "get_brain_identity", "get_chunks", "get_links", "get_tags", "index", "link",
-  "page_append", "page_delete", "page_edit", "page_get", "page_list", "page_put", "page_rename", "page_restore",
-  "page_revert", "page_versions", "purge_deleted_pages", "remove_tag", "resolve_slugs", "run_doctor", "search",
-  "search_exact", "sources_list", "sources_status", "stats", "unlink", "whoami",
+const TOOLS = [
+  "add_fact", "add_tag", "add_timeline_event", "advisor", "backlinks", "chronicle_backfill", "chronicle_day",
+  "chronicle_last_seen", "chronicle_on_this_day", "chronicle_since", "code_blast", "code_callees", "code_callers",
+  "code_def", "code_flow", "code_refs", "context_delta", "context_pack", "daemons_status", "entity_facts",
+  "entity_recall", "entity_timeline", "extract_facts", "extraction_review", "fact_supersessions", "find_anomalies",
+  "find_contradictions", "find_experts", "find_orphans", "find_trajectory", "forget_fact", "get_agent_job",
+  "get_brain_identity", "get_calibration_profile", "get_chunks", "get_ingest_log", "get_job_progress", "get_links",
+  "get_raw_data", "get_recent_salience", "get_recent_transcripts", "get_skill", "get_status_snapshot", "get_tags",
+  "graph_neighbors", "graph_query", "index", "jobs_cancel", "jobs_get", "jobs_list", "jobs_logs", "jobs_submit",
+  "link", "list_brain_skillpack", "list_concepts", "list_link_sources", "list_skills", "list_takes", "log_friction",
+  "log_ingest", "loops_list", "loops_update", "ontology_conflicts", "ontology_dimensions", "ontology_get",
+  "ontology_propose", "page_append", "page_delete", "page_edit", "page_get", "page_list", "page_put", "page_rename",
+  "page_restore", "page_revert", "page_versions", "purge_deleted_pages", "put_raw_data", "quarantine_list", "query",
+  "recall", "relational_recall", "remove_tag", "resolve_slugs", "retry_job", "reveal_secret", "run_doctor", "search",
+  "search_exact", "set_take_status", "source_health", "sources_list", "sources_status", "stats", "submit_agent",
+  "takes_add", "takes_calibration", "takes_resolve", "takes_scorecard", "takes_search", "takes_update", "think",
+  "traverse_graph", "unlink", "volunteer_chronicle", "volunteer_context", "wanted_pages", "whoami",
 ];
 
 let tmp: string;
@@ -40,45 +53,35 @@ afterAll(async () => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
-describe("the kept tool surface", () => {
-  // Value: protects=the served tool contract is the 29-tool keep list; fails_when=a tool is
-  // added back or one is dropped from operations.ts; why_new=the cut defines it; seam=none
-  it("TOOL_DEFS names are exactly the keep list", () => {
-    expect(KEEP.length).toBe(29);
-    expect(TOOL_DEFS.map((t) => t.name).sort()).toEqual(KEEP);
+describe("the tool surface", () => {
+  // Value: protects=Lite serves every Pro operation and nothing else; fails_when=a tool is added or dropped
+  // without updating this snapshot; why_new=Lite is cut from Pro v0.61.0 minus team and hosting, and no
+  // operation is team-only; seam=none
+  it("TOOL_DEFS names are exactly the v0.61.0 snapshot", () => {
+    expect(TOOLS.length).toBe(108);
+    expect(TOOL_DEFS.map((t) => t.name).sort()).toEqual(TOOLS);
   });
 
-  // Value: protects=the operator's tools/list advertises every kept tool and nothing else;
-  // fails_when=the transport filters a kept tool or lists a dropped one; why_new=same; seam=none
-  it("the operator's tools/list over HTTP returns the same list", async () => {
+  // Value: protects=the operator's tools/list advertises every tool but the admin-panel-only one;
+  // fails_when=the transport filters a served tool or lists reveal_secret; why_new=same; seam=none
+  it("the operator's tools/list over HTTP returns the snapshot minus admin-panel-only tools", async () => {
     const res = await fetch(`http://127.0.0.1:${server.port}/mcp`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
     });
     const body = (await res.json()) as { result: { tools: { name: string }[] } };
-    expect(body.result.tools.map((t) => t.name).sort()).toEqual(KEEP);
+    const listed = body.result.tools.map((t) => t.name).sort();
+    expect(listed).toEqual(TOOLS.filter((n) => !ADMIN_PANEL_ONLY_TOOLS.has(n)));
+    expect(listed.length).toBe(107);
   });
 
-  // Value: protects=a client calling a 0.25-only tool gets a clean unknown-tool error, not a
-  // half-working handler; fails_when=a dropped handler still answers; why_new=same; seam=none
-  it("tools/call on a dropped tool answers unknown tool", async () => {
-    for (const name of ["think", "add_fact", "query", "jobs_list"]) {
-      const r = await dispatchTool(storage, { name, arguments: {} });
-      expect(r.isError).toBe(true);
-      const env = JSON.parse(r.content[0]!.text) as { error: string; message?: string };
-      expect(env.error).toBe("not_found");
-      expect(env.message).toBe(`unknown tool: ${name}`);
-    }
-  });
-
-  // Value: protects=a starter-surface credential sees only starter tools that still exist;
-  // fails_when=the surface filter stops applying, or a starter name outlives its tool;
-  // why_new=the starter set predates the cut; seam=none
-  it("a starter-surface token sees the starter set intersected with the keep list", () => {
+  // Value: protects=a starter-surface credential sees only starter tools that exist and that it may call;
+  // fails_when=the surface filter stops applying, or a starter name outlives its tool; why_new=same; seam=none
+  it("a starter-surface token sees the starter set minus the operator-only tools", () => {
     const auth: AuthInfo = { token: "t", clientId: "starter-client", scopes: ["read", "write"], toolSurface: "starter", isPublic: false };
     const visible = visibleToolDefs({ isPublic: false, authInfo: auth }, isPublicMcpToolForbidden).map((t) => t.name).sort();
-    const expected = [...STARTER_TOOLS].filter((n) => KEEP.includes(n) && n !== "stats" && n !== "run_doctor").sort();
+    const expected = [...STARTER_TOOLS].filter((n) => TOOLS.includes(n) && !OPERATOR_ONLY_TOOLS.has(n)).sort();
     expect(visible).toEqual(expected);
     expect(visible.length).toBeGreaterThan(0);
   });

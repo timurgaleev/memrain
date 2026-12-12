@@ -5,18 +5,21 @@
 
 ## What this repo is
 
-Memrain Lite: self-hosted long-term memory for one person's AI agents,
-reached over MCP only.
+Memrain Lite: self-hosted long-term memory for one person's AI agents.
+Agents reach it over MCP; the owner also has an admin panel and an optional
+Telegram bot. Teams and managed hosting are Memrain Pro, not this repo.
 - **Memrain** — knowledge brain (Bun + Postgres + pgvector). Pages with
-  version history, links and tags, and hybrid search (a keyword arm and a
-  vector arm fused with RRF) behind 29 MCP tools, all declared in
-  `deploy/memrain/src/mcp/operations.ts`. Retrieval only: the one model call
-  is Bedrock Titan v2 embeddings (none with `MEMRAIN_KEYWORD_ONLY=1`); answers
-  are the MCP client's job. Safety checks on every write: secret scan with
-  sealed originals, quarantine, write gate, owner-only sources. One hourly
-  in-process housekeeping pass (purge, mirrors, embed gaps, token sweep,
-  spend holds, retention); no worker, no daemons. PGLite is the local and
-  dev engine.
+  version history, links, tags, facts, timelines, the code graph and hybrid
+  search (a keyword arm and a vector arm fused with RRF) behind 108 MCP tools,
+  all declared in `deploy/memrain/src/mcp/operations.ts`. Connectors (Google,
+  Microsoft, Slack, Fireflies, GitHub, webhooks), open loops, notifications
+  and the Ask chat. Bedrock Titan v2 embeddings by default (none with
+  `MEMRAIN_KEYWORD_ONLY=1`); Claude Haiku, Sonnet and Opus only for opt-in
+  paid features under spend caps. Safety checks on every write: secret scan
+  with sealed originals, quarantine, write gate, owner-only sources. An
+  in-process maintenance cycle, jobs worker and opt-in daemons. One member,
+  the owner; collections decide what each credential reads. PGLite is the
+  local and dev engine.
 - **cloudflared** — public HTTPS ingress for the MCP server
   (`brain.<domain>/mcp`) so MCP clients (Claude Code, claude.ai, GitHub Copilot, Codex,
   ChatGPT, …) connect.
@@ -28,7 +31,8 @@ Both run as Docker Compose services on a single `t4g.medium` EC2.
 ## How callers authenticate
 
 - **Personal access token** — `memrain auth create <name> --source <src>`, sent as
-  `Authorization: Bearer <token>`. Bound to one source; `read,write` by default.
+  `Authorization: Bearer <token>`. Writes to one source and reads the
+  collections granted to it; `read,write` by default.
 - **OAuth 2.1 client** — `memrain auth register-client …`. Memrain is its own
   authorization server (`/authorize`, `/token`, RFC 8414/9728 discovery).
   Browser connectors (claude.ai, ChatGPT) and CLI sign-ins use the
@@ -38,9 +42,7 @@ Both run as Docker Compose services on a single `t4g.medium` EC2.
   tenant, public read subset only. Not for agents you trust with writes; hand
   out PATs or clients.
 
-The owner signs in separately to the admin panel (`/admin`, passkeys). A
-credential bound to a member other than the brain's owner, or carrying a
-trust floor (`min_trust`), is refused with `credential_unsupported`.
+The owner signs in separately to the admin panel (`/admin`, passkeys).
 
 `whoami` shows what a credential carries. Per-client guides: `docs/clients/`.
 
@@ -58,11 +60,13 @@ trust floor (`min_trust`), is refused with `credential_unsupported`.
 | What Memrain is, who it is for, what it costs (short product page) | `README.md` |
 | Onboarding (`make init` flow), local try-out, credentials, day-to-day operation | `docs/QUICKSTART.md` |
 | Every env knob, with its default | `docs/CONFIGURATION.md` |
-| The 29 MCP tools and their parameters | `docs/TOOLS.md` |
+| The 108 MCP tools and their parameters | `docs/TOOLS.md` |
+| The Ask chat, connectors, notifications | `docs/CHAT.md`, `docs/connectors/ENABLE.md`, `docs/NOTIFICATIONS.md` |
 | Every error code: class, retryable, what to do (generated) | `docs/ERRORS.md` |
 | Connecting a client (Claude Code, claude.ai, ChatGPT, GitHub Copilot, Codex) | `docs/clients/*.md` |
 | Install / ingress modes / upgrade | `docs/DEPLOYMENT.md` |
-| Upgrading: the rename to 0.1, each release from 0.1 to 0.25, the move to Lite 0.26 | `UPGRADING.md` |
+| Upgrading: the rename to 0.1, each release from 0.1 to 0.25, Lite 0.26, 0.26 → 0.27 | `UPGRADING.md` |
+| What leaves your account, and which features call a model | `PRIVACY.md` |
 | Plain-language tour of ingest, search, caps and safety checks | `docs/HOW-IT-WORKS.md` |
 | Importing ChatGPT, Claude, Codex and Claude Code transcripts | `docs/TRANSCRIPTS.md` |
 | Local checks and test commands for contributors | `CONTRIBUTING.md` |
@@ -80,19 +84,23 @@ deploy/
 │   ├── src/
 │   │   ├── cli.ts               argparse + subcommand dispatch
 │   │   ├── commands/            one file per subcommand (serve, import, reindex,
-│   │   │                        doctor, auth, transcripts, write-gate, …).
+│   │   │                        doctor, auth, collections, connectors, cycle, …).
 │   │   │                        `bun run src/cli.ts --help` is the live list.
-│   │   ├── http/                /health, /mcp, OAuth discovery + /authorize +
-│   │   │                        /token, /admin
+│   │   ├── http/                /health, /mcp, /ingest, /hooks, OAuth discovery +
+│   │   │                        /authorize + /token, /admin, /s/ share links
 │   │   ├── mcp/                 JSON-RPC transport, tool dispatch, rate limiter
 │   │   └── core/
 │   │       ├── engine/          adapter pattern (interface, pglite, postgres, factory)
 │   │       ├── search/          keyword + vector arms, fusion, filters
-│   │       ├── housekeeping.ts  the hourly upkeep pass
-│   │       ├── budget.ts        spend ledger and daily caps
-│   │       ├── secret-store.ts, vault.ts   sealed originals of redacted secrets
+│   │       ├── cycle/, daemons/, jobs/   maintenance cycle, scheduler, worker
+│   │       ├── connectors/      provider adapters, token vault, sync engine
+│   │       ├── synthesis/, llm/ opt-in model calls (think, synthesis)
+│   │       ├── chat/            the Ask chat and share links
+│   │       ├── budget.ts        spend ledger, wallet and daily caps
+│   │       ├── collections.ts, collection-access.ts   what each credential reads
+│   │       ├── secret-store.ts  sealed originals of redacted secrets
 │   │       ├── write-gate*.ts, quarantine.ts
-│   │       └── migrations/      numbered SQL migrations (1-196, frozen)
+│   │       └── migrations/      numbered SQL migrations (1-223, the same files as Pro)
 │   ├── admin/                   admin panel front end (Vite)
 │   └── docs/                    subsystem deep-dive (README, ARCHITECTURE, API, OPERATIONS)
 ├── cloudflared/                 public ingress sidecar (upstream image, no Dockerfile)
@@ -100,9 +108,10 @@ deploy/
 ├── secrets/                     AWS Secrets Manager fetch
 │   ├── fetch-secrets.sh         reads <secrets_prefix>/* into deploy/.secrets/
 │   └── README.md
-└── systemd/                     optional bearer-rotation unit; bootstrap does not install it
+├── skills/                      skill pack served over MCP (list_skills, get_skill)
+└── systemd/                     optional bearer-rotation and eval-probe timers; bootstrap does not install them
 
-plugins/memrain/                 Claude Code + Codex plugin: MCP config and three skills
+plugins/memrain/                 Claude Code + Codex plugin: MCP config and skills
 
 scripts/
 ├── audit.sh                     PII gate

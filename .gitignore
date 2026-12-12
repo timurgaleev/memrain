@@ -48,6 +48,7 @@ OPERATIONS_NOTES.md
 *.local.md
 # Private eval qrels built from the live eval set (`memrain eval qrels build`).
 *.local.json
+*.local.txt
 
 # Python
 __pycache__/

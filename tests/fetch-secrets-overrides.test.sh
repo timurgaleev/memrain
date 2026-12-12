@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # tests/fetch-secrets-overrides.test.sh — the optional *_SECRET_NAME
 # keys: an override replaces the new-then-old lookup exactly, a bad value is
-# refused before any AWS call, and the bearer rotation and mcp-refresh use
-# the same id fetch-secrets reads.
+# refused before any AWS call, and the bearer rotation uses the same id
+# fetch-secrets reads. The retired mcp-refresh never registers the bearer.
 set -uo pipefail
 
 # shellcheck source=/dev/null
@@ -205,7 +205,10 @@ else
   die "T6d rotate bad override (exit $ec)"; cat "$WS/out.log"
 fi
 
-# T7. mcp-refresh reads the bearer from the same id.
+# T7. mcp-refresh is retired: it must never re-register the static public
+# bearer, which MEMRAIN_PUBLIC_AUTH=oauth removes from the server. With a
+# bearer secret present and every input it used to take, it exits non-zero
+# before any AWS or `claude` call and points to the PAT setup.
 write_claude_stub() {
   cat > "$WS/stub/bin/claude" <<'STUB'
 #!/bin/sh
@@ -219,55 +222,14 @@ run_refresh() {
     AWS_REGION=eu-west-1 "$@" bash "$WS/scripts/mcp-refresh.sh" > "$WS/out.log" 2>&1
 }
 ws_new; write_claude_stub
-stub_secret legacy/memex-public-bearer "bearer-ovr"
-if run_refresh MEMEX_MCP_URL=https://brain.example.test/mcp PUBLIC_BEARER_SECRET_NAME=legacy/memex-public-bearer \
-   && grep -qx 'get-secret-value legacy/memex-public-bearer' "$WS/stub/calls.log" \
-   && ! grep -q 'get-secret-value memex/' "$WS/stub/calls.log" \
-   && grep -q 'https://brain.example.test/mcp' "$WS/stub/claude.log" \
-   && ! grep -q 'bearer-ovr' "$WS/out.log"; then
-  pass "T7a mcp-refresh: reads PUBLIC_BEARER_SECRET_NAME, legacy URL name works"
-else
-  die "T7a mcp-refresh with override"; cat "$WS/stub/calls.log"; cat "$WS/out.log"
-fi
-ws_new; write_claude_stub
-stub_secret memex/memex-public-bearer "bearer-old"
-if run_refresh MEMRAIN_MCP_URL=https://brain.example.test/mcp \
-   && grep -qx 'get-secret-value memex/memex-public-bearer' "$WS/stub/calls.log" \
-   && [ "$(grep '^describe' "$WS/stub/calls.log" | head -n 2)" = $'describe-secret memex/memrain-public-bearer\ndescribe-secret memex/memex-public-bearer' ]; then
-  pass "T7b mcp-refresh default: new then old name under the default prefix"
-else
-  die "T7b mcp-refresh default"; cat "$WS/stub/calls.log"; cat "$WS/out.log"
-fi
-ws_new; write_claude_stub
-stub_secret custom/memrain-public-bearer "bearer-new"
-if run_refresh MEMRAIN_MCP_URL=https://brain.example.test/mcp MEMEX_SECRETS_PREFIX=custom \
-   && grep -qx 'get-secret-value custom/memrain-public-bearer' "$WS/stub/calls.log"; then
-  pass "T7c mcp-refresh: legacy MEMEX_SECRETS_PREFIX honoured"
-else
-  die "T7c mcp-refresh prefix fallback"; cat "$WS/stub/calls.log"; cat "$WS/out.log"
-fi
-# T7d. The default name is memrain; a legacy `memex` registration is only
-# reported, never removed. An explicitly named server gets no notice.
-ws_new; write_claude_stub
 stub_secret memex/memrain-public-bearer "bearer-new"
-if run_refresh MEMRAIN_MCP_URL=https://brain.example.test/mcp \
-   && grep -q '^mcp add .* memrain https://brain.example.test/mcp' "$WS/stub/claude.log" \
-   && grep -q '^mcp remove memrain ' "$WS/stub/claude.log" \
-   && ! grep -q '^mcp remove memex' "$WS/stub/claude.log" \
-   && grep -q "named 'memex' is still registered" "$WS/out.log"; then
-  pass "T7d mcp-refresh: default name memrain, legacy registration kept and reported"
+ec=0; run_refresh MEMRAIN_MCP_URL=https://brain.example.test/mcp || ec=$?
+if [ "$ec" -ne 0 ] && [ ! -s "$WS/stub/calls.log" ] && [ ! -e "$WS/stub/claude.log" ] \
+   && grep -q 'docs/clients/CLAUDE_CODE.md' "$WS/out.log" \
+   && ! grep -q 'bearer-new' "$WS/out.log"; then
+  pass "T7 mcp-refresh retired: no AWS call, no registration, points to the PAT setup"
 else
-  die "T7d mcp-refresh default name"; cat "$WS/stub/claude.log"; cat "$WS/out.log"
-fi
-ws_new; write_claude_stub
-stub_secret memex/memrain-public-bearer "bearer-new"
-if run_refresh MEMRAIN_MCP_URL=https://brain.example.test/mcp MEMEX_MCP_NAME=memex \
-   && grep -q '^mcp add .* memex https://brain.example.test/mcp' "$WS/stub/claude.log" \
-   && ! grep -q '^mcp get' "$WS/stub/claude.log" \
-   && ! grep -q 'still registered' "$WS/out.log"; then
-  pass "T7e mcp-refresh: legacy MEMEX_MCP_NAME honoured, no notice"
-else
-  die "T7e mcp-refresh explicit name"; cat "$WS/stub/claude.log"; cat "$WS/out.log"
+  die "T7 mcp-refresh retired (exit $ec)"; cat "$WS/stub/calls.log" 2>/dev/null; cat "$WS/stub/claude.log" 2>/dev/null; cat "$WS/out.log"
 fi
 
 # T8. .env.example documents every override key lib.sh knows, commented out,

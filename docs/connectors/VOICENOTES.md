@@ -1,0 +1,130 @@
+# How to connect VoiceNotes
+
+[VoiceNotes](https://voicenotes.com) records and transcribes voice notes. With
+its webhook pointed at Memrain, every new or changed note lands in the brain as
+a page a few seconds after you record it. No connector key and no
+`MEMRAIN_CONNECTORS_ENABLED` are needed: VoiceNotes sends, Memrain listens.
+
+## How it works
+
+VoiceNotes posts each event as JSON to a URL you give it, and it signs nothing
+and sends no auth header. The URL is therefore the only credential:
+`https://<your host>/hooks/voicenotes/<token>`, with a token of 32 random bytes.
+Memrain stores only the token's SHA-256, shows the full URL once, and lets you
+rotate or revoke it.
+
+Each accepted event is queued as a `webhook_voicenotes` job and written as one
+page per recording:
+
+- **Slug**: `voicenotes/<YYYY-MM-DD>-<id>`, the date of the event's timestamp in
+  UTC and the recording id in lowercase. The slug is keyed on the id alone, so
+  the untitled `created` event and the titled `updated` that follows land on the
+  same page. A later edit stays on the page the recording first got, even on
+  another day, and so does an edit to a note filed before this webhook existed.
+  Ids that fold to the same slug (`A_B` and `a-b`) get separate pages: the
+  second gets a short hash of its id appended. Pages written here keep the raw
+  id in their header (`voicenotes_id`); a page filed by the old workflow is
+  reused only by an id that its frontmatter quotes unchanged.
+- **Page**: type `note`, tag `voicenotes` (plus `voicenotes_event_at` and
+  `voicenotes_event_rank` in its header, the newest event applied), the recording title as page title
+  and `#` heading, the transcript as body (cut at 200,000 characters), and
+  `date` plus `voicenotes_id` in the frontmatter.
+- **Kept events**: `recording.created` and `recording.updated`, with an id and a
+  transcript. Deletes, summaries, to-do lists and main points are answered `200`
+  and dropped.
+- **Order**: events are applied by their timestamp (an `updated` wins a tie),
+  so a `created` that arrives late cannot overwrite a newer `updated`. An event
+  whose write fails does not block older ones, and wins again when retried.
+  Sending the same event again changes nothing.
+- **Trust**: the page is written through the normal write path (secret scan,
+  quarantine and write gate, versions), as `webhook:voicenotes`, never as you,
+  and its trust tier is `external`: a transcript is outside text.
+
+## Steps
+
+### 1. Generate the URL in Memrain
+
+1. Open the admin console (`https://<your host>/admin/`) and sign in.
+2. On the **Connections** page, under **Webhooks → VoiceNotes**, pick the
+   source the notes are written into and select **Generate URL**. Confirm
+   with your passkey when asked. Only your own sources (kind `vault`, `memory`
+   or `other`) are offered; the one with your notes is preselected. A
+   connector's source (a calendar, a mailbox, a drive) is refused with `400`:
+   its connector writes it, and the job would refuse to write there too.
+3. Copy the URL. It is not shown again.
+
+VoiceNotes calls the URL from the internet, so your host must be reachable
+there (the Cloudflare tunnel or the Caddy ingress); `POST /hooks/*` needs no
+bearer.
+
+### 2. Add it in VoiceNotes
+
+1. In VoiceNotes open **Settings → Integrations → Webhooks** and add a webhook.
+2. Paste the URL.
+3. Enable **Creating notes** and **Updating notes**. Other events are dropped
+   anyway, they only add noise.
+
+(Source: [VoiceNotes: set up webhooks](https://help.voicenotes.com/en/articles/9895482-set-up-webhooks).)
+
+### 3. Check it
+
+Record a short note. Its trail is request accepted → job queued → job
+outcome, and only a filed outcome means the note is in the brain:
+
+1. **Request accepted**: VoiceNotes got `202`. The card's "last request" time
+   moves and the **Request log** shows a `webhook_voicenotes` call. Nothing is
+   written yet.
+2. **Job queued**: a `webhook_voicenotes` job waits for the worker, usually for
+   seconds.
+3. **Job outcome**: read it on the VoiceNotes card or on **Jobs Watch**. A
+   filed note also shows as a `webhook:voicenotes` row in `get_ingest_log`;
+   a failed job writes no ingest-log row, its outcome lives on the job.
+
+The VoiceNotes card lists the latest events with their outcome, each linked
+to where you can act on it:
+
+- **Filed**: linked to the page.
+- **Filed, held out of search**: the page is in the brain, but indexing held it
+  out of search. When the write gate opened an item for it, the link goes to
+  **Approvals**, where you approve or reject it. Otherwise the quarantine check
+  held it: the link opens the page, and `memrain quarantine clear <slug>` on the
+  brain host releases it.
+- **Not filed, held**: the page write itself was held, so nothing was written.
+  If an Approvals item exists the link goes there; otherwise it goes to the job,
+  and the card says why (for example the page was edited by hand, and the
+  webhook leaves such a page alone).
+- **Skipped**: a newer event already holds the page.
+- **Queued**: not written yet.
+- **Failed**: a fixed error code (`source_not_writable`, `permission_denied`,
+  `version_conflict`, `timeout`, `stall`, …; never the note's text), linked to
+  **Jobs Watch** narrowed to `webhook_voicenotes` jobs
+  (`#jobs/webhook_voicenotes`), which shows each job's error as such a code.
+
+## Rotate or revoke
+
+- **Rotate** (Connections → Webhooks → VoiceNotes) makes a new URL. The old one
+  keeps working for an hour, long enough to paste the new one into VoiceNotes.
+- **Revoke** ends the URL, and an old one still in its hour, at once. A revoked
+  or unknown URL answers `404`, the same answer as one that never existed. Use
+  it the moment a URL may have leaked, then generate a new one.
+
+## Limits
+
+- 30 requests a minute per sending address, checked before the URL is looked
+  up; then, for a URL that matched and before its body is read, a burst of 30
+  and 120 requests an hour; then a burst of 120 and 1,000 events a day. Both
+  apply to the URL. Over either limit the answer is `429`. Requests
+  with a wrong URL do not count against the real one, and neither does an event
+  sent again while its first delivery is queued or filed: it is answered with
+  the same job.
+- An event timestamp more than five minutes in the future counts as the time it
+  arrived, so it cannot freeze a page against later updates.
+- A body over 1 MiB is refused with `413` before it is read.
+- The token is kept out of every log line, error, job and request-log row, and
+  every answer carries `Cache-Control: no-store`. Memrain's own proxies do not
+  log request paths (cloudflared at its default level, the Caddy ingress without
+  an access log); if you put another proxy in front, keep its access log off
+  for `/hooks/` or have it drop the path.
+- The transcript is secret-scanned when it arrives, before it is queued, and
+  a credential in it is redacted there. The original of a redacted value is not
+  kept.

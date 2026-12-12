@@ -2,18 +2,26 @@
  * http/admin-api.ts — admin data endpoints (increment A2).
  *
  * The `/admin/api/*` data routes the admin SPA reads, on Bun.serve: the brain
- * stats and health report (Health page) plus credential management (Agents
- * page), which wraps the same OAuth provider + PAT store the `auth` CLI uses —
- * a unified `agents` view over oauth_clients + access_tokens with
- * per-credential usage, PAT mint/list/revoke, OAuth client register/revoke,
- * and the per-client token_ttl write side.
+ * stats plus credential management (Agents page), which wraps the same OAuth
+ * provider + PAT store the `auth` CLI uses — a unified `agents` view over
+ * oauth_clients + access_tokens with per-credential usage, PAT
+ * mint/list/revoke, OAuth client register/revoke, and the per-client
+ * token_ttl write side.
  *
  * EVERY route gates on `requireAdmin` itself — the public bearer guard exempts
  * `/admin*`, so there is no ambient protection here.
  */
-import { AGENT_CALL, NOT_PANEL_ROW } from "../mcp/request-log-db.ts";
+import { callerIsOwner, readBrainAccess, type BrainAccess } from "../core/caller-access.ts";
+import { effectiveReadSourceIds, effectiveTakesHolders } from "../core/auth-info.ts";
+import { chatOwnerAccess } from "../core/chat/chat-access.ts";
+import { OPERATOR_CHAT_OWNER } from "../core/chat/store.ts";
+import { runWithIsolation } from "../core/member-isolation.ts";
+import { spendReport } from "../core/spend-report.ts";
+import { adminTimeseries, AGENT_CALL, NOT_PANEL_ROW, type TimeseriesDays } from "../core/admin-timeseries.ts";
 import { onboardingSteps, type OnboardingStatus } from "../core/admin-onboarding.ts";
-import { adminHealthReport } from "../core/admin-health.ts";
+import { graphHubs } from "../core/links.ts";
+import { requestLogDbEnabled } from "../mcp/request-log-db.ts";
+import { requestLogRetentionDays } from "../core/request-log-retention.ts";
 import { resolveIssuer } from "./oauth-metadata.ts";
 import { patNameSpendConflict } from "../core/budget.ts";
 import { assertCredentialScoped } from "../core/requester-scope.ts";
@@ -22,6 +30,7 @@ import type { Storage } from "../core/storage.ts";
 import type { Engine } from "../core/engine/interface.ts";
 import { getSource, listSources } from "../core/sources.ts";
 import { brainHealthMetrics } from "../core/source-health.ts";
+import { getCalibrationProfile } from "../core/synthesis/reads.ts";
 import {
   clientGrantSnapshot,
   GrantConflictError,
@@ -30,16 +39,41 @@ import {
   GrantReauthRequiredError,
   GrantValidationError,
   isAllowedRedirectUri,
+  InvalidTokenError,
   OAuthProvider,
+  patGrantView,
   resolvePatGrant,
   validateTokenEndpointAuthMethod,
 } from "../core/oauth-provider.ts";
 import type { GrantChange, TenantMode } from "../core/oauth-provider.ts";
 import { isToolSurface } from "../mcp/surface.ts";
+import { isTrustTier } from "../core/trust-tier.ts";
 import { normalizeScopesInput } from "../core/scope.ts";
 import { isSameOriginPost } from "./same-origin.ts";
 import { handleAdminTool } from "./admin-tool.ts";
+import { defaultConnectorDeps, handleAdminConnectors } from "./admin-connectors.ts";
+import { handleAdminNotifications } from "./admin-notifications.ts";
+import { handleAdminWebhooks } from "./admin-webhooks.ts";
+import { isValidKind } from "../core/jobs/handlers.ts";
+import { classifyJobError } from "../core/jobs/error-classify.ts";
+import { VOICENOTES_WEBHOOK_JOB_KIND, voicenotesErrorCode } from "../core/webhooks/voicenotes-job.ts";
+import { handleAdminTelegram } from "./admin-telegram.ts";
+import { handleAdminEval } from "./admin-eval.ts";
+import { handleAdminApprovals } from "./admin-approvals.ts";
+import { adminAccessNeedsStepUp, handleAdminAccess, isAdminAccessPath } from "./admin-access.ts";
+import { AccessModelError } from "../core/collection-holders.ts";
+import { handleUnreadSources, isUnreadSourcesPath } from "./admin-unread-sources.ts";
+import { handleAdminCollections, isAdminCollectionsPath } from "./admin-collections.ts";
+import { handleAdminSettings, isAdminSettingsPath } from "./admin-settings.ts";
+import { handleAdminAutonomy } from "./admin-autonomy.ts";
+import { handleAdminOffice } from "./admin-office.ts";
+import { handleChatApi } from "./chat-api.ts";
+import { handleFeedbackApi } from "./feedback-api.ts";
+import { operatorOwner } from "../core/chat/chat-service.ts";
+import type { SonnetFn } from "../core/llm/sonnet.ts";
+import { controlDaemon, daemonsStatus } from "../core/daemons/status.ts";
 import { OperationError } from "../core/operation-error.ts";
+import { applyCreationScope, CollectionError, parseCreationReads, type CreationReads } from "../core/collections.ts";
 import type { RateLimiter } from "../mcp/rate_limit.ts";
 import type { SearchOptions } from "../core/search/hybrid.ts";
 
@@ -55,8 +89,10 @@ export interface AdminApiDeps {
   toolLimiter?: RateLimiter;
   /** Hermetic query-embedder seam for the tool route (tests only). */
   embedQuery?: SearchOptions["embedQuery"];
-  /** The live admin session's id. */
+  /** The live admin session's id, which a connector OAuth state is bound to. */
   adminSessionId?: (req: Request) => string | null;
+  /** Fake model for the chat routes (tests only). */
+  chatModel?: SonnetFn;
   /**
    * Whether the session holds a fresh passkey step-up (http/admin.ts). Unset:
    * every grant change that widens authority is refused.
@@ -64,6 +100,10 @@ export interface AdminApiDeps {
   sessionFresh?: (req: Request) => Promise<boolean>;
   /** Signs a grant plan with the admin secret (http/admin.ts). Unset: no grant apply. */
   signGrantPlan?: (canonical: string) => string;
+  /** The static public bearer is configured; a source flag's reader list names it (core/source-flags.ts). */
+  publicBearer?: boolean;
+  /** Signals this process to restart (tests only; default: core/settings-boot.ts requestSelfRestart). */
+  restartProcess?: () => void;
 }
 
 /** A client's grant as the editor reads it: the snapshot plus revision and labels. */
@@ -103,8 +143,7 @@ const isIdList = (v: unknown): v is string[] =>
 
 /**
  * The grant change a rescope body names. Every field is optional and omitted
- * means unchanged; `null` clears the fence, the budget or the trust floor
- * (a floor can only be cleared).
+ * means unchanged; `null` clears the fence, the budget or the trust floor.
  */
 function parseGrantChange(body: Record<string, unknown>): GrantChange | string {
   const change: GrantChange = {};
@@ -148,11 +187,9 @@ function parseGrantChange(body: Record<string, unknown>): GrantChange | string {
     }
     change.budgetUsdPerDay = b as number | null;
   }
-  // Only clearing is accepted: credentials with a trust floor are refused at
-  // verify, so setting one would lock the client out.
   if (body.min_trust !== undefined) {
-    if (body.min_trust !== null) return "min_trust can only be cleared (null); this brain refuses credentials that carry a trust floor";
-    change.minTrust = null;
+    if (body.min_trust !== null && !isTrustTier(body.min_trust)) return "min_trust must be owner, member, agent or external, or null";
+    change.minTrust = body.min_trust as GrantChange["minTrust"];
   }
   return change;
 }
@@ -183,9 +220,31 @@ const cooldownRefusal = (until: number) =>
 const STEP_UP_REQUIRED = new Set<string>([
   "/admin/api/register-client",
   "/admin/api/api-keys",
+  "/admin/api/enrollments",
   "/admin/api/set-redirect-uris",
   "/admin/api/update-client-ttl",
+  // Restarting signs every operator out and interrupts the brain for its boot time.
+  "/admin/api/system/restart",
 ]);
+
+/** POSTs that widen who reads or writes what; the narrowing direction of each stays open. */
+const STEP_UP_PATTERNS: readonly RegExp[] = [
+  // A new or rotated webhook URL is a credential, and the member switch decides who may make one; revoking one stays open.
+  /^\/admin\/api\/webhooks\/[^/]+\/(?:generate|rotate)$/,
+  // The Telegram bot token, the webhook it is pointed at, and who may ask it.
+  /^\/admin\/api\/telegram\/(?:token|connect|link|chats\/confirm)$/,
+  // A Slack or Teams incoming-webhook URL is a credential to post into that channel; changing or removing a
+  // channel can silence the alerts, so a stolen session alone must not do it.
+  /^\/admin\/api\/notifications\/channels(?:\/(?:update|remove))?$/,
+];
+
+/**
+ * GETs that need the same step-up: approving a provider's app for the whole
+ * organization starts with a navigation, not a POST.
+ */
+const STEP_UP_GET_PATTERNS: readonly RegExp[] = [
+  /^\/admin\/api\/connectors\/[^/]+\/admin-consent$/,
+];
 
 /** 403 reauth_required unless the session holds a fresh step-up; an unwired check refuses. */
 async function stepUpRefusal(req: Request, deps: AdminApiDeps): Promise<Response | null> {
@@ -194,6 +253,20 @@ async function stepUpRefusal(req: Request, deps: AdminApiDeps): Promise<Response
 }
 /** Log the real cause server-side; return a generic message — don't leak
  *  internal / SQL error text to the client (even an admin one). */
+// The Overview polls full-stats; the health aggregate reads every chunk's text,
+// so polls share one computation per minute instead of each running it.
+const HEALTH_CACHE_MS = 60_000;
+const healthCache = new WeakMap<Engine, { at: number; value: Promise<Awaited<ReturnType<typeof brainHealthMetrics>>> }>();
+function cachedBrainHealth(engine: Engine): ReturnType<typeof brainHealthMetrics> {
+  const hit = healthCache.get(engine);
+  if (hit && Date.now() - hit.at < HEALTH_CACHE_MS) return hit.value;
+  const value = brainHealthMetrics(engine);
+  healthCache.set(engine, { at: Date.now(), value });
+  // A failed computation is not kept: the next poll tries again.
+  value.catch(() => { if (healthCache.get(engine)?.value === value) healthCache.delete(engine); });
+  return value;
+}
+
 function serverError(route: string, e: unknown): Response {
   console.error(`[admin-api] ${route} failed:`, e instanceof Error ? e.message : e);
   return Response.json({ error: "internal error" }, { status: 500 });
@@ -210,6 +283,62 @@ export interface GrantUsage {
 }
 
 const EMPTY_USAGE: GrantUsage = { requests_today: 0, total_requests: 0, last_used_at: null };
+
+/**
+ * A personal access token as the Agents page lists it. The OAuth-only fields
+ * stay null; source_id and federated_read carry the token's write source and
+ * read set, so both kinds read the same way.
+ */
+export interface PatAgentRow {
+  auth_type: "api_key";
+  id: string;
+  name: string;
+  grant_types: null;
+  /** Space-separated, like an OAuth client's scope. Empty when the token holds none. */
+  scope: string;
+  token_ttl: null;
+  source_id: string;
+  /** The read set the token stores. */
+  federated_read: string[];
+  redirect_uris: null;
+  tenant_mode: null;
+  grant_revision: number;
+  status: string;
+  created_at: string;
+  usage: GrantUsage;
+  member_id: string | null;
+  profile: string | null;
+  tool_surface: string;
+  min_trust: string | null;
+  budget_usd_per_day: number | null;
+  takes_holders: string[] | null;
+  /** Sources a call under the token also reads, through its collections. */
+  also_readable: string[] | null;
+  /** The takes holders a call under the token sees; null when it sees every holder. */
+  takes_holders_effective: string[] | null;
+  /** Why the verifier refuses the token (revoked, member disabled), when it does; the two fields above are then null. */
+  effective_error: string | null;
+}
+
+type PatEffective = Pick<PatAgentRow, "also_readable" | "takes_holders_effective" | "effective_error">;
+
+/** A token's grant as the verifier resolves it for a call: the same path a queued job re-checks. */
+async function patEffective(provider: OAuthProvider, brain: BrainAccess, id: string, granted: string[]): Promise<PatEffective> {
+  try {
+    const auth = { ...(await provider.resolvePrincipal({ kind: "pat", id })), token: "", expiresAt: 0, isPublic: false };
+    return {
+      also_readable: (effectiveReadSourceIds(auth) ?? []).filter((s) => !granted.includes(s)),
+      takes_holders_effective: effectiveTakesHolders(auth, { owner: callerIsOwner(auth, brain) }) ?? null,
+      effective_error: null,
+    };
+  } catch (e) {
+    if (e instanceof InvalidTokenError) return { also_readable: null, takes_holders_effective: null, effective_error: e.message };
+    // One token that cannot be resolved must not take the whole credentials list down with it.
+    // The error text can carry a connection string, so only the error class is logged.
+    console.error(`[admin-api] agents: resolving token ${id} failed (${e instanceof Error ? e.name : typeof e})`);
+    return { also_readable: null, takes_holders_effective: null, effective_error: "could not be resolved" };
+  }
+}
 
 /**
  * Aggregate `mcp_request_log` into a usage map keyed by CREDENTIAL identity
@@ -273,8 +402,8 @@ function parseTokenTtl(raw: unknown): number | null {
 }
 
 /**
- * Dispatch an `/admin/api/*` data route. Returns a Response (404 for an
- * unknown data route), or null when the path is not under `/admin/api/`.
+ * Dispatch an `/admin/api/*` data route. Returns a Response, or null when the
+ * path is not a data route (so the caller can fall through to 404).
  */
 export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps): Promise<Response | null> {
   const p = url.pathname;
@@ -291,10 +420,13 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
     }
     const cooldown = COOLDOWN_ALLOWED.has(p) ? null : deps.sessionCooldown?.(req) ?? null;
     if (cooldown !== null) return cooldownRefusal(cooldown);
-    if (STEP_UP_REQUIRED.has(p)) {
+    if (STEP_UP_REQUIRED.has(p) || STEP_UP_PATTERNS.some((re) => re.test(p)) || adminAccessNeedsStepUp(p)) {
       const refused = await stepUpRefusal(req, deps);
       if (refused) return refused;
     }
+  } else if (STEP_UP_GET_PATTERNS.some((re) => re.test(p))) {
+    const refused = await stepUpRefusal(req, deps);
+    if (refused) return refused;
   }
   const engine = deps.storage.engine();
 
@@ -307,37 +439,104 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
     });
   }
 
-  // GET /admin/api/full-stats — brain health + corpus counts (Health page).
+  if (p === "/admin/api/connectors" || p.startsWith("/admin/api/connectors/")) {
+    const r = await handleAdminConnectors(req, url, {
+      ...defaultConnectorDeps(deps.storage, deps.publicUrl, deps.adminSessionId ?? (() => null)),
+      ...(deps.sessionFresh ? { sessionFresh: deps.sessionFresh } : {}),
+    });
+    if (r) return r;
+  }
+  if (p.startsWith("/admin/api/write-gate/") || p.startsWith("/admin/api/trust/")) {
+    const r = await handleAdminApprovals(req, url, deps.storage).catch((e: unknown) => serverError("write-gate", e));
+    if (r) return r;
+  }
+  if (isUnreadSourcesPath(p)) {
+    const r = await handleUnreadSources(req, url, engine, {
+      ...(deps.sessionFresh ? { sessionFresh: deps.sessionFresh } : {}),
+      ...(deps.signGrantPlan ? { signGrantPlan: deps.signGrantPlan } : {}),
+    }).catch((e: unknown) => serverError("unread-sources", e));
+    if (r) return r;
+  }
+  if (isAdminSettingsPath(p)) {
+    const r = await handleAdminSettings(req, url, engine, {
+      ...(deps.sessionFresh ? { sessionFresh: deps.sessionFresh } : {}),
+      ...(deps.restartProcess ? { restartProcess: deps.restartProcess } : {}),
+    }).catch((e: unknown) => serverError("settings", e));
+    if (r) return r;
+  }
+  if (isAdminCollectionsPath(p)) {
+    const r = await handleAdminCollections(req, url, engine, {
+      ...(deps.sessionFresh ? { sessionFresh: deps.sessionFresh } : {}),
+    }).catch((e: unknown) => serverError("collections", e));
+    if (r) return r;
+  }
+  if (isAdminAccessPath(p)) {
+    const r = await handleAdminAccess(req, url, deps.storage, { publicBearer: deps.publicBearer === true }).catch((e: unknown) => serverError("access", e));
+    if (r) return r;
+  }
+  if (p === "/admin/api/chat" || p.startsWith("/admin/api/chat/")) {
+    const r = await handleChatApi(req, url, {
+      storage: deps.storage,
+      ...(deps.chatModel ? { chatModel: deps.chatModel } : {}),
+      ...(deps.embedQuery ? { embedQuery: deps.embedQuery } : {}),
+    }).catch((e: unknown) => serverError("chat", e));
+    if (r) return r;
+  }
+  if (p === "/admin/api/feedback") return handleFeedbackApi(req, { storage: deps.storage, owner: operatorOwner() }).catch((e: unknown) => serverError("feedback", e));
+  if (p === "/admin/api/office") {
+    const r = await handleAdminOffice(req, url, engine).catch((e: unknown) => serverError("office", e));
+    if (r) return r;
+  }
+  if (p === "/admin/api/spend/paused" || p === "/admin/api/spend/resume") {
+    const r = await handleAdminAutonomy(req, url, engine).catch((e: unknown) => serverError("spend-paused", e));
+    if (r) return r;
+  }
+
+  if (p === "/admin/api/webhooks" || p.startsWith("/admin/api/webhooks/")) {
+    const r = await handleAdminWebhooks(req, url, engine, deps.publicUrl);
+    if (r) return r;
+  }
+
+  if (p === "/admin/api/telegram" || p.startsWith("/admin/api/telegram/")) {
+    const r = await handleAdminTelegram(req, url, { engine, publicUrl: deps.publicUrl });
+    if (r) return r;
+  }
+
+  if (p === "/admin/api/notifications" || p.startsWith("/admin/api/notifications/")) {
+    const r = await handleAdminNotifications(req, url, engine, { publicUrl: deps.publicUrl });
+    if (r) return r;
+  }
+
+  if (p.startsWith("/admin/api/eval/")) {
+    const r = await handleAdminEval(req, url, { storage: deps.storage, ...(deps.embedQuery ? { embedQuery: deps.embedQuery } : {}) });
+    if (r) return r;
+  }
+
+  // GET /admin/api/full-stats — brain health + corpus counts (Overview).
   // `?counts=0` skips the whole-table counts for the frequent health poll.
   if (p === "/admin/api/full-stats" && req.method === "GET") {
     try {
-      const health = await brainHealthMetrics(engine);
+      const health = await cachedBrainHealth(engine);
       if (url.searchParams.get("counts") === "0") return Response.json({ health, counts: null });
       const counts = await engine.query<{
         documents: number;
         pages: number;
         chunks: number;
+        facts: number;
+        entities: number;
         links: number;
       }>(
         `SELECT
            (SELECT count(*) FROM documents WHERE deleted_at IS NULL)::int AS documents,
            (SELECT count(*) FROM pages WHERE deleted_at IS NULL)::int AS pages,
            (SELECT count(*) FROM chunks)::int AS chunks,
+           (SELECT count(*) FROM entity_facts WHERE forgotten_at IS NULL)::int AS facts,
+           (SELECT count(DISTINCT entity_slug) FROM entity_facts WHERE forgotten_at IS NULL)::int AS entities,
            (SELECT count(*) FROM links)::int AS links`,
       );
       return Response.json({ health, counts: counts.rows[0] ?? null });
     } catch (e) {
       return serverError("full-stats", e);
-    }
-  }
-
-  // GET /admin/api/health-report — schema, housekeeping, today's spend and the
-  // review queues the CLI works (Health page).
-  if (p === "/admin/api/health-report" && req.method === "GET") {
-    try {
-      return Response.json(await adminHealthReport(engine), { headers: { "Cache-Control": "no-store" } });
-    } catch (e) {
-      return serverError("health-report", e);
     }
   }
 
@@ -377,32 +576,55 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
         status: string;
         created_at: string;
         last_used_at: string | null;
+        permissions: unknown;
+        scopes: unknown;
+        member_id: string | null;
+        profile: string | null;
+        tool_surface: string | null;
+        min_trust: string | null;
+        budget_usd_per_day: unknown;
+        grant_revision: number;
       }>(
         `SELECT id, name,
                 CASE WHEN revoked_at IS NOT NULL THEN 'revoked' ELSE 'active' END AS status,
-                created_at::text AS created_at, last_used_at::text AS last_used_at
+                created_at::text AS created_at, last_used_at::text AS last_used_at,
+                permissions, scopes, member_id, profile, tool_surface, min_trust, budget_usd_per_day,
+                grant_revision::int AS grant_revision
            FROM access_tokens
           ORDER BY created_at DESC`,
       );
+      const provider = new OAuthProvider({ engine });
+      const brain = await readBrainAccess(engine);
+      const grants = keys.rows.map((k) => patGrantView(k));
+      // shortcut: one verifier resolve per token; fine for a handful of tokens, batch it if a brain holds hundreds.
+      const effective = await Promise.all(keys.rows.map((k, i) => patEffective(provider, brain, String(k.id), grants[i]!.read_sources)));
       const agents = [
         ...clients.rows.map((c) => ({ auth_type: "oauth" as const, ...c, usage: usage.get(c.id) ?? EMPTY_USAGE })),
-        ...keys.rows.map((k) => {
+        ...keys.rows.map((k, i): PatAgentRow => {
           const u = usage.get(k.name) ?? EMPTY_USAGE;
+          const grant = grants[i]!;
           return {
-            auth_type: "api_key" as const,
+            auth_type: "api_key",
             id: String(k.id),
             name: k.name,
             grant_types: null,
-            scope: null,
+            scope: grant.scopes.join(" "),
             token_ttl: null,
-            source_id: null,
-            federated_read: null,
+            source_id: grant.write_source,
+            federated_read: grant.read_sources,
             redirect_uris: null,
             tenant_mode: null,
-            grant_revision: null,
+            grant_revision: Number(k.grant_revision),
             status: k.status,
             created_at: k.created_at,
             usage: { ...u, last_used_at: u.last_used_at ?? k.last_used_at },
+            member_id: k.member_id,
+            profile: k.profile,
+            tool_surface: k.tool_surface ?? "full",
+            min_trust: k.min_trust,
+            budget_usd_per_day: k.budget_usd_per_day == null ? null : Number(k.budget_usd_per_day),
+            takes_holders: grant.takes_holders,
+            ...effective[i]!,
           };
         }),
       ];
@@ -435,11 +657,18 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
   // `source` (write source), `read` (extra read sources) and `scopes` (read
   // and/or write) are validated exactly as `auth create` validates them.
   if (p === "/admin/api/api-keys" && req.method === "POST") {
-    let body: { name?: unknown; source?: unknown; read?: unknown; scopes?: unknown };
+    let body: { name?: unknown; source?: unknown; read?: unknown; scopes?: unknown; reads?: unknown };
     try {
       body = (await req.json()) as typeof body;
     } catch {
       return badRequest("invalid JSON body");
+    }
+    // What the key reads through collections once the brain switches: all-open, personal or none.
+    let reads: CreationReads | undefined;
+    try {
+      reads = parseCreationReads(body.reads);
+    } catch (e) {
+      return badRequest(e instanceof Error ? e.message : "invalid reads");
     }
     const name = typeof body.name === "string" ? body.name.trim() : "";
     if (!name) return badRequest("name required");
@@ -462,6 +691,9 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
     } catch (e) {
       return badRequest(e instanceof Error ? e.message : "invalid token grant");
     }
+    if (reads !== undefined && grant.sourceGrant === undefined) {
+      return badRequest("reads applies to a key with a source; a key with no source reads everything");
+    }
     try {
       await assertCredentialScoped(engine, { sourceId: grant.sourceGrant ?? null }, "token", name);
     } catch (e) {
@@ -478,23 +710,30 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
       }
       const token = "memrain_" + randomBytes(32).toString("hex");
       // JSONB params are JS objects, never pre-stringified (double-encode bug class).
-      const inserted = await engine.query<{ id: number | string }>(
-        // A re-minted name keeps its predecessor's daily cap (spend is booked
-        // under the name).
-        `INSERT INTO access_tokens (name, token_hash, scopes, permissions, budget_usd_per_day)
-         VALUES ($1, $2, $3::text[], $4::jsonb,
-                 (SELECT p.budget_usd_per_day FROM access_tokens p
-                 WHERE p.name = $1 ORDER BY p.id DESC LIMIT 1)) RETURNING id`,
-        [
-          name,
-          sha256Hex(token),
-          grant.scopes,
-          {
-            takes_holders: ["world"],
-            ...(grant.sourceGrant !== undefined ? { source_id: grant.sourceGrant } : {}),
-          },
-        ],
-      );
+      // The key and its collections scope land together (in legacy mode the scope records nothing).
+      const { inserted, scope } = await engine.transaction(async (tx) => {
+        const inserted = await tx.query<{ id: number | string }>(
+          // A re-minted name keeps its predecessor's daily cap (spend is booked
+          // under the name).
+          `INSERT INTO access_tokens (name, token_hash, scopes, permissions, budget_usd_per_day)
+           VALUES ($1, $2, $3::text[], $4::jsonb,
+                   (SELECT p.budget_usd_per_day FROM access_tokens p
+                   WHERE p.name = $1 ORDER BY p.id DESC LIMIT 1)) RETURNING id`,
+          [
+            name,
+            sha256Hex(token),
+            grant.scopes,
+            {
+              takes_holders: ["world"],
+              ...(grant.sourceGrant !== undefined ? { source_id: grant.sourceGrant } : {}),
+            },
+          ],
+        );
+        const scope = grant.sourceGrant === undefined
+          ? null
+          : await applyCreationScope(tx, { kind: "token", id: name }, reads, { actor: "admin", via: "admin_api" });
+        return { inserted, scope };
+      });
       return Response.json({
         ok: true,
         id: String(inserted.rows[0]?.id ?? ""),
@@ -502,9 +741,11 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
         token,
         scopes: grant.scopes,
         ...(grant.sourceGrant !== undefined ? { source_id: grant.sourceGrant } : {}),
+        ...(scope?.applied ? { reads: { mode: scope.mode, grants: scope.grants } } : {}),
         note: "Store the token now — only its hash persists.",
       });
     } catch (e) {
+      if (e instanceof CollectionError) return badRequest(e.message);
       return serverError("api-keys-mint", e);
     }
   }
@@ -778,6 +1019,8 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
       if (e instanceof GrantValidationError) {
         return Response.json({ error: "invalid_grant", reasons: e.reasons }, { status: 400 });
       }
+      // A read list is decided by collections now; changing it is refused, not a server fault.
+      if (e instanceof AccessModelError) return Response.json({ error: e.code, message: e.message }, { status: 409 });
       return serverError("rescope-client", e);
     }
   }
@@ -923,6 +1166,234 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
     }
   }
 
+  // GET /admin/api/enrollments?client_id= — enrollment codes and the people
+  // who redeemed them (= `auth enrollments`), never the code itself.
+  if (p === "/admin/api/enrollments" && req.method === "GET") {
+    const clientId = url.searchParams.get("client_id") ?? undefined;
+    try {
+      const rows = await new OAuthProvider({ engine }).listEnrollments(clientId);
+      return Response.json({ count: rows.length, enrollments: rows });
+    } catch (e) {
+      return serverError("enrollments-list", e);
+    }
+  }
+
+  // POST /admin/api/enrollments — issue a one-time enrollment code
+  // (= `auth enroll`). The code is returned ONCE; only its hash persists.
+  // `replaces` issues it for the same person as an earlier enrollment.
+  if (p === "/admin/api/enrollments" && req.method === "POST") {
+    let body: {
+      source?: unknown;
+      read?: unknown;
+      label?: unknown;
+      client_id?: unknown;
+      ttl_seconds?: unknown;
+      replaces?: unknown;
+    };
+    try {
+      body = (await req.json()) as typeof body;
+    } catch {
+      return badRequest("invalid JSON body");
+    }
+    const optString = (v: unknown): v is string | undefined =>
+      v === undefined || (typeof v === "string" && v.length > 0);
+    if (!optString(body.source) || !optString(body.label) || !optString(body.client_id) || !optString(body.replaces)) {
+      return badRequest("source, label, client_id and replaces must be non-empty strings when given");
+    }
+    if (body.source === undefined && body.replaces === undefined) return badRequest("source or replaces required");
+    if (
+      body.read !== undefined &&
+      (!Array.isArray(body.read) || !body.read.every((x) => typeof x === "string" && x.length > 0))
+    ) {
+      return badRequest("read must be an array of source ids");
+    }
+    if (
+      body.ttl_seconds !== undefined &&
+      (typeof body.ttl_seconds !== "number" || !Number.isInteger(body.ttl_seconds) || body.ttl_seconds <= 0)
+    ) {
+      return badRequest("ttl_seconds must be a positive integer");
+    }
+    try {
+      const r = await new OAuthProvider({ engine }).issueEnrollment(
+        {
+          ...(body.source !== undefined ? { sourceId: body.source } : {}),
+          ...(Array.isArray(body.read) && body.read.length > 0 ? { federatedRead: body.read as string[] } : {}),
+          ...(body.label !== undefined ? { label: body.label } : {}),
+          ...(body.client_id !== undefined ? { clientId: body.client_id } : {}),
+          ...(typeof body.ttl_seconds === "number" ? { ttlSeconds: body.ttl_seconds } : {}),
+          ...(body.replaces !== undefined ? { replaces: body.replaces } : {}),
+        },
+        { actor: "admin", via: "admin_api" },
+      );
+      return Response.json({
+        ok: true,
+        enrollment_id: r.id,
+        code: r.code,
+        source_id: r.sourceId,
+        federated_read: r.federatedRead,
+        label: r.label,
+        client_id: r.clientId,
+        spend_id: r.spendId,
+        replaces: r.replaces,
+        expires_at: r.expiresAt,
+        note: "Give this code to the person. It works once — store nothing else.",
+      });
+    } catch (e) {
+      // Every refusal here is an operator input problem (unknown source,
+      // client or enrollment, a client not in enrollment mode, a ttl out of
+      // range); the messages name ids the operator typed, nothing internal.
+      const msg = e instanceof Error ? e.message : "";
+      if (/^(?:Unknown |Client '|ttl must|an enrollment needs)/.test(msg)) return badRequest(msg);
+      return serverError("enrollments-issue", e);
+    }
+  }
+
+  // POST /admin/api/revoke-enrollment — kill a code nobody redeemed yet
+  // (= `auth revoke-enrollment`). Audited.
+  if (p === "/admin/api/revoke-enrollment" && req.method === "POST") {
+    let body: { id?: unknown };
+    try {
+      body = (await req.json()) as typeof body;
+    } catch {
+      return badRequest("invalid JSON body");
+    }
+    if (typeof body.id !== "string" || body.id.length === 0) return badRequest("id required");
+    try {
+      const ok = await new OAuthProvider({ engine }).revokeEnrollment(body.id, { actor: "admin", via: "admin_api" });
+      if (!ok) {
+        return Response.json({ error: `no live enrollment "${body.id}" (used, revoked or unknown)` }, { status: 404 });
+      }
+      return Response.json({ ok: true, enrollment_id: body.id, revoked: true });
+    } catch (e) {
+      return serverError("revoke-enrollment", e);
+    }
+  }
+
+  // POST /admin/api/revoke-grant — cut off one person who redeemed her code:
+  // revoke the enrollment and delete every token minted under it
+  // (= `auth revoke-grant`). Others on the same connector are untouched.
+  if (p === "/admin/api/revoke-grant" && req.method === "POST") {
+    let body: { id?: unknown };
+    try {
+      body = (await req.json()) as typeof body;
+    } catch {
+      return badRequest("invalid JSON body");
+    }
+    if (typeof body.id !== "string" || body.id.length === 0) return badRequest("id required");
+    try {
+      const r = await new OAuthProvider({ engine }).revokeGrant(body.id, { actor: "admin", via: "admin_api" });
+      if (!r.revoked) return Response.json({ error: `no enrollment "${body.id}"` }, { status: 404 });
+      return Response.json({ ok: true, enrollment_id: body.id, revoked: true, tokens_deleted: r.tokens });
+    } catch (e) {
+      return serverError("revoke-grant", e);
+    }
+  }
+
+  // GET /admin/api/requests?page=N — recent MCP request log rows (RequestLog
+  // page). The table (mig 046) exists; a request-logger populates it. Paginated.
+  if (p === "/admin/api/requests" && req.method === "GET") {
+    try {
+      const PER = 25;
+      const page = Math.max(1, Math.floor(Number(url.searchParams.get("page")) || 1));
+      // Optional filters (all parameterized) so an operator can isolate one
+      // agent's traffic, one operation, or the failures. `total` honours the
+      // same filter so pagination stays correct.
+      const filters: unknown[] = [];
+      const clauses: string[] = [];
+      const agent = url.searchParams.get("agent");
+      if (agent) { filters.push(agent); clauses.push(`agent_name = $${filters.length}`); }
+      const operation = url.searchParams.get("operation");
+      if (operation) { filters.push(operation); clauses.push(`operation = $${filters.length}`); }
+      const status = url.searchParams.get("status");
+      if (status) { filters.push(status); clauses.push(`status = $${filters.length}`); }
+      const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+      // On a team brain a member's call parameters (search text, slugs) are its
+      // own: the panel shows them only for the owner's credentials and keys
+      // bound to nobody, unless access.owner_reads_members is on.
+      const panel = await chatOwnerAccess(engine, OPERATOR_CHAT_OWNER);
+      const hideMembers = panel.isolation !== null && panel.isolation.closed.length > 0;
+      const brain = hideMembers ? await readBrainAccess(engine) : null;
+      const othersCall = `EXISTS (
+            SELECT 1 FROM access_tokens t WHERE t.name = mcp_request_log.token_name AND t.member_id IS DISTINCT FROM $${filters.length + 3} AND t.member_id IS NOT NULL
+            UNION ALL SELECT 1 FROM oauth_clients c WHERE c.client_id = mcp_request_log.token_name AND c.member_id IS DISTINCT FROM $${filters.length + 3} AND c.member_id IS NOT NULL
+            UNION ALL SELECT 1 FROM oauth_enrollments n WHERE n.client_id = mcp_request_log.token_name AND n.member_id IS DISTINCT FROM $${filters.length + 3} AND n.member_id IS NOT NULL)`;
+      const paramsSql = !hideMembers ? "params, left(error_message, 300) AS error_message"
+        : `CASE WHEN ${othersCall} THEN NULL ELSE params END AS params,
+           CASE WHEN ${othersCall} AND error_message IS NOT NULL THEN 'withheld: another member''s request' ELSE left(error_message, 300) END AS error_message`;
+      const rows = await engine.query<Record<string, unknown>>(
+        // error_message capped (left(...,300)) — admin-only, but it can carry
+        // upstream payload/path text; no need to ship the raw blob to the UI.
+        // `params` is stored already-redacted (param-redaction.ts), so shipping
+        // it lets the operator see WHAT a misbehaving agent called.
+        `SELECT id, token_name, agent_name, operation, latency_ms, status, ${paramsSql},
+                created_at::text AS created_at
+           FROM mcp_request_log ${where}
+          ORDER BY created_at DESC, id DESC
+          LIMIT $${filters.length + 1} OFFSET $${filters.length + 2}`,
+        hideMembers ? [...filters, PER, (page - 1) * PER, brain?.ownerMember ?? null] : [...filters, PER, (page - 1) * PER],
+      );
+      const total = await engine.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM mcp_request_log ${where}`,
+        filters,
+      );
+      return Response.json({
+        page,
+        per_page: PER,
+        total: total.rows[0]?.n ?? 0,
+        rows: rows.rows,
+        db_enabled: requestLogDbEnabled(),
+        retention_days: requestLogRetentionDays(),
+      });
+    } catch (e) {
+      return serverError("requests", e);
+    }
+  }
+
+  // GET /admin/api/jobs/watch[?kind=<kind>] — job queue snapshot (JobsWatch
+  // page): status counts + the most-recent jobs, of one kind when asked, and
+  // the kinds present so the page can offer them.
+  if (p === "/admin/api/jobs/watch" && req.method === "GET") {
+    try {
+      const kindParam = url.searchParams.get("kind");
+      const kind = kindParam !== null && kindParam !== "" && isValidKind(kindParam) ? kindParam : null;
+      const counts = await engine.query<{ status: string; n: number }>(
+        "SELECT status, count(*)::int AS n FROM jobs WHERE ($1::text IS NULL OR kind = $1) GROUP BY status ORDER BY status",
+        [kind],
+      );
+      const rows = await engine.query<Record<string, unknown> & { kind: string; last_error: string | null }>(
+        `SELECT id, kind, status, retry_count, left(last_error, 500) AS last_error,
+                created_at::text AS created_at,
+                started_at::text AS started_at, finished_at::text AS finished_at
+           FROM jobs
+          WHERE ($1::text IS NULL OR kind = $1)
+          ORDER BY created_at DESC
+          LIMIT 25`,
+        [kind],
+      );
+      // A job's error text can quote what it was working on (a slug, a model's
+      // reply), so the page gets a fixed code instead of the text.
+      const recent = rows.rows.map(({ last_error, ...j }) => ({
+        ...j,
+        error_code: last_error ? (j.kind === VOICENOTES_WEBHOOK_JOB_KIND ? voicenotesErrorCode(last_error) : classifyJobError(last_error)) : null,
+      }));
+      const kinds = await engine.query<{ kind: string }>("SELECT DISTINCT kind FROM jobs ORDER BY kind");
+      return Response.json({ counts: counts.rows, recent, kinds: kinds.rows.map((k) => k.kind), kind });
+    } catch (e) {
+      return serverError("jobs-watch", e);
+    }
+  }
+
+  // GET /admin/api/calibration/profile — the latest synthesis calibration
+  // scorecard (Calibration page). Null when no profile has been computed yet.
+  if (p === "/admin/api/calibration/profile" && req.method === "GET") {
+    try {
+      const profile = await getCalibrationProfile(engine);
+      return Response.json({ profile });
+    } catch (e) {
+      return serverError("calibration-profile", e);
+    }
+  }
+
   // GET /admin/api/agents/spend — per-OAuth-client daily spend vs budget cap.
   // The mig-081 spend ledger enforces budget_usd_per_day on paid ops; this is
   // the read side so an operator can see who is near their cap.
@@ -943,6 +1414,50 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
       return Response.json({ agents: rows.rows });
     } catch (e) {
       return serverError("agents-spend", e);
+    }
+  }
+
+  // GET /admin/api/spend/report?days=N — the ledger by model, feature and
+  // spender, with the calls the totals cannot price.
+  if (p === "/admin/api/spend/report" && req.method === "GET") {
+    const raw = url.searchParams.get("days");
+    const days = raw === null ? 7 : Number(raw);
+    if (!Number.isInteger(days) || days < 1 || days > 366) {
+      return badRequest("days must be a whole number from 1 to 366");
+    }
+    try {
+      return Response.json(await spendReport(engine, { days }));
+    } catch (e) {
+      return serverError("spend-report", e);
+    }
+  }
+
+  // GET /admin/api/timeseries?days=7|30|90 — per-UTC-day series for the
+  // Overview charts, with totals for the equal-length previous window.
+  if (p === "/admin/api/timeseries" && req.method === "GET") {
+    const raw = url.searchParams.get("days");
+    if (raw !== null && raw !== "7" && raw !== "30" && raw !== "90") {
+      return badRequest("days must be 7, 30 or 90");
+    }
+    try {
+      return Response.json(await adminTimeseries(engine, { days: Number(raw ?? 30) as TimeseriesDays }));
+    } catch (e) {
+      return serverError("timeseries", e);
+    }
+  }
+
+  // GET /admin/api/graph/hubs?limit=N — the most connected pages (Graph home).
+  if (p === "/admin/api/graph/hubs" && req.method === "GET") {
+    const raw = url.searchParams.get("limit");
+    if (raw !== null && !/^-?\d{1,9}$/.test(raw)) {
+      return badRequest("limit must be a whole number from 1 to 50");
+    }
+    try {
+      const access = await chatOwnerAccess(engine, OPERATOR_CHAT_OWNER);
+      return Response.json(await runWithIsolation(access.isolation, access.folder, () =>
+        graphHubs(engine, { limit: raw === null ? 20 : Number(raw), ...(access.isolation ? { closedSources: access.isolation.closed } : {}) })));
+    } catch (e) {
+      return serverError("graph-hubs", e);
     }
   }
 
@@ -978,6 +1493,33 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
     }
   }
 
+  // GET /admin/api/daemons — schedules, pauses, last runs, scheduler leader.
+  if (p === "/admin/api/daemons" && req.method === "GET") {
+    try {
+      return Response.json(await daemonsStatus(engine));
+    } catch (e) {
+      return serverError("daemons", e);
+    }
+  }
+
+  // POST /admin/api/daemons/control — pause, resume, enable or disable a
+  // daemon, for every source or one (= `memrain daemons ...`). Audited.
+  if (p === "/admin/api/daemons/control" && req.method === "POST") {
+    let body: { action?: unknown; daemon?: unknown; source_id?: unknown; reason?: unknown };
+    try {
+      body = (await req.json()) as typeof body;
+    } catch {
+      return badRequest("invalid JSON body");
+    }
+    if (body === null || typeof body !== "object") return badRequest("invalid JSON body");
+    try {
+      return Response.json(await controlDaemon(engine, body, "admin"));
+    } catch (e) {
+      if (e instanceof OperationError) return badRequest(e.message);
+      return serverError("daemons-control", e);
+    }
+  }
+
   // GET /admin/api/health-indicators — token-expiry + error-rate tiles.
   if (p === "/admin/api/health-indicators" && req.method === "GET") {
     try {
@@ -1007,6 +1549,5 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
     }
   }
 
-  // An unknown data route is a 404, never the SPA shell the static fallback would serve.
-  return Response.json({ error: "not_found" }, { status: 404, headers: { "Cache-Control": "no-store" } });
+  return null; // not a known data route
 }

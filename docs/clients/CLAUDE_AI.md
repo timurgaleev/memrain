@@ -88,5 +88,5 @@ On the host, `memrain auth list-clients` shows the client, its `grant_types`
 | Callback carries `error=unauthorized_client` | The client has no `authorization_code` grant, or it is a public client in `client` mode. Register it as above (with `--redirect-uris`, without `--token-endpoint-auth-method none`). |
 | Tools fail with `401` and `Bearer error="invalid_token"` after working for weeks | The refresh token expired or was revoked (`memrain auth invalidate-tokens`, a rescope). Disconnect and connect again. |
 | A tool returns `insufficient_scope` | The client was registered with `--scopes read`. Re-register with `'read write'`. |
-| `permission_denied`, "is operator-only and not callable by a tenant token" | Expected for `stats` and `run_doctor` on a scoped client. |
+| `permission_denied`, "is operator-only and not callable by a tenant token" | Expected for `stats`, `run_doctor`, `get_status_snapshot`, `jobs_*` and similar on a scoped client. |
 | `budget_exhausted` | The client's daily cap is spent. Raise it or wait for the UTC day. |

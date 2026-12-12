@@ -5,6 +5,7 @@
  * access tokens minted with a source and scopes.
  */
 import { afterEach, beforeEach, describe, expect, it, test } from "bun:test";
+import { collect } from "./helpers/collections.ts";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -534,11 +535,11 @@ describe("consent re-check at code exchange", () => {
   it("refuses a code approved before the client was rescoped, and the code is spent", async () => {
     const client = await webClient();
     const c = await code(client);
-    // Widening the read set keeps the write source, so the rescope itself
-    // leaves the unbound code in place: only the revision check catches it.
+    // A fence change keeps the write source, so the rescope itself leaves the
+    // unbound code in place: only the revision check catches it.
     await provider.rescopeClient(
       client.client_id,
-      { sourceId: "acme", federatedRead: ["acme", "beta"] },
+      { sourceId: "acme", boundSlugPrefixes: ["inbox"] },
       { actor: "ops", via: "cli" },
     );
     await expect(provider.exchangeAuthorizationCode(client, c, undefined, REDIRECT)).rejects.toThrow("grant changed");
@@ -596,6 +597,8 @@ describe("personal access tokens with a source and scopes", () => {
     const res = await mint({ name: "laptop-2", source: "acme", read: ["beta"], scopes: ["read"] });
     expect(res?.status).toBe(200);
     const { token } = (await res!.json()) as { token: string };
+    // The new owner key reads every open collection; acme and beta sit in one.
+    await collect(storage.engine(), "personal", ["acme", "beta"]);
     const info = await provider.verifyAccessToken(token);
     expect(info.sourceId).toBe("acme");
     expect(info.allowedSources).toEqual(["acme", "beta"]);

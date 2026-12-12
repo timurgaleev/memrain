@@ -130,7 +130,7 @@ describe("write-gate detector cost", () => {
     detectInstructionLike([{ field: "body", text }]);
     return cpuMs(() => {
       for (let i = 0; i < 3; i++) detectInstructionLike([{ field: "body", text }]);
-    }, { repeat: 1 }) / 3;
+    }, { repeat: 5 }) / 3; // best of five, so one GC pause on a busy runner cannot fail the budget
   }
 
   const scan = (text: string) => () => void detectInstructionLike([{ field: "body", text }]);

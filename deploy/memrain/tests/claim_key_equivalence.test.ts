@@ -6,6 +6,7 @@
  * when MEMRAIN_TEST_POSTGRES_URL is set.
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { runMigrationsSwitched } from "./helpers/collections.ts";
 import { runMigrations } from "../src/core/migrate.ts";
 import { ENGINES, seedLegacy, type Db } from "./helpers/migration-120.ts";
 
@@ -41,7 +42,7 @@ for (const { name, open } of ENGINES) {
       db = await open();
       await seedLegacy(db.engine);
       pre = await keys(db, "memex_fact_claim_key");
-      await runMigrations(db.engine);
+      await runMigrationsSwitched(db.engine);
     });
     afterAll(async () => {
       await db.close();

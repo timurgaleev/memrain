@@ -2,6 +2,7 @@
  * Migration 136 — the wanted_links table: up, down and up again.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { runMigrationsSwitched } from "./helpers/collections.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -42,7 +43,7 @@ describe("migration 136", () => {
     await revertMigration(e, 136);
     expect(await hasTable()).toBe(false);
 
-    const again = await runMigrations(e);
+    const again = await runMigrationsSwitched(e);
     expect(again.applied.map((m) => m.id)).toEqual([136, ...later.reverse()]);
     expect(await hasTable()).toBe(true);
     await syncWikilinksForPage(storage, "notes/a", "[[Nobody Yet]]");

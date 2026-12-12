@@ -1,5 +1,5 @@
 terraform {
-  required_version = ">= 1.6"
+  required_version = ">= 1.11"
 
   required_providers {
     aws = {
@@ -18,12 +18,16 @@ terraform {
 provider "aws" {
   region  = var.aws_region
   profile = var.aws_profile
+  # Refuse to plan or apply against any other account. Set
+  # aws_allowed_account_ids so a profile pointing at the wrong account fails
+  # before terraform reads a single resource.
+  allowed_account_ids = length(var.aws_allowed_account_ids) > 0 ? var.aws_allowed_account_ids : null
 
   default_tags {
     tags = {
       Project     = var.project_name
       ManagedBy   = "terraform"
-      Environment = "personal"
+      Environment = var.environment_tag
     }
   }
 }
@@ -31,15 +35,16 @@ provider "aws" {
 # Alias for the tfstate region — used by any data sources or resources that
 # need to operate on the tfstate bucket directly.
 provider "aws" {
-  alias   = "tfstate"
-  region  = var.tfstate_region
-  profile = var.aws_profile
+  alias               = "tfstate"
+  region              = var.tfstate_region
+  profile             = var.aws_profile
+  allowed_account_ids = length(var.aws_allowed_account_ids) > 0 ? var.aws_allowed_account_ids : null
 
   default_tags {
     tags = {
       Project     = var.project_name
       ManagedBy   = "terraform"
-      Environment = "personal"
+      Environment = var.environment_tag
     }
   }
 }

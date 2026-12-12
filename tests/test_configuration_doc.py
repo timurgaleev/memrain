@@ -24,10 +24,32 @@ NOT_ENV = {
     "MEMRAIN_X",  # the placeholder in the legacy-name comments (core/env-compat.ts)
 }
 
-# Documented rows the source reads without spelling the full name (a name
-# built at run time). None today; add such a name here with the file that
-# builds it.
-DOC_ONLY: set[str] = set()
+# Documented rows the source reads without spelling the full name:
+# resolve-model.ts builds MEMRAIN_<FEATURE>_MODEL at run time,
+# search/ranking-flags.ts builds MEMRAIN_RANK_<FLAG>,
+# connectors/retention.ts builds MEMRAIN_CONNECTOR_RETENTION_DAYS_<KIND>, and
+# connectors/oauth-connect.ts builds MEMRAIN_<PROVIDER>_OAUTH_CLIENT_ID and
+# MEMRAIN_<PROVIDER>_OAUTH_TENANT.
+DOC_ONLY = {
+    "MEMRAIN_MICROSOFT_OAUTH_CLIENT_ID",
+    "MEMRAIN_MICROSOFT_OAUTH_TENANT",
+    "MEMRAIN_CONNECTOR_RETENTION_DAYS_MAIL",
+    "MEMRAIN_CONNECTOR_RETENTION_DAYS_CALENDAR",
+    "MEMRAIN_CONNECTOR_RETENTION_DAYS_CHAT",
+    "MEMRAIN_CONNECTOR_RETENTION_DAYS_MEETING",
+    "MEMRAIN_CONNECTOR_RETENTION_DAYS_FILE",
+    "MEMRAIN_THINK_MODEL",
+    "MEMRAIN_DRIFT_MODEL",
+    "MEMRAIN_CONCEPTS_MODEL",
+    "MEMRAIN_EXPANSION_MODEL",
+    "MEMRAIN_INTENT_MODEL",
+    "MEMRAIN_RERANK_MODEL",
+    "MEMRAIN_RANK_METADATA_GATE",
+    "MEMRAIN_RANK_ENTITY_TRUTH_SOFT",
+    "MEMRAIN_RANK_PAGE_FUSION",
+    "MEMRAIN_RANK_KEYWORD_CONFIDENCE",
+    "MEMRAIN_RANK_EXACT_LOOKUP",
+}
 
 QUIESCENCE_SWITCHES = (
     "MEMRAIN_MAINTENANCE",
@@ -50,10 +72,14 @@ def split_at_legacy_section() -> tuple[str, str]:
     return text[:start] + text[end:], text[start:end]
 
 
+# Files that list every key by name; scanning them would count a key nothing reads.
+KEY_LISTS = {"runtime-config-schema.ts", "settings-registry.ts", "settings-docs.generated.ts"}
+
+
 def source_vars() -> set[str]:
     found: set[str] = set()
     for path in SRC_DIR.rglob("*.ts"):
-        if path.name != "runtime-config-schema.ts":
+        if path.name not in KEY_LISTS:
             found.update(VAR_RE.findall(path.read_text(encoding="utf-8")))
     return found - NOT_ENV
 
@@ -115,3 +141,14 @@ def test_typed_config_keys_match_documented_variables():
     registry = (SRC_DIR / "core" / "runtime-config-schema.ts").read_text(encoding="utf-8")
     keys = set(re.findall(r'^  (MEMRAIN_[A-Z0-9_]+): "(?:flag|int|string)",', registry, re.MULTILINE))
     assert keys == documented_vars(), f"missing={documented_vars() - keys}, stale={keys - documented_vars()}"
+
+
+def test_generated_settings_docs_cover_every_documented_variable():
+    # The full text is pinned by tests/settings_registry.test.ts; this catches a
+    # row added or removed here without regenerating the admin's help text.
+    generated = (SRC_DIR / "core" / "settings-docs.generated.ts").read_text(encoding="utf-8")
+    keys = set(re.findall(r'^  "(MEMRAIN_[A-Z0-9_]+)": \{', generated, re.MULTILINE))
+    assert keys == documented_vars(), (
+        "src/core/settings-docs.generated.ts is stale; run "
+        f"`bun run scripts/gen-settings-docs.ts` in deploy/memrain: missing={documented_vars() - keys}, stale={keys - documented_vars()}"
+    )

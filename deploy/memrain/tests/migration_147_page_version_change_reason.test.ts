@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { runMigrationsSwitched } from "./helpers/collections.ts";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { discoverMigrations, revertMigration, runMigrations } from "../src/core/migrate.ts";
 
@@ -12,7 +13,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
       await revertMigration(e, 147);
       await e.exec("INSERT INTO pages(slug,type,markdown_body,content_hash) VALUES ('notes/legacy-reason','note','history','hash'); INSERT INTO page_versions(slug,version_n,hash_new,body_snapshot,compiled_truth_snapshot) VALUES ('notes/legacy-reason',1,'hash','history','{}')");
       const before = (await e.query("SELECT row_to_json(v)::jsonb AS value FROM page_versions v WHERE slug='notes/legacy-reason'")).rows;
-      await runMigrations(e);
+      await runMigrationsSwitched(e);
       expect((await e.query("SELECT to_jsonb(v) - 'change_reason' AS value FROM page_versions v WHERE slug='notes/legacy-reason'")).rows).toEqual(before);
       expect((await e.query("SELECT change_reason FROM page_versions WHERE slug='notes/legacy-reason'")).rows).toEqual([{ change_reason: null }]);
       for (const id of discoverMigrations().map(m => m.id).filter(id => id > 147).sort((a, b) => b - a)) await revertMigration(e, id);

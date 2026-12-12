@@ -3,23 +3,48 @@ import { readFileSync } from "node:fs";
 import { relative } from "node:path";
 import { walkFiles } from "../src/core/walk.ts";
 
+// A write whose table is a template expression (`DELETE FROM ${table}`, quoted or not) may reach pages or
+// facts too, so it is counted as `dynamic` and audited like a named one.
 function writes(text: string): Record<string, number> {
-  return [...text.matchAll(/\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(pages|page_versions|entity_facts)\b/gi)]
+  return [...text.matchAll(/\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(?:(pages|page_versions|entity_facts)\b|("?\$\{))/gi)]
     .reduce<Record<string, number>>((counts, match) => {
-      const table = match[1]!.toLowerCase();
+      const table = match[1] ? match[1].toLowerCase() : "dynamic";
       return { ...counts, [table]: (counts[table] ?? 0) + 1 };
     }, {});
 }
 
 const audited = {
+  "core/admin-passkey-store.ts": { dynamic: 1, reason: "Reserves an admin sign-in challenge or code in its own table, one of a fixed pair; never pages or facts" },
+  "core/connectors/retention.ts": { pages: 2, page_versions: 1, entity_facts: 2, reason: "Hard delete of one account's connector page under slug locks, with its facts and a text-free receipt; retention detaches a hand-edited page instead, as a new version under the same locks; an upstream deletion soft-deletes through softDeleteLockedPage and drops the page's fence facts, as page_delete does" },
+  "core/cycle/consolidate-facts.ts": { entity_facts: 2, reason: "Consolidation state and retirement" },
+  "core/cycle/embed-facts.ts": { entity_facts: 1, reason: "Deferred embedding only" },
+  "core/cycle/recompute-salience.ts": { pages: 1, reason: "Derived salience only" },
+  "core/entity-merge.ts": { entity_facts: 5, pages: 1, page_versions: 1, reason: "Locked merge, collision tombstones and audit history" },
   "core/fact-withdrawals.ts": { entity_facts: 1, reason: "Claim withdrawal sweep" },
+  "core/facts-recall.ts": { entity_facts: 2, reason: "Forget and duplicate withdrawal" },
+  "core/facts-reconcile.ts": { entity_facts: 3, reason: "Scoped projection preserving unchanged rows" },
+  "core/facts-replace.ts": { entity_facts: 1, reason: "Retire replaced facts" },
+  "core/facts.ts": { entity_facts: 5, reason: "Validated append, dedup and attribution" },
   "core/generation.ts": { pages: 1, reason: "Derived generation counter only" },
   "core/last-retrieved.ts": { pages: 1, reason: "Retrieval metadata only" },
-  "core/pages-purge.ts": { pages: 2, entity_facts: 1, reason: "Expired soft-delete purge with transaction retry; retires the purged page's facts with a receipt" },
+  "core/links.ts": { pages: 2, reason: "Inbound link count only" },
+  "core/ontology-facts.ts": { entity_facts: 6, reason: "Validated dimensional writes and supersession; a less trusted value is stored quarantined beside the current one" },
+  "core/page-retype.ts": { pages: 1, reason: "Explicit type change" },
+  "core/pages-purge.ts": { pages: 2, entity_facts: 1, dynamic: 1, reason: "Leftover rows of purged slugs, table by table from LEFTOVER_TABLES, never pages or facts. Expired soft-delete purge with transaction retry; retires the purged page's facts with a receipt" },
   "core/pages.ts": { pages: 6, page_versions: 6, entity_facts: 2, reason: "Canonical page mutations under slug locks" },
-  "core/purge-leftovers.ts": { pages: 1, page_versions: 1, entity_facts: 1, reason: "Restore from an operator's purge-leftovers export: earlier page text as a new version under slug locks, and un-retires exactly the exported purge facts" },
-  "mcp/dispatch.ts": { entity_facts: 1, reason: "page_delete drops the facts an earlier build projected from the deleted page's fence, as before" },
-  "core/derived-cleanup.ts": { pages: 1, page_versions: 1, entity_facts: 1, reason: "Purge cleanup of synthesis output under slug locks: a concept page rebuilt from its surviving atoms as a new version, and leftover facts retired with a receipt" },
+  "core/purge-leftovers.ts": { pages: 1, page_versions: 1, entity_facts: 1, dynamic: 1, reason: "The restore inserts each exported leftover table back by name. Restore from an operator's purge-leftovers export: earlier page text as a new version under slug locks, and un-retires exactly the exported purge facts" },
+  "core/synthesis/derived-cleanup.ts": { pages: 1, page_versions: 1, entity_facts: 1, reason: "Purge cleanup of synthesis output under slug locks: a concept page rebuilt from its surviving atoms as a new version, and leftover facts retired with a receipt" },
+  "core/transcripts/origin-repair.ts": { entity_facts: 1, reason: "Operator-gated attribution repair by exact source/session evidence; collisions roll back" },
+  "core/trust-derived.ts": { pages: 3, reason: "Trust tier only: lowers a derived page to its least trusted input, never raises it" },
+  "core/trust-proposals.ts": { entity_facts: 4, reason: "Owner decision on a trust proposal: accept applies the replacement, reject retires the less trusted fact" },
+  "core/demo-brain.ts": { dynamic: 1, reason: "Clears a member's own demo source from every source_id table, pages and facts included, when the member removes the demo" },
+  "core/engine-copy.ts": { dynamic: 1, reason: "Engine move: copies every table, pages and facts included, into the target; a keyed table is written with ON CONFLICT DO UPDATE (or DO NOTHING when every column is the key), so rows already in the target are overwritten, and an unkeyed one is skipped when the target already holds rows" },
+  "core/forgotten-erasure.ts": { dynamic: 1, reason: "Erases a forgotten subject: deletes exactly the selected closure rows, pages and facts included, child first, and refuses if the closure changed" },
+  "core/indexer-tx.ts": { dynamic: 1, reason: "Repoints chunk ids in links, hot_memory, timeline_events and entity_facts when a document is re-keyed; the row content is unchanged" },
+  "core/members.ts": { dynamic: 1, reason: "Binds a credential to a member in its own table (tokens, OAuth clients or enrollments); never pages or facts" },
+  "core/secret-audit.ts": { dynamic: 1, reason: "Redacts a found secret in place in the row it was found in, pages and page versions included, guarded on the row being unchanged" },
+  "core/write-gate-row-holds.ts": { dynamic: 1, reason: "Releases a held fact, take or timeline row into its own table (entity_facts, synth_takes or timeline_events)" },
+  "eval/chronicle-harness.ts": { entity_facts: 1, reason: "Eval fixture seeding" },
 };
 
 describe("direct page and fact writers", () => {
@@ -27,6 +52,14 @@ describe("direct page and fact writers", () => {
     expect(writes("insert\ninto pages(x); UPDATE page_versions; delete from entity_facts; UPDATE pages_archive; SELECT * FROM pages"))
       .toEqual({ pages: 1, page_versions: 1, entity_facts: 1 });
     expect(writes("UPDATE pages; DELETE FROM pages")).toEqual({ pages: 2 });
+  });
+
+  it("counts a write to a table named by a template expression", () => {
+    const open = "$" + "{";
+    expect(writes(`DELETE FROM ${open}table} WHERE id = 1; UPDATE ${open}t} SET x = 1; INSERT INTO\n${open}name} VALUES (1)`))
+      .toEqual({ dynamic: 3 });
+    expect(writes(`DELETE FROM "${open}table}" WHERE id = 1; INSERT INTO "${open}name}" VALUES (1)`)).toEqual({ dynamic: 2 });
+    expect(writes(`SELECT * FROM ${open}table}; DELETE FROM pages_${open}suffix}`)).toEqual({});
   });
 
   it("requires an audit for every new writer and every changed write count", () => {

@@ -15,6 +15,7 @@ import { acquireDataDirLock, type HeldLock } from "./pglite-lock.ts";
 import { vector } from "@electric-sql/pglite/vector";
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
 import type { Engine, QueryResult } from "./interface.ts";
+import { assertCallerMemberEnabled, needsMemberCheck } from "../member-write-guard.ts";
 import { cpSync, existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 
@@ -92,6 +93,10 @@ export class PGliteEngine implements Engine {
     sql: string,
     params: unknown[] = [],
   ): Promise<QueryResult<T>> {
+    // A member's write outside a transaction runs in one, for its member check.
+    if (!this.inTransaction.getStore()?.open && needsMemberCheck(sql)) {
+      return this.transaction((tx) => tx.query<T>(sql, params));
+    }
     const r = await this.db.query<T>(sql, params);
     return { rows: r.rows };
   }
@@ -134,6 +139,7 @@ export class PGliteEngine implements Engine {
       return await this.inTransaction.run(token, async () => {
         await this.db.exec("BEGIN");
         try {
+          await assertCallerMemberEnabled(this, { lock: true });
           const result = await fn(this);
           await this.db.exec("COMMIT");
           return result;

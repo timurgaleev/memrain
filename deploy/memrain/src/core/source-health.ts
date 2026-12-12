@@ -22,6 +22,7 @@
  */
 import type { Engine } from "./engine/interface.ts";
 import { embeddableChunkFragment } from "./embed-skip.ts";
+import { andFolderDoc } from "./folder-access.ts";
 
 export interface BrainHealthMetrics {
   /** Chunks expected to carry a vector (non-code, not under an embed-skip page). */
@@ -66,28 +67,27 @@ const LIVE_DOC = (alias: string): string => `${alias}.deleted_at IS NULL AND NOT
 export async function brainHealthMetrics(
   engine: Engine,
 ): Promise<BrainHealthMetrics> {
-  // COUNT(DISTINCT c.id): the LEFT JOIN to embeddings is 1:1 today
-  // (embeddings.chunk_id is the PK), but DISTINCT keeps the metric correct even
-  // if a future schema lets a chunk carry multiple embedding rows — no risk of
-  // coverage exceeding 100%.
+  // One row per chunk: the embedding check is an EXISTS rather than a join, so
+  // a chunk is counted once however many embedding rows it has, and the
+  // embeddable test (which reads every chunk's text) runs once per chunk
+  // instead of once per FILTER — on a cold cache that read is what costs.
   const chunkRow = await engine.query<{
     embeddable: number | string;
     embedded: number | string;
     code: number | string;
   }>(
     `SELECT
-       COUNT(DISTINCT c.id) FILTER (
-         WHERE ${embeddableChunkFragment("d", "c")}
-       )::int AS embeddable,
-       COUNT(DISTINCT c.id) FILTER (
-         WHERE ${embeddableChunkFragment("d", "c")}
-           AND em.chunk_id IS NOT NULL
-       )::int AS embedded,
-       COUNT(DISTINCT c.id) FILTER (WHERE COALESCE(d.frontmatter->>'kind','') = 'code')::int AS code
-     FROM chunks c
-     JOIN documents d ON d.id = c.document_id
-     LEFT JOIN embeddings em ON em.chunk_id = c.id
-     WHERE ${LIVE_DOC("d")}`,
+       COUNT(*) FILTER (WHERE x.embeddable)::int AS embeddable,
+       COUNT(*) FILTER (WHERE x.embeddable AND x.embedded)::int AS embedded,
+       COUNT(*) FILTER (WHERE x.code)::int AS code
+     FROM (
+       SELECT (${embeddableChunkFragment("d", "c")}) AS embeddable,
+              EXISTS (SELECT 1 FROM embeddings em WHERE em.chunk_id = c.id) AS embedded,
+              COALESCE(d.frontmatter->>'kind','') = 'code' AS code
+         FROM chunks c
+         JOIN documents d ON d.id = c.document_id
+        WHERE ${LIVE_DOC("d")}
+     ) x`,
   );
   const embeddable = toInt(chunkRow.rows[0]?.embeddable);
   const embedded = toInt(chunkRow.rows[0]?.embedded);
@@ -169,8 +169,9 @@ export async function collectPerSourceHealth(
   // An empty grant (`[]`) means "no sources visible" → no rows.
   if (sourceIds !== undefined && sourceIds.length === 0) return [];
   const params: unknown[] = scoped ? [sourceIds] : [];
-  const docWhere = `WHERE ${LIVE_DOC("documents")}${scoped ? " AND source_id = ANY($1)" : ""}`;
-  const chunkWhere = `WHERE ${LIVE_DOC("d")}${scoped ? " AND d.source_id = ANY($1)" : ""}`;
+  // Under folder rules the counts and the lag leave out what the rules close to the caller.
+  const docWhere = `WHERE ${LIVE_DOC("documents")}${scoped ? " AND source_id = ANY($1)" : ""}${andFolderDoc("documents")}`;
+  const chunkWhere = `WHERE ${LIVE_DOC("d")}${scoped ? " AND d.source_id = ANY($1)" : ""}${andFolderDoc("d")}`;
 
   const docRows = await engine.query<{
     source_id: string;

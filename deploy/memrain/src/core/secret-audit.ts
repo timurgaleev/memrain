@@ -41,8 +41,8 @@ import {
   type SecretFinding,
   type SecretOriginal,
 } from "./secret-scan.ts";
-import { connectorPageSql } from "./connector-page-kind.ts";
-import { loadKek } from "./vault.ts";
+import { connectorPageSql } from "./connectors/page-kind.ts";
+import { loadKek } from "./connectors/vault.ts";
 import { OperationError } from "./operation-error.ts";
 import { allowedSecretFingerprints } from "./secret-store.ts";
 import { carryForwardFences, OUTSIDE_NEUTRALIZED } from "./fence-carry.ts";
@@ -128,7 +128,7 @@ export interface SecretAuditOptions {
   limit?: number;
   now?: () => Date;
   /** Test seam for the page re-mirror. */
-  mirror?: Pick<MirrorPageOptions, "embedFn">;
+  mirror?: Pick<MirrorPageOptions, "embedFn" | "contextualLlmFn">;
   /** Rescan live agent transcripts only, with the transcript rules (see the module comment). */
   lane?: "transcripts";
   /** Transcript lane: the slug prefixes to read, each ending in `/`. Default `transcripts/`. */

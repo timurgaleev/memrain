@@ -5,11 +5,14 @@
 ## TL;DR
 
 - Always confirm before destructive ops (commit, terraform apply, EC2 recreate).
+- This repo is public. Content comes from public sources only; the one exception is single-person code from the private Pro edition and the public user docs for it, never hosting or team code, private docs or identifiers (CLAUDE.md "Public-OSS-only rule").
+- Bedrock: Titan for embeddings, Claude Haiku, Sonnet and Opus for the opt-in paid features, all region- and model-scoped in `terraform/iam.tf` (CLAUDE.md "AWS model selection").
 - TDD where the logic is testable; smoke-test where the network is the test.
 - Containers run on a single EC2; deploy = `git pull && docker compose up -d --build` over SSM.
-- Memrain Lite is one person's brain: 29 MCP tools over pages, links, tags and hybrid search. Pages live in the database; `memrain export` dumps them to markdown, and the search index is rebuildable from the pages (`memrain reindex`, `memrain embed`).
-- Memrain is reached over MCP only (`POST /mcp`, through cloudflared or — with `ingress_mode = "caddy"` — a Caddy sidecar on the instance's own IP). No chat surface, no bot — just MCP clients (Claude Code, Codex, claude.ai, ChatGPT, …).
-- Callers authenticate with a personal access token bound to a source (`memrain auth create <name> --source <src>`) or an OAuth client (`memrain auth register-client`). The static public bearer is permanent, tenant-less and read-limited. Credentials bound to a non-owner member or carrying a trust floor are refused. Guides: `docs/clients/`.
+- Memrain Lite is one person's brain: 108 MCP tools over pages, links, tags, hybrid search, facts, timelines, synthesis, the code graph, open loops and skills. It holds one member, the owner; teams and managed hosting are Memrain Pro. Pages live in the database; `memrain export` dumps them to markdown, and the search index is rebuildable from the pages (`memrain reindex`, `memrain embed`).
+- Agents reach Memrain over MCP (`POST /mcp`, through cloudflared or — with `ingress_mode = "caddy"` — a Caddy sidecar on the instance's own IP). The owner also has the admin panel (with the opt-in Ask chat) and an optional Telegram bot.
+- Every feature that calls a Claude model is off by default; paid daemons, connectors and Ask also need `MEMRAIN_DAILY_BUDGET_USD`.
+- Callers authenticate with a personal access token (`memrain auth create <name>`) or an OAuth client (`memrain auth register-client`); collections decide what each one reads. The static public bearer is permanent, tenant-less and read-limited. Guides: `docs/clients/`.
 
 ## Required workflow — run the skill for every change
 
@@ -63,10 +66,12 @@ There is no `bun run build` step for runtime — the daemon starts via `bun run 
 export [--dir DIR] [--source ID]     # dump every live page to a markdown tree (frontmatter + body,
                                       #   slug dirs); --source scopes to one tenant. Backup / portability
                                       #   escape hatch for the DB-only substrate.
-doctor [--json]                      # health of the subsystems this build runs; one line counts the
-                                      #   pre-Lite feature rows it leaves unused
+doctor [--json]                      # health of every subsystem, with the fix for each warning
+cycle [--phases a,b,c] [--stale-days N]  # run one maintenance cycle on demand; takes the
+                                      #   `memrain-cycle` advisory lock, so it skips while the loop runs
+collections …                        # what each credential reads
 transcripts ingest <path>            # import ChatGPT, Claude, Codex or Claude Code history as pages
-write-gate … / quarantine …          # work the review queues (there is no admin Approvals page)
+write-gate … / quarantine …          # work the review queues (also on the admin Approvals page)
 secrets audit|originals|reveal|restore|backup  # find stored credentials; work the kept originals
 ```
 
@@ -138,8 +143,9 @@ AWS_REGION=<your-region>          # required
 AWS_PROFILE=default               # required, not optional
 SECRETS_PREFIX=memrain            # AWS Secrets Manager namespace
 MEMRAIN_VAULT_PATHS=/memory       # paths the `index` tool and `import` may read
-MEMRAIN_DAILY_BUDGET_USD=1.00     # brain-wide cap on embedding spend per UTC day
-MEMRAIN_CYCLE=0                   # env only: turns the hourly housekeeping off
+MEMRAIN_DAILY_BUDGET_USD=1.00     # brain-wide cap on paid calls per UTC day; unset, paid
+                                  #   daemons, connectors and Ask refuse to call a model
+MEMRAIN_CYCLE=0                   # env only: turns the maintenance cycle off
 MEMRAIN_HOST=0.0.0.0              # in the container; loopback off-EC2
 BRAIN_PORT=18790
 MEMRAIN_PUBLIC_BEARER=<token>     # static public bearer: no tenant, public read
@@ -159,8 +165,9 @@ TUNNEL_TOKEN=<cloudflared>        # NOT CLOUDFLARE_TUNNEL_TOKEN — that's a dif
 | Cloudflared retries forever, no traffic | `--protocol http2` not set; SG blocks UDP |
 | Memrain `EACCES` reading `/memory` | Container running as uid 1000 (alpine `bun`); needs root or correct EFS chown |
 | SSM `ConnectionLost`, healthz down | Likely OOM on too-small instance during a large import or re-embed |
-| A client gets `credential_unsupported` | Its credential is bound to a member other than the owner, or carries a trust floor; issue an unbound one (UPGRADING.md "0.26.0") |
-| A client gets `unknown tool: <name>` | It calls a pre-Lite tool this build does not serve; update the client or its plugin |
+| A client gets `unknown tool: <name>` | It calls a tool this build does not serve; update the client or its plugin |
+| `member add` fails with `lite_single_member` | Lite holds one member, the owner; remove the old one first, or use Memrain Pro for a team |
+| A paid feature refuses with "MEMRAIN_DAILY_BUDGET_USD is unset" | Set the brain's daily cap, then restart |
 | MCP tool returns `insufficient_scope` or `permission_denied` | The credential lacks the scope, or the tool is operator-only; `whoami` shows what it carries |
 
 ## Compatibility code

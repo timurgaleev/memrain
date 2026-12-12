@@ -2,7 +2,7 @@
 #
 # Required env (from a `.env` file passed via --env-file):
 #   EFS_MOUNT     host path of the mounted EFS data tree
-#   EFS_REPO      host path of the git checkout (read-only mount)
+#   EFS_REPO      host path of the git checkout for the code chunkers
 #   REPO_DIR      path of the repo checkout on the host (default: /opt/memrain)
 #   AWS_REGION    AWS region (default: eu-west-1)
 #   AWS_PROFILE   AWS CLI profile (default: default)
@@ -28,13 +28,14 @@ services:
     restart: unless-stopped
     logging: *bounded-logs
     # init: a real PID 1 forwards SIGTERM to bun and reaps children.
-    # stop_grace_period: room for an in-flight request or housekeeping step to
-    # finish before Docker sends SIGKILL.
+    # stop_grace_period: room for the jobs worker to drain and hand back its
+    # running job (MEMRAIN_WORKER_DRAIN_MS) before Docker sends SIGKILL.
     init: true
     stop_grace_period: 30s
-    # Cap container memory so a runaway is a clean cgroup OOM-kill + restart
-    # of THIS container, not a kernel global-OOM that kills an arbitrary
-    # process (Postgres client, cloudflared) and strands the housekeeping lock. Tunable via the host .env; leaves
+    # Cap container memory so a runaway (a cycle phase has hit 3.48 GB RSS on
+    # the ~3.7 GB host) is a clean cgroup OOM-kill + restart of THIS container,
+    # not a kernel global-OOM that kills an arbitrary process (Postgres client,
+    # cloudflared) and strands the cycle lock. Tunable via the host .env; leaves
     # headroom for cloudflared + the system on a small instance.
     mem_limit: ${MEMRAIN_MEM_LIMIT:-${MEMEX_MEM_LIMIT:-3000m}}
     security_opt:
@@ -62,17 +63,26 @@ services:
         target: /home/bun/.memex
         bind:
           create_host_path: false
-      # Read-only mount of operator-provided content the `index` tool and
-      # `memrain import` may read (markdown notes, archived conversations).
+      # Read-only mount of operator-provided content for the indexer to
+      # sweep (markdown notes, archived conversations, etc.).
       - type: bind
         source: ${EFS_MOUNT}/workspace/memory
         target: /memory
         read_only: true
         bind:
           create_host_path: false
-      # Read-only access to the repo checkout (an `index` path root).
-      # bootstrap.sh clones ${EFS_REPO} alongside the EFS mount; the directory
-      # must exist.
+      # Brain-resident skillpack (list_skills / get_skill). The image copies
+      # only deploy/memrain, so the pack rides a read-only mount instead.
+      - type: bind
+        source: ./skills
+        target: /skills
+        read_only: true
+        bind:
+          create_host_path: false
+      # Read-only access to the repo checkout for the code chunkers.
+      # bootstrap.sh clones ${EFS_REPO} alongside the EFS mount. The directory
+      # must exist; an empty one makes the serve.ts boot WARN "0 indexable
+      # files" and continue, so a missing checkout doesn't take the brain down.
       - type: bind
         source: ${EFS_REPO:?EFS_REPO must be set}
         target: /repo-source
@@ -89,75 +99,64 @@ services:
         bind:
           create_host_path: false
     environment:
+      # Secrets, infra, the public-write and tenant fail-closed guards, and the
+      # two Docker defaults below that differ from the code's. Every other behaviour setting lives
+      # in the database (the admin Settings page, or `memrain config set` in
+      # the container); a host .env value for one does not reach the
+      # container. The environment wins over the database, so a behaviour key
+      # listed here cannot be changed from the admin.
       - AWS_REGION=${AWS_REGION:?AWS_REGION must be set}
+      # Brain-resident skillpack location (see the ./skills volume above).
+      - MEMRAIN_SKILLS_DIR=/skills
       - AWS_PROFILE=${AWS_PROFILE:-default}
       - SECRETS_PREFIX=${SECRETS_PREFIX:-memex}
       - HOME=/home/bun
+      # `restart: unless-stopped` above brings Memrain back after it exits, so
+      # the admin may offer "Restart Memrain" (a graceful self-exit).
+      - MEMRAIN_SUPERVISED=1
       # 1 = refuse to start on local PGLite when no Postgres URL arrived
       # (entrypoint exit 78, and the factory for `docker exec` commands).
       - MEMRAIN_REQUIRE_POSTGRES=${MEMRAIN_REQUIRE_POSTGRES:-${MEMEX_REQUIRE_POSTGRES:-}}
       # Quiescence switches, env-only. Empty = unset = today's behaviour.
-      # MEMRAIN_MAINTENANCE=1 turns off the hourly housekeeping and the boot
-      # OAuth token sweep, and makes deploy.sh hold ingress. MEMRAIN_CYCLE=0
-      # turns off housekeeping alone. The other two are the pre-Lite worker and
-      # code-sweep switches, still accepted so an existing .env parses the same.
+      # MEMRAIN_MAINTENANCE=1 turns off the boot code sweep, the jobs worker,
+      # the cycle and the boot OAuth token sweep, and makes deploy.sh hold
+      # ingress; each of the other three =0 turns off just its own work.
       - MEMRAIN_MAINTENANCE=${MEMRAIN_MAINTENANCE:-${MEMEX_MAINTENANCE:-}}
       - MEMRAIN_BOOT_CODE_SWEEP=${MEMRAIN_BOOT_CODE_SWEEP:-${MEMEX_BOOT_CODE_SWEEP:-}}
       - MEMRAIN_JOBS_WORKER=${MEMRAIN_JOBS_WORKER:-${MEMEX_JOBS_WORKER:-}}
       - MEMRAIN_CYCLE=${MEMRAIN_CYCLE:-${MEMEX_CYCLE:-}}
-      # Paths the `index` tool may read a file from. `/memory` is the
-      # read-only operator content mounted above; `/repo-source` the checkout.
+      # Filesystem-watch recipes are paused: pages are DB-canonical.
+      # `/memory` is mounted read-only above so the search recipe can
+      # still see archived content alongside DB-canonical pages.
       - MEMRAIN_VAULT_PATHS=/memory
+      # Code chunkers: graph-only call/def/ref index over the stack
+      # repo. Re-swept on container boot (mtime-skip). Add more paths
+      # CSV-style to index sibling repos.
       - MEMRAIN_CODE_PATHS=/repo-source
-      # CSV of pre-Lite cycle phase names whose housekeeping steps stay off
-      # (`purge` also covers retention), set in the host .env; default none.
-      - MEMRAIN_CYCLE_SKIP_PHASES=${MEMRAIN_CYCLE_SKIP_PHASES:-${MEMEX_CYCLE_SKIP_PHASES:-}}
+      - MEMRAIN_CODE_SWEEP_DELAY_MS=20
+      # 6-phase cycle every 6h. The code default is 0 (no cycle), which a
+      # local `memrain serve` keeps, so this compose value, like the sweep
+      # delay above, stays here rather than in the database. The configured quiet-hours window skips the costly
+      # embed-stale phase so heavyweight ingest doesn't run during quiet hours.
+      - MEMRAIN_DREAM_INTERVAL_S=21600
       # Opt-in multi-tenant fail-closed read/write floor (default OFF). =1 makes an
       # authenticated PUBLIC principal with no source grant read/write nothing
       # instead of the redacted whole brain. The static bearer (no authInfo) is
-      # unaffected.
+      # unaffected. It stays in the environment: its default is the open side, so
+      # a boot that cannot read stored settings must not drop it.
       - MEMRAIN_TENANT_FAIL_CLOSED=${MEMRAIN_TENANT_FAIL_CLOSED:-${MEMEX_TENANT_FAIL_CLOSED:-}}
       # Public-ingress writes (opt-in, default OFF). When =1, the public /mcp
       # path (static bearer or OAuth) may call the CONSTRUCTIVE write tools
-      # (index, page_put, page_append, add_tag, link). Destructive ops +
-      # privacy-sensitive reads stay internal-only regardless. Set =1 in the
-      # host .env to activate.
+      # (index, page_put, page_append, add_fact, add_timeline_event, add_tag,
+      # link). Destructive ops + privacy-sensitive reads stay internal-only
+      # regardless. Set =1 in the host .env to activate.
       - MEMRAIN_PUBLIC_WRITE=${MEMRAIN_PUBLIC_WRITE:-${MEMEX_PUBLIC_WRITE:-0}}
       # Name recorded as the actor on grant changes made with `docker exec …
       # memrain auth rescope-client` (falls back to USER, then 'cli'). Audit data
       # only; it grants nothing.
       - MEMRAIN_OPERATOR=${MEMRAIN_OPERATOR:-${MEMEX_OPERATOR:-}}
-      # Page-grain fusion in search (default off; =1 on); see docs/CONFIGURATION.md.
-      - MEMRAIN_RANK_PAGE_FUSION=${MEMRAIN_RANK_PAGE_FUSION:-${MEMEX_RANK_PAGE_FUSION:-}}
-      # Search hits cut to this many characters at a word boundary, with a
-      # page_get pointer to the full text (default 0 = whole chunk).
-      - MEMRAIN_SEARCH_SNIPPET_CHARS=${MEMRAIN_SEARCH_SNIPPET_CHARS:-${MEMEX_SEARCH_SNIPPET_CHARS:-}}
-      # The brain's daily dollar cap on embedding spend. Per-client caps are
-      # set on the client (admin panel or `memrain auth set-budget`).
-      - MEMRAIN_DAILY_BUDGET_USD=${MEMRAIN_DAILY_BUDGET_USD:-${MEMEX_DAILY_BUDGET_USD:-}}
-      # Days of pre-Lite chat history housekeeping keeps (default 90; 0 = keep all).
-      - MEMRAIN_CHAT_RETENTION_DAYS=${MEMRAIN_CHAT_RETENTION_DAYS:-${MEMEX_CHAT_RETENTION_DAYS:-}}
-      # How many chunks a write embeds at once, shared by every concurrent
-      # write (default 4; empty = default). 1 restores serial embedding.
-      - MEMRAIN_EMBED_MAX_INFLIGHT=${MEMRAIN_EMBED_MAX_INFLIGHT:-${MEMEX_EMBED_MAX_INFLIGHT:-}}
-      # Bedrock embedding request timeout in ms; falls back to
-      # MEMRAIN_LLM_TIMEOUT_MS, then to 10000. A timeout ends the request and
-      # the SDK retries.
-      - MEMRAIN_LLM_TIMEOUT_MS=${MEMRAIN_LLM_TIMEOUT_MS:-${MEMEX_LLM_TIMEOUT_MS:-}}
-      - MEMRAIN_EMBED_TIMEOUT_MS=${MEMRAIN_EMBED_TIMEOUT_MS:-${MEMEX_EMBED_TIMEOUT_MS:-}}
-      # Housekeeping's embed-gap step: 0 = off.
-      - MEMRAIN_EMBED_GAPS=${MEMRAIN_EMBED_GAPS:-${MEMEX_EMBED_GAPS:-}}
-      # Credentials in ingested text: redact (default) | flag | reject, and
-      # comma-separated 16-hex fingerprints (as a redaction marker shows them;
-      # 12-hex entries are ignored) to leave alone.
-      - MEMRAIN_SECRET_SCAN_DISPOSITION=${MEMRAIN_SECRET_SCAN_DISPOSITION:-${MEMEX_SECRET_SCAN_DISPOSITION:-}}
-      - MEMRAIN_SECRET_SCAN_ALLOW=${MEMRAIN_SECRET_SCAN_ALLOW:-${MEMEX_SECRET_SCAN_ALLOW:-}}
-      # Largest export `memrain transcripts ingest` will read, in bytes (default
-      # 104857600). A bigger file is refused, never truncated.
-      - MEMRAIN_TRANSCRIPT_MAX_FILE_BYTES=${MEMRAIN_TRANSCRIPT_MAX_FILE_BYTES:-${MEMEX_TRANSCRIPT_MAX_FILE_BYTES:-}}
-      # Content-sanity pattern names to switch off (comma-separated), e.g.
-      # access_denied,operator_literal_2 — see `memrain doctor` quarantined-pages.
-      - MEMRAIN_CONTENT_SANITY_DISABLE=${MEMRAIN_CONTENT_SANITY_DISABLE:-${MEMEX_CONTENT_SANITY_DISABLE:-}}
+      # `memrain connectors github sync`: the token (or pass --token-file).
+      - MEMRAIN_GITHUB_TOKEN=${MEMRAIN_GITHUB_TOKEN:-${MEMEX_GITHUB_TOKEN:-}}
       # Public base URL (Cloudflare tunnel origin). When set, the OAuth 2.1
       # discovery document + issuer advertise this external https origin so a
       # cloud MCP client auto-configures against the real host instead of the
@@ -167,17 +166,10 @@ services:
       # as public so bearer auth is always enforced. Set by bootstrap; must
       # be in this allowlist or the flag never reaches the container.
       - MEMRAIN_ASSUME_PUBLIC=${MEMRAIN_ASSUME_PUBLIC:-${MEMEX_ASSUME_PUBLIC:-}}
-      # Operator-gated OAuth consent: /authorize issues no code until an
-      # operator is signed in. Required alongside MEMRAIN_ENABLE_DCR, and the
-      # only way a browser-based connector (Claude Desktop, ChatGPT) reaches
-      # a consent screen you control.
-      - MEMRAIN_OAUTH_REQUIRE_LOGIN=${MEMRAIN_OAUTH_REQUIRE_LOGIN:-${MEMEX_OAUTH_REQUIRE_LOGIN:-}}
-      # A refresh token replayed after its 60s grace window: off (default)
-      # refuses and logs it; =1 also deletes every token of that sign-in.
-      - MEMRAIN_OAUTH_REFRESH_REUSE_REVOKE=${MEMRAIN_OAUTH_REFRESH_REUSE_REVOKE:-${MEMEX_OAUTH_REFRESH_REUSE_REVOKE:-}}
-      # Dynamic Client Registration (RFC 7591). Off by default — pre-register
-      # clients with `auth register-client` instead.
-      - MEMRAIN_ENABLE_DCR=${MEMRAIN_ENABLE_DCR:-${MEMEX_ENABLE_DCR:-}}
+      # =oauth runs the public ingress without the static bearer: callers sign
+      # in with OAuth or a PAT. fetch-secrets.sh then writes no
+      # MEMRAIN_PUBLIC_BEARER; the server refuses to start with both set.
+      - MEMRAIN_PUBLIC_AUTH=${MEMRAIN_PUBLIC_AUTH:-${MEMEX_PUBLIC_AUTH:-}}
       # Lets a self-registered DCR client ask for the consent-bypassing
       # client_credentials grant. Documented escape hatch; useless unless it
       # reaches the container.
@@ -185,20 +177,10 @@ services:
       # Browser origins allowed to call the OAuth + admin routes. Unset =
       # default-deny, which is what a non-browser deployment wants.
       - MEMRAIN_HTTP_CORS_ORIGIN=${MEMRAIN_HTTP_CORS_ORIGIN:-${MEMEX_HTTP_CORS_ORIGIN:-}}
-      # Remaining serve-time knobs. Each is read by runServe() or the request
-      # path; leaving one out of this list makes it unsettable from .env.
-      - MEMRAIN_MCP_RATE_LIMIT_PER_TOKEN_PER_MINUTE=${MEMRAIN_MCP_RATE_LIMIT_PER_TOKEN_PER_MINUTE:-${MEMEX_MCP_RATE_LIMIT_PER_TOKEN_PER_MINUTE:-}}
+      # The deployment's identity, and the incident switch that narrows every
+      # MCP connection's tool surface (both environment only).
       - MEMRAIN_DEPLOYMENT_IDENTITY=${MEMRAIN_DEPLOYMENT_IDENTITY:-${MEMEX_DEPLOYMENT_IDENTITY:-}}
-      - MEMRAIN_MCP_INSTRUCTIONS=${MEMRAIN_MCP_INSTRUCTIONS:-${MEMEX_MCP_INSTRUCTIONS:-}}
-      - MEMRAIN_MCP_LENIENT_ARGS=${MEMRAIN_MCP_LENIENT_ARGS:-${MEMEX_MCP_LENIENT_ARGS:-}}
-      - MEMRAIN_MCP_MAX_RESULT_BYTES=${MEMRAIN_MCP_MAX_RESULT_BYTES:-${MEMEX_MCP_MAX_RESULT_BYTES:-}}
       - MEMRAIN_MCP_FORCE_SURFACE=${MEMRAIN_MCP_FORCE_SURFACE:-${MEMEX_MCP_FORCE_SURFACE:-}}
-      - MEMRAIN_HNSW_ZOMBIE_SWEEP=${MEMRAIN_HNSW_ZOMBIE_SWEEP:-${MEMEX_HNSW_ZOMBIE_SWEEP:-}}
-      - MEMRAIN_MAX_BODY_BYTES=${MEMRAIN_MAX_BODY_BYTES:-${MEMEX_MAX_BODY_BYTES:-}}
-      - MEMRAIN_REQUIRE_WRITE_PRECONDITION=${MEMRAIN_REQUIRE_WRITE_PRECONDITION:-${MEMEX_REQUIRE_WRITE_PRECONDITION:-}}
-      - MEMRAIN_SECRET_SCAN_HIGH_ENTROPY=${MEMRAIN_SECRET_SCAN_HIGH_ENTROPY:-${MEMEX_SECRET_SCAN_HIGH_ENTROPY:-}}
-      - MEMRAIN_SECRET_SCAN_ECHO=${MEMRAIN_SECRET_SCAN_ECHO:-${MEMEX_SECRET_SCAN_ECHO:-}}
-      - MEMRAIN_OUTPUT_REDACTION=${MEMRAIN_OUTPUT_REDACTION:-${MEMEX_OUTPUT_REDACTION:-}}
       # Admin login credential. Unset -> a fresh random token every restart,
       # which invalidates the operator's admin session on every recompose.
       - MEMRAIN_ADMIN_BOOTSTRAP=${MEMRAIN_ADMIN_BOOTSTRAP:-${MEMEX_ADMIN_BOOTSTRAP:-}}
@@ -210,9 +192,10 @@ services:
       - MEMRAIN_HTTP_TRUST_PROXY=${MEMRAIN_HTTP_TRUST_PROXY:-${MEMEX_HTTP_TRUST_PROXY:-}}
     env_file:
       # MEMRAIN_POSTGRES_URL (RDS endpoint), MEMRAIN_PUBLIC_BEARER
-      # (public-ingress auth) and MEMRAIN_INTERNAL_TOKEN — written by
-      # deploy/secrets/fetch-secrets.sh. None of them may appear under
-      # `environment:` above: an empty entry there would blank this value.
+      # (public-ingress auth; absent with MEMRAIN_PUBLIC_AUTH=oauth) and
+      # MEMRAIN_INTERNAL_TOKEN — written by deploy/secrets/fetch-secrets.sh.
+      # None of them may appear under `environment:` above: an empty entry
+      # there would blank this value.
       - path: .secrets/memrain.env
         required: false
     networks:

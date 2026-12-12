@@ -216,11 +216,15 @@ def test_compose_up_never_removes_orphans():
     assert any("docker compose" in ln and "up -d --build" in ln for ln in commands)
 
 
-def _clone_script(opt: Path) -> str:
+def _clone_script(opt: Path, ssh_dir: Path | None = None) -> str:
     text = _section("# 3. Clone or update the repo.", "# 4. Seed canonical EFS dirs")
     old = 'REPO_DIR="/opt/${STACK_PROJECT}"'
     assert text.count(old) == 1
-    return "set -euo pipefail\n" + text.replace(old, f'REPO_DIR="{opt}/${{STACK_PROJECT}}"')
+    text = text.replace(old, f'REPO_DIR="{opt}/${{STACK_PROJECT}}"')
+    if ssh_dir is not None:
+        assert text.count('SSH_DIR="/root/.ssh"') == 1
+        text = text.replace('SSH_DIR="/root/.ssh"', f'SSH_DIR="{ssh_dir}"')
+    return "set -euo pipefail\n" + text
 
 
 def _source_repo(tmp_path: Path) -> Path:
@@ -236,7 +240,8 @@ def _source_repo(tmp_path: Path) -> Path:
     return src
 
 
-def _run_clone(tmp_path: Path, docker_names: str = "") -> tuple[subprocess.CompletedProcess, Path, Path]:
+def _run_clone(tmp_path: Path, docker_names: str = "", extra: dict[str, str] | None = None,
+               ssh_dir: Path | None = None) -> tuple[subprocess.CompletedProcess, Path, Path]:
     opt = tmp_path / "opt"
     opt.mkdir(exist_ok=True)
     efs = tmp_path / "efs" / "memrain"
@@ -258,8 +263,9 @@ def _run_clone(tmp_path: Path, docker_names: str = "") -> tuple[subprocess.Compl
         "STACK_SECRETS_PREFIX": "memrain",
         "STACK_AWS_REGION": "eu-west-1",
         "EFS_DATA": str(efs),
+        **(extra or {}),
     }
-    out = subprocess.run(["bash", "-c", _clone_script(opt)], env=env, capture_output=True, text=True, timeout=60)
+    out = subprocess.run(["bash", "-c", _clone_script(opt, ssh_dir)], env=env, capture_output=True, text=True, timeout=60)
     return out, opt, efs
 
 
@@ -349,6 +355,179 @@ def test_non_empty_non_git_repo_dir_is_refused_before_cloning(tmp_path):
     assert [p.name for p in (opt / "memrain").iterdir()] == ["keep.txt"]
 
 
+DEPLOY_KEY = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAAtest\n-----END OPENSSH PRIVATE KEY-----\n"
+
+
+def _run_ssh_clone(tmp_path: Path, store: str, value: str) -> tuple[subprocess.CompletedProcess, Path, Path, Path]:
+    """Clone in SSH deploy-key mode; a stub aws answers both key stores with `value`."""
+    stub = tmp_path / "keystub"
+    (stub / "bin").mkdir(parents=True, exist_ok=True)
+    (stub / "value").write_text(value)
+    aws = stub / "bin" / "aws"
+    aws.write_text(
+        '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$STUB_DIR/aws.log"\n'
+        'case "$1 $2" in\n'
+        '  "ssm get-parameter"|"secretsmanager get-secret-value") cat "$STUB_DIR/value" ;;\n'
+        '  *) exit 254 ;;\n'
+        'esac\n'
+    )
+    aws.chmod(0o755)
+    ssh_dir = tmp_path / "root-ssh"
+    extra = {
+        "PATH": f"{stub / 'bin'}:{tmp_path / 'bin'}:/usr/bin:/bin:/usr/sbin:/sbin",
+        "STUB_DIR": str(stub),
+        "STACK_USE_SSH_DEPLOY_KEY": "true",
+        "STACK_DEPLOY_KEY_STORE": store,
+    }
+    out, opt, _ = _run_clone(tmp_path, extra=extra, ssh_dir=ssh_dir)
+    log = stub / "aws.log"
+    return out, opt, ssh_dir, log
+
+
+def _ssh_command(key: Path) -> str:
+    known = key.parent / "github_known_hosts"
+    return (f"ssh -i '{key}' -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+            f" -o UserKnownHostsFile='{known}'")
+
+
+GITHUB_KNOWN_HOSTS = REPO_ROOT / "deploy" / "ssh" / "github_known_hosts"
+# docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints
+GITHUB_FINGERPRINTS = {
+    "ED25519": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+    "ECDSA": "SHA256:p2QAMXNIC1TJYWeIOttrVc98/R1BUFWu3/LiyKgUfQM",
+    "RSA": "SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s",
+}
+
+
+def _github_key_lines() -> list[str]:
+    return [ln for ln in GITHUB_KNOWN_HOSTS.read_text().splitlines() if ln and not ln.startswith("#")]
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+def test_ssm_deploy_key_lands_0600_and_the_checkout_uses_it(tmp_path):
+    out, opt, ssh_dir, log = _run_ssh_clone(tmp_path, "ssm", DEPLOY_KEY)
+    assert out.returncode == 0, out.stdout + out.stderr
+    key = ssh_dir / "memrain_deploy_key"
+    assert key.read_text() == DEPLOY_KEY
+    assert stat.S_IMODE(key.stat().st_mode) == 0o600
+    assert stat.S_IMODE(ssh_dir.stat().st_mode) == 0o700
+    assert sorted(p.name for p in ssh_dir.iterdir()) == ["github_known_hosts", "memrain_deploy_key"], \
+        "no temp key file may stay behind"
+    known = ssh_dir / "github_known_hosts"
+    assert known.read_text().splitlines() == _github_key_lines()
+    assert stat.S_IMODE(known.stat().st_mode) == 0o644
+    calls = log.read_text().splitlines()
+    assert calls == [
+        "ssm get-parameter --name /memrain/github-deploy-key --with-decryption"
+        " --query Parameter.Value --output text --region eu-west-1"
+    ]
+    assert _git(opt / "memrain", "config", "core.sshCommand") == _ssh_command(key)
+    assert "PRIVATE KEY" not in out.stdout + out.stderr
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+def test_existing_checkout_gets_the_deploy_key_command(tmp_path):
+    checkout, _, ahead = _existing_checkout_behind_upstream(tmp_path)
+    out, _, ssh_dir, _ = _run_ssh_clone(tmp_path, "ssm", DEPLOY_KEY)
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert _git(checkout, "rev-parse", "HEAD") == ahead
+    assert _git(checkout, "config", "core.sshCommand") == _ssh_command(ssh_dir / "memrain_deploy_key")
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+def test_secrets_manager_store_still_reads_the_secret(tmp_path):
+    out, opt, ssh_dir, log = _run_ssh_clone(tmp_path, "secretsmanager", DEPLOY_KEY)
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert log.read_text().startswith("secretsmanager get-secret-value --secret-id memrain/github-deploy-key ")
+    assert "ssm" not in log.read_text()
+    assert (ssh_dir / "memrain_deploy_key").read_text() == DEPLOY_KEY
+    assert _git(opt / "memrain", "config", "core.sshCommand") == _ssh_command(ssh_dir / "memrain_deploy_key")
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+def test_placeholder_deploy_key_is_fatal_before_cloning(tmp_path):
+    out, opt, ssh_dir, _ = _run_ssh_clone(tmp_path, "ssm", "placeholder\n")
+    assert out.returncode != 0
+    assert "not a private key" in out.stdout
+    assert list(opt.iterdir()) == [], "nothing may be cloned with an unfilled key"
+    assert list(ssh_dir.iterdir()) == [], "neither the key file nor its temp file may stay"
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+def test_unknown_deploy_key_store_is_fatal_without_an_aws_call(tmp_path):
+    out, opt, ssh_dir, log = _run_ssh_clone(tmp_path, "vault", DEPLOY_KEY)
+    assert out.returncode != 0
+    assert "STACK_DEPLOY_KEY_STORE must be secretsmanager or ssm" in out.stdout
+    assert not log.exists()
+    assert list(opt.iterdir()) == [] and list(ssh_dir.iterdir()) == []
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+@pytest.mark.skipif(shutil.which("ssh-keygen") is None, reason="ssh-keygen not installed")
+def test_pinned_github_host_keys_match_the_published_fingerprints():
+    out = subprocess.run(["ssh-keygen", "-lf", str(GITHUB_KNOWN_HOSTS)], capture_output=True, text=True, check=True)
+    got = {ln.split()[-1].strip("()"): ln.split()[1] for ln in out.stdout.splitlines()}
+    assert got == GITHUB_FINGERPRINTS
+    assert all(ln.startswith("github.com ") for ln in _github_key_lines())
+
+
+def test_bootstrap_and_the_runbook_carry_the_same_host_keys():
+    keys = _github_key_lines()
+    boot = read_bootstrap()
+    inline = boot[boot.index("<<'KNOWN_HOSTS'\n") + len("<<'KNOWN_HOSTS'\n"):boot.index("\nKNOWN_HOSTS\n")]
+    assert inline.splitlines() == keys
+    doc = (REPO_ROOT / "docs" / "DEPLOYMENT.md").read_text()
+    block = doc[doc.index("<<'KNOWN_HOSTS'\n") + len("<<'KNOWN_HOSTS'\n"):doc.index("\n   KNOWN_HOSTS\n")]
+    assert [ln.strip() for ln in block.splitlines()] == keys
+    assert "accept-new" not in boot and "accept-new" not in doc
+
+
+@pytest.mark.skipif(shutil.which("git") is None or shutil.which("ssh") is None, reason="git or ssh not installed")
+def test_checkout_ssh_command_trusts_only_the_pinned_keys(tmp_path):
+    out, opt, ssh_dir, _ = _run_ssh_clone(tmp_path, "ssm", DEPLOY_KEY)
+    assert out.returncode == 0, out.stdout + out.stderr
+    command = _git(opt / "memrain", "config", "core.sshCommand")
+    # git runs the command through sh; -G prints the effective options without connecting.
+    cfg = subprocess.run(["sh", "-c", f"{command} -G github.com"], capture_output=True, text=True, check=True).stdout
+    assert "stricthostkeychecking true" in cfg.splitlines()
+    assert f"userknownhostsfile {ssh_dir / 'github_known_hosts'}" in cfg.splitlines()
+    found = subprocess.run(["ssh-keygen", "-F", "github.com", "-f", str(ssh_dir / "github_known_hosts")],
+                           capture_output=True, text=True)
+    assert found.returncode == 0
+
+
+def test_runbook_replaces_stack_env_lines_and_stops_before_git_on_a_bad_key():
+    doc = (REPO_ROOT / "docs" / "DEPLOYMENT.md").read_text()
+    script = doc[doc.index("bash -s <<'SWITCH'"):doc.index("   SWITCH\n")]
+    assert "set -euo pipefail" in script
+    assert "set_env STACK_USE_SSH_DEPLOY_KEY true" in script and "set_env STACK_DEPLOY_KEY_STORE ssm" in script
+    check = script.index("if ! grep -q 'PRIVATE KEY-----'")
+    assert script.index('rm -f "${KEY}.new"', check) < script.index("exit 1", check) < script.index("git -C")
+
+
+def test_runbook_set_env_replaces_a_present_line_and_adds_a_missing_one(tmp_path):
+    doc = (REPO_ROOT / "docs" / "DEPLOYMENT.md").read_text()
+    start = doc.index("   set_env() {")
+    fn = "\n".join(ln[3:] for ln in doc[start:doc.index("\n   }\n", start) + 5].splitlines())
+    env = tmp_path / "stack-env"
+    env.write_text("STACK_USE_SSH_DEPLOY_KEY=false\nSTACK_DEPLOY_KEY_STORE=secretsmanager\nSTACK_PROJECT=memrain\n")
+    fn = fn.replace("/etc/stack-env", str(env))
+    subprocess.run(["bash", "-c", fn + "\nset_env STACK_USE_SSH_DEPLOY_KEY true\nset_env STACK_DEPLOY_KEY_STORE ssm\n"
+                    "set_env STACK_REPO_URL git@github.com:o/r.git\n"], check=True)
+    assert env.read_text().splitlines() == [
+        "STACK_USE_SSH_DEPLOY_KEY=true", "STACK_DEPLOY_KEY_STORE=ssm", "STACK_PROJECT=memrain",
+        "STACK_REPO_URL=git@github.com:o/r.git",
+    ]
+
+
+def test_https_mode_leaves_no_ssh_command_on_the_checkout(tmp_path):
+    out, opt, _ = _run_clone(tmp_path)
+    assert out.returncode == 0, out.stderr
+    probe = subprocess.run(["git", "-C", str(opt / "memrain"), "config", "core.sshCommand"],
+                           capture_output=True, text=True)
+    assert probe.returncode == 1 and probe.stdout == ""
+
+
 def _env_script(repo: Path) -> str:
     text = _section("# 5. Render /opt/<project>/.env", "# 7. Bake AWS profile")
     return "set -euo pipefail\n" + text
@@ -402,9 +581,10 @@ def test_env_uses_new_names_and_legacy_secrets_resolve(tmp_path):
         "MEMRAIN_PUBLIC_WRITE=1",
         "MEMRAIN_REQUIRE_POSTGRES=1",
         "MEMRAIN_ADMIN_BOOTSTRAP=adm-token-value",
-        "MEMRAIN_OAUTH_REQUIRE_LOGIN=1",
     ):
         assert expected in lines, (expected, env)
+    # A database setting now, on by default: an .env line would no longer reach the container.
+    assert "MEMRAIN_OAUTH_REQUIRE_LOGIN" not in env
     assert not [ln for ln in lines if ln.startswith("MEMEX_")]
     assert "adm-token-value" not in out.stdout + out.stderr
 
@@ -500,6 +680,20 @@ def test_overrides_survive_the_env_rewrite_and_stack_env_wins(tmp_path):
     assert "MEMRAIN_REQUIRE_POSTGRES=1" in lines
     assert not [ln for ln in lines if ln.startswith(("INTERNAL_TOKEN_SECRET_NAME", "TUNNEL_TOKEN_SECRET_NAME"))]
     assert "MEMRAIN_ADMIN_BOOTSTRAP=stale" not in lines
+
+
+def test_public_auth_oauth_survives_the_env_rewrite(tmp_path):
+    # Dropped, fetch-secrets would bring the static public bearer back (or every
+    # public request would 503 once its secret is gone).
+    out, env = _run_env(tmp_path, old_env="MEMRAIN_PUBLIC_AUTH=oauth\n")
+    assert out.returncode == 0, out.stderr
+    assert "MEMRAIN_PUBLIC_AUTH=oauth" in env.splitlines()
+    out, env = _run_env(tmp_path / "legacy", old_env="MEMEX_PUBLIC_AUTH=oauth\n")
+    assert out.returncode == 0, out.stderr
+    assert "MEMRAIN_PUBLIC_AUTH=oauth" in env.splitlines()
+    out, env = _run_env(tmp_path / "none")
+    assert out.returncode == 0, out.stderr
+    assert "PUBLIC_AUTH" not in env
 
 
 def test_invalid_override_is_fatal_before_env(tmp_path):

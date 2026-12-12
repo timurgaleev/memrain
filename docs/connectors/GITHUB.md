@@ -1,0 +1,124 @@
+# How to connect GitHub
+
+Memrain reads the issues and pull requests of the GitHub repositories you
+pick. Each one lands in the brain as a page with its title, state, labels and
+description, and `#123` references become links between pages.
+
+There are two ways in:
+
+- **Connect GitHub** in the admin console: you paste a fine-grained personal
+  access token, pick
+  repositories, and the connector syncs them every 15 minutes. This page is
+  about this way.
+- `memrain connectors github sync` from the command line, with a token file.
+  It writes under `github/<owner>/<repo>/…` and does not change.
+
+## What the token can do
+
+Memrain takes only a **fine-grained** personal access token (it starts with
+`github_pat_`). A fine-grained token is limited to the repositories you choose
+on GitHub and to the permissions you give it, and it can be read-only.
+
+A **classic** token (`ghp_…`) can write to every repository its user can, so
+Memrain refuses it before asking GitHub anything. Any other GitHub credential
+(an OAuth or app token) is refused too.
+
+GitHub does not let Memrain read back which permissions a fine-grained token
+has, so the token's limits are the ones you set below. Memrain only ever sends
+`GET` requests with it, to `api.github.com` only. It is stored sealed with the
+connector key ([KEY.md](./KEY.md)), never shown again after you save it, and
+never written to a log.
+
+## Prerequisites
+
+- Connectors are on: [ENABLE.md](./ENABLE.md) steps 1 to 3.
+- A source of kind `github` to hold the pages
+  (`memrain sources register <id> --kind github --path-prefix <prefix>/`).
+
+## Steps
+
+### 1. Make a fine-grained token
+
+Press **Connect GitHub**. It opens GitHub's page for a new fine-grained token
+in a new tab (on GitHub: your picture → **Settings** → **Developer settings** →
+**Personal access tokens** → **Fine-grained tokens** → **Generate new token**).
+There:
+
+1. **Token name**: for example `Memrain`. Pick an **Expiration** you are happy
+   to renew.
+2. **Resource owner**: your own account, or the organization whose
+   repositories you want. An organization may need to approve the token first.
+3. **Repository access**: **Only select repositories**, then pick the ones
+   Memrain should read.
+4. **Permissions → Repository permissions**, all **Read-only**:
+   - **Metadata**: always on, read-only.
+   - **Issues**: needed to read issues.
+   - **Pull requests**: needed to read pull requests.
+   - **Contents**: optional. Memrain does not read files today.
+
+   Leave everything else at **No access**, and add no **Account permissions**.
+5. **Generate token** and copy it.
+
+### 2. Paste it
+
+Paste the token into **GitHub fine-grained token** next to **Connect GitHub**
+and press **Save GitHub token**. Memrain asks GitHub who the token belongs to
+(`GET /user`) and names the account after your GitHub login.
+
+Pick the `github` source in the form first. A GitHub login can be connected
+once in the brain, into one source.
+
+### 3. Pick repositories
+
+Press **Repositories** on the account's row. The list is GitHub's list for
+this token. Tick the ones to read (at most 50 per account, or
+`MEMRAIN_GITHUB_MAX_REPOS`) and **Save**. Then turn the account's sync on.
+
+## What syncs
+
+Each picked repository's issues and pull requests, newest change last. The
+first sync of a large repository is spread over several runs. After that, a
+run asks only for what changed since the last one, and a repository with no
+change costs nothing: GitHub answers `304 Not Modified`, which does not count
+against the token's limit.
+
+Pages are named `github/<account>/<owner>/<repo>/issues/<n>` and
+`…/pulls/<n>`, where `<account>` is a short code for your GitHub login, so
+they never clash with the command-line pages.
+
+Issue and pull request text is written by whoever can open one, so it is
+stored as outside text: the write gate reads it, and credentials in it are
+redacted.
+
+A repository the token can no longer read (access removed, renamed, deleted)
+is skipped with a note and the other repositories go on. If GitHub refuses
+the token itself (deleted or expired), the account shows **Needs reconnect**:
+paste a new token and sync goes on where it stopped.
+
+## Rate limits
+
+GitHub allows 5,000 requests an hour per token, plus short-term "secondary"
+limits. Memrain:
+
+- keeps every request of one token at least 750 ms apart, so one token never
+  sends more than 4,800 an hour, whatever reads it (sync runs, the picker);
+- makes at most 300 requests per sync run and continues where it stopped on
+  the next run;
+- when GitHub says the token must wait (`Retry-After`, or no requests left
+  until `x-ratelimit-reset`), holds every caller of that token. A wait of up
+  to a minute is waited out; a longer one ends the run, and the next run goes
+  on;
+- spreads every account's sync over each 15-minute window, and runs a first
+  sync in the long job lane, so several accounts never start together.
+
+The request budget lives in the app process: run one app container per brain.
+
+## Disconnect
+
+**Disconnect** deletes Memrain's sealed copy of the token and stops the sync.
+Memrain cannot withdraw a personal access token, so **delete the token itself
+on GitHub**: **Settings** → **Developer settings** → **Personal access tokens**
+→ **Fine-grained tokens**, then the token's **Delete**. The disconnect message
+links there.
+The pages already read stay until you delete them (**Delete its data…** in the
+admin console).

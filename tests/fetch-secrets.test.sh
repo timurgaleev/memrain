@@ -401,6 +401,43 @@ for how in missing noversion; do
   fi
 done
 
+# T14. MEMRAIN_PUBLIC_AUTH=oauth (or the legacy MEMEX_PUBLIC_AUTH) in .env:
+# the public bearer is neither looked up nor written, a previous bearer line
+# is dropped, and a missing or unreadable bearer secret does not fail the run.
+# The container refuses to start with both set (public_guard.ts).
+for how in present absent denied legacy; do
+  ws_new; export STUB_DIR="$WS/stub"
+  key=MEMRAIN_PUBLIC_AUTH; [ "$how" = legacy ] && key=MEMEX_PUBLIC_AUTH
+  printf 'SECRETS_PREFIX=stack\n%s=oauth\n' "$key" >> "$WS/.env"
+  seed_all stack memrain new
+  case "$how" in
+    absent) rm -f "$WS/stub/secrets/$(stub_key stack/memrain-public-bearer)" ;;
+    denied) stub_deny stack/memrain-public-bearer AccessDeniedException ;;
+  esac
+  seed_previous
+  if run_fetch "$WS" \
+     && ! grep -q 'PUBLIC_BEARER' "$APP" \
+     && grep -qx 'MEMRAIN_POSTGRES_URL=postgres://u:p@db/new' "$APP" \
+     && grep -qx 'MEMRAIN_INTERNAL_TOKEN=internal-new' "$APP" \
+     && ! grep -q 'public-bearer' "$WS/stub/calls.log" \
+     && grep -q 'MEMRAIN_PUBLIC_AUTH=oauth: public bearer not fetched' "$WS/out.log" \
+     && no_tmp_left && no_values_in_output; then
+    pass "T14 PUBLIC_AUTH=oauth, bearer $how: not fetched, not written"
+  else
+    die "T14 PUBLIC_AUTH=oauth, bearer $how"; cat "$WS/out.log"
+  fi
+done
+# T14b. Any other value leaves the bearer path as it was.
+ws_new; export STUB_DIR="$WS/stub"
+printf 'SECRETS_PREFIX=stack\nMEMRAIN_PUBLIC_AUTH=\n' >> "$WS/.env"
+seed_all stack memrain new
+if run_fetch "$WS" && grep -qx 'MEMRAIN_PUBLIC_BEARER=bearer-new' "$APP" \
+   && ! grep -q 'not fetched' "$WS/out.log"; then
+  pass "T14b PUBLIC_AUTH empty: bearer fetched as before"
+else
+  die "T14b PUBLIC_AUTH empty"; cat "$WS/out.log"
+fi
+
 # T12. The pre-rename .secrets/memex.env is byte-identical (content and mode)
 # in every workspace above, after runs that succeeded and runs that failed.
 bad=""

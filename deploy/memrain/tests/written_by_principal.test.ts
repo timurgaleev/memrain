@@ -4,6 +4,7 @@
  * argument. page_versions shows it to the operator and admin scope only.
  */
 import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { runMigrationsSwitched } from "./helpers/collections.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -88,6 +89,14 @@ describe("stamping", () => {
     expect(await principals("page_versions", "slug", "wbp/op")).toEqual(["operator", null]);
   });
 
+  it("records the grant on facts and timeline events", async () => {
+    const who = auth();
+    await call("page_put", { slug: "wbp/ent", markdown_body: "x" }, who);
+    await call("add_fact", { entity_slug: "wbp/ent", fact: "likes tea", written_by: "someone-else" }, who);
+    await call("add_timeline_event", { slug: "wbp/ent", occurred_at: "2026-01-02T00:00:00Z", event: "met" }, who);
+    expect(await principals("entity_facts", "entity_slug", "wbp/ent")).toEqual(["client:client-a"]);
+    expect(await principals("timeline_events", "slug", "wbp/ent")).toEqual(["client:client-a"]);
+  });
 });
 
 describe("visibility", () => {
@@ -121,7 +130,7 @@ describe("migration 134", () => {
     expect(await cols()).toEqual([]);
     const n = await e.query<{ n: number }>(`SELECT count(*)::int AS n FROM page_versions WHERE slug = 'wbp/m'`);
     expect(n.rows[0]!.n).toBe(1);
-    const again = await runMigrations(e);
+    const again = await runMigrationsSwitched(e);
     expect(again.applied.map((m) => m.id)).toEqual([134, ...later.reverse()]);
     expect(await cols()).toEqual(["entity_facts", "page_versions", "timeline_events"]);
   });

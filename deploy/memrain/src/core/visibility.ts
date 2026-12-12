@@ -11,8 +11,11 @@
  *   * deleted_at IS NOT NULL        → soft-deleted (awaiting 72h hard purge)
  *   * archived = true               → source archived (awaiting expiry)
  *   * frontmatter ? 'quarantine'    → high-confidence junk marker (no column)
+ *   * a folder rule the caller does not pass (core/folder-access.ts); no term
+ *     at all for a caller no folder rule restricts
  */
 import { quarantineFilterFragment, assertSqlAlias } from "./quarantine.ts";
+import { andFolderDoc } from "./folder-access.ts";
 
 /**
  * Returns a SQL boolean expression (NO leading `AND`) that is true only for
@@ -23,6 +26,7 @@ export function visibilityClause(docAlias = "d"): string {
   return (
     `${docAlias}.deleted_at IS NULL ` +
     `AND NOT ${docAlias}.archived ` +
-    `AND ${quarantineFilterFragment(docAlias)}`
+    `AND ${quarantineFilterFragment(docAlias)}` +
+    andFolderDoc(docAlias)
   );
 }

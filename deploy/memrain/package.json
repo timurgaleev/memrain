@@ -25,16 +25,23 @@
   "dependencies": {
     "@aws-sdk/client-bedrock-runtime": "^3.658.0",
     "@aws-sdk/client-secrets-manager": "^3.658.0",
+    "@aws-sdk/client-ssm": "^3.658.0",
     "@electric-sql/pglite": "^0.2.17",
     "@simplewebauthn/server": "14.0.3",
     "chokidar": "5.0.0",
     "postgres": "3.4.9",
+    "unpdf": "2.1.0",
+    "web-tree-sitter": "0.25.10",
     "yaml": "2.8.4"
   },
   "devDependencies": {
     "@antfu/eslint-config": "9.3.0",
     "@types/bun": "1.4.4",
     "eslint": "10.8.1",
+    "tree-sitter-bash": "0.25.1",
+    "tree-sitter-go": "0.25.0",
+    "tree-sitter-python": "0.23.6",
+    "tree-sitter-typescript": "0.23.2",
     "typescript": "5.9.3"
   },
   "patchedDependencies": {

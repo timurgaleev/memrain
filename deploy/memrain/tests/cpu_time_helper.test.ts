@@ -30,6 +30,7 @@ describe("linearityRatio", () => {
   });
 
   it("is near 4 for a quadratic function on a doubling", () => {
-    expect(linearityRatio(quadratic(3_000), quadratic(6_000))).toBeGreaterThan(3);
+    // Large enough that scheduler noise on a busy CI runner cannot pull a 4x ratio under 3.
+    expect(linearityRatio(quadratic(8_000), quadratic(16_000))).toBeGreaterThan(3);
   });
 });

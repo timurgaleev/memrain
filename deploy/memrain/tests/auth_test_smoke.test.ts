@@ -3,13 +3,15 @@
  * through the injectable fetch (JSON and SSE response shapes, failure paths).
  */
 import { describe, expect, it } from "bun:test";
-import { runAuthTest } from "../src/commands/auth.ts";
+import { parseMcpBody, runAuthTest } from "../src/commands/auth.ts";
 
 type FetchLike = typeof fetch;
 
 function fakeServer(opts: {
   status?: number;
   sse?: boolean;
+  /** A tool description, which may itself contain SSE-looking text. */
+  description?: string;
   failOn?: "initialize" | "tools/list" | "tools/call";
 }): { fetchFn: FetchLike; seen: Array<{ method: string; auth: string | null }> } {
   const seen: Array<{ method: string; auth: string | null }> = [];
@@ -21,7 +23,9 @@ function fakeServer(opts: {
       return new Response("denied", { status: opts.status ?? 401, statusText: "Unauthorized" });
     }
     if (body.method === "tools/list") {
-      const payload = JSON.stringify({ result: { tools: [{ name: "search" }, { name: "stats" }] } });
+      const payload = JSON.stringify({
+        result: { tools: [{ name: "search", description: opts.description ?? "" }, { name: "stats" }] },
+      });
       if (opts.sse) {
         return new Response(`event: message\ndata:${payload}\n\n`, { status: 200 });
       }
@@ -84,5 +88,30 @@ describe("runAuthTest", () => {
     const { fetchFn } = fakeServer({});
     const r = await runAuthTest("http://localhost:8080/mcp", "tok", fetchFn);
     expect(r.ok).toBe(true);
+  });
+});
+
+// Value: protects=a plain JSON tools/list is parsed as JSON even when a string in it reads "event:"/"data:";
+// fails_when=SSE framing is chosen by substring instead of by the body's shape; why_new=the SSE/JSON
+// shape tests above never put SSE-looking text inside JSON; seam=none (parseMcpBody is already exported).
+describe("parseMcpBody", () => {
+  it("parses a JSON body whose strings contain event: and data:", () => {
+    const body = JSON.stringify({ result: { tools: [{ description: "log a friction event: what\ndata: broke" }] } });
+    expect(parseMcpBody(body)).toEqual({ result: { tools: [{ description: "log a friction event: what\ndata: broke" }] } });
+  });
+
+  it("parses a real SSE body from its data: line", () => {
+    expect(parseMcpBody('event: message\ndata: {"result":{"ok":true}}\n\n')).toEqual({ result: { ok: true } });
+    expect(parseMcpBody('event: message\r\ndata: {"result":{"ok":true}}\r\n\r\n')).toEqual({ result: { ok: true } });
+  });
+
+  it("returns null for a body that is neither JSON nor SSE", () => {
+    expect(parseMcpBody("<html>bad gateway</html>")).toBeNull();
+  });
+
+  it("runAuthTest counts the tools when a description says event:", async () => {
+    const { fetchFn } = fakeServer({ description: "Record a friction event: anything that slowed you down." });
+    const r = await runAuthTest("https://brain.example.com/mcp", "tok", fetchFn);
+    expect(r.toolCount).toBe(2);
   });
 });

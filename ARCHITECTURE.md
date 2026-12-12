@@ -22,10 +22,14 @@ a question, read [docs/HOW-IT-WORKS.md](./docs/HOW-IT-WORKS.md).
                                    │
                 ┌── docker-compose internal bridge ──┐
                                    │
-     memrain  (/health · /mcp · OAuth · /admin)
-       └─ hourly housekeeping, in-process (memrain-cycle lock)
-                                   │
-          Bedrock Titan v2 (embeddings only; none with MEMRAIN_KEYWORD_ONLY=1)
+     memrain  (/health · /mcp · /ingest · /hooks · OAuth · /admin)
+       ├─ maintenance cycle, in-process (memrain-cycle lock)
+       ├─ jobs worker + daemon scheduler (daemons opt-in: MEMRAIN_DAEMONS=1)
+       │    connector_sync · notifications · loops_sweep · digest
+       └─ connector sync  ──►  Google · Microsoft Graph · Slack · Fireflies
+                                   │      · GitHub   (read-only, opt-in)
+     Bedrock Titan v2 (embeddings; none with MEMRAIN_KEYWORD_ONLY=1)
+       + opt-in Claude Haiku, Sonnet, Opus (facts, synthesis, think, Ask)
                                    │
           RDS Postgres + pgvector  (directly, or through PgBouncer)
                                    │
@@ -35,8 +39,9 @@ a question, read [docs/HOW-IT-WORKS.md](./docs/HOW-IT-WORKS.md).
 ```
 
 The stack runs as one VPC + one EC2 + one RDS + one EFS in a single AWS
-region. There are no autoscaling groups, no orchestrator, no message broker,
-no job worker and no daemons: one server process does all of the work.
+region. There are no autoscaling groups, no orchestrator and no external
+message broker: one server process runs the requests, the maintenance cycle,
+the jobs worker and the daemons.
 
 Without AWS, the same container runs on an embedded PGLite database with
 keyword-only search (`deploy/docker-compose.local.yml`, `make local-up`).
@@ -45,7 +50,7 @@ keyword-only search (`deploy/docker-compose.local.yml`, `make local-up`).
 
 | Container | Image | Owns |
 |---|---|---|
-| `memrain` | built from `deploy/memrain/` (Bun + Alpine) | The brain: page store with version history, markdown chunking, Titan embeddings, hybrid keyword + vector search, links and tags, the MCP server (29 tools), Memrain's own OAuth 2.1 server, the passkey-protected admin panel, and the hourly housekeeping. Every route except `GET /health`, the OAuth metadata and flow endpoints (`/.well-known/*`, `/authorize`, `/token`, `/register`, `/revoke`) and the `/admin` pages (which carry their own sign-in) needs a credential. `POST /mcp` is the agent contract. Answer synthesis is the MCP client's job. |
+| `memrain` | built from `deploy/memrain/` (Bun + Alpine) | The brain: page store with version history, markdown and code chunking, Titan embeddings, hybrid keyword + vector search, links, tags, facts, timelines, the code graph, the MCP server (108 tools), Memrain's own OAuth 2.1 server, the passkey-protected admin panel, the maintenance cycle, and, each off until switched on, the daemons, connectors, the Telegram bot and the **Ask** chat. Every route except `GET /health`, the OAuth metadata and flow endpoints (`/.well-known/*`, `/authorize`, `/token`, `/register`, `/revoke`), the `/admin` pages (which carry their own sign-in), the `/hooks/*` endpoints (each carries its own secret) and `/s/` share links (when on; the link's password is the credential) needs a credential. `POST /mcp` is the agent contract. Answer synthesis is the MCP client's job, except in the opt-in `think` tool and Ask. |
 | `cloudflared` | `cloudflare/cloudflared:2025.4.0` (upstream) | Public HTTPS ingress (Cloudflare Tunnel), the default `ingress_mode`. The dashboard routes `brain.example.com/mcp` to Memrain on the internal docker bridge. |
 | `caddy` | `caddy:2.10` (upstream) | The alternative ingress (`ingress_mode = "caddy"`): terminates TLS with Let's Encrypt on the instance's own public IP, no tunnel. Runs as a compose override, so exactly one of the two ingress containers exists per deployment. See [`docs/DEPLOYMENT.md`](./docs/DEPLOYMENT.md#alternative-caddy-ingress-no-cloudflare). |
 
@@ -60,31 +65,43 @@ ingress configured before the rename to Memrain keeps working.
 
 | Module | Responsibility |
 |---|---|
-| `commands/serve.ts` | Boot: refuses to start when `MEMRAIN_TENANT_ID` or `MEMRAIN_CONTROL_URL` is set (`core/startup-guard.ts`; every CLI entry point checks the same), opens the engine, runs migrations, starts the HTTP server and the hourly housekeeping, and drains housekeeping before shutdown. |
+| `commands/serve.ts` | Boot: refuses to start when `MEMRAIN_TENANT_ID` or `MEMRAIN_CONTROL_URL` is set (`core/startup-guard.ts`; every CLI entry point checks the same), opens the engine, runs migrations, starts the HTTP server, the maintenance cycle, the jobs worker and the daemon scheduler, and drains them before shutdown. |
 | `core/engine/{factory,pglite,postgres,interface}.ts` | Engine abstraction. `factory.makeEngine(config)` returns either a PGLite or a postgres-js adapter; both implement the same `transaction()` surface so the migration runner is atomic on either backend. |
 | `core/migrate.ts` | Single-transaction migration runner: each migration's SQL and its `migrations` row commit together. |
+| `core/legacy-access-switch.ts` | Runs inside migration 221 on a 0.26 brain: moves the per-credential source lists to collections, proves every credential reads what it read before, and revokes the credentials 0.26.2 refused. A difference rolls back to 220. |
 | `core/pages.ts` + `core/page-edit.ts` + `core/page-index.ts` | The page store: versioned writes under a per-slug lock, conditional writes (`expected_version`), soft delete, revert, rename with redirects, and the page's search mirror written inline after each change. |
-| `core/indexer.ts` + `core/chunkers/recursive.ts` + `core/sweep.ts` | Indexing: markdown split into passages, embedded, stored. A chunk whose text is unchanged keeps its stored vector. A spent budget or a passing Bedrock failure stores the chunk without a vector for housekeeping to fill; a failure that would repeat aborts before the database is touched. `sweep.ts` backs `memrain reindex` over a markdown folder. |
+| `core/indexer.ts` + `core/chunkers/recursive.ts` + `core/sweep.ts` | Indexing: markdown split into passages, embedded, stored. A chunk whose text is unchanged keeps its stored vector. A spent budget or a passing Bedrock failure stores the chunk without a vector for the cycle to fill; a failure that would repeat aborts before the database is touched. `sweep.ts` backs `memrain reindex` over a markdown folder. |
 | `core/embedding.ts` + `core/embed-backfill.ts` + `core/embed-skip.ts` + `core/embedding-input-hash.ts` | Titan v2 embeddings (1024 dimensions). Each vector stores a signature (model, width) and a hash of its exact input, so only changed input is re-embedded. `embed-skip.ts` marks oversize or junk content as keyword-only. |
-| `core/search/*` | Hybrid search (`hybrid.ts`): Postgres full-text and pgvector arms with the source scope, visibility and filters pushed into both, reciprocal rank fusion, at most two chunks per page, token budget. `exact.ts` backs `search_exact`. No model call except the query embedding. |
+| `core/search/*` | Hybrid search (`hybrid.ts`): Postgres full-text and pgvector arms with the source scope, visibility and filters pushed into both, reciprocal rank fusion, at most two chunks per page, token budget, plus graph signals and relational recall. `exact.ts` backs `search_exact`. By default no model call except the query embedding; query expansion, intent and rerank (Haiku) are opt-in (`MEMRAIN_SEARCH_MODE`). |
 | `core/content-sanity.ts` + `core/quarantine.ts` | Ingest quality gate at the indexer: scraper junk is quarantined (kept, out of search, never embedded), oversize content is kept keyword-only, markup-heavy content is flagged. |
 | `core/secret-scan*.ts` + `core/secret-store.ts` + `core/vault.ts` | Credentials in a page write are replaced by `[REDACTED:<kind>:<fingerprint>]` markers before storage. The originals are sealed with AES-256-GCM under the connector key and bound to their page and source, so `memrain secrets reveal|restore` can act on them. Without the key nothing is kept. |
+| `core/facts*` | Facts about entities: on-write and on-demand extraction (paid, default off), reconcile, supersession and contested values; `add_fact` / `forget_fact` write them. |
+| `core/synthesis/*` + `core/llm/*` | Opt-in synthesis: atoms, concepts, takes and their grading, reflections, patterns, contradiction probes, deep synthesis and `think`. Each phase runs only when its switch is on and under its own budget. |
+| `core/chronicle*` + `core/timeline*` | Timelines and the chronicle: day, since and last-seen views built from dated events. |
+| `core/code-graph.ts` + `core/code-*.ts` + `core/chunkers/code.ts` | The code index: definitions, callers, callees, references, flow and blast radius for TypeScript, Python and Go. |
+| `core/connectors/*` | Connectors: provider adapters (Google, Microsoft Graph, Slack, Fireflies, GitHub), the token vault, the sync engine, retention and meeting-credential redaction. See [Connectors](#connectors). |
+| `core/file-extract*` | Text out of PDF, Office, OpenDocument, Outlook and RTF files, in a bounded child process. |
+| `core/cycle/*` + `core/daemons/*` + `core/jobs/*` | The maintenance cycle, the daemon scheduler and the jobs worker. See [Background work](#background-work). |
+| `core/chat/*` + `http/chat-api.ts` + `http/share.ts` | The **Ask** chat: one `think` synthesis per answer under a per-answer hold, threads, saving an answer as a page, optional share links. |
+| `core/loops/*` | Open loops: reply-owed, waiting, promise and invitation detection over connector pages, with no model call. |
+| `core/notifications/*` + `core/digest/*` + `http/telegram-hook.ts` | Owner notifications (admin, doctor, signed webhook, Telegram), the morning digest and the Telegram bot. |
 | `core/write-gate*.ts` + `core/trust-tier.ts` + `core/trust-frame.ts` | The write gate: a deterministic detector for text that reads as instructions to an AI, run when outside text (and, if switched on, agent text) is indexed. Rows record the least trusted writer; outside and agent text is read back inside a trust frame. |
 | `core/output-redaction.ts` | Read-side credential scan over every retrieval result returned to a non-operator caller. |
 | `core/scope.ts` + `core/source-scope.ts` + `core/visibility.ts` | Source scoping. Every row carries a `source_id`; application-layer scoping plus write-time fail-closed checks confine each remote credential (OAuth client / PAT) to its granted sources. `scope.ts` defines the scope hierarchy (`admin` ⊃ `write` ⊃ `read`). |
 | `core/caller-access.ts` + `core/owner-only.ts` | Who the brain's owner is and which sources are owner-only. An owner-only source is read only by the local operator and a credential bound to the owner; for everyone else it does not exist. |
-| `core/oauth-provider.ts` + `http/oauth-endpoints.ts` + `http/oauth-metadata.ts` | Memrain's own OAuth 2.1 server and token verifier (see [OAuth flow](#oauth-flow)). Personal access tokens resolve through the same verifier. A credential bound to a member other than the enabled owner, or carrying a read floor (`min_trust`), is refused with `credential_unsupported`. |
+| `core/collections.ts` + `core/collection-access.ts` | Collections: named sets of sources. A credential reads the collections granted to it, or every open one; a scoped credential with no grant reads nothing. |
+| `core/members.ts` | The member table. Lite holds one member, the owner: an add while any member that is not removed exists, or enabling a second one, is refused (`lite_single_member`). Members a Pro database brings stay isolated from each other. |
+| `core/oauth-provider.ts` + `http/oauth-endpoints.ts` + `http/oauth-metadata.ts` | Memrain's own OAuth 2.1 server and token verifier (see [OAuth flow](#oauth-flow)). Personal access tokens resolve through the same verifier. A credential can carry a read floor (`min_trust`). |
 | `mcp/operations.ts` + `mcp/dispatch.ts` | The tool contract (names, parameters, scopes) and the handlers. The JSON Schema in `tools/list` is generated from `operations.ts`. |
 | `mcp/visibility.ts` + `mcp/surface.ts` | The one predicate behind `tools/list` and `tools/call`: the ingress walls (public denylist, internal-token wall) and the per-credential gates (fail-closed write source, operator-only tools, per-op scope, slug-bound deny-by-default, tool surface). A listed tool is never refused for scope or permission. Argument-level refusals (a slug outside the bound prefixes) stay in dispatch. |
 | `mcp/http_transport.ts` + `mcp/rate_limit.ts` | MCP JSON-RPC handler. Public and internal traffic use separate token-bucket limiters (public keyed on Cloudflare's `Cf-Connecting-Ip`); an optional per-token limit sits behind authentication. Idle buckets are evicted, so memory stays bounded. |
 | `http/public_guard.ts` | Detects a public request, checks the static bearer in constant time, and keeps the destructive and raw-text tools off the static bearer (constructive writes only with `MEMRAIN_PUBLIC_WRITE=1`). |
-| `http/admin*.ts` | The admin panel: passkey sign-in (WebAuthn), setup links, recovery codes, and the API behind the Login, Setup, Enroll, Health, Pages, Search, Agents (credentials) and Security pages. |
+| `http/admin*.ts` | The admin panel: passkey sign-in (WebAuthn), setup links, recovery codes, and the API behind its pages: Health, Pages, Search, Ask, Graph, Timeline, Connections, Collections, Approvals, Autonomy, Spend, Jobs, Notifications, Office, Agents (credentials) and Security. |
 | `http/body_limit.ts` + `core/path_guard.ts` | 1 MiB POST body cap (`MEMRAIN_MAX_BODY_BYTES`). The `index` tool's `path` form is confined to `MEMRAIN_VAULT_PATHS` / `MEMRAIN_CODE_PATHS`, symlinks resolved, with a dotfile / `.env` / `.git` / `.ssh` / credentials deny-list inside the roots. |
 | `core/write-requests.ts` | Retry-safe writes: a `request_id` claims a `write_requests` row keyed by caller grant, tool and id, so a retry replays the stored result. |
-| `core/budget.ts` | The spend ledger: every Titan call is held at its maximum cost against the brain's daily cap (`MEMRAIN_DAILY_BUDGET_USD`) and the calling client's daily cap before it is sent, then settled. |
-| `core/housekeeping.ts` | The hourly in-process pass (see [Background work](#background-work)). |
+| `core/budget.ts` | The spend ledger and wallet: every paid call (Titan or Claude) is held at its maximum cost before it is sent, then settled; day caps per brain, client, daemon and path. See [Scheduler and spend wallet](#scheduler-and-spend-wallet). |
 | `core/transcripts/*` | Transcript import behind `memrain transcripts ingest`: ChatGPT, Claude.ai, Codex rollout and Claude Code session adapters; only what was said is kept, secrets are redacted, long sessions split at message boundaries. |
-| `core/lite-doctor.ts` | The checks behind `memrain doctor` and the `run_doctor` tool. Read-only. |
+| `core/doctor-*.ts` + `commands/doctor.ts` | The checks behind `memrain doctor` and the `run_doctor` tool. Read-only. |
 
 ## Access
 
@@ -98,7 +115,8 @@ flowchart LR
   tools -->|"pages, search"| db[("Postgres + pgvector<br/>pages · chunks · embeddings")]
   tools -->|"query, changed passages"| titan["Bedrock Titan v2"]
   titan -->|"embeddings"| db
-  hk["Hourly housekeeping<br/>in-process"] -->|"purge, mirror, embed gaps, trim"| db
+  tools -.->|"opt-in: think, extract_facts"| claude["Bedrock Claude"]
+  hk["Maintenance cycle<br/>in-process"] -->|"purge, mirror, embed gaps, links, timeline"| db
 ```
 
 In detail:
@@ -123,8 +141,8 @@ Hard guarantees:
   return raw text, slugs or tags are never reachable with it; constructive
   writes only with `MEMRAIN_PUBLIC_WRITE=1`. Its read results omit page bodies
   unless `MEMRAIN_PUBLIC_READ_BODIES=1`.
-- **Grants, not trust.** An OAuth client or token reads and writes only inside
-  its sources and scopes, optionally only under its bound slug prefixes and on
+- **Grants, not trust.** An OAuth client or token reads only the collections
+  granted to it and writes only to its write source, within its scopes, optionally only under its bound slug prefixes and on
   a narrowed tool surface. `stats` and `run_doctor` are operator-only.
 - **`tools/list` is what the caller can call** (`mcp/visibility.ts`). Each
   tool carries MCP `annotations` (`readOnlyHint`, `destructiveHint`,
@@ -183,7 +201,7 @@ Memrain is its own OAuth 2.1 authorization server and protected resource
 | Storage | RDS Postgres 16 (`db.t4g.micro` by default) | `terraform/rds.tf` | The brain; `pgvector` enabled, storage encrypted, 7-day backups. Chunk embeddings are stored as `halfvec(1024)` with an HNSW index (migration 191) so the index stays inside the instance's small cache. Never rebuild that index with `REINDEX ... CONCURRENTLY` on a small instance. |
 | Storage | S3 — terraform state | `terraform/main.tf` (partial backend) | Bucket supplied via `terraform/backend.hcl` from `make init`. |
 | Storage | S3 — scripts | `terraform/ec2.tf` | `<project>-scripts-<account_id>`; holds `scripts/bootstrap.sh`. |
-| Identity | IAM role + instance profile | `terraform/iam.tf` | Bedrock invoke on Titan Text Embeddings v2 only (no generative model is reachable), Secrets Manager read/rotate on its own prefix, CloudWatch Logs write. |
+| Identity | IAM role + instance profile | `terraform/iam.tf` | Bedrock invoke on Titan Text Embeddings v2 and the Claude Haiku, Sonnet and Opus models the paid features use, region- and model-scoped; Secrets Manager read/rotate on its own prefix; CloudWatch Logs write. |
 | Secrets | AWS Secrets Manager | `terraform/secrets.tf` | All credentials live here. Naming: `<secrets_prefix>/<name>`. |
 | Observability | CloudWatch log group | `terraform/cloudwatch.tf` | `/<project>/app`, 14-day retention. |
 | Observability | SNS topic + email subscription | `terraform/cloudwatch.tf` | Conditional on `alarm_email != ""`. |
@@ -191,32 +209,104 @@ Memrain is its own OAuth 2.1 authorization server and protected resource
 
 ## Background work
 
-There is one background loop, inside the server process: the hourly
-housekeeping (`core/housekeeping.ts`), first run five minutes after boot.
+Three loops run inside the server process.
 
-| Step | Does |
-|---|---|
-| `purge` | Hard-deletes documents soft-deleted more than 72 hours ago and pages soft-deleted more than 720 hours ago, with what was derived from them. |
-| `mirror_pages` | Rebuilds a missing or stale search mirror for live pages (`MEMRAIN_MIRROR_PAGES_MAX_PER_RUN`, 200). |
-| `embed_gaps` | Embeds chunks stored without a vector (`MEMRAIN_EMBED_GAPS_MAX_PER_RUN`, 200), under the daily cap. |
-| `tokens` | Deletes expired OAuth tokens, codes and refresh tombstones. |
-| `reservations` | Expires spend reservations a crashed call never settled. |
-| `retention` | Request-log rows past `MEMRAIN_REQUEST_LOG_RETENTION_DAYS` (180), write receipts past their 7-day replay window, and chat history an older install kept, past `MEMRAIN_CHAT_RETENTION_DAYS`. |
+- **Maintenance cycle** (`core/cycle/*`, on by default, `MEMRAIN_CYCLE=0`
+  turns it off). Its default phases are deterministic: lint, embed stale and
+  missing vectors (chunks, facts), mirror pages, extract links and timeline
+  entries, resolve code edges, reconcile links, purge orphans and
+  soft-deleted pages past their window, recompute salience, snapshot. The only
+  paid calls they make are Titan embeddings. The synthesis and facts phases
+  are opt-in and each checks its own switch. A run holds the `memrain-cycle`
+  row in `cycle_locks`, so two processes never overlap.
+  `MEMRAIN_CYCLE_SKIP_PHASES` and `MEMRAIN_CYCLE_MAX_USD_PER_DAY` narrow it.
+- **Jobs worker** (`core/jobs/*`, on by default). Runs jobs that a command, a
+  hook or an agent queues: imports, webhooks, connector syncs, agent jobs.
+- **Daemon scheduler** (`core/daemons/*`, off until `MEMRAIN_DAEMONS=1`).
+  See [Scheduler and spend wallet](#scheduler-and-spend-wallet).
 
-The run holds the `memrain-cycle` row in `cycle_locks`, so two processes on
-one database never overlap, and a lost lock stops the run before its next
-step. A failed step is recorded and the next one runs. The finish time is kept
-in `config` under `housekeeping.last_run` for the doctor. `MEMRAIN_CYCLE=0`
-turns housekeeping off, `MEMRAIN_MAINTENANCE=1` turns off every background
-write, and the steps that delete or rebuild also obey
-`MEMRAIN_DAEMONS_DISABLED=cycle`, a paused `daemon_controls` row and
-`MEMRAIN_CYCLE_SKIP_PHASES`, so an install that had switched its maintenance
-off keeps its rows.
+`MEMRAIN_MAINTENANCE=1` turns off every background write.
 
-On the host, one optional systemd unit ships in `deploy/systemd/`:
+## Platform layer
+
+Around the brain sit connectors that read outside accounts, background
+daemons under hard spend caps, trust tiers with a write gate, the **Ask**
+chat, open loops and notifications. Connectors, daemons, Ask, the digest and
+the Telegram bot stay off until the operator switches them on. Two parts are
+always on: trust tiers are recorded on new writes, and the write gate checks
+outside text in `flag` mode.
+
+### Connectors
+
+- **Gates.** Connectors open only with a usable connector key and
+  `MEMRAIN_CONNECTORS_ENABLED=1`. Syncing also needs the scheduler
+  (`MEMRAIN_DAEMONS=1`), the `connector_sync` daemon enabled, and a brain-wide
+  `MEMRAIN_DAILY_BUDGET_USD`, because each written page is embedded.
+  [docs/connectors/ENABLE.md](./docs/connectors/ENABLE.md) is the order.
+- **Vault.** OAuth tokens and the operator's own OAuth client secrets are
+  sealed with AES-256-GCM under a key-encryption key that never reaches the
+  database (`<secrets_prefix>/memrain-connector-kek`). Without a key,
+  connectors stay closed; nothing is stored in the clear.
+- **Sources by kind.** Every account writes into a source of its kind and
+  never into a notes source: `mailbox`, `calendar`, `chat`, `meeting`,
+  `drive`, `github` and `webhook`. These are outside sources.
+- **Sync engine.** One run per account under a run lock and the account's
+  daily item and dollar caps. A cursor moves only once every item up to its
+  checkpoint is written, so an interrupted run resumes without a gap. Every
+  item goes through the normal page write as outside text.
+- **Deletes and retention.** An item deleted at the provider soft-deletes its
+  page. Past the mass-delete guard the deletions are held for the owner.
+  Retention windows (`MEMRAIN_CONNECTOR_RETENTION_DAYS_*`) hard-delete old
+  pages; a page the owner edited after the last sync is kept.
+
+### Scheduler and spend wallet
+
+- **Daemons.** `MEMRAIN_DAEMONS=1` starts an in-process scheduler next to the
+  jobs worker: `connector_sync` (every 15 minutes, paid), `notifications`,
+  `loops_sweep` and the morning digest (`MEMRAIN_DIGEST=1`).
+  `memrain daemons enable|disable|pause|resume|status` steer them, and five
+  failed runs in a row pause a daemon.
+- **Wallet.** Every paid call is held in the spend ledger at its maximum cost
+  before it is sent and settled afterwards, so a cap counts calls in flight.
+  Caps stack and the lowest wins: the brain day (`MEMRAIN_DAILY_BUDGET_USD`),
+  the cycle day, each daemon's day and run caps, each feature's budget and
+  per-client caps. Paid daemons, connectors and Ask do not call a model at all
+  without the brain day cap. A path whose call costs more than its hold is
+  paused until `memrain spend resume <path>`.
+- **Approvals.** What an autonomous writer would change can be held for the
+  owner on the admin Approvals page.
+
+### Trust tiers and the write gate
+
+- **Tiers.** Pages and facts record the least trusted writer they have had:
+  `owner`, `agent` or `external` (text in an outside source). Rows derived from
+  other text take the least trusted tier of what they came from. A credential
+  can carry a read floor (`min_trust`).
+- **Write gate.** A deterministic check, with no model call, runs when
+  outside or agent text is indexed. It looks for text that reads as
+  instructions to an AI. `MEMRAIN_WRITE_GATE_EXTERNAL` (default `flag`) and
+  `MEMRAIN_WRITE_GATE_AGENT` (default `off`) choose between `flag`,
+  `quarantine` (out of search until `memrain write-gate approve|reject`) and,
+  for outside text only, `reject`.
+- **Paid phases skip outside text** unless the operator opts an account in:
+  facts backfill and the contextual LLM tier leave connector pages alone, and
+  connector facts run only for accounts switched on with their own cap.
+
+### Ask
+
+The admin **Ask** page (`MEMRAIN_CHAT=1`, which also needs
+`MEMRAIN_DAILY_BUDGET_USD`) answers from the brain through one `think`
+synthesis per answer. The model gets no tools and writes nothing. Each answer
+is held at `MEMRAIN_CHAT_ANSWER_MAX_USD` before the first call, inside a day
+cap and the brain day. With `MEMRAIN_CHAT_SHARE=1` an answer can be shared by
+a password-protected link under `/s/`. The Telegram bot answers questions
+through the same path. See [docs/CHAT.md](./docs/CHAT.md).
+
+On the host, two optional systemd timers ship in `deploy/systemd/`:
 `memrain-rotate-bearer.timer` (not installed by bootstrap) rotates
 `<secrets_prefix>/memrain-public-bearer`, restages `.secrets/memrain.env` and
-restarts `memrain`. Static checks in `tests/test_systemd_units.py` ensure every
+restarts `memrain`; `memrain-eval-probe.timer` replays the eval set nightly
+into `eval_snapshots` under a per-run USD ceiling. Static checks in `tests/test_systemd_units.py` ensure every
 shipped unit references a script that exists in the repo.
 
 ## Storage layout
@@ -235,8 +325,8 @@ shipped unit references a script that exists in the repo.
 ```
 
 The authoritative store is Postgres (RDS on AWS, PGLite locally), evolved by
-the numbered migration runner (`core/migrate.ts`, through migration 196). The
-tables this build reads and writes:
+the numbered migration runner (`core/migrate.ts`, through migration 223). The
+main tables:
 
 - `pages` and their version history, `slug_aliases` (redirects after a
   rename), tags, and typed `links` with optional validity dates.
@@ -244,6 +334,12 @@ tables this build reads and writes:
   vector's signature and input hash.
 - `sources` — every row carries a `source_id`; a source can be owner-only or
   federated (`memrain sources federate <id>`: unscoped reads reach it).
+- `collections`, `collection_grants` and `credential_scopes` — what each
+  credential reads; `members` — the owner.
+- `entity_facts`, timeline events, takes and the `synth_*` tables — facts and
+  synthesis output.
+- `connector_*`, `open_loops`, `notifications`, `chat_threads` and
+  `chat_messages`, `jobs` and `daemon_controls`.
 - The secret store (migration 180): sealed originals of redacted credentials
   and the places their markers landed.
 - `write_gate_holds` and `write_gate_row_holds` — text the write gate held.
@@ -252,13 +348,12 @@ tables this build reads and writes:
   plus the admin passkey tables.
 - `write_requests` — one row per caller grant, tool and `request_id`.
 - `mcp_request_log` — one row per tool call from a credential (and every call
-  with `MEMRAIN_REQUEST_LOG_DB=1`), trimmed by housekeeping.
+  with `MEMRAIN_REQUEST_LOG_DB=1`), trimmed by the cycle.
 - The spend ledger and its reservations, and `cycle_locks`.
 
-The schema is the same one 0.25 ended on. Tables that hold the data of
-features this build does not have stay in place, untouched: nothing reads or
-deletes them, except that purging a page also removes rows keyed to it and
-housekeeping trims old chat history. See [UPGRADING.md](./UPGRADING.md).
+The migrations are the same files as Memrain Pro's, so a Lite database moves
+to Pro in place, and a Pro database runs on Lite (see
+[UPGRADING.md](./UPGRADING.md)).
 
 ## Secrets — what goes where
 
@@ -269,7 +364,7 @@ housekeeping trims old chat history. See [UPGRADING.md](./UPGRADING.md).
 | `memrain-public-bearer` | Memrain | terraform — `random_password` at apply. Memrain checks incoming static public bearers against it. Static unless the optional `memrain-rotate-bearer.timer` is installed. |
 | `memrain-internal-token` | Memrain (internal ingress) | terraform — `random_password` at apply; the credential for requests from the docker bridge. |
 | `github-deploy-key` | bootstrap | terraform — conditional, only when `use_ssh_deploy_key = true`. |
-| `memrain-connector-kek` (optional) | Memrain (as `MEMRAIN_CONNECTOR_KEK`): seals the originals the secret scan redacts | terraform creates the empty secret when `enable_connector_kek_secret = true`; the operator puts the value in by hand. Without it, redacted originals are not kept. |
+| `memrain-connector-kek` (optional) | Memrain (as `MEMRAIN_CONNECTOR_KEK`): seals connector tokens and the originals the secret scan redacts | terraform creates the empty secret when `enable_connector_kek_secret = true`; the operator puts the value in by hand. Without it, connectors stay closed and redacted originals are not kept. |
 
 `deploy/secrets/fetch-secrets.sh` reads these into the on-host
 `deploy/.secrets/*.env` files. Containers `env_file:` mount those at
@@ -302,11 +397,11 @@ The boot flow (cold start from a new instance):
 ## Why this shape
 
 - **Single EC2, no orchestrator.** One person's memory does not need a
-  scheduler or a fleet. The whole stack survives a
+  fleet. The whole stack survives a
   `docker compose up -d --build`.
-- **One process, no worker.** Everything a brain must do on its own fits in
-  one hourly in-process pass under a database lock; there is no queue to
-  drain and nothing to keep in step.
+- **One process.** The cycle, the jobs worker and the daemons run inside the
+  server process under database locks; the queue is a Postgres table, so
+  there is no broker to keep in step.
 - **EFS for state, RDS for the brain.** EFS keeps runtime state and operator
   content across instance replacements. RDS keeps the brain across container
   rebuilds (PGLite on EFS lost data on SIGKILL, which is why the AWS deploy
@@ -315,12 +410,13 @@ The boot flow (cold start from a new instance):
   group opens nothing inbound; cloudflared dials out on tcp/7844 only. SSH is
   opt-in via `ssh_allowed_cidr`; SSM Session Manager is the default access
   path.
-- **Embeddings only.** Titan v2 is the one model call, and the instance role
-  can invoke nothing else. Ranking, filtering and safety checks are
-  deterministic, so a search costs one embedding and a page write costs one per
-  changed passage. Answer synthesis is the MCP client's job.
+- **Paid models are opt-in.** By default Titan v2 is the one model call:
+  ranking, filtering and safety checks are deterministic, so a search costs
+  one embedding and a page write costs one per changed passage. Claude models
+  run only for features the operator switches on, under caps, and the
+  instance role can invoke only the models they use.
 - **MCP for agents, no agent framework.** Agents reach Memrain over plain MCP
-  JSON-RPC: one contract, no bot, no bespoke API.
+  JSON-RPC: one contract, no bespoke API.
 - **Scoped credentials.** Every row carries a `source_id`. Enforcement is
   application-layer scoping plus write-time fail-closed checks; Postgres RLS
   is not the enforcement (migration 049 enables RLS only when the migrating

@@ -15,3 +15,8 @@ for (const k of ["AWS_PROFILE", "AWS_DEFAULT_PROFILE", "AWS_ACCESS_KEY_ID",
 process.env.AWS_EC2_METADATA_DISABLED = "true";
 process.env.AWS_CONFIG_FILE = "/nonexistent/aws-config";
 process.env.AWS_SHARED_CREDENTIALS_FILE = "/nonexistent/aws-credentials";
+// The disk_low health check reads the host's real free space; a full laptop
+// disk must not open notifications in tests. Tests of the check pass a fake statfs.
+process.env.MEMRAIN_ALERT_DISK_LOW = "0";
+// Most fixtures hold pages and no credential; tests of source_unread switch it back on through their own env.
+process.env.MEMRAIN_ALERT_SOURCE_UNREAD = "0";

@@ -9,7 +9,7 @@
  * open: the one-time code is the credential. Confidential clients are unchanged.
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
@@ -18,6 +18,7 @@ import { registerSource } from "../src/core/sources.ts";
 import { handleAuthorizeRoute, handleTokenRoute } from "../src/http/oauth-endpoints.ts";
 import { startServer } from "../src/http/server.ts";
 import { runAuth } from "../src/commands/auth.ts";
+import { setRuntimeConfig } from "../src/core/runtime-config.ts";
 
 const REDIRECT = "https://claude.ai/api/mcp/auth_callback";
 const CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
@@ -247,23 +248,51 @@ describe("registration", () => {
     }
   });
 
-  it("the CLI refuses a public client-mode client unless login is required", async () => {
+  // The CLI opens its own brain, so it gets one of its own: the switch is read
+  // there, after the stored settings apply.
+  async function withCliBrain(row: string | null, env: string | undefined, fn: () => Promise<void>): Promise<void> {
+    const dir = mkdtempSync(join(tmpdir(), "memrain-public-consent-cli-"));
+    const cfg = join(dir, "config.json");
+    writeFileSync(cfg, JSON.stringify({
+      database: { type: "pglite", path: join(dir, "brain.pglite") },
+      embedding: { provider: "bedrock-titan", model: "amazon.titan-embed-text-v2:0", region: "eu-west-1" },
+    }));
+    const priorCfg = process.env.MEMRAIN_CONFIG_PATH;
     const prior = process.env.MEMRAIN_OAUTH_REQUIRE_LOGIN;
-    process.env.MEMRAIN_OAUTH_REQUIRE_LOGIN = "0";
     try {
-      await expect(
-        runAuth([
-          "register-client",
-          "cli-public",
-          "--redirect-uris",
-          REDIRECT,
-          "--token-endpoint-auth-method",
-          "none",
-        ]),
-      ).rejects.toThrow(/public client in client tenant mode/);
+      if (row !== null) {
+        const s = new Storage({ dbPath: join(dir, "brain.pglite") });
+        await s.init();
+        try {
+          await setRuntimeConfig(s.engine(), "MEMRAIN_OAUTH_REQUIRE_LOGIN", row);
+        } finally {
+          await s.close();
+        }
+      }
+      process.env.MEMRAIN_CONFIG_PATH = cfg;
+      if (env === undefined) delete process.env.MEMRAIN_OAUTH_REQUIRE_LOGIN;
+      else process.env.MEMRAIN_OAUTH_REQUIRE_LOGIN = env;
+      await fn();
     } finally {
+      if (priorCfg === undefined) delete process.env.MEMRAIN_CONFIG_PATH;
+      else process.env.MEMRAIN_CONFIG_PATH = priorCfg;
       if (prior === undefined) delete process.env.MEMRAIN_OAUTH_REQUIRE_LOGIN;
       else process.env.MEMRAIN_OAUTH_REQUIRE_LOGIN = prior;
+      rmSync(dir, { recursive: true, force: true });
     }
-  });
+  }
+  const registerPublic = () =>
+    runAuth(["register-client", "cli-public", "--redirect-uris", REDIRECT, "--token-endpoint-auth-method", "none"]);
+
+  it("the CLI refuses a public client-mode client unless login is required", async () => {
+    await withCliBrain(null, "0", async () => {
+      await expect(registerPublic()).rejects.toThrow(/public client in client tenant mode/);
+    });
+  }, 30_000);
+
+  it("the CLI reads the login switch the database holds", async () => {
+    await withCliBrain("0", undefined, async () => {
+      await expect(registerPublic()).rejects.toThrow(/public client in client tenant mode/);
+    });
+  }, 30_000);
 });

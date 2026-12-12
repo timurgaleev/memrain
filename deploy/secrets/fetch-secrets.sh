@@ -18,6 +18,8 @@
 #                    1 = a missing Postgres URL is an error, not a PGLite start.
 #   MEMRAIN_PUBLIC_WRITE (or MEMEX_PUBLIC_WRITE)
 #                    set to 1 in .env to opt in to public MCP write tools.
+#   MEMRAIN_PUBLIC_AUTH (or MEMEX_PUBLIC_AUTH)
+#                    oauth = the public bearer is not fetched or written.
 #
 # Two phases, so a failed run never damages what is already on disk: every
 # secret is fetched into a temp file first, and only when all of them
@@ -45,7 +47,7 @@ SECRETS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)/.secrets"
 umask 077
 mkdir -p "$SECRETS_DIR"
 # 0711: root owns + lists, others may descend into the dir (so non-root
-# container UIDs — e.g. the telegram-bridge running as uid 10001 — can
+# container UIDs — e.g. the memrain container running as the bun user — can
 # read named files inside). Non-root host users cannot enumerate the
 # dir, which is the actual confidentiality requirement. Individual
 # files keep their own per-secret modes set below.
@@ -109,13 +111,20 @@ case "$rc" in
   *) echo "[secrets] ERROR: Postgres URL lookup failed; nothing written" >&2; exit 1 ;;
 esac
 
-rc=0; fetch_kind public-bearer || rc=$?
-case "$rc" in
-  0) append_env MEMRAIN_PUBLIC_BEARER
-     echo "[secrets] memrain public bearer fetched" ;;
-  2) echo "[secrets] memrain public bearer not yet provisioned (public ingress disabled)" ;;
-  *) echo "[secrets] ERROR: public bearer lookup failed; nothing written" >&2; exit 1 ;;
-esac
+# MEMRAIN_PUBLIC_AUTH=oauth (compose passes it from .env): the public ingress
+# takes no static bearer, and the server refuses to start with one set, so it
+# is neither looked up nor written.
+if [ "${MEMRAIN_PUBLIC_AUTH:-${MEMEX_PUBLIC_AUTH:-}}" = oauth ]; then
+  echo "[secrets] MEMRAIN_PUBLIC_AUTH=oauth: public bearer not fetched (clients use OAuth or a PAT)"
+else
+  rc=0; fetch_kind public-bearer || rc=$?
+  case "$rc" in
+    0) append_env MEMRAIN_PUBLIC_BEARER
+       echo "[secrets] memrain public bearer fetched" ;;
+    2) echo "[secrets] memrain public bearer not yet provisioned (public ingress disabled)" ;;
+    *) echo "[secrets] ERROR: public bearer lookup failed; nothing written" >&2; exit 1 ;;
+  esac
+fi
 
 # Internal-route shared token. Defends POST /index and POST /friction
 # on the docker-internal bridge from a compromised sibling container.
@@ -131,11 +140,11 @@ case "$rc" in
   *) echo "[secrets] ERROR: internal token lookup failed; nothing written" >&2; exit 1 ;;
 esac
 
-# Secret-store key (KEK, still named the connector key): seals the originals
-# the secret scan redacts. Optional — without it a redacted original is not
-# kept and doctor says why. terraform creates it as an empty placeholder (no
-# version) only when enable_connector_kek_secret is true; the operator puts
-# the value in by hand (SECURITY.md), so it never sits in terraform state.
+# Connector key (KEK): seals every connector token and bring-your-own OAuth
+# client secret. Optional — without it connectors stay closed and doctor says
+# why. terraform creates it as an empty placeholder (no version) only when
+# enable_connector_kek_secret is true; the operator puts the value in by hand
+# (docs/connectors/KEY.md), so it never sits in terraform state.
 rc=0; fetch_kind connector-kek 1 || rc=$?
 case "$rc" in
   0) append_env MEMRAIN_CONNECTOR_KEK

@@ -18,16 +18,13 @@ import { randomUUID } from "node:crypto";
 import { OperationError } from "./operation-error.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { noteWriteTiming } from "./write-timing.ts";
+import { beginRequestCost } from "./request-cost.ts";
 import { BedrockHalted, assertBedrockOpen, classifyBedrockError, noteBedrockFailure, noteBedrockSuccess } from "./llm/bedrock-errors.ts";
 import { keywordOnlyMode } from "./llm/gateway.ts";
 import { appendAudit, auditDir } from "./audit-week-file.ts";
+import { withProviderLease } from "./jobs/rate-leases.ts";
 import type { Engine } from "./engine/interface.ts";
-
-/** Token counts a model call reports, the unit every price here is in. */
-export interface SonnetUsage {
-  inputTokens: number;
-  outputTokens: number;
-}
+import type { SonnetUsage } from "./llm/sonnet.ts";
 
 /**
  * Ledger key of the brain's own held calls (cycle, jobs, CLI) when a
@@ -51,6 +48,9 @@ export interface ModelPricing {
 export const MODEL_PRICING: { match: string; price: ModelPricing }[] = [
   // `opus` must precede `sonnet`/`haiku`: first substring match wins, and the
   // deep tier's opus id must not fall through to a cheaper row's pricing.
+  // Claude 5 Opus: Anthropic list $4/$20 per 1M x the same 1.1 `eu.` regional
+  // factor as the sonnet-5 and haiku-5 rows below. Precedes the family row.
+  { match: "opus-5", price: { inputPer1M: 4.4, outputPer1M: 22.0 } },
   { match: "opus", price: { inputPer1M: 15.0, outputPer1M: 75.0 } },
   // The 5-generation rows precede their family row for the same reason. Rates
   // are the Bedrock `eu.` regional-profile card (list price + 10%).
@@ -264,6 +264,11 @@ export class BudgetTracker {
     return this.spent;
   }
 
+  /** What the cap still leaves after spend and live holds. */
+  headroomUsd(): number {
+    return Math.max(0, this.maxCostUsd - this.spent - this.held);
+  }
+
   snapshot(): BudgetSnapshot {
     return {
       spentUsd: this.spent,
@@ -321,10 +326,15 @@ export function utcDayStart(now: Date = new Date()): Date {
 }
 
 /** Prefixes of generated OAuth client ids and enrollment ids, under both the
- *  current and the pre-rename name (existing ids keep theirs), and of the chat
- *  owners' spend ids. Spend is booked under a PAT's name, so a PAT named in any
- *  of these namespaces would share another principal's ledger key and cap. */
-export const RESERVED_SPEND_ID_PREFIXES = ["memrain_cl_", "memrain_enr_", "memex_cl_", "memex_enr_", "memrain_chat_"] as const;
+ *  current and the pre-rename name (existing ids keep theirs), and of the spend
+ *  ids the brain books for people: chat owners, Telegram notes, webhooks and
+ *  connector accounts. Spend is booked under a PAT's name, so a PAT named in any
+ *  of these namespaces would share another principal's ledger key and cap, and
+ *  be counted as that person's spend. */
+export const RESERVED_SPEND_ID_PREFIXES = [
+  "memrain_cl_", "memrain_enr_", "memex_cl_", "memex_enr_", "memrain_chat_",
+  "telegram:", "webhook:", "connector:", "connector-facts:",
+] as const;
 
 /** Why `name` cannot be minted as a PAT name, or null when it is free to use. */
 export function patNameSpendConflict(name: string): string | null {
@@ -1106,6 +1116,14 @@ export function currentWalletPath(): WalletPath | null {
   return frames.length > 0 ? frames[frames.length - 1]!.path : null;
 }
 
+/** The paid paths that predate the wallet, each run through {@link runAsPath} or {@link paidPathWallet}. */
+export const PAID_PATH_ROLES: readonly string[] = ["facts-extract", "conversation-facts-backfill", "connector-facts", "contextual-llm", "deep-synth"];
+
+/** The setting that adds a day cap over one such path. */
+export function spendPathCapKey(role: string): string {
+  return `MEMRAIN_SPEND_PATH_${role.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_MAX_USD_PER_DAY`;
+}
+
 /**
  * The wallet path of a paid path that predates the wallet (facts extraction,
  * the facts backfill, the contextual-LLM tier, deep synthesis). It adds no cap
@@ -1114,7 +1132,7 @@ export function currentWalletPath(): WalletPath | null {
  * operator may add a day cap with MEMRAIN_SPEND_PATH_<ROLE>_MAX_USD_PER_DAY.
  */
 export function paidPathWallet(role: string, env: NodeJS.ProcessEnv = process.env): WalletPath {
-  const dayCap = envCapUsd(`MEMRAIN_SPEND_PATH_${role.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_MAX_USD_PER_DAY`, env);
+  const dayCap = envCapUsd(spendPathCapKey(role), env);
   return { role, ...(dayCap !== null ? { dayCapUsd: dayCap } : {}) };
 }
 
@@ -1356,12 +1374,17 @@ const _unpricedWarned = new Set<string>();
  * the caller got an answer out of them. A call that threw before any usage was
  * reported still writes a $0 row: the attempt is attributable even when it
  * bought nothing.
+ *
+ * Under a provider lease limit (MEMRAIN_PROVIDER_LEASES, off by default) the
+ * call first takes a slot of its model family; a call refused a slot is never
+ * held, sent or booked.
  */
 export async function trackedInvoke<T>(
   call: TrackedCall,
   send: (meter: SpendMeter) => Promise<T>,
 ): Promise<T> {
-  return invokeTracked(call, send);
+  return withProviderLease(_ledgerEngine, call.provider ?? DEFAULT_SPEND_PROVIDER, call.model,
+    () => invokeTracked(call, send), { ownerJob: currentSpendTags().jobId ?? null });
 }
 
 /**
@@ -1449,6 +1472,7 @@ async function attemptTracked<T>(
     noteWriteTiming("ledgerMs", performance.now() - refuseStart);
   }
   const sendStart = performance.now();
+  const settleRequestCost = beginRequestCost();
   let failure: unknown;
   let outcome: SpendOutcome = "ok";
   try {
@@ -1469,6 +1493,7 @@ async function attemptTracked<T>(
     // than settling at $0.
     const keepHold = usage === undefined && failure !== undefined && mayHaveBilled(failure);
     const actualUsd = usage && priceFor(call.model) ? costUsd(call.model, chargeableUsage(usage)) : null;
+    settleRequestCost(usage ? actualUsd : failure !== undefined && !keepHold ? 0 : null);
     if (hold) settleRuns(hold.runs, hold.usd, keepHold ? hold.usd : (actualUsd ?? 0));
     if (keepHold) {
       const usd = hold?.usd ?? worstCaseUsd(call) ?? 0;

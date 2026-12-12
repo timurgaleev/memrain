@@ -7,9 +7,9 @@ Every user-facing document, one line each. New here? Read
 
 | Doc | What is in it |
 |---|---|
-| [../README.md](../README.md) | What Memrain Lite is, who it is for, what it costs, its 29 tools |
+| [../README.md](../README.md) | What Memrain is, who it is for, what it costs |
 | [QUICKSTART.md](./QUICKSTART.md) | From an empty AWS account to an agent that searches your notes; trying it on a laptop |
-| [HOW-IT-WORKS.md](./HOW-IT-WORKS.md) | Plain-language tour: ingest, search, cost, caps, safety checks, credentials |
+| [HOW-IT-WORKS.md](./HOW-IT-WORKS.md) | Plain-language tour: ingest, search, cost, connectors, trust, caps, Ask |
 
 ## Connect an agent
 
@@ -25,18 +25,43 @@ Every user-facing document, one line each. New here? Read
 
 | Doc | What is in it |
 |---|---|
+| [CHAT.md](./CHAT.md) | The admin Ask chat: turning it on, money, privacy, HTTP API |
 | [TRANSCRIPTS.md](./TRANSCRIPTS.md) | Importing ChatGPT, Claude, Codex and Claude Code history |
+| [NOTIFICATIONS.md](./NOTIFICATIONS.md) | What each notification and health alert means; sending them to Telegram, Slack, Teams or a webhook |
 | [DEPLOYMENT.md](./DEPLOYMENT.md) | Every install and update step, ingress modes |
-| [CONFIGURATION.md](./CONFIGURATION.md) | Every setting with its default, budgets, Terraform variables |
-| [../UPGRADING.md](../UPGRADING.md) | Upgrading: the rename to 0.1, the releases from 0.1 to 0.22 that need extra steps, and the move to Lite 0.26 |
-| [../ARCHITECTURE.md](../ARCHITECTURE.md) | What runs where, storage, secrets, the security model |
+| [CONFIGURATION.md](./CONFIGURATION.md) | Every setting with its default and cost tier, budgets, Terraform variables |
+| [../UPGRADING.md](../UPGRADING.md) | Upgrading: each release, including 0.26 → 0.27 |
+| [../ARCHITECTURE.md](../ARCHITECTURE.md) | What runs where, the access model, the path of a read, storage, secrets |
+
+## Connectors
+
+| Doc | What is in it |
+|---|---|
+| [connectors/ENABLE.md](./connectors/ENABLE.md) | Turning connectors on, switch by switch; start here |
+| [connectors/KEY.md](./connectors/KEY.md) | The connector key that seals every connector credential: create, back up, rotate |
+| [connectors/GOOGLE.md](./connectors/GOOGLE.md) | Google Calendar |
+| [connectors/GMAIL.md](./connectors/GMAIL.md) | Gmail |
+| [connectors/GOOGLE-DRIVE.md](./connectors/GOOGLE-DRIVE.md) | Google Drive files |
+| [connectors/MICROSOFT.md](./connectors/MICROSOFT.md) | Outlook mail and calendar, Teams chats and meeting transcripts |
+| [connectors/MICROSOFT-IT-REQUEST.md](./connectors/MICROSOFT-IT-REQUEST.md) | A ready-to-send request for your IT administrator's approval |
+| [connectors/ONEDRIVE-SHAREPOINT.md](./connectors/ONEDRIVE-SHAREPOINT.md) | OneDrive and SharePoint files |
+| [connectors/SLACK.md](./connectors/SLACK.md) | Slack channels |
+| [connectors/FIREFLIES.md](./connectors/FIREFLIES.md) | Fireflies meeting transcripts |
+| [connectors/GITHUB.md](./connectors/GITHUB.md) | GitHub issues and pull requests, with a fine-grained token |
+| [connectors/VOICENOTES.md](./connectors/VOICENOTES.md) | VoiceNotes voice notes, by webhook |
+| [connectors/TELEGRAM.md](./connectors/TELEGRAM.md) | Telegram bot: ask the brain, get notifications |
+| [connectors/LOOPS.md](./connectors/LOOPS.md) | Open loops: who is waiting on whom |
+| [connectors/NEW-SOURCE-RECIPE.md](./connectors/NEW-SOURCE-RECIPE.md) | Building a connector for a new source: pull, push or folder, the safety checklist, tests, review and rollout |
 
 ## Reference
 
 | Doc | What is in it |
 |---|---|
-| [TOOLS.md](./TOOLS.md) | The 29 MCP tools and their parameters |
+| [TOOLS.md](./TOOLS.md) | Every MCP tool and its parameters (generated) |
 | [ERRORS.md](./ERRORS.md) | Every error code, whether to retry, what to do (generated) |
+| [eval/BENCH-AND-PROMOTE.md](./eval/BENCH-AND-PROMOTE.md) | Measuring a ranking change before it becomes a default |
+| [eval/LONGMEMEVAL.md](./eval/LONGMEMEVAL.md) | The long-conversation retrieval benchmark |
+| [eval/PREREG-TEMPLATE.md](./eval/PREREG-TEMPLATE.md) | Template for a pre-registered evaluation |
 | [../CHANGELOG.md](../CHANGELOG.md) | Release history |
 
 ## Project

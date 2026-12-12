@@ -169,10 +169,26 @@ def test_prevent_destroy_on_data_bearing_resources() -> None:
         ("aws_db_subnet_group", "memrain"),
         ("aws_s3_bucket", "scripts"),
         ("aws_s3_bucket", "cloudtrail"),
-    ] + [("aws_secretsmanager_secret", s) for s in SECRETS]
+    ] + [("aws_secretsmanager_secret", s) for s in SECRETS if s != "memrain_public_bearer"]
     for rtype, name in guarded:
         assert _has(_resource(rtype, name), "prevent_destroy"), f"{rtype}.{name}"
     assert "prevent_destroy = var." not in _tf_text(), "prevent_destroy must not be toggleable"
+
+
+def test_public_bearer_secret_is_switchable() -> None:
+    """enable_public_bearer_secret (default true) owns all three bearer resources;
+    false deletes them, so the secret alone is not prevent_destroy."""
+    assert re.search(r"default\s*=\s*true", _variable("enable_public_bearer_secret"))
+    for rtype in ("random_password", "aws_secretsmanager_secret", "aws_secretsmanager_secret_version"):
+        body = _resource(rtype, "memrain_public_bearer")
+        assert re.search(r"^\s*count\s*=\s*var\.enable_public_bearer_secret \? 1 : 0", body, re.MULTILINE), rtype
+        assert re.search(
+            rf"moved\s*\{{\s*from\s*=\s*{rtype}\.memrain_public_bearer\s*to\s*=\s*{rtype}\.memrain_public_bearer\[0\]",
+            _tf_text(),
+        ), f"{rtype}: existing installs need the [0] move"
+    assert not _has(_resource("aws_secretsmanager_secret", "memrain_public_bearer"), "prevent_destroy")
+    iam = (TF_DIR / "iam.tf").read_text()
+    assert re.search(r'for_each = var\.enable_public_bearer_secret \? \[1\] : \[\]\s*content\s*\{\s*sid\s*=\s*"SecretsRotatePublicBearer"', iam)
 
 
 def test_rds_ignores_immutable_and_owned_attributes() -> None:
@@ -324,3 +340,13 @@ def test_deployment_doc_names_every_guarded_resource() -> None:
                   "aws_instance", "aws_eip", "aws_secretsmanager_secret", "aws_s3_bucket"):
         assert f"`{rtype}`" in section, rtype
     assert "prevent_destroy" in section and "deletion_protection = false" in section
+
+
+def test_no_bearer_secret_boots_in_oauth_mode() -> None:
+    """Without the bearer secret a fresh install must run MEMRAIN_PUBLIC_AUTH=oauth,
+    or every public request gets 503: user_data writes it into /etc/stack-env,
+    which bootstrap.sh carries into .env."""
+    tpl = (TF_DIR / "user_data.sh.tftpl").read_text()
+    assert re.search(r"%\{\s*if\s*!enable_public_bearer_secret\s*~?\}\s*\nMEMRAIN_PUBLIC_AUTH=oauth\s*\n%\{\s*endif", tpl)
+    compute = (TF_DIR / "compute.tf").read_text()
+    assert re.search(r"enable_public_bearer_secret\s*=\s*var\.enable_public_bearer_secret", compute)

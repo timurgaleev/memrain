@@ -18,6 +18,7 @@ import type { Engine } from "./engine/interface.ts";
 import { withDirectEngine } from "./engine/direct.ts";
 import { forgetEmbeddingVectorType } from "./embedding-column.ts";
 import { isDeadlockError, isRetryableConnError, isStatementTimeoutError } from "./retry.ts";
+import { switchLegacyAccess } from "./legacy-access-switch.ts";
 import { readdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -25,6 +26,8 @@ import { fileURLToPath } from "node:url";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_DIR = resolve(__dirname, "migrations");
 const DEFAULT_DOWN_DIR = resolve(__dirname, "migrations-down");
+/** switchLegacyAccess runs right before this migration. */
+const LEGACY_ACCESS_REMOVED = { id: 221, name: "legacy_access_removed" } as const;
 
 export interface MigrationFile {
   id: number;
@@ -287,6 +290,10 @@ async function applyOneWithRetry(
         const done = await tx.query("SELECT 1 FROM migrations WHERE id = $1", [f.id]);
         if (done.rows.length > 0) return false;
         await tx.exec(`SET LOCAL lock_timeout = '${lockTimeout}';`);
+        // 221 refuses a non-empty brain still on the legacy access model, which every Lite v0.26 brain is. The
+        // switch runs here, under the migrations lock and in 221's own transaction, so it is decided once across
+        // concurrent runners and a refused proof rolls back with 221, leaving the database at 220.
+        if (f.id === LEGACY_ACCESS_REMOVED.id && f.name === LEGACY_ACCESS_REMOVED.name) await switchLegacyAccess(tx);
         await tx.exec(f.sql);
         await tx.query("INSERT INTO migrations (id, name) VALUES ($1, $2)", [
           f.id,

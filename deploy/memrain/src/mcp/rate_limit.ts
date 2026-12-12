@@ -136,6 +136,13 @@ export class RateLimiter {
     return Math.max(1, Math.ceil((1 - projectedTokens) / this.refillPerSecond));
   }
 
+  /** Whether `allow` would pass now, without taking a token or touching recency. */
+  available(key: string, nowMs: number = Date.now()): boolean {
+    const b = this.buckets.get(key);
+    if (!b) return true;
+    return b.tokens + ((nowMs - b.lastRefillMs) / 1000) * this.refillPerSecond >= 1;
+  }
+
   /** For diagnostics / tests. */
   size(): number {
     return this.buckets.size;

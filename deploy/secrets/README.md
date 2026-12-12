@@ -43,7 +43,7 @@ without `SECRETS_PREFIX` means the prefix `memex`. The optional `*_SECRET_NAME` 
 | `<prefix>/memrain-postgres-url` | string (URL) | Memrain |
 | `<prefix>/memrain-public-bearer` | string | Memrain — validates public `/mcp` bearers |
 | `<prefix>/github-deploy-key` | OpenSSH private key | `bootstrap.sh` `git clone` (SSH deploy-key mode only) |
-| `<prefix>/memrain-connector-kek` | base64 of 32 random bytes | Memrain — `MEMRAIN_CONNECTOR_KEK`, seals the originals the secret scan redacts (optional; [SECURITY.md](../../SECURITY.md#the-secret-store-key)) |
+| `<prefix>/memrain-connector-kek` | base64 of 32 random bytes | Memrain — `MEMRAIN_CONNECTOR_KEK`, seals connector tokens (optional; [docs/connectors/KEY.md](../../docs/connectors/KEY.md)) |
 | `<prefix>/memrain-notify-webhook` | string, 32+ characters | Memrain — `MEMRAIN_NOTIFY_WEBHOOK_SECRET`, signs notification webhooks (optional) |
 
 Terraform creates the last two only when `enable_connector_kek_secret` /
@@ -54,8 +54,25 @@ and writes no line for them.
 
 When `use_ssh_deploy_key = true`, the deploy key lets the EC2 clone a
 private repo over SSH. It's `chmod 600` after fetch and used via
-`GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"`.
-Public-template installs skip this entirely.
+`GIT_SSH_COMMAND="ssh -i '$key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='/root/.ssh/github_known_hosts'"`,
+where that file holds GitHub's published host keys (`deploy/ssh/github_known_hosts`);
+bootstrap also sets that command as the checkout's `core.sshCommand`, so a
+later `git pull` uses the key. Public-template installs skip this entirely.
+
+With `deploy_key_store = "ssm"` the key lives in the SSM SecureString parameter
+`/<prefix>/github-deploy-key` (standard tier, no monthly charge) instead of
+the secret above, and terraform creates only that parameter, with a
+placeholder value. Put the key in with:
+
+```bash
+aws ssm put-parameter --name /<prefix>/github-deploy-key --type SecureString \
+  --overwrite --value file://<path-to-private-key>
+```
+
+Terraform writes the placeholder through the write-only `value_wo`, so
+neither it nor the key ever lands in terraform state. A host that was booted
+before the switch needs the steps in
+[docs/DEPLOYMENT.md](../../docs/DEPLOYMENT.md#switching-a-running-host-to-the-ssm-deploy-key).
 
 ## Adding a new secret
 

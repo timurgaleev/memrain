@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { ApiError, grantApi } from "../api";
 import { withReauth } from "../lib/passkey-ceremony.ts";
 import { Dialog } from "./Dialog.tsx";
+import { InfoTip } from "./InfoTip.tsx";
+import { CredentialReads } from "./CollectionChange.tsx";
 
 // Grant editor for one OAuth client: edit, preview the server's plan, then
 // apply exactly that plan. The server recomputes the plan from the same
@@ -38,11 +40,13 @@ interface GrantDraft {
   scopes: string[];
   surface: string;
   budget: string;
-  clearFloor: boolean;
+  floor: string;
 }
 
 const SCOPES = ["read", "write", "admin"];
+const SCOPE_WORDS: Record<string, string> = { read: "look things up", write: "save notes", admin: "change settings" };
 const SURFACES = ["full", "starter", "verbs"];
+const FLOORS = ["", "owner", "member", "agent", "external"];
 const split = (text: string) => text.split(/[\s,]+/).filter(Boolean);
 const sameSet = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((x) => b.includes(x));
 
@@ -54,7 +58,7 @@ function grantDraft(g: ClientGrant): GrantDraft {
     scopes: g.scopes,
     surface: g.tool_surface,
     budget: g.budget_usd_per_day === null ? "unlimited" : String(g.budget_usd_per_day),
-    clearFloor: false,
+    floor: g.min_trust ?? "",
   };
 }
 
@@ -78,21 +82,20 @@ export function grantChange(g: ClientGrant, d: GrantDraft): Record<string, unkno
   const budget = budgetText === "" || budgetText === "unlimited" ? null : Number(budgetText);
   if (budget !== null && (!Number.isFinite(budget) || budget < 0)) return "Daily budget is an amount such as 2.50, or unlimited.";
   if (budget !== g.budget_usd_per_day) change.budget_usd_per_day = budget;
-  // A trust floor can only be removed here: this brain refuses every token of a
-  // client that carries one, so setting a floor would lock the client out.
-  if (d.clearFloor && g.min_trust !== null) change.min_trust = null;
+  const floor = d.floor === "" ? null : d.floor;
+  if (floor !== g.min_trust) change.min_trust = floor;
   return change;
 }
 
 const LABELS: [keyof ClientGrant, string][] = [
-  ["source_id", "Write source"],
-  ["federated_read", "Readable sources"],
-  ["bound_slug_prefixes", "Write fence"],
+  ["source_id", "Saves new notes into"],
+  ["federated_read", "Sources it reads"],
+  ["bound_slug_prefixes", "Only under these folders"],
   ["tenant_mode", "Tenant mode"],
-  ["scopes", "Scopes"],
-  ["tool_surface", "Tool surface"],
+  ["scopes", "It may"],
+  ["tool_surface", "Tool set"],
   ["budget_usd_per_day", "Daily budget (USD)"],
-  ["min_trust", "Trust floor"],
+  ["min_trust", "Lowest trust it reads"],
 ];
 
 function show(key: keyof ClientGrant, value: unknown): string {
@@ -116,11 +119,8 @@ function implications(p: GrantPreview): string[] {
       ? "Added scopes reach only tokens issued after the change; removed scopes leave issued tokens at their next request."
       : "Removed scopes leave issued tokens at their next request.");
   }
-  if (p.changed.includes("tool_surface")) {
-    out.push("The tool surface applies to every token at its next request.");
-  }
-  if (p.changed.includes("min_trust")) {
-    out.push("Removing the trust floor lets the client's tokens in again at their next request.");
+  if (p.changed.some((f) => f === "tool_surface" || f === "min_trust")) {
+    out.push("The tool set and the lowest trust apply to every token at its next request.");
   }
   if (p.changed.includes("budget_usd_per_day")) {
     out.push(p.after.tenant_mode === "enrollment"
@@ -145,6 +145,7 @@ export function ClientGrantEditor({ clientId, onClose, onSaved }: { clientId: st
   const [needsReload, setNeedsReload] = useState(false);
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [collectionsMode, setCollectionsMode] = useState(false);
 
   const reload = async () => {
     setBusy(true);
@@ -182,7 +183,7 @@ export function ClientGrantEditor({ clientId, onClose, onSaved }: { clientId: st
     } catch (e) {
       if (e instanceof ApiError && e.code === "grant_conflict" && e.body.current) {
         setStale(e.body.current as ClientGrant);
-        setError("This grant changed since the editor opened.");
+        setError("These permissions changed since you opened them.");
       } else {
         setError(e instanceof ApiError ? describe(e) : e instanceof Error ? e.message : String(e));
       }
@@ -214,11 +215,11 @@ export function ClientGrantEditor({ clientId, onClose, onSaved }: { clientId: st
       setPreview(undefined);
       if (e instanceof ApiError && e.status === 409) {
         setNeedsReload(true);
-        setError("The grant changed since the preview. Reload the current grant and review again.");
+        setError("These permissions changed since the preview. Reload them and review again.");
       } else if (e instanceof TypeError || (e instanceof ApiError && e.status >= 500)) {
         // The request may have reached the server before the connection dropped.
         setNeedsReload(true);
-        setError("The change may have completed. Reload the current grant before editing again.");
+        setError("The change may have gone through. Reload the permissions before editing again.");
       } else {
         setError(e instanceof ApiError ? describe(e) : e instanceof Error ? e.message : String(e));
       }
@@ -229,25 +230,33 @@ export function ClientGrantEditor({ clientId, onClose, onSaved }: { clientId: st
 
   const available = new Set(sources.map((s) => s.id));
   const field = { marginBottom: 12 };
+  const locked = busy || needsReload || !draft;
   return (
     <Dialog title={`Permissions: ${grant?.client_name ?? clientId}`} onClose={onClose} wide>
       {grant && (
         <p style={{ fontSize: 12, marginTop: 0 }}>
-          Revision {grant.revision}.{grant.profile ? ` Issued from the ${grant.profile} profile, a preset that does not limit these fields.` : ""}
+          What this app may see and do.{" "}
+          <InfoTip label="these permissions">Most people only need “What this chat can see”; the fields below are for advanced setups.</InfoTip>
         </p>
       )}
-      <fieldset disabled={busy || needsReload || !draft} style={{ border: 0, padding: 0, margin: 0 }}>
+      <CredentialReads kind="client" id={clientId} onModel={(m) => setCollectionsMode(m === "collections")} />
+      {/* Each control is disabled on its own, not through one wrapping fieldset, so the (i) help stays usable while the form is locked. */}
+      <div>
         {draft && (
           <>
             <div style={field}>
-              <label htmlFor="grant-source">Write source</label>
-              <select id="grant-source" value={draft.source} onChange={(e) => edit({ ...draft, source: e.target.value })}>
+              <span className="label-row">
+                <label htmlFor="grant-source">Saves new notes into</label>
+                <InfoTip label="Saves new notes into">The source where new pages this app writes are saved.</InfoTip>
+              </span>
+              <select id="grant-source" disabled={locked} value={draft.source} onChange={(e) => edit({ ...draft, source: e.target.value })}>
                 {!available.has(draft.source) && <option value={draft.source}>{draft.source} (unavailable)</option>}
                 {sources.map((s) => <option key={s.id} value={s.id}>{s.name === s.id ? s.id : `${s.name} (${s.id})`}</option>)}
               </select>
             </div>
-            <fieldset style={{ border: 0, padding: 0, margin: "0 0 12px" }}>
-              <legend>Readable sources</legend>
+            {/* Once collections decide what it reads, its own list changes nothing, so it is not shown. */}
+            {!collectionsMode && <fieldset style={{ border: 0, padding: 0, margin: "0 0 12px" }} disabled={locked}>
+              <legend>Sources it reads</legend>
               {[...sources, ...draft.reads.filter((id) => !available.has(id)).map((id) => ({ id, name: `${id} (unavailable)`, federated: false }))].map((s) => (
                 <label className="checkbox-label" key={s.id}>
                   <input
@@ -258,13 +267,18 @@ export function ClientGrantEditor({ clientId, onClose, onSaved }: { clientId: st
                   {s.name}
                 </label>
               ))}
-            </fieldset>
+            </fieldset>}
             <div style={field}>
-              <label htmlFor="grant-fence">Write fence: slug prefixes, one per line (empty = whole write source)</label>
-              <textarea id="grant-fence" rows={2} value={draft.prefixes} onChange={(e) => edit({ ...draft, prefixes: e.target.value })} placeholder="projects/acme" />
+              <span className="label-row">
+                <label htmlFor="grant-fence">Only under these folders</label>
+                <InfoTip label="Only under these folders">Page address prefixes it may write under, one per line (empty = anywhere in the source it saves into).</InfoTip>
+              </span>
+              <textarea id="grant-fence" rows={2} disabled={locked} value={draft.prefixes} onChange={(e) => edit({ ...draft, prefixes: e.target.value })} placeholder="projects/acme" />
+              <p style={{ fontSize: 12, margin: "4px 0 0" }}>Empty: it may write anywhere in the source it saves into.</p>
             </div>
-            <fieldset style={{ border: 0, padding: 0, margin: "0 0 12px" }}>
-              <legend>Scopes</legend>
+            {/* The (i) sits in the first legend, which a disabled fieldset leaves enabled. */}
+            <fieldset style={{ border: 0, padding: 0, margin: "0 0 12px" }} disabled={locked}>
+              <legend>It may <InfoTip label="It may">read: look things up; write: save pages; admin: change settings.</InfoTip></legend>
               {SCOPES.map((s) => (
                 <label className="checkbox-label" key={s}>
                   <input
@@ -272,41 +286,45 @@ export function ClientGrantEditor({ clientId, onClose, onSaved }: { clientId: st
                     checked={draft.scopes.includes(s)}
                     onChange={(e) => edit({ ...draft, scopes: e.target.checked ? [...draft.scopes, s] : draft.scopes.filter((x) => x !== s) })}
                   />
-                  {s}
+                  {s}<span className="muted small"> ({SCOPE_WORDS[s]})</span>
                 </label>
               ))}
+              <p style={{ fontSize: 12, margin: "4px 0 0" }}>admin lets it change settings.</p>
             </fieldset>
             <div style={field}>
-              <label htmlFor="grant-surface">Tool surface</label>
-              <select id="grant-surface" value={draft.surface} onChange={(e) => edit({ ...draft, surface: e.target.value })}>
+              <span className="label-row">
+                <label htmlFor="grant-surface">Tool set</label>
+                <InfoTip label="which tools it is shown">Which tools the agent is shown. A narrower surface hides tools; full grants no authority beyond the scopes.</InfoTip>
+              </span>
+              <select id="grant-surface" disabled={locked} value={draft.surface} onChange={(e) => edit({ ...draft, surface: e.target.value })}>
                 {SURFACES.map((s) => <option key={s} value={s}>{s}</option>)}
               </select>
-              <p style={{ fontSize: 12 }}>Which tools the agent is shown. A narrower surface hides tools; full grants no authority beyond the scopes.</p>
             </div>
             <div style={field}>
-              <label htmlFor="grant-budget">Daily budget (USD)</label>
-              <input id="grant-budget" value={draft.budget} onChange={(e) => edit({ ...draft, budget: e.target.value })} placeholder="unlimited" />
+              <span className="label-row">
+                <label htmlFor="grant-budget">Daily budget (USD)</label>
+                <InfoTip label="the budget">Most it may spend on AI calls per day, or unlimited.</InfoTip>
+              </span>
+              <input id="grant-budget" disabled={locked} value={draft.budget} onChange={(e) => edit({ ...draft, budget: e.target.value })} placeholder="unlimited" />
             </div>
-            {grant?.min_trust && (
-              <div style={field}>
-                <p style={{ fontSize: 12, color: "var(--warning)" }}>
-                  This client carries a trust floor ({grant.min_trust}) from an earlier version. This brain does not enforce trust floors and refuses the client's tokens until the floor is removed.
-                </p>
-                <label className="checkbox-label">
-                  <input type="checkbox" checked={draft.clearFloor} onChange={(e) => edit({ ...draft, clearFloor: e.target.checked })} />
-                  Remove the trust floor
-                </label>
-              </div>
-            )}
+            <div style={field}>
+              <span className="label-row">
+                <label htmlFor="grant-floor">Lowest trust it reads</label>
+                <InfoTip label="Lowest trust it reads">The least trusted content it may read (owner is the strictest).</InfoTip>
+              </span>
+              <select id="grant-floor" disabled={locked} value={draft.floor} onChange={(e) => edit({ ...draft, floor: e.target.value })}>
+                {FLOORS.map((f) => <option key={f} value={f}>{f === "" ? "none" : f}</option>)}
+              </select>
+            </div>
           </>
         )}
-      </fieldset>
+      </div>
 
       {error && (
         <p role="alert" style={{ color: "var(--error-text)", fontSize: 13 }}>
           {error}{" "}
           {stale && <button type="button" className="btn btn-secondary" onClick={keepEdits}>Refresh and keep my edits</button>}
-          {needsReload && <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => void reload()}>Reload current grant</button>}
+          {needsReload && <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => void reload()}>Reload permissions</button>}
         </p>
       )}
 
@@ -314,7 +332,7 @@ export function ClientGrantEditor({ clientId, onClose, onSaved }: { clientId: st
         <div aria-live="polite">
           <h3 style={{ fontSize: 14 }}>Review changes</h3>
           {preview.changed.length === 0 ? (
-            <p style={{ fontSize: 13 }}>Nothing changes. Applying still records the attempt.</p>
+            <p style={{ fontSize: 13 }}>Nothing changes. Applying still records that you tried.</p>
           ) : (
             <table>
               <thead><tr><th>Permission</th><th>Current</th><th>Proposed</th></tr></thead>
@@ -332,7 +350,7 @@ export function ClientGrantEditor({ clientId, onClose, onSaved }: { clientId: st
           {implications(preview).map((line) => <p key={line} style={{ fontSize: 12 }}>{line}</p>)}
           {preview.widens.length > 0 && (
             <p style={{ fontSize: 12, color: "var(--warning)" }}>
-              Widens {preview.widens.map((f) => LABELS.find(([k]) => k === f)?.[1] ?? f).join(", ")}: applying needs passkey confirmation.
+              Gives more access ({preview.widens.map((f) => LABELS.find(([k]) => k === f)?.[1] ?? f).join(", ")}), so applying asks for your passkey.
             </p>
           )}
         </div>
@@ -358,6 +376,6 @@ function describe(e: ApiError): string {
   if (e.code === "invalid_grant" && Array.isArray(e.body.reasons)) {
     return (e.body.reasons as { detail?: string }[]).map((r) => r.detail ?? "").filter(Boolean).join("; ");
   }
-  if (e.code === "reauth_required") return "This change widens the grant and needs passkey confirmation.";
+  if (e.code === "reauth_required") return "This change gives more access, so confirm it with your passkey.";
   return e.code;
 }

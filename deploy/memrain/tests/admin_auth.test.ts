@@ -180,7 +180,7 @@ describe("admin auth — an OAuth connect parked for sign-in", () => {
   it("parks the authorize URL without following it, and describes it for confirmation", async () => {
     const a = createAdminAuth({
       bootstrapToken: BOOT,
-      describeClient: async (id) => (id === "cid" ? { client_name: "timur-chatgpt" } : null),
+      describeClient: async (id) => (id === "cid" ? { client_name: "tom-chatgpt" } : null),
     });
 
     const parked = await loginGet(a, `http://localhost:8080${AUTHORIZE}`);
@@ -205,7 +205,7 @@ describe("admin auth — an OAuth connect parked for sign-in", () => {
       handle: expect.any(String),
       redirect_to: AUTHORIZE,
       client_id: "cid",
-      client_name: "timur-chatgpt",
+      client_name: "tom-chatgpt",
       redirect_uri: "https://client.example/cb",
       resource: null,
       scope: "read",

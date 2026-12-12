@@ -6,7 +6,7 @@
 </picture>
 
 **Long-term memory for your AI agents.**<br>
-Your notes and decisions, searchable from Claude, ChatGPT, GitHub Copilot and Codex. Every result points to the page it came from.
+Your notes, decisions, mail, meetings and code, searchable from Claude, ChatGPT, GitHub Copilot and Codex. Every result points to the page it came from.
 
 <img src="docs/assets/hero.webp" alt="A note, a code file, a chat bubble and a sticky note, each on a thin thread that runs into one small shared store." width="100%">
 
@@ -18,30 +18,23 @@ Your notes and decisions, searchable from Claude, ChatGPT, GitHub Copilot and Co
 
 **Memrain Lite is one person's memory for their AI agents.** It is free and
 open source (MIT) and runs in your own AWS account, so you pay only your AWS
-bill: about $52 a month for the server and database, plus a few cents of
-embedding calls, under a daily cap you set. **To start, follow
+bill: about $52 a month for the server and database, plus embedding calls and,
+if you switch them on, Claude model calls on Bedrock. Every feature that calls
+a Claude model is off until you turn it on, and the background ones wait for a
+daily cap you set. **To start, follow
 [docs/QUICKSTART.md](./docs/QUICKSTART.md).**
 
 ## Editions
 
 **Memrain Lite** is this repository: MIT, free, for one person, self-hosted in
-your own AWS account.
+your own AWS account. It holds everything Memrain does for one person: pages,
+search, facts, synthesis, connectors, the Ask chat, the code index and the
+background workers.
 
-- Pages with version history, links and tags, which your agents read and write
-  over MCP (29 tools).
-- Hybrid search, keywords plus Titan embeddings, with every result pointing to
-  its page.
-- Chat history import from ChatGPT, Claude, Codex and Claude Code.
-- Secrets redacted on the way in, scoped OAuth clients and personal access
-  tokens, and daily spend caps.
-
-**Memrain Pro** is the commercial edition. It adds facts, people and
-timelines, synthesis, a code index, connectors such as Gmail, Google Calendar,
-Microsoft 365, Slack, Teams and Fireflies, an Ask chat, background maintenance, and team
-features: members, groups, private member data, shared sources and folder
-rules. It is hosted by the maintainer or self-hosted under a licence, and is in
-early access; see [memrain.com/pricing](https://memrain.com/pricing/). A Lite
-database can move to Pro without migration loss.
+**Memrain Pro** adds what only a team or a hosting operator needs: members
+beyond the owner, groups, invites, the member portal, offboarding, and managed
+hosting. See [memrain.com/pricing](https://memrain.com/pricing/). A Lite
+database moves to Pro in place.
 
 ## Why
 
@@ -62,32 +55,58 @@ search them. Each result points to the exact page it came from.
   restore any of them. Rename a page and its links and history follow it.
 - **Search by meaning and by words.** A keyword arm and a vector arm (Bedrock
   Titan embeddings), fused into one ranked list, plus an exact-phrase lookup.
-  Without AWS it runs keyword-only.
-- **Links and tags.** `[[wikilinks]]` are linked on write; typed links, tags
-  and backlinks answer "what points here".
+  Without AWS it runs keyword-only. Query expansion and a model rerank are
+  optional.
+- **Links, tags and a graph.** `[[wikilinks]]` are linked on write; typed links,
+  tags, backlinks and graph walks answer "what points here".
+- **Facts and timelines.** Claims about people, companies and projects, with
+  their dates; a corrected fact is marked superseded, not overwritten, and
+  conflicting values are flagged as contested.
+- **Synthesis.** Concepts, takes, reflections, patterns and deep `think`
+  answers written from your pages, each run under its own budget.
+- **Chronicle.** What happened on a day, since a date or when you last saw
+  someone, built from meetings, mail and pages.
+- **Ask.** A chat in the admin panel that answers from your brain with numbered
+  sources, shows what each answer cost, and can share an answer by link
+  ([docs/CHAT.md](./docs/CHAT.md)).
+- **Connectors.** Read-only sync of Gmail, Google Calendar and Drive, Outlook
+  mail and calendar, OneDrive and SharePoint, Teams chats and transcripts,
+  Slack, Fireflies, GitHub, local folders and webhooks such as VoiceNotes
+  ([docs/connectors/ENABLE.md](./docs/connectors/ENABLE.md)). PDF, Word, Excel,
+  PowerPoint and Outlook files become text.
+- **Open loops.** Replies you owe, replies you wait for and promises, found in
+  your mail, chats and calendars without a model call
+  ([docs/connectors/LOOPS.md](./docs/connectors/LOOPS.md)).
+- **Code index.** Definitions, callers, references and blast radius for
+  TypeScript, Python and Go.
 - **Chat history import.** ChatGPT, Claude, Codex and Claude Code exports
-  become searchable pages ([docs/TRANSCRIPTS.md](./docs/TRANSCRIPTS.md)).
+  become searchable pages ([docs/TRANSCRIPTS.md](./docs/TRANSCRIPTS.md)), and
+  capture hooks can send new sessions as they happen.
+- **Telegram and notifications.** A Telegram bot, a morning digest, and
+  notices when a connector stalls or a cap is reached
+  ([docs/NOTIFICATIONS.md](./docs/NOTIFICATIONS.md)).
+- **Background work under caps.** A maintenance cycle and scheduled workers
+  with approvals for what they would write; every paid call is held at its
+  maximum cost before it is sent.
 - **Secrets stripped on the way in.** API keys, tokens, private keys and
   database passwords are redacted before anything is stored; the originals
   are kept encrypted for you alone.
 - **Guarded writes.** Text written as instructions to an AI is held by the
   write gate, odd content is quarantined, and owner-only sources stay hidden
   from every other credential.
+- **Skills and evals.** A skill pack for your agents, and a bench to measure
+  retrieval before you change a setting.
 
-### The 29 tools
+### The 108 tools
 
-A client sees up to these 29 ([docs/TOOLS.md](./docs/TOOLS.md)); its scopes, its tool surface and the ingress it comes through decide which:
+A client sees up to 108 MCP tools ([docs/TOOLS.md](./docs/TOOLS.md)); its
+scopes, its tool surface and the ingress it comes through decide which. They
+cover search, pages, links and tags, facts and entities, timelines and the
+chronicle, synthesis and takes, the code graph, open loops, skills, sources and
+the brain's own health.
 
-| Kind | Tools |
-|---|---|
-| Search | `search`, `search_exact`, `resolve_slugs`, `get_chunks` |
-| Read pages | `page_get`, `page_list`, `page_versions` |
-| Write pages | `page_put`, `page_append`, `page_edit`, `page_rename`, `page_delete`, `page_restore`, `page_revert`, `purge_deleted_pages`, `index` |
-| Links and tags | `link`, `unlink`, `get_links`, `backlinks`, `add_tag`, `remove_tag`, `get_tags` |
-| Brain and access | `get_brain_identity`, `whoami`, `stats`, `sources_list`, `sources_status`, `run_doctor` |
-
-Coming from 0.25 or earlier? Read
-[UPGRADING.md](./UPGRADING.md#0260) first.
+Coming from 0.26 or earlier? Read
+[UPGRADING.md](./UPGRADING.md#026x--0270) first.
 
 ## See it work
 
@@ -97,9 +116,10 @@ Coming from 0.25 or earlier? Read
 
 ## How it works
 
-Memrain does the remembering, not the talking. It returns ranked passages with
-their sources, and your agent writes the answer from them. A search costs one
-embedding call and never a chat-model call. The full pipeline is in
+Memrain does the remembering. It returns ranked passages with their sources,
+and your agent writes the answer from them; the opt-in Ask chat and `think`
+tool are the exceptions. A search costs one embedding call and, by default, no
+chat-model call. The full pipeline is in
 [docs/HOW-IT-WORKS.md](./docs/HOW-IT-WORKS.md).
 
 ## Get started
@@ -147,8 +167,8 @@ To report a vulnerability, see [SECURITY.md](./SECURITY.md).
 ## When Memrain is not the right fit
 
 - You do not want to run anything in AWS. Without it, Memrain runs on your own machine keyword-only (`make local-up`).
-- You want a general chat app. Memrain is the memory behind your agent; it does not answer questions itself.
-- You want one memory for a team, or synced mail, calendars and chats. This edition serves one person and holds what you and your agents write into it.
+- You want a general chat app. Memrain is the memory behind your agent; its Ask page only answers from what the brain holds.
+- You want one memory for a team. This edition serves one person; members and groups are in Memrain Pro.
 
 ## Documentation
 
@@ -156,11 +176,14 @@ To report a vulnerability, see [SECURITY.md](./SECURITY.md).
 |---|---|
 | [docs/QUICKSTART.md](./docs/QUICKSTART.md) | Install, connect, credentials, day-to-day operation |
 | [docs/README.md](./docs/README.md) | Every document, one line each |
-| [docs/HOW-IT-WORKS.md](./docs/HOW-IT-WORKS.md) | How ingest, search, caps and the safety checks work, what it costs |
-| [docs/TOOLS.md](./docs/TOOLS.md) | The 29 MCP tools and their parameters |
+| [docs/HOW-IT-WORKS.md](./docs/HOW-IT-WORKS.md) | How ingest, search, connectors, caps and the safety checks work, what it costs |
+| [docs/TOOLS.md](./docs/TOOLS.md) | The 108 MCP tools and their parameters |
+| [docs/CHAT.md](./docs/CHAT.md) | The Ask chat: turning it on, money, privacy |
+| [docs/connectors/ENABLE.md](./docs/connectors/ENABLE.md) | Sync mail, calendars, chats, meetings and files |
 | [docs/TRANSCRIPTS.md](./docs/TRANSCRIPTS.md) | Importing ChatGPT, Claude, Codex and Claude Code history |
 | [docs/DEPLOYMENT.md](./docs/DEPLOYMENT.md) | Every install and update step in detail |
 | [docs/CONFIGURATION.md](./docs/CONFIGURATION.md) | Every setting, its default, budgets |
+| [PRIVACY.md](./PRIVACY.md) | What leaves your account, and which features call a model |
 | [ARCHITECTURE.md](./ARCHITECTURE.md) | What runs where, and the security model |
 | [UPGRADING.md](./UPGRADING.md) · [CHANGELOG.md](./CHANGELOG.md) | Upgrades and release history |
 

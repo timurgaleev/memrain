@@ -35,11 +35,14 @@ resource "aws_instance" "memrain" {
     repo_url             = var.repo_url
     project_name         = var.project_name
     use_ssh_deploy_key   = var.use_ssh_deploy_key
+    deploy_key_store     = var.deploy_key_store
     secrets_prefix       = var.secrets_prefix
     aws_region           = var.aws_region
     domain               = var.domain
     subdomain            = local.subdomain
     ingress_mode         = var.ingress_mode
+    # No bearer secret: the install must run oauth, or every public request gets 503.
+    enable_public_bearer_secret = var.enable_public_bearer_secret
   })
 
   user_data_replace_on_change = false

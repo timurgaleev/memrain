@@ -15,7 +15,8 @@ export function Dialog({ title, onClose, children, wide = false }: {
 
   useEffect(() => {
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const first = box.current?.querySelector<HTMLElement>("input, select, textarea, button:not([disabled])");
+    // An (i) button is help, not the first thing to act on, so it never takes the opening focus.
+    const first = box.current?.querySelector<HTMLElement>("input, select, textarea, button:not([disabled]):not(.info-tip)");
     (first ?? box.current)?.focus();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {

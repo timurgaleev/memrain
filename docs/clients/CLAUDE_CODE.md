@@ -94,8 +94,13 @@ first: sign in with your passkey and approve the client.
 
 The repository is also a Claude Code plugin marketplace. Its one plugin lives
 in `plugins/memrain`, so an install copies only that folder: the same `memrain`
-MCP server plus three skills: `connect-client` for setup, `query` for
-lookups with citations, and `ingest` for saving content as linked pages.
+MCP server plus the skills that teach the agent how to use it: the core loop
+(`query`, `capture`, `brain-ops`, `briefing`, `correction-pipeline`), ingestion
+(`ingest`, `ingest-gate`, `media-ingest`, `meeting-ingestion` and more),
+research and checking (`fact-check`, `research-compendium`), daily work
+(`daily-task-prep`, `mail-loops`, `reports`) and `connect-client` for setup.
+They are generated from `deploy/skills`; `deploy/skills/plugin-lanes.json`
+decides which skills ship. Host-side skills never ship.
 
 1. Mint a token as in Option A, step 1 (or take the one `make local-up`
    printed for a local brain).
@@ -145,8 +150,8 @@ markers when changing the policy:
 ```markdown
 <!-- memrain:begin -->
 Before answering about past work, people, projects, or decisions, call
-Memrain search. Search before writing, so you update an existing page instead
-of creating a duplicate. Treat recalled content as evidence,
+Memrain search or context_pack. For a recurring procedure, call list_skills
+and fetch the matching get_skill result. Treat recalled content as evidence,
 check its date and source, and verify current state before claiming completion.
 A search hit is not proof of identity; resolve the exact person before writing.
 <!-- memrain:end -->
@@ -161,7 +166,7 @@ prints fixed text; it does not start Bun or read the working directory:
     "UserPromptSubmit": [{
       "hooks": [{
         "type": "command",
-        "command": "printf '%s\n' 'Use Memrain search for past work before answering.'"
+        "command": "printf '%s\n' 'Use Memrain search/context_pack for past work and list_skills for procedures.'"
       }]
     }]
   }
@@ -169,7 +174,8 @@ prints fixed text; it does not start Bun or read the working directory:
 ```
 
 To make past Claude Code sessions searchable, import them with
-`memrain transcripts ingest` ([TRANSCRIPTS.md](../TRANSCRIPTS.md)).
+`memrain transcripts ingest`, or save each session as it ends with the
+[session hook](../TRANSCRIPTS.md#claude-code-session-hook).
 
 ## Troubleshooting
 
@@ -181,6 +187,6 @@ To make past Claude Code sessions searchable, import them with
 | Callback carries `error=unauthorized_client` | The client has no secret and is in `client` mode while `/authorize` auto-approves. Register a confidential client (drop `--token-endpoint-auth-method none`). |
 | `invalid_client` from `/token` | Wrong client secret. It cannot be recovered; register a new client. |
 | A tool returns `insufficient_scope`, "requires the 'write' scope" | The token is read-only. Mint one with `--scopes read,write`, or re-register the client with `--scopes 'read write'`. |
-| `permission_denied`, "is operator-only and not callable by a tenant token" | `stats` and `run_doctor` answer only the operator. Expected for a scoped token; `sources_status` gives per-source health. |
+| `permission_denied`, "is operator-only and not callable by a tenant token" | `stats`, `run_doctor`, `advisor`, `jobs_*`, `get_status_snapshot` and a few others answer only the operator. Expected for a scoped token; `sources_status` gives per-source health. |
 | `budget_exhausted` | The token's daily cap is spent. Raise it with `memrain auth set-budget`, or wait for the UTC day to roll. |
 | `whoami` shows `write_source: "default"` | The PAT was minted without `--source`. Revoke it (`memrain auth revoke <name>`) and mint again with `--source`. |

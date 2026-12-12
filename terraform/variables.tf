@@ -10,6 +10,32 @@ variable "aws_profile" {
   default     = "default"
 }
 
+variable "aws_allowed_account_ids" {
+  description = <<-EOT
+    AWS account ids this stack may run against; terraform refuses any other.
+    Empty (default) means no check. Set it in the operator's tfvars, never in
+    a tracked file.
+  EOT
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for id in var.aws_allowed_account_ids : can(regex("^[0-9]{12}$", id))])
+    error_message = "aws_allowed_account_ids entries must be 12-digit AWS account ids."
+  }
+}
+
+variable "environment_tag" {
+  description = "Value of the Environment tag on every resource."
+  type        = string
+  default     = "personal"
+
+  validation {
+    condition     = can(regex("^[a-z][a-z0-9-]{0,31}$", var.environment_tag))
+    error_message = "environment_tag must be a lowercase slug of at most 32 characters."
+  }
+}
+
 variable "tfstate_region" {
   description = "AWS region of the S3 bucket holding terraform state. Often differs from aws_region — terraform.tfstate has its own bucket policy."
   type        = string
@@ -59,28 +85,50 @@ variable "secrets_prefix" {
 variable "use_ssh_deploy_key" {
   description = <<-EOT
     Set to true ONLY while migrating from a private SSH-clone deploy flow.
-    When true, the stack provisions an aws_secretsmanager_secret for the
-    GitHub deploy key and opens SSH egress (port 22) to github.com on the
-    EC2 security group.
+    When true, the stack provisions a placeholder for the GitHub deploy key
+    (where: deploy_key_store) and opens SSH egress (port 22) to github.com
+    on the EC2 security group.
 
     For new public-template installs, leave at the default (false). Bootstrap
     falls back to HTTPS clone, which works without auth for public repos.
 
     The deploy-key secret is prevent_destroy: flipping this back to false
     fails at plan until the secret is dropped from state with
-    `terraform state rm 'aws_secretsmanager_secret.github_deploy_key[0]'`.
+    `terraform state rm 'aws_secretsmanager_secret.github_deploy_key[0]'`
+    (or 'aws_ssm_parameter.github_deploy_key[0]' with deploy_key_store = "ssm").
   EOT
   type        = bool
   default     = false
 }
 
+variable "deploy_key_store" {
+  description = <<-EOT
+    Where the deploy key lives when use_ssh_deploy_key = true. Only that one
+    placeholder is created.
+      "secretsmanager" - the Secrets Manager secret deploy_key_secret_name
+                         (default <secrets_prefix>/github-deploy-key).
+      "ssm"            - a standard-tier SecureString parameter
+                         /<secrets_prefix>/github-deploy-key, encrypted with the
+                         AWS-managed aws/ssm key (no monthly charge). The
+                         instance role may read exactly that parameter.
+    Bootstrap reads STACK_DEPLOY_KEY_STORE from /etc/stack-env, which user_data
+    writes at first boot only: on a running host add that line by hand.
+  EOT
+  type        = string
+  default     = "secretsmanager"
+
+  validation {
+    condition     = contains(["secretsmanager", "ssm"], var.deploy_key_store)
+    error_message = "deploy_key_store must be \"secretsmanager\" or \"ssm\"."
+  }
+}
+
 variable "enable_connector_kek_secret" {
   description = <<-EOT
     Create the empty <secrets_prefix>/memrain-connector-kek secret that holds
-    the secret-store key (32 random bytes, base64) that seals the originals the
-    secret scan redacts, and let the instance role read it. Terraform never
-    writes the value: put it in by hand afterwards (SECURITY.md). Off by
-    default; without it redacted originals are not kept.
+    the connector key (32 random bytes, base64) and let the instance role read
+    it. Terraform never writes the value: put it in by hand afterwards
+    (docs/connectors/KEY.md). Off by default; connectors stay closed without it.
 
     The secret is prevent_destroy: flipping this back to false fails at plan
     until the secret is dropped from state with
@@ -101,10 +149,56 @@ variable "enable_notify_webhook_secret" {
   default     = false
 }
 
+variable "enable_public_bearer_secret" {
+  description = <<-EOT
+    Create the <secrets_prefix>/memrain-public-bearer secret (a random value
+    terraform generates) and let the instance role rotate it. On by default:
+    the public ingress takes this static bearer unless MEMRAIN_PUBLIC_AUTH=oauth.
+    Set false on an install that runs MEMRAIN_PUBLIC_AUTH=oauth to delete the
+    secret, its generated value and the rotation grant. The next apply deletes
+    the secret at once (recovery_window_in_days = 0); going back to true
+    creates a new value.
+  EOT
+  type        = bool
+  default     = true
+}
+
 variable "rds_instance_class" {
-  description = "RDS instance class."
+  description = <<-EOT
+    RDS instance class. A change is an in-place modify (one reboot), never a
+    new instance; it waits for the maintenance window unless
+    rds_apply_immediately is true for that apply.
+  EOT
   type        = string
   default     = "db.t4g.micro"
+}
+
+variable "rds_allocated_storage" {
+  description = <<-EOT
+    RDS storage in GiB (gp3). It can only grow: AWS refuses a smaller value,
+    and the next storage change must wait at least six hours.
+  EOT
+  type        = number
+  default     = 20
+
+  validation {
+    condition     = var.rds_allocated_storage >= 20 && var.rds_allocated_storage <= 65536 && floor(var.rds_allocated_storage) == var.rds_allocated_storage
+    error_message = "rds_allocated_storage must be a whole number of GiB from 20 to 65536."
+  }
+}
+
+variable "rds_max_allocated_storage" {
+  description = <<-EOT
+    Ceiling in GiB for RDS storage autoscaling. 0 (default) leaves it off:
+    storage changes only when rds_allocated_storage does.
+  EOT
+  type        = number
+  default     = 0
+
+  validation {
+    condition     = var.rds_max_allocated_storage == 0 || (var.rds_max_allocated_storage >= var.rds_allocated_storage && var.rds_max_allocated_storage <= 65536)
+    error_message = "rds_max_allocated_storage must be 0 (off) or from rds_allocated_storage to 65536."
+  }
 }
 
 variable "instance_metadata_hop_limit" {
@@ -183,13 +277,19 @@ variable "multi_az_subnet_cidrs" {
 
 variable "bedrock_allowed_regions" {
   description = <<-EOT
-    Regions where a Claude foundation model may be invoked directly. The
-    instance role is allowed Titan text embeddings only, so this list does not
-    widen anything today: it feeds the IAM Deny statement
-    (BedrockDenyOffRegion), a second wall that blocks `anthropic.claude-*`
-    outside these regions should a broader grant ever be attached to the role.
+    Regions where the EC2 instance role may invoke the EXPENSIVE Claude
+    foundation models directly. The IAM Deny statement
+    (BedrockDenyOffRegion) blocks `anthropic.claude-*` invocations
+    outside this list. Nova is NOT governed by this list — it is exempt
+    from the deny so `global.amazon.nova-*` can route worldwide (see
+    iam.tf). Removing entries shrinks Claude's blast radius; adding
+    entries widens it.
   EOT
   type        = list(string)
+  # Full EU region family + us-east-1 — the regions where Claude may be
+  # invoked directly. Still blocks us-west/ap/etc. for Claude. Nova is
+  # exempt from the deny entirely (cheap + credit-eligible), so this list
+  # no longer affects Nova routing.
   default = [
     "eu-west-1", "eu-west-2", "eu-west-3",
     "eu-central-1", "eu-central-2",
@@ -200,18 +300,36 @@ variable "bedrock_allowed_regions" {
 
 variable "bedrock_model_id" {
   description = <<-EOT
-    Bedrock model id surfaced in the `bedrock_model` terraform output.
-    Informational only: it changes nothing the brain calls. The one model
-    Memrain calls is Amazon Titan Text Embeddings v2
-    (amazon.titan-embed-text-v2:0), the default. The other values stay
-    accepted so an existing terraform.tfvars keeps validating.
+    Amazon Bedrock CRIS inference profile ID surfaced in the `bedrock_model`
+    terraform output. Informational: Memrain's utility tier is pinned in code
+    (eu.anthropic.claude-haiku-5-5, with Titan Embed V2 for embeddings and
+    eu.anthropic.claude-sonnet-5-5 behind the paid feature flags) — this
+    variable does not change what the brain calls. Keep it in sync with the
+    deployed reality so `terraform output bedrock_model` tells the truth.
+
+    Default: Haiku 5.5 (EU profile) — what the brain actually uses.
+
+    Switch via: terraform apply -var='bedrock_model_id=...'
+
+    === Anthropic Claude — what Memrain runs on ===
+      eu.anthropic.claude-haiku-5-5           — Haiku 5.5, utility tier (default)
+      eu.anthropic.claude-sonnet-5-5          — Sonnet 5.5, paid slices (default)
+      eu.anthropic.claude-haiku-4-5-20251001  — Haiku 4.5, ~10x the Haiku 5.5 price
+      eu.anthropic.claude-sonnet-4-6          — Sonnet 4.6
+
+    === Amazon Nova — credit-eligible alternates ===
+      global.amazon.nova-2-lite-v1:0   — Nova 2 Lite (multi-turn-safe)
+      eu.amazon.nova-2-lite-v1:0       — Nova 2 Lite, EU cross-region profile (EU data residency)
+      global.amazon.nova-2-pro-v1:0    — Nova 2 Pro (when available in the account)
+      eu.amazon.nova-pro-v1:0          — Nova Pro v1 (rejects multi-turn replays with
+                                         "User messages cannot contain reasoning content" —
+                                         do not use as primary for multi-turn cron jobs)
   EOT
   type        = string
-  default     = "amazon.titan-embed-text-v2:0"
+  default     = "eu.anthropic.claude-haiku-5-5"
 
   validation {
     condition = contains([
-      "amazon.titan-embed-text-v2:0",
       "global.amazon.nova-2-lite-v1:0",
       "global.amazon.nova-2-pro-v1:0",
       "eu.amazon.nova-2-lite-v1:0",
@@ -221,7 +339,7 @@ variable "bedrock_model_id" {
       "eu.anthropic.claude-haiku-5-5",
       "eu.anthropic.claude-sonnet-5-5",
     ], var.bedrock_model_id)
-    error_message = "Must be amazon.titan-embed-text-v2:0 or a model id an earlier release accepted."
+    error_message = "Must be a valid Bedrock CRIS inference profile ID. See variable description for the full list."
   }
 }
 

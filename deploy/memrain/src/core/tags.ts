@@ -15,11 +15,12 @@
  * Tags are normalized at the boundary (trim + lowercase) so `Idea`, `idea `
  * and `idea` collapse to one stored value — the PK then dedupes for free.
  */
+import { andFolderPage, andFolderSlug } from "./folder-access.ts";
 import type { Storage } from "./storage.ts";
 import { andSourceScope } from "./source-scope.ts";
 import { PageNotFoundError } from "./operation-error.ts";
 import { guardFields } from "./secret-scan.ts";
-import { lockPageSlugs } from "./pages.ts";
+import { lockPageSlugsForWrite } from "./pages.ts";
 
 /** Upper bound on a single normalized tag (defence vs unbounded writes).
  *  An over-limit tag is REJECTED, not truncated — truncating would collapse
@@ -89,7 +90,7 @@ export async function addTag(
   await storage.engine().transaction(async (tx) => {
     // The slug lock first, as every page writer takes it: rename and merge move
     // tags under it, so a tag cannot land on a slug that is being moved away.
-    await lockPageSlugs(tx, slug);
+    await lockPageSlugsForWrite(tx, slug);
     const live = await tx.query(
       `SELECT 1 FROM pages WHERE slug = $1 AND deleted_at IS NULL AND source_id = $2 FOR KEY SHARE`,
       [slug, owner],
@@ -131,10 +132,10 @@ export async function removeTag(
     params.push(scope);
     sourceFilter = ` AND source_id = $${params.length}`;
   }
-  await storage.engine().query(
-    `DELETE FROM tags WHERE slug = $1 AND tag = $2${sourceFilter}`,
-    params,
-  );
+  await storage.engine().transaction(async (tx) => {
+    await lockPageSlugsForWrite(tx, slug);
+    await tx.query(`DELETE FROM tags WHERE slug = $1 AND tag = $2${sourceFilter}`, params);
+  });
 }
 
 /**
@@ -154,7 +155,7 @@ export async function getTags(
   const params: unknown[] = [slug];
   const sourceFilter = andSourceScope("source_id", sourceIds, params);
   const r = await storage.engine().query<{ tag: string }>(
-    `SELECT tag FROM tags WHERE slug = $1${sourceFilter} ORDER BY tag COLLATE "C" ASC`,
+    `SELECT tag FROM tags WHERE slug = $1${sourceFilter}${andFolderSlug("source_id", "slug")}${andFolderPage("slug")} ORDER BY tag COLLATE "C" ASC`,
     params,
   );
   return r.rows.map((row) => row.tag);

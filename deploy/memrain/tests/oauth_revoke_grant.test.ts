@@ -167,8 +167,9 @@ describe("revokeGrant", () => {
     );
     expect((await refresh(rotated.refresh_token!)).status).toBe(400);
 
-    // Another member's legacy token on the same client is a different source.
-    expect((await provider.verifyAccessToken(paula.tokens.access_token)).sourceId).toBe("paula");
+    // Another member's legacy token on the same client is a different source: the revoke leaves its row alone (it
+    // still reads through no collection without a grant id, so it is not verified here).
+    expect((await storage.raw().query(`SELECT count(*)::int AS n FROM oauth_tokens WHERE source_id = 'paula'`)).rows[0]).toEqual({ n: 2 });
   });
 
   it("rejects a legacy token a refresh inserts after the revoke ran", async () => {
@@ -211,12 +212,10 @@ describe("revokeGrant", () => {
     );
     expect((await refresh(quinn.tokens.refresh_token!)).status).toBe(400);
 
-    // Rita is legacy on the same client too, but in another source.
-    expect((await provider.verifyAccessToken(rita.tokens.access_token)).sourceId).toBe("rita");
+    // Rita is legacy on the same client too, but in another source: her refresh still rotates (a grant-bound token
+    // with no grant id reads through no collection, so it is not verified here).
     const rotated = await refresh(rita.tokens.refresh_token!);
     expect(rotated.status).toBe(200);
-    const next = (await rotated.json()) as OAuthTokens;
-    expect((await provider.verifyAccessToken(next.access_token)).sourceId).toBe("rita");
   });
 
   it("reports an unknown id", async () => {

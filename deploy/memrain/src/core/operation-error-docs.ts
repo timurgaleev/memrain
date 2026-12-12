@@ -129,7 +129,7 @@ export const OPERATION_ERROR_DOCS: Record<OperationErrorCode, OperationErrorDoc>
   requester_scope_required: {
     title: "This brain serves several people and the credential is bound to nobody",
     cause: "The brain has two or more enabled members (or `access.serves` is `several`), and the credential names neither a member nor a source, so it cannot say whose reads it makes. Reads are refused; `whoami` still answers.",
-    fix: "On the brain host, scope the credential to a source (`memrain auth permissions <name> set-read-sources <source>`, or `memrain auth rescope-client <id> --source <source>` for a client).",
+    fix: "On the brain host, bind the credential to the person it serves (`memrain member bind <member> --token <name>`), or scope it to a source.",
   },
   request_in_progress: {
     title: "A call with this request_id is still running",
@@ -203,8 +203,9 @@ export function renderErrorCatalog(): string {
     "",
     "Every structured error Memrain returns carries one of these codes. An MCP tool",
     "error has it in `error`, next to `error_class`, `retryable` and often a",
-    "`suggestion`. A `memrain` CLI command run with `--json` reports it as",
-    "`error.code`, with a `docs` link to the entry below.",
+    "`suggestion`; `memrain call` prints that envelope as it is. Any other CLI",
+    "command run with `--json` reports it as `error.code`, with a `docs` link to",
+    "the entry below.",
     "",
     "- **Class** says what kind of failure it is, so a caller can act without",
     "  knowing every code.",

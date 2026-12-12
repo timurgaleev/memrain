@@ -5,8 +5,9 @@
 
 Every structured error Memrain returns carries one of these codes. An MCP tool
 error has it in `error`, next to `error_class`, `retryable` and often a
-`suggestion`. A `memrain` CLI command run with `--json` reports it as
-`error.code`, with a `docs` link to the entry below.
+`suggestion`; `memrain call` prints that envelope as it is. Any other CLI
+command run with `--json` reports it as `error.code`, with a `docs` link to
+the entry below.
 
 - **Class** says what kind of failure it is, so a caller can act without
   knowing every code.
@@ -237,7 +238,7 @@ error has it in `error`, next to `error_class`, `retryable` and often a
 
 **What happened.** The brain has two or more enabled members (or `access.serves` is `several`), and the credential names neither a member nor a source, so it cannot say whose reads it makes. Reads are refused; `whoami` still answers.
 
-**What to do.** On the brain host, scope the credential to a source (`memrain auth permissions <name> set-read-sources <source>`, or `memrain auth rescope-client <id> --source <source>` for a client).
+**What to do.** On the brain host, bind the credential to the person it serves (`memrain member bind <member> --token <name>`), or scope it to a source.
 
 ### result_too_large
 

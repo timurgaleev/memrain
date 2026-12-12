@@ -38,6 +38,7 @@ import { timingSafeEqual } from "node:crypto";
 // Canonical definition lives in core so the MCP layer shares it without
 // importing this http/ module (which would create an import cycle).
 import { publicReadBodiesAllowed } from "../core/public_redaction.ts";
+import { chatShareEnabled } from "../core/chat/share.ts";
 
 export interface PublicGuardOptions {
   /** Bearer token. If undefined, every public request is rejected. */
@@ -355,6 +356,8 @@ export function evaluateInternalAuth(
  *     POST /authorize is the enrollment-code submission: the person arrives
  *     from the connector with no bearer of her own — the code IS her
  *     credential — and the handler checks same-origin before it claims one.
+ *   - POST /hooks/<integration>/<token> — the token in the path is the
+ *     credential; the handler checks it before reading the body (http/hooks.ts).
  *   - /admin* — own cookie + magic-link session (http/admin.ts), enforced by
  *     the admin handler on every route.
  */
@@ -374,6 +377,10 @@ function isPreCredentialRoute(req: Request, url: URL): boolean {
   ) {
     return true;
   }
+  // An inbound webhook: the token in its path is the credential (http/hooks.ts).
+  if (url.pathname.startsWith("/hooks/") && req.method === "POST") return true;
+  // A shared chat answer: the link's password is the credential (http/share.ts).
+  if (url.pathname.startsWith("/s/") && (req.method === "GET" || req.method === "POST") && chatShareEnabled()) return true;
   return url.pathname === "/admin" || url.pathname.startsWith("/admin/");
 }
 

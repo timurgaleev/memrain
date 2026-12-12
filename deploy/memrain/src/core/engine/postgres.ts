@@ -14,6 +14,7 @@
 import postgres, { type Sql } from "postgres";
 import type { Engine, PoolerMode, QueryResult } from "./interface.ts";
 import { poolerMigrationRefused } from "./direct.ts";
+import { assertCallerMemberEnabled, needsMemberCheck } from "../member-write-guard.ts";
 
 export interface PostgresEngineOptions {
   /** Postgres connection URL. Should include `?sslmode=require` for RDS. */
@@ -131,6 +132,8 @@ export class PostgresEngine implements Engine {
     // `unsafe` accepts a parameterised string with $1 / $2 placeholders, the
     // same shape PGLite uses. The result is array-like with a `count`
     // field — we copy the rows out so the caller sees a plain `{ rows }`.
+    // A member's write outside a transaction runs in one, for its member check.
+    if (needsMemberCheck(sql)) return this.transaction((tx) => tx.query<T>(sql, params));
     const r = await this.sql.unsafe<T[]>(sql, params as never[]);
     return { rows: Array.from(r) as T[] };
   }
@@ -177,6 +180,7 @@ export class PostgresEngine implements Engine {
           );
         },
       };
+      await assertCallerMemberEnabled(tx, { lock: true });
       return fn(tx);
     }) as Promise<T>;
   }

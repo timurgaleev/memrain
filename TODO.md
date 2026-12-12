@@ -909,7 +909,7 @@ Release A verification:
 - [ ] Open operator decision: the 45 remaining NULL-source documents on the live
   brain are all under `/memory/` (sample `/memory/20-projects/…`), and no
   registered source owns that prefix — live prefixes are `__default__`,
-  `/repo-source/` and `tenant:timur`. The classification pass will not invent an
+  `/repo-source/` and `tenant:alice`. The classification pass will not invent an
   owner, so they stay operator-only until a source with a `/memory/` prefix is
   registered. Registering one changes who can read them, so it is a deliberate
   call, not a cleanup.
@@ -3580,7 +3580,7 @@ and Sonnet 5.5; dream synthesis (takes) is off there, so none of these fire.
 
 ## Auth and re-read hardening follow-ups (2026-09-28, v1.155.0–v1.160.0)
 
-- **Four `timur`-owned `/memory` rows carry no `last_indexed_mtime`.** The
+- **Four `alice`-owned `/memory` rows carry no `last_indexed_mtime`.** The
   re-read guard refuses them (no source covers `/memory`, and a row without the
   local-read marker cannot be told from a remote label), so they never refresh.
   Clear their owner to NULL, let one sweep re-read them, then reassign — or

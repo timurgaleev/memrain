@@ -54,8 +54,7 @@ def test_one_divider():
 
 
 def test_unreleased_is_first():
-    # Entries collect under [Unreleased] until the release commit moves them
-    # under a version heading.
+    # Entries collect under [Unreleased] between releases.
     above, _ = split()
     headings = HEADING_RE.findall(above)
     assert headings[0] == "## [Unreleased]"

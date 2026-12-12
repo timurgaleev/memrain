@@ -73,10 +73,12 @@ export const ENV_ONLY_KEYS: ReadonlySet<string> = new Set([
   "MEMRAIN_REQUIRE_MEMBER",
   // An incident switch: a forgotten row must not keep every connection narrowed.
   "MEMRAIN_MCP_FORCE_SURFACE",
-  // Startup refuses these without an extension (extension.ts); a stored row
-  // projected after that check must not be able to set them.
+  // Startup refuses these (startup-guard.ts); a stored row projected after
+  // that check must not be able to set them.
   "MEMRAIN_TENANT_ID",
   "MEMRAIN_CONTROL_URL",
+  // Whether a supervisor brings the process back: only the host knows that.
+  "MEMRAIN_SUPERVISED",
 ]);
 
 /** Whether `key` may only come from the environment, never from a stored row. */
@@ -236,26 +238,6 @@ export async function listRuntimeConfigForPattern(
 }
 
 /**
- * Delete exactly the rows `listRuntimeConfigForPattern` lists and return their
- * keys. A brand pattern already lists both spellings; a literal pattern must
- * not take a twin it did not match.
- */
-export async function unsetRuntimeConfigForPattern(
-  engine: Engine,
-  pattern: string,
-): Promise<string[]> {
-  const removed: string[] = [];
-  for (const row of await listRuntimeConfigForPattern(engine, pattern)) {
-    const r = await engine.query<{ key: string }>(
-      `DELETE FROM runtime_config WHERE key = $1 RETURNING key`,
-      [row.key],
-    );
-    removed.push(...r.rows.map((x) => x.key));
-  }
-  return removed.sort();
-}
-
-/**
  * Split stored keys into legacy-only rows (a `MEMEX_X` with no `MEMRAIN_X`,
  * still in effect through the fallback) and shadowed rows (a `MEMEX_X` that a
  * `MEMRAIN_X` row overrides).
@@ -309,6 +291,11 @@ export async function resolveRuntimeConfig(
 // Env values the overlay wrote, so a later reader can tell them from real env.
 const projected = new Map<string, string>();
 
+/** The `MEMRAIN_` knobs the overlay projected in this process, with the value it wrote. */
+export function overlayProjectedKnobs(): Map<string, string> {
+  return new Map([...projected].filter(([name]) => name.startsWith("MEMRAIN_")));
+}
+
 /** Whether `process.env[name]` currently holds a value the overlay projected. */
 export function isOverlayProjected(name: string): boolean {
   return projected.has(name) && process.env[name] === projected.get(name);
@@ -323,6 +310,12 @@ export function isOverlayProjected(name: string): boolean {
  * transient DB error → no overlay): DB config is an overlay, never a boot
  * dependency. Kill switch: MEMRAIN_NO_DB_CONFIG=1 or MEMEX_NO_DB_CONFIG=1
  * skips entirely.
+ *
+ * A row that fails its setting's own rule (settings-registry.ts) is skipped
+ * and logged by name, never by value, so a typo stored in the database
+ * leaves the knob at its default instead of aborting the boot. `opts.rows`
+ * replaces the stored rows: serve passes the rows its boot bookkeeping read,
+ * or the last known-good ones in safe boot (core/settings-boot.ts).
  */
 type OverlayState = "not_loaded" | "disabled" | "missing" | "ready" | "unavailable";
 const overlayStates = new WeakMap<Engine, OverlayState>();
@@ -331,20 +324,34 @@ export function runtimeOverlayState(engine: Engine): OverlayState {
   return overlayStates.get(engine) ?? "not_loaded";
 }
 
-export async function applyRuntimeEnvOverlay(engine: Engine): Promise<string[]> {
+const loggedInvalid = new Set<string>();
+
+export async function applyRuntimeEnvOverlay(
+  engine: Engine,
+  opts: { rows?: readonly { key: string; value: string }[] } = {},
+): Promise<string[]> {
   if (process.env["MEMRAIN_NO_DB_CONFIG"] === "1" || process.env["MEMEX_NO_DB_CONFIG"] === "1") {
     overlayStates.set(engine, "disabled");
     return [];
   }
   try {
-    const rows = [
+    const all = opts.rows ?? [
       ...(await listRuntimeConfig(engine, "MEMRAIN_")),
       ...(await listRuntimeConfig(engine, "MEMEX_")),
     ];
-    // Rows arrive MEMRAIN_ first, so the first row per knob is the winner.
-    const winners = new Map<string, RuntimeConfigRow>();
+    const rows = [...all.filter((r) => r.key.startsWith("MEMRAIN_")), ...all.filter((r) => !r.key.startsWith("MEMRAIN_"))];
+    // Imported here: the registry imports this module.
+    const { settingDef } = await import("./settings-registry.ts");
+    // Rows come MEMRAIN_ first, so the first valid row per knob is the winner.
+    const winners = new Map<string, { key: string; value: string }>();
     for (const row of rows) {
       if (!isRuntimeConfigKey(row.key)) continue;
+      const problem = settingDef(canonicalKey(row.key))?.validate(row.value) ?? null;
+      if (problem !== null) {
+        if (!loggedInvalid.has(row.key)) console.error(`[memrain] runtime_config ${row.key} skipped: ${problem}`);
+        loggedInvalid.add(row.key);
+        continue;
+      }
       const canon = canonicalKey(row.key);
       if (!winners.has(canon)) winners.set(canon, row);
     }

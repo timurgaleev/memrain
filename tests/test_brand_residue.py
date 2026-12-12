@@ -33,11 +33,15 @@ LEGACY = "mem" + "ex"  # spelled apart so the needles below do not match this fi
 ZERO_HIT_GLOBS = ("README.md", "llms.txt", "docs/assets/*.svg", ".github/**", "terraform/ec2.tf")
 
 # The legacy env prefix is read only by the env shim, the runtime_config
-# overlay, the brand constants, the `config` command (both spellings of a key)
-# and `doctor` (legacy-name warnings). Applied migrations are immutable text.
+# overlay, the settings view and write path, safe boot, the brand constants,
+# the `config` command (both spellings of a key) and `doctor` (legacy-name
+# warnings). Applied migrations are immutable text.
 LEGACY_ENV_FILES = {
     f"{SRC}/core/env-compat.ts",
     f"{SRC}/core/runtime-config.ts",
+    f"{SRC}/core/settings-effective.ts",
+    f"{SRC}/core/settings-write.ts",
+    f"{SRC}/core/settings-boot.ts",
     f"{SRC}/core/brand.ts",
     f"{SRC}/commands/config.ts",
     f"{SRC}/commands/doctor.ts",

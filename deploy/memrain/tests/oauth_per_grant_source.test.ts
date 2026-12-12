@@ -10,6 +10,7 @@
  * token holder.
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { readsExactly } from "./helpers/collections.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,6 +28,18 @@ let client: OAuthClientInfo;
 const CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 
 async function codeFor(sourceId: string | null, federated?: string[] | null) {
+  // A person's approval is an enrollment grant of its own, reading its source through a collection.
+  let grantId: string | undefined;
+  const known = sourceId !== null && (await storage.engine().query(`SELECT 1 FROM sources WHERE id = $1`, [sourceId])).rows.length > 0;
+  if (known) {
+    grantId = `enr-${Math.random().toString(16).slice(2, 10)}`;
+    await storage.engine().query(
+      `INSERT INTO oauth_enrollments (id, code_hash, client_id, source_id, federated_read, expires_at, used_at)
+       VALUES ($1, $2, $3, $4, ARRAY[$4], now() + interval '1 hour', now())`,
+      [grantId, `h-${grantId}`, client.client_id, sourceId!],
+    );
+    await readsExactly(storage.engine(), { kind: "enrollment", id: grantId }, federated ?? [sourceId!]);
+  }
   const { redirectUrl } = await provider.authorize(
     client,
     {
@@ -34,7 +47,7 @@ async function codeFor(sourceId: string | null, federated?: string[] | null) {
       codeChallenge: CHALLENGE,
       scopes: ["read", "write"],
     },
-    { sourceId, federatedRead: federated ?? null },
+    { sourceId, federatedRead: federated ?? null, ...(grantId ? { grantId } : {}) },
   );
   return new URL(redirectUrl).searchParams.get("code")!;
 }

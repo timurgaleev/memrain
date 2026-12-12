@@ -125,8 +125,9 @@ container; a red run fails the workflow.
 
 ### Skills
 
-- The plugin ships three skills, edited in place under
-  `plugins/memrain/skills/`: `connect-client`, `query` and `ingest`.
+- The plugin's skills live under `plugins/memrain/skills/`; the skill pack
+  the server hands out over MCP (`list_skills`, `get_skill`) lives under
+  `deploy/skills/`. Edit them in place.
 - A skill lists in `tools:` exactly the tools its body calls, and every one of
   them is a tool this build serves. `tests/test_plugin_manifests.py` checks
   that, and refuses a code span naming a retired tool.
@@ -206,3 +207,6 @@ tag and are not bumped here.
   catches these mechanically).
 - Refactors of code that isn't changing — match existing style instead.
 - Force-pushes to `main`.
+- Team or hosting features (members beyond the owner, groups, invites,
+  offboarding, multi-tenant hosting). Lite serves one person; those are
+  Memrain Pro.

@@ -1,13 +1,15 @@
 # ---------------------------------------------------------------------------
 # RDS Postgres for Memrain.
 #
-# - db.t4g.micro running Postgres 16 with pgvector + pg_trgm.
+# - var.rds_instance_class (db.t4g.micro) running Postgres 16 with pgvector
+#   + pg_trgm. Resizing the class or the storage is an in-place modify.
 # - Subnet group spans the public subnets in the configured AZs (RDS needs
 #   ≥2). Network exposure restricted via SG: only the stack EC2's SG can
 #   reach 5432. No NAT — the single-instance threat model is tolerable.
 # - Connection URL written to Secrets Manager <prefix>/memrain-postgres-url
 #   on first apply; fetch-secrets.sh reads it back at boot.
-# - Storage 20 GiB gp3, encrypted with the default AWS-managed KMS key.
+# - Storage var.rds_allocated_storage GiB gp3 (20), encrypted with the
+#   default AWS-managed KMS key.
 # - Backup retention 7 days; deletion-protection ON so a stray
 #   `terraform destroy` doesn't wipe the index.
 #
@@ -108,7 +110,8 @@ resource "aws_db_instance" "memrain" {
   engine                     = "postgres"
   engine_version             = "16.13"
   instance_class             = var.rds_instance_class
-  allocated_storage          = 20
+  allocated_storage          = var.rds_allocated_storage
+  max_allocated_storage      = var.rds_max_allocated_storage > 0 ? var.rds_max_allocated_storage : null
   storage_type               = "gp3"
   storage_encrypted          = true
   db_name                    = var.db_name

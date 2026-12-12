@@ -34,6 +34,8 @@ export type SourceKind =
   | "github"
   | "chat"
   | "meeting"
+  | "folder"
+  | "drive"
   | "other";
 
 export const SOURCE_KINDS: readonly SourceKind[] = [
@@ -47,11 +49,13 @@ export const SOURCE_KINDS: readonly SourceKind[] = [
   "github",
   "chat",
   "meeting",
+  "folder",
+  "drive",
   "other",
 ];
 
 /** Kinds whose text someone outside the brain wrote: senders, attendees, issue authors. */
-export const EXTERNAL_SOURCE_KINDS: readonly SourceKind[] = ["github", "mailbox", "calendar", "webhook", "chat", "meeting"];
+export const EXTERNAL_SOURCE_KINDS: readonly SourceKind[] = ["github", "mailbox", "calendar", "webhook", "chat", "meeting", "drive"];
 
 export type SyncPolicy = "synced" | "local-only" | "mirror";
 export type IndexedPolicy = "verbatim" | "hashed-only" | "tombstoned";
@@ -317,9 +321,23 @@ export async function federatedReadScope(
        FROM sources`,
     [FALLBACK_SOURCE],
   );
-  const isolated = new Set(r.rows[0]?.isolated ?? []);
+  return federatedScopeOf(r.rows[0]?.federated ?? [], r.rows[0]?.isolated ?? [], scope);
+}
+
+/** `federatedReadScope` over every source and its federated flag, already read. Pure. */
+export function federatedScopeFrom(sources: ReadonlyArray<{ id: string; federated: boolean }>, scope: readonly string[] | undefined): string[] | undefined {
+  const ids = [...sources].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return federatedScopeOf(
+    ids.filter((s) => s.federated || s.id === FALLBACK_SOURCE).map((s) => s.id),
+    ids.filter((s) => !s.federated && s.id !== FALLBACK_SOURCE).map((s) => s.id),
+    scope,
+  );
+}
+
+function federatedScopeOf(federated: readonly string[], isolatedIds: readonly string[], scope: readonly string[] | undefined): string[] | undefined {
+  const isolated = new Set(isolatedIds);
   if (isolated.size === 0) return scope === undefined ? undefined : [...scope];
-  return (scope ?? r.rows[0]?.federated ?? []).filter((id) => !isolated.has(id));
+  return (scope ?? federated).filter((id) => !isolated.has(id));
 }
 
 const FOREIGN_KEY_VIOLATION = "23503";

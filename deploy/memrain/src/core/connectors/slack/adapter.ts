@@ -1,0 +1,516 @@
+/**
+ * The Slack adapter: each channel on the account's allowlist
+ * (`config.channels`) is one stream, stored as one page per channel per UTC
+ * day through the shared chat renderer.
+ *
+ *   - A stream's cursor is the last day whose read finished
+ *     (`{"v":1,"through":"YYYY-MM-DD"}`). A run starts SLACK_LOOKBACK_DAYS
+ *     before it, so edits, deletions and new replies to recent threads
+ *     converge, and reads each day up to today with one
+ *     `conversations.history` window per day. The first sync starts
+ *     `config.history_days` (default 14) days back.
+ *   - A day's version is its fingerprint (text.ts) and the UTC day its
+ *     threads were last read. A day whose version equals the one its stored
+ *     page settled at costs that one history read: its threads are not read
+ *     and nothing is written. A changed day, and once a day every day in the
+ *     lookback, reads `conversations.replies` for its threads and is rendered
+ *     again whole, so an edited or deleted thread reply (which leaves the
+ *     top-level messages as they were) converges within a day.
+ *   - A stored day with no messages left upstream, on two reads in a row, is
+ *     reported deleted; the engine soft-deletes its page past the mass-delete
+ *     guard.
+ *   - User names come from `users.info`, cached per account for a day in this
+ *     process, so a run asks once per person at most.
+ *   - A channel the bot cannot read (not invited, not found), a private
+ *     channel the account was not granted, and a direct conversation are each
+ *     held as one failing item for the channel, so the other channels still
+ *     sync; the hold is cleared once the channel reads again.
+ *   - A channel taken off the allowlist is simply not read, from the next
+ *     page of a run already under way: its pages stay.
+ *   - A channel Slack reports private has its stored days that are not marked
+ *     private yet re-stamped from their stored copy, at most RESTAMP_PER_RUN a
+ *     run and at most half of the run's item budget, until none is left
+ *     (restamp.ts); that holds for a channel this account is not granted to
+ *     read too, and for one Slack no longer shows the bot (not found, or the
+ *     bot not in it), which is how a channel turned private with the bot
+ *     removed answers.
+ *   - Slack's rate limits are the connector client's: a 429 is waited out up
+ *     to its cap, past it the run ends partial and resumes from the cursor.
+ *
+ * A person's own Slack (`slack_user`, a user token) reads every conversation
+ * the person is in instead of an allowlist: users.conversations is asked once
+ * a run (public and private channels, group DMs, DMs), less the ids in
+ * `config.exclude_channels` (and, when `config.channels` is a list, only
+ * those). Each conversation is one stream as above, with its own cursor; the
+ * run starts at another conversation every 15 minutes, so a run that spends
+ * its request allowance (provider.ts) does not starve the same ones each
+ * time, and stops at the last whole day it read. A page reads its days with
+ * one history window instead of one per day, and a public channel's window
+ * another person of the workspace read may be taken from that read
+ * (shared-windows.ts). DMs, group DMs and private
+ * channels are private pages; a DM is named after the other person, a group
+ * DM after the others in it; each message says whether the person wrote it,
+ * so her turns carry the speaker-owner marker with her member id.
+ *
+ * Coverage limits: a reply to a thread that started before the lookback is not
+ * seen unless it was also sent to the channel; a channel day longer than 25
+ * listing pages (5,000 messages) is stored with its newest 5,000, and a
+ * thread that long with its first 5,000 replies.
+ */
+import type { Engine } from "../../engine/interface.ts";
+import { getAccount } from "../accounts.ts";
+import type { ConnectorClient, ConnectorResponse } from "../client.ts";
+import { renderChatDay } from "../render.ts";
+import { syncItemFromPage } from "../sync-item.ts";
+import { settledItemVersions } from "../sync-store.ts";
+import type { ItemBudget, PageResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
+import { PROVIDER_USER_ID } from "../model.ts";
+import { ownerOnlySource } from "../../owner-only.ts";
+import type { StreamDiscovery } from "../sync-engine.ts";
+import {
+  channelHistory, conversationInfo, threadReplies, userConversations, userInfo,
+  type SlackApiMessage, type SlackChannelInfo, type SlackConversation, type SlackResult, type SlackUser,
+} from "./api.ts";
+import { RESTAMP_PER_RUN, restampItems } from "./restamp.ts";
+import { _resetSharedWindowsForTesting, sharedWindowsOf } from "./shared-windows.ts";
+import { addDays, dayFingerprint, dayStartSec, isDay, skippedMessage, toChatDay, userIds, utcDay } from "./text.ts";
+
+export const SLACK_SERVICE = "slack";
+export const SLACK_PRIVATE_SERVICE = "slack_private";
+/** A person's own Slack, read with her user token. */
+export const SLACK_USER_SERVICE = "slack_user";
+/** Conversations one person's account syncs, at most. */
+export const MAX_SLACK_CONVERSATIONS = 1000;
+/** Days before the last finished one that every run reads again. */
+export const SLACK_LOOKBACK_DAYS = 3;
+export const DEFAULT_SLACK_HISTORY_DAYS = 14;
+export const MAX_SLACK_HISTORY_DAYS = 365;
+export const MAX_SLACK_CHANNELS = 100;
+/** Days one page call reads, at most; the engine commits the cursor after each. */
+const DAYS_PER_PAGE = 7;
+/** A person's page reads its days in one history window, so it may take more of them. */
+const USER_DAYS_PER_PAGE = 31;
+const CHANNEL_ID_RE = /^[CG][A-Z0-9]{2,30}$/;
+const CONVERSATION_ID_RE = /^[CDG][A-Z0-9]{2,30}$/;
+/** How often a person's run starts at another conversation. */
+const ROTATE_MS = 15 * 60_000;
+/** Slack's answers for a channel the bot cannot see or is not in. */
+const NOT_READABLE = new Set(["channel_not_found", "not_in_channel"]);
+const USER_CACHE_TTL_MS = 86_400_000;
+const USER_CACHE_MAX = 5000;
+
+export function slackStream(channelId: string): string {
+  return `slack:${channelId}`;
+}
+
+export function isSlackChannelId(value: unknown): value is string {
+  return typeof value === "string" && CHANNEL_ID_RE.test(value);
+}
+
+/** The allowlist as stored: valid channel ids, each once, at most MAX_SLACK_CHANNELS. */
+export function selectedChannels(account: Pick<SyncAccount, "config">): string[] {
+  const raw = account.config?.["channels"];
+  if (!Array.isArray(raw)) return [];
+  return [...new Set(raw.filter(isSlackChannelId))].slice(0, MAX_SLACK_CHANNELS);
+}
+
+export function isSlackUserAccount(account: Pick<SyncAccount, "services">): boolean {
+  return (account.services ?? []).includes(SLACK_USER_SERVICE);
+}
+
+/**
+ * Whether a person's account reads a conversation: not in
+ * `config.exclude_channels`, and in `config.channels` when that is a list
+ * (unset or "all" reads everything).
+ */
+export function readsConversation(account: Pick<SyncAccount, "config">, id: string): boolean {
+  const exclude = account.config?.["exclude_channels"];
+  if (Array.isArray(exclude) && exclude.includes(id)) return false;
+  const only = account.config?.["channels"];
+  return !Array.isArray(only) || only.includes(id);
+}
+
+export function isSlackConversationId(value: unknown): value is string {
+  return typeof value === "string" && CONVERSATION_ID_RE.test(value);
+}
+
+/** The person's own Slack user id, from the "<team>:<user>" the account is pinned to. */
+function selfUserId(account: Pick<SyncAccount, "config">): string | null {
+  const pinned = account.config?.[PROVIDER_USER_ID];
+  if (typeof pinned !== "string") return null;
+  const user = pinned.split(":")[1];
+  return user !== undefined && /^[UW][A-Z0-9]{2,30}$/.test(user) ? user : null;
+}
+
+/** A group DM's name (mpdm-ana--ben--cy-1) as the others in it, without the person's own handle. */
+function groupName(raw: string, own: string | null): string {
+  const m = /^mpdm-(.+)-\d+$/.exec(raw);
+  if (m === null) return raw;
+  const names = m[1]!.split("--").filter((n) => n !== "" && n !== own);
+  return names.length > 0 ? names.join(", ") : "group DM";
+}
+
+export function slackHistoryDays(account: Pick<SyncAccount, "config">): number {
+  const v = account.config?.["history_days"];
+  return typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= MAX_SLACK_HISTORY_DAYS ? v : DEFAULT_SLACK_HISTORY_DAYS;
+}
+
+export function parseSlackCursor(raw: string | null): { through: string } | null {
+  if (raw === null) return null;
+  try {
+    const v = JSON.parse(raw) as { v?: unknown; through?: unknown };
+    return v?.v === 1 && isDay(v.through) ? { through: v.through } : null;
+  } catch {
+    return null;
+  }
+}
+
+const dayItemId = (channel: string, day: string) => `${channel}:${day}`;
+/** The item a channel the run cannot read is held under. */
+export const channelAccessItemId = (channel: string) => `${channel}:access`;
+
+/** Names per `<account>:<user>`, or per `team:<team>:<user>` for people's own accounts, shared by the runs of this process. */
+const userCache = new Map<string, { user: SlackUser | null; at: number }>();
+
+/** A person's name as a sync of a person's own account of `team` last read it, or null when none did. */
+export function knownSlackName(team: string | null, user: string): string | null {
+  return team === null ? null : userCache.get(`team:${team}:${user}`)?.user?.name ?? null;
+}
+
+export function _resetSlackUserCacheForTesting(): void {
+  userCache.clear();
+  _resetSharedWindowsForTesting();
+}
+
+type PageContext = { client: ConnectorClient; account: SyncAccount; stream: string; cursor: string | null; page: number; budget?: ItemBudget };
+
+interface AdapterOptions {
+  now?: () => number;
+  engine?: Engine;
+  env?: NodeJS.ProcessEnv;
+}
+
+class Adapter implements SyncAdapter {
+  private readonly infos = new Map<string, SlackChannelInfo>();
+  /** Channels Slack called private this run, whether or not this account may read them. */
+  private readonly privateChannels = new Set<string>();
+  /** A person's own Slack: every conversation she is in, found this run. */
+  private readonly user: boolean;
+  private readonly found = new Map<string, SlackConversation>();
+  /** When this run's conversation list was asked for. */
+  private listedAt = Number.POSITIVE_INFINITY;
+  /** Conversations whose page in progress was read from a shared window. */
+  private readonly sharedTaken = new Set<string>();
+
+  constructor(private readonly account: SyncAccount, private readonly now: () => number, private readonly engine: Engine | null, private readonly env: NodeJS.ProcessEnv = process.env) {
+    this.user = isSlackUserAccount(account);
+  }
+
+  streams(account: SyncAccount): string[] {
+    return this.user ? [] : selectedChannels(account).map(slackStream);
+  }
+
+  async discoverStreams(ctx: { client: ConnectorClient; account: SyncAccount }): Promise<StreamDiscovery> {
+    if (!this.user) return { ok: true, streams: [] };
+    // The owner's own Slack holds his DMs: never written into a source other people may read.
+    if (this.account.memberId == null && this.engine !== null && !(await ownerOnlySource(this.engine, this.account.sourceId))) {
+      return { ok: false, response: { class: "forbidden", status: 0, body: null, next: null, error: "the owner's own Slack syncs only into an owner-only source; turn the source owner-only again" } };
+    }
+    this.listedAt = this.now();
+    const res = await userConversations(ctx.client);
+    if (!res.ok) return { ok: false, response: res.response };
+    const team = slackTeamOf(this.account);
+    if (team !== null && this.engine !== null) {
+      const shared = sharedWindowsOf(this.engine, this.env);
+      for (const c of res.body) if (c.kind === "channel" && (c.isPrivate || c.isArchived)) shared.close(`${team}:${c.id}`, this.listedAt);
+    }
+    const kept = res.body.filter((c) => !c.isArchived && isSlackConversationId(c.id) && readsConversation(ctx.account, c.id))
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+      .slice(0, MAX_SLACK_CONVERSATIONS);
+    for (const c of kept) this.found.set(c.id, c);
+    const from = kept.length === 0 ? 0 : Math.floor(this.now() / ROTATE_MS) % kept.length;
+    return { ok: true, streams: [...kept.slice(from), ...kept.slice(0, from)].map((c) => slackStream(c.id)) };
+  }
+
+  /**
+   * A page read from a shared window is read again with the person's own
+   * token when another reader closed the channel while the page was read
+   * (after the window was taken), before anything of it is returned.
+   */
+  async page(ctx: PageContext): Promise<PageResult> {
+    const result = await this.pageOnce(ctx, true);
+    const channelId = ctx.stream.slice("slack:".length);
+    if (!this.sharedTaken.delete(channelId)) return result;
+    const team = slackTeamOf(this.account);
+    if (this.engine === null || team === null || !sharedWindowsOf(this.engine, this.env).isClosed(`${team}:${channelId}`, this.now())) return result;
+    return this.pageOnce(ctx, false);
+  }
+
+  private async pageOnce(ctx: PageContext, share: boolean): Promise<PageResult> {
+    const channelId = ctx.stream.slice("slack:".length);
+    if (this.user && !this.found.has(channelId)) return { ok: true, items: [], checkpoint: null, done: true };
+    if (!(await this.stillSelected(channelId))) return { ok: true, items: [], checkpoint: null, done: true };
+    const info = await this.channel(ctx.client, channelId);
+    // Once a run, before anything else of a private channel, even one this account may no longer read.
+    const restamped = ctx.page === 0 && this.engine !== null && this.privateChannels.has(channelId)
+      // At most half of what the run may still store, less the one item a held channel takes,
+      // so the channel's own reads, or its access hold, keep room.
+      ? await restampItems(this.engine, this.account, channelId, Math.floor(((ctx.budget?.remaining ?? 2 * RESTAMP_PER_RUN + 1) - 1) / 2))
+      : [];
+    if ("failure" in info) {
+      const failed = info.failure;
+      return failed.ok && restamped.length > 0 ? { ...failed, items: [...restamped, ...failed.items] } : failed;
+    }
+
+    const today = utcDay(this.now());
+    const parsed = parseSlackCursor(ctx.cursor);
+    const through = parsed === null ? null : parsed.through > today ? today : parsed.through;
+    const start = through === null
+      ? addDays(today, 1 - slackHistoryDays(this.account))
+      : ctx.page === 0 ? addDays(through, -SLACK_LOOKBACK_DAYS) : addDays(through, 1);
+    const days: string[] = [];
+    const perPage = this.user ? USER_DAYS_PER_PAGE : DAYS_PER_PAGE;
+    for (let d = start; d <= today && days.length < perPage; d = addDays(d, 1)) days.push(d);
+    if (days.length === 0) return { ok: true, items: restamped, checkpoint: null, done: true };
+
+    const settled = this.engine === null ? new Map<string, string>()
+      : await settledItemVersions(this.engine, this.account.id, days.map(d => dayItemId(channelId, d)));
+    const remaining = ctx.budget?.remaining ?? Number.POSITIVE_INFINITY;
+    const items: SyncItem[] = [...restamped];
+    const deletions: string[] = [];
+    let last: string | null = null;
+    // Stops at the last whole day when the run's request allowance runs out, so the next run goes on from there.
+    const cut = (failure: PageResult): PageResult =>
+      !failure.ok && failure.response.allowanceSpent === true && last !== null
+        ? { ok: true, items, deletions, checkpoint: JSON.stringify({ v: 1, through: last }), done: false, spent: true }
+        : failure;
+    const window = this.user ? await this.windowMessages(ctx.client, channelId, days, share) : null;
+    if (window !== null && "failure" in window) return window.failure;
+    for (const day of days) {
+      if (items.length >= remaining) break;
+      const id = dayItemId(channelId, day);
+      const read = window?.get(day) ?? await this.dayMessages(ctx.client, channelId, day);
+      if ("failure" in read) return cut(read.failure);
+      let { messages, capped } = read;
+      // A stored day that comes back empty is read once more before its page
+      // goes: one blank answer is not enough to delete what is already stored.
+      if (messages.length === 0 && settled.has(id)) {
+        const again = await this.dayMessages(ctx.client, channelId, day);
+        if ("failure" in again) return cut(again.failure);
+        ({ messages, capped } = again);
+      }
+      if (messages.length === 0) {
+        if (settled.has(id)) deletions.push(id);
+        last = day;
+        continue;
+      }
+      // A capped read keeps a page that says so; the same messages read whole drop the notice.
+      const version = `${dayFingerprint(info, messages)}${capped ? ":capped" : ""}@${today}`;
+      if (settled.get(id) !== version) {
+        const item = await this.renderDay(ctx.client, info, day, messages, version, capped);
+        if ("response" in item) return cut(item);
+        items.push(item);
+      }
+      last = day;
+    }
+    return {
+      ok: true,
+      items,
+      deletions,
+      checkpoint: last === null ? null : JSON.stringify({ v: 1, through: last }),
+      done: last === today,
+    };
+  }
+
+  /**
+   * The run lists its streams from the account as it started; the owner may
+   * untick a channel while a long backfill is under way, so each page checks
+   * the allowlist as it is now.
+   */
+  private async stillSelected(channelId: string): Promise<boolean> {
+    if (this.engine === null) return true;
+    const current = await getAccount(this.engine, this.account.id);
+    if (current === null) return false;
+    return this.user ? readsConversation(current, channelId) : selectedChannels(current).includes(channelId);
+  }
+
+  /**
+   * A person's days of one conversation in one history window, by day; null
+   * when the window held more than one listing returns (read day by day then).
+   */
+  private async windowMessages(client: ConnectorClient, channelId: string, days: readonly string[], share: boolean): Promise<Map<string, { messages: SlackApiMessage[]; capped: boolean }> | null | { failure: PageResult }> {
+    const oldest = dayStartSec(days[0]!);
+    const latest = dayStartSec(addDays(days.at(-1)!, 1));
+    const conv = this.found.get(channelId);
+    const team = slackTeamOf(this.account);
+    const windows = this.engine === null || team === null || conv?.kind !== "channel" || conv.isPrivate ? null : sharedWindowsOf(this.engine, this.env);
+    const channelKey = `${team}:${channelId}`;
+    const windowKey = `${oldest}:${latest}`;
+    const now = this.now();
+    const shared = windows === null || !share ? null : windows.get(channelKey, windowKey, this.listedAt, now);
+    let messages: SlackApiMessage[];
+    if (shared !== null) {
+      messages = shared;
+      this.sharedTaken.add(channelId);
+    } else {
+      const history = await channelHistory(client, channelId, oldest, latest);
+      if (!history.ok) {
+        if (history.channelUnavailable) return { failure: this.unavailable(channelId, history.channelUnavailable) };
+        return { failure: { ok: false, response: history.response } };
+      }
+      if (history.capped === true) return null;
+      messages = history.body;
+      windows?.put(channelKey, windowKey, messages, now);
+    }
+    const out = new Map(days.map((d) => [d, { messages: [] as SlackApiMessage[], capped: false }]));
+    for (const m of messages) {
+      if (skippedMessage(m)) continue;
+      out.get(utcDay(Number(m.ts) * 1000))?.messages.push(m);
+    }
+    return out;
+  }
+
+  /** One day's top-level messages, join and leave notices left out. */
+  private async dayMessages(client: ConnectorClient, channelId: string, day: string): Promise<{ messages: SlackApiMessage[]; capped: boolean } | { failure: PageResult }> {
+    const history = await channelHistory(client, channelId, dayStartSec(day), dayStartSec(addDays(day, 1)));
+    if (!history.ok) {
+      if (history.channelUnavailable) return { failure: this.unavailable(channelId, history.channelUnavailable) };
+      return { failure: { ok: false, response: history.response } };
+    }
+    return { messages: history.body.filter(m => !skippedMessage(m)), capped: history.capped === true };
+  }
+
+  /** The channel's info, once per run; a channel that cannot be synced is one held failure. */
+  private async channel(client: ConnectorClient, channelId: string): Promise<SlackChannelInfo | { failure: PageResult }> {
+    const known = this.infos.get(channelId);
+    if (known) return known;
+    if (this.user) return this.conversation(client, this.found.get(channelId)!);
+    const res = await conversationInfo(client, channelId);
+    if (!res.ok) {
+      if (res.channelUnavailable) {
+        // A channel turned private with the bot removed answers like one the bot was never in:
+        // its stored days are treated as private, from the stored copy.
+        if (NOT_READABLE.has(res.channelUnavailable)) this.privateChannels.add(channelId);
+        return { failure: this.unavailable(channelId, res.channelUnavailable) };
+      }
+      return { failure: { ok: false, response: res.response } };
+    }
+    const info = res.body;
+    if (info.isPrivate) this.privateChannels.add(channelId);
+    if (info.isDirect) return { failure: this.unavailable(channelId, "direct_conversation") };
+    if (info.isPrivate && !(this.account.services ?? []).includes(SLACK_PRIVATE_SERVICE)) {
+      return { failure: this.unavailable(channelId, "private_channel_not_granted") };
+    }
+    if (!info.isMember) {
+      this.privateChannels.add(channelId);
+      return { failure: this.unavailable(channelId, "not_in_channel") };
+    }
+    await this.clearAccessHold(channelId);
+    this.infos.set(channelId, info);
+    return info;
+  }
+
+  /** A conversation the person is in, as listed this run: a DM named after the other person, a group DM after the others. */
+  private async conversation(client: ConnectorClient, c: SlackConversation): Promise<SlackChannelInfo | { failure: PageResult }> {
+    let name = c.name;
+    if (c.kind === "im") {
+      const other = c.user === null ? null : await this.users(client, [c.user]);
+      if (other !== null && !other.ok) return { failure: { ok: false, response: other.response } };
+      name = (c.user === null ? null : other?.ok ? other.body.get(c.user)?.name : null) ?? c.user ?? "direct message";
+    } else if (c.kind === "mpim") {
+      // The account's label ends in the person's own handle: "<team> (@<handle>)".
+      name = groupName(c.name, /\(@([^()]+)\)$/.exec(this.account.accountLabel ?? "")?.[1] ?? null);
+    }
+    const info: SlackChannelInfo = { id: c.id, name, isPrivate: c.isPrivate, isMember: true, isArchived: false, isDirect: c.isDirect };
+    if (info.isPrivate) this.privateChannels.add(c.id);
+    this.infos.set(c.id, info);
+    return info;
+  }
+
+  private unavailable(channelId: string, code: string): PageResult {
+    const message = {
+      not_in_channel: "the bot is not in this channel; invite it there with /invite @<your app>",
+      channel_not_found: "Slack does not find this channel; it was deleted, or it is private and the bot was not invited",
+      private_channel_not_granted: "this channel is private; reconnect with private channels ticked to read it",
+      direct_conversation: "direct messages are not synced",
+    }[code] ?? code;
+    // Held at once: nothing changes until the owner acts, and the other channels go on.
+    return {
+      ok: true,
+      items: [{ externalId: channelAccessItemId(channelId), version: code, failure: { code: `slack_${code}`, message, holdNow: true } }],
+      checkpoint: null,
+      done: true,
+    };
+  }
+
+  /** A channel that reads again lets go of the hold its earlier failure left. */
+  private async clearAccessHold(channelId: string): Promise<void> {
+    if (this.engine === null) return;
+    await this.engine.query(
+      `DELETE FROM connector_items WHERE account_id = $1 AND external_id = $2 AND page_slug IS NULL`,
+      [this.account.id, channelAccessItemId(channelId)],
+    );
+  }
+
+  private async renderDay(client: ConnectorClient, info: SlackChannelInfo, day: string, messages: SlackApiMessage[], version: string, capped: boolean): Promise<SyncItem | { ok: false; response: ConnectorResponse }> {
+    const replies = new Map<string, SlackApiMessage[]>();
+    let truncated = capped;
+    for (const m of messages) {
+      if ((m.reply_count ?? 0) === 0 || m.subtype === "thread_broadcast") continue;
+      const res = await threadReplies(client, info.id, m.ts);
+      if (!res.ok) return { ok: false, response: res.response };
+      if (res.capped) truncated = true;
+      replies.set(m.ts, res.body);
+    }
+    const users = await this.users(client, userIds([...messages, ...[...replies.values()].flat()]));
+    if (!users.ok) return { ok: false, response: users.response };
+    const id = dayItemId(info.id, day);
+    try {
+      const page = renderChatDay(
+        { service: "slack", accountLabel: this.account.accountLabel ?? "", member: this.account.memberId ?? null },
+        {
+          ...toChatDay(this.account.accountLabel ?? "", info, day, messages, replies, users.body, this.user ? selfUserId(this.account) : null),
+          ...(truncated ? { truncated: true } : {}),
+        },
+      );
+      return syncItemFromPage(page, version, { enrich: true });
+    } catch (e) {
+      return { externalId: id, version, failure: { code: "render_failed", message: e instanceof Error ? e.message.slice(0, 200) : "render failed" } };
+    }
+  }
+
+  private async users(client: ConnectorClient, ids: readonly string[]): Promise<SlackResult<Map<string, SlackUser>>> {
+    const out = new Map<string, SlackUser>();
+    const now = this.now();
+    for (const id of ids) {
+      const key = this.userKey(id);
+      const hit = userCache.get(key);
+      if (hit && now - hit.at < USER_CACHE_TTL_MS) {
+        if (hit.user) out.set(id, hit.user);
+        continue;
+      }
+      const res = await userInfo(client, id);
+      if (!res.ok) return res;
+      if (userCache.size >= USER_CACHE_MAX) userCache.delete(userCache.keys().next().value!);
+      userCache.set(key, { user: res.body, at: now });
+      if (res.body) out.set(id, res.body);
+    }
+    return { ok: true, body: out };
+  }
+
+  /** A person is named once per workspace for people's own accounts, which all see the same names. */
+  private userKey(id: string): string {
+    const team = this.user ? slackTeamOf(this.account) : null;
+    return team === null ? `${this.account.id}:${id}` : `team:${team}:${id}`;
+  }
+}
+
+export function slackTeamOf(account: Pick<SyncAccount, "config">): string | null {
+  const pinned = account.config?.[PROVIDER_USER_ID];
+  const team = typeof pinned === "string" ? pinned.split(":")[0]! : "";
+  return /^[TE][A-Z0-9]{2,30}$/.test(team) ? team : null;
+}
+
+export function slackAdapter(account: SyncAccount, opts: AdapterOptions = {}): SyncAdapter {
+  return new Adapter(account, opts.now ?? Date.now, opts.engine ?? null, opts.env ?? process.env);
+}

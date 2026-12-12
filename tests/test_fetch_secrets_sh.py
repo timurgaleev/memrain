@@ -50,8 +50,8 @@ def test_no_hardcoded_region_literal() -> None:
 
 
 def test_sources_lib_and_sets_no_hard_prefix_default() -> None:
-    """The prefix default lives in one place, lib.sh, so fetch-secrets, the
-    bearer rotation and mcp-refresh can never disagree on it."""
+    """The prefix default lives in one place, lib.sh, so fetch-secrets and
+    the bearer rotation can never disagree on it."""
     text = _read()
     assert re.search(r'^\. "\$\{SCRIPT_DIR\}/lib\.sh"$', text, re.M)
     assert not re.search(r'SECRETS_PREFIX\s*=\s*"?\$\{SECRETS_PREFIX:-', text)

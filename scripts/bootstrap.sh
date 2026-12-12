@@ -23,6 +23,7 @@ fi
 : "${STACK_EFS_ID:=}"          # optional — skip mount if absent
 : "${STACK_PROJECT:=memrain}"
 : "${STACK_USE_SSH_DEPLOY_KEY:=false}"
+: "${STACK_DEPLOY_KEY_STORE:=secretsmanager}"
 : "${STACK_SECRETS_PREFIX:=$STACK_PROJECT}"
 : "${STACK_AWS_REGION:=eu-west-1}"
 : "${STACK_DOMAIN:=}"
@@ -112,20 +113,57 @@ git_clone_with_retry() {
   return 1
 }
 
+GIT_SSH_KEY_COMMAND=""
 if [ "$STACK_USE_SSH_DEPLOY_KEY" = "true" ]; then
-  echo "[bootstrap] SSH deploy-key mode (SSH deploy-key flow)"
+  echo "[bootstrap] SSH deploy-key mode (key from ${STACK_DEPLOY_KEY_STORE})"
   SSH_KEY_FILE="${SSH_DIR}/${STACK_PROJECT}_deploy_key"
   mkdir -p "$SSH_DIR"
   chmod 700 "$SSH_DIR"
-  # Fetch (or refresh) the deploy key from Secrets Manager. The key
-  # never crosses the chat / log surface — --query+--output text avoids
-  # JSON wrapping.
-  aws secretsmanager get-secret-value \
-    --secret-id "${STACK_SECRETS_PREFIX}/github-deploy-key" \
-    --query SecretString --output text \
-    --region "$STACK_AWS_REGION" > "$SSH_KEY_FILE"
+  # Fetch (or refresh) the deploy key from Secrets Manager or the SSM
+  # SecureString parameter. The key never crosses the chat / log surface —
+  # --query+--output text avoids JSON wrapping. It lands in a 0600 temp file
+  # and replaces the old key only once it looks like a private key, so an
+  # unfilled placeholder fails here instead of at git clone.
+  KEY_TMP="$(umask 077 && mktemp "${SSH_DIR}/.deploy_key.XXXXXX")"
+  trap 'rm -f "$KEY_TMP"' EXIT
+  case "$STACK_DEPLOY_KEY_STORE" in
+    secretsmanager)
+      aws secretsmanager get-secret-value \
+        --secret-id "${STACK_SECRETS_PREFIX}/github-deploy-key" \
+        --query SecretString --output text \
+        --region "$STACK_AWS_REGION" > "$KEY_TMP" || { rm -f "$KEY_TMP"; exit 1; } ;;
+    ssm)
+      aws ssm get-parameter \
+        --name "/${STACK_SECRETS_PREFIX}/github-deploy-key" --with-decryption \
+        --query Parameter.Value --output text \
+        --region "$STACK_AWS_REGION" > "$KEY_TMP" || { rm -f "$KEY_TMP"; exit 1; } ;;
+    *)
+      rm -f "$KEY_TMP"
+      echo "[bootstrap] FATAL: STACK_DEPLOY_KEY_STORE must be secretsmanager or ssm, got '${STACK_DEPLOY_KEY_STORE}'"
+      exit 1 ;;
+  esac
+  if ! grep -q 'PRIVATE KEY-----' "$KEY_TMP"; then
+    rm -f "$KEY_TMP"
+    echo "[bootstrap] FATAL: the deploy key in ${STACK_DEPLOY_KEY_STORE} is not a private key (still the placeholder?)"
+    exit 1
+  fi
+  chmod 600 "$KEY_TMP"
+  mv -f "$KEY_TMP" "$SSH_KEY_FILE"
+  trap - EXIT
   chmod 600 "$SSH_KEY_FILE"
-  export GIT_SSH_COMMAND="ssh -i $SSH_KEY_FILE -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+  # GitHub's published host keys (deploy/ssh/github_known_hosts; the checkout
+  # does not exist yet on a first boot, so they are inlined here). ssh trusts
+  # only these for the deploy key, so a first connect cannot pin an impostor.
+  KNOWN_HOSTS_FILE="${SSH_DIR}/github_known_hosts"
+  cat > "$KNOWN_HOSTS_FILE" <<'KNOWN_HOSTS'
+github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=
+github.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk=
+KNOWN_HOSTS
+  chmod 644 "$KNOWN_HOSTS_FILE"
+  # Git runs this through a shell on every later pull: quote the paths.
+  GIT_SSH_KEY_COMMAND="ssh -i '${SSH_KEY_FILE}' -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='${KNOWN_HOSTS_FILE}'"
+  export GIT_SSH_COMMAND="$GIT_SSH_KEY_COMMAND"
 else
   echo "[bootstrap] HTTPS clone mode (public repo, no auth required)"
   unset GIT_SSH_COMMAND
@@ -178,6 +216,11 @@ if [ -n "$STAGE_DIR" ]; then
   rmdir "$STAGE_DIR"
 else
   git -C "${REPO_DIR}" merge --ff-only '@{upstream}'
+fi
+# The deploy-loop `git pull` runs outside this script, without GIT_SSH_COMMAND:
+# the checkout keeps the key in its own config.
+if [ -n "$GIT_SSH_KEY_COMMAND" ]; then
+  git -C "${REPO_DIR}" config core.sshCommand "$GIT_SSH_KEY_COMMAND"
 fi
 
 # ---------------------------------------------------------------------------
@@ -232,18 +275,20 @@ SECRETS_PREFIX="$STACK_SECRETS_PREFIX"
 # shellcheck source=/dev/null
 . "${REPO_DIR}/deploy/secrets/lib.sh"
 
-# The optional *_SECRET_NAME keys live in .env, which is rewritten below. Carry
-# them over: a value from /etc/stack-env wins, else the previous .env's value.
-# Dropped, fetch-secrets would look up the default names instead.
+# The optional *_SECRET_NAME keys and MEMRAIN_PUBLIC_AUTH live in .env, which
+# is rewritten below. Carry them over: a value from /etc/stack-env wins, else the
+# previous .env's value. Dropped, fetch-secrets would look up the default names
+# instead, or bring the static public bearer back on an oauth-mode install.
+CARRY_KEYS="${SECRET_NAME_OVERRIDE_KEYS} MEMRAIN_PUBLIC_AUTH MEMEX_PUBLIC_AUTH"
 if [ -f "${REPO_DIR}/.env" ]; then
   while IFS='=' read -r key value; do
-    case " ${SECRET_NAME_OVERRIDE_KEYS} " in *" ${key} "*) ;; *) continue ;; esac
+    case " ${CARRY_KEYS} " in *" ${key} "*) ;; *) continue ;; esac
     if [ -z "${!key:-}" ]; then printf -v "$key" '%s' "$value"; fi
   done < <(
     set +eu
     # shellcheck source=/dev/null
     . "${REPO_DIR}/.env" >/dev/null 2>&1
-    for key in $SECRET_NAME_OVERRIDE_KEYS; do printf '%s=%s\n' "$key" "${!key:-}"; done
+    for key in $CARRY_KEYS; do printf '%s=%s\n' "$key" "${!key:-}"; done
   )
 fi
 validate_secret_name_overrides \
@@ -291,6 +336,8 @@ fi
 for key in $SECRET_NAME_OVERRIDE_KEYS; do
   if [ -n "${!key:-}" ]; then printf '%s=%s\n' "$key" "${!key}" >> "${REPO_DIR}/.env"; fi
 done
+MEMRAIN_PUBLIC_AUTH="${MEMRAIN_PUBLIC_AUTH:-${MEMEX_PUBLIC_AUTH:-}}"
+if [ -n "$MEMRAIN_PUBLIC_AUTH" ]; then printf 'MEMRAIN_PUBLIC_AUTH=%s\n' "$MEMRAIN_PUBLIC_AUTH" >> "${REPO_DIR}/.env"; fi
 chmod 0600 "${REPO_DIR}/.env"
 
 # ---------------------------------------------------------------------------
@@ -306,8 +353,9 @@ SECRETS_PREFIX="$STACK_SECRETS_PREFIX" \
 # MEMRAIN_ADMIN_BOOTSTRAP under `environment:`, and an `environment:` entry that
 # interpolates to empty OVERRIDES the same key coming from an env_file — the
 # token would be silently blanked. Absent secret -> the server mints an
-# ephemeral token per restart and /authorize auto-approves, so gate the
-# require-login flag on the secret actually existing. Any lookup error other
+# ephemeral token per restart and /authorize auto-approves (operator login,
+# MEMRAIN_OAUTH_REQUIRE_LOGIN, is a database setting, on by default, and needs
+# the admin token to mean anything). Any lookup error other
 # than "not found" is fatal for the same reason: reading it as "absent" would
 # silently leave /authorize open.
 # ---------------------------------------------------------------------------
@@ -327,7 +375,6 @@ esac
 if [ -n "$ADMIN_BOOTSTRAP" ]; then
   {
     printf 'MEMRAIN_ADMIN_BOOTSTRAP=%s\n' "$ADMIN_BOOTSTRAP"
-    printf 'MEMRAIN_OAUTH_REQUIRE_LOGIN=1\n'
   } >> "${REPO_DIR}/.env"
   unset ADMIN_BOOTSTRAP
   echo "[bootstrap] admin bootstrap token fetched from ${ADMIN_ID}; OAuth consent gated on operator login"
@@ -339,8 +386,8 @@ fi
 # 7. Bake AWS profile config so containers inheriting ~/.aws/config can
 #    use the EC2 instance metadata service for credentials.
 # ---------------------------------------------------------------------------
-# Log sink for the shipped systemd unit (memrain-rotate-bearer). Absent, the
-# unit fails on first start.
+# Log sink for the shipped systemd units (memrain-eval-probe,
+# memrain-rotate-bearer). Absent, the units fail on first start.
 mkdir -p /var/log/memrain
 
 mkdir -p /home/ec2-user/.aws

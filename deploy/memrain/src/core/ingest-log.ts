@@ -15,6 +15,7 @@
  */
 import { classifyBedrockError } from "./llm/bedrock-errors.ts";
 import type { Engine } from "./engine/interface.ts";
+import { andFolderTest } from "./folder-access.ts";
 
 export interface IngestLogEntry {
   source_type: string;
@@ -92,6 +93,11 @@ export async function getIngestLog(
     params.push(opts.sourceIds);
     where.push(`source_id = ANY($${params.length}::text[])`);
   }
+  // Under folder rules an entry that names a page the caller may not read is withheld whole.
+  const folder = andFolderTest((id) => `EXISTS (SELECT 1 FROM jsonb_array_elements_text(
+      CASE WHEN jsonb_typeof(ingest_log.pages_updated) = 'array' THEN ingest_log.pages_updated ELSE '[]'::jsonb END) AS u(slug)
+     WHERE memrain_slug_denied(ingest_log.source_id, u.slug, ${id}) OR memrain_folder_row_denied('page', u.slug, ${id}))`);
+  if (folder !== "") where.push(folder.slice(" AND ".length));
   const limit =
     typeof opts.limit === "number" && opts.limit >= 1 && opts.limit <= 500
       ? Math.floor(opts.limit)

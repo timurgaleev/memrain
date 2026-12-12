@@ -11,6 +11,7 @@
  * identical from the outside.
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { readsExactly } from "./helpers/collections.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -179,6 +180,9 @@ describe("enrollment-mode /authorize", () => {
       undefined,
       REDIRECT,
     );
+    // The enrollment reads tina through a collection granted to it.
+    const enrollment = (await provider["engine"].query<{ id: string }>(`SELECT id FROM oauth_enrollments WHERE label = 'tina' AND used_at IS NOT NULL`)).rows[0]!.id;
+    await readsExactly(provider["engine"], { kind: "enrollment", id: enrollment }, ["tina"]);
     const info = await provider.verifyAccessToken(tokens.access_token);
     expect(info.sourceId).toBe("tina");
     expect(info.allowedSources).toEqual(["tina"]);

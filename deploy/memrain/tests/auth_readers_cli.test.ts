@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { Storage } from "../src/core/storage.ts";
 import { putPage } from "../src/core/pages.ts";
 import { registerSource } from "../src/core/sources.ts";
+import { readsExactly } from "./helpers/collections.ts";
 const dir = mkdtempSync(join(tmpdir(), "readers-cli-"));
 const config = join(dir, "config.json");
 const path = join(dir, "brain");
@@ -17,6 +18,8 @@ beforeAll(async () => {
       await registerSource(s.engine(), { id, kind: "other", pathPrefix: `tenant:${id}` });
       await s.engine().query("INSERT INTO access_tokens (name, token_hash, scopes, permissions) VALUES ($1, $2, $3, $4::text::jsonb)",
         [id, createHash("sha256").update(`fixture-${id}`).digest("hex"), ["read"], JSON.stringify({ source_id: id })]);
+      // Each key reads its own source through a collection.
+      await readsExactly(s.engine(), { kind: "token", id }, [id]);
     }
     await putPage(s, { slug: "notes/private", type: "note", source_id: "a", markdown_body: "PRIVATE-CONTENT-DO-NOT-PRINT" });
   } finally { await s.close(); }

@@ -11,17 +11,9 @@ brain your Claude Code (or any MCP client) can query at
 `https://<subdomain>.<domain>/mcp`.
 
 The stack is one small EC2 instance running Docker Compose (the `memrain`
-container + an ingress container), an RDS Postgres index, an EFS data tree,
-and Secrets Manager for credentials. Public ingress is one of two, chosen with
-`ingress_mode` in `terraform.tfvars`, never an ALB:
-
-- `cloudflare` (default): a **Cloudflare Tunnel** through a `cloudflared`
-  sidecar; the instance opens no inbound web ports.
-- `caddy`: **Caddy** with Let's Encrypt on the instance's own public IP,
-  inbound 80/443 open, no Cloudflare account needed (see
-  [Alternative: Caddy ingress](#alternative-caddy-ingress-no-cloudflare)).
-
-Steps marked *Cloudflare only* or *Caddy only* apply to that mode.
+container + a `cloudflared` sidecar), an RDS Postgres index, an EFS data tree,
+and Secrets Manager for credentials. Public ingress is a **Cloudflare Tunnel**,
+not an ALB — the instance opens no inbound web ports.
 
 Throughout, replace placeholders: `example.com` (your domain), `<subdomain>`
 (default `brain`), `<account-id>`, `<instance-id>`, `<your-profile>`,
@@ -35,19 +27,31 @@ Throughout, replace placeholders: `example.com` (your domain), `<subdomain>`
 
 - **An AWS account** with credentials configured locally (`aws configure` / an
   `~/.aws/config` profile).
-- **Bedrock in your region.** The only model the brain calls is **Amazon
-  Titan Text Embeddings V2** (`amazon.titan-embed-text-v2:0`), for indexing
-  and for each search. Bedrock model access is enabled by default and Titan
-  needs no use-case form. See the AWS docs on
+- **Bedrock Anthropic access unlocked for the account.** Bedrock model access
+  is now enabled by default (the console *Model access* page is gone), but
+  Anthropic models additionally require a **one-time use-case form** per
+  account (or once at the AWS Organization's management account) before the
+  first invoke — until it is submitted, every Claude call fails with
+  `Model use case details have not been submitted for this account` while
+  embeddings work fine, so the brain looks half-broken. Submit it either from
+  the Bedrock console model catalog (open any Anthropic model → use case
+  details) or via the CLI (`aws bedrock put-use-case-for-model-access`), then
+  verify with:
+
+  ```bash
+  aws bedrock get-foundation-model-availability \
+    --model-id anthropic.claude-haiku-5-5 \
+    --query agreementAvailability.status   # expect "AVAILABLE"
+  ```
+
+  The models the brain uses: **Amazon Titan Text Embeddings V2** (indexing —
+  no form needed), **Claude Haiku 5.5** (utility tier), **Claude Sonnet 5.5**
+  (only if you turn on any paid slice). See the AWS docs on
   [model access](https://docs.aws.amazon.com/bedrock/latest/userguide/model-access.html)
-  if your account restricts it.
-- **Terraform ≥ 1.6**.
-- **A domain** you control, and for the ingress you pick:
-  - *Cloudflare only:* a **Cloudflare account** (free tier is fine) with the
-    domain's DNS on Cloudflare.
-  - *Caddy only:* the domain's public hosted zone in **Route53** in the same
-    account (with the default `caddy_manage_dns = true`), or a DNS record you
-    point at the instance's Elastic IP yourself.
+  for the current procedure.
+- **Terraform ≥ 1.11**.
+- **A domain** you control, plus a **Cloudflare account** (free tier is fine) —
+  the public MCP ingress runs over a Cloudflare Tunnel.
 
   > **Running behind a different reverse proxy (Caddy, nginx, an ALB)?**
   > Public-request detection keys on the `Cf-Connecting-Ip` header the
@@ -81,16 +85,27 @@ profile, project name (default `memrain`; it drives AWS resource names and the
 host path `/opt/<project>`), **domain**, subdomain (default `brain`), GitHub
 owner/repo, secrets prefix (default `memrain`), the tfstate bucket + region +
 key (default `<project>/terraform.tfstate`), optional alarm email / SSH CIDR,
-and whether to clone over an SSH deploy key (default `false`, for a public
-repo). It then writes three **gitignored** files atomically:
+whether to clone over an SSH deploy key (default `false`, for a public repo),
+and a **feature tier** (default **Max quality** — the full paid Sonnet brain;
+the installer opts you into the recommended tier). It then writes three
+**gitignored** files atomically:
 
 - `.env` — runtime config for compose + scripts (`PUBLIC_HOST` becomes
-  `<subdomain>.<domain>`, `MEMRAIN_PUBLIC_WRITE=0`). This `.env` stays on your
-  machine: the host's `/opt/<project>/.env` is rendered by bootstrap from the
-  terraform env contract, so a setting you want on the deployed brain goes into
-  the host's `.env`, followed by `sudo bash deploy/deploy.sh` there (step 10;
-  on a brain with no pages yet add `DEPLOY_ALLOW_EMPTY=1`). See
-  [CONFIGURATION.md](CONFIGURATION.md).
+  `<subdomain>.<domain>`, `MEMRAIN_PUBLIC_WRITE=0`, plus the chosen tier's
+  feature flags). The tier default is **Max**; pick `balanced` or `free` at the
+  prompt, or set `MEMRAIN_INIT_TIER=free|balanced|max` for the non-interactive
+  path. These flags only take effect once you import them into the running
+  brain — a bare `git clone` (whose runtime code defaults stay OFF) never bills. See
+  [CONFIGURATION.md](CONFIGURATION.md#quality--cost-tiers-pick-one).
+  This `.env` stays on your machine: the host's `/opt/<project>/.env` is
+  rendered by bootstrap without any tier flags, so the deployed brain runs
+  with the code defaults until you import them. The tier flags are database
+  settings, except `MEMRAIN_TENANT_FAIL_CLOSED`, which goes in the host's
+  `.env` (then `sudo bash deploy/deploy.sh`). Once the stack is up (step 10),
+  copy the rest of the tier block into a file on the host, e.g. `/root/tier.env`, and run
+  `sudo docker exec --env-file /root/tier.env deploy-memrain-1 bun run src/cli.ts config import-env --apply`,
+  then restart Memrain (`sudo docker restart deploy-memrain-1`). From then on
+  the admin Settings page changes them.
 - `terraform/terraform.tfvars` — terraform inputs.
 - `terraform/backend.hcl` — the S3 partial-backend config.
 
@@ -101,8 +116,8 @@ Before `plan`, check two things init.sh does not write into
   `eu-west-1b`) and `multi_az_subnet_cidrs` (default `eu-west-1a` /
   `eu-west-1c`) keep their defaults, so for any other region set both in
   `terraform.tfvars` to AZs of that region, or `apply` fails on the subnets.
-  The region must offer Titan Text Embeddings V2; the IAM policy allows it
-  in `aws_region` only.
+  Pick an EU region: the IAM policy and the default Claude model ids use the
+  `eu.*` cross-region inference profiles.
 - **SSH.** Setting the SSH CIDR only opens port 22; no key pair exists unless
   you also set `ssh_public_key` in `terraform.tfvars` by hand. Without it, use
   SSM.
@@ -143,6 +158,7 @@ From an operator host with AWS CLI, the selected profile and region:
 
 ```bash
 memrain backup status --rds-instance <db-id> --efs-id <fs-id>
+memrain backup status --copy-report /private/restore-check.json
 ```
 
 The first command reads RDS retention, the latest available automated snapshot
@@ -154,6 +170,13 @@ Missing read permissions are reported; this command never changes IAM or backup
 settings. A policy being enabled does not prove a completed recovery point.
 Snapshot results are capped at 1,000 and flag truncation. Exit zero means the
 requested inspection succeeded, not that its retention or age meets your policy.
+
+`--copy-report` reads the JSON stdout saved from `memrain migrate-engine`
+(copy or `--verify-only`), including its completion time and per-table counts
+and hashes. A dry-run report cannot pass. Older receipts without a completion
+time report it as unknown; the file's modification time is shown separately.
+Only the listed tables were checked. This is supplied evidence, not a new
+restore test or proof that the receipt belongs to this database.
 
 ```bash
 memrain export --dir /private/page-export --source <source-id>
@@ -174,12 +197,13 @@ created slugs, and leaves those creates intact. Review before retrying.
 Symlinks are refused; limits are 1 MiB per file, 100 MiB and 10,000
 pages per import. Ordinary write validation and credential redaction still apply.
 
-Import does not embed. Search mirrors and vectors are filled by the hourly
-housekeeping pass; for a controlled restore, turn housekeeping off
-(`MEMRAIN_CYCLE=0`) until the imported pages are reviewed, since resuming it
-rebuilds mirrors and embeds the new chunks. Markdown export covers page title,
-type and body, not versions, links, tags, grants or the rest of the database.
-A full restore uses RDS PITR or snapshots, followed by a restore drill.
+Import does not invoke fact extraction or paid indexing. Search mirrors are
+deferred to reconciliation. For a controlled restore, keep the daemon's
+maintenance/extraction loop paused until the imported pages are reviewed;
+resuming it can run normal backfills and embedding work. Markdown export covers
+page title, type and body, not facts, versions, grants or the rest of the database.
+A full restore uses RDS PITR/snapshots or the verified `migrate-engine` command
+(the internal `engine-copy` implementation), followed by a restore drill.
 Installing the import command does not perform a restore: keep a separate
 receipt for the actual source, target, created pages and verification.
 
@@ -288,21 +312,21 @@ Terraform creates most secrets fully populated:
 - `<prefix>/memrain-public-bearer` — **auto-generated** 48-char token.
 - `<prefix>/memrain-internal-token` — **auto-generated** 48-char token.
 
-*Cloudflare only:* exactly one secret is created as an **empty placeholder**
-you must fill by hand:
+In the default install exactly one secret is created as an **empty
+placeholder** you must fill by hand:
 
 - `<prefix>/cloudflared-tunnel-token` — empty until you create the tunnel
   (step 5). The host has already booted by then, so step 5 ends with a secrets
   refetch on the host. Until that runs, the `cloudflared` container loops
   forever trying to authenticate and the public ingress never comes up.
 
-*Caddy only:* terraform creates no tunnel-token secret, so there is nothing to
-fill here (except the deploy key below, if you use one).
-
 With `use_ssh_deploy_key = true` terraform creates a second empty placeholder,
 `<prefix>/github-deploy-key`. First boot needs it to clone the repo, and that
 boot runs during `apply`: fill it with `put-secret-value` as soon as `apply`
-has created it, or re-run bootstrap afterwards (step 6).
+has created it, or re-run bootstrap afterwards (step 6). With
+`deploy_key_store = "ssm"` it is an SSM SecureString parameter
+`/<prefix>/github-deploy-key` instead, filled with `aws ssm put-parameter
+--overwrite` ([deploy/secrets/README.md](../deploy/secrets/README.md)).
 
 Read the auto-generated bearer (you'll need it for the MCP client in step 8):
 
@@ -316,9 +340,6 @@ aws secretsmanager get-secret-value \
 ---
 
 ## 5. Create the Cloudflare Tunnel
-
-*Cloudflare only.* With `ingress_mode = "caddy"`, skip to
-[Alternative: Caddy ingress](#alternative-caddy-ingress-no-cloudflare).
 
 1. In the Cloudflare **Zero Trust** dashboard → **Networks → Tunnels**, create a
    tunnel (connector type: *Cloudflared*).
@@ -377,12 +398,11 @@ step entirely. Then:
 
 In this mode terraform creates no cloudflared tunnel-token secret at all
 (`aws_secretsmanager_secret.cloudflared_tunnel_token` is `count`-gated on
-`ingress_mode`). An existing install that still holds the placeholder in
-state fails at plan when it switches to caddy, because the secret is
-`prevent_destroy`: drop it from state first with
-`terraform state rm 'aws_secretsmanager_secret.cloudflared_tunnel_token[0]'`
-(the secret itself stays in AWS), then delete it by hand only if nothing
-reads it.
+`ingress_mode`). Upgrading an existing caddy install that already has the
+empty placeholder will plan a destroy of it — expected. If that secret was
+previously deleted by hand it sits in scheduled-deletion limbo and AWS
+rejects the destroy; run `aws secretsmanager restore-secret --secret-id
+<prefix>/cloudflared-tunnel-token` first, then apply.
 
 ### Admin surface and OAuth consent
 
@@ -397,22 +417,29 @@ aws secretsmanager create-secret \
   --profile <your-profile> --region <your-region>
 ```
 
-Bootstrap reads it and writes both `MEMRAIN_ADMIN_BOOTSTRAP` and
-`MEMRAIN_OAUTH_REQUIRE_LOGIN=1` into `.env`, which gates `/authorize` on an
-operator being signed in. Bootstrap only reads it on a run, so a secret created
+Bootstrap reads it and writes `MEMRAIN_ADMIN_BOOTSTRAP` into `.env`; with owner
+approval on (`MEMRAIN_OAUTH_REQUIRE_LOGIN`, a database setting, on by default),
+`/authorize` waits for a signed-in operator. Bootstrap only reads it on a run, so a secret created
 after first boot has no effect until you re-run bootstrap (step 6) and then
 `sudo bash deploy/deploy.sh` from `/opt/<project>` (on a brain with no pages
 yet: `sudo DEPLOY_ALLOW_EMPTY=1 bash deploy/deploy.sh`, see step 10). Leave the secret empty and
 the server mints a fresh token every restart. Owner approval stays on either
 way (it is the default); only `MEMRAIN_OAUTH_REQUIRE_LOGIN=0` makes `/authorize`
 auto-approve — on a caddy install that consent screen is directly on the
-public internet. Keep it on: the brain serves one person, and that person
-approves each new client while signed in to the panel.
+public internet.
+
+**Signing in from a browser without an operator session.** The bootstrap
+token and the panel owner's passkeys are the only admin credentials, so with
+the flag on, a connector flow finishes only in a browser that holds an operator
+session. Where that does not fit, use an enrollment-mode client: the one-time
+code is the resource-owner authentication, the gate is not consulted for it,
+and the sign-in is pinned to its own source. See "Enrollment-mode connectors"
+in [CONFIGURATION.md](./CONFIGURATION.md#enrollment-mode-connectors).
 
 ### Passkey sign-in for the panel owner
 
-The owner signs in to the panel with a passkey: Touch ID, Face ID, Windows
-Hello or a hardware key. No
+The person who runs the panel signs in with a passkey: Touch ID, Face ID,
+Windows Hello or a hardware key. No
 password and no email are involved, and the bootstrap token stays the
 operator's emergency way in.
 
@@ -445,12 +472,12 @@ device; keep them offline.
 
 A passkey created from a recovery code, or from a setup link while another
 passkey already exists, starts in a 24-hour cooldown: it can use the panel but cannot
-mint API keys, register or change OAuth clients, approve OAuth sign-ins,
+mint API keys, register or change OAuth clients, approve connector requests,
 rename or revoke passkeys, replace recovery codes, mint links or sign everyone out.
 That limits what a stolen link or code can do before the owner notices the
 "new passkey" warning, which only an older passkey or the operator can dismiss.
-The owner's first passkey created from a setup link has no cooldown, so the
-owner can connect agents right away. That also holds after every passkey has
+The owner's first passkey created from a setup link has no cooldown, so a new
+client can connect agents right away. That also holds after every passkey has
 been revoked: whoever opens the next live setup link becomes the owner with no
 cooldown, so mint links only when you mean to hand them over. If a link or code may have leaked: sign in with the
 bootstrap token, revoke the unknown passkey on the Security page, mint a new
@@ -470,16 +497,17 @@ bootstrap token.
 
 ### Scheduled units
 
-`deploy/systemd/` ships the daily bearer rotation. Bootstrap does **not**
-install it; do it deliberately:
+`deploy/systemd/` ships the nightly retrieval-quality probe and the daily
+bearer rotation. Bootstrap does **not** install them; do it deliberately:
 
 ```bash
 cd /opt/memrain
 sudo install -m 644 deploy/systemd/*.{service,timer} /etc/systemd/system/
 sudo systemctl daemon-reload
+sudo systemctl enable --now memrain-eval-probe.timer
 ```
 
-It reads `AWS_REGION` from `/opt/memrain/.env`. The units hardcode
+Both read `AWS_REGION` from `/opt/memrain/.env`. The units hardcode
 `/opt/memrain` and the `deploy-memrain-1` container, so they assume
 `project_name = "memrain"`; edit the paths first for any other name. Enable
 `memrain-rotate-bearer.timer` only once you know what consumes the public
@@ -503,10 +531,9 @@ refreshed). On that boot it:
   `deploy/.secrets/`,
 - `docker compose … up -d --build`.
 
-Memrain runs its DB migrations at container start — no manual migrate step.
-*Cloudflare only:* the tunnel token is filled after this boot, so the ingress
-comes up only after the refetch at the end of step 5. *Caddy only:* the
-ingress comes up on this boot, once Let's Encrypt issues the certificate.
+Memrain runs its DB migrations at container start — no manual migrate step. The
+tunnel token is filled after this boot, so the ingress comes up only after the
+refetch at the end of step 5.
 
 Connect to the host with SSM (no SSH needed; `terraform output -raw
 ssm_command` prints this with the instance id filled in):
@@ -525,7 +552,9 @@ aws s3 cp s3://<scripts-bucket>/scripts/bootstrap.sh /tmp/b.sh && sudo bash /tmp
 ```
 
 A re-run rewrites `/opt/<project>/.env` from scratch, so any line you added to
-it by hand is lost and has to be added again.
+it by hand (`MEMRAIN_TENANT_FAIL_CLOSED` among them) is lost and has to be
+added again. The other feature flags and the tier live in the database and
+survive it.
 
 ---
 
@@ -542,23 +571,65 @@ list-clients` and `memrain auth list`, and revoke anything you no longer want.
 ## 7. Index your first content
 
 The container mounts your content read-only at `/memory`
-(`MEMRAIN_VAULT_PATHS`). Content written through MCP (`page_put`,
-`page_append`, …) is indexed immediately. Markdown *files* dropped into the EFS
+(`MEMRAIN_VAULT_PATHS`) and the code checkout at `/repo-source`
+(`MEMRAIN_CODE_PATHS`). Content written through MCP (`page_put`, `add_fact`, …)
+is indexed immediately. Markdown *files* dropped into the EFS
 `workspace/memory` tree are indexed with one directory-level command (there is
 no `memrain` alias inside the container — go through the CLI entry point):
 
 ```bash
-sudo docker exec deploy-memrain-1 bun run src/cli.ts reindex --vault /memory
+sudo docker exec deploy-memrain-1 bun run src/cli.ts reindex --source vault --vault /memory
 ```
 
 It is incremental (unchanged files are skipped); add `--all` to force a full
-pass and `--reconcile-deletes` to retire pages whose files were removed.
+pass and `--reconcile-deletes` to drop pages whose files were removed. Code
+roots (`MEMRAIN_CODE_PATHS`) are swept at serve boot; `reindex --source code`
+re-sweeps them after a `git pull`.
 
-The hourly housekeeping pass inside `memrain serve` maintains what is already
-stored (embeds chunks that have no vector, rebuilds missing search mirrors,
-purges expired soft-deletes); it does **not** ingest new files on its own. If
-search misses content you expect, check the embed backlog on the host:
-`sudo docker exec deploy-memrain-1 bun run src/cli.ts embed --dry-run`.
+For a bounded chunker upgrade, use
+[`reindex --rechunk-stale`](../deploy/memrain/docs/OPERATIONS.md#bounded-chunker-upgrade).
+It previews by default and requires a reviewed hash to apply; it does not
+combine an incremental sweep or deletion reconciliation with the upgrade.
+Unchanged Markdown version-2 mirrors stay out of automatic rechunking even
+though new writes use version 3.
+
+To rebuild the code graph (definitions, references, callers, callees) in
+place, force a full code pass:
+
+```bash
+sudo docker exec deploy-memrain-1 bun run src/cli.ts reindex --source code --all
+```
+
+A chunk whose text is unchanged keeps its vector, so a forced pass pays only
+for new or changed code, under `MEMRAIN_CODE_EMBED_MAX_USD` (default $0: code
+is indexed without vectors unless you set it). Run it once after upgrading
+past the release that stopped the entity re-extract from deleting code symbol
+mentions, or whenever an empty `code_def` reports readiness `no_symbols` while
+code documents exist.
+
+Code chunks indexed with embedding off, or past that cap, have no vector
+until you fill them. Price it first, then run it under an explicit cap:
+
+```bash
+sudo docker exec deploy-memrain-1 bun run src/cli.ts embed --code
+sudo docker exec deploy-memrain-1 bun run src/cli.ts embed --code --apply --max-usd 0.50
+```
+
+The dry run prints the count, `estimatedUsd` and `costUpperBoundUsd`; a cap at
+the upper bound finishes in one run. A smaller cap stops cleanly
+(`capReached: true`) and the same command continues from what is left. It also
+prints `vectorIndex`: the HNSW index now and after the run (`indexMb`,
+`projectedMb`) next to `sharedBuffersMb`. On a small instance every vector
+search reads an index that does not fit `shared_buffers` from disk, so
+`--apply` refuses a run with `fits: false` before any call; size it down with
+`--limit`.
+`bun run src/cli.ts eval code` before and after shows how many code chunks
+carry a vector and what that did to hit@5.
+
+The 6-hour maintenance cycle maintains the existing corpus (re-embeds stale
+documents, housekeeping) — it does **not** ingest new files on its own in
+the DB-canonical design. If search misses content you expect, check the
+embed backlog on the host: `sudo docker exec deploy-memrain-1 bun run src/cli.ts embed --dry-run`.
 
 ---
 
@@ -587,14 +658,15 @@ claude mcp add --transport http memrain https://<subdomain>.example.com/mcp \
   --header "Authorization: Bearer <token-from-step-4>"
 ```
 
-Restart Claude Code. With the static public bearer, seven read tools appear
-under `memrain.*`: `search`, `backlinks`, `page_get`, `page_list`,
-`page_versions`, `get_brain_identity` and `whoami`. The constructive write
-tools (`page_put`, `page_append`, `page_edit`, `index`, `link`, `add_tag`)
-appear only with `MEMRAIN_PUBLIC_WRITE=1`. The bearer is always denied the
-rest: `search_exact`, `get_chunks`, `get_links`, `get_tags`, `resolve_slugs`,
-the destructive page and link tools, `sources_*`, `stats` and `run_doctor`
-(`FORBIDDEN_MCP_TOOLS_FROM_PUBLIC` in `http/public_guard.ts`). Use a personal
+Restart Claude Code. The read tools appear under `memrain.*` (`search`,
+`backlinks`, `page_{get,list,versions}`, `graph_{neighbors,query}`,
+`traverse_graph`, `entity_{facts,timeline,recall}`, `source_health`,
+`whoami`). Write tools are filtered from the public surface unless
+`MEMRAIN_PUBLIC_WRITE=1`. The static public bearer is also denied `query`,
+`think`, every `code_*` tool, `volunteer_context`, the `find_*` analytics, the
+takes/calibration tools, `recall`, `get_chunks`, `get_tags`,
+`relational_recall`, `stats`, the `jobs_*` tools and more
+(`FORBIDDEN_MCP_TOOLS_FROM_PUBLIC` in `http/public_guard.ts`); use a personal
 access token (`memrain auth create <name>`) or an OAuth client for those. The
 bearer is static unless you install the optional `memrain-rotate-bearer` timer
 (section 5).
@@ -645,7 +717,10 @@ ingress down. On a fresh install that has indexed nothing yet, run
 `sudo DEPLOY_ALLOW_EMPTY=1 bash deploy/deploy.sh`. The other knobs, all shell
 env: `DEPLOY_MIN_PAGES` (page floor), `DEPLOY_ALLOW_PGLITE=1` (accept a PGLite
 database), `DEPLOY_ALLOW_INGRESS_IN_MAINTENANCE=1` (rehearsal only) and
-`DEPLOY_STATUS_TIMEOUT` (seconds per status read, default 60).
+`DEPLOY_STATUS_TIMEOUT` (seconds per status read, default 60). After a healthy
+deploy the script removes Docker build cache older than a day and untagged
+images, so repeated builds do not fill the root disk; `DEPLOY_SKIP_PRUNE=1`
+keeps them.
 
 The container's memory cap is `MEMRAIN_MEM_LIMIT` in the host `.env` (compose
 `mem_limit`, default `3000m`); compose reads it, the app does not. Size it to
@@ -669,7 +744,7 @@ documents, a `client_credentials` mint (with `--client-file` holding
 `{client_id, client_secret}`; a token file skips it), MCP `initialize` (its
 `serverInfo.version` must equal the `/health` stamp, which catches a stale
 container still answering), `tools/list`, `whoami`, and the caller's scope
-(`--expect-source ID` for a client scoped to one source; `--expect-operator` for the
+(`--expect-source ID` for a tenant client; `--expect-operator` for the
 operator's PAT, which passes only when `whoami` reports `is_public: false` and
 a read scope that covers the `default` source — the static public bearer
 fails it). Redirects are never followed: any 3xx fails the check and names
@@ -685,8 +760,86 @@ Rebuild only the service(s) that changed. Infrastructure changes go through
 `terraform plan` / `apply` against the S3 state — never mutate a
 terraform-managed resource with ad-hoc CLI/console calls.
 
-To change a setting (daily budget, retrieval tuning, safety checks), see
-[CONFIGURATION.md](./CONFIGURATION.md) — remember a flag
-must be in **both** `.env` and the compose `environment:` allowlist to take
-effect. A bootstrap re-run rewrites the host's `.env` and drops hand-added
-flags; keep a copy of them and add them back after every re-run.
+To enable optional features (synthesis, paid Sonnet slices, tenancy flags,
+retrieval tuning), see [CONFIGURATION.md](./CONFIGURATION.md). They are
+database settings: change them on the admin Settings page or with
+`memrain config set` in the container, and they survive a bootstrap re-run.
+
+### Switching a running host to the SSM deploy key
+
+For a host that HTTPS-clones today and must pull a private repo from now on.
+The steps set up the key by hand instead of re-running bootstrap, which would
+also rewrite `.env` and restart the stack.
+
+1. Terraform (Terraform ≥ 1.11 for the write-only `value_wo`; the repo pins
+   1.14.3 in `.terraform-version`). Set `use_ssh_deploy_key = true` and
+   `deploy_key_store = "ssm"` in `terraform.tfvars`, then `terraform plan`.
+   Expect one parameter to be created and three in-place changes: the instance
+   policy (`DeployKeyParameterRead`), the security group (SSH egress) and the
+   bootstrap script object. Apply only after that plan is reviewed. Once a
+   state has been written by a newer Terraform, never run an older one against
+   it.
+
+2. On your own machine: make the key, register it on the private repo as a
+   read-only deploy key, and store it. Delete the local copy afterwards.
+
+   ```bash
+   ssh-keygen -t ed25519 -N '' -C memrain-host -f ./deploy_key
+   gh repo deploy-key add ./deploy_key.pub --repo <owner>/<private-repo> --title memrain-host
+   aws ssm put-parameter --name /<prefix>/github-deploy-key --type SecureString \
+     --overwrite --value file://deploy_key --region <region>
+   rm -f ./deploy_key ./deploy_key.pub
+   ```
+
+   `gh repo deploy-key add` creates a read-only key unless given
+   `--allow-write`.
+
+3. On the host, in an SSM session, as root (`sudo -i`). Replace
+   `<owner>/<private-repo>` first; the script stops at the first error, and
+   before it touches git when the parameter does not hold a private key. The
+   three host-key lines are `deploy/ssh/github_known_hosts`.
+
+   ```bash
+   bash -s <<'SWITCH'
+   set -euo pipefail
+   umask 077
+   set_env() {  # replace the line, or add it when absent
+     if grep -q "^$1=" /etc/stack-env; then
+       sed "s|^$1=.*|$1=$2|" /etc/stack-env > /etc/stack-env.new
+       cat /etc/stack-env.new > /etc/stack-env && rm -f /etc/stack-env.new
+     else echo "$1=$2" >> /etc/stack-env; fi
+   }
+   set_env STACK_USE_SSH_DEPLOY_KEY true
+   set_env STACK_DEPLOY_KEY_STORE ssm
+   set_env STACK_REPO_URL git@github.com:<owner>/<private-repo>.git
+   . /etc/stack-env
+   KEY="/root/.ssh/${STACK_PROJECT}_deploy_key"
+   KNOWN="/root/.ssh/github_known_hosts"
+   install -d -m 700 /root/.ssh
+   (umask 077 && aws ssm get-parameter --name "/${STACK_SECRETS_PREFIX}/github-deploy-key" \
+     --with-decryption --query Parameter.Value --output text \
+     --region "$STACK_AWS_REGION" > "${KEY}.new")
+   if ! grep -q 'PRIVATE KEY-----' "${KEY}.new"; then
+     rm -f "${KEY}.new"
+     echo "the parameter does not hold a private key (still the placeholder?): redo step 2" >&2
+     exit 1
+   fi
+   mv -f "${KEY}.new" "$KEY"
+   cat > "$KNOWN" <<'KNOWN_HOSTS'
+   github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl
+   github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=
+   github.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk=
+   KNOWN_HOSTS
+   chmod 644 "$KNOWN"
+   git -C "/opt/${STACK_PROJECT}" config core.sshCommand \
+     "ssh -i '${KEY}' -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='${KNOWN}'"
+   git -C "/opt/${STACK_PROJECT}" remote set-url origin "$STACK_REPO_URL"
+   git -C "/opt/${STACK_PROJECT}" fetch origin
+   SWITCH
+   ```
+
+   The `/etc/stack-env` lines make a later bootstrap re-run fetch the key and
+   pin the host keys the same way.
+
+4. Deploy as above: `git pull --ff-only` (the private branch must contain the
+   commit the host runs), then `bash deploy/deploy.sh`, and verify.

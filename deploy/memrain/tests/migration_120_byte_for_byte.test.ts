@@ -8,9 +8,11 @@
  * PGLite, and on Postgres with psql when MEMRAIN_TEST_POSTGRES_URL is set.
  */
 import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import { runMigrationsSwitched } from "./helpers/collections.ts";
 import { discoverMigrations, revertMigration, runMigrations } from "../src/core/migrate.ts";
 import { Storage } from "../src/core/storage.ts";
 import { OAuthProvider } from "../src/core/oauth-provider.ts";
+import type { loadConfig } from "../src/core/config.ts";
 import { MAINTENANCE_ENV, resolveQuiescence } from "../src/core/quiescence.ts";
 import { bootTokenSweep, startBackgroundWork, type BackgroundDeps } from "../src/commands/serve.ts";
 import { setSpendLedgerEngine } from "../src/core/budget.ts";
@@ -54,7 +56,7 @@ for (const { name, open } of ENGINES) {
     it("a boot in maintenance between up and down writes nothing", async () => {
       // Every shipped migration, 120 and the later ones (each with its own
       // down, reverted below before 120's), so the boot has none left to apply.
-      await runMigrations(db.engine);
+      await runMigrationsSwitched(db.engine);
       const up = await db.manifest();
 
       const storage = new Storage(db.engine);
@@ -64,19 +66,28 @@ for (const { name, open } of ENGINES) {
       const sweep = mock(() => provider.sweepExpiredTokens());
       await bootTokenSweep({ sweepExpiredTokens: sweep }, q);
       const deps = {
-        startHousekeeping: mock(() => ({ stop: async () => {} })),
+        registerSource: mock(async () => {}),
+        sweepCodeRoots: mock(async () => ({ scanned: 0, reindexed: 0, skipped: 0, parseErrors: 0, errors: [], perRoot: [] })),
+        startCycleLoop: mock(() => ({ stop: async () => {} })),
+        startWorker: mock(() => {}),
+        workerIntervalMs: 20,
       };
       const log = console.log;
       console.log = () => {};
       try {
-        const housekeeping = startBackgroundWork(storage, q, undefined, deps as unknown as BackgroundDeps);
+        const { worker } = startBackgroundWork(
+          storage,
+          {} as ReturnType<typeof loadConfig>,
+          q,
+          deps as unknown as BackgroundDeps,
+        );
         await new Promise((res) => setTimeout(res, 50));
-        expect(housekeeping).toBeNull();
+        await worker.stop();
       } finally {
         console.log = log;
       }
       expect(sweep).not.toHaveBeenCalled();
-      for (const fn of [deps.startHousekeeping]) {
+      for (const fn of [deps.registerSource, deps.sweepCodeRoots, deps.startCycleLoop, deps.startWorker]) {
         expect(fn).not.toHaveBeenCalled();
       }
       expect(await db.manifest()).toBe(up);

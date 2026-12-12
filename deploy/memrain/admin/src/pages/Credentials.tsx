@@ -1,7 +1,11 @@
 import { useState, useEffect } from "react";
 import { api } from "../api";
 import { withReauth } from "../lib/passkey-ceremony.ts";
+import { ClientMembers } from "./ClientMembers";
 import { ClientGrantEditor } from "../components/ClientGrant.tsx";
+import { Dialog } from "../components/Dialog.tsx";
+import { InfoTip } from "../components/InfoTip.tsx";
+import { CredentialReads } from "../components/CollectionChange.tsx";
 import { copyText } from "../lib/clipboard.ts";
 
 // Credentials section of the Agents page: the unified view over OAuth
@@ -30,12 +34,25 @@ interface CredentialRow {
   status: string;
   created_at: string;
   usage: CredentialUsage;
+  // Set on api_key rows only: a token's grant, which is read-only here.
+  member_id?: string | null;
+  profile?: string | null;
+  tool_surface?: string;
+  min_trust?: string | null;
+  budget_usd_per_day?: number | null;
+  takes_holders?: string[] | null;
+  also_readable?: string[] | null;
+  takes_holders_effective?: string[] | null;
+  effective_error?: string | null;
 }
 
 export function CredentialsSection({ setError }: { setError: (s: string) => void }) {
   const [rows, setRows] = useState<CredentialRow[]>([]);
   const [modal, setModal] = useState<null | "api-key" | "client">(null);
+  const [members, setMembers] = useState<CredentialRow | null>(null);
   const [grantFor, setGrantFor] = useState<CredentialRow | null>(null);
+  const [tokenGrant, setTokenGrant] = useState<CredentialRow | null>(null);
+  const [managing, setManaging] = useState<string | null>(null);
 
   const load = () =>
     api.agents()
@@ -45,8 +62,8 @@ export function CredentialsSection({ setError }: { setError: (s: string) => void
   useEffect(() => { load(); }, []);
 
   const revoke = async (row: CredentialRow) => {
-    const what = row.auth_type === "oauth" ? "OAuth client (and all its live tokens)" : "API key";
-    if (!confirm(`Revoke ${what} "${row.name}"?`)) return;
+    const what = row.auth_type === "oauth" ? `app "${row.name}" and sign every session out of it` : `API key "${row.name}"`;
+    if (!confirm(`Revoke ${what}? It stops working at once.`)) return;
     try {
       if (row.auth_type === "oauth") await api.revokeClient(row.id);
       else await api.revokeApiKey(row.name);
@@ -90,65 +107,81 @@ export function CredentialsSection({ setError }: { setError: (s: string) => void
 
   return (
     <>
-      <h2 className="page-title" style={{ fontSize: 18, marginTop: 28 }}>Credentials</h2>
+      <h2 className="page-title" style={{ fontSize: 18, marginTop: 28 }}>
+        Credentials{" "}
+        <InfoTip label="Credentials">
+          Each row is one way into your brain: an app that signs in (OAuth client, such as ChatGPT or Claude) or a key you created
+          (API key). Click Permissions to choose what it can see, under “What this chat can see”. Revoke cuts it off at once.
+        </InfoTip>
+      </h2>
       <div className="filter-bar">
-        <button className="btn btn-primary" onClick={() => setModal("client")}>Register OAuth client</button>
-        <button className="btn btn-secondary" onClick={() => setModal("api-key")}>Mint API key</button>
+        <button className="btn btn-primary" onClick={() => setModal("client")}>Add an app</button>
+        <button className="btn btn-secondary" onClick={() => setModal("api-key")}>Create a key</button>
       </div>
 
       {rows.length === 0 ? (
-        <div className="feed-empty">No credentials yet. Register an OAuth client or mint an API key.</div>
+        <div className="feed-empty">No apps or keys yet. Apps like ChatGPT and Claude appear here once they connect; or create a key.</div>
       ) : (
-        <table>
-          <thead>
-            <tr>
-              <th>Name</th><th>Type</th><th>Status</th><th>Scope</th><th>TTL</th>
-              <th>Today</th><th>Total</th><th>Last used</th><th></th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((r) => (
-              <tr key={`${r.auth_type}:${r.id}`}>
-                <td className="mono" title={r.id}>{r.name}</td>
-                <td><span className={r.auth_type === "oauth" ? "badge badge-write" : "badge badge-read"}>{r.auth_type}</span></td>
-                <td>{r.status}</td>
-                <td className="mono">{r.scope ?? (r.auth_type === "api_key" ? "read write" : "")}</td>
-                <td>{r.auth_type === "oauth" ? (r.token_ttl != null ? `${r.token_ttl}s` : "default") : "—"}</td>
-                <td>{r.usage.requests_today}</td>
-                <td>{r.usage.total_requests}</td>
-                <td>{r.usage.last_used_at ? r.usage.last_used_at.slice(0, 19) : "never"}</td>
-                <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
-                  {r.auth_type === "oauth" && r.status === "active" && (
-                    <>
-                      <button
-                        className="btn btn-secondary"
-                        style={{ fontSize: 12, marginRight: 6 }}
-                        title={`source: ${r.source_id ?? "default"} · read: ${(r.federated_read ?? []).join(", ") || "—"}`}
-                        onClick={() => setGrantFor(r)}
-                      >
-                        Permissions
-                      </button>
-                      <button className="btn btn-secondary" style={{ fontSize: 12, marginRight: 6 }} onClick={() => setTtl(r)}>TTL</button>
-                      {(r.grant_types ?? []).includes("authorization_code") && (
-                        <button
-                          className="btn btn-secondary"
-                          style={{ fontSize: 12, marginRight: 6 }}
-                          title={(r.redirect_uris ?? []).join("\n") || "no redirect URIs"}
-                          onClick={() => setRedirects(r)}
-                        >
-                          Redirects
-                        </button>
+        <div className="table-wrap">
+          <table className="stack-table">
+            <thead>
+              <tr><th>Name</th><th>Type</th><th>It may</th><th>Requests today</th><th>Last used</th><th><span className="sr-only">Actions</span></th></tr>
+            </thead>
+            <tbody>
+              {rows.map((r) => {
+                const key = `${r.auth_type}:${r.id}`;
+                const active = r.status === "active";
+                // Only an active credential has actions; a revoked one closes its panel.
+                const open = managing === key && active;
+                const signIn = r.auth_type === "oauth" && (r.grant_types ?? []).includes("authorization_code");
+                return [
+                  <tr key={key}>
+                    <th scope="row">
+                      <span className="mono" title={r.id}>{r.name}</span>
+                      {!active && <span className="badge badge-off" style={{ marginLeft: 6 }}>{r.status}</span>}
+                    </th>
+                    <td data-label="Type">{r.auth_type === "oauth" ? "App sign-in" : "Key"}</td>
+                    <td data-label="It may">{r.scope ? r.scope.split(/[\s,]+/).filter(Boolean).join(", ") : "nothing"}</td>
+                    <td data-label="Requests today" className="num">{r.usage.requests_today}</td>
+                    <td data-label="Last used">{r.usage.last_used_at ? r.usage.last_used_at.slice(0, 16).replace("T", " ") : "never"}</td>
+                    <td className="row-actions">
+                      {active && (
+                        <button className="btn btn-secondary btn-sm" aria-label={`Permissions ${r.name}`}
+                          onClick={() => (r.auth_type === "oauth" ? setGrantFor(r) : setTokenGrant(r))}>Permissions</button>
                       )}
-                    </>
-                  )}
-                  {r.status === "active" && (
-                    <button className="btn btn-danger" style={{ fontSize: 12 }} onClick={() => revoke(r)}>Revoke</button>
-                  )}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+                      {active && (
+                        <button className="btn btn-secondary btn-sm" aria-expanded={open} aria-controls={open ? `cred-${key}` : undefined}
+                          aria-label={`Manage ${r.name}`} onClick={() => setManaging(open ? null : key)}>Manage</button>
+                      )}
+                    </td>
+                  </tr>,
+                  open && (
+                    <tr key={`${key}-manage`} className="group-edit-row">
+                      <td colSpan={6} id={`cred-${key}`}>
+                        <div className="member-manage">
+                          <span className="muted small">
+                            {r.usage.total_requests} requests in all
+                            {r.auth_type === "oauth" && <> · a sign-in lasts {r.token_ttl != null ? `${r.token_ttl} seconds` : "the default time"}</>}
+                          </span>
+                          <div className="page-actions">
+                            {r.auth_type === "oauth" && <button className="btn btn-secondary btn-sm" onClick={() => setTtl(r)}>Sign-in length</button>}
+                            {signIn && (
+                              <button className="btn btn-secondary btn-sm" title={(r.redirect_uris ?? []).join("\n") || "no redirect addresses"} onClick={() => setRedirects(r)}>
+                                Redirect addresses
+                              </button>
+                            )}
+                            {signIn && <button className="btn btn-secondary btn-sm" onClick={() => setMembers(r)}>Who signs in</button>}
+                            <button className="btn btn-danger btn-sm" onClick={() => revoke(r)}>Revoke</button>
+                          </div>
+                        </div>
+                      </td>
+                    </tr>
+                  ),
+                ];
+              })}
+            </tbody>
+          </table>
+        </div>
       )}
 
       {modal === "api-key" && <MintApiKeyModal onClose={() => setModal(null)} onDone={load} setError={setError} />}
@@ -156,7 +189,55 @@ export function CredentialsSection({ setError }: { setError: (s: string) => void
       {grantFor && (
         <ClientGrantEditor clientId={grantFor.id} onClose={() => setGrantFor(null)} onSaved={() => void load()} />
       )}
+      {tokenGrant && <TokenGrantView row={tokenGrant} onClose={() => setTokenGrant(null)} />}
+      {members && (
+        <ClientMembers
+          clientId={members.id}
+          clientName={members.name}
+          tenantMode={members.tenant_mode}
+          onClose={() => setMembers(null)}
+          setError={setError}
+        />
+      )}
     </>
+  );
+}
+
+function TokenGrantView({ row, onClose }: { row: CredentialRow; onClose: () => void }) {
+  const list = (xs: string[] | null | undefined) => (xs && xs.length > 0 ? xs.join(", ") : "none");
+  const refused = row.effective_error ? `not resolved: ${row.effective_error}` : null;
+  const fields: [string, string][] = [
+    ["Saves new notes into", row.source_id ?? "default"],
+    ["Sources it reads (granted)", list(row.federated_read)],
+    ["Also reads through its member and groups", refused ?? list(row.also_readable)],
+    ["Belongs to", row.member_id ?? "no one"],
+    ["It may", row.scope || "nothing"],
+    ["Preset", row.profile ?? "none"],
+    ["Tool set", row.tool_surface ?? "full"],
+    ["Lowest trust it reads", row.min_trust ?? "none"],
+    ["Daily budget (USD)", row.budget_usd_per_day == null ? "unlimited" : String(row.budget_usd_per_day)],
+    ["Whose takes it sees", refused ?? (row.takes_holders_effective ? list(row.takes_holders_effective) : "everyone's")],
+    ["Redirect addresses", "not used by keys"],
+  ];
+  return (
+    <Dialog title={`Permissions: ${row.name}`} onClose={onClose}>
+      <p style={{ fontSize: 12, marginTop: 0 }}>
+        What this key may do. Only whoever runs the server changes these (<code>memrain auth permissions</code>); what it
+        can see is chosen below.
+      </p>
+      <dl>
+        {fields.map(([label, value]) => (
+          <div key={label} style={{ marginBottom: 8 }}>
+            <dt style={{ fontSize: 12 }}>{label}</dt>
+            <dd className="mono" style={{ margin: 0 }}>{value}</dd>
+          </div>
+        ))}
+      </dl>
+      <CredentialReads kind="token" id={row.name} member={row.member_id ?? null} />
+      <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 12 }}>
+        <button className="btn btn-primary" onClick={onClose}>Close</button>
+      </div>
+    </Dialog>
   );
 }
 

@@ -7,7 +7,8 @@ data. Installing for the first time? You do not need this page: start with
 [docs/HOW-IT-WORKS.md](./docs/HOW-IT-WORKS.md) to see how Memrain works.
 Already on 0.1 or later? Skip to the section for your release, from
 [0.1.x to 0.2](#from-01x-to-02) through [0.21 to 0.22](#from-021-to-022). Moving a
-pre-Lite brain to Memrain Lite 0.26.0? Read [0.26.0](#0260).
+pre-Lite brain to Memrain Lite 0.26.0? Read [0.26.0](#0260). Moving a 0.26.x
+brain to 0.27.0? Read [0.26.x → 0.27.0](#026x--0270).
 
 Memrain was called memex before 0.1.0. This guide takes an install of a
 pre-rename release (tags `memex-v1.x`) to Memrain 0.1.x without losing data.
@@ -764,4 +765,106 @@ The schema is unchanged, so going back is a checkout of `v0.25.0` and
 `bash deploy/deploy.sh`, with no down migration. Put a plan of the 0.25
 Terraform back the same way if you applied the narrower policy, and re-enable
 the eval probe timer if you used it.
+
+## 0.26.x → 0.27.0
+
+0.27.0 brings every single-person feature back into Lite: facts, synthesis,
+the chronicle and timelines, `think`, the Ask chat and share links, the code
+index, connectors, open loops, the Telegram bot and morning digest,
+notifications, background workers with approvals, skills and evals. The MCP
+surface grows from 29 to 108 tools. Teams (members beyond the owner, groups,
+invites, the member portal, offboarding) and managed hosting are Memrain Pro
+and are not in this release.
+
+### What runs on its own after the upgrade
+
+Every feature that calls a Claude model is off until you switch it on. What
+does run by default:
+
+- **Migrations 197 to 223** apply on the first start (see below).
+- **The maintenance cycle** replaces the hourly housekeeping pass of 0.26. Its
+  default phases are deterministic; the only paid calls they make are Titan
+  embeddings for chunks, facts and gaps that have no vector, as in 0.26.
+  `MEMRAIN_CYCLE=0` still turns it off, and the off-switches listed under
+  0.26.0 still apply.
+- **The jobs worker**, which runs only jobs you or an agent queue.
+
+What stays off until you set it: connectors (`MEMRAIN_CONNECTORS_ENABLED`),
+the daemons (`MEMRAIN_DAEMONS`), the Ask chat (`MEMRAIN_CHAT`), the morning
+digest (`MEMRAIN_DIGEST`), fact extraction (`MEMRAIN_FACTS_EXTRACTION`),
+`think` (`MEMRAIN_THINK`), the synthesis phases, query expansion and model
+rerank (`MEMRAIN_SEARCH_MODE` stays `conservative`), and the automatic
+chronicle. The daemons, connectors and the chat also refuse every paid call
+until `MEMRAIN_DAILY_BUDGET_USD` is set, and each paid feature has its own
+budget on top. [docs/CONFIGURATION.md](./docs/CONFIGURATION.md) lists every
+switch with its default and cost.
+
+### How access moves to collections
+
+0.26 read through a source list on each credential. 0.27 reads through
+collections: each credential reads the collections it is granted. Migration
+221 removes the old lists, and it refuses a non-empty brain that still reads
+through them. Every 0.26 brain with pages or credentials does, so the migrator
+runs a switch first, inside 221's transaction:
+
+1. It records what each live credential read on 0.26.2: its source list, or
+   the whole brain when it named none, and no owner-only source unless it
+   reads as the owner.
+2. It writes collections that give each credential exactly those reads.
+3. It reads every credential again with the new code and compares. Any
+   difference rolls the whole transaction back.
+4. It revokes the credentials 0.26.2 already refused: those bound to a member
+   who is not the owner, and those carrying a trust floor (`min_trust`). They
+   did not work on 0.26.2, and 0.27 would accept them. The audit log names each
+   one.
+
+If it cannot prove equal reads, nothing is written, the database stays at
+migration 220, and the start fails with a list of the differences. To get past
+it: start v0.26.2 on the database again, revoke each credential the message
+lists (`memrain auth revoke <name>`, `memrain auth revoke-client <client_id>`,
+`memrain auth revoke-enrollment <id>`) or move what it reads, then start 0.27.0
+again.
+
+### A Pro database on Lite
+
+A database from Memrain Pro starts on Lite without migrations to apply.
+Existing members stay, and each member's personal sources stay closed to the
+others. Lite then refuses:
+
+- adding a member while any member that is not removed exists, and enabling a
+  member while another one is enabled (`lite_single_member`);
+- granting a collection to a group. Revoking an existing group grant still
+  works, and stored group grants are still read;
+- offboarding. `memrain doctor` warns about an offboarding still queued.
+  Finish offboarding in Pro before you move the database.
+
+### IAM
+
+The paid features call Claude Haiku, Sonnet and Opus on Bedrock. The instance
+role in `terraform/iam.tf` now allows those models next to Titan embeddings,
+still region- and model-scoped. Without the new policy, every paid feature
+fails with an access error; search and writes keep working.
+
+### Upgrade
+
+1. Back up the database (step 1 above applies).
+2. From your ops directory, run `terraform plan`. Expect an in-place update of
+   the instance role's inline policy (the Bedrock statement) and nothing
+   destroyed or replaced; then `terraform apply`.
+3. Check out the release and run `bash deploy/deploy.sh`. Watch the log for
+   the migration 221 switch; on a refusal, follow the steps above.
+4. Run `memrain doctor`.
+5. Install the systemd units again if you want the nightly eval probe
+   (`memrain-eval-probe.timer`); the 0.26 upgrade removed it.
+6. Update the plugin in each client.
+7. Switch on what you want, one feature at a time, after setting
+   `MEMRAIN_DAILY_BUDGET_USD`.
+
+`/health` still reports `"edition": "lite"`.
+
+### Going back to 0.26.x
+
+Restore the backup from step 1 and deploy `v0.26.2`. Down files exist for
+migrations 197 to 223, but they do not bring back the credentials the switch
+revoked.
 

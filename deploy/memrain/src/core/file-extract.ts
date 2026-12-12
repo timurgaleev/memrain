@@ -1,0 +1,394 @@
+/**
+ * Plain text out of the document files people keep: PDF, Word, Excel and
+ * PowerPoint (OOXML and the 97-2003 binary formats), Outlook messages (.msg),
+ * their OpenDocument twins, RTF, HTML, CSV and plain text. Pages, sheets and
+ * slides are headed `## Page <n>`, `## Sheet: <name>` and `## Slide <n>` so a
+ * reader (and the chunker) can tell where text sits.
+ *
+ * The format is sniffed from the bytes first (PDF, ZIP and compound-file
+ * magic, the ZIP's part names or the compound file's stream names, `{\rtf`)
+ * and from the file name only for text formats, so a misnamed file is read as
+ * what it is. Caps bound every run: input bytes, output characters, parts,
+ * rows per sheet, unpacked bytes per archive part and per archive, wall-clock
+ * time and memory. PDF, Office/ODF, Outlook and RTF files are parsed in a
+ * child process (file-extract/isolate.ts) that is killed at the deadline or
+ * the memory cap; text formats are read in this process. A
+ * file that cannot be read (encrypted, damaged, too large, unsupported, no
+ * text layer) comes back as `{ ok: false, code, reason }`; this function
+ * never throws.
+ *
+ * Extraction only produces text. Callers still send it through the usual
+ * write path (secret scan, quarantine, write gate) like any other page body.
+ */
+import { extname } from "node:path";
+import { looksBinary } from "./binary-guard.ts";
+import { wellFormForText } from "./well-form.ts";
+import { ExtractFailure, type ExtractFailureCode, type ExtractLimits, TextBudget } from "./file-extract/budget.ts";
+import { CompoundFile, isCompoundFile } from "./file-extract/cfb.ts";
+import { extractDoc } from "./file-extract/doc.ts";
+import { extractMsg, isMsg } from "./file-extract/msg.ts";
+import { extractOffice, officeFormat, type OfficeFormat } from "./file-extract/office.ts";
+import { runIsolated } from "./file-extract/isolate.ts";
+import { extractPpt } from "./file-extract/ppt.ts";
+import { extractRtf } from "./file-extract/rtf.ts";
+import { walkXml } from "./file-extract/xml.ts";
+import { extractXls } from "./file-extract/xls.ts";
+import { isZip, ZipArchive } from "./file-extract/zip.ts";
+
+export type { ExtractFailureCode, ExtractLimits };
+
+/** The Office 97-2003 binary formats and Outlook messages, all inside a compound file. */
+export type CompoundFormat = "doc" | "xls" | "ppt" | "msg";
+
+export type ExtractFormat = "pdf" | OfficeFormat | CompoundFormat | "rtf" | "html" | "csv" | "text";
+
+export type ExtractResult =
+  | { ok: true; text: string; format: ExtractFormat; parts: number; truncated: boolean }
+  | { ok: false; code: ExtractFailureCode; reason: string; format?: ExtractFormat };
+
+export const DEFAULT_EXTRACT_LIMITS: Readonly<ExtractLimits> = {
+  maxBytes: 20 * 1024 * 1024,
+  maxChars: 2_000_000,
+  maxParts: 500,
+  maxRows: 5_000,
+  timeoutMs: 30_000,
+  maxMemoryMb: 512,
+};
+
+const LIMIT_ENV: Readonly<Record<keyof ExtractLimits, string>> = {
+  maxBytes: "MEMRAIN_FILE_EXTRACT_MAX_BYTES",
+  maxChars: "MEMRAIN_FILE_EXTRACT_MAX_CHARS",
+  maxParts: "MEMRAIN_FILE_EXTRACT_MAX_PARTS",
+  maxRows: "MEMRAIN_FILE_EXTRACT_MAX_ROWS",
+  timeoutMs: "MEMRAIN_FILE_EXTRACT_TIMEOUT_MS",
+  maxMemoryMb: "MEMRAIN_FILE_EXTRACT_MAX_MEMORY_MB",
+};
+
+/** The caps from the environment; a missing or malformed value keeps its default. */
+export function extractLimitsFromEnv(env: Record<string, string | undefined> = process.env): ExtractLimits {
+  const out = { ...DEFAULT_EXTRACT_LIMITS };
+  for (const key of Object.keys(LIMIT_ENV) as Array<keyof ExtractLimits>) {
+    const raw = (env[LIMIT_ENV[key]] ?? "").trim();
+    const n = Number(raw);
+    if (raw !== "" && Number.isSafeInteger(n) && n > 0) out[key] = n;
+  }
+  return out;
+}
+
+/**
+ * Raised whenever the extractor learns to read another format. An
+ * `unsupported` refusal names the revision it was made under, so a caller that
+ * keeps refusals of unchanged files (a folder source) reads them again once
+ * the extractor can do more.
+ */
+export const EXTRACT_FORMATS_REVISION = 2;
+const REVISION_NOTE = ` (extractor formats r${EXTRACT_FORMATS_REVISION})`;
+
+/** An `unsupported` refusal's text, marked with the formats revision it was made under. */
+export function withFormatsRevision(reason: string): string {
+  return `${reason}${REVISION_NOTE}`;
+}
+
+/** True for an `unsupported` refusal made before the extractor learned its current formats. */
+export function unsupportedRefusalIsStale(code: string | null | undefined, reason: string | null | undefined): boolean {
+  return code === "unsupported" && !(reason ?? "").endsWith(REVISION_NOTE);
+}
+
+/** Formats that need converting; text, CSV and HTML are already readable as text. */
+const DOCUMENT_FORMATS: ReadonlySet<ExtractFormat> = new Set(["pdf", "docx", "xlsx", "pptx", "odt", "ods", "odp", "doc", "xls", "ppt", "msg", "rtf"]);
+
+const TEXT_EXTENSIONS: Readonly<Record<string, ExtractFormat>> = {
+  ".html": "html",
+  ".htm": "html",
+  ".xhtml": "html",
+  ".csv": "csv",
+  ".tsv": "csv",
+};
+
+const OOXML_EXTENSIONS: Readonly<Record<string, OfficeFormat>> = { ".docx": "docx", ".xlsx": "xlsx", ".pptx": "pptx" };
+
+function isPdf(bytes: Uint8Array): boolean {
+  const head = new TextDecoder("latin1").decode(bytes.subarray(0, 1024));
+  return head.includes("%PDF-");
+}
+
+function isRtf(bytes: Uint8Array): boolean {
+  return new TextDecoder("latin1").decode(bytes.subarray(0, 5)) === "{\\rtf";
+}
+
+/** `encrypted` marks a password-protected OOXML package, which Office saves inside a compound file. */
+type Detected =
+  | { format: OfficeFormat; zip: ZipArchive }
+  | { format: CompoundFormat; cfb: CompoundFile }
+  | { format: ExtractFormat; encrypted?: true };
+
+/** What a compound file holds, told by its streams; null for one that is no document (an installer, a thumbnail cache). */
+function detectCompound(bytes: Uint8Array, ext: string): Detected | null {
+  // A container too damaged to list is refused as damaged, whatever its name says.
+  const cfb = CompoundFile.open(bytes);
+  // Office's encrypted package: both streams, named by the extension since the package's type is itself
+  // encrypted; a Word file when the name says nothing.
+  if (cfb.has("EncryptionInfo") && cfb.has("EncryptedPackage")) return { format: OOXML_EXTENSIONS[ext] ?? "docx", encrypted: true };
+  if (cfb.has("WordDocument")) return { format: "doc", cfb };
+  if (cfb.has("Workbook") || cfb.has("Book")) return { format: "xls", cfb };
+  if (cfb.has("PowerPoint Document")) return { format: "ppt", cfb };
+  if (isMsg(cfb)) return { format: "msg", cfb };
+  return null;
+}
+
+function detect(bytes: Uint8Array, filename: string, budget: TextBudget): Detected | null {
+  const ext = extname(filename).toLowerCase();
+  if (isPdf(bytes)) return { format: "pdf" };
+  if (isZip(bytes)) {
+    const zip = ZipArchive.open(bytes);
+    const format = officeFormat(zip, budget);
+    return format ? { format, zip } : null;
+  }
+  if (isCompoundFile(bytes)) return detectCompound(bytes, ext);
+  if (isRtf(bytes)) return { format: "rtf" };
+  if (looksBinary(bytes)) return null;
+  return { format: TEXT_EXTENSIONS[ext] ?? "text" };
+}
+
+/**
+ * The document format these bytes hold when they need converting (PDF,
+ * Office, ODF, Outlook, RTF), or null for text and for binaries nothing here reads.
+ * A damaged ZIP is reported by its extension so the caller gets a reason
+ * instead of a generic "binary file".
+ */
+export function documentFormat(bytes: Uint8Array, filename: string): ExtractFormat | null {
+  const budget = new TextBudget(DEFAULT_EXTRACT_LIMITS);
+  try {
+    const found = detect(bytes, filename, budget);
+    return found && DOCUMENT_FORMATS.has(found.format) ? found.format : null;
+  } catch {
+    const ext = extname(filename).toLowerCase().slice(1);
+    return DOCUMENT_FORMATS.has(ext as ExtractFormat) ? (ext as ExtractFormat) : null;
+  }
+}
+
+/** Files whose parsing does real work (decompression, pdf.js, binary records) and so runs in a child process. */
+function parsedInChild(bytes: Uint8Array): boolean {
+  return isPdf(bytes) || isZip(bytes) || isCompoundFile(bytes) || isRtf(bytes);
+}
+
+export async function extractText(bytes: Uint8Array, filename: string, opts: Partial<ExtractLimits> = {}): Promise<ExtractResult> {
+  const r = await extractChecked(bytes, filename, { ...extractLimitsFromEnv(), ...definedLimits(opts) });
+  return !r.ok && r.code === "unsupported" ? { ...r, reason: withFormatsRevision(r.reason) } : r;
+}
+
+async function extractChecked(bytes: Uint8Array, filename: string, limits: ExtractLimits): Promise<ExtractResult> {
+  if (bytes.byteLength > limits.maxBytes) {
+    return { ok: false, code: "oversize", reason: `the file is ${bytes.byteLength} bytes, over the ${limits.maxBytes}-byte extraction cap` };
+  }
+  if (bytes.byteLength === 0) return { ok: false, code: "empty", reason: "the file is empty" };
+  if (parsedInChild(bytes)) return runIsolated(bytes, filename, limits);
+  return extractInProcess(bytes, filename, limits);
+}
+
+/** Loads the parser a file's format needs (pdf.js for a PDF) without reading the file. */
+export async function loadExtractorFor(bytes: Uint8Array): Promise<void> {
+  if (isPdf(bytes)) await (await import("unpdf")).getResolvedPDFJS();
+}
+
+/**
+ * The extraction itself, in the calling process. The child process runs it
+ * for documents; `extractText` runs it directly only for text formats.
+ */
+export async function extractInProcess(bytes: Uint8Array, filename: string, limits: ExtractLimits): Promise<ExtractResult> {
+  const budget = new TextBudget(limits);
+  let format: ExtractFormat | undefined;
+  try {
+    const found = detect(bytes, filename, budget);
+    if (!found) return { ok: false, code: "unsupported", reason: "not a supported document format" };
+    format = found.format;
+    const parts = await run(found, bytes, budget);
+    const text = tidy(budget.text());
+    if (text === "") {
+      const reason = format === "pdf" ? "the PDF has no text layer (scanned pages are not read)" : "the file holds no text";
+      return { ok: false, code: "empty", reason, format };
+    }
+    return { ok: true, text, format, parts, truncated: budget.truncated };
+  } catch (e) {
+    if (e instanceof ExtractFailure) return { ok: false, code: e.code, reason: e.message, ...(format ? { format } : {}) };
+    console.error("file-extract: unexpected error:", e instanceof Error ? e.message.slice(0, 500) : e);
+    return { ok: false, code: "corrupt", reason: "the file could not be read", ...(format ? { format } : {}) };
+  }
+}
+
+function definedLimits(opts: Partial<ExtractLimits>): Partial<ExtractLimits> {
+  return Object.fromEntries(Object.entries(opts).filter(([, v]) => typeof v === "number" && v > 0));
+}
+
+async function run(found: Detected, bytes: Uint8Array, budget: TextBudget): Promise<number> {
+  if ("zip" in found) return extractOffice(found.zip, found.format, budget);
+  if ("cfb" in found) return extractCompound(found.cfb, found.format, budget);
+  if (found.encrypted) throw new ExtractFailure("encrypted", "the document is password-protected");
+  switch (found.format) {
+    case "pdf":
+      return extractPdf(bytes, budget);
+    case "rtf":
+      return extractRtf(bytes, budget);
+    case "html":
+      return extractHtml(bytes, budget);
+    case "csv":
+      return extractCsv(bytes, budget);
+    case "text":
+      budget.push(decodeUtf8(bytes));
+      return 1;
+    default:
+      throw new ExtractFailure("corrupt", "the document could not be opened");
+  }
+}
+
+function extractCompound(cfb: CompoundFile, format: CompoundFormat, budget: TextBudget): number {
+  switch (format) {
+    case "doc":
+      return extractDoc(cfb, budget);
+    case "xls":
+      return extractXls(cfb, budget);
+    case "ppt":
+      return extractPpt(cfb, budget);
+    case "msg":
+      return extractMsg(cfb, budget, (html) => extractHtmlText(html, budget));
+  }
+}
+
+function decodeUtf8(bytes: Uint8Array): string {
+  return new TextDecoder("utf-8", { ignoreBOM: false }).decode(bytes);
+}
+
+function extractCsv(bytes: Uint8Array, budget: TextBudget): number {
+  const lines = decodeUtf8(bytes).split(/\r?\n/);
+  if (lines.length > budget.limits.maxRows) budget.markTruncated();
+  budget.push(lines.slice(0, budget.limits.maxRows).join("\n"));
+  return 1;
+}
+
+const HTML_RAW_TEXT = new Set(["script", "style", "noscript", "template"]);
+const HTML_BLOCKS = new Set([
+  "p", "div", "br", "hr", "tr", "table", "ul", "ol", "dl", "dt", "dd", "section", "article", "header",
+  "footer", "main", "nav", "aside", "blockquote", "pre", "figure", "figcaption", "title", "address",
+]);
+
+function extractHtml(bytes: Uint8Array, budget: TextBudget): number {
+  extractHtmlText(decodeUtf8(bytes), budget);
+  return 1;
+}
+
+function extractHtmlText(html: string, budget: TextBudget): void {
+  walkXml(html, {
+    open: (name) => {
+      const heading = /^h([1-6])$/.exec(name);
+      if (heading) budget.push(`\n\n${"#".repeat(Number(heading[1]))} `);
+      else if (name === "li") budget.push("\n- ");
+      else if (HTML_BLOCKS.has(name)) budget.push("\n");
+    },
+    close: (name) => {
+      if (name === "td" || name === "th") budget.push("\t");
+      else if (/^h[1-6]$/.test(name) || HTML_BLOCKS.has(name)) budget.push("\n");
+    },
+    text: (t) => budget.push(t.replace(/\s+/g, " ")),
+  }, budget, { lowerCase: true, rawText: HTML_RAW_TEXT });
+}
+
+async function extractPdf(bytes: Uint8Array, budget: TextBudget): Promise<number> {
+  const { getDocumentProxy } = await import("unpdf");
+  let doc: Awaited<ReturnType<typeof getDocumentProxy>>;
+  try {
+    // A plain Uint8Array copy: pdf.js refuses a Buffer and may take ownership
+    // of the buffer it is handed.
+    doc = await beforeDeadline(getDocumentProxy(new Uint8Array(bytes), {
+      disableFontFace: true,
+      useSystemFonts: false,
+      stopAtErrors: false,
+      verbosity: 0,
+    }), budget);
+  } catch (e) {
+    throw pdfFailure(e);
+  }
+  try {
+    const total = doc.numPages;
+    const pages = Math.min(total, budget.limits.maxParts);
+    if (total > pages) budget.markTruncated();
+    let read = 0;
+    for (let n = 1; n <= pages; n++) {
+      budget.checkTime();
+      const page = await beforeDeadline(doc.getPage(n), budget);
+      const content = await beforeDeadline(page.getTextContent(), budget);
+      const text = content.items
+        .map((item) => ("str" in item ? item.str + (item.hasEOL ? "\n" : "") : ""))
+        .join("");
+      page.cleanup();
+      read++;
+      budget.push(`## Page ${n}\n\n${text.trim()}\n\n`);
+      if (budget.full) break;
+    }
+    return read;
+  } catch (e) {
+    throw pdfFailure(e);
+  } finally {
+    void doc.loadingTask.destroy().catch(() => {});
+  }
+}
+
+function pdfFailure(e: unknown): ExtractFailure {
+  if (e instanceof ExtractFailure) return e;
+  const name = e instanceof Error ? e.name : "";
+  if (name === "PasswordException") return new ExtractFailure("encrypted", "the PDF is password-protected");
+  if (name === "InvalidPDFException" || name === "MissingPDFException" || name === "FormatError") {
+    return new ExtractFailure("corrupt", "the PDF is damaged or not a PDF");
+  }
+  console.error("file-extract: pdf.js error:", e instanceof Error ? `${name}: ${e.message.slice(0, 500)}` : e);
+  return new ExtractFailure("corrupt", "the PDF could not be read");
+}
+
+/** Race a step against the run's deadline, so a slow page cannot hold the caller. */
+async function beforeDeadline<T>(p: Promise<T>, budget: TextBudget): Promise<T> {
+  const left = budget.deadline - Date.now();
+  if (left <= 0) throw new ExtractFailure("timeout", `extraction ran past ${budget.limits.timeoutMs} ms`);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new ExtractFailure("timeout", `extraction ran past ${budget.limits.timeoutMs} ms`)), left);
+  });
+  try {
+    return await Promise.race([p, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Normalise extracted text: LF line ends, no control characters (Postgres
+ * jsonb refuses U+0000), no trailing spaces, at most one blank line in a row,
+ * and no lone surrogates.
+ */
+function tidy(raw: string): string {
+  const lines = raw.replace(/\r\n?/g, "\n").split("\n");
+  const out: string[] = [];
+  let blank = 0;
+  for (const line of lines) {
+    const clean = stripControls(line).trimEnd();
+    if (clean === "") {
+      blank++;
+      if (blank > 1) continue;
+    } else {
+      blank = 0;
+    }
+    out.push(clean);
+  }
+  return wellFormForText(out.join("\n").trim());
+}
+
+function stripControls(s: string): string {
+  let out = "";
+  let start = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if ((c < 0x20 && c !== 0x09) || c === 0x7F) {
+      out += s.slice(start, i);
+      start = i + 1;
+    }
+  }
+  return start === 0 ? s : out + s.slice(start);
+}

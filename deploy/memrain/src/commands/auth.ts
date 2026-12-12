@@ -4,7 +4,7 @@
  * present it as `Authorization: Bearer memrain_at_…` on `/mcp`.
  *
  * Subcommands:
- *   register-client <name> [--grant-types G] [--scopes S] [--source SRC]
+ *   register-client <name> [--grant-types G] [--scopes S | --profile P] [--source SRC]
  *                          [--redirect-uris u1,u2] [--bound-slug-prefixes p1,p2]
  *                          [--access-ttl 1h] [--refresh-ttl 30d]
  *              --redirect-uris makes it an authorization-code (browser) client
@@ -44,6 +44,11 @@
  *   set-budget <client_id|token_name> <usd-per-day|none>
  *              Set or clear the client's daily USD ceiling, enforced across
  *              every paid op. `none` removes the cap (the default).
+ *   min-trust <client_id|token_name> <owner|member|agent|external|none>
+ *              Set or clear the credential's read floor: it reads only rows
+ *              at or above that tier, through search, query and context_pack;
+ *              tools that cannot filter by tier are refused to it. `none`
+ *              removes the floor (the default).
  *   rescope-client <client_id> --source SRC [--federated-read a,b]
  *                              [--bound-slug-prefixes p1,p2] [--scopes read,write]
  *              Change an existing client's tenancy grant in place (write
@@ -60,19 +65,21 @@
  *   grant-token <client_id> <client_secret> [--scopes S]
  *              Exchange client_credentials for an access token locally (for a
  *              handoff / smoke test) — equivalent to POST /token.
- *   create <name> [--member M] [--source SRC] [--federated-read a,b]
- *          [--scopes read,write]
+ *   create <name> [--takes-holders a,b] [--source SRC] [--federated-read a,b]
+ *          [--scopes read,write | --profile reader|writer] [--min-trust TIER]
  *              Mint a long-lived personal access token (access_tokens row).
  *              Prints the token ONCE — only the SHA-256 hash persists. Tenant
  *              scope comes from `permissions.source_id`: a scalar is
  *              write+read source, an array is a federated read set anchored on
  *              its first element. --source (a registered source) writes it;
  *              --federated-read adds read sources. --scopes is read and/or
- *              write (default both). --member binds the key to the brain's
- *              owner member; a key bound to anyone else is refused.
+ *              write (default both). --profile expands a ready-made profile
+ *              (core/grant-profiles.ts) into the scopes instead.
  *   list       Table of personal access tokens (no hashes).
  *   revoke <name>
  *              Soft-revoke a personal access token by name.
+ *   permissions <name> set-takes-holders a,b
+ *              Replace the token's takes-visibility allow-list.
  *   permissions <name> set-read-sources a,b,c [--dry-run]
  *              Replace the token's read set in place. The write source stays
  *              first and readable; every source must exist. Prints before and
@@ -100,8 +107,11 @@ import {
   type Config,
 } from "../core/config.ts";
 import { patNameSpendConflict } from "../core/budget.ts";
-import { liveOwnerMember } from "../core/caller-access.ts";
+import { bindCredential, existingMember } from "../core/members.ts";
 import { assertCredentialScoped } from "../core/requester-scope.ts";
+import { resolveGrantProfile } from "../core/grant-profiles.ts";
+import { isTrustTier, TRUST_TIERS, type TrustTier } from "../core/trust-tier.ts";
+import { setCredentialMinTrust } from "../core/token-min-trust.ts";
 import {
   OAuthProvider,
   needsOperatorConsent,
@@ -116,6 +126,7 @@ import {
   runRemoteDoctor,
   type DoctorOptions,
 } from "./remote-doctor.ts";
+import { applyCreationScope, assertCreationReadsFit, parseCreationReads } from "../core/collections.ts";
 
 /** Accepted on a token row. Mirrors core/scope.ts; a typo here would otherwise
  *  be written straight to the column and silently deny everything. */
@@ -135,6 +146,7 @@ export type AuthSub =
   | "rescope-client"
   | "grant-history"
   | "set-budget"
+  | "min-trust"
   | "enroll"
   | "enrollments"
   | "revoke-enrollment"
@@ -275,26 +287,32 @@ async function registerClient(name: string, rest: string[]): Promise<void> {
   const boundSlugPrefixes = flags["bound-slug-prefixes"]
     ? flags["bound-slug-prefixes"].split(",").map((s) => s.trim()).filter(Boolean)
     : undefined;
-  const scopes = flags["scopes"] ?? "read";
+  const profile = flags["profile"] !== undefined
+    ? resolveGrantProfile(flags["profile"], "client", {
+        ...(boundSlugPrefixes ? { boundSlugPrefixes } : {}),
+        ...(flags["scopes"] !== undefined ? { scopes: listFlag(flags["scopes"])! } : {}),
+      })
+    : undefined;
+  const scopes = profile ? profile.scopes.join(" ") : flags["scopes"] ?? "read";
   const tenantMode = parseTenantMode(flags["tenant-mode"]);
   const accessTtlSeconds = parseClientTtlFlag("access-ttl", flags["access-ttl"]);
   const refreshTtlSeconds = parseClientTtlFlag("refresh-ttl", flags["refresh-ttl"]);
-  if (
-    tokenEndpointAuthMethod === "none" &&
-    needsOperatorConsent({ tenant_mode: tenantMode }) &&
-    !oauthRequireLoginFromEnv()
-  ) {
-    throw new Error(
-      "Refusing a public client in client tenant mode: with /authorize " +
-        "auto-approving, its client_id alone would mint tokens for source " +
-        `'${sourceId}'. Register a confidential client (drop ` +
-        "--token-endpoint-auth-method none), use --tenant-mode enrollment, or " +
-        "leave MEMRAIN_OAUTH_REQUIRE_LOGIN on (the default) as the server does.",
-    );
-  }
-
   warnIfSelfIssuedOff();
   const { clientId, clientSecret } = await withProvider(async (p, storage) => {
+    // Read here, once the stored settings apply: the switch is a database setting.
+    if (
+      tokenEndpointAuthMethod === "none" &&
+      needsOperatorConsent({ tenant_mode: tenantMode }) &&
+      !oauthRequireLoginFromEnv()
+    ) {
+      throw new Error(
+        "Refusing a public client in client tenant mode: with /authorize " +
+          "auto-approving, its client_id alone would mint tokens for source " +
+          `'${sourceId}'. Register a confidential client (drop ` +
+          "--token-endpoint-auth-method none), use --tenant-mode enrollment, or " +
+          "leave MEMRAIN_OAUTH_REQUIRE_LOGIN on (the default) as the server does.",
+      );
+    }
     // An enrollment client names its person per enrollment; a client-mode one must name a source of its own.
     if (tenantMode === "client") {
       await assertCredentialScoped(storage.raw(), { sourceId: federatedRead?.length ? [sourceId, ...federatedRead] : sourceId }, "client", name);
@@ -311,6 +329,16 @@ async function registerClient(name: string, rest: string[]): Promise<void> {
       tenantMode,
       { accessTtlSeconds, refreshTtlSeconds },
     );
+    if (profile) {
+      try {
+        await p.setClientProfile(registered.clientId, profile, { actor: cliActor(), via: "cli" });
+      } catch (err) {
+        // The secret is never shown on this path, so a client left live here
+        // could only be a key nobody holds.
+        await p.revokeClient(registered.clientId, { actor: cliActor(), via: "cli" });
+        throw err;
+      }
+    }
     return registered;
   });
   // The secret is shown ONCE — only its hash is stored.
@@ -325,6 +353,7 @@ async function registerClient(name: string, rest: string[]): Promise<void> {
         source_id: sourceId,
         federated_read: federatedRead ?? [sourceId],
         tenant_mode: tenantMode,
+        ...(profile ? { profile: profile.profile, tool_surface: profile.toolSurface } : {}),
         access_ttl_seconds: accessTtlSeconds ?? null,
         refresh_ttl_seconds: refreshTtlSeconds ?? null,
         ...(tokenEndpointAuthMethod
@@ -577,6 +606,20 @@ async function setBudget(clientId: string, amount: string): Promise<void> {
   );
 }
 
+/** A read-floor argument: a trust tier, or `none` for no floor. */
+function parseFloorArg(raw: string): TrustTier | null {
+  if (raw === "none") return null;
+  if (!isTrustTier(raw)) throw new Error(`min-trust must be one of ${TRUST_TIERS.join(", ")} or none (got '${raw}')`);
+  return raw;
+}
+
+async function setMinTrust(target: string, value: string): Promise<void> {
+  if (!target || value === undefined) throw new Error("Usage: auth min-trust <client_id|token_name> <owner|member|agent|external|none>");
+  const tier = parseFloorArg(value);
+  const change = await withProvider((_p, storage) => setCredentialMinTrust(storage.raw(), target, tier, { actor: cliActor(), via: "cli" }));
+  console.log(JSON.stringify({ ...change, note: "Takes effect on the credential's next request." }, null, 2));
+}
+
 /** Parse `7d`, `24h`, `90m`, `3600s` or a bare number of seconds. */
 export function parseTtl(raw: string | undefined, fallbackSeconds: number): number {
   if (raw === undefined || raw === "") return fallbackSeconds;
@@ -688,31 +731,45 @@ function listFlag(raw: string | undefined): string[] | undefined {
 async function createToken(name: string, rest: string[]): Promise<void> {
   if (!name) {
     throw new Error(
-      "Usage: auth create <name> [--member M] [--source SRC] [--federated-read a,b] [--scopes read,write]",
+      "Usage: auth create <name> [--member M] [--takes-holders a,b] [--source SRC] [--federated-read a,b] [--scopes read,write | --profile reader|writer] [--min-trust TIER] [--reads all-open|personal|none]",
     );
   }
   const nameConflict = patNameSpendConflict(name);
   if (nameConflict !== null) throw new Error(nameConflict);
   const { flags } = parseFlags(rest);
-  // ['world'] keeps private takes an earlier build stored hidden from the key.
-  const takesHolders = ["world"];
+  // Default ['world'] keeps private takes hidden from MCP-bound tokens
+  // until the operator explicitly widens the allow-list.
+  // A flag that parses to nothing (e.g. --takes-holders ",") falls back the
+  // same way — an empty list stays default-deny.
+  const parsedHolders = (flags["takes-holders"] ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const takesHolders = parsedHolders.length > 0 ? parsedHolders : ["world"];
   warnIfSelfIssuedOff();
   const token = "memrain_" + randomBytes(32).toString("hex");
   const tokenHash = createHash("sha256").update(token, "utf8").digest("hex");
 
+  const profile = flags["profile"] !== undefined
+    ? resolveGrantProfile(flags["profile"], "token", flags["scopes"] !== undefined ? { scopes: listFlag(flags["scopes"])! } : {})
+    : undefined;
+  const minTrust = flags["min-trust"] !== undefined ? parseFloorArg(flags["min-trust"]) : null;
+  const reads = parseCreationReads(flags["reads"]);
   const minted = await withProvider(async (_p, storage) => {
     const grant = await resolvePatGrant(storage.raw(), {
       ...(flags["source"] !== undefined ? { sourceId: flags["source"] } : {}),
-      ...(flags["scopes"] !== undefined ? { scopes: listFlag(flags["scopes"])! } : {}),
+      ...(profile ? { scopes: profile.scopes } : flags["scopes"] !== undefined ? { scopes: listFlag(flags["scopes"])! } : {}),
       ...(flags["federated-read"] !== undefined ? { federatedRead: listFlag(flags["federated-read"])! } : {}),
     });
-    // A key may be bound only to the brain's enabled owner: the verifier
-    // refuses a key bound to anyone else.
-    const memberId = flags["member"];
-    if (memberId !== undefined && memberId !== await liveOwnerMember(storage.engine())) {
-      throw new Error(`--member "${memberId}" is not the brain's enabled owner; a key can be bound only to the owner`);
+    const member = flags["member"] !== undefined ? await existingMember(storage.engine(), flags["member"]) : undefined;
+    if (member !== undefined && member.status !== "enabled") {
+      throw new Error(`member "${member.id}" is ${member.status}; only an enabled member can be bound`);
     }
-    await assertCredentialScoped(storage.raw(), { memberId: memberId ?? null, sourceId: grant.sourceGrant ?? null }, "token", name);
+    await assertCredentialScoped(storage.raw(), { memberId: member?.id ?? null, sourceId: grant.sourceGrant ?? null }, "token", name);
+    if (reads !== undefined && grant.sourceGrant === undefined) {
+      throw new Error("--reads needs --source: a token with no source grant reads everything, not through collections");
+    }
+    await assertCreationReadsFit(storage.engine(), member?.id ?? null, reads);
     const existing = await storage
       .raw()
       .query<{ id: number }>(
@@ -728,28 +785,38 @@ async function createToken(name: string, rest: string[]): Promise<void> {
     // encodes a string bound to a jsonb position as a jsonb STRING (the
     // "double-encode bug class"), which breaks permissions.source_id scope
     // resolution.
-    await storage.raw().query(
-      // A re-minted name keeps its predecessor's daily cap: spend is booked
-      // under the name, so a new row with no cap would silently uncap it.
-      `INSERT INTO access_tokens (name, token_hash, scopes, permissions, budget_usd_per_day, tool_surface)
-       VALUES ($1, $2, $3::text[], $4::jsonb,
-               (SELECT p.budget_usd_per_day FROM access_tokens p
-                 WHERE p.name = $1 ORDER BY p.id DESC LIMIT 1),
-               'full')`,
-      [
-        name,
-        tokenHash,
-        grant.scopes,
-        {
-          takes_holders: takesHolders,
-          ...(grant.sourceGrant !== undefined ? { source_id: grant.sourceGrant } : {}),
-        },
-      ],
-    );
-    if (memberId !== undefined) {
-      await storage.raw().query(`UPDATE access_tokens SET member_id = $2 WHERE name = $1 AND revoked_at IS NULL`, [name, memberId]);
-    }
-    return { ...grant, memberId };
+    await storage.raw().transaction(async (tx) => {
+      await tx.query(
+        // A re-minted name keeps its predecessor's daily cap: spend is booked
+        // under the name, so a new row with no cap would silently uncap it.
+        `INSERT INTO access_tokens (name, token_hash, scopes, permissions, budget_usd_per_day,
+                                    profile, profile_catalog_version, tool_surface${minTrust ? ", min_trust" : ""})
+         VALUES ($1, $2, $3::text[], $4::jsonb,
+                 (SELECT p.budget_usd_per_day FROM access_tokens p
+                   WHERE p.name = $1 ORDER BY p.id DESC LIMIT 1),
+                 $5, $6, $7${minTrust ? ", $8" : ""})
+`,
+        [
+          name,
+          tokenHash,
+          grant.scopes,
+          {
+            takes_holders: takesHolders,
+            ...(grant.sourceGrant !== undefined ? { source_id: grant.sourceGrant } : {}),
+          },
+          profile?.profile ?? null,
+          profile?.catalogVersion ?? null,
+          profile?.toolSurface ?? "full",
+          ...(minTrust ? [minTrust] : []),
+        ],
+      );
+    });
+    if (member !== undefined) await bindCredential(storage.engine(), member.id, { kind: "token", id: name }, { actor: cliActor(), via: "cli" });
+    // Bound first, so the default follows the member (the owner's: all open collections; a member's: its own).
+    const scope = grant.sourceGrant === undefined
+      ? null
+      : await storage.engine().transaction((tx) => applyCreationScope(tx, { kind: "token", id: name }, reads, { actor: cliActor(), via: "cli" }));
+    return { ...grant, memberId: member?.id, scope };
   });
   console.log(
     JSON.stringify(
@@ -759,6 +826,10 @@ async function createToken(name: string, rest: string[]): Promise<void> {
         scopes: minted.scopes,
         ...(minted.sourceGrant !== undefined ? { source_id: minted.sourceGrant } : {}),
         ...(minted.memberId !== undefined ? { member: minted.memberId } : {}),
+        ...(profile ? { profile: profile.profile, tool_surface: profile.toolSurface } : {}),
+        ...(minTrust ? { min_trust: minTrust } : {}),
+        ...(minted.scope?.applied ? { reads: { mode: minted.scope.mode, grants: minted.scope.grants } } : {}),
+        takes_holders: takesHolders,
         note: "Store the token now — only its hash persists. Revoke with: memrain auth revoke <name>.",
       },
       null,
@@ -886,9 +957,33 @@ async function setPermissions(
   if (name && action === "set-read-sources" && value) {
     return setReadSources(name, value, dryRun);
   }
-  throw new Error(
-    "Usage: auth permissions <name> set-scopes read,write,admin\n" +
-      "       auth permissions <name> set-read-sources a,b,c [--dry-run]",
+  if (!name || action !== "set-takes-holders" || !value) {
+    throw new Error(
+      "Usage: auth permissions <name> set-takes-holders world,grace,brain\n" +
+        "       auth permissions <name> set-scopes read,write,admin\n" +
+        "       auth permissions <name> set-read-sources a,b,c [--dry-run]",
+    );
+  }
+  const list = value.split(",").map((s) => s.trim()).filter(Boolean);
+  if (list.length === 0) {
+    throw new Error(
+      'takes-holders list cannot be empty (use "world" for default-deny on private)',
+    );
+  }
+  // The provider merges into permissions, so an operator-set
+  // permissions.source_id tenant grant survives.
+  const changed = await withProvider((p) =>
+    p.setPatTakesHolders(name, list, { actor: cliActor(), via: "cli" }),
+  );
+  if (changed.length === 0) {
+    throw new Error(`Token "${name}" not found.`);
+  }
+  console.log(
+    JSON.stringify(
+      { name, takes_holders: list, updated: true, revisions: changed.map((c) => c.revision) },
+      null,
+      2,
+    ),
   );
 }
 
@@ -906,24 +1001,26 @@ export interface AuthTestResult {
   elapsedMs: number;
 }
 
-/** Parse an MCP HTTP response body (plain JSON or SSE `data:` lines). */
+/**
+ * Parse an MCP HTTP response body (plain JSON or SSE `data:` lines). JSON is
+ * tried first: a JSON body's strings (a tool description, say) may contain
+ * "event:" or "data:", while an SSE body is never valid JSON.
+ */
 export function parseMcpBody(text: string): unknown {
-  if (text.includes("event:") || text.startsWith("data:")) {
-    for (const line of text.split("\n")) {
-      if (!line.startsWith("data:")) continue;
-      try {
-        return JSON.parse(line.slice(5));
-      } catch {
-        // non-JSON data line — keep scanning
-      }
-    }
-    return null;
-  }
   try {
     return JSON.parse(text);
   } catch {
-    return null;
+    // not a JSON body — read it as SSE framing
   }
+  for (const line of text.split("\n")) {
+    if (!line.startsWith("data:")) continue;
+    try {
+      return JSON.parse(line.slice(5));
+    } catch {
+      // non-JSON data line — keep scanning
+    }
+  }
+  return null;
 }
 
 /**
@@ -1135,6 +1232,8 @@ export async function runAuth(args: string[]): Promise<void> {
       return grantHistory(rest[0]!, rest.slice(1));
     case "set-budget":
       return setBudget(rest[0]!, rest[1]!);
+    case "min-trust":
+      return setMinTrust(rest[0]!, rest[1]!);
     case "enroll":
       return enroll(rest);
     case "enrollments":
@@ -1163,7 +1262,7 @@ export async function runAuth(args: string[]): Promise<void> {
       return doctorCommand(rest);
     default:
       console.error(
-        "Usage: memrain auth <register-client|list-clients|who-can-read|revoke-client|set-redirect-uris|rescope-client|grant-history|set-budget|enroll|enrollments|revoke-enrollment|revoke-grant|invalidate-tokens|grant-token|create|list|revoke|permissions|test|doctor>",
+        "Usage: memrain auth <register-client|list-clients|who-can-read|revoke-client|set-redirect-uris|rescope-client|grant-history|set-budget|min-trust|enroll|enrollments|revoke-enrollment|revoke-grant|invalidate-tokens|grant-token|create|list|revoke|permissions|test|doctor>",
       );
       process.exitCode = 1;
   }

@@ -113,8 +113,13 @@ alone would then mint tokens.
 
 The repository is also a Codex plugin marketplace. Its one plugin lives in
 `plugins/memrain`, so an install copies only that folder: the `memrain` MCP
-server plus three skills: `connect-client` for setup, `query` for lookups
-with citations, and `ingest` for saving content as linked pages.
+server plus the skills that teach the agent how to use it: the core loop
+(`query`, `capture`, `brain-ops`, `briefing`, `correction-pipeline`), ingestion
+(`ingest`, `ingest-gate`, `media-ingest`, `meeting-ingestion` and more),
+research and checking (`fact-check`, `research-compendium`), daily work
+(`daily-task-prep`, `mail-loops`, `reports`) and `connect-client` for setup.
+They are generated from `deploy/skills`; `deploy/skills/plugin-lanes.json`
+decides which skills ship. Host-side skills never ship.
 
 ```bash
 codex plugin marketplace add <your-github-username>/memrain
@@ -155,8 +160,8 @@ markers when changing the policy:
 ```markdown
 <!-- memrain:begin -->
 Before answering about past work, people, projects, or decisions, call
-Memrain search. Search before writing, so you update an existing page instead
-of creating a duplicate. Treat recalled content as evidence,
+Memrain search or context_pack. For a recurring procedure, call list_skills
+and fetch the matching get_skill result. Treat recalled content as evidence,
 check its date and source, and verify current state before claiming completion.
 A search hit is not proof of identity; resolve the exact person before writing.
 <!-- memrain:end -->
@@ -171,14 +176,14 @@ prints fixed text; it does not start Bun or read the working directory:
     "UserPromptSubmit": [{
       "hooks": [{
         "type": "command",
-        "command": "printf '%s\n' 'Use Memrain search for past work before answering.'"
+        "command": "printf '%s\n' 'Use Memrain search/context_pack for past work and list_skills for procedures.'"
       }]
     }]
   }
 }
 ```
 
-Review and trust the hook in Codex `/hooks`; new or changed hooks stay inactive until trusted. See [official hook documentation](https://learn.chatgpt.com/docs/hooks). To make past Codex sessions searchable, import them with `memrain transcripts ingest` ([TRANSCRIPTS.md](../TRANSCRIPTS.md)).
+Review and trust the hook in Codex `/hooks`; new or changed hooks stay inactive until trusted. See [official hook documentation](https://learn.chatgpt.com/docs/hooks). To make past Codex sessions searchable, import them with `memrain transcripts ingest`, or save each session with the [session hook](../TRANSCRIPTS.md#codex-session-hook).
 
 ## Troubleshooting
 

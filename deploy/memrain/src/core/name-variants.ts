@@ -1,6 +1,7 @@
 import type { Engine } from "./engine/interface.ts";
 import { andSourceScope } from "./source-scope.ts";
 import { liveEndpointSql } from "./links.ts";
+import { andFolderPage } from "./folder-access.ts";
 
 const DIMINUTIVES: Readonly<Record<string, readonly string[]>> = {
   \u0441\u0430\u0448\u0430: ["\u0430\u043B\u0435\u043A\u0441\u0430\u043D\u0434\u0440", "\u0430\u043B\u0435\u043A\u0441\u0430\u043D\u0434\u0440\u0430"], \u0448\u0443\u0440\u0430: ["\u0430\u043B\u0435\u043A\u0441\u0430\u043D\u0434\u0440", "\u0430\u043B\u0435\u043A\u0441\u0430\u043D\u0434\u0440\u0430"],
@@ -74,7 +75,7 @@ export async function readPersonNames(engine: Engine, sourceIds?: string[]): Pro
   const { rows } = await engine.query<PersonName>(
     `SELECT p.slug, p.title, p.source_id FROM pages p
       WHERE p.deleted_at IS NULL AND lower(btrim(p.type)) = 'person' AND p.title IS NOT NULL
-        AND p.slug NOT LIKE 'life/diary/%' AND ${liveEndpointSql("p.slug")}${scope}
+        AND p.slug NOT LIKE 'life/diary/%' AND ${liveEndpointSql("p.slug")}${scope}${andFolderPage("p.slug")}
       ORDER BY p.slug COLLATE "C" LIMIT 2001`, params,
   );
   return { people: rows.slice(0, 2000), truncated: rows.length > 2000 };

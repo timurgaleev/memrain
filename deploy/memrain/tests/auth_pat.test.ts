@@ -16,6 +16,8 @@ import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
 import { startServer, type ServerHandle } from "../src/http/server.ts";
 import { OAuthProvider } from "../src/core/oauth-provider.ts";
+import { registerSource } from "../src/core/sources.ts";
+import { readsExactly } from "./helpers/collections.ts";
 
 const PUB_TOKEN = "pub-bearer-pat-test";
 const readCall = {
@@ -58,6 +60,12 @@ describe("personal access tokens (access_tokens fallback)", () => {
     await storage.close();
     rmSync(tmp, { recursive: true, force: true });
   });
+
+  /** The sources a token's list names, registered and granted to it through collections (what it reads since 221). */
+  async function readsTheList(name: string, sources: string[]): Promise<void> {
+    for (const id of sources) await registerSource(storage.engine(), { id, kind: "other", pathPrefix: `/${id}` });
+    await readsExactly(storage.engine(), { kind: "token", id: name }, sources);
+  }
 
   async function insertPat(
     name: string,
@@ -144,11 +152,12 @@ describe("personal access tokens (access_tokens fallback)", () => {
     const { token, hash } = mintPat();
     await insertPat("scoped", hash, {
       takes_holders: ["world"],
-      source_id: ["timur", "gcal"],
+      source_id: ["tom", "gcal"],
     });
+    await readsTheList("scoped", ["tom", "gcal"]);
     const info = await provider.verifyAccessToken(token);
-    expect(info.sourceId).toBe("timur");
-    expect(info.allowedSources).toEqual(["timur", "gcal"]);
+    expect(info.sourceId).toBe("tom");
+    expect([...(info.allowedSources ?? [])].sort()).toEqual(["gcal", "tom"]);
     expect(info.scopes).toContain("read");
   });
 
@@ -158,6 +167,7 @@ describe("personal access tokens (access_tokens fallback)", () => {
       takes_holders: ["world"],
       source_id: "guest",
     });
+    await readsTheList("scoped-scalar", ["guest"]);
     const info = await provider.verifyAccessToken(token);
     expect(info.sourceId).toBe("guest");
     expect(info.allowedSources).toEqual(["guest"]);
@@ -174,7 +184,7 @@ describe("personal access tokens (access_tokens fallback)", () => {
     const { token, hash } = mintPat();
     await insertPat("merge-keeps-scope", hash, {
       takes_holders: ["world"],
-      source_id: ["timur", "gcal"],
+      source_id: ["tom", "gcal"],
     });
     // Same statement setPermissions runs — merge, not replace.
     await storage
@@ -185,9 +195,10 @@ describe("personal access tokens (access_tokens fallback)", () => {
           WHERE name = $1 AND revoked_at IS NULL`,
         ["merge-keeps-scope", JSON.stringify({ takes_holders: ["world", "grace"] })],
       );
+    await readsTheList("merge-keeps-scope", ["tom", "gcal"]);
     const info = await provider.verifyAccessToken(token);
-    expect(info.sourceId).toBe("timur");
-    expect(info.allowedSources).toEqual(["timur", "gcal"]);
+    expect(info.sourceId).toBe("tom");
+    expect([...(info.allowedSources ?? [])].sort()).toEqual(["gcal", "tom"]);
   });
 
   it("a revoked PAT is rejected with 401", async () => {
@@ -221,7 +232,7 @@ describe("personal access tokens (access_tokens fallback)", () => {
         jsonrpc: "2.0",
         id: 2,
         method: "tools/call",
-        params: { name: "search", arguments: { q: "who founded Acme" } },
+        params: { name: "extract_facts", arguments: { text: "Ada founded Acme in 2020." } },
       }),
     });
     expect(r.status).toBe(200);

@@ -1,0 +1,274 @@
+/**
+ * `memrain folder push`: a folder on the customer's machine, sent to a hosted
+ * brain that cannot see that disk. Runs where the folder is: walks it with the
+ * same rules as a folder source, extracts text locally (folder-files.ts), and
+ * sends each new or changed file's text to the brain's authenticated
+ * `POST /ingest` as `text/markdown` at the file's slug. The server treats it
+ * like any capture: the token's write source, its slug-prefix fence, the
+ * secret scan, and page_put through the MCP dispatch (quarantine and write gate
+ * included).
+ *
+ * A local state file (`~/.memrain/folder-push/<source>-<hash>.json`, mode 0600)
+ * remembers each file's size, mtime and SHA-256, so a repeat run reads only
+ * files whose stat changed and sends only files whose bytes changed. The
+ * folder itself is only read.
+ *
+ * The page body starts with one provenance line naming the file and its mtime.
+ * That also keeps a file edited back to an earlier version from colliding
+ * with the earlier capture: /ingest folds identical bodies into one job.
+ *
+ * Not propagated: deletions. /ingest only writes, so a file removed locally
+ * is reported (`gone`, with its slug) and dropped from the state; its page
+ * stays until someone deletes it.
+ */
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { extractLimitsFromEnv, unsupportedRefusalIsStale } from "./file-extract.ts";
+import {
+  extractFailureIsFinal,
+  fileText,
+  FolderRootUnavailable,
+  sha256Hex,
+  slugWithSuffix,
+  trimChars,
+  walkFolder,
+  type FolderEntry,
+  type FolderRules,
+} from "./folder-files.ts";
+
+interface PushedFile {
+  slug: string;
+  size: number;
+  mtime_ms: number;
+  /** What the brain last accepted for this file; null when nothing was. */
+  sha256: string | null;
+  status: "sent" | "failed";
+  code?: string;
+  reason?: string;
+  /** A failure the same bytes would meet again: not retried until the file changes. */
+  final?: boolean;
+}
+
+interface PushState {
+  version: 1;
+  files: Record<string, PushedFile>;
+}
+
+export interface FolderPushOptions {
+  /** The /ingest endpoint (transcripts/push.ts pushEndpoint). */
+  endpoint: string;
+  token: string;
+  root: string;
+  sourceId: string;
+  rules: FolderRules;
+  statePath: string;
+  fetchFn?: typeof fetch;
+  sleep?: (ms: number) => Promise<void>;
+}
+
+export interface FolderPushResult {
+  source_id: string;
+  root: string;
+  scanned: number;
+  sent: number;
+  unchanged: number;
+  failed: number;
+  failed_unchanged: number;
+  gone: Array<{ path: string; slug: string }>;
+  failures: Array<{ path: string; code: string; reason: string }>;
+  /** Why the run stopped early (the token refused, the brain unreachable); null when it finished. */
+  stopped: string | null;
+}
+
+const MAX_SLUG_LEN = 256;
+const MAX_429_RETRIES = 3;
+const SAVE_EVERY = 25;
+const FAILURE_SAMPLE = 20;
+
+/** The default state file for a folder pushed to one brain. */
+export function defaultPushStatePath(sourceId: string, url: string, root: string, home: string = homedir()): string {
+  const key = createHash("sha256").update(`${url}\n${root}`).digest("hex").slice(0, 12);
+  return join(home, ".memrain", "folder-push", `${sourceId}-${key}.json`);
+}
+
+function asciiSegment(name: string): string {
+  const out = trimChars(name.normalize("NFKD").replace(/\p{M}+/gu, "").toLowerCase().replace(/[^a-z0-9]+/g, "-"), "-");
+  return out === "" ? "x" : out;
+}
+
+/**
+ * The slug a pushed file lands at: `folders/<source>/<path>`, in ASCII because
+ * it travels in an HTTP header (accents are dropped, other scripts fall away).
+ * A slug another file of the state already has, or one too long, carries a
+ * hash of the path; the state keeps each file's slug, so it never changes.
+ */
+export function pushSlug(sourceId: string, rel: string, taken: (slug: string) => boolean): string {
+  const base = `folders/${sourceId}/${rel.split("/").map(asciiSegment).join("/")}`;
+  if (base.length <= MAX_SLUG_LEN && !taken(base)) return base;
+  return slugWithSuffix(base, createHash("sha256").update(rel, "utf8").digest("hex").slice(0, 8));
+}
+
+export function loadPushState(path: string): PushState {
+  let raw: string;
+  try {
+    raw = readFileSync(path, "utf8");
+  } catch {
+    return { version: 1, files: {} };
+  }
+  const parsed = JSON.parse(raw) as Partial<PushState>;
+  if (parsed.version !== 1 || parsed.files === null || typeof parsed.files !== "object") {
+    throw new Error(`${path} is not a folder push state file; move it aside to start over`);
+  }
+  return { version: 1, files: parsed.files };
+}
+
+function savePushState(path: string, state: PushState): void {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const tmp = `${path}.tmp`;
+  writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
+  renameSync(tmp, path);
+}
+
+function provenanceLine(entry: FolderEntry): string {
+  return `> Source file: \`${entry.rel.replace(/`/g, "'")}\` (modified ${new Date(entry.mtimeMs).toISOString()})`;
+}
+
+type SendOutcome = { kind: "sent" } | { kind: "refused"; code: string; reason: string } | { kind: "stop"; reason: string };
+
+async function send(opts: FolderPushOptions, slug: string, entry: FolderEntry, body: string): Promise<SendOutcome> {
+  const fetchFn = opts.fetchFn ?? fetch;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>(r => setTimeout(r, ms)));
+  for (let attempt = 0; ; attempt++) {
+    let res: Response;
+    try {
+      res = await fetchFn(opts.endpoint, {
+        method: "POST",
+        headers: {
+          "authorization": `Bearer ${opts.token}`,
+          "content-type": "text/markdown; charset=utf-8",
+          "x-memrain-slug": slug,
+          "x-memrain-source-uri": `folder:${opts.sourceId}/${encodeURIComponent(entry.rel)}`.slice(0, 1024),
+        },
+        body,
+        // A redirect would carry the bearer to wherever it points.
+        redirect: "error",
+        signal: AbortSignal.timeout(60_000),
+      });
+    } catch (e) {
+      return { kind: "stop", reason: `cannot reach ${opts.endpoint}: ${e instanceof Error ? e.message : String(e)}` };
+    }
+    if (res.status === 202) return { kind: "sent" };
+    let payload: Record<string, unknown> = {};
+    try {
+      payload = (await res.json()) as Record<string, unknown>;
+    } catch {
+      // A proxy's HTML error page: the status says enough.
+    }
+    const code = typeof payload.error === "string" ? payload.error : `http_${res.status}`;
+    const reason = typeof payload.message === "string" ? payload.message : `HTTP ${res.status}`;
+    if (res.status === 429 && attempt < MAX_429_RETRIES) {
+      const wait = Number(res.headers.get("retry-after"));
+      await sleep((Number.isFinite(wait) && wait > 0 ? wait : 10) * 1000);
+      continue;
+    }
+    if (res.status === 401 || res.status === 403 || res.status === 429 || res.status >= 500) {
+      return { kind: "stop", reason: `${code}: ${reason}` };
+    }
+    return { kind: "refused", code, reason };
+  }
+}
+
+export async function pushFolder(opts: FolderPushOptions): Promise<FolderPushResult> {
+  const result: FolderPushResult = {
+    source_id: opts.sourceId, root: opts.root, scanned: 0, sent: 0, unchanged: 0, failed: 0, failed_unchanged: 0,
+    gone: [], failures: [], stopped: null,
+  };
+  const walk = await walkFolder(opts.root, opts.rules);
+  const state = loadPushState(opts.statePath);
+  if (walk.entries.length === 0 && Object.keys(state.files).length > 0) {
+    throw new FolderRootUnavailable(opts.root, "empty; an unmounted share or drive looks like this, so nothing was changed");
+  }
+  const taken = new Set(Object.values(state.files).map(f => f.slug));
+  const maxBytes = extractLimitsFromEnv().maxBytes;
+  let unsaved = 0;
+  const record = (rel: string, file: PushedFile) => {
+    state.files[rel] = file;
+    if (++unsaved >= SAVE_EVERY) {
+      savePushState(opts.statePath, state);
+      unsaved = 0;
+    }
+  };
+  const fail = (entry: FolderEntry, prev: PushedFile | undefined, slug: string, code: string, reason: string, final: boolean) => {
+    result.failed++;
+    if (result.failures.length < FAILURE_SAMPLE) result.failures.push({ path: entry.rel, code, reason });
+    record(entry.rel, { slug, size: entry.size, mtime_ms: entry.mtimeMs, sha256: prev?.sha256 ?? null, status: "failed", code, reason, final });
+  };
+
+  try {
+    for (const entry of walk.entries) {
+      result.scanned++;
+      const prev = state.files[entry.rel];
+      const sameStat = prev !== undefined && prev.size === entry.size && prev.mtime_ms === entry.mtimeMs;
+      if (sameStat && prev.status === "sent") {
+        result.unchanged++;
+        continue;
+      }
+      if (sameStat && prev.status === "failed" && prev.final && !unsupportedRefusalIsStale(prev.code, prev.reason)) {
+        result.failed_unchanged++;
+        continue;
+      }
+      let slug = prev?.slug;
+      if (slug === undefined) {
+        slug = pushSlug(opts.sourceId, entry.rel, s => taken.has(s));
+        taken.add(slug);
+      }
+      if (entry.size > maxBytes) {
+        fail(entry, prev, slug, "oversize", `the file is ${entry.size} bytes, over the ${maxBytes}-byte extraction cap`, true);
+        continue;
+      }
+      let bytes: Uint8Array;
+      try {
+        bytes = await readFile(entry.abs);
+      } catch (e) {
+        fail(entry, prev, slug, "read_failed", `the file could not be read (${(e as NodeJS.ErrnoException).code ?? "error"})`, false);
+        continue;
+      }
+      const sha256 = sha256Hex(bytes);
+      if (prev?.status === "sent" && prev.sha256 === sha256) {
+        record(entry.rel, { ...prev, size: entry.size, mtime_ms: entry.mtimeMs });
+        result.unchanged++;
+        continue;
+      }
+      const text = await fileText(bytes, basename(entry.rel));
+      if (!text.ok) {
+        fail(entry, prev, slug, text.code, text.reason, extractFailureIsFinal(text.code));
+        continue;
+      }
+      const outcome = await send(opts, slug, entry, `${provenanceLine(entry)}\n\n${text.text}`);
+      if (outcome.kind === "stop") {
+        result.stopped = outcome.reason;
+        break;
+      }
+      if (outcome.kind === "refused") {
+        fail(entry, prev, slug, outcome.code, outcome.reason, true);
+        continue;
+      }
+      result.sent++;
+      record(entry.rel, { slug, size: entry.size, mtime_ms: entry.mtimeMs, sha256, status: "sent" });
+    }
+    if (result.stopped === null && walk.complete) {
+      const present = new Set(walk.entries.map(e => e.rel));
+      for (const [rel, file] of Object.entries(state.files)) {
+        if (present.has(rel)) continue;
+        if (file.sha256 !== null) result.gone.push({ path: rel, slug: file.slug });
+        delete state.files[rel];
+      }
+    }
+  } finally {
+    savePushState(opts.statePath, state);
+  }
+  return result;
+}

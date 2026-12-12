@@ -36,6 +36,10 @@ import {
   corsPreflightResponse,
   applyCorsHeaders,
 } from "./cors.ts";
+import { handleIngestRoute } from "./ingest.ts";
+import { handleHookRoute, HOOKS_PREFIX, isHookPath } from "./hooks.ts";
+import { TelegramInbound } from "../core/telegram/inbound.ts";
+import { runAsMember } from "../core/member-write-guard.ts";
 import {
   assertIngressConfig,
   evaluatePublicGuard,
@@ -58,9 +62,12 @@ import { RateLimiter, type RateLimiterOptions } from "../mcp/rate_limit.ts";
 import { resolveClientIp } from "./client-key.ts";
 import { createAdminAuth, type AdminAuth } from "./admin.ts";
 import { handleAdminApi } from "./admin-api.ts";
+import { handleConnectorCallbackPage } from "./admin-connectors.ts";
 import { serveAdminStatic } from "./admin-static.ts";
+import { handleAdminEventsRoute } from "./admin-events.ts";
 import type { AuthInfo } from "../core/auth-info.ts";
 import { assertNotWrapped } from "../core/startup-guard.ts";
+import { handleShareView } from "./share.ts";
 
 /** RFC 6749 §5.2-style throttle response for the rate-limited OAuth endpoints. */
 function rateLimited(): Response {
@@ -107,6 +114,37 @@ export const UNATTRIBUTED_RATE_KEY = "unknown";
  * caller can meter it against its own, wider budget instead of collapsing
  * everyone into a per-IP-sized one.
  */
+/**
+ * The /hooks/ limits: per client before the token lookup, per URL (one per
+ * person and integration) once a token matched. Telegram has its own
+ * (core/telegram/inbound.ts): it calls from a few addresses for every chat of
+ * the brain.
+ */
+export function hookRouteLimits(): {
+  allowRequest: (clientKey: string, pathname: string) => boolean;
+  allowAccepted: (key: string) => boolean;
+  admitUrl: (key: string) => boolean;
+  telegram: TelegramInbound;
+} {
+  // POST /hooks/<integration>/<token>: 30 requests a minute per client before
+  // the token lookup, then per URL a burst of 120 and 1,000 a day for matched
+  // tokens only, so bad tokens cannot starve the real sender and one person's
+  // sender cannot starve another's.
+  const perClient = new RateLimiter({ capacity: 30, refillPerSecond: 0.5 });
+  const accepted = new RateLimiter({ capacity: 120, refillPerSecond: 1000 / 86_400 });
+  // Before a matched URL's body is read, re-deliveries included: a burst of 30
+  // and 120 an hour, ample for VoiceNotes' retries.
+  const admitted = new RateLimiter({ capacity: 30, refillPerSecond: 120 / 3600 });
+  const telegram = new TelegramInbound();
+  return {
+    allowRequest: (clientKey, pathname) =>
+      pathname.startsWith(`${HOOKS_PREFIX}telegram/`) ? telegram.allowRequest(clientKey) : perClient.allow(clientKey),
+    allowAccepted: (key) => accepted.allow(key),
+    admitUrl: (key) => admitted.allow(key),
+    telegram,
+  };
+}
+
 export function resolveRateLimitBucket(
   clientIp: string | null,
   socketAddress: string | null | undefined,
@@ -161,7 +199,7 @@ export interface ServerOptions {
   publicBearerToken?: string;
   /**
    * Shared secret required to call MCP write tools (`index`,
-   * `page_*`, `link`/`unlink`, `add_tag`/`remove_tag`) on the
+   * `log_friction`, `page_*`, `link`/`unlink`, `add_*`, `jobs_*`) on the
    * internal `/mcp` path. Defends the docker-bridge surface from a
    * compromised sibling container. Wire from `MEMRAIN_INTERNAL_TOKEN` env /
    * `<secrets_prefix>/memrain-internal-token`. When unset, internal write
@@ -192,6 +230,29 @@ export interface ServerOptions {
 export interface ServerHandle {
   stop: () => Promise<void>;
   port: number;
+}
+
+/** How long shutdown lets in-flight requests finish (MCP calls included); well inside the 30 s stop_grace_period. */
+export const HTTP_DRAIN_MS = 10_000;
+
+/**
+ * Stop accepting connections and let in-flight requests finish, for at most
+ * `drainMs`. Bun's `stop()` closes idle keep-alive connections at once and
+ * each busy one after its response. Past the window it stops waiting rather
+ * than forcing: once a graceful stop is pending Bun ignores `stop(true)`
+ * (tests/serve_shutdown.test.ts), and the process exit cuts what is left.
+ */
+export async function stopHttpGracefully(
+  server: { stop: (force?: boolean) => Promise<void> },
+  drainMs: number,
+): Promise<"drained" | "timed_out"> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const outcome = await Promise.race([
+    server.stop().then(() => "drained" as const),
+    new Promise<"timed_out">((resolve) => { timer = setTimeout(resolve, drainMs, "timed_out"); }),
+  ]);
+  if (timer !== null) clearTimeout(timer);
+  return outcome;
 }
 
 export function startServer(opts: ServerOptions): ServerHandle {
@@ -240,6 +301,9 @@ export function startServer(opts: ServerOptions): ServerHandle {
   const registerRateLimiter = opts.oauthProvider
     ? new RateLimiter({ capacity: 5, refillPerSecond: 5 / 60 })
     : null;
+  // POST /ingest webhook capture — 100 events / 10 s per IP.
+  const ingestRateLimiter = new RateLimiter({ capacity: 100, refillPerSecond: 10 });
+  const hookLimits = hookRouteLimits();
   // Pre-auth brute-force throttle for the token-verification path below.
   // `verifyAccessToken` costs two DB SELECTs and runs only AFTER the public
   // guard REJECTED the request — `guard.allow` is false there, so the /mcp
@@ -380,7 +444,7 @@ export function startServer(opts: ServerOptions): ServerHandle {
   } else {
     console.warn(
       "[memrain] WARNING: MEMRAIN_INTERNAL_TOKEN not configured — MCP write " +
-        "tools (index, page_*, link, unlink, add_tag, remove_tag) are open " +
+        "tools (index, log_friction, page_*, link, add_*, jobs_*) are open " +
         "to any peer on the docker bridge. Configure the token via " +
         "<secrets_prefix>/memrain-internal-token (legacy: memex-internal-token) + fetch-secrets.sh.",
     );
@@ -462,6 +526,7 @@ export function startServer(opts: ServerOptions): ServerHandle {
                 ...(info.toolSurface ? { toolSurface: info.toolSurface } : {}),
                 ...(info.minTrust ? { minTrust: info.minTrust } : {}),
                 ...(info.memberId ? { memberId: info.memberId } : {}),
+                ...(info.collectionScoped ? { collectionScoped: info.collectionScoped } : {}),
                 isPublic: false,
               };
             } catch (e) {
@@ -614,6 +679,74 @@ export function startServer(opts: ServerOptions): ServerHandle {
           return handleRevokeRoute(req, oauthProvider);
         }
       }
+      // POST /ingest — webhook capture (OAuth write scope). The guard above
+      // resolved OAuth bearers on the public path; internal callers (no
+      // Cf-Connecting-Ip) present theirs here, so both ingress classes reach
+      // the handler with a resolved identity. Everything else — scope check,
+      // byte cap, content-type allowlist, idempotent job — lives in ingest.ts.
+      // Inbound webhooks: the token in the path is the credential (http/hooks.ts).
+      if (isHookPath(url.pathname)) {
+        const key = resolveRateLimitBucket(resolveClientIp(req), server.requestIP(req)?.address).key;
+        const res = await handleHookRoute(req, url, {
+          storage: opts.storage,
+          allowRequest: () => hookLimits.allowRequest(key, url.pathname),
+          allowAccepted: hookLimits.allowAccepted,
+          admitUrl: hookLimits.admitUrl,
+          telegram: hookLimits.telegram,
+          clientKey: key,
+        });
+        if (res) return res;
+      }
+      if (url.pathname === "/ingest" && req.method === "POST") {
+        let ingestAuth = oauthAuth;
+        if (!ingestAuth && opts.oauthProvider) {
+          const m = /^Bearer (.+)$/.exec(req.headers.get("Authorization") ?? "");
+          if (m && m[1]) {
+            try {
+              const info = await opts.oauthProvider.verifyAccessToken(m[1]);
+              assertAudience(info.resource, resolveIssuer(url, opts.publicUrl));
+              ingestAuth = {
+                token: info.token,
+                clientId: info.clientId,
+                scopes: info.scopes,
+                ...(info.sourceId != null ? { sourceId: info.sourceId } : {}),
+                ...(info.allowedSources != null
+                  ? { allowedSources: info.allowedSources }
+                  : {}),
+                ...(info.takesHolders != null
+                  ? { takesHolders: info.takesHolders }
+                  : {}),
+                ...(info.boundSlugPrefixes != null
+                  ? { boundSlugPrefixes: info.boundSlugPrefixes }
+                  : {}),
+                budgetUsdPerDay: info.budgetUsdPerDay,
+                ...(info.spendId ? { spendId: info.spendId } : {}),
+                ...(info.principal ? { principal: info.principal } : {}),
+                ...(info.toolSurface ? { toolSurface: info.toolSurface } : {}),
+                ...(info.minTrust ? { minTrust: info.minTrust } : {}),
+                ...(info.memberId ? { memberId: info.memberId } : {}),
+                ...(info.collectionScoped ? { collectionScoped: info.collectionScoped } : {}),
+                isPublic: guard.isPublic,
+              };
+            } catch (e) {
+              if (!(e instanceof InvalidTokenError)) {
+                console.error("[memrain] /ingest token verification error:", e);
+              }
+            }
+          }
+        }
+        const ip = resolveRateLimitBucket(
+          resolveClientIp(req),
+          server.requestIP(req)?.address,
+        ).key;
+        // A member's ingest is checked again in every write it makes (core/member-write-guard.ts).
+        return runAsMember(ingestAuth?.memberId, () => handleIngestRoute(req, {
+          storage: opts.storage,
+          ...(ingestAuth !== undefined ? { authInfo: ingestAuth } : {}),
+          allowRequest: () => ingestRateLimiter.allow(ip),
+          clientIp: ip,
+        }));
+      }
       if (url.pathname === "/mcp" && mcpHandler) {
         // Evaluate the internal-token gate once per request; the handler
         // enforces it only for write tools on the internal path (read
@@ -630,6 +763,8 @@ export function startServer(opts: ServerOptions): ServerHandle {
           issuer: resolveIssuer(url, opts.publicUrl),
         });
       }
+      const shared = await handleShareView(req, url, opts.storage);
+      if (shared) return shared;
       if (adminAuth && (url.pathname === "/admin" || url.pathname.startsWith("/admin/"))) {
         // A1 auth routes, then A2 data/provisioning routes (each gates on
         // requireAdmin itself). The embedded SPA (B/C) dispatches here later.
@@ -642,12 +777,20 @@ export function startServer(opts: ServerOptions): ServerHandle {
           adminSessionId: adminAuth.adminSessionId,
           sessionFresh: adminAuth.sessionFresh,
           signGrantPlan: adminAuth.signGrantPlan,
+          publicBearer: Boolean(opts.publicBearerToken),
           ...(opts.publicUrl ? { publicUrl: opts.publicUrl } : {}),
         });
         if (r2) return r2;
+        const rcb = await handleConnectorCallbackPage(req, url, { engine: opts.storage.engine() });
+        if (rcb) return rcb;
+        // SSE live-activity feed (deferred #2) — requireAdmin-gated.
+        const rsse = handleAdminEventsRoute(req, adminAuth.requireAdmin);
+        if (rsse) return rsse;
         // C: the built SPA (static dist + index.html fallback). Auth + the data
         // API above win; everything else under /admin is the front-end. GET only.
-        if (req.method === "GET") {
+        // An unknown data route is a 404, never the SPA's index.html: a removed
+        // route must not answer 200.
+        if (req.method === "GET" && !url.pathname.startsWith("/admin/api/")) {
           const r3 = await serveAdminStatic(url);
           if (r3) return r3;
         }
@@ -679,7 +822,9 @@ export function startServer(opts: ServerOptions): ServerHandle {
   return {
     port: server.port ?? opts.port,
     stop: async () => {
-      await server.stop(true);
+      if ((await stopHttpGracefully(server, HTTP_DRAIN_MS)) === "timed_out") {
+        console.error(`[memrain] requests still open after ${HTTP_DRAIN_MS / 1000}s; the exit closes them`);
+      }
     },
   };
 }

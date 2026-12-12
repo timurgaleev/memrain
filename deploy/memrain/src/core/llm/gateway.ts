@@ -200,8 +200,11 @@ const CLAUDE_5 = /claude-(?:haiku|sonnet|opus|fable|mythos)-5/;
  * non-default temperature with a 400, so it is dropped for them. They also
  * think by default, which bills output tokens on calls that only want a short
  * answer: Haiku 5.x and Sonnet 5 take `disabled`, Sonnet 5.5 refuses it and
- * takes `between_tools` instead. Opus 5.5 and Fable cannot turn thinking off,
- * so they keep the model default. Older models keep the caller's temperature.
+ * takes `between_tools` instead. Opus 5.5 and Fable cannot turn thinking off.
+ * Opus 5.5's thinking still counts against `maxTokens` and runs at `medium`
+ * effort by default, so it is asked for `low` effort (`output_config.effort`,
+ * the only control it takes; there is no separate thinking budget). Fable keeps
+ * the model default. Older models keep the caller's temperature.
  */
 export function generationFields(
   modelId: string,
@@ -209,13 +212,16 @@ export function generationFields(
   temperature: number,
 ): {
   inferenceConfig: { maxTokens: number; temperature?: number };
-  additionalModelRequestFields?: { thinking: { type: string } };
+  additionalModelRequestFields?: { thinking: { type: string } } | { output_config: { effort: string } };
 } {
   const id = modelId.toLowerCase();
   if (!CLAUDE_5.test(id)) return { inferenceConfig: { maxTokens, temperature } };
   const thinkingOff = id.includes("claude-sonnet-5-5")
     ? "between_tools"
     : /claude-(?:haiku|sonnet)-5/.test(id) ? "disabled" : undefined;
+  if (id.includes("claude-opus-5-5")) {
+    return { inferenceConfig: { maxTokens }, additionalModelRequestFields: { output_config: { effort: "low" } } };
+  }
   return {
     inferenceConfig: { maxTokens },
     ...(thinkingOff ? { additionalModelRequestFields: { thinking: { type: thinkingOff } } } : {}),

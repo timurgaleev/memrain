@@ -18,6 +18,7 @@
  */
 import type { Storage } from "./storage.ts";
 import { VERSION } from "../version.ts";
+import { andFolderDoc, andFolderPage, andFolderSlug, folderRestricted } from "./folder-access.ts";
 
 export interface BrainIdentity {
   version: string;
@@ -41,7 +42,11 @@ export async function brainIdentity(
   // told it holds nothing, not handed the whole brain. The fail-closed path
   // hands us a one-element sentinel that matches no real source, and it has to
   // land in this branch too.
-  const scope = sourceIds === undefined ? null : sourceIds;
+  // Under folder rules an unscoped caller (the owner's key) counts over every
+  // source, without what the rules close to it (core/folder-access.ts).
+  const scope = sourceIds !== undefined ? sourceIds
+    : folderRestricted() ? (await engine.query<{ ids: string[] }>(`SELECT COALESCE(array_agg(id), '{}') AS ids FROM sources`)).rows[0]?.ids ?? []
+    : null;
   if (scope === null) {
     const [stats, pagesRow, sourcesRow, createdRow] = await Promise.all([
       storage.stats(),
@@ -67,29 +72,29 @@ export async function brainIdentity(
   const [docsRow, chunksRow, embsRow, pagesRow, createdRow, sourcesRow] =
     await Promise.all([
     engine.query<{ c: number }>(
-      "SELECT COUNT(*)::int AS c FROM documents WHERE source_id = ANY($1)",
+      `SELECT COUNT(*)::int AS c FROM documents WHERE source_id = ANY($1)${andFolderDoc("documents")}`,
       [scope],
     ),
     engine.query<{ c: number }>(
       `SELECT COUNT(*)::int AS c FROM chunks ch
          JOIN documents d ON d.id = ch.document_id
-        WHERE d.source_id = ANY($1)`,
+        WHERE d.source_id = ANY($1)${andFolderDoc("d")}`,
       [scope],
     ),
     engine.query<{ c: number }>(
       `SELECT COUNT(*)::int AS c FROM embeddings e
          JOIN chunks ch ON ch.id = e.chunk_id
          JOIN documents d ON d.id = ch.document_id
-        WHERE d.source_id = ANY($1)`,
+        WHERE d.source_id = ANY($1)${andFolderDoc("d")}`,
       [scope],
     ),
     engine.query<{ c: number }>(
-      "SELECT COUNT(*)::int AS c FROM pages WHERE deleted_at IS NULL AND source_id = ANY($1)",
+      `SELECT COUNT(*)::int AS c FROM pages WHERE deleted_at IS NULL AND source_id = ANY($1)${andFolderSlug("pages.source_id", "pages.slug")}${andFolderPage("pages.slug")}`,
       [scope],
     ),
     engine.query<{ created_at: string | null }>(
       `SELECT MIN(created_at)::text AS created_at FROM pages
-        WHERE deleted_at IS NULL AND source_id = ANY($1)`,
+        WHERE deleted_at IS NULL AND source_id = ANY($1)${andFolderSlug("pages.source_id", "pages.slug")}${andFolderPage("pages.slug")}`,
       [scope],
     ),
     // Count the sources that actually EXIST in the grant, not the length of the

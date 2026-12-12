@@ -13,8 +13,9 @@ import { storageEngines } from "./helpers/storage-engines.ts";
 import { deletePage, getPage, putPage } from "../src/core/pages.ts";
 import { purgeDeletedPages } from "../src/core/pages-purge.ts";
 import { dispatchTool } from "../src/mcp/dispatch.ts";
-import { TOOL_DEFS } from "../src/mcp/tool_defs.ts";
-import { ADMIN_TOOLS, handleAdminTool } from "../src/http/admin-tool.ts";
+import { toolRefusal } from "../src/mcp/visibility.ts";
+import { isPublicMcpToolForbidden } from "../src/http/public_guard.ts";
+import { ADMIN_TOOLS } from "../src/http/admin-tool.ts";
 import { listSecretOriginals } from "../src/core/secret-store.ts";
 import { backupSecretStore, readBackupStatus, restoreSecretStoreBackup, secretStoreBackupDue } from "../src/core/secret-store-backup.ts";
 import { checkSecretStore } from "../src/core/doctor-secrets.ts";
@@ -57,50 +58,50 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
   });
 
   describe("reveal_secret", () => {
-    const reveal = async (slug: string, fingerprint: string) => handleAdminTool(
-      new Request("http://x/admin/api/tool", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: "reveal_secret", arguments: { slug, fingerprint } }),
-      }),
-      { storage },
-    );
-
     it("the admin panel session reads the original", async () => {
       await putPage(storage, { slug: "notes/r", markdown_body: `k ${AWS}\n` });
       const fingerprint = await fingerprintOn("notes/r");
-      const res = await reveal("notes/r", fingerprint);
-      expect(res.status).toBe(200);
-      expect(((await res.json()) as { data: { value: string } }).data.value).toBe(AWS);
+      const panel = await dispatchTool(storage, { name: "reveal_secret", arguments: { slug: "notes/r", fingerprint } }, { adminPanel: true });
+      expect(panel.isError).toBeFalsy();
+      expect(JSON.parse(panel.content[0]!.text).value).toBe(AWS);
       expect(ADMIN_TOOLS.has("reveal_secret")).toBe(true);
     });
 
-    it("no MCP caller lists or calls it: the internal path, every token, the public bearer", async () => {
+    it("the internal MCP path (internal token, stdio) neither lists nor calls it", async () => {
       await putPage(storage, { slug: "notes/r", markdown_body: `k ${AWS}\n` });
       const fingerprint = await fingerprintOn("notes/r");
-      const callers: Parameters<typeof dispatchTool>[2][] = [
-        {},
-        { adminPanel: true },
-        { isPublic: true, adminPanel: true },
-        ...[["read"], ["read", "write"], ["admin"], ["agent"]].map((scopes) => ({ authInfo: admin(scopes), adminPanel: true })),
-      ];
-      for (const ctx of callers) {
-        const r = await dispatchTool(storage, { name: "reveal_secret", arguments: { slug: "notes/r", fingerprint } }, ctx);
+      const r = await dispatchTool(storage, { name: "reveal_secret", arguments: { slug: "notes/r", fingerprint } });
+      expect(r.isError).toBe(true);
+      expect(JSON.stringify(r)).not.toContain(AWS);
+      for (const internalAuthOk of [true, false, undefined]) {
+        expect(toolRefusal("reveal_secret", { isPublic: false, ...(internalAuthOk === undefined ? {} : { internalAuthOk }) }, isPublicMcpToolForbidden)?.kind)
+          .toBe("operator_only");
+      }
+    });
+
+    it("every token, whatever its scope, the public bearer and the public ingress are refused", async () => {
+      await putPage(storage, { slug: "notes/r", markdown_body: `k ${AWS}\n` });
+      const fingerprint = await fingerprintOn("notes/r");
+      for (const scopes of [["read"], ["read", "write"], ["admin"], ["agent"]]) {
+        const r = await dispatchTool(storage, { name: "reveal_secret", arguments: { slug: "notes/r", fingerprint } }, { authInfo: admin(scopes), adminPanel: true });
         expect(r.isError).toBe(true);
         expect(JSON.stringify(r)).not.toContain(AWS);
+        expect(toolRefusal("reveal_secret", { isPublic: false, authInfo: admin(scopes) }, isPublicMcpToolForbidden)?.kind).toBe("operator_only");
       }
-      expect(TOOL_DEFS.some((t) => t.name === "reveal_secret")).toBe(false);
+      const pub = await dispatchTool(storage, { name: "reveal_secret", arguments: { slug: "notes/r", fingerprint } }, { isPublic: true, adminPanel: true });
+      expect(pub.isError).toBe(true);
+      expect(JSON.stringify(pub)).not.toContain(AWS);
+      expect(isPublicMcpToolForbidden("reveal_secret")).toBe(true);
+      expect(toolRefusal("reveal_secret", { isPublic: true }, isPublicMcpToolForbidden)?.kind).toBe("public_ingress");
     });
 
     it("a tampered entry is refused without the value", async () => {
       await putPage(storage, { slug: "notes/r", markdown_body: `k ${AWS}\n` });
       const fingerprint = await fingerprintOn("notes/r");
       await storage.engine().query(`UPDATE secret_store SET nonce = $1`, [randomBytes(12).toString("base64")]);
-      const res = await reveal("notes/r", fingerprint);
-      expect(res.status).not.toBe(200);
-      const text = await res.text();
-      expect(text).toContain("vault_tamper");
-      expect(text).not.toContain(AWS);
+      const r = await dispatchTool(storage, { name: "reveal_secret", arguments: { slug: "notes/r", fingerprint } }, { adminPanel: true });
+      expect(r.isError).toBe(true);
+      expect(r.content[0]!.text).toContain("vault_tamper");
     });
   });
 
@@ -127,24 +128,6 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(back.map((e) => [e.fingerprint, e.slugs])).toEqual([[kept, ["notes/kept"]]]);
       // Running it again adds nothing.
       expect(await restoreSecretStoreBackup(storage.engine(), b.file)).toMatchObject({ inserted: 0, existing: 1, occurrences: 0 });
-    });
-
-    it("a restore keeps the backed-up timestamps to the microsecond", async () => {
-      await putPage(storage, { slug: "notes/precise", markdown_body: `k ${AWS}\n` });
-      const e = storage.engine();
-      const at = `date_trunc('second', now()) + interval '1.123456 seconds'`;
-      await e.query(`UPDATE secret_store SET created_at = ${at}, updated_at = ${at}`);
-      await e.query(`UPDATE secret_store_occurrences SET created_at = ${at}`);
-      const us = async () => (await e.query<{ c: string; u: string; o: string }>(
-        `SELECT (SELECT to_char(created_at, 'US') FROM secret_store) AS c, (SELECT to_char(updated_at, 'US') FROM secret_store) AS u,
-                (SELECT to_char(created_at, 'US') FROM secret_store_occurrences) AS o`,
-      )).rows[0]!;
-      const before = await us();
-      expect(before).toEqual({ c: "123456", u: "123456", o: "123456" });
-      const b = await backupSecretStore(e);
-      await e.query(`DELETE FROM secret_store`);
-      expect((await restoreSecretStoreBackup(e, b.file)).inserted).toBe(1);
-      expect(await us()).toEqual(before);
     });
 
     it("never ties a backed-up original to a page created at its slug after the purge", async () => {

@@ -8,6 +8,7 @@
  * tenant and survive; client_credentials-only clients keep following the row.
  */
 import { AsyncLocalStorage } from "node:async_hooks";
+import { readsExactly } from "./helpers/collections.ts";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -124,9 +125,11 @@ describe("rescope across a tenant move", () => {
     const { client } = await register(undefined, "client");
     const pair = await unboundPair(client);
 
+    // The client reads default and tina through collections; the rescope changes only its fence.
+    await readsExactly(storage.engine(), { kind: "client", id: client.client_id }, ["default", "tina"]);
     const res = await provider.rescopeClient(
       client.client_id,
-      { sourceId: "default", federatedRead: ["default", "tina"], boundSlugPrefixes: ["inbox"] },
+      { sourceId: "default", boundSlugPrefixes: ["inbox"] },
       CLI,
     );
     expect(res.revokedUnbound).toEqual({ accessTokens: 0, refreshTokens: 0, codes: 0 });

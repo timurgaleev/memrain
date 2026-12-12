@@ -3,6 +3,7 @@
  * and up again.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { runMigrationsSwitched } from "./helpers/collections.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -46,7 +47,7 @@ describe("migration 122", () => {
     const n = await e.query<{ n: number }>(`SELECT count(*)::int AS n FROM page_versions`);
     expect(n.rows[0]!.n).toBe(1);
 
-    const again = await runMigrations(e);
+    const again = await runMigrationsSwitched(e);
     expect(again.applied.map((m) => m.id)).toEqual([122, ...later.reverse()]);
     expect(await shape()).toEqual({ table: true, column: true });
   });

@@ -22,11 +22,15 @@
 
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { Engine } from "./engine/interface.ts";
-import type { PrincipalRef } from "./auth-info.ts";
+import { effectiveReadSourceIds, type PrincipalRef } from "./auth-info.ts";
 import { isTrustTier, trustRank, type TrustTier } from "./trust-tier.ts";
 import { isToolSurface, type ToolSurface } from "../mcp/surface.ts";
-import { liveOwnerMember, memberRequired } from "./caller-access.ts";
+import { memberAccess, memberRequired, throughMember, writeMemberAudit } from "./members.ts";
+import { ACCESS_STATE_COLUMN, collectionReads, parseAccessState, unboundWarningDue, withCollectionReads } from "./collection-access.ts";
+import { AccessModelError, assertLegacyListsWritable, legacyListsFrozen } from "./collection-holders.ts";
+import type { ScopedCredential } from "./collections.ts";
 import { validateSlug as validatePageSlug } from "./pages.ts";
+import { INGEST_CAPTURE_JOB_KIND, TRANSCRIPTS_INGEST_JOB_KIND } from "./jobs/kinds.ts";
 import {
   hasScope,
   intersectGrantedScopes,
@@ -35,9 +39,6 @@ import {
   assertAllowedScopes,
   RETIRED_SCOPES,
 } from "./scope.ts";
-
-/** Job kinds a pre-Lite build queued with a credential's principal in the payload. */
-const QUEUED_INGEST_JOB_KINDS = ["ingest_capture", "transcripts_ingest"];
 
 // ---------------------------------------------------------------------------
 // Local helpers
@@ -69,6 +70,15 @@ function isUndefinedColumnError(err: unknown, column: string): boolean {
   return (
     message.includes("does not exist") && message.includes(column)
   );
+}
+
+/** True when the error is Postgres "undefined table" (SQLSTATE 42P01) for the named relation, on either engine. */
+function isUndefinedRelation(err: unknown, relation: string): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code = (err as { code?: string }).code;
+  const message = (err as { message?: string }).message ?? "";
+  if (code === "42P01") return message.includes(relation);
+  return message.includes("does not exist") && message.includes(relation);
 }
 
 /**
@@ -428,6 +438,8 @@ export interface AuthInfo {
   minTrust?: TrustTier;
   /** The enabled member the credential is bound to. */
   memberId?: string;
+  /** The brain reads through collections: `allowedSources` is the whole read set (core/collection-access.ts). */
+  collectionScoped?: true;
 }
 
 /** A live grant read back from a principal reference: no bearer, no expiry. */
@@ -455,17 +467,12 @@ function toCapUsd(raw: unknown): number | null {
   return n;
 }
 
-/**
- * A credential with a read floor (min_trust) is refused. This build keeps no
- * trust tiers to filter reads by, so honouring the credential would let it
- * read more than it was issued for.
- */
-function readFloor(raw: unknown): Record<string, never> {
+/** A row's min_trust as AuthInfo carries it: absent for none. A value that
+ *  names no tier fails the token rather than lifting the floor. */
+function readFloor(raw: unknown): { minTrust?: TrustTier } {
   if (raw === undefined || raw === null) return {};
-  throw new InvalidTokenError(
-    "credential_unsupported: this credential carries a read floor (min_trust), which this brain does not enforce; " +
-      "ask the brain operator to issue a credential without one",
-  );
+  if (isTrustTier(raw)) return { minTrust: raw };
+  throw new InvalidTokenError("Corrupt min_trust on credential row");
 }
 
 /** A row's tool_surface as AuthInfo carries it: absent for full. An
@@ -897,7 +904,7 @@ export interface GrantActor {
 
 const UNATTRIBUTED_GRANT: GrantActor = { actor: "unattributed", via: "cli" };
 
-function patSnapshot(row: {
+export function patSnapshot(row: {
   name: string;
   scopes: unknown;
   permissions: unknown;
@@ -1170,23 +1177,26 @@ async function revokeGrantIn(
  * across the deploy window. member_id is only dropped when it does not exist,
  * and then no member can be bound, so no refusal is lost.
  */
-interface VerifierColumns {
+export interface VerifierColumns {
   members: boolean;
   surface: boolean;
   floor: boolean;
+  /** access_state (migration 218): which access model the brain reads through, and its revision. */
+  access: boolean;
 }
 
-const ALL_VERIFIER_COLUMNS: VerifierColumns = { members: true, surface: true, floor: true };
+const ALL_VERIFIER_COLUMNS: VerifierColumns = { members: true, surface: true, floor: true, access: true };
 
 /** The PAT columns the verifier reads. */
-function patSelect(cols: VerifierColumns): string {
+export function patSelect(cols: VerifierColumns): string {
   return "id, name, permissions, scopes, budget_usd_per_day" +
     (cols.members ? ", member_id" : "") +
     (cols.surface ? ", tool_surface" : "") +
-    (cols.floor ? ", min_trust" : "");
+    (cols.floor ? ", min_trust" : "") +
+    (cols.access ? `, ${ACCESS_STATE_COLUMN}` : "");
 }
 
-function oauthGrantSelect(cols: VerifierColumns = ALL_VERIFIER_COLUMNS): string {
+export function oauthGrantSelect(cols: VerifierColumns = ALL_VERIFIER_COLUMNS): string {
   return `SELECT t.client_id, t.scopes, t.expires_at, t.resource, t.family_id, t.revoked_at, c.client_name,
               CASE WHEN t.grant_bound THEN t.source_id      ELSE c.source_id      END AS source_id,
               CASE WHEN t.grant_bound THEN t.federated_read ELSE c.federated_read END AS federated_read,
@@ -1203,10 +1213,27 @@ function oauthGrantSelect(cols: VerifierColumns = ALL_VERIFIER_COLUMNS): string 
               CASE WHEN t.grant_bound THEN e.member_id END AS grant_member_id,
               c.member_id AS client_member_id` : ""}${cols.surface ? `,
               c.tool_surface` : ""}${cols.floor ? `,
-              c.min_trust` : ""}
+              c.min_trust` : ""}${cols.access ? `,
+              ${ACCESS_STATE_COLUMN}` : ""}
        FROM oauth_tokens t
        LEFT JOIN oauth_clients c ON c.client_id = t.client_id
        LEFT JOIN oauth_enrollments e ON t.grant_bound AND e.id = t.grant_id`;
+}
+
+/** What the collections model needs of a verified row: the access state read with it, and which credential it is. */
+interface CollectionRef {
+  state: unknown;
+  /** null: a grant-bound token issued before grant ids, which names no enrollment. */
+  cred: ScopedCredential | null;
+}
+
+function patCollectionRef(row: Record<string, unknown>): CollectionRef {
+  return { state: row.access_state, cred: { kind: "token", id: String(row.name) } };
+}
+
+function oauthCollectionRef(row: Record<string, unknown>): CollectionRef {
+  if (row.grant_bound !== true) return { state: row.access_state, cred: { kind: "client", id: String(row.client_id) } };
+  return { state: row.access_state, cred: typeof row.grant_id === "string" ? { kind: "enrollment", id: row.grant_id } : null };
 }
 
 /**
@@ -1214,7 +1241,7 @@ function oauthGrantSelect(cols: VerifierColumns = ALL_VERIFIER_COLUMNS): string 
  * its enrollment or its scopes no longer allow it. `expiryNow` null skips the
  * expiry check (a queued job re-checking a session, not a live bearer).
  */
-function oauthGrantFromRow(
+export function oauthGrantFromRow(
   row: Record<string, unknown>,
   expiryNow: number | null,
 ): PrincipalGrant & { expiresAt: number | undefined; resource: URL | undefined } {
@@ -1285,7 +1312,7 @@ function oauthGrantFromRow(
 }
 
 /** The grant a legacy access_tokens (PAT) row carries. */
-function legacyGrantFromRow(row: Record<string, unknown>): PrincipalGrant {
+export function legacyGrantFromRow(row: Record<string, unknown>): PrincipalGrant {
   const name = row.name as string;
   // Absent on the pre-`permissions` fallback query, and NULL on rows
   // written before the column existed — both fall through to the default.
@@ -1339,6 +1366,44 @@ function legacyGrantFromRow(row: Record<string, unknown>): PrincipalGrant {
     budgetUsdPerDay: toCapUsd(row.budget_usd_per_day),
   };
 }
+
+/** The sources and scopes a personal access token row holds, read the way the verifier reads them. */
+export interface PatGrantView {
+  write_source: string;
+  read_sources: string[];
+  scopes: string[];
+  takes_holders: string[] | null;
+}
+
+export function patGrantView(row: { permissions: unknown; scopes: unknown }): PatGrantView {
+  const g = legacyGrantFromRow({ name: "", permissions: row.permissions, scopes: row.scopes });
+  const writeSource = g.sourceId ?? "default";
+  return {
+    write_source: writeSource,
+    read_sources: g.allowedSources ?? [writeSource],
+    scopes: g.scopes,
+    takes_holders: g.takesHolders ?? null,
+  };
+}
+
+/** The source a token writes to: the first of its grant, else the `default` floor. */
+function patWriteSource(snapshot: PatGrantSnapshot): string {
+  const grant = snapshot.source_id;
+  return typeof grant === "string" ? grant : Array.isArray(grant) && typeof grant[0] === "string" ? grant[0] : "default";
+}
+
+/** A token's stored read grant for `list`: its write source first, every source registered. */
+async function readSetGrant(tx: Engine, writeSource: string, list: string[]): Promise<string | string[]> {
+  const wanted = Array.from(new Set([writeSource, ...list]));
+  const known = await tx.query<{ id: string }>("SELECT id FROM sources WHERE id = ANY($1::text[])", [wanted]);
+  const knownIds = new Set(known.rows.map((r) => r.id));
+  const missing = wanted.filter((id) => !knownIds.has(id));
+  if (missing.length > 0) throw new Error(`Unknown source '${missing.join("', '")}'`);
+  return wanted.length > 1 ? wanted : writeSource;
+}
+
+/** The label of an enrollment code a member issued for itself, on its own session. */
+export const MEMBER_APP_ENROLLMENT_LABEL = "app-connect";
 
 export class OAuthProvider {
   private engine: Engine;
@@ -1612,170 +1677,184 @@ export class OAuthProvider {
     change: GrantChange,
     opts: GrantMutationOptions,
   ): Promise<GrantMutationResult> {
-    return this.engine.transaction(async (tx) => {
-      const locked = await tx.query<{
-        source_id: string | null;
-        federated_read: string[] | null;
-        bound_slug_prefixes: string[] | null;
-        tenant_mode: string | null;
-        grant_revision: number;
-        grant_types: string[] | null;
-        access_ttl_seconds: number | null;
-        refresh_ttl_seconds: number | null;
-        client_secret_hash: string | null;
-        scope: string | null;
-        tool_surface: string | null;
-        budget_usd_per_day: unknown;
-        min_trust: string | null;
-      }>(
-        `SELECT source_id, federated_read, bound_slug_prefixes, tenant_mode, grant_revision, grant_types,
-                access_ttl_seconds, refresh_ttl_seconds, client_secret_hash, scope,
-                tool_surface, budget_usd_per_day, min_trust
-           FROM oauth_clients
-          WHERE client_id = $1 AND deleted_at IS NULL
-          FOR UPDATE`,
-        [clientId],
-      );
-      const row = locked.rows[0];
-      if (!row) throw new GrantNotFoundError(clientId);
-      const current = Number(row.grant_revision);
-      if (opts.expectedRevision !== undefined && opts.expectedRevision !== current) {
-        throw new GrantConflictError(opts.expectedRevision, current);
-      }
+    return this.engine.transaction((tx) => this.rescopeClientIn(tx, clientId, change, opts));
+  }
 
-      const sourceId = change.sourceId ?? row.source_id;
-      const federated =
-        change.federatedRead ?? (change.sourceId !== undefined ? [change.sourceId] : row.federated_read ?? []);
-      const scope = await this.validateGrantChange(tx, change);
-      // The same refusal register-client makes: with /authorize auto-approving,
-      // a public client moved into client mode would mint tokens on its
-      // client_id alone, and every sign-in would be refused from then on.
-      if (
-        change.tenantMode === "client" &&
-        parseTenantMode(row.tenant_mode) !== "client" &&
-        needsOperatorConsent({
-          ...(row.client_secret_hash === null ? {} : { client_secret: row.client_secret_hash }),
-          tenant_mode: "client",
-        }) &&
-        !oauthRequireLoginFromEnv()
-      ) {
-        throw new GrantValidationError([
-          {
-            code: "public_client_mode",
-            detail:
-              "a public client cannot be moved to client tenant mode while /authorize auto-approves; " +
-              "keep enrollment mode or leave MEMRAIN_OAUTH_REQUIRE_LOGIN on (the default)",
-          },
-        ]);
-      }
+  /** `rescopeClient` inside a transaction the caller holds, so several grant changes commit or fail together. */
+  async rescopeClientIn(
+    tx: Engine,
+    clientId: string,
+    change: GrantChange,
+    opts: GrantMutationOptions,
+  ): Promise<GrantMutationResult> {
+    // The switch lock comes before this client's row lock, in the order a legacy list writer takes them.
+    const frozen = change.federatedRead !== undefined || change.sourceId !== undefined ? await legacyListsFrozen(tx) : false;
+    const locked = await tx.query<{
+      source_id: string | null;
+      federated_read: string[] | null;
+      bound_slug_prefixes: string[] | null;
+      tenant_mode: string | null;
+      grant_revision: number;
+      grant_types: string[] | null;
+      access_ttl_seconds: number | null;
+      refresh_ttl_seconds: number | null;
+      client_secret_hash: string | null;
+      scope: string | null;
+      tool_surface: string | null;
+      budget_usd_per_day: unknown;
+      min_trust: string | null;
+    }>(
+      `SELECT source_id, federated_read, bound_slug_prefixes, tenant_mode, grant_revision, grant_types,
+              access_ttl_seconds, refresh_ttl_seconds, client_secret_hash, scope,
+              tool_surface, budget_usd_per_day, min_trust
+         FROM oauth_clients
+        WHERE client_id = $1 AND deleted_at IS NULL
+        FOR UPDATE`,
+      [clientId],
+    );
+    const row = locked.rows[0];
+    if (!row) throw new GrantNotFoundError(clientId);
+    const current = Number(row.grant_revision);
+    if (opts.expectedRevision !== undefined && opts.expectedRevision !== current) {
+      throw new GrantConflictError(opts.expectedRevision, current);
+    }
 
-      const before = clientGrantSnapshot(row);
-      const fence =
-        change.boundSlugPrefixes === undefined
-          ? row.bound_slug_prefixes
-          : change.boundSlugPrefixes.length > 0
-            ? change.boundSlugPrefixes
-            : null;
-      // The locked row overlaid with only what the change names: an omitted
-      // field keeps its stored value, never a default.
-      const after = clientGrantSnapshot({
-        source_id: sourceId,
-        federated_read: federated,
-        bound_slug_prefixes: fence,
-        tenant_mode: change.tenantMode ?? row.tenant_mode,
-        scope: scope ?? row.scope,
-        tool_surface: change.toolSurface ?? row.tool_surface,
-        budget_usd_per_day: change.budgetUsdPerDay === undefined ? row.budget_usd_per_day : change.budgetUsdPerDay,
-        min_trust: change.minTrust === undefined ? row.min_trust : change.minTrust,
-      });
-      const changed = grantDiff(before, after);
-      const widens = grantWidens(before, after);
-      const planHash = opts.signPlan?.(grantPlanCanonical(clientId, current, after));
-      const ttlsBefore = {
-        accessTtlSeconds: row.access_ttl_seconds === null ? null : Number(row.access_ttl_seconds),
-        refreshTtlSeconds: row.refresh_ttl_seconds === null ? null : Number(row.refresh_ttl_seconds),
-      };
-      const ttls = {
-        accessTtlSeconds: change.accessTtlSeconds === undefined ? ttlsBefore.accessTtlSeconds : change.accessTtlSeconds,
-        refreshTtlSeconds: change.refreshTtlSeconds === undefined ? ttlsBefore.refreshTtlSeconds : change.refreshTtlSeconds,
-      };
-      // Lifetimes are not part of the tenancy snapshot, but a change to them is
-      // recorded alongside it when one was asked for.
-      const setsTtl = change.accessTtlSeconds !== undefined || change.refreshTtlSeconds !== undefined;
-      const auditBefore = setsTtl
-        ? { ...before, access_ttl_seconds: ttlsBefore.accessTtlSeconds, refresh_ttl_seconds: ttlsBefore.refreshTtlSeconds }
-        : before;
-      const auditAfter = setsTtl
-        ? { ...after, access_ttl_seconds: ttls.accessTtlSeconds, refresh_ttl_seconds: ttls.refreshTtlSeconds }
-        : after;
-      // Only the authorization-code flow puts a person behind an unbound token;
-      // a client_credentials-only client's tokens stay the machine's and follow
-      // the client row as before.
-      const movesTenant =
-        (changed.includes("source_id") || changed.includes("tenant_mode")) &&
-        (row.grant_types ?? []).includes("authorization_code");
-      const plan = { before, after, changed, widens, ...(planHash === undefined ? {} : { planHash }) };
-      if (opts.dryRun) {
-        const revokedUnbound = movesTenant ? await countUnbound(tx, clientId) : NO_UNBOUND_REVOKED;
-        return { clientId, revision: current, ...plan, dryRun: true, revokedUnbound, ttls };
-      }
-      if (opts.expectedPlanHash !== undefined && (planHash === undefined || !samePlanHash(planHash, opts.expectedPlanHash))) {
-        throw new GrantPlanChangedError();
-      }
-      if (opts.stepUpFresh === false && widens.length > 0) throw new GrantReauthRequiredError(widens);
+    const sourceId = change.sourceId ?? row.source_id;
+    // Collections decide what the client reads, so its old read list is frozen: a new read list is refused, and a
+    // new write source leaves the list as it was. A client with no list is refused a new write source too (its
+    // list would have been that source), so the frozen lists stay exactly as the switch found them.
+    if (frozen && (change.federatedRead !== undefined || (row.federated_read ?? []).length === 0)) throw new AccessModelError();
+    const federated =
+      change.federatedRead ?? (change.sourceId !== undefined && !frozen ? [change.sourceId] : row.federated_read ?? []);
+    const scope = await this.validateGrantChange(tx, change);
+    // The same refusal register-client makes: with /authorize auto-approving,
+    // a public client moved into client mode would mint tokens on its
+    // client_id alone, and every sign-in would be refused from then on.
+    if (
+      change.tenantMode === "client" &&
+      parseTenantMode(row.tenant_mode) !== "client" &&
+      needsOperatorConsent({
+        ...(row.client_secret_hash === null ? {} : { client_secret: row.client_secret_hash }),
+        tenant_mode: "client",
+      }) &&
+      !oauthRequireLoginFromEnv()
+    ) {
+      throw new GrantValidationError([
+        {
+          code: "public_client_mode",
+          detail:
+            "a public client cannot be moved to client tenant mode while /authorize auto-approves; " +
+            "keep enrollment mode or leave MEMRAIN_OAUTH_REQUIRE_LOGIN on (the default)",
+        },
+      ]);
+    }
 
-      const setFence = change.boundSlugPrefixes !== undefined;
-      const applied = await tx.query<{ revision: number }>(
-        `WITH u AS (
-           UPDATE oauth_clients
-              SET source_id = $2, federated_read = $3::text[],
-                  bound_slug_prefixes = CASE WHEN $5::boolean THEN $4::text[]
-                                             ELSE bound_slug_prefixes END,
-                  tenant_mode = COALESCE($6, tenant_mode),
-                  access_ttl_seconds = CASE WHEN $11::boolean THEN $12::integer ELSE access_ttl_seconds END,
-                  refresh_ttl_seconds = CASE WHEN $13::boolean THEN $14::integer ELSE refresh_ttl_seconds END,
-                  scope = COALESCE($15::text, scope),
-                  tool_surface = COALESCE($16::text, tool_surface),
-                  budget_usd_per_day = CASE WHEN $17::boolean THEN $18::numeric ELSE budget_usd_per_day END,
-                  min_trust = CASE WHEN $19::boolean THEN $20::text ELSE min_trust END,
-                  grant_revision = grant_revision + 1
-            WHERE client_id = $1 AND deleted_at IS NULL
-            RETURNING grant_revision
-         )
-         INSERT INTO oauth_grant_audit (client_id, revision, actor, via, before, after)
-         SELECT $1, u.grant_revision, $7, $8, $9::text::jsonb, $10::text::jsonb FROM u
-         RETURNING revision`,
-        [
-          clientId,
-          sourceId,
-          federated,
-          setFence && change.boundSlugPrefixes!.length > 0 ? change.boundSlugPrefixes : null,
-          setFence,
-          change.tenantMode ?? null,
-          opts.actor,
-          opts.via,
-          JSON.stringify(auditBefore),
-          JSON.stringify(auditAfter),
-          change.accessTtlSeconds !== undefined,
-          change.accessTtlSeconds ?? null,
-          change.refreshTtlSeconds !== undefined,
-          change.refreshTtlSeconds ?? null,
-          scope ?? null,
-          change.toolSurface ?? null,
-          change.budgetUsdPerDay !== undefined,
-          change.budgetUsdPerDay ?? null,
-          change.minTrust !== undefined,
-          change.minTrust ?? null,
-        ],
-      );
-      const revision = applied.rows[0]?.revision;
-      // The row is locked, so the UPDATE cannot miss it; a missing row here
-      // means the invariant broke and the change must not look applied.
-      if (revision === undefined) throw new Error(`grant write for "${clientId}" affected no row`);
-      const revokedUnbound = movesTenant ? await deleteUnbound(tx, clientId) : NO_UNBOUND_REVOKED;
-      if (scope !== undefined) await narrowIssuedTokens(tx, clientId, after.scopes);
-      return { clientId, revision: Number(revision), ...plan, dryRun: false, revokedUnbound, ttls };
+    const before = clientGrantSnapshot(row);
+    const fence =
+      change.boundSlugPrefixes === undefined
+        ? row.bound_slug_prefixes
+        : change.boundSlugPrefixes.length > 0
+          ? change.boundSlugPrefixes
+          : null;
+    // The locked row overlaid with only what the change names: an omitted
+    // field keeps its stored value, never a default.
+    const after = clientGrantSnapshot({
+      source_id: sourceId,
+      federated_read: federated,
+      bound_slug_prefixes: fence,
+      tenant_mode: change.tenantMode ?? row.tenant_mode,
+      scope: scope ?? row.scope,
+      tool_surface: change.toolSurface ?? row.tool_surface,
+      budget_usd_per_day: change.budgetUsdPerDay === undefined ? row.budget_usd_per_day : change.budgetUsdPerDay,
+      min_trust: change.minTrust === undefined ? row.min_trust : change.minTrust,
     });
+    const changed = grantDiff(before, after);
+    const widens = grantWidens(before, after);
+    const planHash = opts.signPlan?.(grantPlanCanonical(clientId, current, after));
+    const ttlsBefore = {
+      accessTtlSeconds: row.access_ttl_seconds === null ? null : Number(row.access_ttl_seconds),
+      refreshTtlSeconds: row.refresh_ttl_seconds === null ? null : Number(row.refresh_ttl_seconds),
+    };
+    const ttls = {
+      accessTtlSeconds: change.accessTtlSeconds === undefined ? ttlsBefore.accessTtlSeconds : change.accessTtlSeconds,
+      refreshTtlSeconds: change.refreshTtlSeconds === undefined ? ttlsBefore.refreshTtlSeconds : change.refreshTtlSeconds,
+    };
+    // Lifetimes are not part of the tenancy snapshot, but a change to them is
+    // recorded alongside it when one was asked for.
+    const setsTtl = change.accessTtlSeconds !== undefined || change.refreshTtlSeconds !== undefined;
+    const auditBefore = setsTtl
+      ? { ...before, access_ttl_seconds: ttlsBefore.accessTtlSeconds, refresh_ttl_seconds: ttlsBefore.refreshTtlSeconds }
+      : before;
+    const auditAfter = setsTtl
+      ? { ...after, access_ttl_seconds: ttls.accessTtlSeconds, refresh_ttl_seconds: ttls.refreshTtlSeconds }
+      : after;
+    // Only the authorization-code flow puts a person behind an unbound token;
+    // a client_credentials-only client's tokens stay the machine's and follow
+    // the client row as before.
+    const movesTenant =
+      (changed.includes("source_id") || changed.includes("tenant_mode")) &&
+      (row.grant_types ?? []).includes("authorization_code");
+    const plan = { before, after, changed, widens, ...(planHash === undefined ? {} : { planHash }) };
+    if (opts.dryRun) {
+      const revokedUnbound = movesTenant ? await countUnbound(tx, clientId) : NO_UNBOUND_REVOKED;
+      return { clientId, revision: current, ...plan, dryRun: true, revokedUnbound, ttls };
+    }
+    if (opts.expectedPlanHash !== undefined && (planHash === undefined || !samePlanHash(planHash, opts.expectedPlanHash))) {
+      throw new GrantPlanChangedError();
+    }
+    if (opts.stepUpFresh === false && widens.length > 0) throw new GrantReauthRequiredError(widens);
+
+    const setFence = change.boundSlugPrefixes !== undefined;
+    const applied = await tx.query<{ revision: number }>(
+      `WITH u AS (
+         UPDATE oauth_clients
+            SET source_id = $2, federated_read = $3::text[],
+                bound_slug_prefixes = CASE WHEN $5::boolean THEN $4::text[]
+                                           ELSE bound_slug_prefixes END,
+                tenant_mode = COALESCE($6, tenant_mode),
+                access_ttl_seconds = CASE WHEN $11::boolean THEN $12::integer ELSE access_ttl_seconds END,
+                refresh_ttl_seconds = CASE WHEN $13::boolean THEN $14::integer ELSE refresh_ttl_seconds END,
+                scope = COALESCE($15::text, scope),
+                tool_surface = COALESCE($16::text, tool_surface),
+                budget_usd_per_day = CASE WHEN $17::boolean THEN $18::numeric ELSE budget_usd_per_day END,
+                min_trust = CASE WHEN $19::boolean THEN $20::text ELSE min_trust END,
+                grant_revision = grant_revision + 1
+          WHERE client_id = $1 AND deleted_at IS NULL
+          RETURNING grant_revision
+       )
+       INSERT INTO oauth_grant_audit (client_id, revision, actor, via, before, after)
+       SELECT $1, u.grant_revision, $7, $8, $9::text::jsonb, $10::text::jsonb FROM u
+       RETURNING revision`,
+      [
+        clientId,
+        sourceId,
+        federated,
+        setFence && change.boundSlugPrefixes!.length > 0 ? change.boundSlugPrefixes : null,
+        setFence,
+        change.tenantMode ?? null,
+        opts.actor,
+        opts.via,
+        JSON.stringify(auditBefore),
+        JSON.stringify(auditAfter),
+        change.accessTtlSeconds !== undefined,
+        change.accessTtlSeconds ?? null,
+        change.refreshTtlSeconds !== undefined,
+        change.refreshTtlSeconds ?? null,
+        scope ?? null,
+        change.toolSurface ?? null,
+        change.budgetUsdPerDay !== undefined,
+        change.budgetUsdPerDay ?? null,
+        change.minTrust !== undefined,
+        change.minTrust ?? null,
+      ],
+    );
+    const revision = applied.rows[0]?.revision;
+    // The row is locked, so the UPDATE cannot miss it; a missing row here
+    // means the invariant broke and the change must not look applied.
+    if (revision === undefined) throw new Error(`grant write for "${clientId}" affected no row`);
+    const revokedUnbound = movesTenant ? await deleteUnbound(tx, clientId) : NO_UNBOUND_REVOKED;
+    if (scope !== undefined) await narrowIssuedTokens(tx, clientId, after.scopes);
+    return { clientId, revision: Number(revision), ...plan, dryRun: false, revokedUnbound, ttls };
   }
 
   /**
@@ -2362,6 +2441,71 @@ export class OAuthProvider {
   }
 
   /**
+   * Issue a member's own enrollment code, in one transaction with
+   * everything that makes it the member's: the member binding (`member_id`
+   * on the row itself), the revocation of the member's last unused self-issued code,
+   * and both audit trails. A failure anywhere leaves no code and no binding,
+   * and the code is returned only after the commit.
+   *
+   * The grant writes `sourceId` (the member's personal source) and reads it;
+   * the verifier widens the read by the member's groups on every request, so
+   * a group change applies to a code already redeemed.
+   */
+  async issueMemberEnrollment(input: {
+    memberId: string;
+    sourceId: string;
+    clientId: string;
+    ttlSeconds: number;
+  }): Promise<{ id: string; code: string; expiresAt: string; clientId: string }> {
+    const client = await this.getClient(input.clientId);
+    if (!client || client.tenant_mode !== "enrollment") throw new Error(`Client '${input.clientId}' is not an enrollment connector`);
+    const id = generateToken("memrain_enr_");
+    const code = generateToken("memrain_en_");
+    const expiresAt = new Date(Date.now() + input.ttlSeconds * 1000).toISOString();
+    const who: EnrollmentAuditActor = { actor: `member:${input.memberId}`, via: "enrollment" };
+    await this.engine.transaction(async (tx) => {
+      const member = await tx.query<{ status: string; personal_source_id: string | null }>(
+        `SELECT status, personal_source_id FROM members WHERE id = $1 FOR UPDATE`,
+        [input.memberId],
+      );
+      const m = member.rows[0];
+      if (!m || m.status !== "enabled" || m.personal_source_id !== input.sourceId) {
+        throw new Error(`member '${input.memberId}' cannot be issued a code for '${input.sourceId}'`);
+      }
+      const superseded = await tx.query<{ id: string; client_id: string | null }>(
+        // scope: upstream the member's own unused self-issued codes, keyed by the member the session resolved
+        `UPDATE oauth_enrollments SET revoked_at = NOW()
+          WHERE member_id = $1 AND label = $2 AND used_at IS NULL AND revoked_at IS NULL
+          RETURNING id, client_id`,
+        [input.memberId, MEMBER_APP_ENROLLMENT_LABEL],
+      );
+      for (const old of superseded.rows) {
+        await writeEnrollmentAudit(tx, old.id, old.client_id, "revoke_code", who, { revoked: false }, { revoked: true, superseded_by: id });
+      }
+      await tx.query(
+        `INSERT INTO oauth_enrollments
+           (id, code_hash, client_id, source_id, federated_read, label, expires_at, member_id)
+         VALUES ($1, $2, $3, $4, $5::text[], $6, $7::timestamptz, $8)`,
+        [id, hashToken(code), input.clientId, input.sourceId, [input.sourceId], MEMBER_APP_ENROLLMENT_LABEL, expiresAt, input.memberId],
+      );
+      await writeEnrollmentAudit(tx, id, input.clientId, "issue", who, null, {
+        source_id: input.sourceId,
+        federated_read: [input.sourceId],
+        label: MEMBER_APP_ENROLLMENT_LABEL,
+        expires_at: expiresAt,
+        spend_id: id,
+        member_id: input.memberId,
+      });
+      await writeMemberAudit(tx, { actor: `member:${input.memberId}`, via: "app" }, {
+        memberId: input.memberId,
+        action: "bind",
+        detail: { credential: { kind: "enrollment", id }, previous_member_id: null },
+      });
+    });
+    return { id, code, expiresAt, clientId: input.clientId };
+  }
+
+  /**
    * Redeem an enrollment code for `clientId`. ONE atomic UPDATE claims the row
    * — there is no check-then-act, so two concurrent redemptions cannot both
    * succeed. Returns the grant to bind, or undefined for wrong / used /
@@ -2546,7 +2690,7 @@ export class OAuthProvider {
    */
   private async mutatePatGrant(
     tx: Engine,
-    name: string,
+    target: string | { id: string },
     who: GrantActor,
     action: string,
     next: (before: PatGrantSnapshot) => PatGrantSnapshot,
@@ -2561,10 +2705,10 @@ export class OAuthProvider {
     }>(
       `SELECT id, name, scopes, permissions, budget_usd_per_day
          FROM access_tokens
-        WHERE name = $1 AND revoked_at IS NULL
+        WHERE ${typeof target === "string" ? "name" : "id"} = $1 AND revoked_at IS NULL
         ORDER BY id
         FOR UPDATE`,
-      [name],
+      [typeof target === "string" ? target : target.id],
     );
     const out: PatGrantChange[] = [];
     for (const row of locked.rows) {
@@ -2635,26 +2779,18 @@ export class OAuthProvider {
     const list = Array.from(new Set(sources.map((s) => s.trim()).filter(Boolean)));
     if (list.length === 0) throw new Error("read source list cannot be empty");
     return this.engine.transaction(async (tx) => {
+      await assertLegacyListsWritable(tx);
       const live = await tx.query<{ id: number | string; name: string; scopes: unknown; permissions: unknown; budget_usd_per_day: unknown; grant_revision: number | string }>(
         `SELECT id, name, scopes, permissions, budget_usd_per_day, grant_revision FROM access_tokens
           WHERE name = $1 AND revoked_at IS NULL ORDER BY id FOR UPDATE`,
         [name],
       );
       if (live.rows.length === 0) return [];
-      const writeSources = new Set(live.rows.map((r) => {
-        const grant = patSnapshot(r).source_id;
-        return typeof grant === "string" ? grant : Array.isArray(grant) && typeof grant[0] === "string" ? grant[0] : "default";
-      }));
+      const writeSources = new Set(live.rows.map((r) => patWriteSource(patSnapshot(r))));
       if (writeSources.size !== 1) {
         throw new Error(`the live tokens named '${name}' write to different sources; revoke the extra ones first`);
       }
-      const writeSource = [...writeSources][0]!;
-      const wanted = Array.from(new Set([writeSource, ...list]));
-      const known = await tx.query<{ id: string }>("SELECT id FROM sources WHERE id = ANY($1::text[])", [wanted]);
-      const knownIds = new Set(known.rows.map((r) => r.id));
-      const missing = wanted.filter((id) => !knownIds.has(id));
-      if (missing.length > 0) throw new Error(`Unknown source '${missing.join("', '")}'`);
-      const grant: string | string[] = wanted.length > 1 ? wanted : writeSource;
+      const grant = await readSetGrant(tx, [...writeSources][0]!, list);
       const next = (b: PatGrantSnapshot): PatGrantSnapshot => ({ ...b, source_id: grant });
       if (opts.dryRun) {
         return live.rows.map((r) => {
@@ -2667,6 +2803,43 @@ export class OAuthProvider {
         params: [JSON.stringify({ source_id: grant })],
       });
     });
+  }
+
+  /**
+   * `setPatReadSources` for the one live token `id`, inside the caller's
+   * transaction, so a token sharing its name is never touched. With
+   * `expectedRevision`, a moved grant fails with `grant_conflict` before
+   * anything is written. Null when no live token has that id.
+   */
+  async setPatReadSourcesById(
+    tx: Engine,
+    id: string,
+    sources: string[],
+    who: GrantActor,
+    opts: { dryRun?: boolean; expectedRevision?: number } = {},
+  ): Promise<PatGrantChange | null> {
+    const list = Array.from(new Set(sources.map((s) => s.trim()).filter(Boolean)));
+    if (list.length === 0) throw new Error("read source list cannot be empty");
+    await assertLegacyListsWritable(tx);
+    const live = await tx.query<{ id: number | string; name: string; scopes: unknown; permissions: unknown; budget_usd_per_day: unknown; grant_revision: number | string }>(
+      `SELECT id, name, scopes, permissions, budget_usd_per_day, grant_revision FROM access_tokens
+        WHERE id = $1 AND revoked_at IS NULL FOR UPDATE`,
+      [id],
+    );
+    const row = live.rows[0];
+    if (!row) return null;
+    if (opts.expectedRevision !== undefined && Number(row.grant_revision) !== opts.expectedRevision) {
+      throw new GrantConflictError(opts.expectedRevision, Number(row.grant_revision));
+    }
+    const before = patSnapshot(row);
+    const grant = await readSetGrant(tx, patWriteSource(before), list);
+    const next = (b: PatGrantSnapshot): PatGrantSnapshot => ({ ...b, source_id: grant });
+    if (opts.dryRun) return { id: Number(row.id), revision: Number(row.grant_revision), before, after: next(before) };
+    const changed = await this.mutatePatGrant(tx, { id }, who, "set_read_sources", next, {
+      sql: "permissions = COALESCE(permissions, '{}'::jsonb) || $6::text::jsonb",
+      params: [JSON.stringify({ source_id: grant })],
+    });
+    return changed[0] ?? null;
   }
 
   /**
@@ -3240,7 +3413,7 @@ export class OAuthProvider {
     if (oauthRows.length > 0) {
       const row = oauthRows[0] as Record<string, unknown>;
       const { expiresAt, resource, ...rowGrant } = oauthGrantFromRow(row, now);
-      const grant = await this.withMembers(rowGrant, [row.grant_member_id, row.client_member_id]);
+      const grant = await this.withMembers(rowGrant, [row.grant_member_id, row.client_member_id], oauthCollectionRef(row));
       const clientId = grant.clientId;
       return {
         token,
@@ -3277,7 +3450,7 @@ export class OAuthProvider {
 
     if (legacyRows.length > 0) {
       const row = legacyRows[0]!;
-      const grant = await this.withMembers(legacyGrantFromRow(row), [row.member_id]);
+      const grant = await this.withMembers(legacyGrantFromRow(row), [row.member_id], patCollectionRef(row));
       if (recordUse) await this.engine.query(
         // Once a minute is enough for "last used"; writing on every request
         // turns each authenticated read into a row update.
@@ -3297,7 +3470,49 @@ export class OAuthProvider {
     throw new InvalidTokenError("Invalid token");
   }
 
-  /** Run a verifier read, retrying without whichever 162/164/186 column an older schema lacks. */
+  /**
+   * Re-read the live grant behind a principal reference, for a job queued
+   * under it. Expiry is not checked: an access token reaching its TTL while a
+   * capture waits in the queue is not a revocation. Everything else the
+   * verifier refuses is refused here too, and so is any revoked token of the
+   * session: the holder or the operator killed part of it. Every live token
+   * of a session must agree on the tenant, and the job keeps only the scopes
+   * all of them hold, so a narrowing on any of them binds it.
+   */
+  async resolvePrincipal(ref: PrincipalRef): Promise<PrincipalGrant> {
+    if (ref.kind === "pat") {
+      const rows = await this.withPreMemberFallback((cols) => this.rows(
+        `SELECT ${patSelect(cols)}, revoked_at FROM access_tokens WHERE id = $1`,
+        [ref.id],
+      ));
+      const row = rows[0];
+      if (!row) throw new InvalidTokenError("Credential revoked or no longer exists");
+      if (row.revoked_at != null) throw new InvalidTokenError("Credential revoked");
+      return this.withMembers(legacyGrantFromRow(row), [row.member_id], patCollectionRef(row));
+    }
+    const match = ref.kind === "oauth_family" ? "t.family_id = $1" : "t.token_hash = $1 AND t.family_id IS NULL";
+    const rows = await this.withPreMemberFallback((cols) =>
+      this.rows(`${oauthGrantSelect(cols)} WHERE ${match} AND t.client_id = $2`, [ref.id, ref.client_id]));
+    if (rows.length === 0) throw new InvalidTokenError("Credential revoked or no longer exists");
+    if (rows.some((r) => r.revoked_at != null)) throw new InvalidTokenError("Credential revoked");
+    const grants = rows.map((r) => {
+      const { expiresAt: _expiresAt, resource: _resource, ...grant } = oauthGrantFromRow(r, null);
+      return grant;
+    });
+    const tenant = (g: PrincipalGrant) =>
+      JSON.stringify([g.sourceId ?? null, g.allowedSources ?? null, g.boundSlugPrefixes ?? null, g.spendId ?? null]);
+    const first = grants[0]!;
+    if (grants.some((g) => tenant(g) !== tenant(first))) {
+      throw new InvalidTokenError("Credential tokens disagree on their grant");
+    }
+    const scopes = first.scopes.filter((s) => grants.every((g) => hasScope(g.scopes, s)));
+    if (scopes.length === 0) throw new InvalidTokenError("Token holds no scope its client is still granted");
+    // Every token of one session shares its client and enrollment, so the
+    // first row names the same members as the rest.
+    return this.withMembers({ ...first, scopes }, [rows[0]!.grant_member_id, rows[0]!.client_member_id], oauthCollectionRef(rows[0]!));
+  }
+
+  /** Run a verifier read, retrying without whichever 162/164/186/200 column an older schema lacks. */
   private async withPreMemberFallback<T>(read: (cols: VerifierColumns) => Promise<T>): Promise<T> {
     let cols = ALL_VERIFIER_COLUMNS;
     for (;;) {
@@ -3307,33 +3522,48 @@ export class OAuthProvider {
         if (cols.members && isUndefinedColumnError(err, "member_id")) cols = { ...cols, members: false };
         else if (cols.surface && isUndefinedColumnError(err, "tool_surface")) cols = { ...cols, surface: false };
         else if (cols.floor && isUndefinedColumnError(err, "min_trust")) cols = { ...cols, floor: false };
+        else if (cols.access && isUndefinedRelation(err, "access_state")) cols = { ...cols, access: false };
         else throw err;
       }
     }
   }
 
   /**
-   * A credential that names no member is returned untouched, without a query.
-   * One bound to a member works only while that member is the brain's enabled
-   * owner (config access.owner_member), and then reads as the owner. Any other
-   * binding is refused: this build has no team members, and treating such a
-   * key as unbound would turn a disabled person's key back on.
+   * Refuse a credential whose member is disabled, removed or missing. A
+   * credential scoped to sources then reads exactly its collections
+   * (core/collection-access.ts); one that names no source keeps its grant. The
+   * access state is read with the token row: unreadable, or any model but
+   * collections, refuses (fail closed).
    */
-  private async withMembers<G extends PrincipalGrant>(grant: G, bound: unknown[]): Promise<G> {
-    const named = bound.filter((id) => id !== null && id !== undefined).map(String);
-    if (named.length === 0) {
-      if (memberRequired()) throw new InvalidTokenError("member_required: MEMRAIN_REQUIRE_MEMBER is on, so this brain accepts only credentials bound to its owner");
-      return grant;
+  private async withMembers<G extends PrincipalGrant>(grant: G, bound: unknown[], collections: CollectionRef): Promise<G> {
+    const access = await memberAccess(this.engine, bound);
+    const step = throughMember(grant, access, memberRequired());
+    if ("refused" in step) throw new InvalidTokenError(step.refused);
+    const state = parseAccessState(collections.state);
+    if (state?.model !== "collections") {
+      throw new InvalidTokenError("access_unresolved: the brain's access model could not be read, so the request is refused");
     }
-    const owner = await liveOwnerMember(this.engine);
-    const other = named.find((id) => id !== owner);
-    if (owner === null || other !== undefined) {
-      throw new InvalidTokenError(
-        `credential_unsupported: this credential belongs to member "${other ?? named[0]}", which is not the brain's owner; ` +
-          "ask the brain operator to issue an unbound credential",
-      );
+    if (effectiveReadSourceIds(grant) === undefined) return step.grant;
+    return this.throughCollections({ ...grant, ...(access ? { memberId: access.memberId } : {}) }, collections, access?.memberId ?? null, state.revision);
+  }
+
+  private async throughCollections<G extends PrincipalGrant>(grant: G, ref: CollectionRef, member: string | null, revision: number): Promise<G> {
+    if (ref.cred === null) {
+      throw new InvalidTokenError("access_unresolved: a grant-bound token without its grant id reads through no collection; connect again");
     }
-    return { ...grant, memberId: owner };
+    let reads: string[];
+    try {
+      reads = await collectionReads(this.engine, { ...ref.cred, member }, revision);
+    } catch (err) {
+      // The database error stays in the server log; the caller learns only that it was refused.
+      console.error(`[access] ${ref.cred.kind} "${ref.cred.id}": read set not resolved: ${err instanceof Error ? err.message : String(err)}`);
+      throw new InvalidTokenError("access_unresolved: this credential's read set could not be resolved, so the request is refused; try again");
+    }
+    // D2: an unbound scoped credential keeps the owner's reach for one release; say so, at most every 10 minutes per credential.
+    if (member === null && unboundWarningDue(this.engine, `${ref.cred.kind}:${ref.cred.id}`)) {
+      console.warn(`[access] ${ref.cred.kind} "${ref.cred.id}" is bound to no member and reads with the owner's reach; bind it with: memrain member bind`);
+    }
+    return withCollectionReads(grant, reads);
   }
 
   // -------------------------------------------------------------------------
@@ -3456,13 +3686,12 @@ export class OAuthProvider {
   // -------------------------------------------------------------------------
 
   /** Delete expired access/refresh tokens and authorization codes. Returns
-   *  the total row count swept. A pending or running ingest job a pre-Lite build
-   *  queued re-reads the token rows it names (one family-less token, or every
-   *  row of a refresh family) when a build that runs jobs resumes it, so rows
-   *  still named by such a job stay: reaching the TTL is not a revocation. */
+   *  the total row count swept. A queued ingest job re-reads the token rows
+   *  it names (one family-less token, or every row of a refresh family; see
+   *  resolvePrincipal), so rows still named by a pending or running ingest
+   *  job stay until that job is done: reaching the TTL is not a revocation. */
   async sweepExpiredTokens(): Promise<number> {
     const now = Math.floor(Date.now() / 1000);
-    // scope: operator-only the boot sweep reads every source's queued ingest jobs to hold their tokens
     const tokens = await this.rows(
       `WITH held AS (
          SELECT DISTINCT payload->'principal'->>'kind' AS kind, payload->'principal'->>'id' AS id
@@ -3476,7 +3705,7 @@ export class OAuthProvider {
           AND NOT (family_id IS NULL AND token_hash IN (SELECT id FROM held WHERE kind = 'oauth_token' AND id IS NOT NULL))
           AND (family_id IS NULL OR family_id NOT IN (SELECT id FROM held WHERE kind = 'oauth_family' AND id IS NOT NULL))
        RETURNING 1`,
-      [now, QUEUED_INGEST_JOB_KINDS],
+      [now, [INGEST_CAPTURE_JOB_KIND, TRANSCRIPTS_INGEST_JOB_KIND]],
     );
     const codes = await this.rows(
       `DELETE FROM oauth_codes WHERE expires_at < $1 RETURNING 1`,

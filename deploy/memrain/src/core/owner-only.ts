@@ -19,8 +19,9 @@
  */
 import type { Engine } from "./engine/interface.ts";
 import { assertSqlAlias } from "./quarantine.ts";
-import { slugifyTitle } from "./derived-cleanup.ts";
+import { slugifyTitle } from "./synthesis/atoms.ts";
 import type { BrainAccess } from "./caller-access.ts";
+import { currentFolderAccess, currentIsolation, lineageClosedPageSlugs } from "./member-isolation.ts";
 
 export type DerivedRowKind = "fact" | "timeline" | "take" | "atom" | "page";
 
@@ -59,7 +60,7 @@ export function narrowOwnerOnlyScope(
  * in the default source, else `page://<source>/<slug>`; both readings are tested.
  */
 export async function fenceOwnerOnlyHits<T>(engine: Pick<Engine, "query">, hits: T[], remote: boolean): Promise<T[]> {
-  if (!remote || hits.length === 0) return hits;
+  if (hits.length === 0 || (!remote && currentIsolation() === null && currentFolderAccess() === null)) return hits;
   const candidates = (hit: T): string[] => {
     const path = (hit as unknown as Record<string, unknown>)["sourcePath"];
     const m = typeof path === "string" ? /^page(?:-truth)?:\/\/(.+)$/.exec(path) : null;
@@ -68,9 +69,32 @@ export async function fenceOwnerOnlyHits<T>(engine: Pick<Engine, "query">, hits:
     const cut = rest.indexOf("/");
     return cut > 0 ? [rest, rest.slice(cut + 1)] : [rest];
   };
-  const closed = await ownerOnlyPageSlugs(engine, hits.flatMap(candidates));
+  const closed = await closedPageSlugs(engine, hits.flatMap(candidates), remote);
   if (closed.size === 0) return hits;
   return hits.filter((h) => !candidates(h).some((slug) => closed.has(slug)));
+}
+
+/**
+ * Of these page slugs, the ones this caller may not see: by owner-only
+ * lineage for a non-owner remote caller, and on a team brain by member
+ * lineage for every caller but the operator (core/member-isolation.ts).
+ */
+export async function closedPageSlugs(engine: Pick<Engine, "query">, slugs: readonly string[], remote: boolean): Promise<Set<string>> {
+  const closed = remote ? await ownerOnlyPageSlugs(engine, slugs) : new Set<string>();
+  for (const slug of await lineageClosedPageSlugs(engine, slugs)) closed.add(slug);
+  return closed;
+}
+
+/**
+ * Whether the source is owner-only: read by the owner and the local operator
+ * alone, whatever any credential or group grants. Asked before a connect
+ * writes into a source; `lock` takes the row lock lockSourceRow takes, so it
+ * cannot be switched off or shared while a grant lands in it.
+ */
+export async function ownerOnlySource(engine: Pick<Engine, "query">, sourceId: string, lock = false): Promise<boolean> {
+  // scope: operator-only whether a source is owner-only, never what it holds
+  const r = await engine.query<{ owner_only: boolean }>(`SELECT owner_only FROM sources WHERE id = $1${lock ? " FOR UPDATE" : ""}`, [sourceId]);
+  return r.rows[0]?.owner_only === true;
 }
 
 /** Of these page slugs, the ones a non-owner remote caller may not see by lineage. */
@@ -86,13 +110,53 @@ export async function ownerOnlyPageSlugs(engine: Pick<Engine, "query">, slugs: r
   return new Set(r.rows.map((x) => x.slug));
 }
 
-export async function setSourceOwnerOnly(engine: Pick<Engine, "query">, sourceId: string, on: boolean): Promise<{ source_id: string; owner_only: boolean }> {
-  const r = await engine.query<{ id: string; owner_only: boolean }>(
-    `UPDATE sources SET owner_only = $2 WHERE id = $1 RETURNING id, owner_only`,
-    [sourceId, on],
+/**
+ * Why the source must stay owner-only and unshared, or null when nothing holds
+ * it: the owner's own Slack (a user token, which reads his direct messages)
+ * syncs into it, or pages it read are still there.
+ */
+export async function ownSlackHold(engine: Pick<Engine, "query">, sourceId: string): Promise<string | null> {
+  const r = await engine.query<{ account: boolean; pages: boolean }>(
+    // scope: operator-only whether a source holds the owner's own Slack or what it read, never the content
+    `SELECT EXISTS (SELECT 1 FROM connector_accounts a
+                     WHERE a.source_id = $1 AND 'slack_user' = ANY(a.services) AND a.status <> 'revoked') AS account,
+            EXISTS (SELECT 1 FROM connector_items ci
+                      JOIN connector_accounts a ON a.id = ci.account_id AND 'slack_user' = ANY(a.services)
+                      JOIN pages p ON p.slug = ci.page_slug AND p.source_id = $1 AND p.deleted_at IS NULL
+                     WHERE a.source_id = $1) AS pages`,
+    [sourceId],
   );
-  if (!r.rows[0]) throw new Error(`unknown source "${sourceId}"`);
-  return { source_id: r.rows[0].id, owner_only: r.rows[0].owner_only === true };
+  const row = r.rows[0];
+  if (row?.account) return `source "${sourceId}" holds the owner's own Slack, which reads his direct messages: disconnect that account and erase what it read (Delete its data…) first`;
+  if (row?.pages) return `source "${sourceId}" still holds what the owner's own Slack read, his direct messages included: erase it (Delete its data… on the account) first`;
+  return null;
+}
+
+/**
+ * Lock the source row until the transaction ends. Turning owner-only off,
+ * giving the source to a group and an owner's own Slack connect landing on it
+ * all take it, so none of them acts on what another is about to change.
+ */
+export async function lockSourceRow(tx: Pick<Engine, "query">, sourceId: string): Promise<void> {
+  // scope: operator-only locks one source row for a settings change, reads nothing
+  await tx.query(`SELECT id FROM sources WHERE id = $1 FOR UPDATE`, [sourceId]);
+}
+
+export async function setSourceOwnerOnly(engine: Pick<Engine, "transaction">, sourceId: string, on: boolean): Promise<{ source_id: string; owner_only: boolean }> {
+  return engine.transaction(async (tx) => {
+    // Either way, under the lock a group share and a Slack connect take, so neither acts on the old setting.
+    await lockSourceRow(tx, sourceId);
+    if (!on) {
+      const held = await ownSlackHold(tx, sourceId);
+      if (held !== null) throw new Error(`${held}; it stays owner-only until then`);
+    }
+    const r = await tx.query<{ id: string; owner_only: boolean }>(
+      `UPDATE sources SET owner_only = $2 WHERE id = $1 RETURNING id, owner_only`,
+      [sourceId, on],
+    );
+    if (!r.rows[0]) throw new Error(`unknown source "${sourceId}"`);
+    return { source_id: r.rows[0].id, owner_only: r.rows[0].owner_only === true };
+  });
 }
 
 /** Records the origins of a concept page: the sources of the atoms it was built from. */
@@ -138,9 +202,14 @@ export async function recordDerivationOrigins(
   if (inputs.pages.length + inputs.takes.length + inputs.facts.length + inputs.events.length === 0) return 0;
   const r = await engine.query<{ n: number }>(
     // scope: operator-only records lineage metadata for a row the caller just derived from inputs it already read
-    `WITH o(src) AS (
+    `WITH refs(ref, page) AS (SELECT s, c FROM unnest($4::text[]) AS s LEFT JOIN LATERAL memrain_ref_pages(s) AS c ON true),
+     o(src) AS (
        SELECT memrain_ref_source(s) FROM unnest($4::text[]) AS s
+       -- a ref spelled as a source/slug, a page:// path or a document path names its page or document too
+       UNION SELECT p.source_id FROM refs JOIN pages p ON p.slug = refs.page
+       UNION SELECT d.source_id FROM refs JOIN documents d ON d.source_path = refs.ref
        UNION SELECT d.origin_source_id FROM derived_origins d WHERE d.row_kind = 'page' AND d.row_id = ANY($4::text[])
+       UNION SELECT d.origin_source_id FROM refs JOIN derived_origins d ON d.row_kind = 'page' AND d.row_id = refs.page
        UNION SELECT f.source_id FROM entity_facts f WHERE f.id = ANY($5::text[]::bigint[])
        UNION SELECT d.origin_source_id FROM derived_origins d WHERE d.row_kind = 'fact' AND d.row_id = ANY($5::text[])
        UNION SELECT e.source_id FROM timeline_events e WHERE e.id = ANY($6::text[]::bigint[])
@@ -172,6 +241,38 @@ export interface ProvenanceKindReport {
 export interface ProvenanceReport {
   dry_run: boolean;
   kinds: Record<DerivedRowKind, ProvenanceKindReport>;
+  /**
+   * Raw payloads with no recorded origin (migration 199): `missing` of them,
+   * `recordable` whose page has only ever lived in one source, `recorded`
+   * on an apply. The rest stay readable by the operator CLI alone.
+   */
+  raw_data: { missing: number; recordable: number; recorded: number };
+}
+
+// scope: operator-only the backfill reads every raw payload with no recorded origin
+const RAW_UNAMBIGUOUS = `WITH missing AS (
+    SELECT r.id, r.slug FROM raw_data r WHERE NOT EXISTS (SELECT 1 FROM raw_data_origins o WHERE o.raw_data_id = r.id)),
+  seen AS (
+    SELECT m.id, s.src FROM missing m
+      CROSS JOIN LATERAL (SELECT p.source_id AS src FROM pages p WHERE p.slug = m.slug
+                          UNION SELECT v.source_id FROM page_versions v WHERE v.slug = m.slug) s),
+  one AS (SELECT id, min(src) AS src FROM seen GROUP BY id HAVING count(DISTINCT src) = 1)`;
+
+/** Records the origin of raw payloads whose page has only ever lived in one source. */
+async function rawDataProvenance(engine: Engine, apply: boolean): Promise<ProvenanceReport["raw_data"]> {
+  const counted = await engine.query<{ missing: number; recordable: number }>(
+    `${RAW_UNAMBIGUOUS} SELECT (SELECT count(*) FROM missing)::int AS missing, (SELECT count(*) FROM one)::int AS recordable`,
+  );
+  let recorded = 0;
+  if (apply) {
+    const ins = await engine.query<{ n: number }>(
+      `${RAW_UNAMBIGUOUS}, ins AS (INSERT INTO raw_data_origins (raw_data_id, source_id) SELECT id, src FROM one
+                                  ON CONFLICT DO NOTHING RETURNING 1)
+       SELECT count(*)::int AS n FROM ins`,
+    );
+    recorded = Number(ins.rows[0]?.n ?? 0);
+  }
+  return { missing: Number(counted.rows[0]?.missing ?? 0), recordable: Number(counted.rows[0]?.recordable ?? 0), recorded };
 }
 
 // scope: operator-only the provenance backfill reads every derived row on the brain host
@@ -254,6 +355,7 @@ export async function provenanceBackfill(engine: Engine, opts: { apply: boolean 
     }
   }
   kinds.page = page;
+  const rawData = await rawDataProvenance(engine, opts.apply);
   if (opts.apply) {
     await engine.query(
       `INSERT INTO config (key, value, updated_at) VALUES ($1, now()::text, now())
@@ -261,5 +363,5 @@ export async function provenanceBackfill(engine: Engine, opts: { apply: boolean 
       [PROVENANCE_BACKFILLED_KEY],
     );
   }
-  return { dry_run: !opts.apply, kinds };
+  return { dry_run: !opts.apply, kinds, raw_data: rawData };
 }

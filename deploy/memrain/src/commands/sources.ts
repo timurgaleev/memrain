@@ -19,10 +19,18 @@
  *   owner-only <id> [on|off]                     show or set the owner-only flag
  *   federate <id> / unfederate <id>              whether unscoped reads reach it
  *   provenance [--apply]                         record origins of older derived rows
+ *
+ * `register` (and `add --kind folder`) take --collection <id> once the brain
+ * reads through collections: the source is registered, and who would gain it
+ * in that collection is previewed; --apply also places it, at the revision
+ * that preview read.
  */
 import { Storage } from "../core/storage.ts";
 import { provenanceBackfill, provenanceBackfilled, setSourceOwnerOnly } from "../core/owner-only.ts";
 import { withStorage } from "./with-storage.ts";
+import { cliActor } from "./auth.ts";
+import { placeSource, readAccessState, CollectionError, type AccessDiff } from "../core/collections.ts";
+import type { Engine } from "../core/engine/interface.ts";
 import { loadConfig } from "../core/config.ts";
 import {
   registerSource,
@@ -56,6 +64,38 @@ export interface SourcesCmdOptions {
   respectQuietHours?: boolean;
   boostWeight?: number;
   description?: string | null;
+  /** register: the collection to place the new source in (collections mode only). */
+  collection?: string;
+  /** with collection: place it, not only preview. */
+  apply?: boolean;
+}
+
+/** Refuses --collection before anything is registered while the brain still reads through legacy lists. */
+export async function assertCollectionPlaceable(engine: Pick<Engine, "query">, collection: string | undefined): Promise<void> {
+  if (collection === undefined) return;
+  if ((await readAccessState(engine)).model !== "collections") {
+    throw new CollectionError("access_model_legacy", "--collection applies after `memrain collections switch`; the brain still reads through per-credential source lists");
+  }
+}
+
+/**
+ * A just-registered source and the collection it was asked into: a preview of
+ * who gains it, and with `apply` the placement at the revision that preview
+ * read (a change in between refuses; preview again with memrain collections
+ * place). The local CLI is the operator and needs no step-up.
+ */
+export async function placeRegisteredSource(
+  engine: Engine,
+  sourceId: string,
+  collection: string,
+  apply: boolean,
+): Promise<{ applied: boolean; collection: string; diff: AccessDiff; next?: string }> {
+  const who = { actor: cliActor(), via: "cli" as const };
+  const preview = await placeSource(engine, sourceId, collection, { dryRun: true, who });
+  if (!apply) {
+    return { applied: false, collection, diff: preview, next: `memrain collections place ${sourceId} ${collection} --expected-revision ${preview.revision}` };
+  }
+  return { applied: true, collection, diff: await placeSource(engine, sourceId, collection, { dryRun: false, who, expectedRevision: preview.revision }) };
 }
 
 export async function runSources(opts: SourcesCmdOptions): Promise<void> {
@@ -101,8 +141,18 @@ export async function runSources(opts: SourcesCmdOptions): Promise<void> {
           rOpts.respectQuietHours = opts.respectQuietHours;
         if (opts.boostWeight !== undefined) rOpts.boostWeight = opts.boostWeight;
         if (opts.description !== undefined) rOpts.description = opts.description;
+        await assertCollectionPlaceable(engine, opts.collection);
         const row = await registerSource(engine, rOpts);
-        console.log(JSON.stringify({ ok: true, source: row }, null, 2));
+        let placement: Awaited<ReturnType<typeof placeRegisteredSource>> | { error: string; message: string; next: string } | null = null;
+        try {
+          placement = opts.collection === undefined ? null : await placeRegisteredSource(engine, row.id, opts.collection, opts.apply === true);
+        } catch (e) {
+          if (!(e instanceof CollectionError)) throw e;
+          // Registered but not placed: it sits in no collection, which reads as nothing; say how to place it.
+          placement = { error: e.code, message: e.message, next: `memrain collections place ${row.id} ${opts.collection} --dry-run` };
+          process.exitCode = 1;
+        }
+        console.log(JSON.stringify({ ok: true, source: row, ...(placement ? { placement } : {}) }, null, 2));
         return;
       }
       case "update": {

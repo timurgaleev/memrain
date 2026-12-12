@@ -1,7 +1,7 @@
 # shellcheck shell=bash
-# Secret-id resolution shared by fetch-secrets.sh, the bearer rotation script
-# and scripts/mcp-refresh.sh. Sourced, never executed. Bash 3.2 compatible
-# (mcp-refresh runs on a macOS operator machine).
+# Secret-id resolution shared by fetch-secrets.sh and the bearer rotation
+# script. Sourced, never executed. Bash 3.2 compatible (it may be sourced on a
+# macOS operator machine).
 #
 # Every function prints ids only, never a secret value, except secret_value,
 # whose stdout is the value and must be captured by the caller.

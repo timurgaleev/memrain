@@ -1,0 +1,186 @@
+/**
+ * What a chat channel says about a notification: one short sentence and a
+ * link into the admin. Built from labels only — a connector's name, the
+ * member whose account it is, a count, hours, gigabytes — never from brain
+ * content, a mailbox address, a subject or an error body. The detail stays
+ * behind the link.
+ */
+import type { Engine } from "../engine/interface.ts";
+import { activeMsBetween, alertConfig, diskFree, failedJobCount, type StatfsFn } from "./health.ts";
+import type { NotificationKind } from "./store.ts";
+import { absoluteNotificationLink } from "./webhook.ts";
+
+/** The sentence for a kind when nothing more is known. */
+export const KIND_LABELS: Record<NotificationKind, string> = {
+  needs_reconnect: "A connector needs to be reconnected",
+  deletions_held: "A sync wants to delete pages and is held",
+  items_held: "Some connector items are held",
+  spend_path_paused: "A spend path was paused",
+  daemon_auto_paused: "A daemon was paused after repeated failures",
+  write_gate_hold: "Writes are held for review",
+  oauth_client_rejected: "A provider refused an OAuth app",
+  webhook_failing: "VoiceNotes stopped saving notes",
+  connector_stalled: "A connector stopped syncing",
+  telegram_webhook_lost: "Telegram is not delivering messages to Memrain",
+  jobs_failing: "Many background jobs are failing",
+  disk_low: "Server disk is almost full",
+  source_unread: "A source holds documents no chat can read",
+};
+
+const RECOVERY_LABELS: Record<NotificationKind, string> = {
+  needs_reconnect: "The connector is connected again",
+  deletions_held: "The held deletions were dealt with",
+  items_held: "The held connector items were dealt with",
+  spend_path_paused: "The paused spend path runs again",
+  daemon_auto_paused: "The paused daemon runs again",
+  write_gate_hold: "The held writes were reviewed",
+  oauth_client_rejected: "The provider accepts the OAuth app again",
+  webhook_failing: "VoiceNotes saves notes again",
+  connector_stalled: "The connector syncs again",
+  telegram_webhook_lost: "Telegram delivers messages to Memrain again",
+  jobs_failing: "Background jobs run normally again",
+  disk_low: "Server disk has room again",
+  source_unread: "Every source with documents is readable again",
+};
+
+const PROVIDERS: Record<string, string> = { google: "Google", microsoft: "Microsoft", slack: "Slack", fireflies: "Fireflies", github: "GitHub" };
+const SERVICE_NAMES: Record<string, string> = {
+  "google:mailbox": "Gmail",
+  "google:calendar": "Google Calendar",
+  "google:drive": "Google Drive",
+  "microsoft:mailbox": "Outlook mail",
+  "microsoft:calendar": "Outlook calendar",
+  "microsoft:drive": "OneDrive",
+  "microsoft:chat": "Teams chat",
+  "microsoft:meeting": "Teams transcripts",
+  "slack:chat": "Slack",
+};
+
+/** "Google Drive", "Gmail", or the provider's name: what the owner calls the connector. */
+export function connectorName(provider: string, sourceKind: string): string {
+  return SERVICE_NAMES[`${provider}:${sourceKind}`] ?? PROVIDERS[provider] ?? "A connector";
+}
+
+export interface MessageOptions {
+  env?: NodeJS.ProcessEnv;
+  now?: Date;
+  statfs?: StatfsFn;
+}
+
+const HOOK_WHY: Record<string, string> = {
+  missing: "the bot has no webhook",
+  elsewhere: "the bot's webhook points somewhere else",
+  failing: "Telegram reports failed deliveries",
+};
+
+const HOUR_MS = 3_600_000;
+const gb = (bytes: number) => (bytes / 1024 ** 3).toFixed(1);
+
+const PLAIN_NAME = /^[\p{L}\p{N}][\p{L}\p{N} .'_-]{0,63}$/u;
+
+interface ConnectorParts {
+  name: string;
+  /** The member who connected the account, by display name or id; null for the owner's own. */
+  member: string | null;
+  since: string | null;
+  synced: boolean;
+}
+
+async function connectorParts(engine: Engine, accountId: string): Promise<ConnectorParts | null> {
+  if (!/^[0-9a-f-]{36}$/i.test(accountId)) return null;
+  // scope: operator-only the owner's alert names the connector by provider and kind and its member by name, never by address
+  const r = await engine.query<{
+    provider: string; kind: string; member_id: string | null; display_name: string | null; since: string | null; last_success_at: string | null;
+  }>(
+    `SELECT a.provider, s.kind, a.member_id, m.display_name,
+            GREATEST(a.last_success_at, a.updated_at, a.created_at)::text AS since,
+            a.last_success_at::text AS last_success_at
+       FROM connector_accounts a JOIN sources s ON s.id = a.source_id
+       LEFT JOIN members m ON m.id = a.member_id
+      WHERE a.id = $1`,
+    [accountId],
+  );
+  const row = r.rows[0];
+  if (!row) return null;
+  // A display name goes out to chat channels as is, so only a plain one; otherwise the member's id.
+  const shown = row.display_name?.trim() ?? "";
+  const member = row.member_id === null ? null : PLAIN_NAME.test(shown) ? shown : row.member_id;
+  return { name: connectorName(row.provider, row.kind), member, since: row.since, synced: row.last_success_at !== null };
+}
+
+/** "Gmail", or "zoe's Gmail" for a member's account. */
+const whose = (c: ConnectorParts) => (c.member === null ? c.name : `${c.member}'s ${c.name}`);
+
+/** The sentences of a member's account that are not connector_stalled; the owner's own keep the plain labels. */
+const MEMBER_ACCOUNT_SENTENCES: Partial<Record<NotificationKind, { alert: (name: string) => string; recovery: (name: string) => string }>> = {
+  needs_reconnect: { alert: (n) => `${n} needs to be reconnected`, recovery: (n) => `${n} is connected again` },
+  deletions_held: { alert: (n) => `${n} sync wants to delete pages and is held`, recovery: (n) => `The held deletions of ${n} were dealt with` },
+  items_held: { alert: (n) => `Some of ${n} items are held`, recovery: (n) => `The held ${n} items were dealt with` },
+};
+
+/** The alert or recovery sentence for one notification, without the trailing period. */
+export async function notificationSentence(
+  engine: Engine,
+  n: { kind: NotificationKind; ref: string },
+  event: "alert" | "recovery",
+  opts: MessageOptions = {},
+): Promise<string> {
+  const env = opts.env ?? process.env;
+  const now = opts.now ?? new Date();
+  const recovery = event === "recovery";
+  switch (n.kind) {
+    case "webhook_failing": {
+      if (recovery) return RECOVERY_LABELS.webhook_failing;
+      return `VoiceNotes stopped saving notes: the last ${alertConfig(env).webhookFailingCount} recordings failed`;
+    }
+    case "connector_stalled": {
+      const c = await connectorParts(engine, n.ref);
+      if (c === null) return recovery ? RECOVERY_LABELS.connector_stalled : KIND_LABELS.connector_stalled;
+      if (recovery) return `${whose(c)} sync works again`;
+      const since = c.since === null ? Number.NaN : Date.parse(c.since);
+      const hours = Number.isFinite(since) ? Math.floor(activeMsBetween(since, now.getTime(), 30 * 24 * HOUR_MS) / HOUR_MS) : null;
+      if (hours === null) return `${whose(c)} sync stopped working`;
+      return c.synced
+        ? `${whose(c)} sync has not worked for ${hours} hours`
+        : `${whose(c)} has not synced once in the ${hours} hours since it was set up`;
+    }
+    case "needs_reconnect":
+    case "deletions_held":
+    case "items_held": {
+      const c = await connectorParts(engine, n.ref);
+      if (c !== null && c.member !== null) return MEMBER_ACCOUNT_SENTENCES[n.kind]![event](whose(c));
+      return recovery ? RECOVERY_LABELS[n.kind] : KIND_LABELS[n.kind];
+    }
+    case "jobs_failing": {
+      if (recovery) return RECOVERY_LABELS.jobs_failing;
+      const count = await failedJobCount(engine, new Date(now.getTime() - HOUR_MS));
+      return `${count} background jobs failed in the last hour`;
+    }
+    case "telegram_webhook_lost": {
+      if (recovery) return RECOVERY_LABELS.telegram_webhook_lost;
+      const r = await engine.query<{ hook_state: string | null }>(`SELECT hook_state FROM telegram_bot WHERE id = 1`);
+      const why = HOOK_WHY[r.rows[0]?.hook_state ?? ""];
+      return why ? `${KIND_LABELS.telegram_webhook_lost}: ${why}` : KIND_LABELS.telegram_webhook_lost;
+    }
+    case "disk_low": {
+      const free = await diskFree(n.ref, opts.statfs);
+      const tail = free === null ? "" : `: ${gb(free.free_bytes)} GB free`;
+      return `${recovery ? RECOVERY_LABELS.disk_low : KIND_LABELS.disk_low}${tail}`;
+    }
+    case "source_unread":
+      return recovery ? `A chat can read source ${n.ref} again, or it was marked private` : `No chat can read source ${n.ref}`;
+    default:
+      return recovery ? RECOVERY_LABELS[n.kind] : KIND_LABELS[n.kind] ?? n.kind;
+  }
+}
+
+/** The whole chat message: "Memrain: <sentence>." and the admin link on its own line. */
+export async function notificationText(
+  engine: Engine,
+  n: { id: number; kind: NotificationKind; ref: string },
+  event: "alert" | "recovery",
+  publicUrl: string | undefined,
+  opts: MessageOptions = {},
+): Promise<string> {
+  return `Memrain: ${await notificationSentence(engine, n, event, opts)}.\n${absoluteNotificationLink(n.id, publicUrl)}`;
+}

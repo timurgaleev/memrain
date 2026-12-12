@@ -10,6 +10,7 @@
  *   - `tag` / `date` read the chunk-scoped entities + entity_mentions tables,
  *     matched on the exact `(type, name)` entity id.
  */
+import { andFolderDoc, andFolderPage, andFolderSlug } from "./folder-access.ts";
 import type { Storage } from "./storage.ts";
 import { andSourceScope } from "./source-scope.ts";
 import { entityId, type EntityType } from "./entities.ts";
@@ -116,7 +117,7 @@ async function findMentionBacklinks(
      FROM entity_mentions em
      JOIN chunks c   ON c.id = em.chunk_id
      JOIN documents d ON d.id = c.document_id
-     WHERE em.entity_id = $1${scopeFilter}${excludeDiary ? " AND d.source_path NOT LIKE '%/life/diary/%'" : ''}
+     WHERE em.entity_id = $1${scopeFilter}${andFolderDoc("d")}${excludeDiary ? " AND d.source_path NOT LIKE '%/life/diary/%'" : ''}
      GROUP BY d.id, d.source_path, d.title
      ORDER BY mention_count DESC, d.title NULLS LAST, d.source_path
      LIMIT $2`,
@@ -176,7 +177,7 @@ async function findPageBacklinks(
        MIN(l.target_slug) AS target_slug
      FROM links l
      JOIN pages p ON p.slug = l.source_slug AND p.source_id = l.source_id AND p.deleted_at IS NULL
-     WHERE l.target_slug = ANY($1::text[])${linkScope}${pageScope}${excludeDiary ? " AND p.slug NOT LIKE 'life/diary/%'" : ''}
+     WHERE l.target_slug = ANY($1::text[])${linkScope}${pageScope}${andFolderSlug("p.source_id", "p.slug")}${andFolderPage("p.slug")}${excludeDiary ? " AND p.slug NOT LIKE 'life/diary/%'" : ''}
      GROUP BY p.slug, p.source_id, p.title
      ORDER BY mention_count DESC, max(l.id) DESC, p.slug, p.source_id
      LIMIT $2`,
@@ -191,7 +192,7 @@ async function findPageBacklinks(
   const docScope = andSourceScope("source_id", sourceIds, docParams);
   const docs = await db.query<{ id: string; source_path: string }>(
     `SELECT id, source_path FROM documents
-      WHERE source_path = ANY($1::text[])${docScope}
+      WHERE source_path = ANY($1::text[])${docScope}${andFolderDoc("documents")}
       ORDER BY id`,
     docParams,
   );

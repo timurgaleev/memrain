@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { runMigrationsSwitched } from "./helpers/collections.ts";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { discoverMigrations, revertMigration, runMigrations } from "../src/core/migrate.ts";
 import { putPage } from "../src/core/pages.ts";
@@ -65,7 +66,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await revertLaterThan148(e);
       await revertMigration(e, 148);
       expect((await e.query("SELECT to_jsonb(l) AS row FROM links l ORDER BY id")).rows).toEqual(before);
-      await runMigrations(e);
+      await runMigrationsSwitched(e);
       expect((await e.query("SELECT to_jsonb(l)-'valid_from'-'valid_until' AS row FROM links l ORDER BY id")).rows).toEqual(before);
       await e.exec("UPDATE links SET valid_from='2026-11-01'");
       await revertLaterThan148(e);

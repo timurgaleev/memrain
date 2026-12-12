@@ -180,6 +180,10 @@ echo "==> building ${SERVICE} stamped ${MEMRAIN_VERSION}"
 
 # Build before anything is stopped: a failed build must leave the running app
 # and its ingress exactly as they were.
+# Free old build cache first, so a nearly full disk does not fail this build.
+if [ "${DEPLOY_SKIP_PRUNE:-}" != "1" ]; then
+  docker builder prune -f --filter until=24h >/dev/null 2>&1 || true
+fi
 compose build "$SERVICE"
 
 # The ingress goes down before the new app starts. Left running, it reaches the
@@ -323,3 +327,12 @@ if [ -n "$missing" ]; then
 fi
 
 echo "OK: ${CONTAINER} healthy, serving ${running}, db=${DB}, pages=${PAGES}, ingress up"
+
+# Every build leaves its layers and cache behind; on a small root disk they
+# fill it within a day of deploys. Only after a healthy deploy, and only
+# unused build cache and untagged images: containers, volumes and tagged
+# images stay. A failed prune never fails the deploy.
+if [ "${DEPLOY_SKIP_PRUNE:-}" != "1" ]; then
+  docker builder prune -f --filter until=24h >/dev/null 2>&1 || true
+  docker image prune -f >/dev/null 2>&1 || true
+fi

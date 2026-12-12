@@ -24,6 +24,7 @@ import { extractAliasNorms, setPageAliases } from "./page-aliases.ts";
 import { reconnectWantedLinks } from "./wanted-links.ts";
 import { resolveSlugWithAlias, setSlugAlias } from "./slug-aliases.ts";
 import { OperationError, PageNotFoundError, type PublicErrorEnvelope } from "./operation-error.ts";
+import { assertMemberWritable, currentWriteFence } from "./member-isolation.ts";
 import { assertPageBodyWithinCap } from "./page-size.ts";
 import { andSourceScope } from "./source-scope.ts";
 import { carryFactWithdrawals } from "./fact-withdrawals.ts";
@@ -32,6 +33,11 @@ import { recordWriteRequest, type WriteRequestKey } from "./write-requests.ts";
 import { applyPageEdits, assertScanKeptFences, pageEditResponse, type PageEdit } from "./page-edit.ts";
 import { decodePageListCursor, encodePageListCursor, type PageListPosition } from "./page-list-cursor.ts";
 import { carryForwardFences, FenceCarryHeldError, OUTSIDE_NEUTRALIZED, preservesOutsideText } from "./fence-carry.ts";
+import { prepareTakeMutation, takeMutationSummary, type PreparedTakeMutation, type TakePageMutation } from "./synthesis/takes-write-plan.ts";
+import { assertTakeMutationHolder } from "./synthesis/takes-write.ts";
+import { storedTakeRowMax, syncTakesFromFence } from "./synthesis/takes-canon.ts";
+import { takePageEligibleSql } from "./synthesis/takes-owner.ts";
+import { atomPageMatches, lockAtomSource, tryLockAtomSlugs, type AtomPageExpectation, type AtomSourceExpectation } from "./synthesis/atoms-source.ts";
 import type { TrustTier } from "./trust-tier.ts";
 
 // Catalogue of well-known page types. Not enforced at the DB level (see
@@ -189,6 +195,9 @@ export interface PageInput {
   change_reason?: string;
   /** Internal mirrors may replace only their own latest version. */
   onlyOverwriteWriter?: string;
+  /** Internal atom publication guards; the source is locked before trying the slug. */
+  expectedOriginDocument?: AtomSourceExpectation;
+  expectedAtomPage?: AtomPageExpectation;
   /** Allow a type that isn't in KNOWN_PAGE_TYPES. Default false. */
   allowAdHocType?: boolean;
   /**
@@ -213,6 +222,8 @@ export interface PageInput {
    * the version check; `markdown_body` is ignored when it is set.
    */
   edits?: PageEdit[];
+  /** Internal canonical takes mutation, projected within this page transaction. */
+  takeMutation?: TakePageMutation;
   /**
    * What to do when this write would overwrite a live page without naming the
    * version it read (`expectedVersion`): `warn` writes and reports it, `refuse`
@@ -349,6 +360,7 @@ export interface PageRow {
 }
 
 export interface PutResult {
+  take_mutation?: ReturnType<typeof takeMutationSummary>;
   held?: "authored_edit" | "unproven_fences" | "source_busy";
   slug: string;
   /** New version number assigned to this write (>=1). */
@@ -470,6 +482,21 @@ export async function lockPageSlugs(tx: Engine, ...slugs: string[]): Promise<voi
   }
 }
 
+/**
+ * lockPageSlugs for a write of rows hung on these pages (tags, timeline,
+ * raw data, links): under the locks, a remote caller's write onto a page in a
+ * member source it is not bound to is refused (core/member-isolation.ts), so
+ * the owner judged is the one the write lands on.
+ */
+export async function lockPageSlugsForWrite(tx: Engine, ...slugs: string[]): Promise<void> {
+  const fence = currentWriteFence();
+  await lockPageSlugs(tx, ...slugs);
+  if (fence === null) return;
+  // scope: upstream the member write fence reads only the owning source of the locked pages
+  const r = await tx.query<{ slug: string; source_id: string }>(`SELECT slug, source_id FROM pages WHERE slug = ANY($1::text[])`, [[...new Set(slugs)]]);
+  for (const row of r.rows) assertMemberWritable(fence, row.slug, row.source_id);
+}
+
 /** Reconnect wanted links to `slug` with the aliases it already declares. */
 async function reconnectWithStoredAliases(tx: Engine, slug: string, sourceId: string): Promise<void> {
   const aliases = await tx.query<{ alias_norm: string }>(
@@ -528,6 +555,12 @@ async function putPageScanned(
 ): Promise<PutResult> {
   const input = withoutPageTextNul(rawInput);
   const changeReason = normalizeChangeReason(input.change_reason);
+  if (input.takeMutation && (input.expectedVersion === undefined || !Number.isInteger(input.expectedVersion) || input.expectedVersion < 1 ||
+      input.markdown_body !== undefined || input.appendContent !== undefined || input.edits !== undefined || input.outsideText !== undefined ||
+      input.compiled_truth !== undefined || input.title !== undefined || input.type !== undefined ||
+      input.written_by_principal !== input.takeMutation.actor.principal)) {
+    throw new OperationError("invalid_params", "Take mutation requires an existing version, authenticated principal and no other page edits");
+  }
   // An explicit (non-blank) type always wins; a blank/omitted type is resolved
   // INSIDE the transaction (below), where the existing row is known — so an
   // omitted-type re-put PRESERVES the page's current type rather than
@@ -558,13 +591,14 @@ async function putPageScanned(
       newTexts: input.edits?.map((e) => guard(e.new_text)),
       title: typeof input.title === "string" ? guard(input.title) : (input.title ?? null),
       truth: guardSecretsDeep(input.compiled_truth ?? {}, where, secretFindings, echo) as Record<string, unknown>,
-      changeReason: changeReason === null ? null : guard(changeReason),
+      changeReason: changeReason === null || input.takeMutation ? null : guard(changeReason),
     }, echo, secretFindings);
   });
   const appendContent = scanned.append;
   const edits = input.edits?.map((e, i) => ({ old_text: e.old_text, new_text: scanned.newTexts![i]! }));
   const writtenByPrincipal = input.written_by_principal ?? null;
   let edited: PutResult["edited"];
+  let takePrepared: PreparedTakeMutation | undefined;
   let appendStart: number | undefined;
   const warnings: string[] = [];
   let body = input.markdown_body === undefined ? "" : scanned.body;
@@ -600,8 +634,19 @@ async function putPageScanned(
   let truthJson = JSON.stringify(safeTruth);
 
   const engine = storage.engine();
+  const memberFence = currentWriteFence();
   const writeLocked = async (tx: Engine): Promise<PutResult> => {
-    await lockPageSlugs(tx, input.slug);
+    if (input.expectedOriginDocument) {
+      if (input.expectedOriginDocument.sourceId === null || input.expectedOriginDocument.sourceId !== sourceId) {
+        throw new OperationError("conflict", "Atom publication requires the source's explicit owner.");
+      }
+      await lockAtomSource(tx, input.expectedOriginDocument);
+      if (!await tryLockAtomSlugs(tx, input.slug)) {
+        return { slug: input.slug, version_n: 0, content_hash: "", changed: false, created: false, held: "source_busy" };
+      }
+    } else {
+      await lockPageSlugs(tx, input.slug);
+    }
     const existing = await tx.query<{
       content_hash: string;
       markdown_body: string;
@@ -645,6 +690,16 @@ async function putPageScanned(
         "Use a slug within your own source, or request access.",
       );
     }
+    // A new page lands in the caller's write source, so that is the source judged.
+    assertMemberWritable(memberFence, input.slug, owner ?? sourceId);
+    if (input.takeMutation) {
+      const scope = input.takeMutation.sourceIds;
+      const eligible = await tx.query(`SELECT slug FROM pages p WHERE p.slug = $1 AND ${takePageEligibleSql("p", input.takeMutation.excludeDiary)}`, [input.slug]);
+      if (owner === undefined || (scope !== undefined && !scope.includes(owner)) || eligible.rows.length !== 1) {
+        throw new OperationError("permission_denied", "Take page is outside the permitted scope");
+      }
+      assertTakeMutationHolder(existing.rows[0]!.markdown_body, input.takeMutation.mutation, input.takeMutation.actor);
+    }
     const currentVersion = Number(existing.rows[0]?.version_n ?? 0);
     if (input.expectedVersion === 0 && existing.rows.length > 0) {
       throw new VersionConflictError(input.slug, currentVersion, 0);
@@ -652,6 +707,10 @@ async function putPageScanned(
     checkExpectedVersion(input.slug, currentVersion, input.expectedVersion);
 
     const current = existing.rows[0];
+    if (input.expectedAtomPage && !await atomPageMatches(tx, input.slug, input.expectedAtomPage, sourceId)) {
+      return { slug: input.slug, version_n: currentVersion, content_hash: current?.content_hash ?? "",
+        changed: false, created: false, held: "authored_edit" };
+    }
     if (input.requireCleanNewSlug && current === undefined && /--|-(?:\/|$)/.test(input.slug)) {
       throw new OperationError("invalid_params", "New page slugs cannot have repeated or trailing hyphens.",
         "Use single hyphens between words in each slug segment. Existing slugs remain writable.");
@@ -679,7 +738,18 @@ async function putPageScanned(
       }
       warnings.push(PRECONDITION_WARNING);
     }
-    if (edits !== undefined) {
+    if (input.takeMutation) {
+      if (!current || current.deleted_at !== null) throw new PageNotFoundError(input.slug, CREATE_IT_FIRST);
+      takePrepared = prepareTakeMutation(current.markdown_body, input.slug, currentVersion, current.source_id,
+        input.takeMutation, changeReason, input.source_id, await storedTakeRowMax(tx, input.slug));
+      body = takePrepared.body;
+      hashNew = takePrepared.after_hash;
+      secretFindings.push(...takePrepared.findings);
+      title = current.title;
+      const lockedTruth = wellFormJsonbValue(current.compiled_truth ?? {}) as Record<string, unknown>;
+      aliasNorms = extractAliasNorms(lockedTruth);
+      truthJson = JSON.stringify(lockedTruth);
+    } else if (edits !== undefined) {
       if (current === undefined || current.deleted_at !== null) {
         throw new PageNotFoundError(input.slug, CREATE_IT_FIRST);
       }
@@ -839,7 +909,7 @@ async function putPageScanned(
       explicitType ??
       prevType ??
       normaliseType(inferPageType(input.slug) ?? "note", input.allowAdHocType);
-    const versionReason = guardEchoes(scanned.changeReason, echo, secretFindings);
+    const versionReason = takePrepared ? takePrepared.reason : guardEchoes(scanned.changeReason, echo, secretFindings);
 
     if (existing.rows.length === 0) {
       // Brand new page.
@@ -953,6 +1023,11 @@ async function putPageScanned(
   };
   const result = await engine.transaction(async (tx) => {
     const r = await writeLocked(tx);
+    if (takePrepared && r.changed) {
+      const projected = await syncTakesFromFence(tx, input.slug, body, { changedRowNums: takePrepared.changedRowNums, deactivateMissing: false });
+      // A row the write gate held is accounted for: the page keeps it, the owner decides.
+      if (projected.rowsUpserted + projected.rowsHeld !== takePrepared.changedRowNums.length) throw new OperationError("conflict", "Take mutation could not be projected");
+    }
     if (r.changed && secretFindings.length > 0) await auditSecrets(tx, secretFindings, input.slug, callerSource);
     if (r.changed && secretScope !== null && secretScope.originals.size > 0) {
       // scope: upstream the page this write just stored under its slug lock; its own source
@@ -975,6 +1050,7 @@ async function putPageScanned(
     return r;
   });
   const extras = {
+    ...(takePrepared ? { take_mutation: takeMutationSummary(takePrepared) } : {}),
     ...(input.outsideText === true && result.held === undefined ? { outside_body: body } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
     ...(edited !== undefined ? { edited } : {}),
@@ -1310,7 +1386,8 @@ export async function deletePage(
   slug: string,
   writtenBy?: string,
   writeSource?: string,
-  opts: { expectedVersion?: number; writtenByPrincipal?: string; changeReason?: string; expectedOriginVersion?: { slug: string; version: number } } = {},
+  opts: { expectedVersion?: number; writtenByPrincipal?: string; changeReason?: string; expectedOriginVersion?: { slug: string; version: number };
+    expectedOriginDocument?: AtomSourceExpectation; expectedAtomPage?: AtomPageExpectation } = {},
 ): Promise<DeleteResult> {
   validateSlug(slug);
   const reason = normalizeChangeReason(opts.changeReason);
@@ -1321,10 +1398,22 @@ export async function deletePage(
   const scope =
     typeof writeSource === "string" && writeSource.length > 0 ? writeSource : null;
   const engine = storage.engine();
+  const memberFence = currentWriteFence();
   const guardedReason = await guardWrite(engine, slug, scope, () => guardSecrets(reason ?? "", `page '${slug}'`));
   return engine.transaction(async (tx) => {
     const slugs = [slug, ...(opts.expectedOriginVersion ? [opts.expectedOriginVersion.slug] : [])];
-    await lockPageSlugs(tx, ...slugs);
+    if (opts.expectedOriginDocument) {
+      if (opts.expectedOriginDocument.sourceId === null || opts.expectedOriginDocument.sourceId !== scope) {
+        throw new OperationError("conflict", "Atom retirement requires the source's explicit owner.");
+      }
+      await lockAtomSource(tx, opts.expectedOriginDocument);
+      if (!await tryLockAtomSlugs(tx, ...slugs)) return { slug, already_deleted: false, held: "source_busy" };
+    } else {
+      await lockPageSlugs(tx, ...slugs);
+    }
+    if (opts.expectedAtomPage && (scope === null || !await atomPageMatches(tx, slug, opts.expectedAtomPage, scope))) {
+      return { slug, already_deleted: false, held: "authored_edit" };
+    }
     if (opts.expectedOriginVersion) {
       const origin = opts.expectedOriginVersion;
       const owns = await tx.query(`SELECT 1 FROM pages WHERE slug = $1 AND ($2::text IS NULL OR source_id = $2)`, [origin.slug, scope]);
@@ -1342,6 +1431,7 @@ export async function deletePage(
          FROM pages WHERE slug = $1${sourceFilter}`,
       params,
     );
+    assertMemberWritable(memberFence, slug, r.rows[0]?.source_id);
     if (opts.expectedVersion !== undefined) {
       // A page outside the caller's scope reads as absent — version 0 — so the
       // conflict never reports another tenant's version chain.
@@ -1424,6 +1514,7 @@ export async function restorePage(
   const scope =
     typeof writeSource === "string" && writeSource.length > 0 ? writeSource : null;
   const engine = storage.engine();
+  const memberFence = currentWriteFence();
   return engine.transaction(async (tx) => {
     await lockPageSlugs(tx, slug);
     const params: unknown[] = [slug];
@@ -1437,6 +1528,7 @@ export async function restorePage(
          FROM pages WHERE slug = $1${sourceFilter}`,
       params,
     );
+    assertMemberWritable(memberFence, slug, r.rows[0]?.source_id);
     if (r.rows.length === 0 || r.rows[0]!.deleted_at === null) {
       return { slug, restored: false };
     }
@@ -1628,6 +1720,7 @@ export async function renamePage(
       : null;
   const writtenBy = opts.written_by ?? null;
   const engine = storage.engine();
+  const memberFence = currentWriteFence();
   // Deadlock-safe: the fact re-point holds row locks and `carryFactWithdrawals`
   // then takes the withdraw lock, the order a concurrent forget uses too, so
   // Postgres can pick either side as the victim (see retry.ts).
@@ -1649,6 +1742,7 @@ export async function renamePage(
       return { from_slug: fromSlug, to_slug: toSlug, renamed: false, reason: "source page not found or deleted" };
     }
     const ownerSource = src.rows[0]!.source_id;
+    assertMemberWritable(memberFence, fromSlug, ownerSource);
     if (opts.excludeDiary && (fromSlug.startsWith("life/diary/") || ["diary", "journal"].includes(src.rows[0]!.type.trim().toLowerCase()))) {
       throw new PageNotFoundError(fromSlug);
     }
@@ -1660,7 +1754,7 @@ export async function renamePage(
         throw new OperationError("invalid_params", "New page slugs cannot have repeated or trailing hyphens.");
       }
       const imported = await tx.query<{ managed: boolean }>(
-        `SELECT (s.kind IN ('github', 'transcript', 'mailbox', 'calendar', 'code', 'webhook', 'chat', 'meeting')
+        `SELECT (s.kind IN ('github', 'transcript', 'mailbox', 'calendar', 'code', 'webhook', 'chat', 'meeting', 'drive', 'folder')
           OR p.compiled_truth->>'provider' = 'github'
           OR (p.compiled_truth ? 'conversation_id' AND p.compiled_truth ? 'format')
           OR EXISTS (SELECT 1 FROM page_versions v WHERE v.slug = p.slug

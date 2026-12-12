@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { runMigrationsSwitched } from "./helpers/collections.ts";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { discoverMigrations, revertMigration, runMigrations } from "../src/core/migrate.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
@@ -24,7 +25,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         `INSERT INTO entity_facts (entity_slug, fact, source_slug) VALUES ('notes/agent', 'Drawn from it', 'notes/agent') RETURNING id`)).rows[0]!.id;
       const factBefore = (await e.query<{ trust_tier: string }>(`SELECT trust_tier FROM entity_facts WHERE id = $1`, [fact])).rows[0]!.trust_tier;
       expect(factBefore).toBe("owner");
-      const applied = (await runMigrations(e)).applied.map(m => m.id);
+      const applied = (await runMigrationsSwitched(e)).applied.map(m => m.id);
       expect(applied.slice(0, 3)).toEqual([184, 185, 186]);
       // Additive: no backfill. The older atom has no tier and the older fact keeps its own.
       expect((await e.query<{ trust_tier: string | null }>(`SELECT trust_tier FROM synth_atoms WHERE atom_key = 'k1'`)).rows[0]!.trust_tier).toBeNull();
@@ -32,7 +33,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       for (const [t, c] of [["synth_atoms", "trust_tier"], ["synth_takes", "trust_tier"], ["timeline_events", "trust_tier"], ["access_tokens", "min_trust"], ["oauth_clients", "min_trust"]] as const) {
         expect(await hasColumn(e, t, c)).toBe(true);
       }
-      expect((await runMigrations(e)).applied).toEqual([]);
+      expect((await runMigrationsSwitched(e)).applied).toEqual([]);
     } finally { await db.close(); }
   });
 
@@ -54,7 +55,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await revertMigration(e, 185);
       await revertMigration(e, 184);
       expect(await hasColumn(e, "timeline_events", "trust_tier")).toBe(false);
-      expect((await runMigrations(e)).applied.map(m => m.id).slice(0, 3)).toEqual([184, 185, 186]);
+      expect((await runMigrationsSwitched(e)).applied.map(m => m.id).slice(0, 3)).toEqual([184, 185, 186]);
     } finally { await db.close(); }
   });
 });
