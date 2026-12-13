@@ -48,6 +48,12 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.28.0] — 2026-12-13
+
+### Changed
+
+- Scheduled deep synthesis (`MEMRAIN_DEEP_SYNTH`) now saves each answer as the page `synthesis/<question>` in the `MEMRAIN_REFLECTIONS_SOURCE` source, rewritten on each run with the earlier answers kept as page versions. Until now the cycle paid for the answers and only logged how many there were.
+
 ## [0.27.2] — 2026-12-13
 
 ### Fixed
