@@ -142,10 +142,36 @@ describe("reflectionsPhase", () => {
     expect(page!.markdown_body).toContain("I will launch a secret moon project [unverified]");
     expect(page!.markdown_body).toContain(`[[${slugs[0]}]]`);
     await putPage(storage, { slug: "reflections/deadline-anxiety", markdown_body: "human edit", written_by: "operator" });
-    const held = await reflectionsPhase(storage, { sonnetFn: fakeSonnet(payload) });
+    // A new transcript on the same topic: the cited ones are not sent again.
+    const fresh = "notes/journal-2026-06-09";
+    await putPage(storage, { slug: fresh, type: "note", title: "Journal 9", markdown_body: transcriptBody(9), source_id: "default" });
+    const held = await reflectionsPhase(storage, {
+      sonnetFn: fakeSonnet(JSON.stringify([{ topic_slug: "deadline-anxiety", title: "Deadline anxiety", body: `Again, see [[${fresh}]].`, evidence: [fresh] }])),
+    });
     expect(held.pagesHeld).toBe(1);
     expect(held.reflectionsWritten).toBe(0);
     expect((await getPage(storage, "reflections/deadline-anxiety"))?.markdown_body).toBe("human edit");
+  });
+
+  it("does not reflect again on transcripts a written reflection cites", async () => {
+    const slugs = await seedTranscripts(3);
+    const payload = JSON.stringify([
+      { topic_slug: "deadline-anxiety", title: "Deadline anxiety", body: `It keeps coming back, see [[${slugs[0]}]].`, evidence: slugs },
+    ]);
+    expect((await reflectionsPhase(storage, { sonnetFn: fakeSonnet(payload) })).reflectionsWritten).toBe(1);
+    const linked = await storage.engine().query<{ target_slug: string }>(
+      "SELECT target_slug FROM links WHERE source_slug = 'reflections/deadline-anxiety' ORDER BY target_slug",
+    );
+    expect(linked.rows.map((r) => r.target_slug)).toEqual([...slugs].sort());
+    let calls = 0;
+    const again = await reflectionsPhase(storage, {
+      sonnetFn: async (input) => {
+        calls++;
+        return fakeSonnet(payload)(input);
+      },
+    });
+    expect(calls).toBe(0);
+    expect(again.reflectionsWritten).toBe(0);
   });
 
   it("drops a reflection that cites no valid transcript slug", async () => {

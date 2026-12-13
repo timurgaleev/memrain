@@ -25,6 +25,7 @@
 import type { Engine } from "./../engine/interface.ts";
 import type { Storage } from "../storage.ts";
 import { putPage } from "../pages.ts";
+import { syncWikilinksForPage } from "../links.ts";
 import { verifyQuotes, unverifiedQuotesFrontmatter } from "./quote-verify.ts";
 import { EXTRACTION_ELIGIBLE_TYPES } from "../facts-extract.ts";
 import { resolveSonnetFn, resolveFactsModel, type SonnetFn, type SonnetUsage } from "../llm/sonnet.ts";
@@ -422,6 +423,8 @@ export async function reflectionsPhase(
         base.pagesHeld += 1;
         for (const s of d.evidence) pending.add(s);
       } else {
+        // The links rows are what keeps a cited transcript out of the next run (gatherTranscripts).
+        await syncWikilinksForPage(storage, slug, body, sourceId);
         written += 1;
         for (const s of d.evidence) cited.add(s);
       }
