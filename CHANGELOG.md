@@ -48,6 +48,12 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.27.2] — 2026-12-13
+
+### Fixed
+
+- A reflection now records links to the transcripts it cites, so the next run leaves those transcripts out. Without the links the nightly pass sent the same transcripts every day and wrote the same reflections again under new page names.
+
 ## [0.27.1] — 2026-12-12
 
 ### Fixed
