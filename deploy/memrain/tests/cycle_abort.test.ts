@@ -291,6 +291,7 @@ describe("deep-synth under the cycle lock", () => {
     syntheses: [],
     spentUsd: 0,
     budgetExhausted: false,
+    saved: [],
   });
 
   it("an abort mid-pass stops further Bedrock calls and reaches the pass", async () => {

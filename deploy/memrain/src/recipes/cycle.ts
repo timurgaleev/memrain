@@ -19,6 +19,7 @@ import {
 import { consoleProgress } from "../core/output/progress.ts";
 import { phasesRunTodayUtc } from "../core/cycle/phase-runs.ts";
 import { runDeepSynthPhase } from "../core/synthesis/deep-synth.ts";
+import { reflectionsSourceId } from "../core/synthesis/reflections.ts";
 import { backfillEnabled } from "../core/cycle/conversation-facts-backfill.ts";
 import { connectorFactsScheduled } from "../core/cycle/connector-facts.ts";
 import { cycleDaemonPause, recordCycleRun } from "../core/daemons/cycle-daemon.ts";
@@ -241,7 +242,7 @@ export function runDeepSynthUnderLock(
   signal: AbortSignal,
   run: typeof runDeepSynthPhase = runDeepSynthPhase,
 ): ReturnType<typeof runDeepSynthPhase> {
-  return runInAbortableBatchScope(signal, () => run(storage, { signal }));
+  return runInAbortableBatchScope(signal, () => run(storage, { signal, persistSourceId: reflectionsSourceId() }));
 }
 
 export function startCycleLoop(
@@ -384,7 +385,7 @@ export function startCycleLoop(
             const ds = await runDeepSynthUnderLock(storage, heartbeat.signal);
             if (ds.ran) {
               console.log(
-                `[cycle] deep-synth: ${ds.syntheses.length}/${ds.questionsAsked} synthesized,` +
+                `[cycle] deep-synth: ${ds.syntheses.length}/${ds.questionsAsked} synthesized, ${ds.saved.length} saved,` +
                   ` spent $${ds.spentUsd.toFixed(4)}` +
                   (ds.budgetExhausted ? " [budget exhausted]" : "") +
                   (heartbeat.signal.aborted ? ` [stopped: ${String(heartbeat.signal.reason)}]` : ""),

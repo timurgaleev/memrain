@@ -13,9 +13,9 @@
  * recording wrapper holds the SHARED cap across every question without touching
  * runThink.
  *
- * memrain stance: synthesis READS the corpus + synth_* store; it writes NOTHING
- * back here — the syntheses are RETURNED. No new schema, no migration. A caller
- * (the cycle) decides what, if anything, to persist. Opt-in (MEMRAIN_DEEP_SYNTH),
+ * The syntheses are RETURNED; with `persistSourceId` (the cycle sets it) each is
+ * also saved as its standing page synthesis/<question-slug>, rewritten on each
+ * run, through the same writer `think --save` uses. No new schema, no migration. Opt-in (MEMRAIN_DEEP_SYNTH),
  * USD-budget-capped, Sonnet injected via `sonnetFn`; NO live Bedrock in tests.
  */
 import type { Storage } from "../storage.ts";
@@ -25,6 +25,7 @@ import { resolveModel } from "../llm/resolve-model.ts";
 import { BudgetTracker, BudgetExhausted, runAsPath, type BudgetHold } from "../budget.ts";
 import { runThink, type ThinkSynthesis, type ThinkResult } from "./think.ts";
 import { listConcepts } from "./reads.ts";
+import { persistThinkSynthesis, standingSynthesisSlug } from "./think-persist.ts";
 
 export const DEEP_SYNTH_PROMPT_VERSION = "v1-sonnet";
 
@@ -70,6 +71,11 @@ export interface DeepSynthOptions {
   pagesFn?: (question: string, k: number) => Promise<SearchHit[]>;
   /** Stops the run before the next question (the cycle lock was lost). */
   signal?: AbortSignal;
+  /**
+   * Save each synthesis as its standing page (synthesis/<question-slug>) in this
+   * source, rewritten on each run. Unset: the syntheses are only returned.
+   */
+  persistSourceId?: string;
 }
 
 export interface DeepSynthResult {
@@ -81,6 +87,8 @@ export interface DeepSynthResult {
   syntheses: DeepSynthItem[];
   spentUsd: number;
   budgetExhausted: boolean;
+  /** Slugs of the syntheses saved as pages (persistSourceId). */
+  saved: string[];
 }
 
 function liveEnabled(): boolean {
@@ -186,6 +194,7 @@ async function deepSynthRun(
   };
 
   const syntheses: DeepSynthItem[] = [];
+  const saved: string[] = [];
   let questionsAsked = 0;
   let budgetExhausted = false;
 
@@ -225,6 +234,17 @@ async function deepSynthRun(
         ...(res.unverified_quotes !== undefined ? { unverified_quotes: res.unverified_quotes } : {}),
         ...(res.quote_check !== undefined ? { quote_check: res.quote_check } : {}),
       });
+      if (opts.persistSourceId !== undefined) {
+        try {
+          const page = await persistThinkSynthesis(storage, {
+            question, result: res, sourceId: opts.persistSourceId, slug: standingSynthesisSlug(question),
+          });
+          if (page.slug) saved.push(page.slug);
+        } catch (e) {
+          // The synthesis is paid for and still returned; a failed save must not end the run.
+          console.warn(`[deep-synth] saving "${question}" failed:`, e instanceof Error ? e.message : e);
+        }
+      }
     }
     // The wrapper tipped the shared ceiling on this question — its synthesis is
     // kept (already paid for); stop before spending on the next one.
@@ -240,6 +260,7 @@ async function deepSynthRun(
     syntheses,
     spentUsd: Number(budget.totalSpent().toFixed(6)),
     budgetExhausted,
+    saved,
   };
 }
 
@@ -251,5 +272,6 @@ function blank(reason: string): DeepSynthResult {
     syntheses: [],
     spentUsd: 0,
     budgetExhausted: false,
+    saved: [],
   };
 }

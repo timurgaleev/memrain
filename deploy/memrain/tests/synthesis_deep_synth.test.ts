@@ -9,6 +9,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
+import { getPage } from "../src/core/pages.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
 import { runDeepSynthPhase } from "../src/core/synthesis/deep-synth.ts";
 import type { SonnetFn } from "../src/core/llm/sonnet.ts";
@@ -128,6 +129,27 @@ describe("runDeepSynthPhase", () => {
     expect(r.syntheses[0]!.pagesGathered).toBe(1);
     expect(r.spentUsd).toBeGreaterThan(0);
     expect(r.budgetExhausted).toBe(false);
+  });
+
+  it("saves each synthesis as its standing page and rewrites it on the next run", async () => {
+    const run = () => runDeepSynthPhase(storage, {
+      questions: ["what is the plan?"],
+      sonnetFn: fakeSonnet(okResponse),
+      pagesFn: fakePages([{ sourcePath: "notes/plan.md", content: "the plan is to migrate" }]),
+      persistSourceId: "default",
+    });
+    expect((await run()).saved).toEqual(["synthesis/what-is-the-plan"]);
+    expect((await run()).saved).toEqual(["synthesis/what-is-the-plan"]);
+    const rows = await engine.query<{ slug: string; versions: number }>(
+      `SELECT p.slug, (SELECT count(*)::int FROM page_versions v WHERE v.slug = p.slug) AS versions
+         FROM pages p WHERE p.slug LIKE 'synthesis/%' AND p.deleted_at IS NULL`,
+    );
+    expect(rows.rows.map((r) => r.slug)).toEqual(["synthesis/what-is-the-plan"]);
+    const page = await getPage(storage, "synthesis/what-is-the-plan");
+    expect(page!.markdown_body).toContain("The corpus favors migration");
+    expect((await runDeepSynthPhase(storage, {
+      questions: ["what is the plan?"], sonnetFn: fakeSonnet(okResponse), pagesFn: fakePages([]),
+    })).saved).toEqual([]);
   });
 
   it("derives standing questions from top synth_concepts titles when none supplied", async () => {

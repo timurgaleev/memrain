@@ -81,6 +81,11 @@ export function synthesisSlugFor(question: string, date: Date = new Date()): str
   return `synthesis/${safe}-${day}`;
 }
 
+/** The one page a standing question keeps: synthesis/<question-slug>, rewritten on each run. */
+export function standingSynthesisSlug(question: string): string {
+  return synthesisSlugFor(question).replace(/-\d{4}-\d{2}-\d{2}$/, "");
+}
+
 
 /**
  * Persist a think result as a synthesis page + citation evidence rows.
@@ -93,6 +98,8 @@ export async function persistThinkSynthesis(
     result: ThinkResult;
     /** Owning tenant for the saved page. Default "default". */
     sourceId?: string;
+    /** Page slug. Default: a dated one (synthesisSlugFor). */
+    slug?: string;
   },
 ): Promise<PersistSynthesisResult> {
   const s = opts.result.synthesis;
@@ -100,7 +107,7 @@ export async function persistThinkSynthesis(
     return { slug: "", evidenceInserted: 0, pagesHeld: 0, warnings: ["SYNTHESIS_EMPTY_NOT_PERSISTED"] };
   }
   const warnings: string[] = [];
-  const slug = synthesisSlugFor(opts.question);
+  const slug = opts.slug ?? synthesisSlugFor(opts.question);
   // `s.answer` is the quote-checked text; quotes found in no evidence are
   // listed in frontmatter so a reviewer can find them without rereading.
   const body = `${unverifiedQuotesFrontmatter(opts.result.unverified_quotes)}# ${opts.question}\n${renderAnswerWithGaps(s.answer, s.gaps)}`;
