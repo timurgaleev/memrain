@@ -48,6 +48,13 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.28.1] — 2026-12-14
+
+### Fixed
+
+- The cycle's `reconcile-links` phase no longer hits the statement timeout on a large brain. It compared every wikilink with every document's title and path; the top names are now picked first and matched against the titles and paths read once (29 s to 0.5 s on a 48,000-document brain). A path-qualified wikilink still resolves by the end of a document path.
+- The cycle's `resolve-symbol-edges` phase no longer walks every chunk when no code document is waiting: the planner read all chunks in document order to fill its limit (28 s to 2 s on 230,000 chunks).
+
 ## [0.28.0] — 2026-12-13
 
 ### Changed
