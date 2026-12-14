@@ -29,6 +29,8 @@ export async function reconcileLinksPhase(
     mention_count: number;
     has_doc_match: boolean;
   }>(
+    // The top names are picked first, and document titles and file names are each
+    // read once: per-name scans of every document hit the statement timeout.
     `WITH wl AS (
        SELECT e.name,
               COUNT(em.chunk_id)::int AS mention_count
@@ -36,22 +38,27 @@ export async function reconcileLinksPhase(
        LEFT JOIN entity_mentions em ON em.entity_id = e.id
        WHERE e.type = 'wikilink'
        GROUP BY e.name
+       ORDER BY mention_count DESC, e.name
+       LIMIT $1
      ),
-     resolved AS (
-       SELECT DISTINCT lower(trim(d.title)) AS title_norm,
-              d.source_path
-       FROM documents d
+     titles AS MATERIALIZED (
+       SELECT DISTINCT lower(trim(d.title)) AS t FROM documents d WHERE d.title IS NOT NULL
+     ),
+     -- A path ending in /<name>.md, joined on the file name so the suffix test
+     -- runs only on candidates.
+     on_path AS MATERIALIZED (
+       SELECT DISTINCT wl.name
+       FROM wl
+       JOIN documents d
+         ON lower(substring(d.source_path from '/([^/]*)$')) = lower(substring('/' || wl.name from '/([^/]*)$')) || '.md'
+        AND lower(right(d.source_path, length(wl.name) + 4)) = '/' || lower(wl.name) || '.md'
      )
      SELECT wl.name,
             wl.mention_count,
-            EXISTS (
-              SELECT 1 FROM resolved r
-              WHERE r.title_norm = lower(trim(wl.name))
-                 OR r.source_path ILIKE '%/' || wl.name || '.md'
-            ) AS has_doc_match
+            (EXISTS (SELECT 1 FROM titles WHERE t = lower(trim(wl.name)))
+             OR EXISTS (SELECT 1 FROM on_path o WHERE o.name = wl.name)) AS has_doc_match
      FROM wl
-     ORDER BY wl.mention_count DESC, wl.name
-     LIMIT $1`,
+     ORDER BY wl.mention_count DESC, wl.name`,
     [reportLimit + 50],
   );
 

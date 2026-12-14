@@ -187,6 +187,20 @@ describe("reconcile-links phase", () => {
     expect(r.unresolved.map((u) => u.name)).toEqual(["Nonexistent"]);
     expect(r.unresolved[0]?.mentionCount).toBe(1);
   });
+
+  it("resolves a path-qualified wikilink by the end of a document path, in any case", async () => {
+    await seed();
+    const e = storage.engine();
+    await e.exec(`INSERT INTO documents (id, source_path, title, frontmatter)
+      VALUES ('d3', '/vault/Notes/Plan.md', NULL, '{}'::jsonb), ('d4', '/vault/other/plan.md', NULL, '{}'::jsonb)`);
+    await e.query(
+      `INSERT INTO entities (id, type, name) VALUES ($1, 'wikilink', 'notes/plan'), ($2, 'wikilink', 'archive/plan')`,
+      [entityId("wikilink", "notes/plan"), entityId("wikilink", "archive/plan")],
+    );
+    const r = await reconcileLinksPhase(e);
+    expect(r.resolved).toBe(2);
+    expect(r.unresolved.map((u) => u.name).sort()).toEqual(["Nonexistent", "archive/plan"]);
+  });
 });
 
 describe("orphans-purge phase", () => {

@@ -36,8 +36,12 @@ export async function resolveSymbolEdgesPhase(
   };
 
   const docs = await engine.query<{ document_id: string }>(
-    `SELECT DISTINCT document_id FROM chunks
-      WHERE symbol_name_qualified IS NOT NULL AND edges_backfilled_at IS NULL
+    // OFFSET 0 keeps the filter on the code-chunk index: without it the planner walks
+    // every chunk in document order to fill the LIMIT, a full scan when none is pending.
+    `SELECT DISTINCT document_id FROM (
+       SELECT document_id FROM chunks
+        WHERE symbol_name_qualified IS NOT NULL AND edges_backfilled_at IS NULL
+       OFFSET 0) pending
       LIMIT $1`,
     [docLimit],
   );
