@@ -48,6 +48,8 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.28.2] — 2026-12-15
+
 ### Fixed
 
 - The server no longer cuts a connection that stays quiet for 10 seconds (Bun's default). The admin live feed, which pings every 25 seconds, a chat turn and a long tool call were dropped, and behind a tunnel the admin showed HTTP 502. A connection may now stay idle for 120 seconds, longer than the tunnel keeps one open.
