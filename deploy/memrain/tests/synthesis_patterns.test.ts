@@ -213,6 +213,21 @@ describe("patternsPhase", () => {
     expect((await getPage(storage, "patterns/deadline-anxiety"))?.markdown_body).toBe("human edit");
   });
 
+  it("shows existing pattern pages to the model so a known theme keeps its slug", async () => {
+    await seedReflections(3);
+    await putPage(storage, {
+      slug: "patterns/deadline-anxiety",
+      type: "note",
+      title: "Recurring deadline anxiety",
+      markdown_body: "Older pattern page.",
+      source_id: "default",
+      written_by: "patterns",
+    });
+    await patternsPhase(storage, { sonnetFn: fakeSonnet("[]") });
+    expect(lastPrompt).toContain("EXISTING PATTERN PAGES");
+    expect(lastPrompt).toContain("deadline-anxiety — Recurring deadline anxiety");
+  });
+
   it("drops a pattern that cites too few DISTINCT valid reflections", async () => {
     const slugs = await seedReflections(3);
     const payload = JSON.stringify([

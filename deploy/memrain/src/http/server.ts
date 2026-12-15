@@ -454,6 +454,10 @@ export function startServer(opts: ServerOptions): ServerHandle {
   const server = Bun.serve({
     hostname: opts.host,
     port: opts.port,
+    // Bun's default closes a connection after 10 s without a byte: the admin live feed
+    // (a ping every 25 s), a chat turn or a long tool call were cut, and the tunnel
+    // answered 502. Longer than the tunnel's 90 s keep-alive, so it never reuses a closed one.
+    idleTimeout: 120,
     fetch: async (req, server) => {
       const url = new URL(req.url);
       // CORS preflight — answered BEFORE auth: preflights carry no

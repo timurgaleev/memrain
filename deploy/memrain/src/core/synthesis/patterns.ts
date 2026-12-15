@@ -209,8 +209,28 @@ async function gatherReflections(
   }));
 }
 
-function buildPrompt(reflections: ReflectionRef[], minEvidence: number): string {
+async function gatherExistingPatterns(engine: Engine, sourceId: string): Promise<Array<{ topic: string; title: string }>> {
+  const { rows } = await engine.query<{ slug: string; title: string | null }>(
+    `SELECT slug, title FROM pages
+      WHERE slug LIKE 'patterns/%' AND deleted_at IS NULL AND source_id = $1
+      ORDER BY updated_at DESC
+      LIMIT 100`,
+    [sourceId],
+  );
+  return rows.map((r) => ({ topic: r.slug.slice("patterns/".length), title: r.title ?? r.slug }));
+}
+
+function buildPrompt(reflections: ReflectionRef[], minEvidence: number, existing: Array<{ topic: string; title: string }> = []): string {
   const today = new Date().toISOString().slice(0, 10);
+  // Without the known pages the model names the same theme anew each night, and every name becomes a new page.
+  const known = existing.length === 0
+    ? ""
+    : `\nEXISTING PATTERN PAGES (topic_slug — title)
+${existing.map((p) => `- ${p.topic} — ${sanitizeForPrompt(p.title, 120).text}`).join("\n")}
+
+When a theme is one of these, reuse its topic_slug exactly: the page is rewritten with
+the new evidence. Never give a theme that already has a page a new topic_slug.
+`;
   const corpus = reflections
     .map((r, i) => `### ${i + 1}. [[${r.slug}]] — ${sanitizeForPrompt(r.title, 120).text}\n${sanitizeForPrompt(r.excerpt, 600).text}`)
     .join("\n\n---\n\n");
@@ -231,7 +251,7 @@ Emit [] if no theme has >= ${minEvidence} distinct reflections. Never invent a s
 that is not in the reflections below.
 
 Today: ${today}. Reflections in scope: ${reflections.length}.
-
+${known}
 REFLECTIONS
 ${corpus}`;
 }
@@ -328,7 +348,13 @@ export async function patternsPhase(
   const sonnetFn = resolveSonnetFn(opts.sonnetFn, { modelId: model });
   const maxTokens = 1500;
 
-  const prompt = buildPrompt(reflections, minEvidence);
+  let existing: Array<{ topic: string; title: string }> = [];
+  try {
+    existing = await gatherExistingPatterns(engine, sourceId);
+  } catch (e) {
+    base.errors.push(`existing patterns: ${String(e instanceof Error ? e.message : e)}`);
+  }
+  const prompt = buildPrompt(reflections, minEvidence, existing);
   // Budget preflight — hold the estimate, or skip the call when the cap leaves no room.
   const hold = budget.reserve(model, estimateUsage(prompt.length, maxTokens));
   if (hold === null) {

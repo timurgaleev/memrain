@@ -48,6 +48,11 @@ keep their names.
 
 ## [Unreleased]
 
+### Fixed
+
+- The server no longer cuts a connection that stays quiet for 10 seconds (Bun's default). The admin live feed, which pings every 25 seconds, a chat turn and a long tool call were dropped, and behind a tunnel the admin showed HTTP 502. A connection may now stay idle for 120 seconds, longer than the tunnel keeps one open.
+- The nightly patterns phase no longer writes a new page for a theme it already has. The model never saw the existing `patterns/*` pages, so it named the same theme differently each night and each name became a page; it now gets their names and titles and keeps the slug of a known theme, so that page is rewritten.
+
 ## [0.28.1] — 2026-12-14
 
 ### Fixed
