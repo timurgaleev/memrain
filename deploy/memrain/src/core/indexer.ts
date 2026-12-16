@@ -245,6 +245,9 @@ export interface IndexInput {
 // accumulated 18–30 MB-frontmatter voicenote/gcal docs this way → cycle OOM).
 const MAX_INDEX_FILE_BYTES = 5 * 1024 * 1024;
 
+const plainObject = (v: unknown): Record<string, unknown> =>
+  v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+
 export async function indexDocument(
   storage: Storage,
   input: IndexInput,
@@ -336,9 +339,12 @@ async function indexDocumentBody(
   const model = opts.embeddingModel ?? EMBED_MODEL;
   const embed = opts.embedFn ?? embedText;
 
+  // Frontmatter is metadata and always an object. A non-object (raw content handed over as metadata) would spread
+  // into one key per character, an object the write chokepoint (wellFormJsonbObject) keeps: it is dropped here,
+  // and the body is indexed as it is.
   let baseFrontmatter = input.extraFrontmatter
-    ? { ...parsed.frontmatter, ...input.extraFrontmatter }
-    : parsed.frontmatter;
+    ? { ...plainObject(parsed.frontmatter), ...plainObject(input.extraFrontmatter) }
+    : plainObject(parsed.frontmatter);
 
   // Trust boundary (#1699): strip gate-owned markers from UNTRUSTED input so
   // only the content-sanity gate below and trusted local CLIs can set them.

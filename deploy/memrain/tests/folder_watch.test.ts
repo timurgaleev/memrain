@@ -96,6 +96,14 @@ describe("folder_sync through the scheduler (PGLite)", () => {
   });
 });
 
+/** Waits until no call has arrived for half a second (late events of the last writes included). */
+async function settled(calls: readonly string[]): Promise<void> {
+  for (let seen = -1; seen !== calls.length;) {
+    seen = calls.length;
+    await Bun.sleep(500);
+  }
+}
+
 describe("folder watcher", () => {
   // Value: protects=a change reaches a sync and excluded files do not; fails_when=chokidar events are lost or a
   // lock file triggers a run; why_new=new; seam=none
@@ -110,18 +118,26 @@ describe("folder watcher", () => {
         last_scan_at: null, last_error: null, last_result: null,
       });
       expect(watchers.isWatching("w")).toBe(true);
-      await Bun.sleep(300);
+      // The watcher reports no "ready": a probe file written until it calls back proves it sees changes, on a loaded
+      // machine as on an idle one, instead of a fixed sleep that a slow start outlasts.
+      for (let i = 0; calls.length === 0; i++) {
+        if (i === 100) throw new Error("the watcher never saw the probe file");
+        writeFileSync(join(root, "probe.md"), String(i));
+        await Bun.sleep(100);
+      }
+      await settled(calls);
+      calls.length = 0;
       writeFileSync(join(root, "~$lock.docx"), "lock");
       await Bun.sleep(400);
       expect(calls).toEqual([]);
       writeFileSync(join(root, "a.md"), "a");
       writeFileSync(join(root, "b.md"), "b");
-      for (let i = 0; i < 50 && calls.length === 0; i++) await Bun.sleep(100);
-      await Bun.sleep(200);
+      for (let i = 0; i < 100 && calls.length === 0; i++) await Bun.sleep(100);
+      await settled(calls);
       expect(calls).toEqual(["w"]);
     } finally {
       await watchers.closeAll();
     }
     expect(watchers.isWatching("w")).toBe(false);
-  });
+  }, 30_000);
 });

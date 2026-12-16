@@ -48,6 +48,11 @@ keep their names.
 
 ## [Unreleased]
 
+### Fixed
+
+- `indexDocument` drops a frontmatter that is not an object instead of spreading it into one key per character; the body is indexed as before.
+- The folder watcher test, which failed now and then on a loaded machine, waits until the watcher sees a probe file instead of a fixed time.
+
 ## [0.28.2] — 2026-12-15
 
 ### Fixed

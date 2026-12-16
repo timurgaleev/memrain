@@ -35,4 +35,12 @@ describe("parseFrontmatter empty-scalar handling", () => {
     expect(frontmatter).toEqual({});
     expect(body).toBe("no frontmatter here");
   });
+
+  // Value: protects=a fenced block that is prose, not key: value lines (an email that opens with `---`), parses to an
+  // object, never to a scalar holding the text; fails_when=the parser hands back the block itself as the frontmatter.
+  it("returns an object, never the block's text, for a fenced block of prose", () => {
+    const { frontmatter, body } = parseFrontmatter("---\nJust a line of prose\n- and a dash line\n---\nthe body\n");
+    expect(frontmatter).toEqual({});
+    expect(body).toBe("the body\n");
+  });
 });

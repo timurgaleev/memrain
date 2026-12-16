@@ -14,6 +14,8 @@ import {
 } from "../src/core/well-form.ts";
 import { Storage } from "../src/core/storage.ts";
 import { writeDocumentTransaction } from "../src/core/indexer-tx.ts";
+import { indexDocument } from "../src/core/indexer.ts";
+import { deterministicEmbed } from "./det-embed.ts";
 
 const LONE_HIGH = "\uD800"; // unpaired high surrogate
 const LONE_LOW = "\uDC00"; // unpaired low surrogate
@@ -207,5 +209,36 @@ describe("frontmatter with a lone surrogate indexes cleanly (jsonb cast)", () =>
         ["doc_scalar"],
       );
     expect(r.rows[0]!.t).toBe("object");
+  });
+});
+
+describe("indexDocument keeps frontmatter an object", () => {
+  let tmp: string;
+  let storage: Storage;
+  beforeAll(async () => {
+    tmp = mkdtempSync(join(tmpdir(), "memrain-wellform-index-"));
+    storage = new Storage({ dbPath: join(tmp, "db") });
+    await storage.init();
+  });
+  afterAll(async () => {
+    await storage.close();
+    rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // Value: protects=documents.frontmatter stays a metadata object when a caller hands raw content as its extra
+  // frontmatter; fails_when=the string spreads into one key per character (an object, so the write chokepoint keeps
+  // it), or the body is dropped with it.
+  it("drops a non-object extra frontmatter and keeps the parsed one and the body", async () => {
+    const raw = "a whole email body handed over as metadata";
+    await indexDocument(storage, {
+      sourcePath: "/raw.md",
+      text: "---\ntitle: Raw\n---\n# Raw\n\nThe body stays searchable.\n",
+      extraFrontmatter: raw as unknown as Record<string, unknown>,
+    }, { embedFn: async (t) => deterministicEmbed(t), inferFrontmatter: false });
+    const doc = await storage.engine().query<{ frontmatter: Record<string, unknown>; id: string }>(
+      "SELECT id, frontmatter FROM documents WHERE source_path = $1", ["/raw.md"]);
+    expect(doc.rows[0]!.frontmatter).toEqual({ title: "Raw" });
+    const chunks = await storage.engine().query<{ content: string }>("SELECT content FROM chunks WHERE document_id = $1", [doc.rows[0]!.id]);
+    expect(chunks.rows.map((c) => c.content).join("\n")).toContain("The body stays searchable.");
   });
 });
