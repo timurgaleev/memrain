@@ -48,6 +48,8 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.28.3] — 2026-12-16
+
 ### Fixed
 
 - `indexDocument` drops a frontmatter that is not an object instead of spreading it into one key per character; the body is indexed as before.
