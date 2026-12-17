@@ -48,6 +48,8 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.30.0] — 2026-12-17
+
 Migrations 225 to 227 apply on start. Each is a quick schema change; 227 adds four nullable columns to `open_loops` and rewrites no row.
 
 ### Added

@@ -2,4 +2,4 @@
  * The release a live brain upgrades from: its tag and the last migration it
  * shipped. The release commit bumps it to the tag being cut.
  */
-export const PREVIOUS_RELEASE = { tag: "v0.29.0", lastMigration: 224 } as const;
+export const PREVIOUS_RELEASE = { tag: "v0.30.0", lastMigration: 227 } as const;
