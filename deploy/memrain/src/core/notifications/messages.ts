@@ -19,6 +19,7 @@ export const KIND_LABELS: Record<NotificationKind, string> = {
   daemon_auto_paused: "A daemon was paused after repeated failures",
   write_gate_hold: "Writes are held for review",
   oauth_client_rejected: "A provider refused an OAuth app",
+  provider_access_open: "Access at a provider still needs to be ended",
   webhook_failing: "VoiceNotes stopped saving notes",
   connector_stalled: "A connector stopped syncing",
   telegram_webhook_lost: "Telegram is not delivering messages to Memrain",
@@ -35,6 +36,7 @@ const RECOVERY_LABELS: Record<NotificationKind, string> = {
   daemon_auto_paused: "The paused daemon runs again",
   write_gate_hold: "The held writes were reviewed",
   oauth_client_rejected: "The provider accepts the OAuth app again",
+  provider_access_open: "The access at the provider was marked done",
   webhook_failing: "VoiceNotes saves notes again",
   connector_stalled: "The connector syncs again",
   telegram_webhook_lost: "Telegram delivers messages to Memrain again",
@@ -169,6 +171,15 @@ export async function notificationSentence(
     }
     case "source_unread":
       return recovery ? `A chat can read source ${n.ref} again, or it was marked private` : `No chat can read source ${n.ref}`;
+    case "provider_access_open": {
+      // `app:<member>:<provider>`: the grant an OAuth app held before a reconnect moved the account to another app. Both
+      // parts are ids, never an address.
+      const name = PROVIDERS[n.ref.slice(n.ref.lastIndexOf(":") + 1)] ?? n.ref.slice(n.ref.lastIndexOf(":") + 1);
+      if (n.ref.startsWith("app:")) {
+        return recovery ? `The old OAuth app's ${name} access was marked done` : `End an old OAuth app's ${name} access: Memrain could not do it itself`;
+      }
+      return recovery ? `The ${name} access was marked done` : `End a ${name} access: Memrain could not do it itself`;
+    }
     default:
       return recovery ? RECOVERY_LABELS[n.kind] : KIND_LABELS[n.kind] ?? n.kind;
   }

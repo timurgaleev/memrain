@@ -82,3 +82,18 @@ describe("findTrajectory tenant scope", () => {
     expect(points).toEqual([]);
   });
 });
+
+// Value: protects=think's explicit until never shows a trajectory point written after it, even one dated earlier;
+// fails_when=findTrajectory bounds only the point's date; why_new=no test wrote a backdated claim later; seam=none
+describe("findTrajectory knownAsOf", () => {
+  it("leaves out facts and events written after the instant, whatever their date", async () => {
+    await addFact(storage, { entity_slug: SLUG, fact: "backdated later claim", valid_from: "2020-01-01", source_id: A } as never);
+    await storage.engine().query(
+      `INSERT INTO timeline_events (slug, occurred_at, event, source_id) VALUES ($1, '2020-01-02', 'backdated later event', $2)`, [SLUG, A]);
+    const asOf = await findTrajectory(storage, SLUG, { until: "2025-12-31T23:59:59Z", knownAsOf: "2025-12-31T23:59:59Z" });
+    expect(JSON.stringify(asOf)).not.toContain("backdated later");
+    const now = await findTrajectory(storage, SLUG, { until: "2025-12-31T23:59:59Z" });
+    expect(JSON.stringify(now)).toContain("backdated later claim");
+    expect(JSON.stringify(now)).toContain("backdated later event");
+  });
+});

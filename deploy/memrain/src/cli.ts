@@ -399,6 +399,7 @@ function printUsage(): void {
   console.log("  connectors gmail-widen <account-id> --days N [--apply --plan-hash HASH] [--json]");
   console.log("                               widen a Gmail account's history window; the dry run counts the threads the");
   console.log("                               backfill would add or re-render and prints the plan hash --apply needs");
+  console.log("  connectors revocations [run | clear <id>] [--json]   old OAuth app grants a reconnect left to end at providers");
   console.log("  daemons status [--json]      background daemons: schedule, pauses, last run, scheduler leader");
   console.log("  daemons pause|resume <name|all> [--source ID] [--reason TEXT] [--json]");
   console.log("  daemons enable|disable <name> [--source ID] [--json]");

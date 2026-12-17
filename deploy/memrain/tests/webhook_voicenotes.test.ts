@@ -601,6 +601,9 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
   // fails_when=it leaves a table behind or the forward run is not idempotent.
   it("migration 204 reverts and reapplies", async () => {
     const e = db.storage.engine();
+    await revertMigration(e, 227);
+    await revertMigration(e, 226);
+    await revertMigration(e, 225);
     await revertMigration(e, 224);
     await revertMigration(e, 223);
     await revertMigration(e, 222);
@@ -624,7 +627,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     await revertMigration(e, 204);
     const left = await e.query(`SELECT 1 FROM pg_tables WHERE tablename IN ('webhook_tokens', 'webhook_recordings')`);
     expect(left.rows).toEqual([]);
-    expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual([204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224]);
+    expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual([204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227]);
     expect((await runMigrations(e)).applied).toEqual([]);
   });
 });

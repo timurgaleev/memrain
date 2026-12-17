@@ -48,6 +48,37 @@ keep their names.
 
 ## [Unreleased]
 
+Migrations 225 to 227 apply on start. Each is a quick schema change; 227 adds four nullable columns to `open_loops` and rewrites no row.
+
+### Added
+
+- A reply judge for the loops list and the morning digest: with `MEMRAIN_LOOPS_REPLY_JUDGE=1` and the new `loops_reply_judge` daemon enabled (off by default, paid, at :15 and :45, a quarter hour after `loops_sweep`), a cheap model (Haiku) reads each open reply-owed mail loop (subject, sender and the end of the thread, fenced as data) and decides whether you really have to write back. Order, shipping and payment notices, receipts, account and password mails, welcome mails, newsletters, share notifications and event confirmations are closed as dropped with `closed_by` `not_reply_needed`, so "waiting on you" lists people who asked something. When unsure the model keeps the loop, and a failed or unreadable answer writes nothing, so the loop stays open and is asked about again next run. Each verdict is stored on the loop (migration 227: `reply_check`, `reply_check_key`, `reply_check_reason`, `reply_checked_at`), keyed by the judge version and the loop's last activity, so an unchanged loop is paid for once and a newer message in the thread makes it a new question. At most 50 loops per source a run; the daemon waits for `MEMRAIN_DAILY_BUDGET_USD` and spends at most `MEMRAIN_DAEMON_LOOPS_REPLY_JUDGE_MAX_USD_PER_DAY` (default 1).
+- A loop the reply judge closed by mistake can be put back: `loops_update` action `reopen` (MCP) and `memrain waiting reopen <id>` (CLI), both with a dry run. Only loops with `closed_by` `not_reply_needed` are reopened; they come back with the verdict `needed` for the thread's current state, so the judge leaves them alone until a newer message arrives.
+- `loops_list` shows the judge's verdict and reason (`reply_check`, `reply_check_reason`, framed as outside text), so a dropped loop can be checked with `status: "dropped"`.
+- `page_put`, `page_edit` and `page_append` take `refuse_lowering: true`: a write whose credential is less trusted than the page's recorded trust tier is refused with the new `trust_lowering_refused` error and nothing is written, instead of lowering an owner-confirmed page. Checked under the page's write lock. Without the flag nothing changes.
+- `MEMRAIN_CONNECTOR_PRIVATE_SENDERS`: a list of mail addresses and `@domain` entries whose mail is stored and searchable but kept away from the mail model readers. A Gmail or Outlook thread with one of them as sender or recipient is saved as usual; paid connector fact extraction skips it and the reply judge leaves its loop alone. The opt-in dream synthesis and thin-page enrichment phases do not check the list yet. Set with `memrain config set`, which refuses an entry that is neither an address nor an `@domain`. It applies to threads stored or updated after it is set.
+- Terraform: an optional account cost budget (`account_budget_email`, `account_budget_monthly_usd`, `account_budget_stop_percent`; full price before credits) that mails at 80% actual and 100% forecast and, at the stop threshold, attaches a deny policy for Anthropic models to the instance role through an AWS Budgets action. Titan embeddings stay allowed, so search keeps working. Claude on Bedrock is billed under its own Marketplace service names, so a budget filtered on the Bedrock service never sees it. Off until the email is set.
+- `memrain connectors revocations [run | clear <id>]` lists what Memrain could not end at a provider itself, with the step to take, and marks a step done.
+
+### Changed
+
+- `forget_fact` also takes the fact id as `fact_id`, the name other tools hand it out under; `id` keeps working. Passing neither, or two different ids, is refused with `invalid_params`.
+- A remote caller that saves a claim you forgot gets only `withdrawn: true`, never the `withdrawn_detail` (when, in which source and on which subject it was forgotten). The operator still gets the detail.
+- A fact date that is not an ISO date (`03/04/2026`, `next friday`, `2026-02-30`) is refused with `invalid_params` instead of being guessed or silently stored as no date: `add_fact` `valid_from` and the `since` filter of fact reads. A timestamp without a zone keeps the day it was written with; one in the form Postgres prints (`2026-03-04 10:00:00+00`) is accepted. Stored facts are not touched.
+
+### Fixed
+
+- Reconnecting a Google or Slack account through another OAuth app no longer leaves the old app's grant live at the provider. The reconnect overwrote the old app's token, and a renewal by the old app that finished after the reconnect was refused and dropped, so nothing was left to revoke it with. The old app's token now moves to a revoke queue (migration 225) in the reconnect's own transaction, and so does such a late renewal; a background job ends it at the provider with the token alone, retrying for a day. A grant another live account of the same login and app still uses is left in place. When Memrain cannot tell whether one does, or the revoke fails for a day, the token is deleted and you get a to-do: the `provider_access_open` notification, doctor's `connector-accounts` check and `memrain connectors revocations`. `connectors rotate-kek` re-seals queued tokens.
+- `query` with `until` or `since` bounded only the page hits. The facts block and the `superseded_claim` marks now read the ledger as it stood at `until` and leave out facts dated before `since`; a `query` with `refine` passes both bounds to its searches too. `think` with an explicit `since`/`until` now bounds its graph pages, takes and trajectories the same way.
+- The fact embedding backfill no longer sends forgotten or withdrawn facts to the embedding provider, and re-checks each fact just before sending it.
+- `entity_timeline` and the timeline in `entity_recall` withhold the rows of a quarantined page from non-operator callers, like the page body.
+- When a model rejects the prompt-cache marker, the call is still retried without it, but no longer silently: the first refusal per model logs a `[llm] WARN:` line with the model id and Bedrock's reason, and every refusal is counted per model.
+- Paid connector fact extraction no longer reads newsletters, shop receipts and automated notices. A bulk mail thread (a newsletter, a `List-Unsubscribe`, `Precedence: bulk` or `Auto-Submitted` mail, a no-reply sender) that you never wrote in is still stored and searchable, but is marked `facts_extraction: false` and skipped; once you reply in it, it is read again. Only threads stored or updated from now on get the mark.
+
+### Schema
+
+- Migrations 225 and 226 are the same files Memrain Pro ships, so a brain moves between the editions without a schema gap: 225 adds the revoke queue (`connector_revocations`) and the `provider_access_open` notification kind; 226 adds the Pro meeting-participant tables and access functions, which stay empty and change no read in this edition. Rolling back 227 reopens the loops the reply judge closed.
+
 ## [0.29.0] — 2026-12-17
 
 ### Fixed

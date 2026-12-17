@@ -77,6 +77,17 @@ export function refreshLockId(accountId: string): string {
   return `connector-refresh:${accountId}`;
 }
 
+/**
+ * The provider-wide lock a revoke holds from its sharing check to its
+ * provider call, and a connect of a provider that shares grants holds (shared)
+ * while it stores its account: an account of the same grant connected after
+ * the revoke was queued is either seen by the check, or stored only after the
+ * revoke.
+ */
+export function grantLockKey(provider: string): string {
+  return `connector-grant:${provider}`;
+}
+
 export function createTokenProvider(opts: TokenProviderOptions): TokenSource {
   const now = opts.now ?? Date.now;
   const sleep = opts.sleep ?? realSleep;

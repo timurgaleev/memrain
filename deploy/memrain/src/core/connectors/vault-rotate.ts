@@ -16,6 +16,8 @@ import { secretStoreAad } from "../secret-store.ts";
 
 export interface RotationResult {
   credentials: number;
+  /** Tokens queued to be revoked at the provider, still pending. */
+  revocations: number;
   oauthClients: number;
   oauthStates: number;
   secretOriginals: number;
@@ -31,7 +33,7 @@ interface SealedRow {
 
 export async function rotateKek(engine: Engine, oldKeys: Kek | readonly Kek[], next: Kek): Promise<RotationResult> {
   return engine.transaction(async (tx) => {
-    await tx.query(`LOCK TABLE connector_credentials, connector_oauth_clients, connector_oauth_states, secret_store, notification_channels, telegram_bot IN SHARE ROW EXCLUSIVE MODE`);
+    await tx.query(`LOCK TABLE connector_credentials, connector_revocations, connector_oauth_clients, connector_oauth_states, secret_store, notification_channels, telegram_bot IN SHARE ROW EXCLUSIVE MODE`);
 
     // scope: operator-only key rotation reseals every credential in the brain
     const creds = await tx.query<SealedRow & { account_id: string; provider: string }>(
@@ -47,6 +49,21 @@ export async function rotateKek(engine: Engine, oldKeys: Kek | readonly Kek[], n
         `UPDATE connector_credentials SET kek_id = $2, nonce = $3, ciphertext = $4, rotated_at = NOW(), updated_at = NOW()
           WHERE account_id = $1`,
         [row.account_id, sealed.kek_id, sealed.nonce, sealed.ciphertext],
+      );
+    }
+
+    // Sealed as the account's credential was (its AAD names the account and provider the row keeps); only pending rows hold one.
+    const queued = await tx.query<SealedRow & { id: string; account_id: string; provider: string }>(
+      `SELECT id::text AS id, account_id::text AS account_id, provider, kek_id, nonce, ciphertext FROM connector_revocations
+        WHERE state = 'pending' AND kek_id <> $1 ORDER BY id`,
+      [next.id],
+    );
+    for (const row of queued.rows) {
+      const plain = unseal(oldKeys, row, credentialAad(row.account_id, row.provider, row.kek_id));
+      const sealed = seal(next, plain, credentialAad(row.account_id, row.provider, next.id));
+      await tx.query(
+        `UPDATE connector_revocations SET kek_id = $2, nonce = $3, ciphertext = $4, updated_at = NOW() WHERE id = $1::bigint`,
+        [row.id, sealed.kek_id, sealed.nonce, sealed.ciphertext],
       );
     }
 
@@ -124,7 +141,7 @@ export async function rotateKek(engine: Engine, oldKeys: Kek | readonly Kek[], n
     }
 
     return {
-      credentials: creds.rows.length, oauthClients: clients.rows.length, oauthStates: states.rows.length,
+      credentials: creds.rows.length, revocations: queued.rows.length, oauthClients: clients.rows.length, oauthStates: states.rows.length,
       secretOriginals: originals.rows.length, notificationChannels: channels.rows.length, telegramBot: bot.rows.length,
     };
   });

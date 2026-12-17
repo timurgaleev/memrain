@@ -161,6 +161,11 @@ export const OPERATION_ERROR_DOCS: Record<OperationErrorCode, OperationErrorDoc>
     cause: "An extension refused the change because the operator suspended this brain. Its data is intact; while it is held read-only, reads still work and every change is refused.",
     fix: "Ask the operator to resume the brain. Retrying does not help until then.",
   },
+  trust_lowering_refused: {
+    title: "The write would lower a more trusted page",
+    cause: "The write set `refuse_lowering: true`, and the page's recorded trust tier is above the tier of this write, so writing would have lowered it. Nothing was written.",
+    fix: "Leave the page as it is, or ask the user before changing it without `refuse_lowering`.",
+  },
   unsupported: {
     title: "This is not supported here",
     cause: "The mode, option or tool is not available in this configuration — for example a model call while `MEMRAIN_KEYWORD_ONLY` is on, or an option this tool does not offer.",

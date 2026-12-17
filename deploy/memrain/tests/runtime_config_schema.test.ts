@@ -16,6 +16,11 @@ it("normalizes every flag, rejects invalid known values even with force, and pre
   expect(validateConfigValue("MEMRAIN_REQUIRE_WRITE_PRECONDITION", "warn")).toEqual({ ok: true, value: "warn" });
   expect(validateConfigValue("MEMRAIN_ANOMALY_SIGMA", "2.5")).toEqual({ ok: true, value: "2.5" });
   expect(validateConfigValue("toString", "x").ok).toBe(false);
+  // A private-senders typo would let that sender's mail reach a model: refuse it rather than store it.
+  expect(validateConfigValue("MEMRAIN_CONNECTOR_PRIVATE_SENDERS", "a@b.example, @clinic.example # family\nc@d.example")).toEqual({
+    ok: true, value: "a@b.example, @clinic.example # family\nc@d.example",
+  });
+  for (const v of ["clinic.example", "a@b.example @", "@nodot"]) expect(validateConfigValue("MEMRAIN_CONNECTOR_PRIVATE_SENDERS", v).ok).toBe(false);
 });
 
 for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) describe(`config values ${engine.name}`, () => {

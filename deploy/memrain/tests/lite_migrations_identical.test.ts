@@ -1,8 +1,9 @@
 /**
  * Lite ships the same schema as the Pro release it was cut from: every
- * migration and down file is byte for byte the one Pro v0.61.0 shipped (224,
- * taken with its connector fix, is byte for byte Pro's too), and no file is
- * added or missing. The migrator records ids only and never compares
+ * migration and down file is byte for byte the one Pro v0.61.0 shipped (224
+ * to 227, taken with later fixes, are byte for byte Pro's too, team tables
+ * included, so a brain moves between editions without a schema gap), and no
+ * file is added or missing. The migrator records ids only and never compares
  * SQL (migrate.ts), so an edited file would give a Lite brain a schema a Pro
  * brain of the same migration id does not have. Only `migrations/` and
  * `migrations-down/` are compared; the hosting control plane's own migrations

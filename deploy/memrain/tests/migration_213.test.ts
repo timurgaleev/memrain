@@ -27,13 +27,16 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         opts.member ?? null, opts.memberHash ?? null, ...(opts.purpose === undefined ? [] : [opts.purpose])],
     );
     try {
-      expect(Math.max(...discoverMigrations().map((m) => m.id))).toBe(224);
+      expect(Math.max(...discoverMigrations().map((m) => m.id))).toBe(227);
       expect([...MEMBER_SOURCE_KINDS]).toEqual(["mailbox", "calendar", "drive", "chat", "meeting", "github"]);
       await registerSource(e, { id: "inbox", kind: "mailbox", pathPrefix: "/inbox" });
       await addMember(e, "alice", {}, OPS);
 
       await asSwitchedByTest(e);
 
+      await revertMigration(e, 227);
+      await revertMigration(e, 226);
+      await revertMigration(e, 225);
       await revertMigration(e, 224);
       await revertMigration(e, 223);
       await revertMigration(e, 222);
@@ -51,7 +54,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       // Before 213: a connect state made the old way, and no member kind beyond mail, calendar and files.
       await state({});
       await expect(e.query(`INSERT INTO member_sources (source_id, member_id, kind) VALUES ('inbox', 'alice', 'chat')`)).rejects.toThrow();
-      expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual([213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224]);
+      expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual([213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227]);
       expect((await e.query(`SELECT purpose, source_id FROM connector_oauth_states`)).rows).toEqual([{ purpose: "connect", source_id: "inbox" }]);
 
       for (const kind of MEMBER_SOURCE_KINDS) expect(await e.transaction((tx) => ensureMemberSource(tx, "alice", kind))).toBe(`m-alice-${kind}`);
@@ -69,6 +72,9 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
 
       // A member holding a kind 208 did not know keeps the down from running: the CHECK would no longer admit the row.
       await asSwitchedByTest(e);
+      await revertMigration(e, 227);
+      await revertMigration(e, 226);
+      await revertMigration(e, 225);
       await revertMigration(e, 224);
       await revertMigration(e, 223);
       await revertMigration(e, 222);
@@ -89,7 +95,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await expect(e.query(`INSERT INTO member_sources (source_id, member_id, kind) VALUES ('odd', 'alice', 'meeting')`)).rejects.toThrow();
       expect((await e.query<{ kind: string }>(`SELECT kind FROM member_sources ORDER BY kind`)).rows.map((r) => r.kind)).toEqual(["calendar", "drive", "mailbox"]);
 
-      expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual([213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224]);
+      expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual([213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227]);
       expect((await runMigrations(e)).applied).toEqual([]);
     } finally { await db.close(); }
   });

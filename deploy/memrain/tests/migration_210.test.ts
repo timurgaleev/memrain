@@ -14,7 +14,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       `SELECT indexname FROM pg_indexes WHERE indexname IN ('telegram_send_leases_chat_idx', 'telegram_chats_unconfirmed_expiry_idx', 'telegram_link_codes_created_idx') ORDER BY indexname`,
     )).rows.map((r) => r.indexname);
     try {
-      expect(Math.max(...discoverMigrations().map((m) => m.id))).toBe(224);
+      expect(Math.max(...discoverMigrations().map((m) => m.id))).toBe(227);
       expect(await indexes()).toEqual(["telegram_chats_unconfirmed_expiry_idx", "telegram_link_codes_created_idx", "telegram_send_leases_chat_idx"]);
       const lease = await e.query<{ id: string }>(
         `INSERT INTO telegram_send_leases (chat_id, link_id, expires_at) VALUES (11, 'l11', now() + interval '30 seconds') RETURNING id::text AS id`,
@@ -23,6 +23,9 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await expect(e.query(`INSERT INTO telegram_send_leases (chat_id, link_id, expires_at) VALUES (11, NULL, now())`)).rejects.toThrow();
       expect((await e.query(`SELECT pending_reply, pending_lease FROM telegram_updates`)).rows).toEqual([]);
 
+      await revertMigration(e, 227);
+      await revertMigration(e, 226);
+      await revertMigration(e, 225);
       await revertMigration(e, 224);
       await revertMigration(e, 223);
       await revertMigration(e, 222);
@@ -44,7 +47,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await expect(e.query(`SELECT 1 FROM telegram_send_leases`)).rejects.toThrow();
       await expect(e.query(`SELECT pending_reply, pending_lease FROM telegram_updates`)).rejects.toThrow();
       expect(await indexes()).toEqual([]);
-      expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual([210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224]);
+      expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual([210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227]);
       expect((await runMigrations(e)).applied).toEqual([]);
     } finally { await db.close(); }
   });

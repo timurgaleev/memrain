@@ -19,6 +19,7 @@ import { OUTSIDE_NEUTRALIZED } from "../fence-carry.ts";
 import { calendarLoopSignals, chatLoopSignals, mailLoopSignals, type LoopSignals } from "../loops/signals.ts";
 import { FORWARD_MARKER } from "../loops/detect.ts";
 import { redactMeetingCredentials } from "./meeting-redact.ts";
+import { isPrivateParticipant, type MailTier } from "./mail-tiers.ts";
 import {
   serviceAccountRef,
   shortHash,
@@ -357,8 +358,17 @@ export function renderMailThread(ctx: ConnectorContext, thread: MailThread): Ren
   });
 
   const dedupe = messages[0]!.messageIdHeader;
+  const participants = messages.flatMap(m => [m.from, ...m.to, ...m.cc]);
+  const bulk = isBulk(messages);
+  const loop = mailLoopSignals(ctx, thread.threadId, messages, bodies, subject, p => g.person(p));
+  const list = ctx.privateSenders;
+  const tier: MailTier = list && participants.some(p => isPrivateParticipant(p, list))
+    ? "private"
+    : bulk && !loop.messages.some(m => m.mine) ? "record" : "full";
   const truth = baseTruth(ctx, "mail", thread.threadId, first, last);
   truth["messages"] = messages.length;
+  // Kept and searchable; connector-facts (and, for private, the reply judge) never send it to a model.
+  if (tier !== "full") Object.assign(truth, { ingest_tier: tier, facts_extraction: false });
   if (thread.labels !== undefined) {
     truth["labels"] = [...new Set(thread.labels.map(l => g.line(l, 100).toLowerCase()).filter(l => l !== ""))].sort();
   }
@@ -366,9 +376,9 @@ export function renderMailThread(ctx: ConnectorContext, thread: MailThread): Ren
   return {
     slug, type: CONNECTOR_PAGE_TYPES.mail, title: subject, body: finish(lines), truth, findings: g.findings,
     kind: "mail", externalId: thread.threadId, occurredAt: first,
-    participants: messages.flatMap(m => [m.from, ...m.to, ...m.cc]),
-    bulk: isBulk(messages),
-    loop: mailLoopSignals(ctx, thread.threadId, messages, bodies, subject, p => g.person(p)),
+    participants,
+    bulk,
+    loop,
   };
 }
 

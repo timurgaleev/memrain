@@ -23,14 +23,25 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     }
   });
   afterAll(async () => { await db.close(); });
-  it("explains visible withdrawals in single and batch results without returning reasons", async () => {
+  it("explains withdrawals to the operator in single and batch results without returning reasons", async () => {
     const args = { entity_slug: "people/withdrawn", fact: "NO longer   holds", visibility: "world" };
-    const single = await call(args);
-    expect(single).toMatchObject({ id: null, withdrawn: true, withdrawn_detail: { source_id: "withdraw-a", visibility: "world", entity_slug: "people/withdrawn", scope: "normalized_claim" } });
+    const single = await call(args, false);
+    expect(single).toMatchObject({ id: null, withdrawn: true, withdrawn_detail: { source_id: "default", visibility: "world", entity_slug: "people/withdrawn", scope: "normalized_claim" } });
     expect(Number.isNaN(Date.parse(single.withdrawn_detail.withdrawn_at))).toBe(false);
     expect(JSON.stringify(single)).not.toContain("PRIVATE_REASON_CANARY");
-    const batch = await call({ entity_slug: args.entity_slug, visibility: "world", items: [{ fact: args.fact }] });
+    const batch = await call({ entity_slug: args.entity_slug, visibility: "world", items: [{ fact: args.fact }] }, false);
     expect(batch.items[0].withdrawn_detail).toEqual(single.withdrawn_detail);
+  });
+  // Value: protects=a remote re-save of a forgotten claim gets only the plain withdrawn flag; fails_when=withdrawn_detail
+  // (when, where, which subject) is handed to a remote caller again; why_new=the old test asserted remote world details; seam=none
+  it("gives a remote caller the plain refusal with no withdrawal details, even for a world claim", async () => {
+    const args = { entity_slug: "people/withdrawn", fact: "NO longer   holds", visibility: "world" };
+    const single = await call(args);
+    expect(single).toMatchObject({ id: null, inserted: false, withdrawn: true });
+    expect(single.withdrawn_detail).toBeUndefined();
+    const batch = await call({ entity_slug: args.entity_slug, visibility: "world", items: [{ fact: args.fact }] });
+    expect(batch.items[0].withdrawn).toBe(true);
+    expect(batch.items[0].withdrawn_detail).toBeUndefined();
   });
   it("withholds private withdrawal metadata from tenants but keeps the operator audit", async () => {
     const args = { entity_slug: "people/withdrawn", fact: "No longer holds", visibility: "private" };

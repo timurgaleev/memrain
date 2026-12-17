@@ -134,7 +134,7 @@ describe("memrain waiting", () => {
     for (const sub of ["sweep", undefined]) {
       const refused = await run({ sub, dryRun: true });
       expect(refused.code).toBe(1);
-      expect(refused.err).toContain("--dry-run applies to done, drop, mute and unmute");
+      expect(refused.err).toContain("--dry-run applies to done, drop, reopen, mute and unmute");
     }
   });
 

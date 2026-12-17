@@ -58,6 +58,7 @@
 import { createHash } from "node:crypto";
 import type { ConnectorClient, ConnectorResponse } from "../client.ts";
 import { renderMailThread } from "../render.ts";
+import { privateSendersFromEnv } from "../mail-tiers.ts";
 import { retentionDays } from "../retention.ts";
 import { syncItemFromPage } from "../sync-item.ts";
 import { ownAddresses, shortHash, type ConnectorContext, type MailAttachment, type MailMessage, type MailThread, type Person } from "../model.ts";
@@ -564,7 +565,10 @@ class Adapter implements SyncAdapter {
     if (normalized === null) return { kind: "gone" };
     if (normalized.newestMs < this.windowLow()) return { kind: "old" };
     const label = this.account.accountLabel ?? "";
-    const ctx: ConnectorContext = { service: "outlook_mail", accountLabel: label, ownAddresses: ownAddresses(label, this.account.config) };
+    const ctx: ConnectorContext = {
+      service: "outlook_mail", accountLabel: label, ownAddresses: ownAddresses(label, this.account.config),
+      privateSenders: privateSendersFromEnv(this.env),
+    };
     try {
       return { kind: "item", item: syncItemFromPage(renderMailThread(ctx, normalized.thread), normalized.version, { enrich: true }) };
     } catch (e) {

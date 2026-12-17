@@ -30,6 +30,7 @@ export const NOTIFICATION_KINDS = [
   "daemon_auto_paused",
   "write_gate_hold",
   "oauth_client_rejected",
+  "provider_access_open",
   ...HEALTH_KINDS,
 ] as const;
 export type NotificationKind = (typeof NOTIFICATION_KINDS)[number];
@@ -130,6 +131,11 @@ export async function currentProblems(engine: Engine, opts: HealthOptions = {}):
        FROM write_gate_holds h WHERE h.decision IS NULL GROUP BY h.source_id
      UNION ALL
      SELECT 'oauth_client_rejected', c.provider, 'default' FROM connector_client_holds c
+     UNION ALL
+     SELECT 'provider_access_open',
+            CASE r.reason WHEN 'app_switched' THEN 'app:' ELSE '' END || COALESCE(r.member_id, '-') || ':' || r.provider, 'default'
+       FROM connector_revocations r WHERE r.state IN ('failed', 'manual') AND r.cleared_at IS NULL
+      GROUP BY r.reason, r.member_id, r.provider
      ORDER BY 1, 2`,
   );
   const recorded = r.rows.map(p => ({ kind: p.kind, ref: p.ref, source_id: p.source_id }));

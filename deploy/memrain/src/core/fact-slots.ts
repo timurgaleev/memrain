@@ -10,7 +10,7 @@
 import { memberLineageWhere } from "./member-isolation.ts";
 import type { Engine } from "./engine/interface.ts";
 import { normalizeDimension, valueHash } from "./chronicle/ontology.ts";
-import { factSourceEligibleSql } from "./quarantine.ts";
+import { assertSqlAlias, factSourceEligibleSql } from "./quarantine.ts";
 import { factRemoteEligibleSql } from "./fact-visibility.ts";
 import { ownerOnlyLineageSql } from "./owner-only.ts";
 import { factRankSql } from "./trust-tier.ts";
@@ -119,15 +119,17 @@ export interface SlotReadScope {
  * stays erased: a row forgotten or purged is never read back, and neither is
  * a replaced copy of a claim that was later withdrawn or of a purged page.
  */
-export function knownAsOfLiveSql(n: number): string {
+export function knownAsOfLiveSql(n: number, alias = "entity_facts"): string {
   if (!Number.isSafeInteger(n) || n < 1) throw new Error("invalid parameter index");
-  return `(forgotten_at IS NULL OR (forgotten_at > $${n}::timestamptz AND forgotten_cause = 'supersede'
+  assertSqlAlias(alias);
+  const a = alias;
+  return `(${a}.forgotten_at IS NULL OR (${a}.forgotten_at > $${n}::timestamptz AND ${a}.forgotten_cause = 'supersede'
       AND NOT EXISTS (SELECT 1 FROM fact_withdrawals w
-                       WHERE w.source_id = entity_facts.source_id AND w.visibility = entity_facts.visibility
-                         AND w.entity_slug = entity_facts.entity_slug AND w.claim_key = memrain_fact_claim_key(entity_facts.fact))
+                       WHERE w.source_id = ${a}.source_id AND w.visibility = ${a}.visibility
+                         AND w.entity_slug = ${a}.entity_slug AND w.claim_key = memrain_fact_claim_key(${a}.fact))
       AND NOT EXISTS (SELECT 1 FROM fact_purge_receipts pr
-                       WHERE pr.source_id = entity_facts.source_id
-                         AND pr.page_slug = COALESCE(entity_facts.source_markdown_slug, entity_facts.source_slug))))`;
+                       WHERE pr.source_id = ${a}.source_id
+                         AND pr.page_slug = COALESCE(${a}.source_markdown_slug, ${a}.source_slug))))`;
 }
 
 /** A slot row's effective trust rank, over the unaliased entity_facts. */

@@ -41,7 +41,8 @@ import { makeSlugResolver } from "../slug-canonicalize.ts";
 import { findTrajectory, type TrajectoryPoint } from "../insights.ts";
 import { getCalibrationProfile } from "./reads.ts";
 import { traverseGraph } from "../links.ts";
-import { pageSourcePath } from "../page-index.ts";
+import { PAGE_MIRROR_PATH_SQL, pageSourcePath } from "../page-index.ts";
+import { resolveDateBoundary } from "../search/filters.ts";
 import { isDiarySourcePath } from "../pages.ts";
 import { pageContentDate, questionDateWindow, resolveThinkTemporalContext } from "./think-temporal.ts";
 import { thinkQuoteVerifyEnabled, verifyQuotes, type QuoteCheck } from "./quote-verify.ts";
@@ -682,6 +683,7 @@ export async function gatherGraphPages(
   sourceIds?: readonly string[],
   onDegraded?: OnGatherFailure,
   questionDay?: string,
+  window?: { since?: string; until?: string },
 ): Promise<SearchHit[]> {
   const engine = storage.engine();
   const slugDepth = new Map<string, number>();
@@ -715,11 +717,25 @@ export async function gatherGraphPages(
     // grant into whole-brain access.
     if (sourceIds !== undefined) {
       params.push(sourceIds);
-      scope = ` AND source_id = ANY($${params.length}::text[])`;
+      scope = ` AND p.source_id = ANY($${params.length}::text[])`;
     }
     if (questionDay) {
       params.push(questionDay);
-      scope += ` AND left(COALESCE(compiled_truth->>'date', compiled_truth->>'event_date', compiled_truth->>'published'), 10) = $${params.length}`;
+      scope += ` AND left(COALESCE(p.compiled_truth->>'date', p.compiled_truth->>'event_date', p.compiled_truth->>'published'), 10) = $${params.length}`;
+    }
+    // An explicit window bounds a page by the content date search uses (its
+    // mirror's effective date), else by when the page last changed.
+    const contentDate = `COALESCE((SELECT COALESCE(d.effective_date, d.updated_at) FROM documents d
+      WHERE d.source_path = ${PAGE_MIRROR_PATH_SQL} AND COALESCE(d.source_id, 'default') = p.source_id LIMIT 1), p.updated_at)`;
+    for (const which of ["since", "until"] as const) {
+      const bound = window?.[which];
+      if (!bound) continue;
+      params.push(resolveDateBoundary(bound, which));
+      scope += ` AND ${contentDate} ${which === "since" ? ">=" : "<="} $${params.length}::timestamptz`;
+      // The body shown is the current one, so under until it must have been
+      // written by then too: a backdated content date does not let a later
+      // page, or a later edit, in.
+      if (which === "until") scope += ` AND p.updated_at <= $${params.length}::timestamptz`;
     }
     const { rows } = await engine.query<{
       slug: string;
@@ -727,9 +743,9 @@ export async function gatherGraphPages(
       markdown_body: string | null;
       source_id: string | null;
     }>(
-      `SELECT slug, title, markdown_body, source_id
-         FROM pages
-        WHERE slug = ANY($1::text[]) AND deleted_at IS NULL${scope}`,
+      `SELECT p.slug, p.title, p.markdown_body, p.source_id
+         FROM pages p
+        WHERE p.slug = ANY($1::text[]) AND p.deleted_at IS NULL${scope}`,
       params,
     );
     const hits: SearchHit[] = [];
@@ -806,6 +822,18 @@ const TAKE_LIFECYCLE_FILTER = ` AND active
                AND (d.deleted_at IS NOT NULL OR NOT (${quarantineFilterFragment("d")}))
           )`;
 
+/** An explicit window bounds a take by when it was made (`generated_at`). */
+function takeWindowSql(window: { since?: string; until?: string } | undefined, params: unknown[]): string {
+  let sql = "";
+  for (const which of ["since", "until"] as const) {
+    const bound = window?.[which];
+    if (!bound) continue;
+    params.push(resolveDateBoundary(bound, which));
+    sql += ` AND generated_at ${which === "since" ? ">=" : "<="} $${params.length}::timestamptz`;
+  }
+  return sql;
+}
+
 /**
  * Gather take evidence — a keyword scan of synth_takes whose claim matches the
  * question. Deterministic, no LLM. Failures are reported through the gather diagnostics.
@@ -817,6 +845,7 @@ async function gatherTakes(
   maxTakes: number,
   sourceIds?: readonly string[],
   onDegraded?: OnGatherFailure,
+  window?: { since?: string; until?: string },
 ): Promise<TakeGatherRow[]> {
   const needle = question.slice(0, 80).replace(/[\\%_]/g, "\\$&");
   const params: unknown[] = [needle, maxTakes];
@@ -827,6 +856,7 @@ async function gatherTakes(
     params.push(sourceIds);
     scope = ` AND EXISTS (SELECT 1 FROM documents d WHERE d.id = synth_takes.source_ref AND d.source_id = ANY($${params.length}::text[]))`;
   }
+  scope += takeWindowSql(window, params);
   try {
     const { rows } = await engine.query<TakeGatherRow>(
       `SELECT take_key, claim_text, kind, weight, domain
@@ -854,6 +884,7 @@ async function gatherTakesVector(
   maxTakes: number,
   sourceIds?: readonly string[],
   onDegraded?: OnGatherFailure,
+  window?: { since?: string; until?: string },
 ): Promise<TakeGatherRow[]> {
   const params: unknown[] = [JSON.stringify(embedding), maxTakes];
   let scope = "";
@@ -861,6 +892,7 @@ async function gatherTakesVector(
     params.push(sourceIds);
     scope = ` AND EXISTS (SELECT 1 FROM documents d WHERE d.id = synth_takes.source_ref AND d.source_id = ANY($${params.length}::text[]))`;
   }
+  scope += takeWindowSql(window, params);
   try {
     const { rows } = await engine.query<TakeGatherRow>(
       `SELECT take_key, claim_text, kind, weight, domain
@@ -1011,6 +1043,7 @@ async function gatherTrajectories(
   sourceIds?: readonly string[],
   onDegraded?: OnGatherFailure,
   remote = false,
+  window?: { since?: string; until?: string },
 ): Promise<Array<{ slug: string; points: TrajectoryPoint[] }>> {
   const slugs = Array.from(new Set(anchors.filter((s) => typeof s === "string" && s.length > 0))).slice(
     0,
@@ -1028,6 +1061,8 @@ async function gatherTrajectories(
           limit: TRAJECTORY_MAX_POINTS,
           ...(sourceIds !== undefined ? { sourceIds: [...sourceIds] } : {}),
           ...(remote ? { remote: true } : {}),
+          ...(window?.since ? { since: resolveDateBoundary(window.since, "since") } : {}),
+          ...(window?.until ? { until: resolveDateBoundary(window.until, "until"), knownAsOf: resolveDateBoundary(window.until, "until") } : {}),
         });
         return { slug, points };
       } catch {
@@ -1436,6 +1471,10 @@ async function runThinkSteps(
       ? { ...(opts.since ? { since: opts.since } : {}), ...(opts.until ? { until: opts.until } : {}) }
       : questionWindow;
   const windowFields = window ? { window_source: questionWindow ? "question" as const : "explicit" as const, window } : {};
+  // A caller's explicit window bounds every stream (graph pages, takes,
+  // trajectories), not only the hybrid pages; an inferred question day keeps
+  // its own narrower graph rule.
+  const explicitWindow = questionWindow ? undefined : window;
   const fence = async (hits: SearchHit[]): Promise<SearchHit[]> =>
     fenceOwnerOnlyHits(engine, opts.fenceDiary ? hits.filter((h) => !isDiarySourcePath(h.sourcePath)) : hits, opts.fenceOwnerOnly === true);
   const rawPagesFn = opts.pagesFn ?? ((q, kk) => gatherPages(storage, q, kk, scopeIds, window, opts.embedQuery, diagnostics.note, opts.minTrust));
@@ -1444,9 +1483,9 @@ async function runThinkSteps(
   const gatherStarted = Date.now();
   const [hybridPages, takesKw, takesVec] = await Promise.all([
     pagesFn(question, k),
-    gatherTakes(engine, question, maxTakes, scopeIds, diagnostics.note),
+    gatherTakes(engine, question, maxTakes, scopeIds, diagnostics.note, explicitWindow),
     questionEmbedding
-      ? gatherTakesVector(engine, questionEmbedding, maxTakes, scopeIds, diagnostics.note)
+      ? gatherTakesVector(engine, questionEmbedding, maxTakes, scopeIds, diagnostics.note, explicitWindow)
       : Promise.resolve<TakeGatherRow[]>([]),
   ]);
   // Fuse the keyword + vector take streams (RRF, dedup by take_key).
@@ -1464,7 +1503,7 @@ async function runThinkSteps(
   }
   const trajectories =
     intent !== "other" && anchors.length > 0
-      ? await gatherTrajectories(storage, anchors, opts.sourceIds, diagnostics.note, opts.fenceOwnerOnly === true)
+      ? await gatherTrajectories(storage, anchors, opts.sourceIds, diagnostics.note, opts.fenceOwnerOnly === true, explicitWindow)
       : [];
   const trajectoryBlock = renderTrajectoryBlock(trajectories);
   const shownPoints = trajectoryBlock === "" ? [] : trajectories.flatMap((t) => t.points);
@@ -1476,7 +1515,7 @@ async function runThinkSteps(
   let pages = hybridPages;
   if (anchors.length > 0) {
     const graphPages = await markExternalChunks(engine, await keepMinTrust(engine, await fence(await gatherGraphPages(
-      storage, anchors, k, scopeIds, diagnostics.note, questionWindow?.since,
+      storage, anchors, k, scopeIds, diagnostics.note, questionWindow?.since, explicitWindow,
     )), opts.minTrust, scopeIds), scopeIds);
     traceGather(trace, "graph", graphPages);
     if (graphPages.length > 0) pages = fusePageStreams(hybridPages, graphPages, Math.max(k, hybridPages.length));

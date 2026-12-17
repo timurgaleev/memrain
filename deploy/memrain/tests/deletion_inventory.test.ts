@@ -106,6 +106,8 @@ const SOURCE_TABLES: Record<string, Disposition> = {
   "member_sources": { kind: "cascade" },
   "access_rules": { kind: "cascade" },
   "access_rule_pending": { kind: "cascade" },
+  "meeting_participant_sources": { kind: "cascade" },
+  "meeting_participants": { kind: "cascade" },
   "chat_threads": { kind: "cascade" },
   "retrieval_feedback": { kind: "cascade" },
   "retrieval_weights": { kind: "cascade" },

@@ -21,7 +21,8 @@
  * skipped when its search mirror is quarantined, when it was read at this
  * body and extractor version (`facts_backfill_scans`), while it is parked
  * after a failure (`synth_failures`, phase connector-facts), and when its
- * frontmatter says `facts_extraction: false`.
+ * frontmatter or its truth says `facts_extraction: false` (the renderer stamps
+ * the truth of record and private mail, connectors/mail-tiers.ts).
  *
  * Writes: facts carry `written_by = connector-facts:<account>` and the page as
  * `source_slug`, private by default, HIGH notability only. The write gate
@@ -126,7 +127,7 @@ export async function connectorFactsScheduled(engine: Engine, env: NodeJS.Proces
 /**
  * The live pages `accountId` may have read, newest first: its own mapped
  * mail, chat and meeting pages in its source, long enough to carry a claim,
- * not quarantined, not read at this body, not parked, and not owned by a
+ * whose truth does not say `facts_extraction: false`, not quarantined, not read at this body, not parked, and not owned by a
  * lower-id account that has the phase enabled. `$1` account id, `$2` source,
  * `$3` types, `$4` extractor version, `$5` model, `$6` limit.
  */
@@ -137,6 +138,7 @@ export function eligibleConnectorPagesSql(): string {
              AND p.deleted_at IS NULL
              AND p.type = ANY($3::text[])
              AND length(btrim(p.markdown_body)) >= 80
+             AND p.compiled_truth->>'facts_extraction' IS DISTINCT FROM 'false'
              AND ${notSynthesizedPageSql("p")}
              AND EXISTS (
                SELECT 1 FROM connector_items ci

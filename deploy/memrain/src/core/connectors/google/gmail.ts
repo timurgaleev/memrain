@@ -84,6 +84,7 @@
  */
 import type { ConnectorClient, ConnectorResponse } from "../client.ts";
 import { renderMailThread } from "../render.ts";
+import { privateSendersFromEnv } from "../mail-tiers.ts";
 import { retentionDays } from "../retention.ts";
 import { syncItemFromPage } from "../sync-item.ts";
 import { ownAddresses, SENDAS_ALIASES, type ConnectorContext, type MailMessage, type MailThread } from "../model.ts";
@@ -656,7 +657,7 @@ class Adapter implements SyncAdapter {
       : messages.map(rawMessage).filter((m): m is RawMessage => m !== null && listedIds.has(m.id)).map(m => m.internalDateMs);
     const label = this.account.accountLabel ?? "";
     const own = ownAddresses(label, { ...this.account.config, [SENDAS_ALIASES]: this.aliases });
-    const ctx: ConnectorContext = { service: "gmail", accountLabel: label, ownAddresses: own };
+    const ctx: ConnectorContext = { service: "gmail", accountLabel: label, ownAddresses: own, privateSenders: privateSendersFromEnv(this.env) };
     try {
       const item = syncItemFromPage(renderMailThread(ctx, normalized.thread), version, { enrich: true });
       return { kind: "item", item: item.enrich ? { ...item, enrich: { ...item.enrich, ownAddresses: own } } : item, listedAt };

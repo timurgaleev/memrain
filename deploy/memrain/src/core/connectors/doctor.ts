@@ -7,6 +7,7 @@
 import type { Engine } from "../engine/interface.ts";
 import type { OpsCheckResult } from "../doctor-ops.ts";
 import { connectorsStatus } from "./vault.ts";
+import { revocationCounts } from "./revocations.ts";
 
 const NAMED = 5;
 
@@ -21,11 +22,12 @@ export async function checkConnectorAccounts(engine: Engine, env: NodeJS.Process
 
   if (st.kekId !== null) {
     // scope: operator-only doctor counts rows sealed under another key, brain-wide
-    const foreign = await engine.query<{ credentials: number; clients: number; states: number }>(
+    const foreign = await engine.query<{ credentials: number; clients: number; states: number; revocations: number }>(
       `SELECT (SELECT count(*) FROM connector_credentials WHERE kek_id <> $1)::int AS credentials,
               (SELECT count(*) FROM connector_oauth_clients WHERE kek_id <> $1)::int AS clients,
               (SELECT count(*) FROM connector_oauth_states
-                WHERE kek_id <> $1 AND consumed_at IS NULL AND expires_at > NOW())::int AS states`,
+                WHERE kek_id <> $1 AND consumed_at IS NULL AND expires_at > NOW())::int AS states,
+              (SELECT count(*) FROM connector_revocations WHERE state = 'pending' AND kek_id <> $1)::int AS revocations`,
       [st.kekId],
     );
     const f = foreign.rows[0];
@@ -33,6 +35,7 @@ export async function checkConnectorAccounts(engine: Engine, env: NodeJS.Process
       [Number(f?.credentials ?? 0), "credential(s)"],
       [Number(f?.clients ?? 0), "oauth client(s)"],
       [Number(f?.states ?? 0), "pending connect(s)"],
+      [Number(f?.revocations ?? 0), "queued revoke(s)"],
     ].filter(([n]) => (n as number) > 0).map(([n, what]) => `${n} ${what}`);
     if (parts.length > 0) {
       problems.push(`${parts.join(", ")} sealed by another key; load that key or run connectors rotate-kek`);
@@ -41,6 +44,11 @@ export async function checkConnectorAccounts(engine: Engine, env: NodeJS.Process
 
   problems.push(...await memberAccountProblems(engine));
   problems.push(...await unknownIdentityProblems(engine));
+  const rv = await revocationCounts(engine);
+  if (rv.failed > 0) problems.push(`${rv.failed} old OAuth app token(s) could not be revoked at the provider for a day and were deleted; end that access at the provider (memrain connectors revocations)`);
+  if (rv.manual > 0) problems.push(`${rv.manual} old OAuth app grant(s) to end by hand at the provider (memrain connectors revocations)`);
+  if (rv.overdue > 0) problems.push(`${rv.overdue} revoke(s) of old OAuth app tokens pending past their time: is the job worker running, and does the connector key load?`);
+  if (rv.stuck > 0) problems.push(`${rv.stuck} revoke(s) of old OAuth app tokens still pending a day after they were queued: the connector key cannot open them (load the key they were sealed under) or the revoke job keeps failing (memrain connectors revocations run shows which), so those tokens are kept until it succeeds`);
 
   if (total === 0 && problems.length === 0) {
     const flagSet = (env.MEMRAIN_CONNECTORS_ENABLED ?? "").trim() !== "";
@@ -57,6 +65,8 @@ export async function checkConnectorAccounts(engine: Engine, env: NodeJS.Process
     const more = parked.length > NAMED ? ` and ${parked.length - NAMED} more` : "";
     problems.push(`${named.join("; ")}${more}`);
   }
+  // A grant still live a day on, with nothing able to end it until the key loads, fails doctor.
+  if (rv.stuck > 0) return { ok: false, status: "fail", detail: problems.join("; ") };
   if (problems.length === 0) return { ok: true, status: "ok", detail: `${total} connector account(s), all active` };
   return { ok: true, status: "warn", detail: problems.join("; ") };
 }

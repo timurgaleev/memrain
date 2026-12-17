@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { putPage } from "../src/core/pages.ts";
 import { runThink } from "../src/core/synthesis/think.ts";
+import { runTakeMutation } from "../src/core/synthesis/takes-write-page.ts";
 import * as hybrid from "../src/core/search/hybrid.ts";
 import type { SonnetFn } from "../src/core/llm/sonnet.ts";
 
@@ -45,6 +46,43 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     expect(prompt).not.toContain("later evidence");
     expect(prompt).not.toContain("undated evidence");
     expect(result).toMatchObject({ pagesGathered: 1, window_source: "question", evidence_truncated: true });
+  });
+
+  // Value: protects=an explicit until keeps later graph pages and later takes out of the prompt;
+  // fails_when=the anchor-subgraph or take gather ignores the window (only the hybrid pages honoured it); why_new=no test passed until with anchors or takes; seam=none
+  it("bounds graph evidence and takes by an explicit until", async () => {
+    const actor = { principal: "operator" };
+    for (const [slug, claim] of [["notes/zeta-old", "zeta take early"], ["notes/zeta-new", "zeta take late"]] as const) {
+      await putPage(db.storage, { slug, markdown_body: `${slug} graph evidence.` });
+      await runTakeMutation(db.storage, { slug, expectedVersion: 1, actor, mutation: { op: "add", claim, kind: "prediction", holder: "world" } });
+    }
+    const e = db.storage.engine();
+    await e.query("UPDATE pages SET updated_at = '2025-06-01T00:00:00Z' WHERE slug = 'notes/zeta-old'");
+    await e.query("UPDATE synth_takes SET generated_at = '2025-06-01T00:00:00Z' WHERE claim_text = 'zeta take early'");
+    let prompt = "";
+    await runThink(db.storage, { question: "zeta take", until: "2025-12-31", anchors: ["notes/zeta-old", "notes/zeta-new"], pagesFn: async () => [],
+      sonnetFn: async req => { prompt = req.user; return model(req); } });
+    expect(prompt).toContain("notes/zeta-old graph evidence");
+    expect(prompt).toContain("zeta take early");
+    expect(prompt).not.toContain("notes/zeta-new graph evidence");
+    expect(prompt).not.toContain("zeta take late");
+  });
+
+  // Value: protects=a graph page written after until stays out even when its content date is backdated;
+  // fails_when=the graph gather bounds only the mirror's effective date; why_new=the case above never backdated a mirror; seam=none
+  it("keeps a backdated graph page written after until out", async () => {
+    await putPage(db.storage, { slug: "notes/eta-backdated", markdown_body: "eta backdated graph evidence." });
+    await putPage(db.storage, { slug: "notes/eta-old", markdown_body: "eta old graph evidence." });
+    const e = db.storage.engine();
+    await e.query("UPDATE pages SET updated_at = '2025-06-01T00:00:00Z' WHERE slug = 'notes/eta-old'");
+    // The page was written now, but its search mirror claims a 2025 content date.
+    await e.query(`INSERT INTO documents (id, source_path, source_id, frontmatter, effective_date)
+                   VALUES ('doc-eta-backdated', 'page://notes/eta-backdated', 'default', '{}'::jsonb, '2025-03-01T00:00:00Z')`);
+    let prompt = "";
+    await runThink(db.storage, { question: "eta", until: "2025-12-31", anchors: ["notes/eta-backdated", "notes/eta-old"], pagesFn: async () => [],
+      sonnetFn: async req => { prompt = req.user; return model(req); } });
+    expect(prompt).toContain("eta old graph evidence");
+    expect(prompt).not.toContain("eta backdated graph evidence");
   });
 
 });

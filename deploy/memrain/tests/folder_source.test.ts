@@ -285,7 +285,10 @@ describe("folder sync (PGLite)", () => {
     await own.init();
     const e = own.engine();
     try {
-      expect(Math.max(...discoverMigrations().map(m => m.id))).toBe(224);
+      expect(Math.max(...discoverMigrations().map(m => m.id))).toBe(227);
+      await revertMigration(e, 227);
+      await revertMigration(e, 226);
+      await revertMigration(e, 225);
       await revertMigration(e, 224);
       await revertMigration(e, 223);
       await revertMigration(e, 222);
@@ -315,7 +318,7 @@ describe("folder sync (PGLite)", () => {
       await revertMigration(e, 202);
       await expect(e.query(`SELECT 1 FROM folder_sources`)).rejects.toThrow();
       await expect(e.query(`INSERT INTO sources (id, kind, path_prefix) VALUES ('usb', 'folder', 'folder:usb')`)).rejects.toThrow();
-      expect((await runMigrationsSwitched(e)).applied.map(m => m.id)).toEqual([202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224]);
+      expect((await runMigrationsSwitched(e)).applied.map(m => m.id)).toEqual([202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227]);
     } finally {
       await own.close();
     }

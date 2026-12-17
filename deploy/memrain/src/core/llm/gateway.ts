@@ -228,6 +228,28 @@ export function generationFields(
   };
 }
 
+const cacheRefusals = new Map<string, number>();
+
+/**
+ * Record that a model rejected the prompt-cache `cachePoint` and the call was
+ * retried uncached. The retry keeps the call working, so without this nothing
+ * shows that every call to that model now pays the full input rate: count it
+ * per model, and warn on the first refusal in the process.
+ */
+export function noteCacheRefused(modelId: string, err: unknown): void {
+  const n = (cacheRefusals.get(modelId) ?? 0) + 1;
+  cacheRefusals.set(modelId, n);
+  if (n === 1) {
+    const why = err instanceof Error ? err.message : String(err);
+    console.warn(`[llm] WARN: ${modelId} refused the prompt-cache marker; retrying uncached (${why})`);
+  }
+}
+
+/** How many calls to `modelId` this process retried uncached after a refused `cachePoint`. */
+export function cacheRefusalCount(modelId: string): number {
+  return cacheRefusals.get(modelId) ?? 0;
+}
+
 /** The first text block of a Converse reply. A model that thinks puts its
  *  reasoning block first, so `content[0]` is not always the answer. */
 export function responseText(

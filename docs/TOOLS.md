@@ -1111,6 +1111,7 @@ Call shape: `{slug, markdown_body, expected_version?}`
 | `wait_for_index` | boolean | no | Index before returning even when mirrors are queued, so the page is searchable on return. Slower. |
 | `expected_version` | integer (≥ 0) | no | page_get version or page_versions version_n; 0 requires absence (deleted pages keep versions: use current_version from a failed 0). Mismatch writes nothing, returns current_version. Omit: unconditional, subject to precondition policy. |
 | `force` | boolean | no | Deliberate unconditional overwrite; not with expected_version. |
+| `refuse_lowering` | boolean | no | Refuse with trust_lowering_refused, writing nothing, if this write would lower the page's trust tier. |
 | `request_id` | string | no | Optional retry id (1-128 chars), retained 7 days. Same id+args replays the first result (replayed:true) without writing; changed args refused. |
 
 ### page_append
@@ -1125,6 +1126,7 @@ Append to an existing page body and add a version; use page_put to create. Searc
 | `content` | string | yes |  |
 | `written_by` | string | no |  |
 | `wait_for_index` | boolean | no | Index before returning even when mirrors are queued, so the page is searchable on return. Slower. |
+| `refuse_lowering` | boolean | no | Refuse with trust_lowering_refused, writing nothing, if this write would lower the page's trust tier. |
 | `request_id` | string | no | Optional retry id (1-128 chars), retained 7 days. Same id+args replays the first result (replayed:true) without writing; changed args refused. |
 
 ### page_edit
@@ -1143,6 +1145,7 @@ Call shape: `{slug, expected_version, edits:[{old_text, new_text}]}`
 | `edits` | object[] | yes | 1 to 50 replacements, applied in order, all or nothing. |
 | `written_by` | string | no | Optional caller id for the audit trail (skill slug, recipe, …). |
 | `wait_for_index` | boolean | no | Index before returning even when mirrors are queued, so the change is searchable on return. Slower. |
+| `refuse_lowering` | boolean | no | Refuse with trust_lowering_refused, writing nothing, if this write would lower the page's trust tier. |
 | `request_id` | string | no | Optional retry id (1-128 chars), retained 7 days. Same id+args replays the first result (replayed:true) without writing; changed args refused. |
 
 ### page_rename
@@ -1274,12 +1277,12 @@ Call shape: `{slug, occurred_at, event}`
 
 Scope: write. Effect: writes, idempotent.
 
-Change a loop from loops_list in your write source. done/dropped closes it. mute_* stops new loops for that sender/thread and closes its open reply-owed loops (closed); unmute_* re-judges those from stored replies: reopened, answered, stayed_muted, unverifiable. dry_run previews. Unknown or closed id: not_found.
+Change a loop from loops_list in your write source. done/dropped closes it. reopen puts back a loop the reply judge closed (closed_by not_reply_needed) and keeps the judge off it until a newer message. mute_* stops new loops for that sender/thread and closes its open reply-owed loops (closed); unmute_* re-judges those from stored replies: reopened, answered, stayed_muted, unverifiable. dry_run previews. Unknown or closed id: not_found.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `id` | integer (≥ 1) | yes |  |
-| `action` | string (one of `done`, `dropped`, `mute_sender`, `mute_thread`, `unmute_sender`, `unmute_thread`) | yes |  |
+| `action` | string (one of `done`, `dropped`, `reopen`, `mute_sender`, `mute_thread`, `unmute_sender`, `unmute_thread`) | yes |  |
 | `dry_run` | boolean | no |  |
 
 ### add_tag
@@ -1312,7 +1315,8 @@ Durably withdraw by id within entity/source/visibility, retiring identical live 
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
-| `id` | integer (≥ 1) | yes | Fact id to forget (entity_facts.id). |
+| `id` | integer (≥ 1) | no | Fact id to forget (entity_facts.id); id or fact_id is required. |
+| `fact_id` | integer (≥ 1) | no | Alias of id: the fact_id other tools return. |
 | `reason` | string | no | Optional audit note stored on the forgotten row. |
 
 ### set_take_status

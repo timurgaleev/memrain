@@ -46,6 +46,7 @@ import type { BudgetTracker } from "./budget.ts";
 import { guardFields } from "./secret-scan.ts";
 import { withdrawLockKey } from "./fact-withdrawals.ts";
 import { deadlockSafeTransaction } from "./retry.ts";
+import { OperationError } from "./operation-error.ts";
 import { flagRowAt, holdIfQuarantined, type RowHeld } from "./write-gate-rows.ts";
 import { readEntityIdentity, type EntityIdentity } from "./person-identity.ts";
 import { contestedWith } from "./typed-conflicts.ts";
@@ -230,15 +231,36 @@ function normaliseLabel(v: string | undefined): string | null {
   return s.length > 0 ? s : null;
 }
 
+/** An ISO calendar date or instant (`YYYY-MM-DD`, optional `T`/space time and
+ *  zone); null for anything the date parser would only guess at ("03/04/2026",
+ *  "next friday") or a day the calendar does not have ("2026-02-30"). */
+export function parseFactInstant(text: string): Date | null {
+  const day = /^(\d{4}-\d{2}-\d{2})(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}(?::?\d{2})?)?)?$/i.exec(text)?.[1];
+  if (!day || new Date(day).toJSON()?.slice(0, 10) !== day) return null;
+  // Postgres renders a whole-hour offset as `+00`, which the JS parser refuses.
+  const date = new Date(text.replace(" ", "T").replace(/(T[\d:.]+[+-]\d{2})$/, "$1:00"));
+  if (Number.isNaN(date.getTime())) return null;
+  const year = date.getUTCFullYear();
+  return year >= 1 && year <= 9999 ? date : null;
+}
+
 /** Reduce a caller-supplied date to the `YYYY-MM-DD` the DATE column stores.
- *  A full ISO timestamp is anchored in UTC so the stored day never drifts with
- *  the process timezone; anything unparseable is dropped to NULL. */
+ *  A timestamp with a zone is anchored in UTC so the stored day never drifts
+ *  with the process timezone; one without a zone keeps its written day. Blank
+ *  is no date; anything that is not an ISO date is refused, never guessed. */
 function normaliseDate(v: string | undefined): string | null {
   if (typeof v !== "string") return null;
   const s = v.trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
-  const d = new Date(s);
-  return Number.isNaN(d.getTime()) ? null : d.toISOString().slice(0, 10);
+  if (s.length === 0) return null;
+  const d = parseFactInstant(s);
+  if (d === null) {
+    throw new OperationError(
+      "invalid_params",
+      `valid_from: ${JSON.stringify(s.slice(0, 64))} is not an ISO date`,
+      "Pass YYYY-MM-DD or a full ISO timestamp such as 2026-03-04T12:00:00Z.",
+    );
+  }
+  return /[T ]\d{2}:[\d:.]*(?:Z|[+-]\d{2}(?::?\d{2})?)$/i.test(s) ? d.toISOString().slice(0, 10) : s.slice(0, 10);
 }
 
 /** A finite numeric claim value, else NULL. */
@@ -1026,21 +1048,19 @@ export interface ListFactsOptions {
 const DECAY_FETCH_CAP = 1000;
 
 function normaliseSince(v: string | Date): string {
+  // A bad value is the caller's to fix: invalid_params, not an internal error.
+  const refuse = (message: string) => new OperationError(
+    "invalid_params", message, "Pass YYYY-MM-DD or a full ISO timestamp such as 2026-03-04T12:00:00Z.",
+  );
   if (v instanceof Date) {
-    if (Number.isNaN(v.getTime())) throw new Error("since: invalid Date");
+    if (Number.isNaN(v.getTime())) throw refuse("since: invalid Date");
     return v.toISOString();
   }
   if (typeof v !== "string" || v.length === 0) {
-    throw new Error("since must be a non-empty ISO string or Date");
+    throw refuse("since must be a non-empty ISO string or Date");
   }
-  const d = new Date(v);
-  if (Number.isNaN(d.getTime())) {
-    // The value arrived with the right type and failed to PARSE; a caller
-    // discriminating on TypeError would then treat bad data as a programming
-    // mistake.
-    // eslint-disable-next-line unicorn/prefer-type-error
-    throw new Error(`since: cannot parse ${JSON.stringify(v)}`);
-  }
+  const d = parseFactInstant(v.trim());
+  if (d === null) throw refuse(`since: cannot parse ${JSON.stringify(v.slice(0, 64))}`);
   return d.toISOString();
 }
 
@@ -1398,6 +1418,8 @@ export interface EntityRecallOptions {
   include_pending?: boolean;
   /** Untrusted caller: conflict peers must also be world-visible and diary-free. */
   remote?: boolean;
+  /** Non-operator ingress: timeline rows of a quarantined page are withheld. */
+  untrusted?: boolean;
 }
 
 export interface EntityRecallResult {
@@ -1465,7 +1487,8 @@ export async function entityRecall(
   const [page, facts, timeline] = await Promise.all([
     getPage(storage, slug, scoped),
     listFacts(storage, slug, listOpts),
-    getEntityTimeline(storage, slug, { limit: timelineLimit, sourceIds: scoped, ...(opts.remote ? { excludeOwnerOnly: true } : {}) }),
+    getEntityTimeline(storage, slug, { limit: timelineLimit, sourceIds: scoped, ...(opts.remote ? { excludeOwnerOnly: true } : {}),
+      ...(opts.untrusted ? { excludeQuarantined: true } : {}) }),
   ]);
   let outPage = page;
   if (page && opts.redact_body) {

@@ -70,8 +70,9 @@ import { SLACK_USER_SERVICE } from "./slack/adapter.ts";
 import { MAILBOX_ADDRESS, OAUTH_CLIENT_ID, PASTED_TOKEN, PROVIDER_TENANT_ID, PROVIDER_USER_ID } from "./model.ts";
 import { getOAuthClient } from "./oauth-clients.ts";
 import { openNotice, resolveNotice } from "./sync-store.ts";
+import { queueSupersededGrant } from "./revocations.ts";
 import { acquireWorkerLock, heartbeatWorkerLock, releaseWorkerLock } from "../jobs/worker-lock.ts";
-import { refreshLockId, tokenEndpointRefresh } from "./token-provider.ts";
+import { grantLockKey, refreshLockId, tokenEndpointRefresh } from "./token-provider.ts";
 import { normalizeTenant, oauthEndpoints, type ConnectorProvider, type ProviderRegistry } from "./providers.ts";
 import { oauthStateAad, seal, unseal, type Kek } from "./vault.ts";
 
@@ -677,11 +678,7 @@ async function readProviderJson(res: Response): Promise<Record<string, unknown> 
   }
 }
 
-/**
- * Revoke a token at the provider; true once it confirms. `tokenOnly` posts the
- * token alone to `revokeUrl`, for a token another app than the current one
- * issued (Google's revoke endpoint takes the token by itself).
- */
+/** Revoke a token at the provider; true once it confirms. */
 async function revokeToken(
   provider: ConnectorProvider,
   fetch: FetchFn,
@@ -689,10 +686,30 @@ async function revokeToken(
   client: { clientId: string; clientSecret: string } | null,
   opts: { tokenOnly?: boolean } = {},
 ): Promise<boolean> {
+  return (await revokeOutcome(provider, fetch, token, client, opts)) === "revoked";
+}
+
+/**
+ * Revoke a token at the provider: `revoked` once it confirms, `invalid` when
+ * it says the token is already dead (nothing left to end), `failed` for
+ * anything else (unreachable, refused, no app to revoke with). `tokenOnly`
+ * posts the token alone to `revokeUrl`, for a token another app than the
+ * current one issued (Google's revoke endpoint takes the token by itself).
+ */
+export async function revokeOutcome(
+  provider: ConnectorProvider,
+  fetch: FetchFn,
+  token: string,
+  client: { clientId: string; clientSecret: string } | null,
+  opts: { tokenOnly?: boolean } = {},
+): Promise<"revoked" | "invalid" | "failed"> {
   try {
-    if (provider.revoke) return await provider.revoke({ fetch, token, client });
+    if (provider.revoke) {
+      const r = await provider.revoke({ fetch, token, client });
+      return r === true ? "revoked" : r === "invalid" ? "invalid" : "failed";
+    }
     const tokenOnly = opts.tokenOnly === true;
-    if (!provider.revokeUrl || (client === null && !tokenOnly)) return false;
+    if (!provider.revokeUrl || (client === null && !tokenOnly)) return "failed";
     const res = await fetch(provider.revokeUrl, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
@@ -700,9 +717,12 @@ async function revokeToken(
       redirect: "manual",
       signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
     });
-    return res.ok;
+    if (res.ok) return "revoked";
+    // Google answers 400 invalid_token for a token already revoked or expired (RFC 7009 servers answer 200).
+    const body = res.status === 400 ? await readProviderJson(res).catch(() => null) : null;
+    return body?.error === "invalid_token" ? "invalid" : "failed";
   } catch {
-    return false;
+    return "failed";
   }
 }
 
@@ -1000,6 +1020,11 @@ async function persistGrant(
 ): Promise<{ account: ConnectorAccount; reconnected: boolean }> {
   const providerId = provider.id;
   return engine.transaction(async (tx) => {
+    // A queued revoke checks, under this lock, that no live account shares its grant: an account of a grant that can
+    // be shared lands either before that check or after the revoke (core/connectors/revocations.ts).
+    if (provider.combinedGrants === true || provider.tokenPerIdentity === true) {
+      await tx.query(`SELECT pg_advisory_xact_lock_shared(hashtext($1))`, [grantLockKey(providerId)]);
+    }
     if (st.place_expected_revision !== null) await placeApproved(tx, st.source_id, st);
     // A first connect finds the source's account by the provider's id first: a renamed workspace keeps its row.
     const userId = typeof config[PROVIDER_USER_ID] === "string" ? config[PROVIDER_USER_ID] : null;
@@ -1038,6 +1063,9 @@ async function persistGrant(
       const services = mergedServices(provider, existing.services, st.services);
       const uncovered = services.filter((s) => provider.services[s]!.scopes.some((scope) => !scopes.includes(scope)));
       if (uncovered.length > 0) throw new ConnectError("service_not_granted", { services: uncovered });
+      // A grant of another app than the one the row is pinned to supersedes that app's grant: its token is queued to
+      // be ended at the provider, never overwritten and lost while still live there.
+      if (typeof config[OAUTH_CLIENT_ID] === "string") await queueSupersededGrant(tx, provider, existing.id, config[OAUTH_CLIENT_ID]);
       await storeCredential(tx, kek, existing, tokens, { scopes, expiresAt });
       await tx.query(`UPDATE connector_accounts SET services = $2::text[], updated_at = NOW() WHERE id = $1`, [existing.id, services]);
       // An account that synced with a pasted token now holds an OAuth grant, renewed with the app.

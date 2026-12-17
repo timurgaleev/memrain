@@ -309,6 +309,9 @@ const forceParam = bool({
   description:
     "Deliberate unconditional overwrite; not with expected_version.",
 });
+const refuseLoweringParam = bool({
+  description: "Refuse with trust_lowering_refused, writing nothing, if this write would lower the page's trust tier.",
+});
 const requestIdParam = str({
   description:
     `Optional retry id (1-${MAX_REQUEST_ID_LEN} chars), retained 7 days. Same id+args replays the first result (replayed:true) without writing; changed args refused.`,
@@ -493,6 +496,7 @@ export const OPERATIONS: readonly Operation[] = [
       }),
       expected_version: expectedVersionParam,
       force: forceParam,
+      refuse_lowering: refuseLoweringParam,
       request_id: requestIdParam,
     },
   },
@@ -510,6 +514,7 @@ export const OPERATIONS: readonly Operation[] = [
         description:
           "Index before returning even when mirrors are queued, so the page is searchable on return. Slower.",
       }),
+      refuse_lowering: refuseLoweringParam,
       request_id: requestIdParam,
     },
   },
@@ -551,6 +556,7 @@ export const OPERATIONS: readonly Operation[] = [
         description:
           "Index before returning even when mirrors are queued, so the change is searchable on return. Slower.",
       }),
+      refuse_lowering: refuseLoweringParam,
       request_id: requestIdParam,
     },
   },
@@ -956,10 +962,10 @@ export const OPERATIONS: readonly Operation[] = [
     scope: "write",
     outputRedaction: "retrieval",
     description:
-      "Change a loop from loops_list in your write source. done/dropped closes it. mute_* stops new loops for that sender/thread and closes its open reply-owed loops (closed); unmute_* re-judges those from stored replies: reopened, answered, stayed_muted, unverifiable. dry_run previews. Unknown or closed id: not_found.",
+      "Change a loop from loops_list in your write source. done/dropped closes it. reopen puts back a loop the reply judge closed (closed_by not_reply_needed) and keeps the judge off it until a newer message. mute_* stops new loops for that sender/thread and closes its open reply-owed loops (closed); unmute_* re-judges those from stored replies: reopened, answered, stayed_muted, unverifiable. dry_run previews. Unknown or closed id: not_found.",
     params: {
       id: int({ ...req, minimum: 1 }),
-      action: str({ ...req, enum: ["done", "dropped", "mute_sender", "mute_thread", "unmute_sender", "unmute_thread"] }),
+      action: str({ ...req, enum: ["done", "dropped", "reopen", "mute_sender", "mute_thread", "unmute_sender", "unmute_thread"] }),
       dry_run: bool(),
     },
   },
@@ -1178,7 +1184,8 @@ export const OPERATIONS: readonly Operation[] = [
     description:
       "Durably withdraw by id within entity/source/visibility, retiring identical live copies (withdrawn_duplicates). Re-add/extraction/import cannot revive it; no undo, audit kept. Repeats no-op; unknown id: found:false. Optional reason. Returns ≤5 similar_active rewordings to confirm separately. Needs owning-source write; static public forbidden.",
     params: {
-      id: int({ ...req, minimum: 1, description: "Fact id to forget (entity_facts.id)." }),
+      id: int({ minimum: 1, description: "Fact id to forget (entity_facts.id); id or fact_id is required." }),
+      fact_id: int({ minimum: 1, description: "Alias of id: the fact_id other tools return." }),
       reason: str({ description: "Optional audit note stored on the forgotten row." }),
     },
   },

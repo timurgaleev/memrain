@@ -29,6 +29,7 @@ import {
   bedrockClientConfig,
   chatTimeoutMs,
   generationFields,
+  noteCacheRefused,
   responseText,
   utilityTimeoutMs,
   withInflightCap,
@@ -205,6 +206,8 @@ export async function callHaiku(
         // correctness dependency.
         if (input.cachePrefix && err instanceof ValidationException) {
           resp = await send(false);
+          // Counted only once the unmarked request is accepted: then the marker is what was refused.
+          noteCacheRefused(modelId, err);
         } else {
           throw err;
         }

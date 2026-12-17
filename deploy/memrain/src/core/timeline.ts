@@ -17,6 +17,7 @@
  */
 import { memberLineageWhere } from "./member-isolation.ts";
 import { ownerOnlyLineageSql } from "./owner-only.ts";
+import { quarantineFilterFragment } from "./quarantine.ts";
 import type { Storage } from "./storage.ts";
 import { lockPageSlugsForWrite, validateSlug } from "./pages.ts";
 import { guardFields } from "./secret-scan.ts";
@@ -294,6 +295,8 @@ export interface ListTimelineOptions {
   sourceIds?: string[];
   /** A non-owner remote read: rows derived from an owner-only source are left out (core/owner-only.ts). */
   excludeOwnerOnly?: boolean;
+  /** An untrusted read: rows of a page held in quarantine are withheld, like its body. */
+  excludeQuarantined?: boolean;
 }
 
 export async function getEntityTimeline(
@@ -317,6 +320,16 @@ export async function getEntityTimeline(
     where.push(`source_id = ANY($${params.length}::text[])`);
   }
   if (opts.excludeOwnerOnly) where.push(ownerOnlyLineageSql("timeline", "te.id"));
+  if (opts.excludeQuarantined) {
+    // A page is held through its search mirror (core/quarantine.ts); the row's
+    // own page and the event page it projects from both count.
+    const source = "COALESCE(te.source_id, 'default')";
+    const mirror = (slug: string) => `CASE WHEN ${source} = 'default' THEN 'page://' || ${slug} ELSE 'page://' || ${source} || '/' || ${slug} END`;
+    for (const slug of ["te.slug", "te.event_slug"]) {
+      where.push(`NOT EXISTS (SELECT 1 FROM documents tq WHERE tq.source_path = ${mirror(slug)}
+        AND COALESCE(tq.source_id, 'default') = ${source} AND NOT ${quarantineFilterFragment("tq")})`);
+    }
+  }
   const lineage = memberLineageWhere("timeline", "te.id");
   if (lineage !== null) where.push(lineage);
   const limit =

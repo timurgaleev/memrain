@@ -26,7 +26,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const db = await open();
     const e = db.storage.engine();
     try {
-      expect(Math.max(...discoverMigrations().map((m) => m.id))).toBe(224);
+      expect(Math.max(...discoverMigrations().map((m) => m.id))).toBe(227);
       await e.query(`INSERT INTO members (id) VALUES ('alice'), ('bob')`);
       await transferRow(e, "mh_00000000000000a1", null);
       // Still complete: a transfer names its source and digest.
@@ -35,6 +35,9 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
          VALUES ('mh_00000000000000a2', 'alice', 'transfer', 'bob', 'person-alice', $1, 'ops', 'cli')`, [HASH],
       )).rejects.toThrow();
 
+      await revertMigration(e, 227);
+      await revertMigration(e, 226);
+      await revertMigration(e, 225);
       await revertMigration(e, 224);
       await revertMigration(e, 223);
       await expect(revertMigration(e, 222)).rejects.toThrow(/name no group/);
@@ -45,7 +48,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await expect(transferRow(e, "mh_00000000000000a3", null)).rejects.toThrow();
       await transferRow(e, "mh_00000000000000a4", "mh-0123456789abcdef");
 
-      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual([222, 223, 224]);
+      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual([222, 223, 224, 225, 226, 227]);
       // One live transfer per source: the old row goes before the new one lands.
       await e.query(`DELETE FROM member_handovers`);
       await transferRow(e, "mh_00000000000000a5", null);

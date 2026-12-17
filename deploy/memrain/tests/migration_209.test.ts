@@ -14,7 +14,10 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const db = await open();
     const e = db.storage.engine();
     try {
-      expect(Math.max(...discoverMigrations().map((m) => m.id))).toBe(224);
+      expect(Math.max(...discoverMigrations().map((m) => m.id))).toBe(227);
+      await revertMigration(e, 227);
+      await revertMigration(e, 226);
+      await revertMigration(e, 225);
       await revertMigration(e, 224);
       await revertMigration(e, 223);
       await revertMigration(e, 222);
@@ -36,7 +39,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await e.query(`INSERT INTO telegram_chats (chat_id, state, label, approved_at, thread_id) VALUES (11, 'approved', '@me', now(), '00000000-0000-4000-8000-00000000000a'), (12, 'approved', '@other', now(), '00000000-0000-4000-8000-00000000000b')`);
       await e.query(`INSERT INTO telegram_chats (chat_id, state, label, expires_at) VALUES (13, 'pending', '@stranger', now() + interval '1 hour')`);
 
-      expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual([209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224]);
+      expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual([209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227]);
       const rows = (await e.query<Record<string, unknown>>(
         `SELECT chat_id::text AS chat_id, state, member_id, confirm_expires_at, approved_at, thread_id FROM telegram_chats ORDER BY chat_id`)).rows;
       expect(rows).toEqual([
@@ -62,6 +65,9 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await e.query(`INSERT INTO telegram_chats (chat_id, state, label, link_id, check_hash, confirm_expires_at) VALUES (16, 'unconfirmed', '@new', 'n16', $1, now() + interval '5 minutes')`, ["c".repeat(64)]);
       await e.query(`INSERT INTO telegram_chats (chat_id, state, label, link_id, member_id, approved_at) VALUES (17, 'approved', '@m1', 'n17', 'm1', now())`);
 
+      await revertMigration(e, 227);
+      await revertMigration(e, 226);
+      await revertMigration(e, 225);
       await revertMigration(e, 224);
       await revertMigration(e, 223);
       await revertMigration(e, 222);
@@ -90,7 +96,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       ]);
       expect((await e.query(`SELECT count(*)::int AS n FROM telegram_chats WHERE approved_at IS NULL`)).rows).toEqual([{ n: 0 }]);
       await expect(e.query(`INSERT INTO telegram_chats (chat_id, state, label, approved_at) VALUES (18, 'approved', $1, now())`, ["l".repeat(65)])).rejects.toThrow();
-      expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual([209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224]);
+      expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual([209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227]);
       expect((await runMigrations(e)).applied).toEqual([]);
     } finally { await db.close(); }
   });

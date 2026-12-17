@@ -38,7 +38,7 @@ import { assertTakeMutationHolder } from "./synthesis/takes-write.ts";
 import { storedTakeRowMax, syncTakesFromFence } from "./synthesis/takes-canon.ts";
 import { takePageEligibleSql } from "./synthesis/takes-owner.ts";
 import { atomPageMatches, lockAtomSource, tryLockAtomSlugs, type AtomPageExpectation, type AtomSourceExpectation } from "./synthesis/atoms-source.ts";
-import type { TrustTier } from "./trust-tier.ts";
+import { trustRank, type TrustTier } from "./trust-tier.ts";
 
 // Catalogue of well-known page types. Not enforced at the DB level (see
 // migration 015 comment); kept here so application code can normalise +
@@ -183,6 +183,11 @@ export interface PageInput {
   allowEmptyBody?: boolean;
   /** Permit a deliberate large replacement under the MCP precondition policy. */
   allowShrink?: boolean;
+  /**
+   * Refuse (`trust_lowering_refused`) a change that would lower the page's
+   * stored trust tier, instead of writing it and lowering the tier.
+   */
+  refuseLowering?: boolean;
   /**
    * Append this to the page's CURRENT body instead of replacing it. The body is
    * read under the slug's write lock, so concurrent appends each land after the
@@ -965,6 +970,12 @@ async function putPageScanned(
       };
     }
 
+    // Checked under the slug's write lock, before any version is written, so a
+    // tier recorded by a concurrent write is the one compared.
+    if (input.refuseLowering === true) {
+      await refuseTrustLowering(tx, input.slug, prev.source_id ?? sourceId, writtenBy, writtenByPrincipal, input.trust_tier);
+    }
+
     const nextVersion = prev.version_n + 1;
     // An explicit re-put restores the page; guarded mirrors have already
     // refused a deletion or edit by another writer above.
@@ -1063,6 +1074,32 @@ async function putPageScanned(
   return { ...result, ...extras, secrets_found: secretFindings.length };
 }
 
+/**
+ * The tier this write would leave the page at is the one the page_versions
+ * trigger (migration 158) computes, capped by the in-process ceiling; a page
+ * with no recorded tier is not refused.
+ */
+async function refuseTrustLowering(
+  tx: Engine, slug: string, sourceId: string, writtenBy: string | null,
+  principal: string | null, ceiling: TrustTier | undefined,
+): Promise<void> {
+  // scope: upstream the row putPage already fenced to the caller's source and holds locked
+  const r = await tx.query<{ stored: TrustTier | null; writer: TrustTier }>(
+    `SELECT p.trust_tier AS stored,
+            memrain_min_trust_tier(CASE WHEN $3::text = 'connector-github' THEN 'external'
+                                        ELSE memrain_write_trust_tier($4::text, $2::text) END, $5::text) AS writer
+       FROM pages p WHERE p.slug = $1`,
+    [slug, sourceId, writtenBy, principal, ceiling ?? null],
+  );
+  const row = r.rows[0];
+  if (row?.stored == null || trustRank(row.writer) >= trustRank(row.stored)) return;
+  throw new OperationError(
+    "trust_lowering_refused",
+    `refuse_lowering is set and this ${row.writer}-tier write would lower page '${slug}' from ${row.stored}; nothing was written`,
+    `Leave ${slug} as it is, or ask the user before changing a ${row.stored}-tier page without refuse_lowering.`,
+  );
+}
+
 export interface AppendInput {
   slug: string;
   /** Text to append. A leading newline is added between existing body and the
@@ -1077,6 +1114,8 @@ export interface AppendInput {
   source_id?: string;
   /** A claimed `request_id` (write-requests.ts): its receipt commits with this write. */
   receipt?: WriteRequestKey;
+  /** See PutPageInput.refuseLowering. */
+  refuseLowering?: boolean;
   /** The authenticated principal behind the write (page_versions.written_by_principal). */
   written_by_principal?: string;
 }
@@ -1118,6 +1157,7 @@ export async function appendPage(
     source_id: writeSourceId,
     allowAdHocType: true, // existing type, definitionally allowed
     ...(input.receipt !== undefined ? { receipt: input.receipt } : {}),
+    ...(input.refuseLowering === true ? { refuseLowering: true } : {}),
     ...(input.written_by_principal !== undefined ? { written_by_principal: input.written_by_principal } : {}),
   });
 }

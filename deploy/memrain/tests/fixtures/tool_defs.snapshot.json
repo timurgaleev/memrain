@@ -333,6 +333,10 @@
           "type": "boolean",
           "description": "Deliberate unconditional overwrite; not with expected_version."
         },
+        "refuse_lowering": {
+          "type": "boolean",
+          "description": "Refuse with trust_lowering_refused, writing nothing, if this write would lower the page's trust tier."
+        },
         "request_id": {
           "type": "string",
           "description": "Optional retry id (1-128 chars), retained 7 days. Same id+args replays the first result (replayed:true) without writing; changed args refused."
@@ -368,6 +372,10 @@
         "wait_for_index": {
           "type": "boolean",
           "description": "Index before returning even when mirrors are queued, so the page is searchable on return. Slower."
+        },
+        "refuse_lowering": {
+          "type": "boolean",
+          "description": "Refuse with trust_lowering_refused, writing nothing, if this write would lower the page's trust tier."
         },
         "request_id": {
           "type": "string",
@@ -435,6 +443,10 @@
         "wait_for_index": {
           "type": "boolean",
           "description": "Index before returning even when mirrors are queued, so the change is searchable on return. Slower."
+        },
+        "refuse_lowering": {
+          "type": "boolean",
+          "description": "Refuse with trust_lowering_refused, writing nothing, if this write would lower the page's trust tier."
         },
         "request_id": {
           "type": "string",
@@ -1473,7 +1485,7 @@
   },
   {
     "name": "loops_update",
-    "description": "Change a loop from loops_list in your write source. done/dropped closes it. mute_* stops new loops for that sender/thread and closes its open reply-owed loops (closed); unmute_* re-judges those from stored replies: reopened, answered, stayed_muted, unverifiable. dry_run previews. Unknown or closed id: not_found.",
+    "description": "Change a loop from loops_list in your write source. done/dropped closes it. reopen puts back a loop the reply judge closed (closed_by not_reply_needed) and keeps the judge off it until a newer message. mute_* stops new loops for that sender/thread and closes its open reply-owed loops (closed); unmute_* re-judges those from stored replies: reopened, answered, stayed_muted, unverifiable. dry_run previews. Unknown or closed id: not_found.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1486,6 +1498,7 @@
           "enum": [
             "done",
             "dropped",
+            "reopen",
             "mute_sender",
             "mute_thread",
             "unmute_sender",
@@ -2039,16 +2052,18 @@
         "id": {
           "type": "integer",
           "minimum": 1,
-          "description": "Fact id to forget (entity_facts.id)."
+          "description": "Fact id to forget (entity_facts.id); id or fact_id is required."
+        },
+        "fact_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Alias of id: the fact_id other tools return."
         },
         "reason": {
           "type": "string",
           "description": "Optional audit note stored on the forgotten row."
         }
       },
-      "required": [
-        "id"
-      ],
       "additionalProperties": false
     },
     "annotations": {

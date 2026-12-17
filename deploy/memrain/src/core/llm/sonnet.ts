@@ -24,6 +24,7 @@ import {
   bedrockClientConfig,
   chatTimeoutMs,
   generationFields,
+  noteCacheRefused,
   reasoningTimeoutMs,
   responseText,
   withInflightCap,
@@ -164,6 +165,8 @@ export async function callSonnet(
         // rejects the cachePoint; one uncached retry is the same logical call.
         if (!(err instanceof ValidationException)) throw err;
         resp = await send(false);
+        // Counted only once the unmarked request is accepted: then the marker is what was refused.
+        noteCacheRefused(modelId, err);
       }
       const text = responseText(resp.output?.message?.content) ?? "";
       const u = resp.usage;

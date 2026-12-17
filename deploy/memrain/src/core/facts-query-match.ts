@@ -4,7 +4,7 @@ import { andSourceScope } from "./source-scope.ts";
 import { factSourceEligibleSql } from "./quarantine.ts";
 import { factRemoteEligibleSql } from "./fact-visibility.ts";
 import { RELAXED_STOPWORDS } from "./search/keyword.ts";
-import { applySlotEnds } from "./fact-slots.ts";
+import { applySlotEnds, knownAsOfLiveSql } from "./fact-slots.ts";
 import { slugCandidatesForPath } from "./search/page-slug.ts";
 
 export interface QueryFact {
@@ -23,9 +23,39 @@ const QUERY_FACTS_READ = 12;
 const EXTRA_STOPWORDS = new Set(["is", "it", "an", "as", "at", "be", "by", "in", "of", "on", "or", "to", "we",
   "\u0447\u0442\u043E", "\u043A\u0430\u043A", "\u043A\u043E\u0433\u0434\u0430", "\u0433\u0434\u0435", "\u043A\u0442\u043E", "\u044D\u0442\u043E", "\u0434\u043B\u044F", "\u0438\u043B\u0438", "\u0435\u0441\u0442\u044C", "\u043F\u0440\u043E", "\u043F\u0440\u0438", "\u0447\u0435\u043C", "\u0435\u0433\u043E", "\u043E\u043D\u0430", "\u043E\u043D\u0438", "\u043D\u0430\u043C", "\u043D\u0430\u0441", "\u043F\u043E", "\u043D\u0430", "\u0438\u0437", "\u043E\u0442", "\u0434\u043E"]);
 
+/**
+ * A query's date bounds as ISO instants (search/filters.ts resolveDateBoundary).
+ * `until` reads the ledger as it stood then: a fact written later, or dated
+ * after it, is left out, and one a later fact replaced still counts. `since`
+ * leaves out a fact whose date (valid_from, else when it was first written)
+ * is earlier.
+ */
+export interface QueryFactBounds {
+  since?: string;
+  until?: string;
+}
+
+/** The bound clauses over alias `f`, appending their values to `params`. */
+function factBoundsSql(f: string, bounds: QueryFactBounds, params: unknown[]): { live: string; window: string } {
+  let live = `${f}.forgotten_at IS NULL`;
+  let window = "";
+  if (bounds.until !== undefined) {
+    params.push(bounds.until);
+    const n = params.length;
+    live = knownAsOfLiveSql(n, f);
+    window += ` AND COALESCE(${f}.first_written_at, ${f}.written_at) <= $${n}::timestamptz
+      AND (${f}.valid_from IS NULL OR ${f}.valid_from <= $${n}::timestamptz)`;
+  }
+  if (bounds.since !== undefined) {
+    params.push(bounds.since);
+    window += ` AND COALESCE(${f}.valid_from::timestamptz, ${f}.first_written_at, ${f}.written_at) >= $${params.length}::timestamptz`;
+  }
+  return { live, window };
+}
+
 /** A small lexical ledger supplement, independent of chunk ranking and embeddings. */
 export async function matchQueryFacts(
-  engine: Engine, query: string, sourceIds?: string[], remote = false,
+  engine: Engine, query: string, sourceIds?: string[], remote = false, bounds: QueryFactBounds = {},
 ): Promise<QueryFact[]> {
   if (sourceIds?.length === 0) return [];
   const parsed = await engine.query<{ lexeme: string }>(
@@ -37,12 +67,13 @@ export async function matchQueryFacts(
   const minimum = Math.min(4, Math.ceil(words.length * 0.75));
   const params: unknown[] = [words, minimum];
   const scope = andSourceScope("f.source_id", sourceIds, params);
+  const bounded = factBoundsSql("f", bounds, params);
   const orQuery = words.map((_, i) => `plainto_tsquery('simple', ($1::text[])[${i + 1}])`).join(" || ");
   const key = "entity_slug, COALESCE(attributed_to, ''), memrain_fact_claim_key(fact)";
   const result = await engine.query<QueryFact & { source_id: string; slot_dimension: string | null; valid_until: string | null }>(
     `WITH eligible AS (
        SELECT f.*, to_tsvector('simple', f.fact) AS terms FROM entity_facts f
-        WHERE f.forgotten_at IS NULL AND f.dimension IS NULL
+        WHERE ${bounded.live} AND f.dimension IS NULL${bounded.window}
           AND ${factSourceEligibleSql("f")}${scope}
           ${remote ? `AND f.visibility = 'world' AND ${factRemoteEligibleSql("f")}` : ""}${andMemberLineage("fact", "f.id")}
      ), matching AS (
@@ -61,6 +92,7 @@ export async function matchQueryFacts(
   const current = await applySlotEnds(engine, {
     ...(sourceIds !== undefined ? { sourceIds } : {}),
     ...(remote ? { visibility: ["world"], excludeDiary: true } : {}),
+    ...(bounds.until !== undefined ? { knownAsOf: bounds.until } : {}),
   }, result.rows.map(r => ({ ...r, id: Number(r.fact_id) })), { activeOnly: true });
   return current.rows.slice(0, QUERY_FACTS).map(({ id, source_id: _s, slot_dimension: _d, valid_until: _v, slot_end: _e, ...r }) => ({ ...r, fact_id: id }));
 }
@@ -87,6 +119,7 @@ export async function supersededClaims(
   sourceIds?: string[],
   remote = false,
   now: Date = new Date(),
+  knownAsOf?: string,
 ): Promise<Map<number, number>> {
   const marks = new Map<number, number>();
   const today = now.toISOString().slice(0, 10);
@@ -100,6 +133,18 @@ export async function supersededClaims(
   if (slugs.length === 0) return marks;
   const params: unknown[] = [shownFactIds.map(Number), slugs];
   const scope = andSourceScope("o.source_id", sourceIds, params);
+  // Read as of `knownAsOf` (a query's until): only facts known then, live then.
+  let live = (alias: string) => `${alias}.forgotten_at IS NULL`;
+  let known = "";
+  let retiredBy = "";
+  if (knownAsOf !== undefined) {
+    params.push(knownAsOf);
+    const n = params.length;
+    live = (alias) => knownAsOfLiveSql(n, alias);
+    known = ` AND COALESCE(o.first_written_at, o.written_at) <= $${n}::timestamptz`;
+    // A replacement counts only once it had happened.
+    retiredBy = ` AND o.forgotten_at <= $${n}::timestamptz`;
+  }
   const readable = (alias: string) =>
     `${alias}.dimension IS NULL AND ${factSourceEligibleSql(alias)}` +
     (remote ? ` AND ${alias}.visibility = 'world' AND ${factRemoteEligibleSql(alias)}` : "") +
@@ -110,7 +155,7 @@ export async function supersededClaims(
   }>(
     `WITH shown AS (
        SELECT n.id, n.source_id, n.entity_slug FROM entity_facts n
-        WHERE n.id = ANY($1::bigint[]) AND n.forgotten_at IS NULL AND ${readable("n")}
+        WHERE n.id = ANY($1::bigint[]) AND ${live("n")} AND ${readable("n")}
      )
      SELECT o.id, COALESCE(o.source_id, 'default') AS source_id, o.entity_slug, COALESCE(o.source_markdown_slug, o.source_slug) AS page_slug,
             o.superseded_by, o.slot_dimension, o.valid_until::text AS valid_until
@@ -118,9 +163,9 @@ export async function supersededClaims(
        JOIN shown s ON COALESCE(s.source_id, 'default') = COALESCE(o.source_id, 'default') AND s.entity_slug = o.entity_slug
       WHERE COALESCE(o.source_markdown_slug, o.source_slug) = ANY($2::text[])
         AND o.id <> ALL($1::bigint[])
-        AND (o.superseded_by = s.id OR (o.forgotten_at IS NULL AND o.slot_dimension IS NOT NULL))
+        AND ((o.superseded_by = s.id${retiredBy}) OR (${live("o")} AND o.slot_dimension IS NOT NULL))
         AND (o.forgotten_at IS NULL OR o.forgotten_cause = 'supersede')
-        AND ${readable("o")}${scope}
+        AND ${readable("o")}${scope}${known}
       ORDER BY o.id`,
     params,
   )).rows.map((r) => ({ ...r, id: Number(r.id), superseded_by: r.superseded_by === null ? null : Number(r.superseded_by) }));
@@ -134,6 +179,7 @@ export async function supersededClaims(
     const ended = await applySlotEnds(engine, {
       ...(sourceIds !== undefined ? { sourceIds } : {}),
       ...(remote ? { visibility: ["world"], excludeDiary: true } : {}),
+      ...(knownAsOf !== undefined ? { knownAsOf } : {}),
     }, slotRows, { activeOnly: false });
     for (const r of ended.rows) {
       if (r.slot_end && shown.has(r.slot_end.by) && r.slot_end.at.getTime() <= now.getTime()) replacedBy.set(r.id, r.slot_end.by);

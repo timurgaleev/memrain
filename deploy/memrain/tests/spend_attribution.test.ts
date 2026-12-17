@@ -5,7 +5,7 @@
  * search sites bypassed accounting entirely and BudgetTracker's cost went to an
  * audit file that is off unless MEMRAIN_AUDIT_DIR is set.
  */
-import { afterEach, beforeEach, describe, expect, it, mock } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -29,6 +29,7 @@ import { draftSkill } from "../src/core/skillify.ts";
 import { proposeForSkill } from "../src/core/friction-propose.ts";
 import { callHaiku } from "../src/core/llm/haiku.ts";
 import { callSonnet } from "../src/core/llm/sonnet.ts";
+import { cacheRefusalCount } from "../src/core/llm/gateway.ts";
 import { CONTEXTUAL_LLM_LABEL, generateChunkContext } from "../src/core/search/contextual-llm.ts";
 
 /** A tiny worst case: holds a fraction of a cent against a capped client. */
@@ -452,12 +453,14 @@ describe("every invoke site carries a label", () => {
         };
       }),
     } as unknown as BedrockRuntimeClient;
+    const refusedBefore = cacheRefusalCount(HAIKU);
     const res = await callHaiku(
       { system: "s", user: "u", maxTokens: 10, cachePrefix: "doc" },
       { client, modelId: HAIKU },
     );
     expect(res.text).toBe("ok");
     expect(attempt).toBe(2);
+    expect(cacheRefusalCount(HAIKU)).toBe(refusedBefore + 1);
     const rows = await ledger();
     expect(rows).toHaveLength(1);
     expect(rows[0]!.spend_cents).toBeCloseTo(0.2, 6);
@@ -514,5 +517,41 @@ describe("every invoke site carries a label", () => {
     const rows = await ledger();
     expect(rows).toHaveLength(1);
     expect(rows[0]!.spend_cents).toBeCloseTo(0.6, 6);
+  });
+
+  it("a refused cachePoint is counted and warned once per model, never silent", async () => {
+    // Value: protects=the uncached retry stays visible; fails_when=the fallback
+    // swallows the ValidationException without a log; why_new=the tests above
+    // pin the retry and the booking, not that anyone can see it fired; seam=none
+    const model = "eu.anthropic.claude-sonnet-refuses-cache";
+    let attempt = 0;
+    const client = {
+      send: mock(async () => {
+        if (++attempt % 2 === 1) throw new ValidationException({ message: "cachePoint not supported", $metadata: {} });
+        return { output: { message: { content: [{ text: "ok" }] } }, usage: { inputTokens: 10, outputTokens: 2 } };
+      }),
+    } as unknown as BedrockRuntimeClient;
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await callSonnet({ system: "s", user: "u", maxTokens: 10 }, { client, modelId: model });
+      await callSonnet({ system: "s", user: "u", maxTokens: 10 }, { client, modelId: model });
+      const refusals = warn.mock.calls.filter((c) => String(c[0]).includes(model));
+      expect(refusals).toHaveLength(1);
+      expect(String(refusals[0]![0])).toContain("cachePoint not supported");
+      expect(cacheRefusalCount(model)).toBe(2);
+      // A request invalid with or without the marker is not a cache refusal.
+      const broken = "eu.anthropic.claude-sonnet-invalid-request";
+      const alwaysInvalid = {
+        send: mock(async () => {
+          throw new ValidationException({ message: "maxTokens too large", $metadata: {} });
+        }),
+      } as unknown as BedrockRuntimeClient;
+      await expect(
+        callSonnet({ system: "s", user: "u", maxTokens: 10 }, { client: alwaysInvalid, modelId: broken, maxAttempts: 1 }),
+      ).rejects.toThrow("maxTokens too large");
+      expect(cacheRefusalCount(broken)).toBe(0);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

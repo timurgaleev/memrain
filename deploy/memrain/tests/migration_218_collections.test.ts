@@ -42,9 +42,12 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const db = await open();
     const e = db.storage.engine();
     try {
-      expect(Math.max(...discoverMigrations().map((m) => m.id))).toBe(224);
+      expect(Math.max(...discoverMigrations().map((m) => m.id))).toBe(227);
       // 219 (the connect placement columns), 220 (no-op updates skip the bump) and 221 (the legacy lists dropped; it
       // switched this empty brain) sit on top; 218 reverts once they are gone.
+      await revertMigration(e, 227);
+      await revertMigration(e, 226);
+      await revertMigration(e, 225);
       await revertMigration(e, 224);
       await revertMigration(e, 223);
       await revertMigration(e, 222);
@@ -76,7 +79,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       // Sources still register without the column.
       await registerSource(e, { id: "after-down", kind: "other", pathPrefix: "/after-down" });
 
-      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual([218, 219, 220, 221, 222, 223, 224]);
+      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual([218, 219, 220, 221, 222, 223, 224, 225, 226, 227]);
       expect((await runMigrations(e)).applied).toEqual([]);
       expect(await revision(e)).toBe(1);
     } finally { await db.close(); }
@@ -160,6 +163,9 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const e = db.storage.engine();
     try {
       // The triggers as 218 left them, on a brain still in legacy mode (221 switches an empty brain).
+      await revertMigration(e, 227);
+      await revertMigration(e, 226);
+      await revertMigration(e, 225);
       await revertMigration(e, 224);
       await revertMigration(e, 223);
       await revertMigration(e, 222);
@@ -236,6 +242,9 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const e = db.storage.engine();
     try {
       // The triggers as 218 left them, on a brain still in legacy mode (221 switches an empty brain).
+      await revertMigration(e, 227);
+      await revertMigration(e, 226);
+      await revertMigration(e, 225);
       await revertMigration(e, 224);
       await revertMigration(e, 223);
       await revertMigration(e, 222);

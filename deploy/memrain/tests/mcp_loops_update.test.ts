@@ -127,6 +127,38 @@ describe("MCP loops_update", () => {
 
   // Value: protects=an orphaned OAuth client cannot write every source's loops; fails_when=the default
   // effectiveWriteSourceIdForIngress call (undefined = unscoped) is used with the fail-closed flag off.
+  it("reopen puts back only a loop the reply judge closed, in the write source, and keeps the judge off it; dry_run writes nothing", async () => {
+    // Value: protects=the owner can undo a wrong reply-judge verdict without reaching other closes or sources;
+    // fails_when=reopen touches an owner-closed loop or another source, or leaves the loop eligible for the judge again.
+    const e = storage.engine();
+    const judgeClose = (id: number) => e.query(
+      `UPDATE open_loops SET status = 'dropped', closed_at = NOW(), closed_by = 'not_reply_needed',
+              reply_check = 'not_needed', reply_check_key = 'v1:old', reply_check_reason = 'automated notice' WHERE id = $1`, [id]);
+    await judgeClose(ids["a1"]!);
+    await judgeClose(ids["b1"]!);
+    await e.query(`UPDATE open_loops SET status = 'dropped', closed_at = NOW(), closed_by = 'owner' WHERE id = $1`, [ids["a2"]!]);
+
+    const preview = await call({ id: ids["a1"], action: "reopen", dry_run: true }, writer("mail-a"));
+    expect(preview.body).toMatchObject({ ok: true, dry_run: true, loop: { status: "dropped", closed_by: "not_reply_needed", reply_check: "not_needed" } });
+    expect(preview.body.loop.reply_check_reason).toContain("automated notice");
+    expect(preview.body.loop.reply_check_reason).not.toBe("automated notice");
+    expect(await rowOf(ids["a1"]!)).toEqual({ status: "dropped", closed_by: "not_reply_needed" });
+
+    const done = await call({ id: ids["a1"], action: "reopen" }, writer("mail-a"));
+    expect(done.body).toMatchObject({ ok: true, loop: { status: "open", closed_by: null, reply_check: "needed" } });
+    const row = (await e.query<Record<string, unknown>>(
+      `SELECT reply_check_key, to_char(last_activity_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS act FROM open_loops WHERE id = $1`, [ids["a1"]!])).rows[0]!;
+    expect(row["reply_check_key"]).toBe(`v1:${row["act"]}`);
+
+    for (const [id, who] of [[ids["a1"], writer("mail-a")], [ids["a2"], writer("mail-a")], [ids["b1"], writer("mail-a", ["mail-a", "mail-b"])]] as const) {
+      const r = await call({ id, action: "reopen" }, who);
+      expect(r.r.isError).toBe(true);
+      expect(r.body.error).toBe("not_found");
+    }
+    expect(await rowOf(ids["a2"]!)).toEqual({ status: "dropped", closed_by: "owner" });
+    expect(await rowOf(ids["b1"]!)).toEqual({ status: "dropped", closed_by: "not_reply_needed" });
+  });
+
   it("refuses an authenticated caller with no write source, with the global fail-closed flag off", async () => {
     const orphan: AuthInfo = { token: "t", clientId: "c", scopes: ["read", "write"], isPublic: false };
     for (const action of ["done", "mute_sender", "unmute_thread"]) {

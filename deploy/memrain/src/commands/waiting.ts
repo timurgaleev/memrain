@@ -18,7 +18,7 @@
 import { loadConfig } from "../core/config.ts";
 import { Storage } from "../core/storage.ts";
 import {
-  closeLoop, isLoopType, listLoops, LOOPS_MAX_SYNC_AGE_HOURS as WAITING_MAX_SYNC_AGE_HOURS, muteLoop, syncFreshness, sweepLoops, type OpenLoopRow,
+  closeLoop, isLoopType, listLoops, reopenJudgedLoop, LOOPS_MAX_SYNC_AGE_HOURS as WAITING_MAX_SYNC_AGE_HOURS, muteLoop, syncFreshness, sweepLoops, type OpenLoopRow,
 } from "../core/loops/store.ts";
 import { withStorage } from "./with-storage.ts";
 
@@ -41,7 +41,7 @@ export interface WaitingCmdOptions {
   now?: () => Date;
 }
 
-const USAGE = "usage: memrain waiting [--source ID] [--type T] [--limit N] [--stale] | sweep | done|drop <id> [--dry-run] | mute|unmute sender|thread <id> [--dry-run]";
+const USAGE = "usage: memrain waiting [--source ID] [--type T] [--limit N] [--stale] | sweep | done|drop|reopen <id> [--dry-run] | mute|unmute sender|thread <id> [--dry-run]";
 
 function fail(msg: string, json: boolean | undefined): number {
   if (json) console.log(JSON.stringify({ ok: false, error: msg }, null, 2));
@@ -66,15 +66,15 @@ function parseId(raw: string | undefined): number | null {
 
 export async function runWaiting(opts: WaitingCmdOptions): Promise<number> {
   const sub = opts.sub;
-  if (sub !== undefined && !["sweep", "done", "drop", "mute", "unmute"].includes(sub)) return fail(USAGE, opts.json);
+  if (sub !== undefined && !["sweep", "done", "drop", "reopen", "mute", "unmute"].includes(sub)) return fail(USAGE, opts.json);
   if (opts.type !== undefined && !isLoopType(opts.type)) return fail(`unknown --type '${opts.type}'`, opts.json);
   if ((sub === "mute" || sub === "unmute") && opts.target !== "sender" && opts.target !== "thread") {
     return fail(`${sub}: say what to ${sub}: sender or thread`, opts.json);
   }
   // A preview flag a subcommand would ignore must refuse, never run the write.
-  if (opts.dryRun && (sub === undefined || sub === "sweep")) return fail(`--dry-run applies to done, drop, mute and unmute`, opts.json);
+  if (opts.dryRun && (sub === undefined || sub === "sweep")) return fail(`--dry-run applies to done, drop, reopen, mute and unmute`, opts.json);
   const id = parseId(opts.id);
-  if ((sub === "done" || sub === "drop" || sub === "mute" || sub === "unmute") && id === null) {
+  if ((sub === "done" || sub === "drop" || sub === "reopen" || sub === "mute" || sub === "unmute") && id === null) {
     return fail(`${sub}: a loop id is required (see \`memrain waiting\`)`, opts.json);
   }
   const now = opts.now ?? (() => new Date());
@@ -99,6 +99,13 @@ export async function runWaiting(opts: WaitingCmdOptions): Promise<number> {
       if (!closed) return fail(`no open loop ${id}${opts.sourceId ? ` in ${opts.sourceId}` : ""}`, opts.json);
       if (opts.json) console.log(JSON.stringify({ ok: true, ...(opts.dryRun ? { dry_run: true } : {}), loop: closed }, null, 2));
       else console.log(`${opts.dryRun ? "would close as " : ""}${sub === "done" ? "done" : "dropped"}: #${id}`);
+      return 0;
+    }
+    if (sub === "reopen") {
+      const reopened = await reopenJudgedLoop(engine, scope, id!, { dryRun: opts.dryRun === true });
+      if (!reopened) return fail(`no loop ${id} closed by the reply judge${opts.sourceId ? ` in ${opts.sourceId}` : ""}`, opts.json);
+      if (opts.json) console.log(JSON.stringify({ ok: true, ...(opts.dryRun ? { dry_run: true } : {}), loop: reopened }, null, 2));
+      else console.log(`${opts.dryRun ? "would reopen" : "reopened"}: #${id}`);
       return 0;
     }
     if (sub === "mute" || sub === "unmute") {

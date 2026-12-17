@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
 import { addFact, entityRecall } from "../src/core/facts.ts";
 import { embedFactsPhase } from "../src/core/cycle/embed-facts.ts";
+import { forgetFact } from "../src/core/facts-recall.ts";
 
 let tmp: string;
 let storage: Storage;
@@ -87,6 +88,37 @@ describe("embedFactsPhase", () => {
     expect(res.errors).toHaveLength(1);
     expect(res.errors[0]!.message).toContain("bedrock down");
     expect(await embeddingCount("people/alice")).toBe(0); // left NULL to retry
+  });
+
+  // Value: protects=a forgotten or withdrawn claim never reaches the embedding provider;
+  // fails_when=the backfill select drops its forgotten_at filter; why_new=no test forgot a fact before the phase ran; seam=none
+  it("never sends a forgotten or withdrawn fact to the embedder", async () => {
+    const forgotten = await addFact(storage, { entity_slug: "people/alice", fact: "alpha secret" });
+    await forgetFact(storage, forgotten.id!);
+    // The same claim re-asserted after the forget lands withdrawn (mig112 trigger).
+    await addFact(storage, { entity_slug: "people/alice", fact: "alpha secret" });
+    await addFact(storage, { entity_slug: "people/alice", fact: "beta public" });
+    const sent: string[] = [];
+    const res = await embedFactsPhase(storage.engine(), {
+      embed: (t) => { sent.push(t); return stubEmbed(t); },
+    });
+    expect(sent).toEqual(["beta public"]);
+    expect(res.scanned).toBe(1);
+  });
+
+  it("skips a fact forgotten while the phase is embedding earlier rows", async () => {
+    const first = await addFact(storage, { entity_slug: "people/alice", fact: "alpha later forgotten" });
+    await addFact(storage, { entity_slug: "people/alice", fact: "beta embedded first" });
+    const sent: string[] = [];
+    await embedFactsPhase(storage.engine(), {
+      embed: async (t) => {
+        if (sent.length === 0) await forgetFact(storage, first.id!);
+        sent.push(t);
+        return stubEmbed(t);
+      },
+    });
+    expect(sent).toEqual(["beta embedded first"]);
+    expect(await embeddingCount("people/alice")).toBe(1);
   });
 });
 

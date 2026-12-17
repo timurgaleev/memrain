@@ -203,7 +203,10 @@ export function servicesForScopes(scopes: readonly string[]): string[] | null {
   return SLACK_PRIVATE_SCOPES.every(s => scopes.includes(s)) ? [SLACK_SERVICE, SLACK_PRIVATE_SERVICE] : [SLACK_SERVICE];
 }
 
-async function revokeToken(fetch: FetchFn, token: string): Promise<boolean> {
+/** auth.revoke's answers for a token that no longer works: nothing is left to end. */
+const DEAD_TOKEN_ERRORS = new Set(["invalid_auth", "token_revoked", "token_expired", "account_inactive", "not_authed"]);
+
+async function revokeToken(fetch: FetchFn, token: string): Promise<boolean | "invalid"> {
   try {
     const res = await fetch(`${SLACK_API_ORIGIN}/api/auth.revoke`, {
       method: "POST",
@@ -213,8 +216,9 @@ async function revokeToken(fetch: FetchFn, token: string): Promise<boolean> {
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
     if (res.status !== 200) return false;
-    const body = JSON.parse((await readTextCapped(res, MAX_BODY)) ?? "") as { ok?: unknown };
-    return body.ok === true;
+    const body = JSON.parse((await readTextCapped(res, MAX_BODY)) ?? "") as { ok?: unknown; error?: unknown };
+    if (body.ok === true) return true;
+    return typeof body.error === "string" && DEAD_TOKEN_ERRORS.has(body.error) ? "invalid" : false;
   } catch {
     return false;
   }

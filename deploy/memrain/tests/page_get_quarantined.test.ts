@@ -108,3 +108,23 @@ describe("page_get on a quarantined page", () => {
     expect(r.notice).toBeUndefined();
   });
 });
+
+// Value: protects=timeline rows of a quarantined page are withheld from a non-operator like its body;
+// fails_when=entity_timeline / entity_recall stop checking the page's quarantine; why_new=only page_get was covered; seam=none
+describe("timeline rows of a quarantined page", () => {
+  beforeAll(async () => {
+    await call("add_timeline_event", { slug: "notes/junk", occurred_at: "2026-01-02", event: "junk page event" }, reader);
+    await call("add_timeline_event", { slug: "notes/clean", occurred_at: "2026-01-02", event: "clean page event" }, reader);
+  });
+
+  it("a tenant gets no timeline rows for the quarantined page", async () => {
+    expect((await call("entity_timeline", { slug: "notes/junk" }, reader)).timeline).toEqual([]);
+    expect((await call("entity_recall", { slug: "notes/junk" }, reader)).timeline).toEqual([]);
+  });
+
+  it("a clean page keeps its rows, and the operator still sees the held page's rows", async () => {
+    expect((await call("entity_timeline", { slug: "notes/clean" }, reader)).timeline).toHaveLength(1);
+    expect((await call("entity_timeline", { slug: "notes/junk" })).timeline).toHaveLength(1);
+    expect((await call("entity_recall", { slug: "notes/junk" })).timeline).toHaveLength(1);
+  });
+});

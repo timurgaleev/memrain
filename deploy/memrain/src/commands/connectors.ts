@@ -53,6 +53,7 @@ import { withStorage } from "./with-storage.ts";
 import { runRotateKek } from "./connectors-vault.ts";
 import { runGmailWiden } from "./connectors-gmail-widen.ts";
 import { runConnectorFacts } from "./connectors-facts.ts";
+import { runRevocationsCmd } from "./connectors-revocations.ts";
 
 export interface ConnectorsCmdOptions {
   /** `github`, `status`, `redact-meetings` or `rotate-kek`. */
@@ -327,6 +328,13 @@ async function runRedactMeetings(opts: ConnectorsCmdOptions): Promise<number> {
 }
 
 export async function runConnectors(opts: ConnectorsCmdOptions): Promise<number> {
+  if (opts.sub === "revocations") {
+    return runRevocationsCmd({
+      ...(opts.action !== undefined ? { action: opts.action } : {}), ...(opts.target !== undefined ? { target: opts.target } : {}),
+      ...(opts.json ? { json: true } : {}), ...(opts.configPath ? { configPath: opts.configPath } : {}),
+      ...(opts.storage ? { storage: opts.storage } : {}), ...(opts.fetch ? { fetch: opts.fetch } : {}),
+    });
+  }
   if (opts.sub === "gmail-widen") {
     if (opts.yes || (opts.dryRun && opts.apply)) {
       console.error("memrain connectors gmail-widen: choose --apply or --dry-run (a run without --apply is the dry run); --apply takes --plan-hash, not --yes");
@@ -369,6 +377,6 @@ export async function runConnectors(opts: ConnectorsCmdOptions): Promise<number>
   if (opts.sub === "github") return runGithubSync(opts);
   if (opts.sub === "redact-meetings") return runRedactMeetings(opts);
   if (opts.sub === "rotate-kek") return runRotateKek(opts);
-  console.error("memrain connectors: subcommand required (github sync <owner/repo> | status | redact-meetings | rotate-kek | gmail-widen <account-id> | facts <account-id>)");
+  console.error("memrain connectors: subcommand required (github sync <owner/repo> | status | redact-meetings | rotate-kek | gmail-widen <account-id> | facts <account-id> | revocations)");
   return 1;
 }

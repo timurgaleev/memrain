@@ -97,6 +97,21 @@ describe("fact id round trip through dispatch", () => {
     expect(envelope(again).error).toBe("not_found");
   });
 
+  // Value: protects=forget_fact takes the fact_id name other tools return; fails_when=the alias is dropped
+  // from the contract or the handler; why_new=only `id` was ever passed; seam=none
+  it("forget_fact accepts fact_id as an alias of id, and refuses a conflict or neither", async () => {
+    const added = envelope(await call("add_fact", { entity_slug: "people/rt", fact: "alias probe" }));
+    const conflict = await call("forget_fact", { id: added.id, fact_id: added.id + 1 });
+    expect(conflict.isError).toBe(true);
+    expect(envelope(conflict).error).toBe("invalid_params");
+    const neither = await call("forget_fact", { reason: "no id" });
+    expect(neither.isError).toBe(true);
+    expect(envelope(neither).error).toBe("invalid_params");
+    const res = envelope(await call("forget_fact", { fact_id: String(added.id) }));
+    expect(res.found).toBe(true);
+    expect(res.forgotten).toBe(true);
+  });
+
   it("refuses a malformed string id as invalid_params", async () => {
     for (const bad of ["12x", "0", "1".repeat(17)]) {
       const res = await call("forget_fact", { id: bad });

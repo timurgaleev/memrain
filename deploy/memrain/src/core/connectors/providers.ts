@@ -190,8 +190,12 @@ export interface ConnectorProvider {
    * null when the response holds none.
    */
   userGrant?: (tokenResponse: Record<string, unknown>) => Record<string, unknown> | null;
-  /** Provider-specific revocation; the default posts RFC 7009 to `revokeUrl`. */
-  revoke?: (ctx: RevokeContext) => Promise<boolean>;
+  /**
+   * Provider-specific revocation; the default posts RFC 7009 to `revokeUrl`.
+   * True once revoked; `"invalid"` when the provider says the token is
+   * already dead (revoked or expired), so there is nothing left to end.
+   */
+  revoke?: (ctx: RevokeContext) => Promise<boolean | "invalid">;
   /**
    * The token a revocation takes. By default the refresh token when there is
    * one (revoking it ends the whole grant), else the access token. Slack's

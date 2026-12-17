@@ -137,16 +137,17 @@ describe("addFact valid_from", () => {
       // Late-evening UTC: a local-timezone conversion would land on the 16th.
       valid_from: "2024-03-15T23:30:00Z",
     });
-    await addFact(storage, {
+    // A date the parser could only guess at is refused, not stored as NULL.
+    await expect(addFact(storage, {
       entity_slug: "people/alice",
       fact: "garbage date",
       valid_from: "not a date",
-    });
+    })).rejects.toMatchObject({ code: "invalid_params" });
     const rows = await listFacts(storage, "people/alice", { limit: 10 });
     const byFact = new Map(rows.map((r) => [r.fact, r.valid_from]));
     expect(byFact.get("plain date")).toBe("2024-03-15");
     expect(byFact.get("iso timestamp")).toBe("2024-03-15");
-    expect(byFact.get("garbage date")).toBeNull();
+    expect(byFact.has("garbage date")).toBe(false);
   });
 });
 

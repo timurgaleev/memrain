@@ -53,6 +53,9 @@ export async function embedFactsPhase(
         -- dimensional ontology rows (mig097) have their own read path; never
         -- embed them into the free-text fact flow.
         AND dimension IS NULL
+        -- a forgotten or withdrawn claim (mig112 stamps forgotten_at) must never
+        -- reach the embedding provider again.
+        AND forgotten_at IS NULL
       ORDER BY written_at DESC
       LIMIT $1`,
     [maxPerCycle],
@@ -67,10 +70,18 @@ export async function embedFactsPhase(
   for (const row of rows.rows) {
     phaseCheckpoint();
     try {
+      // Re-read just before the send: earlier rows' embed calls take seconds,
+      // and a forget committed meanwhile must not reach the provider. Holding a
+      // row lock across the network call is the only way to close it fully.
+      // scope: upstream the id comes from the operator-only backfill select above
+      const live = await engine.query(
+        `SELECT 1 FROM entity_facts WHERE id = $1 AND forgotten_at IS NULL`, [row.id],
+      );
+      if (live.rows.length === 0) continue;
       const vec = await embed(row.fact);
       await phaseFenceCheck();
       await engine.query(
-        `UPDATE entity_facts SET embedding = $1::vector WHERE id = $2`,
+        `UPDATE entity_facts SET embedding = $1::vector WHERE id = $2 AND forgotten_at IS NULL`,
         [JSON.stringify(vec), row.id],
       );
       result.embedded += 1;

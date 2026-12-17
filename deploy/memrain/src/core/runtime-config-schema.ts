@@ -2,6 +2,7 @@ import { nearest } from "./did-you-mean.ts";
 import { canonicalKey, isRuntimeConfigKey, listRuntimeConfig } from "./runtime-config.ts";
 import type { Engine } from "./engine/interface.ts";
 import type { CheckVerdict } from "./doctor-categories.ts";
+import { parsePrivateSenders, PRIVATE_SENDERS_ENV } from "./connectors/mail-tiers.ts";
 
 export type ConfigValueType = "flag" | "int" | "string";
 
@@ -74,6 +75,7 @@ export const CONFIG_KEY_TYPES: Readonly<Record<string, ConfigValueType>> = {
   MEMRAIN_CONNECTOR_MASS_DELETE_MIN: "int",
   MEMRAIN_CONNECTOR_MASS_DELETE_PCT: "string",
   MEMRAIN_CONNECTOR_MAX_ITEMS_PER_RUN: "int",
+  MEMRAIN_CONNECTOR_PRIVATE_SENDERS: "string",
   MEMRAIN_CONNECTOR_REQUEST_TIMEOUT_MS: "int",
   MEMRAIN_CONNECTOR_RETENTION_DAYS_CALENDAR: "string",
   MEMRAIN_CONNECTOR_RETENTION_DAYS_CHAT: "string",
@@ -204,6 +206,7 @@ export const CONFIG_KEY_TYPES: Readonly<Record<string, ConfigValueType>> = {
   MEMRAIN_LLM_UTILITY_TIMEOUT_MS: "int",
   MEMRAIN_LOCK_STEAL_GRACE_SECONDS: "int",
   MEMRAIN_LOG_REQUESTS: "flag",
+  MEMRAIN_LOOPS_REPLY_JUDGE: "flag",
   MEMRAIN_MAINTENANCE: "flag",
   MEMRAIN_MAXPOOL: "flag",
   MEMRAIN_MAX_BODY_BYTES: "int",
@@ -394,6 +397,10 @@ export function validateConfigValue(key: string, value: string, force = false): 
       return { ok: false, error: `${canon} requires a safe integer` };
     }
     return { ok: true, value: String(n) };
+  }
+  if (canon === PRIVATE_SENDERS_ENV) {
+    const { invalid } = parsePrivateSenders(value);
+    if (invalid.length > 0) return { ok: false, error: `${canon} takes addresses and @domain entries; not one: ${invalid.slice(0, 3).join(", ")}` };
   }
   return { ok: true, value };
 }

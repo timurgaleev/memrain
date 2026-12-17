@@ -36,6 +36,7 @@ import { renewalApp, resolveClient } from "./oauth-connect.ts";
 import { builtinProviders, oauthEndpoints, type ConnectorProvider, type ProviderRegistry } from "./providers.ts";
 import { softDeleteUpstreamPage, sweepRetention } from "./retention.ts";
 import { openNotice, resolveNotice } from "./sync-store.ts";
+import { queueRenewedUnderOldApp } from "./revocations.ts";
 import type { SyncAccount, SyncDeps } from "./sync-engine.ts";
 import { registerConnectorSync, type ConnectorSyncRuntime } from "./sync-job.ts";
 import { createTokenProvider, tokenEndpointRefresh, type CredentialStore, type RefreshFn } from "./token-provider.ts";
@@ -119,7 +120,15 @@ export function vaultCredentialStore(engine: Engine, kek: Kek, issuedBy?: string
       }, { expiresAt: credential.expiresAt, ...(issuedBy === undefined ? {} : { issuedBy }) });
       // Not a reconnect case: the owner or operator stopped the account while
       // the token was being renewed, and the run ends without storing it.
-      if (!stored) throw new Error("the account was disconnected or paused while its token was renewed; the new token was not stored");
+      if (!stored) {
+        const tokens = { access_token: credential.accessToken, ...(credential.refreshToken ? { refresh_token: credential.refreshToken } : {}) };
+        // A reconnect through another app pinned the account meanwhile: the old app's grant is being ended, and so is
+        // what this renewal added to it.
+        if (issuedBy !== undefined && await queueRenewedUnderOldApp(engine, kek, accountId, tokens, issuedBy)) {
+          throw new Error("the account was reconnected through another OAuth app while its token was renewed; the renewed token was queued to be revoked");
+        }
+        throw new Error("the account was disconnected or paused while its token was renewed; the new token was not stored");
+      }
     },
   };
 }

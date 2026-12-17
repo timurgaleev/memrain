@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { deleteSource, registerSource, sourceReferences } from "../src/core/sources.ts";
-import { kekFromBytes, oauthStateAad, seal, VaultError } from "../src/core/connectors/vault.ts";
+import { credentialAad, kekFromBytes, oauthStateAad, seal, unseal, VaultError } from "../src/core/connectors/vault.ts";
 import {
   createAccount,
   credentialMeta,
@@ -169,14 +169,23 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
          VALUES ($1, 'test', 'inbox', 'admin:operator', 's', $2, $3, $4, ARRAY['read'], 'https://x.test/cb', NOW() + interval '5 minutes')`,
         [stateHash, sealedVerifier.kek_id, sealedVerifier.nonce, sealedVerifier.ciphertext]);
 
+      // A token a reconnect queued to be revoked is sealed under the same key, and re-sealed with the rest.
+      const queued = seal(kek, JSON.stringify(TOKENS), credentialAad(acct.id, "test", kek.id));
+      await e.query(
+        `INSERT INTO connector_revocations (account_id, provider, decision, reason, state, kek_id, nonce, ciphertext)
+         VALUES ($1, 'test', 'revoke', 'app_switched', 'pending', $2, $3, $4)`,
+        [acct.id, queued.kek_id, queued.nonce, queued.ciphertext]);
+
       const result = await rotateKek(e, kek, next);
-      expect(result).toEqual({ credentials: 1, oauthClients: 1, oauthStates: 1, secretOriginals: 0, notificationChannels: 0, telegramBot: 0 });
+      expect(result).toEqual({ credentials: 1, revocations: 1, oauthClients: 1, oauthStates: 1, secretOriginals: 0, notificationChannels: 0, telegramBot: 0 });
+      const resealed = (await e.query<{ kek_id: string; nonce: string; ciphertext: string }>(`SELECT kek_id, nonce, ciphertext FROM connector_revocations`)).rows[0]!;
+      expect(JSON.parse(unseal(next, resealed, credentialAad(acct.id, "test", resealed.kek_id)))).toEqual(TOKENS);
       expect(await vaultCode(readCredential(e, kek, acct.id))).toBe("vault_wrong_key");
       expect((await readCredential(e, next, acct.id))?.tokens).toEqual(TOKENS);
       expect(await getOAuthClient(e, next, "test")).toEqual({ clientId: "client-123", clientSecret: "byo-secret", tenant: "organizations" });
       const states = await e.query<{ kek_id: string }>(`SELECT kek_id FROM connector_oauth_states`);
       expect(states.rows.map((r) => r.kek_id)).toEqual([next.id]);
-      expect(await rotateKek(e, kek, next)).toEqual({ credentials: 0, oauthClients: 0, oauthStates: 0, secretOriginals: 0, notificationChannels: 0, telegramBot: 0 });
+      expect(await rotateKek(e, kek, next)).toEqual({ credentials: 0, revocations: 0, oauthClients: 0, oauthStates: 0, secretOriginals: 0, notificationChannels: 0, telegramBot: 0 });
     } finally { await db.close(); }
   });
 
@@ -191,7 +200,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         sourceId: "inbox", provider: "test", services: ["mail"], principalRef: "admin:operator", accountLabel: "late@example.test",
       });
       await storeCredential(e, kek, late, TOKENS, { scopes: ["read"], expiresAt: null });
-      expect(await rotateKek(e, [kek, next], next)).toEqual({ credentials: 1, oauthClients: 0, oauthStates: 0, secretOriginals: 0, notificationChannels: 0, telegramBot: 0 });
+      expect(await rotateKek(e, [kek, next], next)).toEqual({ credentials: 1, revocations: 0, oauthClients: 0, oauthStates: 0, secretOriginals: 0, notificationChannels: 0, telegramBot: 0 });
       expect((await readCredential(e, next, late.id))?.tokens).toEqual(TOKENS);
       expect((await readCredential(e, next, first.id))?.tokens).toEqual(TOKENS);
     } finally { await db.close(); }

@@ -42,8 +42,9 @@ import { longDaemonKinds } from "../core/daemons/registry.ts";
 import { envSwitches } from "../core/daemons/controls.ts";
 import { daemonSchedulerHealth, startDaemonScheduler, stopDaemonScheduler } from "../core/daemons/scheduler.ts";
 import { registerConnectorRuntimeIfEnabled } from "../core/connectors/runtime.ts";
+import { registerConnectorRevoke } from "../core/connectors/revocations.ts";
 import { registerNotificationsDaemon } from "../core/notifications/job.ts";
-import { registerLoopsSweepDaemon } from "../core/loops/job.ts";
+import { registerLoopsReplyJudgeDaemon, registerLoopsSweepDaemon } from "../core/loops/job.ts";
 import { registerDigestDaemon } from "../core/digest/job.ts";
 import { registerFolderSyncDaemon, stopFolderWatchers } from "../core/folder-watch.ts";
 import { recordBootState } from "../core/settings-effective.ts";
@@ -667,8 +668,13 @@ export function startBackgroundWork(
   // The notifications daemon is off until enabled; registering it only lets
   // the scheduler queue it once the operator turns it on.
   registerNotificationsDaemon(storage.engine());
+  // Ends an old OAuth app's grant at the provider after a reconnect moved the account to another app
+  // (core/connectors/revocations.ts).
+  registerConnectorRevoke(storage.engine());
   // Same for loops_sweep: free, and off until the operator enables it.
   registerLoopsSweepDaemon(storage.engine());
+  // The reply judge: paid (Haiku), judges nothing without MEMRAIN_LOOPS_REPLY_JUDGE=1, and off until the operator enables it.
+  registerLoopsReplyJudgeDaemon(storage.engine());
   // The morning digest: free, sends nothing without MEMRAIN_DIGEST=1, and off until the operator enables it.
   registerDigestDaemon(storage.engine());
   // Folder sources: off until enabled; runs here also start the folder watches.

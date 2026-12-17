@@ -4,12 +4,14 @@
  *
  * One SQL text for both engines. A loop closes by changing its status, never
  * by deletion; `closed_by` is a short code (reply, owner, muted, unmuted,
- * page_deleted, expired, cancelled). Every read takes a source scope (source-scope.ts): the
+ * page_deleted, staleness, expired, cancelled, not_reply_needed: the reply
+ * judge in reply-judge.ts found no reply owed). Every read takes a source scope (source-scope.ts): the
  * operator passes none, a caller with no grant reads nothing.
  */
 import { andFolderPage, andFolderRow, andFolderSlug } from "../folder-access.ts";
 import type { Engine } from "../engine/interface.ts";
 import { andSourceScope, type SourceScope } from "../source-scope.ts";
+import { replyCheckKeySql } from "./daemon.ts";
 import { detectCalendar, detectThread, LOOP_TYPES, type LoopSpec, type LoopSuppressions, type LoopType } from "./detect.ts";
 import { isLoopSignals, mergeThreadSignals, signalsActivityAt, type LoopSignals, type ThreadLoopSignals } from "./signals.ts";
 
@@ -30,6 +32,10 @@ export interface OpenLoopRow {
   last_activity_at: string;
   closed_at: string | null;
   closed_by: string | null;
+  /** The reply judge's verdict for the loop's current state (reply-judge.ts), or null when it has none. */
+  reply_check: string | null;
+  /** The judge's short reason: model output about outside text. */
+  reply_check_reason: string | null;
 }
 
 const toIso = (v: unknown): string | null => {
@@ -250,7 +256,7 @@ export async function listLoops(engine: Engine, scope: SourceScope, opts: ListLo
   const scoped = andSourceScope("l.source_id", scope, params);
   const r = await engine.query<Record<string, unknown>>(
     `SELECT l.id, l.source_id, l.loop_type, l.status, l.kind, l.summary, l.counterparty_label, l.page_slug,
-            l.due_at, l.opened_at, l.last_activity_at, l.closed_at, l.closed_by
+            l.due_at, l.opened_at, l.last_activity_at, l.closed_at, l.closed_by, l.reply_check, l.reply_check_reason
        FROM open_loops l LEFT JOIN pages p ON p.slug = l.page_slug
       WHERE ${where.join(" AND ")}${scoped}${loopFolderSql("l")}
       ORDER BY l.last_activity_at DESC, l.id DESC
@@ -325,7 +331,7 @@ function loopFolderSql(alias: string): string {
   return `${andFolderSlug(`${alias}.source_id`, `${alias}.page_slug`)}${andFolderPage(`${alias}.page_slug`)}${andFolderRow("fact", `${alias}.fact_id`)}`;
 }
 
-const LOOP_COLUMNS = "id, source_id, loop_type, status, kind, summary, counterparty_label, page_slug, due_at, opened_at, last_activity_at, closed_at, closed_by";
+const LOOP_COLUMNS = "id, source_id, loop_type, status, kind, summary, counterparty_label, page_slug, due_at, opened_at, last_activity_at, closed_at, closed_by, reply_check, reply_check_reason";
 
 function toLoopRow(row: Record<string, unknown>): OpenLoopRow {
   return {
@@ -342,7 +348,32 @@ function toLoopRow(row: Record<string, unknown>): OpenLoopRow {
     last_activity_at: toIso(row["last_activity_at"])!,
     closed_at: toIso(row["closed_at"]),
     closed_by: (row["closed_by"] as string | null) ?? null,
+    reply_check: (row["reply_check"] as string | null | undefined) ?? null,
+    reply_check_reason: (row["reply_check_reason"] as string | null | undefined) ?? null,
   };
+}
+
+/**
+ * The owner puts back a loop the reply judge closed (closed_by
+ * `not_reply_needed`). It reopens with the verdict `needed` stored for its
+ * current state, so the judge leaves it alone until a newer message in the
+ * thread makes it a new question. Null when no such loop is in scope; a loop
+ * closed any other way is not touched. A dry run writes nothing.
+ */
+export async function reopenJudgedLoop(engine: Engine, scope: SourceScope, id: number, opts: { dryRun?: boolean } = {}): Promise<OpenLoopRow | null> {
+  const params: unknown[] = [id];
+  const where = `WHERE id = $1 AND status = 'dropped' AND closed_by = 'not_reply_needed'${andSourceScope("source_id", scope, params)}${loopFolderSql("open_loops")}`;
+  const r = await engine.query<Record<string, unknown>>(
+    // scope: upstream `where` carries andSourceScope
+    opts.dryRun
+      ? `SELECT ${LOOP_COLUMNS} FROM open_loops ${where}`
+      : `UPDATE open_loops SET status = 'open', closed_at = NULL, closed_by = NULL,
+                reply_check = 'needed', reply_check_key = ${replyCheckKeySql("")}, reply_check_reason = 'reopened by the owner',
+                reply_checked_at = NOW(), updated_at = NOW()
+          ${where} RETURNING ${LOOP_COLUMNS}`,
+    params,
+  );
+  return r.rows[0] ? toLoopRow(r.rows[0]) : null;
 }
 
 /**

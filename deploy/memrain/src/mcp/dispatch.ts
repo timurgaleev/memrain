@@ -27,7 +27,7 @@ import {
 import { hybridSearch, type SearchOptions } from "../core/search/index.ts";
 import { resolveSearchKnobs } from "../core/search/hybrid.ts";
 import { applyTokenBudget, estTokens } from "../core/search/token-budget.ts";
-import { matchQueryFacts, supersededClaims } from "../core/facts-query-match.ts";
+import { matchQueryFacts, supersededClaims, type QueryFactBounds } from "../core/facts-query-match.ts";
 import { frameExternal, frameMarkedContent, markChunkTrust, markExternalChunks, readExternalTrust, readTrustTiers } from "../core/trust-frame.ts";
 import { meetsMinTrust, parseMinTrust, principalTier, type TrustTier } from "../core/trust-tier.ts";
 import { runTakeMutation } from "../core/synthesis/takes-write-page.ts";
@@ -127,7 +127,7 @@ import { recallFact, forgetFact } from "../core/facts-recall.ts";
 import { brainIdentity } from "../core/identity.ts";
 import { purgeDeletedPages } from "../core/pages-purge.ts";
 import { daemonsStatus } from "../core/daemons/status.ts";
-import { closeLoop, isLoopType, listLoops, LOOPS_MAX_SYNC_AGE_HOURS as WAITING_MAX_SYNC_AGE_HOURS, muteLoop, syncFreshness, type LoopStatus } from "../core/loops/store.ts";
+import { closeLoop, isLoopType, reopenJudgedLoop, type OpenLoopRow, listLoops, LOOPS_MAX_SYNC_AGE_HOURS as WAITING_MAX_SYNC_AGE_HOURS, muteLoop, syncFreshness, type LoopStatus } from "../core/loops/store.ts";
 import { queryRefine } from "../core/search/query-refine.ts";
 import { codeCallers, codeCallees, codeDefs, codeRefs } from "../core/code-graph.ts";
 import { runRecursiveWalk } from "../core/code-walk.ts";
@@ -590,11 +590,15 @@ export function coerceFactIdArg(
   args: Record<string, unknown>,
 ): Record<string, unknown> {
   if (!FACT_ID_TOOLS.has(name)) return args;
-  const id = args["id"];
-  if (typeof id !== "string" || !CANONICAL_FACT_ID.test(id)) return args;
-  const n = Number(id);
-  if (!Number.isSafeInteger(n)) return args;
-  return { ...args, id: n };
+  let out = args;
+  // forget_fact also takes `fact_id`, the name other tools hand the id out under.
+  for (const key of name === "forget_fact" ? ["id", "fact_id"] : ["id"]) {
+    const id = args[key];
+    if (typeof id !== "string" || !CANONICAL_FACT_ID.test(id)) continue;
+    const n = Number(id);
+    if (Number.isSafeInteger(n)) out = { ...out, [key]: n };
+  }
+  return out;
 }
 
 /** Operator tools that report whole-brain counts, which folder rules cannot narrow. */
@@ -1000,7 +1004,7 @@ async function dispatchToolInner(
       case "entity_facts":
         return await callEntityFacts(storage, args, redact, readSources, remote, opts);
       case "entity_timeline":
-        return await callEntityTimeline(storage, args, redact, readSources, remote);
+        return await callEntityTimeline(storage, args, redact, readSources, remote, untrusted);
       case "entity_recall":
         return await callEntityRecall(storage, args, redact, readSources, remote, untrusted);
       case "jobs_submit":
@@ -1975,6 +1979,7 @@ async function callPagePut(
   const policy = writePreconditionPolicy();
   if (policy !== undefined && args["force"] !== true) input.preconditionPolicy = policy;
   if (args["allow_shrink"] === true) input.allowShrink = true;
+  if (args["refuse_lowering"] === true) input.refuseLowering = true;
   input.requireCleanNewSlug = true;
   const r = await putPage(storage, input);
   const derived = await afterPageWrite(storage, r, writeSource, isPublic, "page_put", args["wait_for_index"] === true, false, chronicleTrusted);
@@ -2152,6 +2157,7 @@ async function callPageEdit(
     ...(writtenBy !== undefined ? { written_by: writtenBy } : {}),
     ...(ctx.writeSource !== undefined ? { source_id: ctx.writeSource } : {}),
     ...(ctx.receipt !== undefined ? { receipt: ctx.receipt } : {}),
+    ...(args["refuse_lowering"] === true ? { refuseLowering: true } : {}),
   });
   const derived = await afterPageWrite(storage, r, ctx.writeSource, ctx.isPublic, "page_edit", args["wait_for_index"] === true, false, ctx.chronicleTrusted);
   return jsonResult({
@@ -2419,6 +2425,7 @@ async function callPageAppend(
     ...(writeSource ? { source_id: writeSource } : {}),
     ...(receipt !== undefined ? { receipt } : {}),
     ...(principal !== undefined ? { written_by_principal: principal } : {}),
+    ...(args["refuse_lowering"] === true ? { refuseLowering: true } : {}),
   });
   let mirror: Awaited<ReturnType<typeof mirrorOrQueue>> = {};
   let chronicleBackstop = false;
@@ -3260,7 +3267,9 @@ async function addOneFact(
   if (principal !== undefined) input.written_by_principal = principal;
   const { withdrawn_detail, ...saved } = await addFact(storage, input);
   const r = { ...saved, ...resolution.feedback,
-    ...(withdrawn_detail && !isPublic && (!remote || withdrawn_detail.visibility === "world") ? { withdrawn_detail } : {}),
+    // A remote caller gets only the plain `withdrawn` flag: when, where and on
+    // which subject a claim was forgotten stays with the operator.
+    ...(withdrawn_detail && !isPublic && !remote ? { withdrawn_detail } : {}),
   };
   const replaces = args["replaces"];
   if (typeof replaces !== "number") return r;
@@ -3409,11 +3418,13 @@ async function callEntityTimeline(
   redact = false,
   readSources?: string[],
   remote = false,
+  untrusted = remote,
 ): Promise<ToolCallResult> {
   if (typeof args["slug"] !== "string")
     return errResult("entity_timeline: `slug` is required");
   const opts: ListTimelineOptions = {};
   if (remote) opts.excludeOwnerOnly = true;
+  if (untrusted) opts.excludeQuarantined = true;
   if (typeof args["since"] === "string") opts.since = args["since"];
   if (typeof args["until"] === "string") opts.until = args["until"];
   if (typeof args["limit"] === "number") opts.limit = args["limit"];
@@ -3476,6 +3487,7 @@ async function callEntityRecall(
     opts.visibility = ["world"];
     opts.remote = true;
   }
+  if (untrusted) opts.untrusted = true;
   const recalled = await entityRecall(storage, args["slug"], opts);
   const r = { ...recalled, page: recalled.page
     ? (await applyQuarantineVisibility(storage.engine(), [recalled.page], untrusted))[0]!
@@ -3890,9 +3902,20 @@ async function callForgetFact(
   remote = false,
   principal: string | null = null,
 ): Promise<ToolCallResult> {
-  const id = args["id"];
+  if (args["id"] !== undefined && args["fact_id"] !== undefined && args["id"] !== args["fact_id"]) {
+    throw new OperationError(
+      "invalid_params",
+      "forget_fact: `id` and `fact_id` name different facts",
+      "Pass `id` or `fact_id` (or the same value for both), never two different fact ids.",
+    );
+  }
+  const id = args["id"] ?? args["fact_id"];
   if (!Number.isInteger(id) || (id as number) < 1) {
-    return errResult("forget_fact: `id` must be a positive integer");
+    throw new OperationError(
+      "invalid_params",
+      "forget_fact: `id` (or `fact_id`) must be a positive integer",
+      "Pass the fact id from query, recall or entity_facts as `id` or `fact_id`.",
+    );
   }
   const opts: Parameters<typeof forgetFact>[2] = {};
   if (typeof args["reason"] === "string") opts.reason = args["reason"];
@@ -4037,6 +4060,14 @@ async function callQuery(
     );
   }
   const typeNotice = await pageTypeNotice(storage, pageFilters, readSources, !isOperator);
+  // since/until bound every arm of the result: the hits, the facts block and
+  // the superseded_claim marks.
+  const since = isoDateBound("query", args, "since");
+  const until = isoDateBound("query", args, "until");
+  const dateBounds = {
+    ...(since ? { since: resolveDateBoundary(since, "since") } : {}),
+    ...(until ? { until: resolveDateBoundary(until, "until") } : {}),
+  };
   if (refine) {
     const diagnostic = isOperator && args["explain"] === true
       ? (await import("../core/search/diagnostics.ts")).searchDiagnostics(storage, readSources, pageFilters, ["refinement", "projection"])
@@ -4048,6 +4079,7 @@ async function callQuery(
     if (readSources !== undefined) opts.sourceIds = readSources;
     const reasons = new Set<SearchMeta["degraded"][number]>();
     opts.search = { ...pageFilters, ...(minTrust ? { minTrust } : {}), ...(remote ? { remote: true } : {}), ...(onCapture ? { onCapture } : {}), ...(signal ? { signal } : {}), ...(embedQuery ? { embedQuery } : {}),
+      ...(since ? { since } : {}), ...(until ? { until } : {}),
       onMeta: m => { for (const reason of (isOperator ? m : publicSearchMeta(m)).degraded) reasons.add(reason); },
     };
     const hits = await queryRefine(storage, q, refine, opts);
@@ -4056,7 +4088,7 @@ async function callQuery(
       capHitSnippets(await fenceOwnerOnlyHits(storage.engine(), fenceDiaryHits(hits, !remote), remote), searchSnippetChars(), readSources), readSources,
       typeof args["token_budget"] === "number" ? args["token_budget"] : undefined);
     const ledger = await queryFactsForResult(storage, q, visible, readSources, remote,
-      typeof args["token_budget"] === "number" ? args["token_budget"] : undefined, minTrust);
+      typeof args["token_budget"] === "number" ? args["token_budget"] : undefined, minTrust, dateBounds);
     diagnostic?.mark("projection");
     return jsonResult({
       ok: true,
@@ -4091,8 +4123,6 @@ async function callQuery(
   if (salience) searchOpts.salience = salience;
   const recency = modeOf("recency");
   if (recency) searchOpts.recency = recency;
-  const since = isoDateBound("query", args, "since");
-  const until = isoDateBound("query", args, "until");
   if (since) searchOpts.since = since;
   if (until) searchOpts.until = until;
   if (typeof args["lang"] === "string" && args["lang"]) searchOpts.lang = args["lang"];
@@ -4121,7 +4151,7 @@ async function callQuery(
   // Diary fence for the non-operator caller (mirrors callSearch).
   const snippets = capHitSnippets(await fenceOwnerOnlyHits(storage.engine(), fenceDiaryHits(hitsOffset, !remote), remote), searchSnippetChars(), readSources);
   const hits = await frameSearchHits(storage, snippets, readSources, resolveSearchKnobs(searchOpts).tokenBudget);
-  const ledger = await queryFactsForResult(storage, q, hits, readSources, remote, resolveSearchKnobs(searchOpts).tokenBudget, minTrust);
+  const ledger = await queryFactsForResult(storage, q, hits, readSources, remote, resolveSearchKnobs(searchOpts).tokenBudget, minTrust, dateBounds);
   if (meta && (ledger.hits.length < snippets.length || ledger.truncated)) meta = { ...meta, degraded: [...new Set([...meta.degraded, "budget_truncated" as const])] };
   const metaOut = responseSearchMeta(meta, ledger.hits, isOperator);
   // Neighbour windows only take what a token budget leaves after the hits and
@@ -4150,13 +4180,16 @@ async function callQuery(
 async function queryFactsForResult<H extends { content: string; title?: string | null; sourcePath: string; source_id?: string | null }>(
   storage: Storage, q: string, hits: readonly H[],
   readSources: string[] | undefined, remote: boolean, tokenBudget?: number, minTrust?: TrustTier,
+  bounds: QueryFactBounds = {},
 ) {
-  const matched = await matchQueryFacts(storage.engine(), q, readSources, remote);
+  const matched = await matchQueryFacts(storage.engine(), q, readSources, remote, bounds);
   const tiers = (await readTrustTiers(storage.engine(), { facts: matched.map(f => f.fact_id) }, readSources)).facts;
   const tierOf = (id: number): TrustTier => tiers.get(id) ?? "external";
   const rows = matched.filter(f => meetsMinTrust(tierOf(f.fact_id), minTrust));
   const allFramed = rows.map(f => tierOf(f.fact_id) !== "owner" ? { ...f, fact: frameExternal(f.fact), trust: "external" as const } : f);
-  const marks = await supersededClaims(storage.engine(), hits, allFramed, readSources, remote);
+  // Under until the marks are read as of then: a correction made later is not shown.
+  const asOf = bounds.until !== undefined ? new Date(Math.min(Date.now(), Date.parse(bounds.until))) : new Date();
+  const marks = await supersededClaims(storage.engine(), hits, allFramed, readSources, remote, asOf, bounds.until);
   const byId = new Map(allFramed.map(f => [f.fact_id, f] as const));
   const marked: Array<H & { superseded_claim?: { fact_id: number; fact: string; valid_from: string | null } }> = hits.map((h, i) => {
     const fact = byId.get(marks.get(i) ?? -1);
@@ -5108,7 +5141,7 @@ async function callLoopsList(
     ...(stale
       ? { warning: `No mail, chat or calendar sync in the last ${WAITING_MAX_SYNC_AGE_HOURS} h: this list may be missing loops.` }
       : fresh.stale.length > 0 ? { warning: `${fresh.stale.length} account(s) not synced in ${WAITING_MAX_SYNC_AGE_HOURS} h: their loops may be missing.` } : {}),
-    loops: loops.map(({ counterparty: _counterparty, ...l }) => ({ ...l, summary: frameExternal(l.summary), trust: "external" })),
+    loops: loops.map(loopOut),
   });
 }
 
@@ -5126,6 +5159,11 @@ const LOOP_MUTES: Readonly<Record<string, { kind: "sender" | "thread"; mute: boo
  * says (an unscoped write would reach every source). A loop outside the write
  * source reads as not found.
  */
+/** A loop as MCP returns it: its summary and the judge's reason are outside text. */
+function loopOut({ counterparty: _counterparty, ...l }: OpenLoopRow) {
+  return { ...l, summary: frameExternal(l.summary), reply_check_reason: l.reply_check_reason === null ? null : frameExternal(l.reply_check_reason), trust: "external" };
+}
+
 async function callLoopsUpdate(storage: Storage, args: Record<string, unknown>, opts: DispatchOptions): Promise<ToolCallResult> {
   let scope: string[] | undefined;
   if (opts.authInfo !== undefined || opts.isPublic === true) {
@@ -5140,14 +5178,20 @@ async function callLoopsUpdate(storage: Storage, args: Record<string, unknown>, 
   const id = Number(args["id"]);
   const action = String(args["action"]);
   const dryRun = args["dry_run"] === true;
-  const notFound = () => new OperationError("not_found", `loops_update: no ${action === "done" || action === "dropped" ? "open " : ""}loop ${id} in your write source`,
-    "List loops with loops_list and pass an id from it.");
+  const notFound = () => new OperationError("not_found", `loops_update: no ${action === "done" || action === "dropped" ? "open " : action === "reopen" ? "judge-closed " : ""}loop ${id} in your write source`,
+    action === "reopen"
+      ? "reopen applies only to loops the reply judge closed: loops_list with status dropped shows them with closed_by not_reply_needed."
+      : "List loops with loops_list and pass an id from it.");
+  if (action === "reopen") {
+    const loop = await reopenJudgedLoop(engine, scope, id, { dryRun });
+    if (!loop) throw notFound();
+    return jsonResult({ ok: true, ...(dryRun ? { dry_run: true } : {}), loop: loopOut(loop) });
+  }
   const mute = LOOP_MUTES[action];
   if (!mute) {
     const loop = await closeLoop(engine, scope, id, action === "done" ? "done" : "dropped", { dryRun });
     if (!loop) throw notFound();
-    const { counterparty: _counterparty, ...rest } = loop;
-    return jsonResult({ ok: true, ...(dryRun ? { dry_run: true } : {}), loop: { ...rest, summary: frameExternal(rest.summary), trust: "external" } });
+    return jsonResult({ ok: true, ...(dryRun ? { dry_run: true } : {}), loop: loopOut(loop) });
   }
   const r = await muteLoop(engine, scope, id, mute.kind, mute.mute, { dryRun });
   if (!r) throw notFound();

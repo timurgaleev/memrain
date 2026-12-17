@@ -554,6 +554,8 @@ export interface FindTrajectoryOptions {
   since?: string;
   /** Upper bound (ISO timestamp). */
   until?: string;
+  /** Only rows written by this instant (ISO): the ledger as it was known then. */
+  knownAsOf?: string;
   /** Max points (1..500, default 100). */
   limit?: number;
   /**
@@ -661,6 +663,12 @@ export async function findTrajectory(
     const idx = params.length;
     factBounds += ` AND COALESCE(f.valid_from::timestamptz, f.written_at) <= $${idx}::timestamptz`;
     eventBounds += ` AND ev.occurred_at <= $${idx}::timestamptz`;
+  }
+  if (opts.knownAsOf !== undefined) {
+    params.push(opts.knownAsOf);
+    const idx = params.length;
+    factBounds += ` AND COALESCE(f.first_written_at, f.written_at) <= $${idx}::timestamptz`;
+    eventBounds += ` AND ev.written_at <= $${idx}::timestamptz`;
   }
   const sources = normalizeScope(opts.sourceIds);
   if (sources !== undefined) {

@@ -122,4 +122,39 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     expect(hitFor(remote, "notes/cara-sheet").superseded_claim).toBeUndefined();
     expect(JSON.stringify(remote)).not.toContain("band 4");
   });
+
+  // Value: protects=a query bounded by until/since shows only facts, and marks only corrections, known in that window;
+  // fails_when=the facts block or the superseded_claim read ignores the date bounds (only hits honoured them);
+  // why_new=no query test passed until/since; seam=none
+  describe("date bounds", () => {
+    beforeAll(async () => {
+      const e = db.storage.engine();
+      await page("notes/zed-sheet", "Zed Corp revenue 10 million report");
+      await e.query(`UPDATE documents SET effective_date = '2025-03-01T00:00:00Z' WHERE source_path LIKE '%notes/zed-sheet'`);
+      const old = await fact("companies/zed-corp", "Zed Corp revenue 10 million", { from: "2025-02-01", page: "notes/zed-sheet" });
+      const early = await fact("companies/zed-corp", "Zed Corp revenue forecast flat", { from: "2024-01-01" });
+      const newer = await fact("companies/zed-corp", "Zed Corp revenue 25 million", { from: "2026-02-01" });
+      await e.query(`UPDATE entity_facts SET written_at = '2025-02-01T00:00:00Z', first_written_at = '2025-02-01T00:00:00Z' WHERE id = $1`, [old]);
+      await e.query(`UPDATE entity_facts SET written_at = '2024-01-01T00:00:00Z', first_written_at = '2024-01-01T00:00:00Z' WHERE id = $1`, [early]);
+      await e.query(
+        `UPDATE entity_facts SET forgotten_at = now(), forgotten_cause = 'supersede', superseded_by = $2 WHERE id = $1`,
+        [old, newer],
+      );
+    });
+
+    it("until leaves out facts written later and the corrections they made", async () => {
+      const r = await call("Zed Corp revenue", { until: "2025-12-31" });
+      expect(hitFor(r, "notes/zed-sheet").superseded_claim).toBeUndefined();
+      const facts = r.facts.map((f: { fact: string }) => f.fact);
+      expect(facts).not.toContain("Zed Corp revenue 25 million");
+      expect(facts).toContain("Zed Corp revenue 10 million");
+      expect(JSON.stringify(r)).not.toContain("25 million");
+    });
+
+    it("since leaves out facts dated before it", async () => {
+      const facts = (await call("Zed Corp revenue", { since: "2026-01-01" })).facts.map((f: { fact: string }) => f.fact);
+      expect(facts).toContain("Zed Corp revenue 25 million");
+      expect(facts).not.toContain("Zed Corp revenue forecast flat");
+    });
+  });
 });

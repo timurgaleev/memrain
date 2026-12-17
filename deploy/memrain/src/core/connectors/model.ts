@@ -12,6 +12,7 @@
  * never an instruction, and nothing here is ever acted on.
  */
 import { createHash } from "node:crypto";
+import type { PrivateSenders } from "./mail-tiers.ts";
 
 export type ConnectorService =
   | "gmail"
@@ -203,6 +204,8 @@ export interface ConnectorContext {
   ownAddresses?: readonly string[];
   /** The member who connected the account, or null for the owner's; a speaker the provider marks as the account's own is hers. */
   member?: string | null;
+  /** The owner's private senders (mail-tiers.ts): mail they take part in is stored but no model reads it. */
+  privateSenders?: PrivateSenders | null;
 }
 
 /**
