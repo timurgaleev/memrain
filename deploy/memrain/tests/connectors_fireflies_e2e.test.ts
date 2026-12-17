@@ -125,7 +125,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
   // Value: protects=a new key for the same address but another Fireflies user never takes over the account; fails_when=
   // the account syncs another person's meetings into this source after a key swap; why_new=account pin per source
   it("refuses a key of another Fireflies user for the same address, and pins an account connected before the pin", async () => {
-    const OTHER_KEY = ["ff", "key", "fedcba9876543210"].join("-");
+    const OTHER_KEY = FIREFLIES_KEY.replace("0123", "4567");
     const otherUser = ff("user");
     (otherUser.body as { data: { user: { user_id: string } } }).data.user.user_id = "u-someone-else";
     // Each key names its own user: the connected one Owen, the new one someone else under the same address.
