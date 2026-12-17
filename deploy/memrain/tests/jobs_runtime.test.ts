@@ -10,6 +10,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
+import { waitFor } from "./helpers/wait-for.ts";
 import { Queue, stallGraceMs } from "../src/core/jobs/queue.ts";
 import { MAX_DEFERS, Worker } from "../src/core/jobs/worker.ts";
 import { UnrecoverableJobError } from "../src/core/jobs/types.ts";
@@ -62,17 +63,6 @@ function namedError(name: string, message: string): Error {
   return e;
 }
 
-function waitFor(cond: () => boolean, ms: number): Promise<boolean> {
-  const deadline = Date.now() + ms;
-  return new Promise((resolve) => {
-    const tick = () => {
-      if (cond()) return resolve(true);
-      if (Date.now() > deadline) return resolve(false);
-      setTimeout(tick, 10);
-    };
-    tick();
-  });
-}
 
 describe("unrecoverable failures", () => {
   it("dead-letter at once with retries left", async () => {
@@ -152,8 +142,7 @@ describe("lease renewal", () => {
     const drained = worker.drainOnce();
     await running;
     await queue.cancel("c");
-    const done = await waitFor(() => signal?.aborted === true, 3000);
-    expect(done).toBe(true);
+    await waitFor(() => signal?.aborted === true, { timeoutMs: 3000, label: "the fenced handler was never aborted" });
     await drained;
     expect((await queue.get("c"))?.status).toBe("cancelled");
     expect(worker.getStats()).toMatchObject({ fenced: 1, succeeded: 0, failed: 0 });

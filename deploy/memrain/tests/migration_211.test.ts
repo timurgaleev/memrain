@@ -48,7 +48,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       `SELECT indexname FROM pg_indexes WHERE indexname = ANY($1::text[]) ORDER BY indexname`, [INDEXES],
     )).rows.map((r) => r.indexname);
     try {
-      expect(Math.max(...discoverMigrations().map((m) => m.id))).toBe(223);
+      expect(Math.max(...discoverMigrations().map((m) => m.id))).toBe(224);
       expect(await present()).toEqual(INDEXES);
 
       for (const [table, key, index] of BATCHED) {
@@ -83,6 +83,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await e.query(`INSERT INTO member_offboard_operations (operation_id, member_id, result) VALUES ('op', 'alice', '{}'::jsonb)`);
       await expect(e.query(`INSERT INTO member_offboard_operations (operation_id, member_id, result) VALUES ('op', 'alice', '{}'::jsonb)`)).rejects.toThrow();
 
+      await revertMigration(e, 224);
       await revertMigration(e, 223);
       await revertMigration(e, 222);
       await revertMigration(e, 221);
@@ -100,7 +101,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await revertMigration(e, 211);
       expect(await present()).toEqual([]);
       await expect(e.query(`SELECT 1 FROM member_offboard_operations`)).rejects.toThrow();
-      expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual([211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223]);
+      expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual([211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224]);
       expect(await present()).toEqual(INDEXES);
       expect((await runMigrations(e)).applied).toEqual([]);
     } finally { await db.close(); }

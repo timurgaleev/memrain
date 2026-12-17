@@ -345,6 +345,7 @@ describe("migration 201", () => {
   it("reverts and reapplies", async () => {
     const e = storage.engine();
     await asSwitchedByTest(e);
+    await revertMigration(e, 224);
     await revertMigration(e, 223);
     await revertMigration(e, 222);
     await revertMigration(e, 221);
@@ -373,7 +374,7 @@ describe("migration 201", () => {
             + (SELECT count(*) FROM pg_proc WHERE proname LIKE 'memrain\\_%folder%' OR proname IN ('memrain_slug_denied', 'memrain_ref_denied', 'memrain_doc_slug', 'memrain_chunk_denied', 'memrain_model_page_unvouched'))::int AS n`);
     expect(left.rows[0]!.n).toBe(0);
     expect((await e.query(`SELECT 1 FROM config WHERE key = 'access.folder_rules_enabled'`)).rows).toEqual([]);
-    expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual([201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223]);
+    expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual([201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224]);
     expect((await runMigrations(e)).applied).toEqual([]);
     expect((await listRules(e)).rules).toEqual([]);
   });

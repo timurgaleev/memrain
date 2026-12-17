@@ -55,7 +55,7 @@ export function holdCode(code: string): string {
   return CODE_RE.test(code) && !DELETION_STATES.includes(code) ? code : "item_error";
 }
 
-export type NoticeKind = "needs_reconnect" | "mass_delete_held" | "items_held";
+export type NoticeKind = "needs_reconnect" | "mass_delete_held" | "items_held" | "identity_changed";
 
 export interface ItemRow {
   external_id: string;

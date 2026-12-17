@@ -216,6 +216,12 @@ export const PROVIDER_USER_ID = "provider_user_id";
 /** The account config key holding the directory the user belongs to (ProviderIdentity.tenantId; Microsoft's `tid`). */
 export const PROVIDER_TENANT_ID = "provider_tenant_id";
 /**
+ * The account config key holding the OAuth client id that issued the
+ * account's grant. A refresh token renews only with that app, so a renewal
+ * under another app is refused before the provider is asked.
+ */
+export const OAUTH_CLIENT_ID = "oauth_client_id";
+/**
  * The account config key marking a credential the owner pasted (a Slack
  * internal app's bot token) rather than one an OAuth grant issued: it is sent
  * as it is, never renewed, and needs no OAuth app to sync or revoke.

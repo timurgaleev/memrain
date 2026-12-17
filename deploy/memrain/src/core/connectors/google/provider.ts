@@ -31,7 +31,7 @@
  * (developers.google.com/identity/protocols/oauth2, "Refresh token expiration")
  */
 import type { FetchFn } from "../client.ts";
-import type { ConnectorProvider } from "../providers.ts";
+import type { ConnectorProvider, ProviderIdentity } from "../providers.ts";
 import { googleCalendarAdapter, GOOGLE_API_ORIGIN } from "./calendar.ts";
 import { googleDriveAdapter, GOOGLE_DRIVE_SERVICE } from "./drive.ts";
 import { googleGmailAdapter, GOOGLE_GMAIL_SERVICE } from "./gmail.ts";
@@ -50,8 +50,10 @@ const GOOGLE_EMAIL_SCOPE_URL = "https://www.googleapis.com/auth/userinfo.email";
 const USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo";
 const IDENTITY_TIMEOUT_MS = 15_000;
 const MAX_USERINFO_BYTES = 16 * 1024;
+/** Google's `sub`: the account's id, a decimal string that never changes when the address does. */
+const GOOGLE_SUB_RE = /^[0-9]{1,200}$/;
 
-async function identify(fetch: FetchFn, accessToken: string): Promise<string> {
+async function identify(fetch: FetchFn, accessToken: string): Promise<ProviderIdentity> {
   const res = await fetch(USERINFO_URL, {
     method: "GET",
     redirect: "manual",
@@ -61,12 +63,15 @@ async function identify(fetch: FetchFn, accessToken: string): Promise<string> {
   if (res.status !== 200) throw new Error(`userinfo answered HTTP ${res.status}`);
   const text = await res.text();
   if (text.length > MAX_USERINFO_BYTES) throw new Error("userinfo response is too large");
-  const body = JSON.parse(text) as { email?: unknown; email_verified?: unknown };
+  const body = JSON.parse(text) as { sub?: unknown; email?: unknown; email_verified?: unknown };
   // An unverified address could name a mailbox the owner does not hold.
   if (typeof body.email !== "string" || body.email === "" || body.email_verified !== true) {
     throw new Error("userinfo has no verified email");
   }
-  return body.email.trim().toLowerCase();
+  // `sub` tells one Google user from another under a reused or renamed address, and the accounts that share one
+  // combined grant apart from those that do not. Google always sends it; an answer without one names nobody.
+  if (typeof body.sub !== "string" || !GOOGLE_SUB_RE.test(body.sub)) throw new Error("userinfo has no subject");
+  return { label: body.email.trim().toLowerCase(), userId: body.sub };
 }
 
 export function googleProvider(): ConnectorProvider {
@@ -83,6 +88,7 @@ export function googleProvider(): ConnectorProvider {
       [GOOGLE_DRIVE_SERVICE]: { scopes: [GOOGLE_DRIVE_READONLY], sourceKinds: ["drive"], explicitOnly: true },
     },
     combinedGrants: true,
+    learnsUserIdOnRenewal: true,
     authorizeParams: { access_type: "offline", prompt: "consent" },
     // Google answers the `email` request with the scope's full URL.
     normalizeScope: scope => (scope === GOOGLE_EMAIL_SCOPE_URL ? "email" : scope),

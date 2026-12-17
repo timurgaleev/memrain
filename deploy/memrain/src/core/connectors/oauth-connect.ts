@@ -67,7 +67,7 @@ import { OUTLOOK_MAIL_SERVICE } from "./microsoft/mail.ts";
 import { TEAMS_CHAT_SERVICE } from "./microsoft/teams-chat.ts";
 import { TEAMS_TRANSCRIPTS_SERVICE } from "./microsoft/teams-transcripts.ts";
 import { SLACK_USER_SERVICE } from "./slack/adapter.ts";
-import { MAILBOX_ADDRESS, PASTED_TOKEN, PROVIDER_TENANT_ID, PROVIDER_USER_ID } from "./model.ts";
+import { MAILBOX_ADDRESS, OAUTH_CLIENT_ID, PASTED_TOKEN, PROVIDER_TENANT_ID, PROVIDER_USER_ID } from "./model.ts";
 import { getOAuthClient } from "./oauth-clients.ts";
 import { openNotice, resolveNotice } from "./sync-store.ts";
 import { acquireWorkerLock, heartbeatWorkerLock, releaseWorkerLock } from "../jobs/worker-lock.ts";
@@ -677,19 +677,26 @@ async function readProviderJson(res: Response): Promise<Record<string, unknown> 
   }
 }
 
+/**
+ * Revoke a token at the provider; true once it confirms. `tokenOnly` posts the
+ * token alone to `revokeUrl`, for a token another app than the current one
+ * issued (Google's revoke endpoint takes the token by itself).
+ */
 async function revokeToken(
   provider: ConnectorProvider,
   fetch: FetchFn,
   token: string,
   client: { clientId: string; clientSecret: string } | null,
+  opts: { tokenOnly?: boolean } = {},
 ): Promise<boolean> {
   try {
     if (provider.revoke) return await provider.revoke({ fetch, token, client });
-    if (!provider.revokeUrl || client === null) return false;
+    const tokenOnly = opts.tokenOnly === true;
+    if (!provider.revokeUrl || (client === null && !tokenOnly)) return false;
     const res = await fetch(provider.revokeUrl, {
       method: "POST",
       headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
-      body: new URLSearchParams({ token, client_id: client.clientId, client_secret: client.clientSecret }).toString(),
+      body: new URLSearchParams(tokenOnly || client === null ? { token } : { token, client_id: client.clientId, client_secret: client.clientSecret }).toString(),
       redirect: "manual",
       signal: AbortSignal.timeout(PROVIDER_TIMEOUT_MS),
     });
@@ -700,45 +707,59 @@ async function revokeToken(
 }
 
 /**
- * Whether revoking a new token could end a live account's access. Only a
- * provider that combines grants shares one grant across accounts; there every
- * token of one user's grant revokes all of it, and the stored label (an email)
- * cannot rule out that a live account is the same user under a changed
- * address. Any status but `revoked` is live: an account parked on an error may
- * still hold a working credential.
+ * Whether revoking a token of the provider user `userId` could end a live
+ * account's access, so it must not be revoked. Only a provider that combines
+ * grants (one Google user's accounts hold one grant, and revoking any token of
+ * it ends all of them) or keeps one token per identity (a Slack user token)
+ * shares anything. Shared with a live account pinned to the same user,
+ * whoever connected it; for a combined grant also with a live account whose
+ * user is not known yet (connected before ids were recorded), which may be
+ * the same one. With `userId` unknown, any live account of the provider may
+ * be. Any status but `revoked` is live: an account parked on an error may
+ * still hold a working credential. `exceptId` leaves one account out (the
+ * one being disconnected).
  */
-/**
- * Whether a live account may hold the token a connect is about to refuse:
- * any of the provider's for a combined grant; for a token per identity, one
- * pinned to `userId`, or any of the provider's when the identity is unknown.
- */
-async function sharesLiveGrant(engine: Engine, provider: ConnectorProvider, userId: string | null = null): Promise<boolean> {
-  if (provider.tokenPerIdentity === true && userId !== null) return liveAccountOfIdentity(engine, provider.id, userId, null);
+async function grantSharedByLive(
+  engine: Engine,
+  provider: ConnectorProvider,
+  userId: string | null,
+  exceptId: string | null = null,
+  /** The OAuth app that issued the token: a live account pinned to another app holds another grant. Null: any app. */
+  clientId: string | null = null,
+): Promise<boolean> {
   if (provider.combinedGrants !== true && provider.tokenPerIdentity !== true) return false;
-  // scope: operator-only the connect flow asks whether this provider has any live account, never what it holds
-  const r = await engine.query(`SELECT 1 FROM connector_accounts WHERE provider = $1 AND status <> 'revoked' LIMIT 1`, [provider.id]);
-  return r.rows.length > 0;
+  if (userId === null) {
+    // scope: operator-only the connect and disconnect flows ask whether this provider has another live account, never what it holds
+    const r = await engine.query(
+      `SELECT 1 FROM connector_accounts WHERE provider = $1 AND status <> 'revoked' AND ($2::uuid IS NULL OR id <> $2::uuid)
+          AND ($3::text IS NULL OR NOT (config ? $4) OR config->>$4 = $3) LIMIT 1`,
+      [provider.id, exceptId, clientId, OAUTH_CLIENT_ID],
+    );
+    return r.rows.length > 0;
+  }
+  if (await liveAccountOfIdentity(engine, provider.id, userId, exceptId, clientId)) return true;
+  if (provider.combinedGrants !== true) return false;
+  // scope: operator-only the connect and disconnect flows ask whether a live account's identity is unknown, never what it holds
+  const unknown = await engine.query(
+    `SELECT 1 FROM connector_accounts
+      WHERE provider = $1 AND status <> 'revoked' AND NOT (config ? $2) AND ($3::uuid IS NULL OR id <> $3::uuid)
+        AND ($4::text IS NULL OR NOT (config ? $5) OR config->>$5 = $4) LIMIT 1`,
+    [provider.id, PROVIDER_USER_ID, exceptId, clientId, OAUTH_CLIENT_ID],
+  );
+  return unknown.rows.length > 0;
 }
 
 /**
- * For a member's refused token: shared only with a live account pinned to the
- * same provider user, whoever connected it. Another person's live account
- * cannot hold this person's grant. Without a user id (Google names none, and
- * an address can be renamed or reassigned), as sharesLiveGrant.
+ * Whether a live account of the provider other than `exceptId` is pinned to the provider's `userId`, under the
+ * OAuth app `clientId` (or one not known) when it is given.
  */
-async function memberGrantShared(engine: Engine, provider: ConnectorProvider, userId: string | null, who: Identified | null): Promise<boolean> {
-  const id = userId ?? who?.userId ?? null;
-  if (id === null) return sharesLiveGrant(engine, provider, null);
-  return liveAccountOfIdentity(engine, provider.id, id, null);
-}
-
-/** Whether a live account of the provider other than `exceptId` is pinned to the provider's `userId`. */
-async function liveAccountOfIdentity(engine: Engine, providerId: string, userId: string, exceptId: string | null): Promise<boolean> {
+async function liveAccountOfIdentity(engine: Engine, providerId: string, userId: string, exceptId: string | null, clientId: string | null = null): Promise<boolean> {
   // scope: operator-only the connect and disconnect flows ask whether another account holds the same identity, never what it holds
   const r = await engine.query(
     `SELECT 1 FROM connector_accounts
-      WHERE provider = $1 AND status <> 'revoked' AND config->>$2 = $3 AND ($4::uuid IS NULL OR id <> $4::uuid) LIMIT 1`,
-    [providerId, PROVIDER_USER_ID, userId, exceptId],
+      WHERE provider = $1 AND status <> 'revoked' AND config->>$2 = $3 AND ($4::uuid IS NULL OR id <> $4::uuid)
+        AND ($5::text IS NULL OR NOT (config ? $6) OR config->>$6 = $5) LIMIT 1`,
+    [providerId, PROVIDER_USER_ID, userId, exceptId, clientId, OAUTH_CLIENT_ID],
   );
   return r.rows.length > 0;
 }
@@ -876,12 +897,13 @@ export async function completeConnect(
   const memberScopes = st.member_id === null ? null : memberGrantScopes(provider);
   const beyondMember = memberScopes === null ? [] : granted.filter((s) => !memberScopes.has(s)).sort();
   const revoke = () => revokeToken(provider, fetch, provider.revokeWith === "access_token" ? accessToken : refreshToken ?? accessToken, client);
-  // A refused token is kept away from revocation when a live account shares its grant.
-  let memberWho: Promise<Identified | null> | null = null;
+  // A refused token is kept away from revocation when a live account shares its grant. Who the token names decides
+  // which accounts can: read once, for a combined grant and for a member's token per identity.
+  let refusedWho: Promise<Identified | null> | null = null;
   const sharedWithLive = async (userId: string | null = null): Promise<boolean> => {
-    const shared = st.member_id !== null && (provider.combinedGrants === true || provider.tokenPerIdentity === true)
-      ? await memberGrantShared(deps.engine, provider, userId, await (memberWho ??= identifyAccount(provider, fetch, accessToken, body, services)))
-      : await sharesLiveGrant(deps.engine, provider, userId);
+    const identifies = provider.combinedGrants === true || (st.member_id !== null && provider.tokenPerIdentity === true);
+    const id = userId ?? (identifies ? (await (refusedWho ??= identifyAccount(provider, fetch, accessToken, body, services)))?.userId ?? null : null);
+    const shared = await grantSharedByLive(deps.engine, provider, id, null, client.clientId);
     if (!shared) return false;
     console.warn(`[connectors] ${provider.id} connect refused; the new token was not revoked because a live account shares its grant`);
     return true;
@@ -926,6 +948,7 @@ export async function completeConnect(
       ...(who.mailbox === null ? {} : { [MAILBOX_ADDRESS]: who.mailbox }),
       ...(who.userId === null ? {} : { [PROVIDER_USER_ID]: who.userId }),
       ...(who.tenantId === null ? {} : { [PROVIDER_TENANT_ID]: who.tenantId }),
+      [OAUTH_CLIENT_ID]: client.clientId,
     };
     return { ...await persistGrant(deps.engine, kek, st, provider, who.label, config, tokens, scopes, expiresAt), noAddress: who.noAddress };
   } catch (e) {
@@ -1023,6 +1046,8 @@ async function persistGrant(
       await setAccountStatus(tx, existing.id, "active", null);
       // The new grant answers the sync engine's reconnect notice; with sync off no run would.
       await resolveNotice(tx, existing.id, "needs_reconnect");
+      // It names the row's user (checked above), so the question an older renewal raised is answered too.
+      await resolveNotice(tx, existing.id, "identity_changed");
       const account = (await getAccount(tx, existing.id))!;
       return { account, reconnected: true };
     }
@@ -1226,6 +1251,9 @@ async function liveAccessToken(
   const now = (deps.now ?? Date.now)();
   const expired = cred.expiresAt !== null && Date.parse(cred.expiresAt) <= now;
   if (!expired || !cred.tokens.refresh_token || client === null || !deps.kek) return cred.tokens.access_token;
+  // A refresh token renews only with the app that issued it; under another app it is not sent at all.
+  const pinned = (await getAccount(deps.engine, accountId))?.config[OAUTH_CLIENT_ID];
+  if (pinned !== undefined && pinned !== client.clientId) return cred.tokens.access_token;
   try {
     const token = new URL(oauthEndpoints(provider, client.tenant).tokenUrl);
     const renewed = await tokenEndpointRefresh({
@@ -1240,19 +1268,38 @@ async function liveAccessToken(
       ...(cred.tokens.token_type ? { token_type: cred.tokens.token_type } : {}),
     };
     const expiresAt = typeof renewed.expiresInSec === "number" ? new Date(now + renewed.expiresInSec * 1000) : null;
-    await storeCredential(deps.engine, deps.kek, account, tokens, { scopes: cred.scopes, expiresAt });
+    const kek = deps.kek;
+    await deps.engine.transaction(async (tx) => {
+      // As renewCredential: the account row first, so a reconnect through another app that committed meanwhile wins.
+      const same = await tx.query(
+        // scope: operator-only disconnect is an operator action on a named account
+        `SELECT 1 FROM connector_accounts WHERE id = $1 AND (NOT (config ? $2) OR config->>$2 = $3) FOR UPDATE`,
+        [accountId, OAUTH_CLIENT_ID, client.clientId],
+      );
+      if (same.rows.length > 0) await storeCredential(tx, kek, account, tokens, { scopes: cred.scopes, expiresAt });
+    });
     return renewed.accessToken;
   } catch {
     return cred.tokens.access_token;
   }
 }
 
-/** Whether another live account is pinned to the same provider identity as this one. */
-async function sharesTokenOfIdentity(engine: Engine, accountId: string, providerId: string): Promise<boolean> {
+/**
+ * Whether another live account holds this account's grant, so revoking it
+ * would end that account's access too: for a token per identity, one pinned
+ * to the same provider user; for a combined grant (one Google user's Gmail
+ * and Calendar), as grantSharedByLive with this account left out. Only under
+ * the OAuth app this account is pinned to: one user's grant per app.
+ */
+async function sharesTokenOfIdentity(engine: Engine, accountId: string, provider: ConnectorProvider): Promise<boolean> {
   // scope: operator-only disconnect is an operator action on a named account
-  const r = await engine.query<{ user_id: string | null }>(`SELECT config->>$2 AS user_id FROM connector_accounts WHERE id = $1`, [accountId, PROVIDER_USER_ID]);
+  const r = await engine.query<{ user_id: string | null; client_id: string | null }>(
+    `SELECT config->>$2 AS user_id, config->>$3 AS client_id FROM connector_accounts WHERE id = $1`, [accountId, PROVIDER_USER_ID, OAUTH_CLIENT_ID]);
   const userId = r.rows[0]?.user_id ?? null;
-  return userId !== null && liveAccountOfIdentity(engine, providerId, userId, accountId);
+  // An account pinned to its app shares only with accounts of that app (or of one not known); an unpinned one with any.
+  const clientId = r.rows[0]?.client_id ?? null;
+  if (provider.combinedGrants === true) return grantSharedByLive(engine, provider, userId, accountId, clientId);
+  return userId !== null && liveAccountOfIdentity(engine, provider.id, userId, accountId, clientId);
 }
 
 async function disconnectLocked(
@@ -1265,8 +1312,10 @@ async function disconnectLocked(
 ): Promise<{ revoked: boolean; credentialKept: boolean }> {
   const provider = deps.providers.get(providerId);
   const hasCredential = (await deps.engine.query(`SELECT 1 FROM connector_credentials WHERE account_id = $1`, [accountId])).rows.length > 0;
-  // Another live account of the same workspace holds the same token: only this account's copy goes.
-  const shared = provider?.tokenPerIdentity === true && await sharesTokenOfIdentity(deps.engine, accountId, providerId);
+  // Another live account holds the same token (a workspace's user token) or grant (a Google user's): only this
+  // account's copy goes.
+  const shared = provider !== null && (provider.tokenPerIdentity === true || provider.combinedGrants === true)
+    && await sharesTokenOfIdentity(deps.engine, accountId, provider);
   const canRevoke = !shared && provider !== null && (provider.revoke !== undefined || provider.revokeUrl !== undefined);
   let revoked = false;
   if (hasCredential && canRevoke && deps.kek) {
@@ -1278,7 +1327,11 @@ async function disconnectLocked(
       const token = provider.revokeWith === "access_token"
         ? await liveAccessToken(deps, provider, accountId, cred, client)
         : cred.tokens.refresh_token ?? cred.tokens.access_token;
-      revoked = await revokeToken(provider, fetch, token, client);
+      // A token another app issued (the account was pinned before an app switch) goes alone: the current app's
+      // credentials are not its own.
+      const pinned = (await getAccount(deps.engine, accountId))?.config[OAUTH_CLIENT_ID];
+      const tokenOnly = typeof pinned === "string" && client !== null && pinned !== client.clientId;
+      revoked = await revokeToken(provider, fetch, token, client, { tokenOnly });
     }
   }
   return deps.engine.transaction(async (tx) => {

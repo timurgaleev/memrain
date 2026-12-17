@@ -34,6 +34,7 @@ const NOTICE_TEXT: Record<OpenNotice["kind"], string> = {
   needs_reconnect: "needs a reconnect",
   mass_delete_held: "deletions held for confirmation",
   items_held: "items held",
+  identity_changed: "the provider names it by another address",
 };
 
 /**

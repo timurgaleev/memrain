@@ -50,6 +50,24 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
+  // Value: protects=the owner sees how many Google accounts still lack Google's user id, which keeps refused grants
+  // unrevoked; fails_when=the count is missing or names an address; why_new=Google sub backfill
+  it("counts live Google accounts that have no provider user id yet", async () => {
+    const db = await open();
+    const e = db.storage.engine();
+    try {
+      await registerSource(e, { id: "cal", kind: "calendar", pathPrefix: "/cal" });
+      const old = await createAccount(e, { sourceId: "cal", provider: "google", services: ["calendar"], principalRef: "admin:operator", accountLabel: "old@example.test" });
+      await createAccount(e, { sourceId: "cal", provider: "google", services: ["calendar"], principalRef: "admin:operator", accountLabel: "new@example.test", config: { provider_user_id: "1234" } });
+      const r = await checkConnectorAccounts(e, ON);
+      expect(r.status).toBe("warn");
+      expect(r.detail).toContain("1 google account(s) have no provider user id yet");
+      expect(r.detail).not.toContain("old@example.test");
+      await e.query(`UPDATE connector_accounts SET status = 'revoked' WHERE id = $1`, [old.id]);
+      expect((await checkConnectorAccounts(e, ON)).detail).not.toContain("provider user id");
+    } finally { await db.close(); }
+  });
+
   it("warns about accounts that cannot sync, by provider and id, never by token", async () => {
     const db = await open();
     const e = db.storage.engine();

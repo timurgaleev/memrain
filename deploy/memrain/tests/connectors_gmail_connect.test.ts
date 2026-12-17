@@ -13,10 +13,11 @@ import { GOOGLE_FIXTURES, googleFetch, type GoogleWorld } from "./helpers/google
 import { registerSource } from "../src/core/sources.ts";
 import { kekFromBytes } from "../src/core/connectors/vault.ts";
 import { credentialMeta, getAccount, listAccounts, readCredential } from "../src/core/connectors/accounts.ts";
-import { completeConnect, ConnectError, connectorCallbackUri, startConnect, type ConnectDeps } from "../src/core/connectors/oauth-connect.ts";
+import { completeConnect, ConnectError, connectorCallbackUri, disconnectAccount, startConnect, type ConnectDeps } from "../src/core/connectors/oauth-connect.ts";
+import { listOpenNotices } from "../src/core/connectors/sync-store.ts";
 import { builtinProviders, ProviderRegistry } from "../src/core/connectors/providers.ts";
 import { GMAIL_API_ORIGIN, GMAIL_MIN_SPACING_MS, GOOGLE_CALENDAR_READONLY, GOOGLE_GMAIL_READONLY, googleProvider } from "../src/core/connectors/google/provider.ts";
-import { connectorRuntime } from "../src/core/connectors/runtime.ts";
+import { connectorRuntime, oauthTokenSource } from "../src/core/connectors/runtime.ts";
 
 setDefaultTimeout(30_000);
 
@@ -265,11 +266,130 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         const world: GoogleWorld = { calls: [], events: () => "eventsDelta" };
         const { d, cal, before } = await withCalendar(e, world);
         // The label is the email; a Workspace rename changes it for the same grant.
-        world.userinfo = { email: "renamed-owner@example.test", email_verified: true };
+        world.userinfo = { sub: String(GOOGLE_FIXTURES.userinfo!.sub), email: "renamed-owner@example.test", email_verified: true };
         const other = await connect(d, "mail", ["gmail"], onlyCalendar, world).catch(x => x);
         expect((other as ConnectError).code).toBe("scope_mismatch_not_revoked");
         expect(revokes(world)).toBe(0);
         expect(await readCredential(e, kek, cal.id)).toEqual(before);
+      } finally { await db.close(); }
+    });
+
+    const SUB = String(GOOGLE_FIXTURES.userinfo!.sub);
+    const unpin = (e: ConnectDeps["engine"], id: string) => e.query(`UPDATE connector_accounts SET config = config - 'provider_user_id' WHERE id = $1`, [id]);
+
+    // Value: protects=Google's sub tells one user's grant from another's; fails_when=a refused grant of another
+    // Google user stays live at Google, or one of the same user under a renamed address is revoked and ends the
+    // calendar; why_new=Google sub
+    it("revokes a refused grant of another Google user, and keeps one of the same user under a new address", async () => {
+      const db = await open();
+      try {
+        const e = db.storage.engine();
+        const world: GoogleWorld = { calls: [], events: () => "eventsDelta" };
+        const { d, cal, before } = await withCalendar(e, world);
+        expect((await getAccount(e, cal.id))!.config).toMatchObject({ provider_user_id: SUB });
+        world.userinfo = { sub: SUB, email: "renamed-owner@example.test", email_verified: true };
+        const same = await connect(d, "mail", ["gmail"], onlyCalendar, world).catch(x => x);
+        expect((same as ConnectError).code).toBe("scope_mismatch_not_revoked");
+        expect(revokes(world)).toBe(0);
+        world.userinfo = { sub: "200000000000000000001", email: "someone-else@example.test", email_verified: true };
+        const other = await connect(d, "mail", ["gmail"], onlyCalendar, world).catch(x => x);
+        expect((other as ConnectError).code).toBe("scope_mismatch");
+        expect(revokes(world)).toBe(1);
+        expect(await readCredential(e, kek, cal.id)).toEqual(before);
+      } finally { await db.close(); }
+    });
+
+    // Value: protects=an account connected before subs were stored may be the same user; fails_when=a refused grant is
+    // revoked while such an account lives and its calendar stops; why_new=conservative rule until the backfill ends
+    it("keeps a refused grant while a live Google account has no user id yet", async () => {
+      const db = await open();
+      try {
+        const e = db.storage.engine();
+        const world: GoogleWorld = { calls: [], events: () => "eventsDelta" };
+        const { d, cal } = await withCalendar(e, world);
+        await unpin(e, cal.id);
+        world.userinfo = { sub: "200000000000000000001", email: "someone-else@example.test", email_verified: true };
+        const other = await connect(d, "mail", ["gmail"], onlyCalendar, world).catch(x => x);
+        expect((other as ConnectError).code).toBe("scope_mismatch_not_revoked");
+        expect(revokes(world)).toBe(0);
+      } finally { await db.close(); }
+    });
+
+    // Value: protects=disconnecting Gmail leaves the same user's Calendar working; fails_when=the disconnect revokes the
+    // combined grant and ends the calendar's access; why_new=sibling-grant fix
+    it("disconnects Gmail without revoking while Calendar of the same Google user stays, and revokes the last one", async () => {
+      const db = await open();
+      try {
+        const e = db.storage.engine();
+        const world: GoogleWorld = { calls: [], events: () => "eventsDelta" };
+        const { d, cal, before } = await withCalendar(e, world);
+        const union = `openid ${EMAIL_URL} ${GOOGLE_CALENDAR_READONLY} ${GOOGLE_GMAIL_READONLY}`;
+        const mail = (await connect(d, "mail", ["gmail"], union, world)).account;
+        world.calls.length = 0;
+        expect(await disconnectAccount(d, mail.id)).toEqual({ revoked: false, credentialKept: false });
+        expect(revokes(world)).toBe(0);
+        expect(await readCredential(e, kek, mail.id)).toBeNull();
+        expect((await readCredential(e, kek, cal.id))?.tokens).toEqual(before!.tokens);
+        expect(await disconnectAccount(d, cal.id)).toEqual({ revoked: true, credentialKept: false });
+        expect(revokes(world)).toBe(1);
+      } finally { await db.close(); }
+    });
+
+    // Value: protects=Disconnect ends a grant that no live account of the same OAuth app shares, and never sends the
+    // current app's credentials with a token another app issued; fails_when=an account under another app (another
+    // grant) blocks the revoke, so the grant stays live with no copy left, or Google refuses a revoke carrying the
+    // wrong app's id; why_new=grant sharing counted per OAuth app
+    it("revokes on Disconnect past an account of another OAuth app, and sends another app's token alone", async () => {
+      const db = await open();
+      try {
+        const e = db.storage.engine();
+        const world: GoogleWorld = { calls: [], events: () => "eventsDelta" };
+        const { d, cal } = await withCalendar(e, world);
+        const union = `openid ${EMAIL_URL} ${GOOGLE_CALENDAR_READONLY} ${GOOGLE_GMAIL_READONLY}`;
+        const mail = (await connect(d, "mail", ["gmail"], union, world)).account;
+        expect((await getAccount(e, mail.id))!.config).toMatchObject({ oauth_client_id: ENV.MEMRAIN_GOOGLE_OAUTH_CLIENT_ID });
+        // The calendar was connected through another app (one switched outside the panel): that is another grant.
+        await e.query(`UPDATE connector_accounts SET config = config || '{"oauth_client_id":"other-app.apps.googleusercontent.com"}'::jsonb WHERE id = $1`, [cal.id]);
+        world.calls.length = 0;
+        expect(await disconnectAccount(d, mail.id)).toEqual({ revoked: true, credentialKept: false });
+        const sent = () => world.calls.filter(c => c.url.toString() === "https://oauth2.googleapis.com/revoke").map(c => c.body);
+        expect(sent()[0]?.get("client_id")).toBe(String(ENV.MEMRAIN_GOOGLE_OAUTH_CLIENT_ID));
+        world.calls.length = 0;
+        expect(await disconnectAccount(d, cal.id)).toEqual({ revoked: true, credentialKept: false });
+        expect(sent()).toHaveLength(1);
+        expect(sent()[0]?.get("token")).toBeTruthy();
+        expect(sent()[0]?.get("client_id")).toBeNull();
+        expect(sent()[0]?.get("client_secret")).toBeNull();
+      } finally { await db.close(); }
+    });
+
+    // Value: protects=accounts connected before subs were stored learn theirs without a reconnect; fails_when=the sub is
+    // never learned (refused grants stay unrevoked forever) or is learned under another address; why_new=backfill
+    it("learns the sub of an older account at its next renewal, only under its own address", async () => {
+      const db = await open();
+      try {
+        const e = db.storage.engine();
+        const world: GoogleWorld = { calls: [], events: () => "eventsDelta" };
+        const { cal } = await withCalendar(e, world);
+        const renew = async () => (await oauthTokenSource({
+          engine: e, kek, providers: builtinProviders(), provider: "google", accountId: cal.id, fetch: googleFetch(world), env: ENV, secret: () => {},
+        })).refresh((await readCredential(e, kek, cal.id))!.tokens.access_token);
+        await unpin(e, cal.id);
+        const kept = await readCredential(e, kek, cal.id);
+        world.userinfo = { sub: SUB, email: "renamed-owner@example.test", email_verified: true };
+        const held = await renew().then(() => null, (x: unknown) => x);
+        expect((held as Error).message).toMatch(/another address/);
+        expect(await readCredential(e, kek, cal.id)).toEqual(kept);
+        expect((await getAccount(e, cal.id))!.config.provider_user_id).toBeUndefined();
+        expect((await listOpenNotices(e)).map(n => [n.account_id, n.kind])).toEqual([[cal.id, "identity_changed"]]);
+        // A lookup that names nobody stores nothing either; the next run tries again.
+        world.userinfo = { email: "owner@example.test", email_verified: false };
+        expect(((await renew().then(() => null, (x: unknown) => x)) as Error).message).toMatch(/could not confirm/);
+        expect(await readCredential(e, kek, cal.id)).toEqual(kept);
+        delete world.userinfo;
+        await renew();
+        expect((await getAccount(e, cal.id))!.config).toMatchObject({ provider_user_id: SUB });
+        expect(await listOpenNotices(e)).toEqual([]);
       } finally { await db.close(); }
     });
 

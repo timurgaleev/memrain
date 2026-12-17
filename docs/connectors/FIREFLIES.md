@@ -149,6 +149,12 @@ its last run. Search the brain for the title of a recent meeting.
 
 ## Disconnecting
 
+Each account is pinned to the Fireflies user whose key connected it (Fireflies'
+user id). A new key for the same address but another Fireflies user is refused
+(`identity_mismatch`), so a reused address never brings another person's
+meetings into this source. An account connected before this pin is pinned by
+the next key saved for it.
+
 Disconnect the account on the Connections page. Memrain deletes the stored key.
 The key itself stays valid in Fireflies: regenerate it there if you want it
 dead. Pages already synced stay in the brain unless you also remove the

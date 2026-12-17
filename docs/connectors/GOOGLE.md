@@ -137,7 +137,10 @@ secret for the same client ID replaces the stored one and connected accounts
 keep working. A different client ID is another app: Google renews an
 account's access only for the app that granted it, so while accounts are
 connected the page asks you to confirm, and after the replacement every
-connected Google account must be reconnected.
+connected Google account must be reconnected. Each account remembers the app
+that connected it; if the app changes some other way (the environment
+variables below), that account asks for a reconnect instead of sending its
+token to the new app.
 
 (Alternatively, `MEMRAIN_GOOGLE_OAUTH_CLIENT_ID` and
 `MEMRAIN_GOOGLE_OAUTH_CLIENT_SECRET` in the process environment are used when
@@ -236,7 +239,8 @@ meeting from this week.
 | Google shows `Error 400: redirect_uri_mismatch` | The registered URI differs from what Memrain sent | Register the exact line from step 1 in the client (step 5), including `https` and no trailing slash |
 | Google shows `Error 403: access_denied` | The account is not a test user of an External app in Testing | Add it under **Audience > Test users** (step 4) |
 | Back in Memrain, the page reports `scope_mismatch` | A scope box was unticked on Google's consent page | Connect again and allow every listed access |
-| Back in Memrain, the page reports `scope_mismatch_not_revoked` or `identity_not_revoked` | The grant was refused while another Google account is connected here, so Memrain stored nothing and left the grant in place rather than risk ending that account's access | Connect again and allow every listed access |
+| Back in Memrain, the page reports `scope_mismatch_not_revoked` or `identity_not_revoked` | The grant was refused while a connected account of the same Google user (same Google id) is here, or one whose Google id is not known yet, so Memrain stored nothing and left the grant in place rather than risk ending that account's access | Connect again and allow every listed access |
+| The account shows the notice "the provider names it by another address" | It was connected before Memrain recorded Google's id for each account, and Google now names it by another address (renamed, or another user behind the grant), so its id was not recorded | Disconnect it and connect it again under the address Google now shows |
 | Back in Memrain, the page reports `provider_denied` | You chose **Cancel** on Google's consent page | Connect again |
 | The Connections page answers `no_client` | No OAuth client is stored for Google | Step 6 |
 | The Connections page answers `redirect_uri` | `MEMRAIN_PUBLIC_URL` is unset or not `https` | Fix the domain in your stack settings and redeploy |
@@ -248,9 +252,15 @@ meeting from this week.
 ## Disconnecting
 
 Disconnect the account on the Connections page. Memrain revokes the token at
-Google, then deletes the stored credential. Google revokes a grant as a whole,
-so a Gmail or Drive account of the same Google account connected with the same
-client loses its access too and turns `needs_reconnect`. If Google cannot be reached, the
+Google, then deletes the stored credential. Google revokes a grant as a whole:
+every account of the same Google user connected with the same client holds
+it. So while another account of that Google user (Gmail, Calendar or Drive)
+stays connected, Memrain deletes only this account's credential and does not
+revoke; the last one to go revokes the grant. Memrain tells Google users apart
+by Google's id (`sub`), recorded at connect, or at the next token renewal for
+an account connected before it was recorded; while any connected Google
+account has no recorded id yet, a disconnect does not revoke (doctor's
+`connector-accounts` check counts them). If Google cannot be reached, the
 account is parked as `error` (`revoke_failed`) and the credential is kept so
 the disconnect can be retried. You can also remove the access from
 the Google side at [myaccount.google.com/permissions](https://myaccount.google.com/permissions).

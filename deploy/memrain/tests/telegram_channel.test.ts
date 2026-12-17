@@ -582,6 +582,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
   // Value: protects=migration 205 reverting cleanly and reapplying once; fails_when=the down file leaves a table or column behind.
   it("migration 205 reverts and reapplies", async () => {
     const e = db.storage.engine();
+    await revertMigration(e, 224);
     await revertMigration(e, 223);
     await revertMigration(e, 222);
     await revertMigration(e, 221);
@@ -603,7 +604,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     await revertMigration(e, 205);
     await expect(e.query(`SELECT 1 FROM telegram_bot`)).rejects.toThrow();
     await expect(e.query(`SELECT telegram_state FROM notifications`)).rejects.toThrow();
-    expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual([205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223]);
+    expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual([205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224]);
     expect((await runMigrations(e)).applied).toEqual([]);
     expect((await e.query(`SELECT 1 FROM telegram_chats`)).rows).toEqual([]);
   });

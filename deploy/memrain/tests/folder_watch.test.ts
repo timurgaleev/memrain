@@ -17,6 +17,7 @@ import { _resetDaemonsForTesting, getDaemon } from "../src/core/daemons/registry
 import { enqueueDueDaemons } from "../src/core/daemons/scheduler.ts";
 import { _resetHandlersForTesting, getHandler } from "../src/core/jobs/handlers.ts";
 import type { JobRow } from "../src/core/jobs/types.ts";
+import { waitFor } from "./helpers/wait-for.ts";
 
 let tmp: string;
 let storage: Storage;
@@ -120,11 +121,11 @@ describe("folder watcher", () => {
       expect(watchers.isWatching("w")).toBe(true);
       // The watcher reports no "ready": a probe file written until it calls back proves it sees changes, on a loaded
       // machine as on an idle one, instead of a fixed sleep that a slow start outlasts.
-      for (let i = 0; calls.length === 0; i++) {
-        if (i === 100) throw new Error("the watcher never saw the probe file");
-        writeFileSync(join(root, "probe.md"), String(i));
-        await Bun.sleep(100);
-      }
+      let probe = 0;
+      await waitFor(() => {
+        writeFileSync(join(root, "probe.md"), String(probe++));
+        return calls.length > 0;
+      }, { timeoutMs: 10_000, intervalMs: 100, label: "the watcher never saw the probe file" });
       await settled(calls);
       calls.length = 0;
       writeFileSync(join(root, "~$lock.docx"), "lock");
@@ -132,12 +133,12 @@ describe("folder watcher", () => {
       expect(calls).toEqual([]);
       writeFileSync(join(root, "a.md"), "a");
       writeFileSync(join(root, "b.md"), "b");
-      for (let i = 0; i < 100 && calls.length === 0; i++) await Bun.sleep(100);
+      await waitFor(() => calls.length > 0, { timeoutMs: 10_000, intervalMs: 100, label: "the watcher never reported a.md/b.md" });
       await settled(calls);
       expect(calls).toEqual(["w"]);
     } finally {
       await watchers.closeAll();
     }
     expect(watchers.isWatching("w")).toBe(false);
-  }, 30_000);
+  }, 120_000);
 });

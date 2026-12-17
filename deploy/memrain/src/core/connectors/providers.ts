@@ -118,6 +118,13 @@ export interface ConnectorProvider {
    */
   combinedGrants?: boolean;
   /**
+   * `identify` names the provider's stable user id (Google's `sub`), and an
+   * account connected before ids were recorded learns it at its next renewal:
+   * the renewed access token is shown to `identify` once, and the id is stored
+   * when the address it names is still the account's own.
+   */
+  learnsUserIdOnRenewal?: true;
+  /**
    * The provider names a directory tenant in its endpoint paths (Microsoft):
    * `{tenant}` in authorizeUrl and tokenUrl is filled from the OAuth client's
    * tenant, else `default`.
@@ -227,10 +234,12 @@ export interface ApiKeyProvider {
    */
   refuseKey?(apiKey: string): "key_kind" | null;
   /**
-   * Check a key with the provider and return who owns it (the account label).
-   * Throws when the provider refuses the key or cannot be reached.
+   * Check a key with the provider and return who owns it: the account label,
+   * and the provider's id for that user when it names one (a new key of the
+   * same address but another user is then refused). Throws when the provider
+   * refuses the key or cannot be reached.
    */
-  verifyKey(ctx: { fetch: FetchFn; apiKey: string }): Promise<string>;
+  verifyKey(ctx: { fetch: FetchFn; apiKey: string }): Promise<string | ProviderIdentity>;
   /**
    * One account per provider login in the whole brain (GitHub's slugs carry the
    * login): the owner's paste of a login already connected in another source

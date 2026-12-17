@@ -21,6 +21,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await e.query(`DELETE FROM raw_data WHERE id = $1`, [raw]);
       expect((await e.query(`SELECT 1 FROM raw_data_origins`)).rows).toEqual([]);
 
+      await revertMigration(e, 224);
       await revertMigration(e, 223);
       await revertMigration(e, 222);
       await revertMigration(e, 221);
@@ -54,7 +55,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await revertMigration(e, 200);
       await revertMigration(e, 199);
       expect(await tables(e)).toEqual([]);
-      expect((await runMigrationsSwitched(e)).applied.map(m => m.id)).toEqual([199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223]);
+      expect((await runMigrationsSwitched(e)).applied.map(m => m.id)).toEqual([199, 200, 201, 202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224]);
       expect(await tables(e)).toEqual(["chat_answer_evidence", "raw_data_origins"]);
       expect((await runMigrations(e)).applied).toEqual([]);
     } finally { await db.close(); }

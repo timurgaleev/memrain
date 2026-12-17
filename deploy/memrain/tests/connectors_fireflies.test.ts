@@ -201,8 +201,8 @@ describe("transcriptVersion", () => {
 describe("verifyFirefliesKey", () => {
   it("returns the key owner's email from the user query", async () => {
     const fake = firefliesFetch({ user: () => "user" });
-    const label = await verifyFirefliesKey({ fetch: fake.fetch, apiKey: FIREFLIES_KEY });
-    expect(label).toBe("owner@example.com");
+    const owner = await verifyFirefliesKey({ fetch: fake.fetch, apiKey: FIREFLIES_KEY });
+    expect(owner).toEqual({ label: "owner@example.com", userId: "u-owner" });
     expect(fake.requests).toEqual([{ operation: "FirefliesUser", variables: {}, authorization: `Bearer ${FIREFLIES_KEY}` }]);
   });
 
@@ -228,6 +228,16 @@ describe("verifyFirefliesKey", () => {
       return new Response(JSON.stringify(noEmail.body), { status: 200, headers: noEmail.headers });
     }, apiKey: FIREFLIES_KEY }).catch((e: unknown) => e);
     expect((err as FirefliesKeyError).code).toBe("identity");
+  });
+
+  // Value: protects=a key whose user Fireflies does not name never connects; fails_when=an answer without user_id
+  // skips the account pin and lets another user's key replace a pinned one; why_new=Fireflies account pin
+  it("refuses an answer without a user id", async () => {
+    for (const userId of [undefined, "", "has space"]) {
+      const user = { ...(userId === undefined ? {} : { user_id: userId }), email: "owner@example.com" };
+      const err = await verifyFirefliesKey({ fetch: async () => Response.json({ data: { user } }), apiKey: FIREFLIES_KEY }).catch((e: unknown) => e);
+      expect((err as FirefliesKeyError).code).toBe("identity");
+    }
   });
 });
 

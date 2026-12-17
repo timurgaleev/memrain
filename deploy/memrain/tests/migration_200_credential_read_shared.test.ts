@@ -17,6 +17,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const e = db.storage.engine();
     try {
       // 221 dropped the table again; take it back off to see 200's own work.
+      await revertMigration(e, 224);
       await revertMigration(e, 223);
       await revertMigration(e, 222);
       await revertMigration(e, 221);
@@ -70,7 +71,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await e.query(`DELETE FROM sources WHERE id = 'wiki'`);
       expect((await e.query(`SELECT 1 FROM source_share_restrictions`)).rows).toEqual([]);
       // 221 then removes the lists again (an empty brain is switched by it).
-      expect((await runMigrations(e)).applied.map(m => m.id)).toEqual([221, 222, 223]);
+      expect((await runMigrations(e)).applied.map(m => m.id)).toEqual([221, 222, 223, 224]);
       expect(await hasTable(e)).toBe(false);
       expect((await runMigrations(e)).applied).toEqual([]);
     } finally { await db.close(); }

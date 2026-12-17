@@ -48,6 +48,17 @@ keep their names.
 
 ## [Unreleased]
 
+### Fixed
+
+- A connector account now renews its token only with the OAuth app that issued it. A refresh token works with that app alone, so when another app took over without the admin panel's reconnect step (the `MEMRAIN_<PROVIDER>_OAUTH_CLIENT_ID` environment variable changed), every renewal was refused, and the refusal held syncs for all accounts of the provider, including those the new app had connected. Each account now records the app that connected it (`oauth_client_id` in its settings); a renewal under another app asks for a reconnect of that one account and contacts nobody. A renewal that finishes after a reconnect through another app is not stored over the new grant. An account connected before this release records the app at its next successful renewal.
+- Disconnecting one Google account no longer ends the access of another connected account of the same Google user. Google revokes a grant as a whole, so disconnecting Gmail revoked the Calendar's access too. Connectors now record Google's user id (`sub`, from the `openid email` sign-in scopes already asked for, so the consent screen does not change): a disconnect revokes only when no other live account of that user remains, and a refused connect is revoked when it belongs to another Google user instead of being left in place whenever any Google account was connected. Accounts connected earlier learn the id at their next token renewal, only while Google still names them by the same address; otherwise the account shows a new notice (`identity_changed`, migration 224) and stays as it is. While any live Google account has no id yet, refused grants and disconnects are not revoked, and doctor's `connector-accounts` check counts those accounts.
+- A Fireflies account is pinned to the Fireflies user whose key connected it: a new key for the same address but another Fireflies user is refused (`identity_mismatch`) instead of syncing that person's meetings into the source. Accounts connected earlier are pinned by their next key.
+- **Disconnect** and refused connects count only live accounts of the same OAuth app (or of an unknown one) as sharing a Google or Slack grant, so an account under another app no longer stops a revoke. A token another app issued is sent to Google's revoke endpoint alone, without the current app's credentials.
+
+### Changed
+
+- Tests that wait for something asynchronous use one shared helper (`tests/helpers/wait-for.ts`) with a deadline and a named failure, instead of hand-written loops. `MEMRAIN_TEST_WAIT_MULTIPLIER` (1 to 4) stretches every such deadline on a slow machine.
+
 ## [0.28.3] — 2026-12-16
 
 ### Fixed

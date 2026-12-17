@@ -42,6 +42,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const e = db.storage.engine();
     try {
       // 221 dropped group_sources; take it back off to see 163's own work.
+      await revertMigration(e, 224);
       await revertMigration(e, 223);
       await revertMigration(e, 222);
       await revertMigration(e, 221);

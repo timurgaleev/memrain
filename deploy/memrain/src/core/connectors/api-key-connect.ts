@@ -21,12 +21,13 @@
 import type { Engine } from "../engine/interface.ts";
 import { heldByMember } from "../member-sources.ts";
 import { getSource } from "../sources.ts";
-import { cleanLabel, createAccount, findAccount, findAccountByUserId, getAccount, setAccountConfig, setAccountStatus, storeCredential, type ConnectorAccount } from "./accounts.ts";
+import { cleanLabel, createAccount, findAccount, findAccountByUserId, getAccount, readCredential, setAccountConfig, setAccountStatus, storeCredential, type ConnectorAccount } from "./accounts.ts";
 import { PASTED_TOKEN, PROVIDER_USER_ID } from "./model.ts";
 import { CONNECT_PLACER, type ConnectDeps } from "./oauth-connect.ts";
 import { applyConnectPlacement, approveConnectPlacement, type ApprovedPlacement, type ConnectPlacement } from "../collections.ts";
-import type { ApiKeyProvider, ConnectorProvider, PastedTokenGrant } from "./providers.ts";
+import type { ApiKeyProvider, ConnectorProvider, PastedTokenGrant, ProviderIdentity } from "./providers.ts";
 import { resolveNotice } from "./sync-store.ts";
+import type { Kek } from "./vault.ts";
 
 export type ApiKeyConnectErrorCode =
   | "connectors_disabled"
@@ -59,7 +60,7 @@ const MESSAGES: Record<ApiKeyConnectErrorCode, string> = {
   provider_unavailable: "the provider could not be reached to check the API key; try again",
   identity: "the provider did not say which account the API key belongs to",
   scope_mismatch: "the token may do more than read, or lacks a scope reading needs; it was not stored",
-  identity_mismatch: "an account of that name in this source belongs to another workspace",
+  identity_mismatch: "an account of that name in this source belongs to another user or workspace",
   member_source: "this source is a member's own; only that member connects accounts to it",
   service_not_allowed: "that provider cannot be connected from here",
   member_not_ready: "the member is not enabled or has no personal space yet",
@@ -130,24 +131,16 @@ export async function connectApiKey(deps: ConnectDeps, input: ApiKeyConnectInput
   const placement = await approveConnectPlacement(deps.engine, source.id, input.placement, CONNECT_PLACER);
   const principal = cleanLabel(input.principalRef, "principal", 200);
 
-  let owner: string;
-  try {
-    owner = await provider.verifyKey({ fetch: deps.fetch ?? (globalThis.fetch as NonNullable<ConnectDeps["fetch"]>), apiKey });
-  } catch (e) {
-    throw new ApiKeyConnectError(keyErrorCode(e));
-  }
-  let label: string;
-  try {
-    label = cleanLabel(owner, "account label", 320);
-  } catch {
-    throw new ApiKeyConnectError("identity");
-  }
+  const { label, userId } = await keyOwner(deps, provider, apiKey);
 
   const tokens = { access_token: apiKey };
+  // Asked before the transaction: the provider is never called while rows are locked.
+  const storedKeyUser = await legacyKeyUser(deps, provider, await findAccount(deps.engine, source.id, provider.id, label));
   return deps.engine.transaction(async (tx) => {
     await placeIn(tx, source.id, placement);
     const existing = await findAccount(tx, source.id, provider.id, label);
     if (existing) {
+      await pinKeyOwner(tx, kek, existing.id, userId, storedKeyUser);
       await storeCredential(tx, kek, existing, tokens, { scopes: [], expiresAt: null });
       await setAccountStatus(tx, existing.id, "active", null);
       // The new grant answers the sync engine's reconnect notice; with sync off no run would.
@@ -157,10 +150,81 @@ export async function connectApiKey(deps: ConnectDeps, input: ApiKeyConnectInput
     if (provider.oneAccountPerLogin && await loginConnectedInOtherSource(tx, provider.id, label, source.id)) {
       throw new ApiKeyConnectError("account_in_other_source");
     }
-    const created = await createAccount(tx, { sourceId: source.id, provider: provider.id, services, principalRef: principal, accountLabel: label });
+    const created = await createAccount(tx, {
+      sourceId: source.id, provider: provider.id, services, principalRef: principal, accountLabel: label, config: ownerConfig(userId),
+    });
     await storeCredential(tx, kek, created, tokens, { scopes: [], expiresAt: null });
     return { account: created, reconnected: false };
   });
+}
+
+/** Who owns a pasted key, as the provider names it: the account label, and the provider's user id when it names one. */
+async function keyOwner(deps: ConnectDeps, provider: ApiKeyProvider, apiKey: string): Promise<{ label: string; userId: string | null }> {
+  let owner: string | ProviderIdentity;
+  try {
+    owner = await provider.verifyKey({ fetch: deps.fetch ?? (globalThis.fetch as NonNullable<ConnectDeps["fetch"]>), apiKey });
+  } catch (e) {
+    throw new ApiKeyConnectError(keyErrorCode(e));
+  }
+  try {
+    const who = typeof owner === "string" ? { label: owner } : owner;
+    return { label: cleanLabel(who.label, "account label", 320), userId: who.userId === undefined ? null : cleanLabel(who.userId, "user id", 200) };
+  } catch {
+    throw new ApiKeyConnectError("identity");
+  }
+}
+
+function ownerConfig(userId: string | null): Record<string, unknown> {
+  return userId === null ? {} : { [PROVIDER_USER_ID]: userId };
+}
+
+/**
+ * An account is pinned to the provider user whose key first named one: a key
+ * of another user for the same address (a reused or reassigned address) is
+ * refused, so it never syncs that person's data into this source. The row is
+ * locked and read again, so two pastes at once compare against the pin the
+ * other one wrote. An account stored before keys named a user is checked
+ * against the key it holds (`legacy`, asked before the transaction), while it
+ * still holds that key, and pinned by its new key.
+ */
+async function pinKeyOwner(tx: Engine, kek: Kek, accountId: string, userId: string | null, legacy: LegacyKeyUser | null): Promise<void> {
+  if (userId === null) return;
+  // scope: operator-only the paste locks the one row its key is written to
+  const row = await tx.query<{ pinned: string | null }>(
+    `SELECT config->>$2 AS pinned FROM connector_accounts WHERE id = $1 FOR UPDATE`, [accountId, PROVIDER_USER_ID]);
+  const pinned = row.rows[0]?.pinned ?? null;
+  let stored = pinned;
+  if (stored === null && legacy !== null && (await readCredential(tx, kek, accountId).catch(() => null))?.tokens.access_token === legacy.key) {
+    stored = legacy.userId;
+  }
+  if (stored !== null && stored !== userId) throw new ApiKeyConnectError("identity_mismatch");
+  if (pinned === null) await setAccountConfig(tx, accountId, { [PROVIDER_USER_ID]: userId });
+}
+
+interface LegacyKeyUser {
+  /** The stored key that was asked. */
+  key: string;
+  userId: string;
+}
+
+/**
+ * For an account stored before keys named their user: the user its stored key
+ * names, asked before the new key replaces it. Null when the account is
+ * pinned already, holds no key, or the key no longer answers (expired or
+ * revoked, the usual reason to paste a new one): such an account is pinned by
+ * the new key unchecked.
+ */
+async function legacyKeyUser(deps: ConnectDeps, provider: ApiKeyProvider, account: ConnectorAccount | null): Promise<LegacyKeyUser | null> {
+  if (account === null || account.config[PROVIDER_USER_ID] !== undefined || !deps.kek) return null;
+  const cred = await readCredential(deps.engine, deps.kek, account.id).catch(() => null);
+  if (cred === null) return null;
+  try {
+    const key = cred.tokens.access_token;
+    const who = await provider.verifyKey({ fetch: deps.fetch ?? (globalThis.fetch as NonNullable<ConnectDeps["fetch"]>), apiKey: key });
+    return typeof who === "string" || who.userId === undefined ? null : { key, userId: who.userId };
+  } catch {
+    return null;
+  }
 }
 
 /** Whether a live account of `provider` for this login sits in another source, whoever connected it. */

@@ -101,7 +101,9 @@ const UNNAMED_SPEAKER_RE = /^speaker(?: \d{1,4})?$/i;
 export const STREAM_TRANSCRIPTS = "transcripts";
 export const STREAM_RECONCILE = "transcripts.reconcile";
 
-const USER_QUERY = "query FirefliesUser { user { email name } }";
+const USER_QUERY = "query FirefliesUser { user { user_id email name } }";
+/** Fireflies' id for a user: stays with the person when an address is reused. */
+const FIREFLIES_USER_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const LIST_QUERY = `query FirefliesTranscripts($fromDate: DateTime, $toDate: DateTime, $limit: Int, $skip: Int) {
   transcripts(fromDate: $fromDate, toDate: $toDate, limit: $limit, skip: $skip) {
     id title date duration organizer_email participants meeting_info { summary_status }
@@ -213,8 +215,8 @@ export class FirefliesKeyError extends Error {
   }
 }
 
-/** Ask Fireflies who owns `apiKey`; the owner's email becomes the account label. */
-export async function verifyFirefliesKey(ctx: { fetch: FetchFn; apiKey: string }): Promise<string> {
+/** Ask Fireflies who owns `apiKey`: the owner's email becomes the account label, its user id the account's pin. */
+export async function verifyFirefliesKey(ctx: { fetch: FetchFn; apiKey: string }): Promise<{ label: string; userId: string }> {
   let res: Response;
   let text: string;
   try {
@@ -240,9 +242,12 @@ export async function verifyFirefliesKey(ctx: { fetch: FetchFn; apiKey: string }
   const err = firstError(body);
   if (res.status === 401 || (err !== null && classOf(err).class === "auth_required")) throw new FirefliesKeyError("key_rejected");
   if (!res.ok || err !== null) throw new FirefliesKeyError(res.status === 403 || err?.status === 403 ? "key_rejected" : "provider_unavailable");
-  const email = (body as { data?: { user?: { email?: unknown } } } | null)?.data?.user?.email;
+  const user = (body as { data?: { user?: { email?: unknown; user_id?: unknown } } } | null)?.data?.user;
+  const email = user?.email;
   if (typeof email !== "string" || !EMAIL_RE.test(email.trim()) || email.length > 320) throw new FirefliesKeyError("identity");
-  return email.trim().toLowerCase();
+  // The user id pins the account: an answer without one cannot tell this key's user from another's.
+  if (typeof user?.user_id !== "string" || !FIREFLIES_USER_ID_RE.test(user.user_id)) throw new FirefliesKeyError("identity");
+  return { label: email.trim().toLowerCase(), userId: user.user_id };
 }
 
 // ---------------------------------------------------------------------------

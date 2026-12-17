@@ -440,6 +440,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     try {
       await seed(e);
       await addChannel(e, { type: "slack", url: SLACK }, ENV);
+      await revertMigration(e, 224);
       await revertMigration(e, 223);
       await revertMigration(e, 222);
       await revertMigration(e, 221);
@@ -464,7 +465,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
                 ('acme', 'needs_reconnect', $1, 'off', NULL, 0, 'failed', 5, NULL)`,
         [ACCOUNT],
       );
-      expect((await runMigrationsSwitched(e)).applied.map(m => m.id)).toEqual([207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223]);
+      expect((await runMigrationsSwitched(e)).applied.map(m => m.id)).toEqual([207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224]);
       await expect(e.query(`SELECT webhook_state FROM notifications`)).rejects.toThrow();
       const moved = await e.query<{ kind: string; type: string; state: string; attempts: number; next_at: string | null }>(
         `SELECT n.kind, c.type, d.state, d.attempts, d.next_at::text AS next_at
@@ -478,6 +479,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       ]);
       // A health notification has no place before 207: rolling back drops it, and puts the states back.
       await e.query(`INSERT INTO notifications (source_id, kind, ref) VALUES ('default', 'disk_low', '/')`);
+      await revertMigration(e, 224);
       await revertMigration(e, 223);
       await revertMigration(e, 222);
       await revertMigration(e, 221);
@@ -502,7 +504,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         { kind: "items_held", webhook_state: "pending", webhook_attempts: 2, telegram_state: "delivered" },
         { kind: "needs_reconnect", webhook_state: "off", webhook_attempts: 0, telegram_state: "failed" },
       ]);
-      expect((await runMigrationsSwitched(e)).applied.map(m => m.id)).toEqual([207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223]);
+      expect((await runMigrationsSwitched(e)).applied.map(m => m.id)).toEqual([207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224]);
       expect((await runMigrations(e)).applied).toEqual([]);
     } finally { await db.close(); }
   });

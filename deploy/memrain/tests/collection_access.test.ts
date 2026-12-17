@@ -279,6 +279,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     try {
       const e = db.storage.engine();
       // Built as the switch found the brain: members added before it, then the collections written by hand.
+      await revertMigration(e, 224);
       await revertMigration(e, 223);
       await revertMigration(e, 222);
       await revertMigration(e, 221);

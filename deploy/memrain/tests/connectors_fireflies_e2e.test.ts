@@ -119,6 +119,32 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect((await readCredential(e, kek, account.id))?.tokens.access_token).toBe(FIREFLIES_KEY);
     expect(await rowsContaining(e, FIREFLIES_KEY)).toEqual([]);
     expect(ops(fake.requests)).toEqual(["FirefliesUser"]);
+    expect(account.config).toMatchObject({ provider_user_id: "u-owner" });
+  });
+
+  // Value: protects=a new key for the same address but another Fireflies user never takes over the account; fails_when=
+  // the account syncs another person's meetings into this source after a key swap; why_new=account pin per source
+  it("refuses a key of another Fireflies user for the same address, and pins an account connected before the pin", async () => {
+    const OTHER_KEY = ["ff", "key", "fedcba9876543210"].join("-");
+    const otherUser = ff("user");
+    (otherUser.body as { data: { user: { user_id: string } } }).data.user.user_id = "u-someone-else";
+    // Each key names its own user: the connected one Owen, the new one someone else under the same address.
+    const byKey: FetchFn = async (url, init) => {
+      const key = (new Headers(init.headers).get("authorization") ?? "").replace(/^Bearer /, "");
+      return firefliesFetch({ user: () => (key === OTHER_KEY ? otherUser : "user") }, key).fetch(url, init);
+    };
+    const paste = (apiKey: string) => connectApiKey({ engine: e, kek, providers: providers(), fetch: byKey, env: ENV },
+      { provider: "fireflies", sourceId: SOURCE, apiKey, principalRef: "admin:operator" });
+    const first = (await paste(FIREFLIES_KEY)).account;
+    expect(first.config).toMatchObject({ provider_user_id: "u-owner" });
+    expect(((await paste(OTHER_KEY).catch((x: unknown) => x)) as { code?: string }).code).toBe("identity_mismatch");
+    // Unpinned (connected before the pin), the key it holds still names its user: another user's key is refused too.
+    await e.query(`UPDATE connector_accounts SET config = config - 'provider_user_id' WHERE id = $1`, [first.id]);
+    expect(((await paste(OTHER_KEY).catch((x: unknown) => x)) as { code?: string }).code).toBe("identity_mismatch");
+    expect((await readCredential(e, kek, first.id))?.tokens.access_token).toBe(FIREFLIES_KEY);
+    // Its own user's next key pins it.
+    expect((await paste(FIREFLIES_KEY)).reconnected).toBe(true);
+    expect((await getAccount(e, first.id))!.config).toMatchObject({ provider_user_id: "u-owner" });
   });
 
   it("refuses a rejected key, a malformed key, a source of the wrong kind and a closed vault", async () => {

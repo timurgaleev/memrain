@@ -30,11 +30,12 @@ import { ConnectorClient, connectorRequestTimeoutMs, type FetchFn, type TokenSou
 import { enrichConnectorPage } from "./enrich-deterministic.ts";
 import { recordLoopThread } from "../loops/store.ts";
 import { limiterFor } from "./limiter.ts";
-import { accountRef, ownAddresses, PASTED_TOKEN, type ConnectorDataKind } from "./model.ts";
+import { accountRef, OAUTH_CLIENT_ID, ownAddresses, PASTED_TOKEN, PROVIDER_USER_ID, type ConnectorDataKind } from "./model.ts";
 import { clearClientHold, clientHeld, recordClientRejection } from "./client-holds.ts";
 import { renewalApp, resolveClient } from "./oauth-connect.ts";
 import { builtinProviders, oauthEndpoints, type ConnectorProvider, type ProviderRegistry } from "./providers.ts";
 import { softDeleteUpstreamPage, sweepRetention } from "./retention.ts";
+import { openNotice, resolveNotice } from "./sync-store.ts";
 import type { SyncAccount, SyncDeps } from "./sync-engine.ts";
 import { registerConnectorSync, type ConnectorSyncRuntime } from "./sync-job.ts";
 import { createTokenProvider, tokenEndpointRefresh, type CredentialStore, type RefreshFn } from "./token-provider.ts";
@@ -94,8 +95,12 @@ export function toSyncAccount(a: ConnectorAccount): SyncAccount {
   };
 }
 
-/** The token provider's view of a vault credential. */
-export function vaultCredentialStore(engine: Engine, kek: Kek): CredentialStore {
+/**
+ * The token provider's view of a vault credential. With `issuedBy`, a renewal
+ * is stored only while the account is still pinned to that OAuth client: a
+ * reconnect through another app while the renewal was in flight wins.
+ */
+export function vaultCredentialStore(engine: Engine, kek: Kek, issuedBy?: string): CredentialStore {
   return {
     async read(accountId) {
       const c = await readCredential(engine, kek, accountId);
@@ -111,7 +116,7 @@ export function vaultCredentialStore(engine: Engine, kek: Kek): CredentialStore 
       const stored = account !== null && await renewCredential(engine, kek, account, {
         access_token: credential.accessToken,
         ...(credential.refreshToken ? { refresh_token: credential.refreshToken } : {}),
-      }, { expiresAt: credential.expiresAt });
+      }, { expiresAt: credential.expiresAt, ...(issuedBy === undefined ? {} : { issuedBy }) });
       // Not a reconnect case: the owner or operator stopped the account while
       // the token was being renewed, and the run ends without storing it.
       if (!stored) throw new Error("the account was disconnected or paused while its token was renewed; the new token was not stored");
@@ -179,6 +184,12 @@ export async function oauthTokenSource(opts: OAuthTokenSourceOptions): Promise<T
   });
   const now = opts.now ?? Date.now;
   const refresh: RefreshFn = async (refreshToken) => {
+    // A refresh token renews only with the app that issued it: under another app the provider would refuse it,
+    // and that refusal would hold every account of the provider (client-holds.ts), the ones the new app issued too.
+    const pinned = (await getAccount(opts.engine, opts.accountId))?.config[OAUTH_CLIENT_ID];
+    if (pinned !== undefined && pinned !== client.clientId) {
+      throw new ReauthRequiredError("the account was connected through another OAuth app; reconnect it to renew with the current one");
+    }
     let renewed: Awaited<ReturnType<RefreshFn>>;
     try {
       renewed = await endpoint(refreshToken);
@@ -189,6 +200,10 @@ export async function oauthTokenSource(opts: OAuthTokenSourceOptions): Promise<T
       throw e;
     }
     await clearClientHold(opts.engine, provider.id);
+    // An account connected before the pin renewed with this app, so this app issued its grant; a reconnect's pin wins.
+    if (pinned === undefined) await pinIssuingClient(opts.engine, opts.accountId, client.clientId);
+    // Before the renewed tokens are stored: a renewal whose user is not confirmed is never used.
+    if (provider.learnsUserIdOnRenewal === true) await learnUserId(opts.engine, provider, opts.accountId, renewed.accessToken, opts.fetch);
     // An account connected before its tenant was recorded gets it from its next renewal.
     const learned = provider.sync?.refreshedConfig?.({ idToken: renewed.idToken ?? null }) ?? null;
     if (learned !== null) {
@@ -202,11 +217,58 @@ export async function oauthTokenSource(opts: OAuthTokenSourceOptions): Promise<T
   return createTokenProvider({
     engine: opts.engine,
     accountId: opts.accountId,
-    store: vaultCredentialStore(opts.engine, opts.kek),
+    store: vaultCredentialStore(opts.engine, opts.kek, client.clientId),
     refresh,
     onSecret: opts.secret,
     ...(opts.now ? { now: opts.now } : {}),
   });
+}
+
+/**
+ * Record the provider's user id of an account connected before ids were
+ * recorded, from the access token a renewal just returned, before that
+ * renewal is stored. Only while the address the provider names is still the
+ * account's label. Another address (a renamed account, or another user behind
+ * the grant) stores nothing, opens the account's `identity_changed` notice and
+ * holds the account for the owner. A lookup that fails (the provider
+ * unreachable, an answer that names nobody) stores nothing either: the
+ * renewal fails and the next run tries again, so an account never syncs on a
+ * renewal whose user was not confirmed.
+ */
+async function learnUserId(engine: Engine, provider: ConnectorProvider, accountId: string, accessToken: string, fetch: FetchFn): Promise<void> {
+  const account = await getAccount(engine, accountId);
+  if (account === null || account.config[PROVIDER_USER_ID] !== undefined) return;
+  let who: Awaited<ReturnType<ConnectorProvider["identify"]>>;
+  try {
+    who = await provider.identify({ fetch, accessToken, tokenResponse: {}, services: account.services });
+  } catch {
+    throw new Error(`could not confirm which ${provider.id} user this account is; the renewal was not stored and the next run tries again`);
+  }
+  if (typeof who === "string" || who.userId === undefined) {
+    throw new Error(`${provider.id} named no user id for this account; the renewal was not stored and the next run tries again`);
+  }
+  if (who.label.trim().toLowerCase() !== account.account_label.trim().toLowerCase()) {
+    await openNotice(engine, accountId, "identity_changed",
+      `${provider.id} names this account by another address now, so it stopped syncing; disconnect it and connect it again under that address`);
+    throw new ReauthRequiredError(`${provider.id} names this account by another address now; disconnect it and connect it again under that address`);
+  }
+  // scope: operator-only the sync worker records the identity of the account it is running
+  await engine.query(
+    `UPDATE connector_accounts SET config = config || jsonb_build_object($2::text, $3::text), updated_at = NOW()
+      WHERE id = $1 AND NOT (config ? $2)`,
+    [accountId, PROVIDER_USER_ID, who.userId],
+  );
+  await resolveNotice(engine, accountId, "identity_changed");
+}
+
+/** Pin an account to the OAuth client that renewed it, unless something pinned it first. */
+async function pinIssuingClient(engine: Engine, accountId: string, clientId: string): Promise<void> {
+  // scope: operator-only the sync worker pins the account it is running
+  await engine.query(
+    `UPDATE connector_accounts SET config = config || jsonb_build_object($2::text, $3::text), updated_at = NOW()
+      WHERE id = $1 AND NOT (config ? $2)`,
+    [accountId, OAUTH_CLIENT_ID, clientId],
+  );
 }
 
 export function connectorRuntime(storage: Storage, opts: ConnectorRuntimeOptions): ConnectorSyncRuntime {

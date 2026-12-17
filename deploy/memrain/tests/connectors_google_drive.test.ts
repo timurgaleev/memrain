@@ -292,6 +292,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     try {
       const e = db.storage.engine();
       await registerSource(e, { id: SOURCE, kind: "drive", pathPrefix: "drive/" });
+      await revertMigration(e, 224);
       await revertMigration(e, 223);
       await revertMigration(e, 222);
       await revertMigration(e, 221);
@@ -316,7 +317,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await e.query(`DELETE FROM sources WHERE id = $1`, [SOURCE]);
       await revertMigration(e, 203);
       await expect(e.query(`INSERT INTO sources (id, kind, path_prefix) VALUES ('d', 'drive', 'drive/')`)).rejects.toThrow();
-      expect((await runMigrationsSwitched(e)).applied.map(m => m.id)).toEqual([203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223]);
+      expect((await runMigrationsSwitched(e)).applied.map(m => m.id)).toEqual([203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224]);
     } finally { await db.close(); }
   });
 

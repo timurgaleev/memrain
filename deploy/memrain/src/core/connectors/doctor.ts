@@ -40,6 +40,7 @@ export async function checkConnectorAccounts(engine: Engine, env: NodeJS.Process
   }
 
   problems.push(...await memberAccountProblems(engine));
+  problems.push(...await unknownIdentityProblems(engine));
 
   if (total === 0 && problems.length === 0) {
     const flagSet = (env.MEMRAIN_CONNECTORS_ENABLED ?? "").trim() !== "";
@@ -58,6 +59,23 @@ export async function checkConnectorAccounts(engine: Engine, env: NodeJS.Process
   }
   if (problems.length === 0) return { ok: true, status: "ok", detail: `${total} connector account(s), all active` };
   return { ok: true, status: "warn", detail: problems.join("; ") };
+}
+
+/**
+ * Live accounts of a provider that combines grants (Google) whose provider
+ * user id is not recorded yet: while any is left, a refused grant of that
+ * provider is never revoked, since it may be that account's. Each learns its
+ * id at its next token renewal; one that never renews (paused, parked) keeps
+ * it unknown until it is reconnected.
+ */
+async function unknownIdentityProblems(engine: Engine): Promise<string[]> {
+  const r = await engine.query<{ provider: string; n: number | string }>(
+    // scope: operator-only doctor counts accounts brain-wide, never reads them
+    `SELECT provider, count(*) AS n FROM connector_accounts
+      WHERE provider = 'google' AND status <> 'revoked' AND NOT (config ? 'provider_user_id')
+      GROUP BY provider ORDER BY provider`,
+  );
+  return r.rows.map((row) => `${Number(row.n)} ${row.provider} account(s) have no provider user id yet (learned at the next token renewal, or by a reconnect); until then a refused ${row.provider} connect is not revoked`);
 }
 
 function named<T extends { id: string; provider: string }>(rows: T[], why: (row: T) => string): string {

@@ -26,13 +26,14 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         WHERE c.conrelid = 'webhook_tokens'::regclass AND c.contype = 'p' ORDER BY array_position(c.conkey, a.attnum)`,
     )).rows.map((r) => r.col);
     try {
-      expect(Math.max(...discoverMigrations().map((m) => m.id))).toBe(223);
+      expect(Math.max(...discoverMigrations().map((m) => m.id))).toBe(224);
       await registerSource(e, { id: "notes", kind: "vault", pathPrefix: "/notes" });
       await registerSource(e, { id: "person-alice", kind: "other", pathPrefix: "/person-alice" });
       await addMember(e, "alice", { personalSource: "person-alice" }, OPS);
 
       await asSwitchedByTest(e);
 
+      await revertMigration(e, 224);
       await revertMigration(e, 223);
       await revertMigration(e, 222);
       await revertMigration(e, 221);
@@ -51,7 +52,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         `INSERT INTO webhook_tokens (integration, source_id, token_hash, previous_hash, previous_expires_at, rotated_at, last_used_at)
          VALUES ('voicenotes', 'notes', $1, $2, now() + interval '30 minutes', now(), now())`, [H("a"), H("b")]);
       const before = await row();
-      expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual([212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223]);
+      expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual([212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224]);
       expect(await row()).toEqual(before!);
       expect((await e.query(`SELECT owner_key, member_id FROM webhook_tokens`)).rows).toEqual([{ owner_key: "operator", member_id: null }]);
       expect(await pk()).toEqual(["integration", "owner_key"]);
@@ -69,6 +70,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
 
       // Back to one row per integration: the members' URLs go, the owner's stays as it was.
       await asSwitchedByTest(e);
+      await revertMigration(e, 224);
       await revertMigration(e, 223);
       await revertMigration(e, 222);
       await revertMigration(e, 221);
@@ -86,7 +88,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await expect(e.query(`SELECT owner_key FROM webhook_tokens`)).rejects.toThrow();
       await expect(e.query(`SELECT member_id FROM webhook_tokens`)).rejects.toThrow();
       expect(await pk()).toEqual(["integration"]);
-      expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual([212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223]);
+      expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual([212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224]);
       expect(await row()).toEqual(before!);
       expect((await runMigrations(e)).applied).toEqual([]);
     } finally { await db.close(); }

@@ -12,7 +12,7 @@ import { randomUUID } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
 import type { EchoDictionary } from "../secret-scan.ts";
 import { credentialAad, seal, unseal, type Kek } from "./vault.ts";
-import { PROVIDER_USER_ID } from "./model.ts";
+import { OAUTH_CLIENT_ID, PROVIDER_USER_ID } from "./model.ts";
 
 export const CONNECTOR_ACCOUNT_STATUSES = ["active", "paused", "needs_reconnect", "revoked", "error"] as const;
 export type ConnectorAccountStatus = (typeof CONNECTOR_ACCOUNT_STATUSES)[number];
@@ -353,7 +353,11 @@ export async function renewCredential(
   kek: Kek,
   account: Pick<ConnectorAccount, "id" | "provider">,
   tokens: TokenSet,
-  opts: { expiresAt: Date | null },
+  opts: {
+    expiresAt: Date | null;
+    /** The OAuth client that renewed the tokens: stored only while the account is still pinned to it (or to none). */
+    issuedBy?: string;
+  },
 ): Promise<boolean> {
   if (typeof tokens.access_token !== "string" || tokens.access_token === "") {
     throw new ConnectorAccountError("credential has no access token");
@@ -364,15 +368,26 @@ export async function renewCredential(
     ...(tokens.token_type ? { token_type: tokens.token_type } : {}),
   });
   const sealed = seal(kek, body, credentialAad(account.id, account.provider, kek.id));
-  const r = await engine.query(
-    // scope: operator-only the sync worker renews the credential of the account it is running
-    `UPDATE connector_credentials SET kek_id = $2, nonce = $3, ciphertext = $4, expires_at = $5, updated_at = NOW()
-      WHERE account_id = $1
-        AND EXISTS (SELECT 1 FROM connector_accounts a WHERE a.id = $1 AND a.provider = $6 AND a.status = 'active')
-      RETURNING account_id`,
-    [account.id, sealed.kek_id, sealed.nonce, sealed.ciphertext, opts.expiresAt?.toISOString() ?? null, account.provider],
-  );
-  return r.rows.length > 0;
+  return engine.transaction(async (tx) => {
+    // The account row first, as a reconnect locks it before it writes the credential: a reconnect or disconnect that
+    // commits while this waits is seen here (its status or pin), and its credential is never overwritten.
+    const live = await tx.query(
+      // scope: operator-only the sync worker renews the credential of the account it is running
+      `SELECT 1 FROM connector_accounts
+        WHERE id = $1 AND provider = $2 AND status = 'active'
+          AND ($3::text IS NULL OR NOT (config ? $4) OR config->>$4 = $3)
+        FOR UPDATE`,
+      [account.id, account.provider, opts.issuedBy ?? null, OAUTH_CLIENT_ID],
+    );
+    if (live.rows.length === 0) return false;
+    const r = await tx.query(
+      // scope: operator-only the sync worker renews the credential of the account it is running
+      `UPDATE connector_credentials SET kek_id = $2, nonce = $3, ciphertext = $4, expires_at = $5, updated_at = NOW()
+        WHERE account_id = $1 RETURNING account_id`,
+      [account.id, sealed.kek_id, sealed.nonce, sealed.ciphertext, opts.expiresAt?.toISOString() ?? null],
+    );
+    return r.rows.length > 0;
+  });
 }
 
 /**

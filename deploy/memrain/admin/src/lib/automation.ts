@@ -5,7 +5,7 @@ import { fmtInt, fmtUsd } from "./format.ts";
 export type Tone = "ok" | "warn" | "error" | "idle";
 
 export interface ConnectorNotice {
-  kind: "needs_reconnect" | "mass_delete_held" | "items_held";
+  kind: "needs_reconnect" | "mass_delete_held" | "items_held" | "identity_changed";
   detail: string;
   created_at: string;
 }

@@ -30,6 +30,7 @@ import {
 import { registerSource } from "../src/core/sources.ts";
 import { kekFromBytes } from "../src/core/connectors/vault.ts";
 import { credentialMeta, getAccount, readCredential } from "../src/core/connectors/accounts.ts";
+import { listClientHolds } from "../src/core/connectors/client-holds.ts";
 import { getOAuthClient, setOAuthClient } from "../src/core/connectors/oauth-clients.ts";
 import { builtinProviders } from "../src/core/connectors/providers.ts";
 import { completeConnect, ConnectError, connectorCallbackUri, disconnectAccount, startConnect, type ConnectDeps } from "../src/core/connectors/oauth-connect.ts";
@@ -267,7 +268,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await e.query(`UPDATE connector_accounts SET config = config || '{"mailbox_address":"stale@example.test","calendars":["x"]}'::jsonb WHERE id = $1`, [work.account.id]);
       const again = await connect(deps(e, { calls: [] }), "work-mail", ["outlook_mail"]);
       expect(again.reconnected).toBe(true);
-      expect(again.account.config).toEqual({ mailbox_address: "owner.alias@example.test", calendars: ["x"], provider_user_id: "87d349ed-44d7-43e1-9a83-5f2406dee5bd" });
+      expect(again.account.config).toEqual({ mailbox_address: "owner.alias@example.test", calendars: ["x"], provider_user_id: "87d349ed-44d7-43e1-9a83-5f2406dee5bd", oauth_client_id: ENV.MEMRAIN_MICROSOFT_OAUTH_CLIENT_ID });
     } finally { await db.close(); }
   });
 
@@ -295,7 +296,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const phone = await connect(deps(e, { calls: [], me: "mePhone" }), "work-mail", ["outlook_mail"]);
       expect(phone.account.account_label).toBe("+4915100000000");
       expect(phone.noAddress).toBe(true);
-      expect(phone.account.config).toEqual({ provider_user_id: "00a1b2c3d4e5f607" });
+      expect(phone.account.config).toEqual({ provider_user_id: "00a1b2c3d4e5f607", oauth_client_id: ENV.MEMRAIN_MICROSOFT_OAUTH_CLIENT_ID });
       const bare = await connect(deps(e, { calls: [], me: "meNoAddress" }), "work-mail", ["outlook_mail"]);
       expect(bare.account.account_label).toBe("22222222-3333-4444-5555-a66666666666");
       expect(bare.noAddress).toBe(true);
@@ -385,6 +386,64 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect((await readCredential(e, kek, done.account.id))?.tokens).toMatchObject({
         access_token: MS_ROTATED_ACCESS_TOKEN, refresh_token: MS_ROTATED_REFRESH_TOKEN,
       });
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a refresh token is sent only to the app that issued it; fails_when=an app swapped outside the
+  // admin panel (an environment change) renews every account with the wrong app and holds the provider's syncs;
+  // why_new=pin of the issuing OAuth client per account; seam=oauthTokenSource
+  it("renews only with the app that issued the grant, and pins an account connected before the pin", async () => {
+    const db = await open();
+    const e = db.storage.engine();
+    try {
+      await sources(e);
+      const done = await connect(deps(e, { calls: [] }), "work-mail", ["outlook_mail"]);
+      expect(done.account.config).toMatchObject({ oauth_client_id: ENV.MEMRAIN_MICROSOFT_OAUTH_CLIENT_ID });
+      // Another app takes over without the panel's reconnect step (the environment changed, or the row was written by hand).
+      await setOAuthClient(e, kek, "microsoft", "client-id-2", "secret-value", null);
+      const world: MicrosoftWorld = { calls: [] };
+      const source = await oauthTokenSource({
+        engine: e, kek, providers: builtinProviders(), provider: "microsoft", accountId: done.account.id, fetch: microsoftFetch(world), env: ENV, secret: () => {},
+      });
+      const err = await source.refresh(MS_ACCESS_TOKEN).then(() => null, (x: unknown) => x);
+      expect(err).toBeInstanceOf(ReauthRequiredError);
+      expect((err as Error).message).toMatch(/another OAuth app/);
+      expect(world.calls.filter((c) => c.body?.get("grant_type") === "refresh_token")).toEqual([]);
+      expect(await listClientHolds(e)).toEqual([]);
+
+      // An account stored before the pin renews with the current app, and is pinned to it from then on.
+      await e.query(`UPDATE connector_accounts SET config = config - 'oauth_client_id' WHERE id = $1`, [done.account.id]);
+      const legacy = await oauthTokenSource({
+        engine: e, kek, providers: builtinProviders(), provider: "microsoft", accountId: done.account.id, fetch: microsoftFetch(world), env: ENV, secret: () => {},
+      });
+      expect(await legacy.refresh(MS_ACCESS_TOKEN)).toBe(MS_ROTATED_ACCESS_TOKEN);
+      expect((await getAccount(e, done.account.id))!.config).toMatchObject({ oauth_client_id: "client-id-2" });
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a renewal by the old app never lands over a reconnect through the new one; fails_when=the
+  // renewal write ignores the pin and the next renewal sends the old app's token to the new app; why_new=pin race
+  it("does not store a renewal when a reconnect pinned the account to another app meanwhile", async () => {
+    const db = await open();
+    const e = db.storage.engine();
+    try {
+      await sources(e);
+      const done = await connect(deps(e, { calls: [] }), "work-mail", ["outlook_mail"]);
+      const before = await readCredential(e, kek, done.account.id);
+      const inner = microsoftFetch({ calls: [] });
+      const racing: typeof inner = async (url, init) => {
+        const answer = await inner(url, init);
+        if (String(init?.body ?? "").includes("grant_type=refresh_token")) {
+          await e.query(`UPDATE connector_accounts SET config = config || '{"oauth_client_id":"client-id-2"}'::jsonb WHERE id = $1`, [done.account.id]);
+        }
+        return answer;
+      };
+      const source = await oauthTokenSource({
+        engine: e, kek, providers: builtinProviders(), provider: "microsoft", accountId: done.account.id, fetch: racing, env: ENV, secret: () => {},
+      });
+      const err = await source.refresh(MS_ACCESS_TOKEN).then(() => null, (x: unknown) => x);
+      expect((err as Error).message).toMatch(/not stored/);
+      expect(await readCredential(e, kek, done.account.id)).toEqual(before);
     } finally { await db.close(); }
   });
 

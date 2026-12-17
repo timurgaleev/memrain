@@ -37,6 +37,7 @@ async function legacyRows(e: Engine): Promise<Record<string, unknown[]>> {
 
 /** The brain as it was before 221: the template is migrated to the latest, so take 221 back off. */
 async function at220(e: Engine): Promise<void> {
+  await revertMigration(e, 224);
   await revertMigration(e, 223);
   await revertMigration(e, 222);
   await revertMigration(e, 221);
@@ -60,7 +61,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const db = await open();
     const e = db.storage.engine();
     try {
-      expect(Math.max(...discoverMigrations().map((m) => m.id))).toBe(223);
+      expect(Math.max(...discoverMigrations().map((m) => m.id))).toBe(224);
       for (const t of LEGACY) expect(await exists(e, t)).toBe(false);
       expect(await state(e)).toEqual({ model: "collections", switched_by: "migration-221" });
       const audit = await e.query<{ action: string; actor: string }>(`SELECT action, actor FROM collection_audit WHERE actor = 'migration-221' ORDER BY id`);
@@ -83,7 +84,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       try {
         await at220(e);
         await seed(e);
-        expect({ what, applied: (await runMigrations(e)).applied.map((m) => m.id) }).toEqual({ what, applied: [221, 222, 223] });
+        expect({ what, applied: (await runMigrations(e)).applied.map((m) => m.id) }).toEqual({ what, applied: [221, 222, 223, 224] });
         expect({ what, state: await state(e) }).toEqual({ what, state: { model: "collections", switched_by: "legacy-access-switch" } });
       } finally { await db.close(); }
     }
@@ -143,7 +144,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         `SELECT id::text AS id, source_id, action, actor, via, created_at FROM source_share_restriction_audit ORDER BY id`,
       )).rows;
 
-      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual([221, 222, 223]);
+      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual([221, 222, 223, 224]);
       for (const t of LEGACY) expect(await exists(e, t)).toBe(false);
       expect(await state(e)).toEqual({ model: "collections", switched_by: "ops" });
 
@@ -186,6 +187,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const auditBefore = (await e.query<{ n: number }>(`SELECT count(*)::int AS n FROM collection_audit`)).rows[0]!.n;
 
       await runMigrations(e);
+      await revertMigration(e, 224);
       await revertMigration(e, 223);
       await revertMigration(e, 222);
       await revertMigration(e, 221);
@@ -199,7 +201,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       );
       expect(Number(next.rows[0]!.id)).toBe(Math.max(...before.source_share_restriction_audit!.map((r) => Number((r as { id: number }).id))) + 1);
 
-      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual([221, 222, 223]);
+      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual([221, 222, 223, 224]);
       expect((await runMigrations(e)).applied).toEqual([]);
       for (const t of LEGACY) expect(await exists(e, t)).toBe(false);
     } finally { await db.close(); }
@@ -219,7 +221,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await e.query(`UPDATE sources SET created_at = '2026-10-01T00:00:00Z' WHERE id IN ('wiki', 'kept')`);
       await e.query(`INSERT INTO group_sources (group_id, source_id, created_at) VALUES ('team', 'kept', '2026-11-01T00:00:00Z'), ('ops', 'wiki', '2026-11-01T00:00:00Z'), ('ops', 'kept', '2026-11-01T00:00:00Z')`);
       await e.query(`INSERT INTO source_share_restrictions (source_id, actor, via, created_at) VALUES ('wiki', 'ops', 'cli', '2026-11-01T00:00:00Z'), ('kept', 'ops', 'cli', '2026-11-01T00:00:00Z')`);
-      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual([221, 222, 223]);
+      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual([221, 222, 223, 224]);
 
       // After 221: group "team" and source "wiki" are deleted and made again, as different ones.
       await e.query(`DELETE FROM groups WHERE id = 'team'`);
@@ -227,6 +229,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await e.query(`DELETE FROM sources WHERE id = 'wiki'`);
       await registerSource(e, { id: "wiki", kind: "other", pathPrefix: "/wiki" });
 
+      await revertMigration(e, 224);
       await revertMigration(e, 223);
       await revertMigration(e, 222);
       await revertMigration(e, 221);
@@ -250,6 +253,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const e = db.storage.engine();
       try {
         expect({ what, state: await state(e) }).toEqual({ what, state: { model: "collections", switched_by: "migration-221" } });
+        await revertMigration(e, 224);
         await revertMigration(e, 223);
         await revertMigration(e, 222);
         await seed(e);

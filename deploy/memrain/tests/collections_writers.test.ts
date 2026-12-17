@@ -60,6 +60,7 @@ async function mintToken(e: Engine, name: string, source: string | null, member?
 async function brain(storage: Storage): Promise<Engine> {
   const e = storage.engine();
   // The brain as the switch found it: built before collections (221 switched the empty template; take it back off).
+  await revertMigration(e, 224);
   await revertMigration(e, 223);
   await revertMigration(e, 222);
   await revertMigration(e, 221);

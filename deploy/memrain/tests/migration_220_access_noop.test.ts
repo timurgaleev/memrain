@@ -96,6 +96,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const e = db.storage.engine();
     try {
       // The triggers on a brain still in legacy mode (221 switches an empty brain; a member then gets a personal collection).
+      await revertMigration(e, 224);
       await revertMigration(e, 223);
       await revertMigration(e, 222);
       await revertMigration(e, 221);
@@ -169,7 +170,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const db = await open();
     const e = db.storage.engine();
     try {
-      expect(Math.max(...discoverMigrations().map((m) => m.id))).toBe(223);
+      expect(Math.max(...discoverMigrations().map((m) => m.id))).toBe(224);
+      await revertMigration(e, 224);
       await revertMigration(e, 223);
       await revertMigration(e, 222);
       await revertMigration(e, 221);
@@ -185,7 +187,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       );
       expect(args.rows[0]!.n).toBe(0);
 
-      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual([220, 221, 222, 223]);
+      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual([220, 221, 222, 223, 224]);
       expect((await runMigrations(e)).applied).toEqual([]);
       before = await revision(e);
       await e.query(noop);

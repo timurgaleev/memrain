@@ -102,6 +102,7 @@
     "migrations-down/221_legacy_access_removed.down.sql": "12b64f1a927043265059aef24f9a504791ec4d2abe090e7bb3002fb9243d5244",
     "migrations-down/222_handover_transfer_collections.down.sql": "b1f6f79d176f21fc27ade464ce75bb7fe7b8366fadf91eeeee897c5aeb0c4d58",
     "migrations-down/223_morning_digest.down.sql": "5590c93fa0fad9f3ffffa8fb16f2f768ea91956410a6ee8b2d68a37fb6aeb580",
+    "migrations-down/224_connector_identity_notice.down.sql": "aa8633a48c9f4f952bb7b73401f229eb5d4b28a89186c70a8f3e970edd1dcb0a",
     "migrations/001_initial.sql": "610bb290437c2d8b97087bdebe4b64671366fa156f4cdc1ec5f990ec6b0adda0",
     "migrations/002_entities.sql": "edf63a3cdaae551203ae0dd80112be404eb629e0c67a12c2f48f5c1a082aaab5",
     "migrations/003_cycle_snapshots.sql": "6705ff58a7a2bcc28f39ff20608cb2bad5a92ef20e69d205f395da4b34c67e98",
@@ -321,6 +322,7 @@
     "migrations/220_access_bump_noop.sql": "af42dd43fc435fbf3b350beda423ca52003b23839c0db47726fd852e12151320",
     "migrations/221_legacy_access_removed.sql": "00cba2e08492dfc205a6421848751d111e65ab9ed9605160ba709d3234ed622b",
     "migrations/222_handover_transfer_collections.sql": "10d2a4bdabcc818d81783b75efd0d4b08b91922613cc158af30125192abf55be",
-    "migrations/223_morning_digest.sql": "2a458c5bcba10ab2d646aefcbe7e7e305ab11f9338d96f98206a1fcfba41827c"
+    "migrations/223_morning_digest.sql": "2a458c5bcba10ab2d646aefcbe7e7e305ab11f9338d96f98206a1fcfba41827c",
+    "migrations/224_connector_identity_notice.sql": "6545af8b5ec809325bdc9082410a804ba6059f2d782736b53bcfcfb2926d2468"
   }
 }

@@ -99,11 +99,17 @@ describe("google provider", () => {
   it("identifies the account by its verified userinfo email and refuses an unverified one", async () => {
     const google = googleProvider();
     const world: GoogleWorld = { calls: [], events: () => "eventsDelta" };
-    expect(await google.identify({ fetch: googleFetch(world), accessToken: GOOGLE_ACCESS_TOKEN, tokenResponse: {} })).toBe(OWNER);
+    expect(await google.identify({ fetch: googleFetch(world), accessToken: GOOGLE_ACCESS_TOKEN, tokenResponse: {} }))
+      .toEqual({ label: OWNER, userId: String(GOOGLE_FIXTURES.userinfo!.sub) });
     expect(world.calls[0]!.url.toString()).toBe("https://openidconnect.googleapis.com/v1/userinfo");
     expect(world.calls[0]!.authorization).toBe(`Bearer ${GOOGLE_ACCESS_TOKEN}`);
     const unverified: GoogleWorld = { calls: [], events: () => "eventsDelta", userinfo: { sub: "1", email: OWNER, email_verified: false } };
     await expect(google.identify({ fetch: googleFetch(unverified), accessToken: GOOGLE_ACCESS_TOKEN, tokenResponse: {} })).rejects.toThrow();
+    // Google's id tells users apart under one address: an answer without a well-formed one names nobody.
+    for (const sub of [undefined, "", "abc", "1".repeat(201)]) {
+      const noSub: GoogleWorld = { calls: [], events: () => "eventsDelta", userinfo: { ...(sub === undefined ? {} : { sub }), email: OWNER, email_verified: true } };
+      await expect(google.identify({ fetch: googleFetch(noSub), accessToken: GOOGLE_ACCESS_TOKEN, tokenResponse: {} })).rejects.toThrow(/subject/);
+    }
   });
 
   it("names calendar streams by hash, so no address reaches a cursor or a run record", () => {
