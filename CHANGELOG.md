@@ -48,6 +48,8 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.29.0] — 2026-12-17
+
 ### Fixed
 
 - A connector account now renews its token only with the OAuth app that issued it. A refresh token works with that app alone, so when another app took over without the admin panel's reconnect step (the `MEMRAIN_<PROVIDER>_OAUTH_CLIENT_ID` environment variable changed), every renewal was refused, and the refusal held syncs for all accounts of the provider, including those the new app had connected. Each account now records the app that connected it (`oauth_client_id` in its settings); a renewal under another app asks for a reconnect of that one account and contacts nobody. A renewal that finishes after a reconnect through another app is not stored over the new grant. An account connected before this release records the app at its next successful renewal.
