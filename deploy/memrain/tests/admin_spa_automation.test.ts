@@ -491,7 +491,7 @@ describe("daemonView", () => {
     expect(daemonView({ ...d, env_disabled: true }, null)).toEqual({ tone: "idle", label: "Off (environment)" });
     expect(daemonView({ ...d, paused: { by: "operator", reason: "noisy", at: null } }, null)).toEqual({ tone: "warn", label: "Paused by operator" });
     expect(daemonView({ ...d, consecutive_failures: 5 }, null)).toEqual({ tone: "error", label: "Failing (5 in a row)" });
-    expect(daemonView(d, { by: "admin", reason: null, at: null })).toEqual({ tone: "warn", label: "Paused (all daemons)" });
+    expect(daemonView(d, { by: "admin", reason: null, at: null })).toEqual({ tone: "warn", label: "Paused (all background tasks)" });
   });
 });
 

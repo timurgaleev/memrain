@@ -166,12 +166,24 @@ describe("initialize", () => {
   }
 
   it("renders the contract for the caller's own callable set", async () => {
+    process.env["MEMRAIN_MCP_TOOL_PACKS"] = "off";
     const operator = await instructionsFor({ isPublic: false, internalAuthOk: true });
     const reader = await instructionsFor({ isPublic: false, authInfo: token(["read"]) });
+    delete process.env["MEMRAIN_MCP_TOOL_PACKS"];
     expect(operator).toContain("`page_put`");
     expect(operator).toContain("`run_doctor`");
+    expect(operator).not.toContain("`request_tools`");
     expect(reader).not.toContain("`page_put`");
     expect(reader).not.toContain("`run_doctor`");
     expect(reader).toContain("`search`");
+  });
+
+  // Value: protects=instructions name only tools the caller is listed; fails_when=a pack tool is named before it is loaded;
+  // why_new=packs split listed from callable; no_claim=client-side reading of the text.
+  it("with tool packs on, names the listed tools and request_tools, not unloaded pack tools", async () => {
+    const operator = await instructionsFor({ isPublic: false, internalAuthOk: true });
+    expect(operator).toContain("`page_put`");
+    expect(operator).toContain("`request_tools`");
+    expect(operator).not.toContain("`run_doctor`");
   });
 });

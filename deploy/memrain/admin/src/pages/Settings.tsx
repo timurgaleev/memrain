@@ -31,11 +31,15 @@ const FILTERS: { id: SettingsFilter; label: string }[] = [
 type View = "settings" | "history";
 
 
-/** `param`: a setting key, from a "Change history" link on another page. */
+/**
+ * `param`: a setting key, from a "Change history" link on another page, or
+ * `q=<text>` to open the settings with their search set to it (a Features card's row).
+ */
 export function SettingsPage({ param = null }: { param?: string | null }) {
   const report = useAsync<SettingsReport>((signal) => settingsApi.list(signal), []);
-  const [view, setView] = useState<View>(param ? "history" : "settings");
-  const [historyKey, setHistoryKey] = useState(param ?? "");
+  const find = param?.startsWith("q=") ? param.slice(2) : null;
+  const [view, setView] = useState<View>(param && find === null ? "history" : "settings");
+  const [historyKey, setHistoryKey] = useState(find === null ? param ?? "" : "");
   const [toast, setToast] = useState<ToastSpec | null>(null);
   const closeToast = useCallback(() => setToast(null), []);
   const { reload } = report;
@@ -69,15 +73,15 @@ export function SettingsPage({ param = null }: { param?: string | null }) {
         </button>
       </div>
       {view === "settings"
-        ? <Section state={report}>{(r) => <SettingsBody report={r} actions={actions} />}</Section>
+        ? <Section state={report}>{(r) => <SettingsBody report={r} actions={actions} initialQuery={find ?? ""} />}</Section>
         : <SettingsHistory keyFilter={historyKey} onKeyFilter={setHistoryKey} settings={report.data?.settings ?? []} />}
       <Toast toast={toast} onClose={closeToast} />
     </>
   );
 }
 
-function SettingsBody({ report, actions }: { report: SettingsReport; actions: SettingRowActions }) {
-  const [query, setQuery] = useState("");
+function SettingsBody({ report, actions, initialQuery }: { report: SettingsReport; actions: SettingRowActions; initialQuery: string }) {
+  const [query, setQuery] = useState(initialQuery);
   const [filter, setFilter] = useState<SettingsFilter>("all");
   const searchId = useId();
   const all = report.settings;

@@ -49,7 +49,7 @@ export function answerOutcome(status: AnswerStatus, code: string | null): string
   switch (status) {
     case "ok": return null;
     case "refused": return "refused";
-    case "budget": return "budget_exhausted";
+    case "budget": return code === "budget_unset" ? "budget_unset" : "budget_exhausted";
     case "disabled": return "chat_disabled";
     case "error": return code || "provider_error";
   }
@@ -64,9 +64,11 @@ export interface OutcomeCopy {
   spendLink: boolean;
   /** Explain how to switch chat on. */
   enableHint: boolean;
+  /** Point at the daily spending limit, which is not set. */
+  limitHint: boolean;
 }
 
-const COPY: Record<string, Omit<OutcomeCopy, "spendLink" | "enableHint"> & Partial<OutcomeCopy>> = {
+const COPY: Record<string, Omit<OutcomeCopy, "spendLink" | "enableHint" | "limitHint"> & Partial<OutcomeCopy>> = {
   refused: { title: "Your memory has no answer to this", detail: "Nothing it holds supports an answer. The pages it looked at are listed below.", retry: false },
   budget_exhausted: {
     title: "Today's chat spending limit is used up",
@@ -74,6 +76,11 @@ const COPY: Record<string, Omit<OutcomeCopy, "spendLink" | "enableHint"> & Parti
     retry: false, spendLink: true,
   },
   chat_disabled: { title: "Ask is switched off on this server", detail: "No model was called and nothing was charged.", retry: false, enableHint: true },
+  budget_unset: {
+    title: "Set a daily spending limit first",
+    detail: "Ask answers only inside a daily limit on AI spending, and none is set yet. No model was called and nothing was charged.",
+    retry: false, limitHint: true,
+  },
   timeout: { title: "The model took too long to answer", detail: "Try again in a moment.", retry: true },
   rate_limited: { title: "The model is busy right now", detail: "The provider asked us to slow down. Try again in a minute.", retry: true },
   network: { title: "The model could not be reached", detail: "A network problem stopped the call. Try again.", retry: true },
@@ -90,7 +97,7 @@ const COPY: Record<string, Omit<OutcomeCopy, "spendLink" | "enableHint"> & Parti
 
 export function outcomeCopy(code: string): OutcomeCopy {
   const c = COPY[code] ?? { title: "Something went wrong", detail: "The answer did not arrive. Try again.", retry: true };
-  return { spendLink: false, enableHint: false, ...c };
+  return { spendLink: false, enableHint: false, limitHint: false, ...c };
 }
 
 export function overCap(estimateUsd: number | null, capUsd: number | null): boolean {

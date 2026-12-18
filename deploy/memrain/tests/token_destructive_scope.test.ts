@@ -324,6 +324,8 @@ describe("token principal reaches the rest of the walled surface", () => {
 
   it("listed walled tools no longer answer with the internal-token wall", async () => {
     const admin = await mint("read write admin");
+    // get_ingest_log and find_orphans sit in tool packs: load them for this token first.
+    for (const pack of ["ops", "graph"]) expect(toolError(await call("request_tools", { pack }, admin))).toBeUndefined();
     const names = await listedTools(admin);
 
     // Cheap, LLM-free members of FORBIDDEN_MCP_TOOLS_FROM_PUBLIC, plus the two

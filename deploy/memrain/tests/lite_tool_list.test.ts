@@ -1,9 +1,10 @@
 /**
- * The tool surface this build serves is Pro v0.61.0's, all 108 operations:
- * none of them is team-only. The contract names all 108; the operator's
- * tools/list over the HTTP transport lists 107 (reveal_secret is reached from
- * the admin panel only); a starter-surface credential sees the starter set
- * minus the operator-only tools.
+ * The tool surface this build serves is Pro v0.61.0's, all 108 operations,
+ * plus request_tools (tool packs): none of them is team-only. The contract
+ * names all 109; the operator's tools/list over the HTTP transport lists the
+ * core tools (mcp/packs.ts), and with MEMRAIN_MCP_TOOL_PACKS=off every tool
+ * but reveal_secret (reached from the admin panel only) and request_tools; a
+ * starter-surface credential sees the starter set minus the operator-only tools.
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -16,6 +17,7 @@ import { isPublicMcpToolForbidden } from "../src/http/public_guard.ts";
 import { STARTER_TOOLS } from "../src/mcp/surface.ts";
 import { TOOL_DEFS } from "../src/mcp/tool_defs.ts";
 import { ADMIN_PANEL_ONLY_TOOLS, OPERATOR_ONLY_TOOLS, visibleToolDefs } from "../src/mcp/visibility.ts";
+import { CORE_TOOLS } from "../src/mcp/packs.ts";
 
 const TOOLS = [
   "add_fact", "add_tag", "add_timeline_event", "advisor", "backlinks", "chronicle_backfill", "chronicle_day",
@@ -30,7 +32,7 @@ const TOOLS = [
   "log_ingest", "loops_list", "loops_update", "ontology_conflicts", "ontology_dimensions", "ontology_get",
   "ontology_propose", "page_append", "page_delete", "page_edit", "page_get", "page_list", "page_put", "page_rename",
   "page_restore", "page_revert", "page_versions", "purge_deleted_pages", "put_raw_data", "quarantine_list", "query",
-  "recall", "relational_recall", "remove_tag", "resolve_slugs", "retry_job", "reveal_secret", "run_doctor", "search",
+  "recall", "relational_recall", "remove_tag", "request_tools", "resolve_slugs", "retry_job", "reveal_secret", "run_doctor", "search",
   "search_exact", "set_take_status", "source_health", "sources_list", "sources_status", "stats", "submit_agent",
   "takes_add", "takes_calibration", "takes_resolve", "takes_scorecard", "takes_search", "takes_update", "think",
   "traverse_graph", "unlink", "volunteer_chronicle", "volunteer_context", "wanted_pages", "whoami",
@@ -57,23 +59,35 @@ describe("the tool surface", () => {
   // Value: protects=Lite serves every Pro operation and nothing else; fails_when=a tool is added or dropped
   // without updating this snapshot; why_new=Lite is cut from Pro v0.61.0 minus team and hosting, and no
   // operation is team-only; seam=none
-  it("TOOL_DEFS names are exactly the v0.61.0 snapshot", () => {
-    expect(TOOLS.length).toBe(108);
+  it("TOOL_DEFS names are exactly the v0.61.0 snapshot plus request_tools", () => {
+    expect(TOOLS.length).toBe(109);
     expect(TOOL_DEFS.map((t) => t.name).sort()).toEqual(TOOLS);
   });
 
   // Value: protects=the operator's tools/list advertises every tool but the admin-panel-only one;
   // fails_when=the transport filters a served tool or lists reveal_secret; why_new=same; seam=none
-  it("the operator's tools/list over HTTP returns the snapshot minus admin-panel-only tools", async () => {
+  async function listTools(): Promise<string[]> {
     const res = await fetch(`http://127.0.0.1:${server.port}/mcp`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
     });
     const body = (await res.json()) as { result: { tools: { name: string }[] } };
-    const listed = body.result.tools.map((t) => t.name).sort();
-    expect(listed).toEqual(TOOLS.filter((n) => !ADMIN_PANEL_ONLY_TOOLS.has(n)));
-    expect(listed.length).toBe(107);
+    return body.result.tools.map((t) => t.name).sort();
+  }
+
+  it("the operator's tools/list over HTTP returns the core tools, and every tool but the admin-panel-only one with packs off", async () => {
+    expect(await listTools()).toEqual([...CORE_TOOLS].filter((n) => TOOLS.includes(n)).sort());
+    const prev = process.env.MEMRAIN_MCP_TOOL_PACKS;
+    process.env.MEMRAIN_MCP_TOOL_PACKS = "off";
+    try {
+      const listed = await listTools();
+      expect(listed).toEqual(TOOLS.filter((n) => !ADMIN_PANEL_ONLY_TOOLS.has(n) && n !== "request_tools"));
+      expect(listed.length).toBe(107);
+    } finally {
+      if (prev === undefined) delete process.env.MEMRAIN_MCP_TOOL_PACKS;
+      else process.env.MEMRAIN_MCP_TOOL_PACKS = prev;
+    }
   });
 
   // Value: protects=a starter-surface credential sees only starter tools that exist and that it may call;

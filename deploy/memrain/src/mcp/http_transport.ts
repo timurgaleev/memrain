@@ -4,7 +4,8 @@
  * Supported methods:
  *   - `initialize`               handshake: capabilities, the stamped build
  *                                version and the memrain operating contract
- *   - `tools/list`               the tools this caller can call (mcp/visibility.ts)
+ *   - `tools/list`               the tools this caller can call, narrowed by
+ *                                tool packs (mcp/visibility.ts listedToolDefs)
  *   - `tools/call`               { name, arguments } → tool result
  *   - `prompts/list`, `prompts/get`  explicitly opted-in skill text, scoped by tool access
  *   - `ping`                     health probe (returns {})
@@ -14,11 +15,18 @@
  *
  * MCP spec for HTTP transport allows either a single JSON-RPC object or
  * an array (batched). We handle both.
+ *
+ * The answer is plain JSON, except when `request_tools` changed this
+ * credential's tools/list and the client accepts `text/event-stream`: then it
+ * is an SSE stream of `notifications/tools/list_changed` followed by the
+ * response, closed at once (the server has no standalone stream to push on).
  */
 import type { Storage } from "../core/storage.ts";
 import { MEMRAIN_RESPONSE_VERSION } from "./response-contract.ts";
 import { dispatchTool } from "./dispatch.ts";
-import { ingressRefusal, visibleToolDefs } from "./visibility.ts";
+import { ingressRefusal, listedToolDefs, toolRefusal, visibleToolDefs } from "./visibility.ts";
+import { toolPacksEnabled } from "./packs.ts";
+import { packStateKey, touchPackState } from "./pack-state.ts";
 import { logToolCall } from "./param-redaction.ts";
 import { logToolCallToDb } from "./request-log-db.ts";
 import { publishToolCallEvent } from "../http/admin-events.ts";
@@ -269,23 +277,45 @@ export function makeMcpHandler(opts: McpHandlerOptions) {
       }
     }
 
-    if (Array.isArray(raw)) {
-      const responses = await Promise.all(
+    // A request_tools call that changed the listing asks for tools/list_changed;
+    // it can ride only on an SSE answer, so a JSON-only client is told it was not sent.
+    const acceptsSse = acceptsEventStream(req.headers.get("accept"));
+    let listChanged = false;
+    const notify = (): boolean => {
+      if (acceptsSse) listChanged = true;
+      return acceptsSse;
+    };
+    const body: unknown = Array.isArray(raw)
+      ? await Promise.all(
         raw.map((r) =>
-          handleSingle(opts.storage, r as JsonRpcRequest, ctx, forbidPublic, req.signal),
+          handleSingle(opts.storage, r as JsonRpcRequest, ctx, forbidPublic, req.signal, notify),
         ),
-      );
-      return Response.json(responses);
-    }
-    const single = await handleSingle(
-      opts.storage,
-      raw as JsonRpcRequest,
-      ctx,
-      forbidPublic,
-      req.signal,
-    );
-    return Response.json(single);
+      )
+      : await handleSingle(opts.storage, raw as JsonRpcRequest, ctx, forbidPublic, req.signal, notify);
+    return listChanged ? listChangedStream(body) : Response.json(body);
   };
+}
+
+/** True when Accept names text/event-stream without `q=0`. */
+function acceptsEventStream(accept: string | null): boolean {
+  return (accept ?? "").split(",").some((range) => {
+    const [type, ...params] = range.split(";").map((p) => p.trim().toLowerCase());
+    return type === "text/event-stream" && !params.some((p) => /^q=0(\.0{0,3})?$/.test(p));
+  });
+}
+
+/**
+ * One SSE answer: the notification first, then the response, then the stream
+ * ends. MCP lets a server send notifications on a request's stream before its
+ * response and asks it to close the stream once the response is out, so the
+ * notification never trails the response. A batch sends one notification.
+ */
+function listChangedStream(body: unknown): Response {
+  const event = (msg: unknown) => `event: message\ndata: ${JSON.stringify(msg)}\n\n`;
+  return new Response(
+    event({ jsonrpc: "2.0", method: "notifications/tools/list_changed" }) + event(body),
+    { headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" } },
+  );
 }
 
 /** `add_fact` items past the first in each `tools/call` of a request. */
@@ -306,11 +336,14 @@ async function handleSingle(
   ctx: McpRequestContext,
   forbidPublic: (name: string) => boolean,
   signal?: AbortSignal,
+  notify?: () => boolean,
 ): Promise<JsonRpcResponse> {
   const id = req?.id ?? null;
   if (!req || req.jsonrpc !== "2.0" || typeof req.method !== "string") {
     return rpcError(id, ERR_INVALID_REQUEST, "invalid JSON-RPC request");
   }
+  // Any request counts as activity for this credential's tool packs.
+  touchPackState(packStateKey(ctx));
 
   // Shared identity for the DB request log. `force` makes the sink
   // default-ON for OAuth-authenticated callers (fail-visible), while the
@@ -332,14 +365,17 @@ async function handleSingle(
 
   switch (req.method) {
     case "initialize": {
-      // The contract names only tools this caller can call, judged by the
-      // same predicate tools/list uses.
-      const visible = new Set(visibleToolDefs(ctx, forbidPublic).map((t) => t.name));
+      // The contract names only tools this caller is listed, by the same
+      // predicate tools/list uses (every tool it names is in core).
+      const visible = new Set(listedToolDefs(ctx, forbidPublic).map((t) => t.name));
       const promptConfig = promptOptions();
       return rpcOk(id, {
         protocolVersion: negotiateProtocolVersion(req.params?.protocolVersion),
         serverInfo: SERVER_INFO,
-        capabilities: { tools: {}, ...(promptConfig && listSkillPrompts(promptConfig).prompts.length ? { prompts: {} } : {}) },
+        capabilities: {
+          tools: toolPacksEnabled() ? { listChanged: true } : {},
+          ...(promptConfig && listSkillPrompts(promptConfig).prompts.length ? { prompts: {} } : {}),
+        },
         instructions: resolveServerInstructions(process.env, { callable: (name) => visible.has(name) }),
         // memrain's own response-shape version, distinct from the MCP protocol
         // version above: that pins the transport, this pins what memrain puts
@@ -378,10 +414,11 @@ async function handleSingle(
         ok: true,
         params: null,
       });
-      // Advertise exactly what this caller can call: the ingress walls plus
-      // the credential's scope, operator-only and tenant gates, judged by the
-      // same predicate tools/call and dispatch use.
-      return rpcOk(id, { tools: visibleToolDefs(ctx, forbidPublic) });
+      // Advertise what this caller can call (the ingress walls plus the
+      // credential's scope, operator-only and tenant gates, judged by the
+      // same predicate tools/call and dispatch use), narrowed to core plus the
+      // tool packs this credential loaded.
+      return rpcOk(id, { tools: listedToolDefs(ctx, forbidPublic) });
     case "tools/call": {
       const params = (req.params ?? {}) as {
         name?: string;
@@ -443,6 +480,9 @@ async function handleSingle(
             authInfo: ctx.authInfo,
             signal,
             mcpIngress: true,
+            toolCallable: (name) => toolRefusal(name, ctx, forbidPublic) === null,
+            toolPackKey: packStateKey(ctx),
+            ...(notify !== undefined ? { notifyToolListChanged: notify } : {}),
             ...(ctx.issuer !== undefined ? { issuer: ctx.issuer } : {}),
           },
         );

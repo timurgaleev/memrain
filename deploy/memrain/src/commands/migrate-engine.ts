@@ -32,6 +32,7 @@ import { poolerMode } from "../core/engine/factory.ts";
 import { discoverMigrations, runMigrations } from "../core/migrate.ts";
 import { copyEngine, type CopySummary } from "../core/engine-copy.ts";
 import type { Engine } from "../core/engine/interface.ts";
+import { FRESH_INSTALL_ACTOR } from "../core/fresh-install.ts";
 
 export interface MigrateEngineOptions {
   from: "pglite" | "postgres";
@@ -127,6 +128,30 @@ function openEngine(ep: Endpoint): Engine {
     : new PostgresEngine({ url: ep.url });
 }
 
+/**
+ * A destination Memrain already started on holds the new-install defaults
+ * (core/fresh-install.ts): settings with a `boot` Change history row and
+ * switched-on background tasks. The copy upserts, so they would stay on
+ * wherever the source left them unset. Such a destination is refused; rows the
+ * source holds itself (a new source brain, or a retry after a full copy) are not
+ * counted against it.
+ */
+export async function assertNotStartedAsNewBrain(src: Engine, dst: Engine): Promise<void> {
+  const keys = async (e: Engine, sql: string, params: unknown[] = []) =>
+    new Set((await e.query<{ k: string }>(sql, params)).rows.map((r) => r.k));
+  const bootSql = `SELECT to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '|' || coalesce(key, '') AS k
+                     FROM settings_audit WHERE via = 'boot' AND actor = $1`;
+  const tasksSql = `SELECT daemon || '|' || source_id AS k FROM daemon_controls`;
+  const srcBoot = await keys(src, bootSql, [FRESH_INSTALL_ACTOR]);
+  const srcTasks = await keys(src, tasksSql);
+  const extraBoot = [...(await keys(dst, bootSql, [FRESH_INSTALL_ACTOR]))].filter((k) => !srcBoot.has(k));
+  const extraTasks = [...(await keys(dst, tasksSql))].filter((k) => !srcTasks.has(k));
+  if (extraBoot.length + extraTasks.length > 0) {
+    throw new Error("the destination was started as a new brain before the copy (it holds settings or background-task switches the source does not); "
+      + "copy into an empty database that Memrain has not started on, or drop and recreate this one first");
+  }
+}
+
 export async function runMigrateEngine(opts: MigrateEngineOptions): Promise<CopySummary> {
   const { src: srcEp, dst: dstEp } = resolveEndpoints(opts);
   const src = openEngine(srcEp);
@@ -143,6 +168,7 @@ export async function runMigrateEngine(opts: MigrateEngineOptions): Promise<Copy
       console.error("[migrate-engine] applying migrations on destination …");
       const m = await runMigrations(dst);
       console.error(`  applied=${m.applied.length} skipped=${m.skipped}`);
+      await assertNotStartedAsNewBrain(src, dst);
     }
 
     const summary = await copyEngine(src, dst, {

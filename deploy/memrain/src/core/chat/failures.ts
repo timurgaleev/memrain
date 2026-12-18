@@ -12,6 +12,7 @@ export const CHAT_ERROR_CODES = [
   "network",
   "provider_error",
   "budget_exhausted",
+  "budget_unset",
   "chat_disabled",
   "invalid_params",
   "db_busy",
@@ -51,6 +52,7 @@ export function chatErrorMessage(code: ChatErrorCode): string {
     case "network": return "The model could not be reached.";
     case "provider_error": return "The model could not produce a usable answer.";
     case "budget_exhausted": return "The chat spending limit for today is reached. It resets at 00:00 UTC.";
+    case "budget_unset": return "No daily spending limit is set on this brain, so paid answers are off.";
     case "chat_disabled": return "Chat is turned off on this brain.";
     case "invalid_params": return "The request was not valid.";
     case "db_busy": return "The brain's database is busy. Try again.";

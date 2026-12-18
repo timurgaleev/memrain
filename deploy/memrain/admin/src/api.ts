@@ -49,6 +49,7 @@ export async function tool(name: string, args: Record<string, unknown>, signal?:
 // feed/calibration endpoints (B3) are added with their pages.
 export const api = {
   login: (token: string) => apiFetch("/admin/login", { method: "POST", body: JSON.stringify({ token }) }),
+  signOut: () => apiFetch("/admin/api/sign-out", { method: "POST" }),
   signOutEverywhere: () => apiFetch("/admin/api/sign-out-everywhere", { method: "POST" }),
   pendingResume: () => apiFetch("/admin/api/pending-resume"),
   approveResume: (handle: string) =>

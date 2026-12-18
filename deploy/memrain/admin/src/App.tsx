@@ -26,13 +26,14 @@ import { ApprovalsPage } from "./pages/Approvals.tsx";
 import { AccessPage } from "./pages/Access.tsx";
 import { CollectionsPage } from "./pages/Collections.tsx";
 import { SettingsPage } from "./pages/Settings.tsx";
+import { FeaturesPage } from "./pages/Features.tsx";
 import { CommandPalette } from "./components/CommandPalette.tsx";
 import { api, passkeyApi } from "./api";
 import type { AuthEvent } from "./api";
 import type { NotificationSummary } from "./admin-types.ts";
 import { useAsync } from "./hooks.ts";
 import { badgeText } from "./lib/notifications.ts";
-import { eventLabel, isPreAuthRoute, listOf, passkeyErrorCopy } from "./lib/passkey.ts";
+import { eventLabel, isPreAuthRoute, listOf } from "./lib/passkey.ts";
 import { buildHash, parseHash } from "./lib/route.ts";
 import type { Route, RouteName } from "./lib/route.ts";
 
@@ -66,7 +67,7 @@ const NAV: { section: string; items: { name: RouteName; label: string; also?: Ro
       { name: "spend", label: "Spend" },
       { name: "jobs", label: "Jobs" },
       { name: "log", label: "Request Log" },
-      { name: "agents", label: "Agents" },
+      { name: "agents", label: "Connect an app" },
       { name: "calibration", label: "Calibration" },
       { name: "labelling", label: "Labelling" },
     ],
@@ -90,6 +91,7 @@ const NAV: { section: string; items: { name: RouteName; label: string; also?: Ro
     section: "Account",
     items: [
       { name: "security", label: "Security" },
+      { name: "features", label: "Features" },
       { name: "settings", label: "Settings" },
     ],
   },
@@ -268,19 +270,16 @@ export function App() {
     await api.dismissResume().catch(() => { /* the cookie expires on its own */ });
   };
 
-  const handleSignOutEverywhere = async () => {
-    if (!confirm("Sign out every active admin session, including other browsers and tabs? Each one will need to sign in again. Unused setup links are cancelled too.")) {
-      return;
-    }
+  // Ends this browser's session only; "Sign out everywhere" is on the Security page.
+  const handleSignOut = async () => {
     try {
-      await api.signOutEverywhere();
+      await api.signOut();
     } catch (e) {
-      // A passkey in its first 24 hours is refused and stays signed in.
-      if (e instanceof Error && e.message === "cooldown") {
-        alert(passkeyErrorCopy("cooldown"));
+      // 401: already signed out. Anything else may have left the session alive, so say so and stay.
+      if (!(e instanceof Error && e.message === "Unauthorized")) {
+        alert("Sign-out did not finish, so this browser may still be signed in. Check the connection and try again.");
         return;
       }
-      // otherwise push to login — the cookie is likely already invalid
     }
     navigate("login");
   };
@@ -326,13 +325,8 @@ export function App() {
           </div>
         ))}
         <div style={{ marginTop: "auto", padding: "16px 12px", borderTop: "1px solid var(--border)" }}>
-          <button
-            onClick={handleSignOutEverywhere}
-            className="btn btn-secondary"
-            style={{ width: "100%", fontSize: 12 }}
-            title="Revoke every active admin session — every browser, every tab"
-          >
-            Sign out everywhere
+          <button onClick={() => void handleSignOut()} className="btn btn-secondary" style={{ width: "100%", fontSize: 12 }}>
+            Sign out
           </button>
         </div>
       </nav>
@@ -416,6 +410,7 @@ export function App() {
         {page === "approvals" && <ApprovalsPage />}
         {page === "access" && <AccessPage />}
         {page === "collections" && <CollectionsPage />}
+        {page === "features" && <FeaturesPage />}
         {page === "settings" && <SettingsPage key={route.param ?? ""} param={route.param} />}
       </main>
       <CommandPalette open={paletteOpen} onClose={closePalette} />

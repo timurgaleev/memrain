@@ -1367,6 +1367,11 @@ describe("admin overview charts, graph hubs and onboarding", () => {
           agent_connected: { done: false, last_seen: null },
           first_page: { done: false, pages: 0 },
           first_search: { done: false, source: null },
+          spend_limit: { done: false },
+          source: { done: false, accounts: 0 },
+          ask: { done: false },
+          alerts: { done: false },
+          passkeys: { done: false, count: 0 },
         },
       });
     });
@@ -1385,7 +1390,7 @@ describe("admin overview charts, graph hubs and onboarding", () => {
     await page("notes/first");
     await e.query(`INSERT INTO search_telemetry (date, mode, intent, count) VALUES ($1, 'hybrid', 'general', 1)`, [dayKey(0)]);
     const body = await getJson<OnboardingStatus>("/admin/api/onboarding");
-    expect(body.steps).toEqual({
+    expect(body.steps).toMatchObject({
       credential: { done: true },
       agent_connected: { done: true, last_seen: "2026-01-02T03:04:05.000Z" },
       first_page: { done: true, pages: 1 },
@@ -1444,6 +1449,26 @@ describe("admin overview charts, graph hubs and onboarding", () => {
     );
     const after = await getJson<OnboardingStatus>("/admin/api/onboarding");
     expect(after.steps.agent_connected).toEqual({ done: true, last_seen: "2026-01-09T00:00:00.000Z" });
+  });
+
+  it("onboarding reports the owner steps from settings and rows", async () => {
+    const e = storage.engine();
+    await withEnv({ MEMRAIN_DAILY_BUDGET_USD: "1.00", MEMRAIN_CHAT: "1", MEMRAIN_NOTIFY_WEBHOOK_URL: "https://hooks.example.test/memrain", MEMRAIN_NOTIFY_WEBHOOK_SECRET: "s".repeat(40) }, async () => {
+      await e.query(`INSERT INTO connector_accounts (id, source_id, provider, principal_ref, account_label) VALUES ('aaaaaaaa-0000-4000-8000-aaaaaaaaaaa1', 'default', 'google', 'p1', 'owner@example.test')`);
+      await e.query(`INSERT INTO connector_accounts (id, source_id, provider, principal_ref, account_label, status) VALUES ('aaaaaaaa-0000-4000-8000-aaaaaaaaaaa2', 'default', 'google', 'p2', 'old@example.test', 'revoked')`);
+      await e.query(`INSERT INTO admin_passkeys (id, public_key, device_type, label, created_via) VALUES ('k1', 'pk', 'multiDevice', 'Laptop', 'setup_link')`);
+      const one = await getJson<OnboardingStatus>("/admin/api/onboarding");
+      expect(one.steps).toMatchObject({
+        spend_limit: { done: true }, source: { done: true, accounts: 1 }, ask: { done: true }, alerts: { done: true }, passkeys: { done: false, count: 1 },
+      });
+      await e.query(`INSERT INTO admin_passkeys (id, public_key, device_type, label, created_via) VALUES ('k2', 'pk', 'multiDevice', 'Phone', 'session')`);
+      expect((await getJson<OnboardingStatus>("/admin/api/onboarding")).steps.passkeys).toEqual({ done: true, count: 2 });
+    });
+    // Ask switched on with no limit still counts as on: the limit is its own step.
+    await withEnv({ MEMRAIN_DAILY_BUDGET_USD: undefined, MEMRAIN_CHAT: "1" }, async () => {
+      const body = await getJson<OnboardingStatus>("/admin/api/onboarding");
+      expect(body.steps).toMatchObject({ spend_limit: { done: false }, ask: { done: true } });
+    });
   });
 
   it("requests response carries db_enabled", async () => {

@@ -172,6 +172,11 @@ export interface OnboardingStatus {
     agent_connected: { done: boolean; last_seen: string | null };
     first_page: { done: boolean; pages: number };
     first_search: { done: boolean; source: "agent" | "any" | null };
+    spend_limit: { done: boolean };
+    source: { done: boolean; accounts: number };
+    ask: { done: boolean };
+    alerts: { done: boolean };
+    passkeys: { done: boolean; count: number };
   };
 }
 

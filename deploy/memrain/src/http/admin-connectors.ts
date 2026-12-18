@@ -115,7 +115,7 @@ import {
 } from "../core/connectors/oauth-connect.ts";
 import type { ConnectorProvider, ProviderRegistry, ProviderService } from "../core/connectors/providers.ts";
 import { builtinProviders, normalizeTenant } from "../core/connectors/providers.ts";
-import { connectorsStatus, loadKek, VaultError, type ConnectorsStatus, type Kek } from "../core/connectors/vault.ts";
+import { connectorsStatus, connectorsSwitchOn, loadKek, VaultError, type ConnectorsStatus, type Kek } from "../core/connectors/vault.ts";
 import { completeAdminConsent, isAdminConsentState, readAdminConsent, startAdminConsent } from "../core/connectors/admin-consent.ts";
 import { enableRefusal, estimateConnectorFacts, setConnectorFacts, validFactsCap } from "../core/connector-facts-settings.ts";
 import { CONNECTOR_FACTS_MAX_CAP_USD } from "../core/cycle/connector-facts.ts";
@@ -382,6 +382,7 @@ export async function handleAdminConnectors(req: Request, url: URL, deps: AdminC
     return json({
       enabled: st.enabled,
       reason: st.reason,
+      switch_on: connectorsSwitchOn(),
       kek_id: st.kekId,
       providers: [
         ...deps.providers.list().map((pr) => ({

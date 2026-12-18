@@ -18,7 +18,9 @@ Only the operator can use it.
 
 ## Turning it on
 
-Chat is off by default and costs nothing while off. To turn it on, set both:
+Chat is off by default and costs nothing while off; a brand-new install
+starts with it on and a $1.00 daily cap (an existing brain keeps its
+settings). To turn it on, set both:
 
 ```bash
 MEMRAIN_CHAT=1
@@ -77,7 +79,7 @@ origin.
 | Route | Returns |
 |---|---|
 | `POST /admin/api/chat` `{message, thread_id?, model?}` | `text/event-stream`: `trace` events, then one `answer`, then `done`. A turn that cannot answer sends `error` then `done`. |
-| `GET /admin/api/chat/models` | `{enabled, default, answer_cap_usd, models: [{id, label, input_usd_per_m, output_usd_per_m, estimate_usd}]}` |
+| `GET /admin/api/chat/models` | `{enabled, default, answer_cap_usd, models: [{id, label, input_usd_per_m, output_usd_per_m, estimate_usd}]}`, plus `disabled_reason` and `disabled_code` (`chat_off`, `budget_unset` or `no_model`) while chat cannot answer |
 | `GET /admin/api/chat/threads` | `{threads: [{id, title, updated_at, message_count}]}` |
 | `GET /admin/api/chat/threads/:id` | `{thread, messages}`; another owner's or an unknown id is 404 |
 | `DELETE /admin/api/chat/threads/:id` | `{ok: true}` |
@@ -86,7 +88,8 @@ origin.
 `answer.status` is `ok`, `refused` (nothing in the brain answers it),
 `budget`, `error` or `disabled`. Error codes are a closed list: `timeout`,
 `rate_limited`, `network`, `provider_error`, `budget_exhausted`,
-`chat_disabled`, `invalid_params`, `db_busy`. A send refused before any work
+`budget_unset` (chat is on but no brain-wide daily limit is set; the answer's
+status is `budget`), `chat_disabled`, `invalid_params`, `db_busy`. A send refused before any work
 (an empty question, an unknown model or conversation) is a 400 whose body is
 the `error` and `done` events. An answer is stored as `ok` only once `done` has been
 handed to the client; if the stream closes first, the stored copy stays

@@ -31,6 +31,8 @@ const rows: Array<{ name: string; args?: Record<string, unknown>; canary?: strin
   { name: "list_link_sources" },
   // Public deployment metadata and shipped procedures, rather than note text.
   { name: "get_brain_identity" }, { name: "whoami" },
+  // Schemas by name: get_raw_data is behind the public denylist, so only the operator gets it.
+  { name: "request_tools", args: { tools: ["page_get", "get_raw_data"] } },
   { name: "list_brain_skillpack" }, { name: "list_skills" },
   { name: "get_skill", args: { name: "testing" } },
 ];
@@ -88,6 +90,11 @@ describe("default public bearer canary sweep", () => {
     if (row.canary) expect(JSON.stringify(internal)).toContain(secret(row.canary));
     if (row.name === "traverse_graph") expect(JSON.parse(pub.content[0]!.text).hits.length).toBeGreaterThan(0);
     if (row.name === "whoami") expect(JSON.parse(pub.content[0]!.text)).toMatchObject({ operator: false, is_public: true });
+    if (row.name === "request_tools") {
+      const names = (r: typeof pub) => JSON.parse(r.content[0]!.text).tools.map((t: { name: string }) => t.name);
+      expect(names(pub)).toEqual(["page_get"]);
+      expect(names(internal)).toEqual(["page_get", "get_raw_data"]);
+    }
   });
 
   it("has operator-visible canaries behind the raw-data and job tool denylist", async () => {

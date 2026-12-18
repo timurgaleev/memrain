@@ -6,6 +6,7 @@ import { SourceCollection } from "../components/CollectionChange.tsx";
 import { Section } from "../components/Tile.tsx";
 import { Dialog } from "../components/Dialog.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
+import { TurnOnSetting } from "../components/TurnOnSetting.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
 import { Tabs } from "../components/Tabs.tsx";
 import { fmtAgo, fmtInt, fmtUsd } from "../lib/format.ts";
@@ -157,9 +158,24 @@ export function ConnectionsPage() {
               <>
                 {!r.enabled && (
                   <div className="warning-bar" role="status">
-                    Connectors are off{r.reason ? `: ${r.reason}` : ""}. Connecting, reconnecting and disconnecting wait until
-                    {" "}<code>MEMRAIN_CONNECTORS_ENABLED=1</code> is set and the connector key loads. Sync switches, held items and
-                    deleting an account's data still work.
+                    {r.switch_on === true ? (
+                      <>
+                        Connected accounts are on, but the server cannot open its connector key, so nothing can connect yet.{" "}
+                        <InfoTip label="Connector key">
+                          {r.reason ? `${r.reason}. ` : ""}The key is set on the server by whoever runs it. Sync switches, held
+                          items and deleting an account's data still work.
+                        </InfoTip>
+                      </>
+                    ) : (
+                      <>
+                        Connected accounts are off.{" "}
+                        <InfoTip label="Connected accounts off">
+                          While they are off, nothing connects, reconnects or syncs. Sync switches, held items and deleting an
+                          account's data still work.
+                        </InfoTip>
+                        <TurnOnSetting settingKey="MEMRAIN_CONNECTORS_ENABLED" label="Turn on connected accounts" />
+                      </>
+                    )}
                   </div>
                 )}
                 {tab === 0 ? (

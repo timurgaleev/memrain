@@ -138,7 +138,7 @@ export function SettingRow({ s, actions }: { s: SettingView; actions: SettingRow
       <div className="setting-side">
         <div className="setting-meta">
           <span className={`setting-state state-${state.tone}`}>{state.text}</span>
-          {origin !== "Default" && <span className={`setting-origin origin-${ORIGIN_TONE[origin] ?? "default"}`}>{ORIGIN_WORDS[origin] ?? origin}</span>}
+          {origin !== "Default" && <span className={`setting-origin origin-${ORIGIN_TONE[origin] ?? "default"}`}>{s.setAtInstall ? "Set at install" : ORIGIN_WORDS[origin] ?? origin}</span>}
           {s.pendingRestart && <span className="setting-tag tag-pending">Waiting for a restart</span>}
         </div>
         {!s.pendingRestart && !s.locked && s.apply === "restart" && <span className="muted small">applies after a restart</span>}

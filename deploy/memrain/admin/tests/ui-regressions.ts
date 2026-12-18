@@ -7,6 +7,7 @@ import { team, teamRoute, teamScenario } from "./team-server.ts";
 import { collections, collectionsRoute, legacyScenario, switchedScenario } from "./collections-server.ts";
 import { overviewRoute, tourAutomation, tourCollections, tourTeam } from "./tour-data.ts";
 import { cronText } from "../src/pages/Autonomy.tsx";
+import { FEATURE_GROUPS, advancedHref } from "../src/lib/features.ts";
 
 // Vite's `?url` imports become plain file imports, so model files come out as hashed assets.
 const viteUrls: Bun.BunPlugin = {
@@ -63,21 +64,52 @@ const settingRow = (over: Record<string, unknown>) => ({
   type: "flag", default: "on (=0 off)", domain: "alerts", class: "behaviour", scope: "global", apply: "restart", risk: "low", paid: false,
   doc: "A setting.", value: null, origin: "default", locked: false, dbValue: null, dbUpdatedAt: null, dbRevision: null, pendingRestart: false, ...over,
 });
+// What the checks change in it: whether the daily budget is set, the switches saved since (they wait for a restart), and every POST.
+const settingsState = { budget: true, features: false, failKey: "", stored: new Map<string, string | null>(), pending: new Set<string>(), posts: [] as Array<{ changes: Array<{ key: string; value: string | null; expected_revision: number | null }> }> };
+const resetSettings = (budget = true, features = false) => {
+  settingsState.budget = budget; settingsState.features = features; settingsState.failKey = "";
+  settingsState.stored.clear(); settingsState.pending.clear(); settingsState.posts = [];
+};
+// The rest of the Features page's keys: free and paid switches, the server-locked cycle and digest, and the sign-in guard at its strictest.
+const featureRows = () => [
+  settingRow({ key: "MEMRAIN_CYCLE", label: "Cycle", default: "on (=0 off)", domain: "cycle", class: "infra", locked: true, lockReason: "env_only" }),
+  settingRow({ key: "MEMRAIN_EMBED_GAPS", label: "Embed gaps", default: "on", domain: "cycle", risk: "step_up", paid: true }),
+  ...["CONNECTOR_STALLED", "JOBS_FAILING", "SOURCE_UNREAD", "TELEGRAM_WEBHOOK", "WEBHOOK_FAILING"].map((a) => settingRow({ key: `MEMRAIN_ALERT_${a}`, label: `Alert ${a}`, default: "on (=0 off)" })),
+  settingRow({ key: "MEMRAIN_OAUTH_REQUIRE_LOGIN", label: "OAuth require login", default: "on (=0 off)", domain: "security", risk: "guard", guardAllowed: ["1"] }),
+  settingRow({ key: "MEMRAIN_CHAT_SHARE", label: "Chat share", default: "off (=1 on)", domain: "chat" }),
+  settingRow({ key: "MEMRAIN_SEARCH_MODE", label: "Search mode", type: "string", default: "conservative", domain: "search", risk: "step_up", paid: true }),
+  settingRow({ key: "MEMRAIN_DIGEST", label: "Digest", default: "off (=1 on)", domain: "cycle", origin: "env", value: "1", locked: true, lockReason: "environment" }),
+  ...["LOOPS_REPLY_JUDGE", "CONTEXTUAL_LLM", "FACTS_EXTRACTION", "DEEP_SYNTH", "REFLECTIONS", "PATTERNS", "DRIFT", "ENRICH_THIN", "AUTO_THINK", "AUTO_CHRONICLE", "AGENT_ENABLED"]
+    .map((k) => settingRow({ key: `MEMRAIN_${k}`, label: k, default: "off (=1 on)", domain: "facts", risk: "step_up", paid: true })),
+  settingRow({ key: "MEMRAIN_CHAT_ANSWER_MAX_USD", label: "Chat answer max", type: "string", default: "0.02", domain: "chat", risk: "step_up" }),
+];
 const settingsReport = (supervised: boolean) => ({
   settings: [
     settingRow({ key: "MEMRAIN_ALERT_DISK_LOW", label: "Alert: disk space low" }),
     settingRow({ key: "MEMRAIN_ALERT_DISK_LOW_PERCENT", label: "Alert disk low percent", type: "int", default: "15" }),
     settingRow({ key: "MEMRAIN_NOTIFICATIONS_RETENTION_DAYS", label: "Notifications retention days", type: "int", default: "30", domain: "cycle", risk: "step_up" }),
-    settingRow({ key: "MEMRAIN_DAILY_BUDGET_USD", label: "Daily budget (USD)", type: "string", default: null, domain: "spend", risk: "step_up", paid: true, origin: "db", value: "3", dbValue: "3", dbRevision: 2 }),
+    settingsState.budget
+      ? settingRow({ key: "MEMRAIN_DAILY_BUDGET_USD", label: "Daily budget (USD)", type: "string", default: null, domain: "spend", risk: "step_up", paid: true, origin: "db", value: "3", dbValue: "3", dbRevision: 2 })
+      : settingRow({ key: "MEMRAIN_DAILY_BUDGET_USD", label: "Daily budget (USD)", type: "string", default: "off", domain: "spend", risk: "step_up", paid: true }),
+    settingRow({ key: "MEMRAIN_CHAT", label: "Chat", default: "off (=1 on)", domain: "chat", risk: "step_up", paid: true }),
+    settingRow({ key: "MEMRAIN_CONNECTORS_ENABLED", label: "Connectors enabled", default: "off (=1 on)", domain: "connectors" }),
+    settingRow({ key: "MEMRAIN_DAEMONS", label: "Daemons", default: "off (=1 on)", domain: "cycle" }),
     settingRow({ key: "MEMRAIN_DAEMON_CONNECTOR_SYNC_MAX_USD_PER_DAY", label: "Daemon connector_sync: most USD per day", type: "string", default: "5", domain: "spend", scope: "per_daemon", risk: "step_up", paid: true }),
     settingRow({ key: "MEMRAIN_SPEND_PATH_DEEP_SYNTH_MAX_USD_PER_DAY", label: "Paid path deep-synth: most USD per day", type: "string", default: "off", domain: "spend", scope: "per_spend_path", risk: "step_up", paid: true, origin: "env", value: "1", locked: true, lockReason: "environment" }),
     settingRow({ key: "MEMRAIN_RERANK", label: "Reranking", default: "off (=1 on)", domain: "search" }),
+    ...(settingsState.features ? featureRows() : []),
   ],
-  pending: [],
+  pending: [...settingsState.pending],
   process: { started_at: "2026-11-09T09:00:00Z", supervised, version: "v0.45.0-2-gc83fb5d" },
   database: "ok",
   safe_boot: { safe_mode: false, known_good_at: "2026-11-09T09:01:00Z", known_good_revision: 7 },
 });
+const settingsReported = (supervised: boolean) => {
+  const r = settingsReport(supervised);
+  // The Features checks also see what a save stored, as the server reports it (dbValue), so a switch reads its new state.
+  const stored = (row: Record<string, unknown>) => (settingsState.features && settingsState.stored.has(row.key as string) ? { dbValue: settingsState.stored.get(row.key as string) } : {});
+  return { ...r, settings: r.settings.map((row) => (settingsState.pending.has(row.key as string) ? { ...row, ...stored(row), pendingRestart: true } : row)) };
+};
 let settingsSupervised = true;
 // UI_SHOTS=<dir> saves a screenshot of the views a check names.
 const shots = process.env.UI_SHOTS ?? "";
@@ -157,7 +189,17 @@ const server = Bun.serve({
         revoked_unbound: { access_tokens: 0, refresh_tokens: 0, codes: 0 },
       });
     }
-    if (path === "/admin/api/settings") return Response.json(settingsReport(settingsSupervised));
+    if (path === "/admin/api/settings" && request.method === "POST") {
+      const body = await request.json() as (typeof settingsState.posts)[number];
+      settingsState.posts.push(body);
+      const refused = body.changes.find((c) => c.key === settingsState.failKey);
+      if (refused) {
+        return Response.json({ ok: false, results: [{ key: refused.key, ok: false, error: "conflict", message: "changed meanwhile", current: { value: "1", revision: 3 } }] }, { status: 409 });
+      }
+      for (const c of body.changes) { settingsState.pending.add(c.key); settingsState.stored.set(c.key, c.value); }
+      return Response.json({ ok: true, revision: 9, results: body.changes.map((c) => ({ key: c.key, ok: true, stored: c.key, removed: [], applied: "restart" })) });
+    }
+    if (path === "/admin/api/settings") return Response.json(settingsReported(settingsSupervised));
     if (path === "/admin/api/jobs/watch") {
       jobsCalls += 1;
       return jobsFail ? Response.json({ error: "temporary job failure" }, { status: 503 })
@@ -199,7 +241,7 @@ const server = Bun.serve({
     if (path === "/index.css") return new Response(stylesheet, { headers: { "Content-Type": "text/css" } });
     // Office, Ask, Connections and the rest below render with the admin stylesheet and CSP, so layout and blocked styles show.
     const query = new URL(request.url).searchParams;
-    const styled = query.has("tour") || ["office", "ask", "palette", "settings", "notifications", "autonomy", "connections", "collections", "reads"].includes(query.get("view") ?? "");
+    const styled = query.has("tour") || ["office", "ask", "palette", "settings", "settingsfind", "features", "notifications", "autonomy", "connections", "collections", "reads"].includes(query.get("view") ?? "");
     const csp: Record<string, string> = styled ? { "Content-Security-Policy": ADMIN_CSP } : {};
     const css = styled ? '<link rel="stylesheet" href="/index.css">' : "";
     return new Response(`<!doctype html>${css}<div id="root"></div><script type="module" src="/ui-fixture.js"></script>`, { headers: { "Content-Type": "text/html", ...csp } });
@@ -359,12 +401,40 @@ try {
     return chat.closed;
   };
 
-  await check("Ask with chat off says how to switch it on and sends nothing", "ask", async (page) => {
-    await fresh(page, chatScenario({ models: { enabled: false, default: null, answer_cap_usd: null, models: [] } }));
-    await page.getByText("MEMRAIN_CHAT=1", { exact: false }).first().waitFor();
+  await check("Ask with chat off turns it on in place through the settings path and sends nothing", "ask", async (page) => {
+    resetSettings();
+    await fresh(page, chatScenario({ models: { enabled: false, default: null, answer_cap_usd: null, models: [], disabled_code: "chat_off" } }));
+    await page.getByText("Ask is switched off on this server.", { exact: true }).waitFor();
+    assert.equal(await page.getByText("MEMRAIN_CHAT", { exact: false }).count(), 0, "no .env instructions on the page");
     assert.equal(await page.getByLabel("Question", { exact: true }).isDisabled(), true);
     assert.equal(await page.getByRole("button", { name: "Send", exact: true }).isDisabled(), true);
+    await shoot(page, "ask-chat-off");
+    await page.getByRole("button", { name: "Turn on Ask" }).click();
+    await page.getByText("Saved. It starts working after Memrain restarts.", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "Restart Memrain" }).waitFor();
+    assert.deepEqual(settingsState.posts, [{ changes: [{ key: "MEMRAIN_CHAT", value: "1", expected_revision: null }] }]);
     assert.deepEqual(chat.posts("/admin/api/chat"), []);
+  });
+  await check("Ask with chat on but no daily spending limit says to set one, not that chat is off", "ask", async (page) => {
+    resetSettings(false);
+    await fresh(page, chatScenario({ models: { enabled: false, default: null, answer_cap_usd: null, models: [], disabled_code: "budget_unset" } }));
+    await page.getByText("Set a daily spending limit first.", { exact: true }).waitFor();
+    assert.equal(await page.getByText("Ask is switched off", { exact: false }).count(), 0);
+    assert.equal(await page.getByRole("link", { name: "Choose another amount" }).getAttribute("href"), "#autonomy");
+    await shoot(page, "ask-no-limit");
+    await page.getByRole("button", { name: "Set a limit of $1.00 a day" }).click();
+    await page.getByText("Saved. It starts working after Memrain restarts.", { exact: true }).waitFor();
+    assert.deepEqual(settingsState.posts, [{ changes: [{ key: "MEMRAIN_DAILY_BUDGET_USD", value: "1.00", expected_revision: null }] }]);
+    resetSettings();
+  });
+  await check("An answer refused for a missing daily limit names the limit, not a used-up day", "ask", async (page) => {
+    resetSettings(false);
+    await fresh(page, chatScenario({ script: [{ event: "answer", data: { ...ANSWER, status: "budget", code: "budget_unset", answer: "", citations: [], gaps: [], cost_usd: null } }, { event: "done", data: {} }] }));
+    await ask(page, "Anything?");
+    await page.getByText("Set a daily spending limit first", { exact: true }).waitFor();
+    assert.equal(await page.getByText("spending limit is used up", { exact: false }).count(), 0);
+    await page.getByRole("button", { name: "Set a limit of $1.00 a day" }).waitFor();
+    resetSettings();
   });
   await check("An empty Ask offers starter questions from recent pages and an empty conversation list", "ask", async (page) => {
     await fresh(page, chatScenario());
@@ -821,7 +891,7 @@ try {
   });
   await check("With connectors off, connecting waits while sync switches still work", "connections", async (page) => {
     automation.reset(scenario({ enabled: false, reason: "MEMRAIN_CONNECTORS_ENABLED is not set", accounts: [account({ status: "needs_reconnect" })] }));
-    await page.getByText("MEMRAIN_CONNECTORS_ENABLED is not set", { exact: false }).waitFor();
+    await page.getByText("Connected accounts are off.", { exact: false }).waitFor();
     assert.equal(await page.getByRole("button", { name: `Reconnect ${OWNER}` }).isDisabled(), true);
     await manage(page, OWNER);
     await page.getByRole("button", { name: `Turn sync off for ${OWNER}` }).click();
@@ -1099,9 +1169,25 @@ try {
     await page.getByText("Saved:", { exact: false }).waitFor();
     assert.deepEqual(automation.posts.map((p) => p.body), [{ drives: ["0AEngineeringDrive1"], untick: ["0ALateDrive9"] }]);
   });
+  await check("Connections with connected accounts off turns them on in place; a missing key says so instead", "connections", async (page) => {
+    resetSettings();
+    automation.reset(scenario({ enabled: false, switch_on: false, reason: "connectors are off (MEMRAIN_CONNECTORS_ENABLED is not set)" }));
+    await page.reload();
+    await page.getByText("Connected accounts are off.", { exact: false }).waitFor();
+    assert.equal(await page.getByText("MEMRAIN_CONNECTORS_ENABLED=1", { exact: false }).count(), 0);
+    await shoot(page, "connections-off");
+    await page.getByRole("button", { name: "Turn on connected accounts" }).click();
+    await page.getByText("Saved. It starts working after Memrain restarts.", { exact: true }).waitFor();
+    assert.deepEqual(settingsState.posts, [{ changes: [{ key: "MEMRAIN_CONNECTORS_ENABLED", value: "1", expected_revision: null }] }]);
+    resetSettings();
+    automation.reset(scenario({ enabled: false, switch_on: true, reason: "MEMRAIN_CONNECTOR_KEK is not set" }));
+    await page.reload();
+    await page.getByText("cannot open its connector key", { exact: false }).waitFor();
+    assert.equal(await page.getByRole("button", { name: "Turn on connected accounts" }).count(), 0);
+  }, { before: () => automation.reset(scenario({ enabled: false, switch_on: false })) });
   await check("No calendar picker while connectors are off or for an account that needs a reconnect", "connections", async (page) => {
     automation.reset(scenario({ enabled: false, reason: "MEMRAIN_CONNECTORS_ENABLED is not set" }));
-    await page.getByText("Connectors are off", { exact: false }).waitFor();
+    await page.getByText("Connected accounts are off", { exact: false }).waitFor();
     await manage(page, OWNER);
     assert.equal(await page.getByRole("button", { name: `Choose calendars for ${OWNER}` }).count(), 0);
     automation.reset(scenario({ accounts: [account({ status: "needs_reconnect", needs_reconnect: true })] }));
@@ -1802,6 +1888,19 @@ try {
     await alerts.getByRole("button", { name: "Turn off" }).waitFor();
     await shoot(page, "notifications-alerts");
   });
+  await check("Overview's Get started lists the owner's six steps, each ticked from the server, and opens the first one left", "overview&tour=1", async (page) => {
+    resetSettings();
+    const setup = page.getByRole("region", { name: "Get started" });
+    await setup.getByLabel("3 of 6 steps done").waitFor();
+    for (const step of ["Set a daily spending limit", "Connect a source", "Turn on Ask", "Choose where alerts go", "Add a second passkey", "Connect an app"]) {
+      await setup.locator(".step-title", { hasText: step }).first().waitFor();
+    }
+    await setup.getByText("3 accounts connected", { exact: true }).waitFor();
+    // The first step left (Ask) is open with its own action; the later ones wait.
+    await setup.getByRole("button", { name: "Turn on Ask" }).waitFor();
+    assert.equal(await setup.getByRole("link", { name: "Open Notifications" }).count(), 0);
+    await shoot(page, "overview-checklist");
+  });
   await check("Overview names agents, keeps three counts and one spend line, and fits a 375 px phone", "overview&tour=1", async (page) => {
     await page.getByText("1 access token expires within 24 h", { exact: true }).waitFor();
     await page.getByText("people & things", { exact: false }).waitFor();
@@ -1847,7 +1946,7 @@ try {
     automation.reset(scenario());
     const caps = page.getByRole("region", { name: "Spend caps" });
     await caps.getByText("Daily budget (USD)", { exact: true }).waitFor();
-    await caps.getByText("Background task connector_sync: most it may spend a day (USD)", { exact: true }).waitFor();
+    await caps.getByText("Sync connected accounts: most it may spend a day (USD)", { exact: true }).waitFor();
     await caps.getByText("Locked by environment", { exact: true }).waitFor();
     assert.equal(await caps.getByText("Changed here", { exact: true }).count(), 1);
     assert.equal(await caps.locator(".setting-origin", { hasText: "Default" }).count(), 0, "the default needs no word");
@@ -1856,6 +1955,101 @@ try {
     await page.getByText("Every day at 07:00 (Europe/Berlin)", { exact: true }).waitFor();
     await page.getByText("Every 15 minutes (UTC)", { exact: true }).waitFor();
     await shoot(page, "autonomy-caps");
+  });
+  await check("Autonomy names background tasks in plain words and turns them on in place when the scheduler is off", "autonomy", async (page) => {
+    resetSettings();
+    await page.getByRole("rowheader", { name: /Sync connected accounts/ }).waitFor();
+    assert.equal(await page.getByRole("button", { name: "Resume Sync connected accounts" }).count(), 1);
+    await page.getByText("Background tasks are off on this server", { exact: false }).waitFor();
+    await shoot(page, "autonomy-off");
+    await page.getByRole("button", { name: "Turn on background tasks" }).click();
+    await page.getByText("Saved. It starts working after Memrain restarts.", { exact: true }).waitFor();
+    assert.deepEqual(settingsState.posts, [{ changes: [{ key: "MEMRAIN_DAEMONS", value: "1", expected_revision: null }] }]);
+    resetSettings();
+  }, { before: () => { const st = scenario(); st.daemons = { ...(st.daemons as object), scheduler: { enabled_here: false, leader: null } }; automation.reset(st); } });
+  // Waits for the Settings POST count to reach `n` (the save runs in the page; the fixture records it here).
+  const posted = async (n: number) => {
+    for (let i = 0; i < 100 && settingsState.posts.length < n; i++) await Bun.sleep(20);
+    assert.equal(settingsState.posts.length, n, "a settings save was posted");
+  };
+  const settled = async (page: Page) => {
+    for (let i = 0; i < 100 && await page.locator('.feature-card [aria-disabled="true"]').count() > 0; i++) await Bun.sleep(20);
+    assert.equal(await page.locator('.feature-card [aria-disabled="true"]').count(), 0, "the page took the save in");
+  };
+  await check("Features: every card's switch saves the same key its Advanced link opens in Settings", "features&tour=1", async (page) => {
+    await page.getByRole("heading", { name: "Basics" }).waitFor();
+    assert.equal(await page.locator(".feature-card").count(), FEATURE_GROUPS.flatMap((g) => g.features).length);
+    await shoot(page, "features");
+    await page.setViewportSize({ width: 375, height: 900 });
+    if (shots !== "") await page.screenshot({ path: join(shots, "features-375.png"), fullPage: true });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= 375), true, "no sideways scroll on a 375 px phone");
+    await page.setViewportSize({ width: 1280, height: 900 });
+    let clicked = 0;
+    for (const f of FEATURE_GROUPS.flatMap((g) => g.features)) {
+      const card = page.locator(".feature-card").filter({ has: page.getByRole("heading", { name: f.name, exact: true }) });
+      for (const item of f.items) {
+        assert.ok(await card.locator(`a[href="${advancedHref(item.key)}"]`).count() >= 1, `${item.key} links to its Settings row`);
+        if (item.kind === "amount" || ["MEMRAIN_CYCLE", "MEMRAIN_DIGEST", "MEMRAIN_OAUTH_REQUIRE_LOGIN"].includes(item.key)) continue;
+        const control = item.kind === "choice"
+          ? card.getByRole("button", { name: "Balanced", exact: true })
+          : card.getByRole("button", { name: item.name ?? f.name, exact: true });
+        const wasOn = await control.getAttribute("aria-pressed") === "true";
+        await control.click();
+        await posted(++clicked);
+        const change = settingsState.posts.at(-1)!.changes[0]!;
+        assert.equal(change.key, item.key, `${f.name}: ${item.name ?? ""}`);
+        assert.equal(change.value, item.kind === "choice" ? "balanced" : wasOn ? "0" : "1", `${item.key} flips the way the switch showed`);
+        // The page reloads the settings before it takes the next click (the switch then shows its new state).
+        await settled(page);
+        if (item.kind !== "choice") assert.equal(await control.getAttribute("aria-pressed"), wasOn ? "false" : "true");
+      }
+    }
+    assert.equal(clicked, 24, "every switch the fixture can flip was tried");
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= 1280), true);
+  }, { before: () => { resetSettings(true, true); automation.reset(scenario()); } });
+  await check("Features: a paid card cannot be switched on without a daily limit; it says why and sets one", "features&tour=1", async (page) => {
+    const ask = page.locator(".feature-card").filter({ has: page.getByRole("heading", { name: "Ask", exact: true }) });
+    await ask.getByText("Needs first:", { exact: true }).waitFor();
+    await ask.getByText("a daily spending limit", { exact: false }).waitFor();
+    assert.equal(await ask.getByRole("button", { name: "Ask", exact: true }).isDisabled(), true);
+    assert.equal(await page.getByRole("button", { name: "Balanced", exact: true }).isDisabled(), true);
+    // A free card next to it still switches.
+    assert.equal(await page.getByRole("button", { name: "Share an answer by link", exact: true }).isDisabled(), false);
+    await shoot(page, "features-no-limit");
+    await ask.getByRole("button", { name: "Set $1.00 a day" }).click();
+    await posted(1);
+    assert.deepEqual(settingsState.posts, [{ changes: [{ key: "MEMRAIN_DAILY_BUDGET_USD", value: "1.00", expected_revision: null }] }]);
+    // The saved limit applies at the same restart as the switches, so they open at once.
+    await settled(page);
+    assert.equal(await ask.getByRole("button", { name: "Ask", exact: true }).isDisabled(), false);
+    assert.equal(await ask.getByText("Needs first:", { exact: true }).count(), 0);
+    resetSettings();
+  }, { before: () => { resetSettings(false, true); automation.reset(scenario()); } });
+  await check("Features: a value the server environment sets is read-only and names where it comes from", "features", async (page) => {
+    const card = (name: string) => page.locator(".feature-card").filter({ has: page.getByRole("heading", { name, exact: true }) });
+    await card("Morning digest").getByText("Locked by environment", { exact: true }).waitFor();
+    assert.equal(await card("Morning digest").getByRole("button", { name: "Morning digest", exact: true }).isDisabled(), true);
+    await card("Nightly upkeep").getByText("Environment only", { exact: true }).waitFor();
+    assert.equal(await card("Nightly upkeep").getByRole("button", { name: "Nightly upkeep", exact: true }).isDisabled(), true);
+    // The sign-in guard is on at its strictest: on here, off only on the server.
+    assert.equal(await card("Approve new app sign-ins").getByRole("button", { name: "Approve new app sign-ins", exact: true }).isDisabled(), true);
+    await card("Approve new app sign-ins").getByText("Off on the server only", { exact: true }).waitFor();
+    assert.deepEqual(settingsState.posts, []);
+    resetSettings();
+  }, { before: () => { resetSettings(true, true); automation.reset(scenario()); } });
+  await check("Features: a refused save says why on its card and reloads, and shows no saved message", "features", async (page) => {
+    const card = page.locator(".feature-card").filter({ has: page.getByRole("heading", { name: "Better search order", exact: true }) });
+    await card.getByRole("button", { name: "Better search order", exact: true }).click();
+    await posted(1);
+    await card.getByRole("alert").getByText("Someone changed this since the page loaded. It is now 1.", { exact: true }).waitFor();
+    assert.equal(await page.getByText("It applies after Memrain restarts.", { exact: false }).count(), 0);
+    await settled(page);
+    resetSettings();
+  }, { before: () => { resetSettings(true, true); settingsState.failKey = "MEMRAIN_RERANK"; automation.reset(scenario()); } });
+  await check("Settings opened from a Features card searches for that one setting", "settingsfind", async (page) => {
+    assert.equal(await page.getByLabel("Search settings").inputValue(), "MEMRAIN_RERANK");
+    await page.getByText("Reranking", { exact: true }).waitFor();
+    assert.equal(await page.getByText("Daily budget (USD)", { exact: true }).count(), 0);
   });
   await check("Approvals with nothing held says so", "approvals", async (page) => {
     automation.reset(scenario());

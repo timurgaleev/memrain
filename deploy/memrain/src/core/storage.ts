@@ -16,6 +16,7 @@ import { directEngineFor } from "./engine/direct.ts";
 import { forgetEmbeddingVectorType } from "./embedding-column.ts";
 import type { Config } from "./config.ts";
 import { applyRuntimeEnvOverlay } from "./runtime-config.ts";
+import { applyFreshInstallDefaults } from "./fresh-install.ts";
 import { setSpendLedgerEngine } from "./budget.ts";
 import { assertNotWrapped } from "./startup-guard.ts";
 
@@ -69,9 +70,14 @@ export class Storage {
   /**
    * `beforeOverlay` runs after the migrations and before the stored settings
    * are applied; what it returns is passed to the overlay (serve's safe boot,
-   * core/settings-boot.ts).
+   * core/settings-boot.ts). `freshInstallDefaults` (serve and init only)
+   * writes the new-install settings when the migrations found an empty
+   * database (core/fresh-install.ts), before the overlay reads them.
    */
-  async init(opts: { beforeOverlay?: (engine: Engine) => Promise<{ rows?: readonly { key: string; value: string }[] }> } = {}): Promise<MigrationResult> {
+  async init(opts: {
+    beforeOverlay?: (engine: Engine) => Promise<{ rows?: readonly { key: string; value: string }[] }>;
+    freshInstallDefaults?: boolean;
+  } = {}): Promise<MigrationResult> {
     assertNotWrapped();
     // Behind a transaction pooler migrations go over the direct URL; without
     // one this throws pooler_migration_refused before any SQL is sent.
@@ -85,6 +91,14 @@ export class Storage {
     }
     // Behind a pooler the migrations ran on another engine object.
     if (result.applied.length > 0) forgetEmbeddingVectorType(this._engine);
+    if (result.fresh && opts.freshInstallDefaults) {
+      const set = await applyFreshInstallDefaults(this._engine);
+      if (set.settings.length + set.daemons.length > 0) {
+        console.log(`[memrain] new install: turned on ${[...set.settings, ...set.daemons].join(", ")} (see Settings → Change history)`);
+      }
+    } else if (result.fresh) {
+      console.error("[memrain] new database set up by a command other than serve or init: the new-install defaults were not written");
+    }
     // DB-plane knob overlay (`memrain config set`, migration 088): stored
     // MEMRAIN_* keys fill env gaps the container did not set. Fail-open, env
     // wins, MEMRAIN_NO_DB_CONFIG=1 skips. See core/runtime-config.ts.

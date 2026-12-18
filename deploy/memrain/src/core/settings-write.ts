@@ -32,7 +32,8 @@ import {
 import { bootState } from "./settings-effective.ts";
 import { guardFallback, guardMode, guardRank, settingDef, type SettingApply, type SettingDef } from "./settings-registry.ts";
 
-export type SettingsVia = "admin" | "cli" | "import-env";
+/** `boot`: the defaults a new install writes on its first start (core/fresh-install.ts). */
+export type SettingsVia = "admin" | "cli" | "import-env" | "boot";
 
 export interface SettingsActor {
   via: SettingsVia;

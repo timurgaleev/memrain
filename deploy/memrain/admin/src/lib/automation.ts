@@ -248,6 +248,8 @@ export interface OAuthClientView {
 export interface ConnectorsReport {
   enabled: boolean;
   reason: string | null;
+  /** MEMRAIN_CONNECTORS_ENABLED itself; off with it on means the connector key is the problem. */
+  switch_on?: boolean;
   kek_id: string | null;
   providers: ConnectorProviderView[];
   sources: SourceView[];
@@ -959,6 +961,21 @@ export interface DaemonsReport {
   daemons: DaemonRow[];
 }
 
+const DAEMON_LABELS: Record<string, string> = {
+  cycle: "Nightly upkeep",
+  connector_sync: "Sync connected accounts",
+  loops_sweep: "Find mail waiting for your reply",
+  loops_reply_judge: "Close mail that needs no reply",
+  notifications: "Send alerts",
+  digest: "Morning digest",
+  folder_sync: "Sync watched folders",
+};
+
+/** A background task's plain name; its id (shown beside it in an info tip) when it has none. */
+export function daemonLabel(name: string): string {
+  return DAEMON_LABELS[name] ?? name;
+}
+
 /** A failure streak this long reads as failing (the scheduler auto-pauses at five). */
 const FAILING_AFTER = 3;
 
@@ -966,7 +983,7 @@ const FAILING_AFTER = 3;
 export function daemonView(d: DaemonView, pausedAll: PauseInfo | null): { tone: Tone; label: string } {
   if (d.env_disabled) return { tone: "idle", label: "Off (environment)" };
   if (!d.enabled) return { tone: "idle", label: "Off" };
-  if (pausedAll) return { tone: "warn", label: "Paused (all daemons)" };
+  if (pausedAll) return { tone: "warn", label: "Paused (all background tasks)" };
   if (d.paused) return { tone: "warn", label: d.paused.by ? `Paused by ${d.paused.by}` : "Paused" };
   if (d.consecutive_failures >= FAILING_AFTER) return { tone: "error", label: `Failing (${d.consecutive_failures} in a row)` };
   return { tone: "ok", label: "On" };

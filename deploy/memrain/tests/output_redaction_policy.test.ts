@@ -30,6 +30,8 @@ const EXEMPT = new Set([
   "resolve_slugs",
   "list_link_sources",
   "run_doctor",
+  // Tool schemas and pack names from the code, never stored text.
+  "request_tools",
 ]);
 
 describe("outputRedaction policy", () => {

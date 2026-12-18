@@ -2,11 +2,13 @@ import React, { useEffect, useId, useRef, useState } from "react";
 import { api } from "../api.ts";
 import { describeError, useAsync, useNow } from "../hooks.ts";
 import type { OnboardingStatus } from "../admin-types.ts";
-import { buildSnippets, checklistProgress } from "../lib/onboarding.ts";
+import { buildSnippets, checklistProgress, ownerSteps } from "../lib/onboarding.ts";
 import { nextTab } from "../lib/tabs.ts";
 import { browserStorage } from "../lib/range.ts";
 import { fmtAgo } from "../lib/format.ts";
 import { CopyField } from "./CopyField.tsx";
+import { InfoTip } from "./InfoTip.tsx";
+import { TurnOnSetting } from "./TurnOnSetting.tsx";
 
 const DISMISS_KEY = "memrain.admin.setup.dismissed";
 const POLL_MS = 30_000;
@@ -80,7 +82,7 @@ function ConnectTabs({ mcpUrl }: { mcpUrl: string }) {
         <div key={t} role="tabpanel" id={`${base}-panel-${i}`} aria-labelledby={`${base}-tab-${i}`} tabIndex={0} hidden={i !== sel} className="conn-panel">
           {i === 0 && (
             <>
-              <p>Create a personal access token on the <a href="#agents">Agents</a> page, then run this with the token in place of <code>&lt;PAT&gt;</code>:</p>
+              <p>Create a personal access token on the <a href="#agents">Connect an app</a> page, then run this with the token in place of <code>&lt;PAT&gt;</code>:</p>
               <CopyField value={s.claudeCode} label="Claude Code command" multiline />
             </>
           )}
@@ -111,7 +113,7 @@ function Step({ done, title, meta, open, children }: StepProps) {
   );
 }
 
-// The four first-run steps, each ticked from real activity on the brain. On
+// The owner's six first-run steps, each ticked from the brain's own state. On
 // the Overview it shows until every step is done or it is dismissed; `force`
 // (the #setup page) always shows it in full.
 export function SetupChecklist({ force = false }: { force?: boolean }) {
@@ -157,15 +159,16 @@ export function SetupChecklist({ force = false }: { force?: boolean }) {
   const d = status.data;
   const p = progress as NonNullable<typeof progress>;
   const st = d.steps;
-  const firstOpen = [st.credential.done, st.agent_connected.done, st.first_page.done, st.first_search.done].indexOf(false);
+  const firstOpen = ownerSteps(d).indexOf(false);
   const isOpen = (i: number) => force || i === firstOpen;
+  const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
   return (
     <section className="panel setup" aria-labelledby="setup-title">
       <header className="setup-head">
         <div>
           <h2 id="setup-title" className="setup-title">Get started</h2>
-          <p className="setup-sub">Four steps get you started. Each one ticks itself when it happens.</p>
+          <p className="setup-sub">Six steps make Memrain useful. Each one ticks itself once it is done.</p>
         </div>
         <div className="setup-progress" aria-label={`${p.done} of ${p.total} steps done`}>
           <span className="mono">{p.done}/{p.total}</span>
@@ -173,33 +176,60 @@ export function SetupChecklist({ force = false }: { force?: boolean }) {
         </div>
       </header>
       <ol className="steps">
-        <Step done={st.credential.done} title="Create a credential" open={isOpen(0)}>
-          <p>An agent needs a credential to reach the brain: a personal access token for a CLI, or an OAuth client for claude.ai and ChatGPT. Brains that use a single shared bearer token can skip this step.</p>
-          <a className="btn btn-secondary btn-sm" href="#agents">Open Agents</a>
+        <Step done={st.spend_limit.done} title="Set a daily spending limit" open={isOpen(0)}>
+          <p>
+            Ask, account syncing and the other paid features run only inside a daily limit on AI spending.{" "}
+            <InfoTip label="Daily spending limit">The most Memrain may spend on AI in a day, for every paid feature together. Nothing can spend past it, and you can change it any time.</InfoTip>
+          </p>
+          <div className="inline-actions">
+            <TurnOnSetting settingKey="MEMRAIN_DAILY_BUDGET_USD" value="1.00" label="Set a limit of $1.00 a day" />
+            <a href="#autonomy">Choose another amount</a>
+          </div>
+        </Step>
+        <Step
+          done={st.source.done}
+          title="Connect a source"
+          meta={st.source.accounts > 0 ? plural(st.source.accounts, "account connected", "accounts connected") : undefined}
+          open={isOpen(1)}
+        >
+          <p>Connect your mail, calendar or drive so Memrain has something to remember. It only reads them.</p>
+          <a className="btn btn-secondary btn-sm" href="#connections">Open Connections</a>
+        </Step>
+        <Step done={st.ask.done} title="Turn on Ask" open={isOpen(2)}>
+          <p>Ask questions about everything Memrain holds and get answers with their sources.</p>
+          <div className="inline-actions">
+            <TurnOnSetting settingKey="MEMRAIN_CHAT" label="Turn on Ask" />
+            <a href="#ask">Open Ask</a>
+          </div>
+        </Step>
+        <Step done={st.alerts.done} title="Choose where alerts go" open={isOpen(3)}>
+          <p>Hear about it when a sync stops or the disk fills up: in Telegram, Slack, Teams or a webhook.</p>
+          <a className="btn btn-secondary btn-sm" href="#notifications">Open Notifications</a>
+        </Step>
+        <Step
+          done={st.passkeys.done}
+          title="Add a second passkey"
+          meta={st.passkeys.count > 0 ? plural(st.passkeys.count, "passkey", "passkeys") : undefined}
+          open={isOpen(4)}
+        >
+          <p>A passkey on a second device or a security key keeps you signed in to your brain if you lose this one.</p>
+          <a className="btn btn-secondary btn-sm" href="#security">Open Security</a>
         </Step>
         <Step
           done={st.agent_connected.done}
-          title="Connect an agent"
+          title="Connect an app"
           meta={st.agent_connected.last_seen ? `last seen ${fmtAgo(st.agent_connected.last_seen, now)}` : undefined}
-          open={isOpen(1)}
+          open={isOpen(5)}
         >
-          <p>Point the agent at this address:</p>
+          <p>Let Claude, ChatGPT or another AI app read and write your brain. Point it at this address:</p>
           <CopyField value={d.mcp_url} label="MCP server address" />
           {!d.public_url_set && (
-            <p className="hint">This address comes from your browser. The server setting <code>MEMRAIN_PUBLIC_URL</code> gives agents the public address; if someone else runs your brain, ask them to set it.</p>
+            <p className="hint">
+              This address comes from your browser.{" "}
+              <InfoTip label="Public address">The server setting <code>MEMRAIN_PUBLIC_URL</code> gives apps the public address; if someone else runs your brain, ask them to set it.</InfoTip>
+            </p>
           )}
           <ConnectTabs mcpUrl={d.mcp_url} />
-        </Step>
-        <Step done={st.first_page.done} title="Write your first page" open={isOpen(2)}>
-          <p>Ask your agent to save something, for example: “Remember that our launch is on Friday.” It will write a page.</p>
-        </Step>
-        <Step
-          done={st.first_search.done}
-          title="Run a first search"
-          meta={st.first_search.source === "any" ? "A search has run on the brain." : undefined}
-          open={isOpen(3)}
-        >
-          <p>Ask your agent a question about what it saved. Searches can take a minute to show here.</p>
         </Step>
       </ol>
       <footer className="setup-foot">

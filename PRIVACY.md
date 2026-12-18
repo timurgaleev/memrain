@@ -65,7 +65,10 @@ configured region:
   operator switches it on, and it runs under its own budget. The background
   ones (daemons, connector facts) and the Ask chat also refuse to call a
   model until the operator sets a brain-wide daily cap,
-  `MEMRAIN_DAILY_BUDGET_USD`.
+  `MEMRAIN_DAILY_BUDGET_USD`. One exception: a brand-new install starts with
+  a $1.00 daily cap, the Ask chat and the reply judge switched on (with
+  connected accounts and background tasks); an existing brain is never
+  changed, and each of these can be switched off in Settings.
 
   | Feature | Switch | What the model sees |
   |---|---|---|
@@ -78,6 +81,7 @@ configured region:
   | Query expansion, rerank, intent | `MEMRAIN_QUERY_EXPANSION`, `MEMRAIN_RERANK`, `MEMRAIN_INTENT_LLM`, or `MEMRAIN_SEARCH_MODE` other than `conservative` | The search query and candidate passages |
   | Contextual retrieval | `MEMRAIN_CONTEXTUAL_LLM` | Each document and its chunks |
   | Agent and skill jobs | `MEMRAIN_AGENT_ENABLED`, `MEMRAIN_SKILLOPT_ENABLED` | What the job reads |
+  | Reply judge for mail loops | `MEMRAIN_LOOPS_REPLY_JUDGE` plus the `loops_reply_judge` daemon | The last 3,000 characters of a mail thread with an open reply-owed loop (never a thread with one of `MEMRAIN_CONNECTOR_PRIVATE_SENDERS`) |
 
   docs/CONFIGURATION.md lists every switch with its default and cost. Bedrock
   requests stay inside AWS, though cross-region inference profiles can route

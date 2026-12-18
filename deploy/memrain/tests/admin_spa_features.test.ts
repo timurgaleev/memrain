@@ -1,0 +1,179 @@
+/**
+ * The admin Features page's registry and helpers (admin/src/lib/features.ts):
+ * every card saves a real Settings key, a card's cost line matches the docs'
+ * cost column and reads caps that exist, a paid switch waits for the daily
+ * limit, locked and guard rows cannot be flipped, and the "needs first" list
+ * names only what a loaded report shows missing. No DOM.
+ */
+import { describe, expect, it } from "bun:test";
+import { parseHash } from "../admin/src/lib/route.ts";
+import {
+  FEATURE_GROUPS,
+  advancedHref,
+  capReader,
+  chosen,
+  dailyLimit,
+  isOn,
+  missingNeeds,
+  switchBlock,
+  usd,
+  type NeedsContext,
+} from "../admin/src/lib/features.ts";
+import type { SettingView } from "../admin/src/lib/settings.ts";
+import type { ConnectorsReport, DaemonsReport, TelegramReport } from "../admin/src/lib/automation.ts";
+import { settingDef } from "../src/core/settings-registry.ts";
+
+function s(over: Partial<SettingView>): SettingView {
+  return {
+    key: "MEMRAIN_RERANK", type: "flag", default: "off (=1 on)", domain: "search", class: "behaviour", scope: "global",
+    apply: "restart", risk: "low", paid: false, label: "Reranking", doc: "", value: null, origin: "default", locked: false,
+    dbValue: null, dbUpdatedAt: null, dbRevision: null, pendingRestart: false, ...over,
+  };
+}
+
+const items = FEATURE_GROUPS.flatMap((g) => g.features.flatMap((f) => f.items.map((i) => ({ f, i }))));
+const FEATURE_KEYS = items.map(({ i }) => i.key);
+
+describe("features registry", () => {
+  it("saves only keys the Settings page knows, each once", () => {
+    for (const key of FEATURE_KEYS) expect(settingDef(key)?.key).toBe(key);
+    expect(new Set(FEATURE_KEYS).size).toBe(FEATURE_KEYS.length);
+  });
+
+  it("has about eighteen cards and no team feature", () => {
+    const cards = FEATURE_GROUPS.flatMap((g) => g.features);
+    expect(cards.length).toBe(18);
+    for (const key of FEATURE_KEYS) expect(key).not.toMatch(/MEMBER|GROUP|TEAM|INVITE|COLLECTION|TENANT|HOSTING/);
+  });
+
+  it("gives a cost line exactly to the keys the docs mark as paid, built from caps that exist", () => {
+    for (const { i } of items) {
+      if (i.kind === "amount") continue;
+      expect({ key: i.key, priced: Boolean(i.cost) }).toEqual({ key: i.key, priced: settingDef(i.key)!.paid });
+      const read: string[] = [];
+      i.cost?.((key, fallback) => { read.push(key); return usd(fallback); });
+      for (const key of read) expect(settingDef(key)).not.toBeNull();
+    }
+  });
+
+  it("links each row to the Settings page searched for its key", () => {
+    expect(parseHash(advancedHref("MEMRAIN_RERANK"))).toEqual({ name: "settings", param: "q=MEMRAIN_RERANK" });
+  });
+});
+
+describe("caps and the daily limit", () => {
+  it("reads a cap from the setting, then its documented default, then the code default", () => {
+    const caps = capReader([s({ key: "A", value: "0.5" }), s({ key: "B", value: null, default: "2.0" }), s({ key: "C", value: "x", default: "per daemon" })]);
+    expect([caps("A", "1"), caps("B", "1"), caps("C", "1"), caps("D", "0.25")]).toEqual(["$0.50", "$2.00", "$1.00", "$0.25"]);
+  });
+
+  it("treats blank, malformed and negative limits as unset and 0 as set", () => {
+    const at = (value: string | null) => dailyLimit([s({ key: "MEMRAIN_DAILY_BUDGET_USD", type: "string", value })]);
+    expect([at(null), at(""), at("abc"), at("-1"), at("0"), at("1.00")]).toEqual([null, null, null, null, 0, 1]);
+  });
+
+  it("reads the limit that applies after the restart a saved change waits for", () => {
+    const row = (over: Partial<SettingView>) => [s({ key: "MEMRAIN_DAILY_BUDGET_USD", type: "string", default: "off", ...over })];
+    expect(dailyLimit(row({ value: null, dbValue: "1.00", pendingRestart: true }))).toBe(1);
+    // Reset in Settings, waiting for the restart: no limit from then on, so paid switches stay blocked now.
+    expect(dailyLimit(row({ value: "3", dbValue: null, pendingRestart: true }))).toBeNull();
+    expect(dailyLimit(row({ value: "3", origin: "env", locked: true, lockReason: "environment", dbValue: null }))).toBe(3);
+  });
+});
+
+describe("switching", () => {
+  it("counts a saved change waiting for a restart, but not one the environment overrides", () => {
+    expect(isOn(s({ dbValue: "1", pendingRestart: true }))).toBe(true);
+    expect(isOn(s({ value: "1", dbValue: "0", pendingRestart: true }))).toBe(false);
+    expect(isOn(s({ key: "MEMRAIN_CYCLE", default: "on (=0 off)", value: "0", dbValue: null, pendingRestart: true }))).toBe(true);
+    expect(chosen(s({ type: "string", default: "conservative", value: "balanced", dbValue: "tokenmax" }))).toBe("tokenmax");
+    expect(chosen(s({ type: "string", default: "conservative" }))).toBe("conservative");
+    expect(isOn(s({ value: "0", dbValue: "1", locked: true, lockReason: "environment", origin: "env" }))).toBe(false);
+  });
+
+  it("keeps a paid switch off until a daily limit is set, and always lets it go off", () => {
+    const paid = s({ paid: true, risk: "step_up" });
+    expect(switchBlock(paid, "1", null)).toBe("limit");
+    expect(switchBlock(paid, "1", 1)).toBeNull();
+    expect(switchBlock(s({ paid: true, value: "1" }), "0", null)).toBeNull();
+    expect(switchBlock(s({}), "1", null)).toBeNull();
+  });
+
+  it("treats search mode's conservative choice as free", () => {
+    const mode = s({ key: "MEMRAIN_SEARCH_MODE", type: "string", paid: true, default: "conservative" });
+    expect(switchBlock(mode, "conservative", null)).toBeNull();
+    expect(switchBlock(mode, "balanced", null)).toBe("limit");
+  });
+
+  it("refuses a locked row and a guard that would loosen", () => {
+    expect(switchBlock(s({ locked: true, lockReason: "environment" }), "1", 1)).toBe("locked");
+    const guard = (value: string, allowed: string[]) => s({ key: "MEMRAIN_OAUTH_REQUIRE_LOGIN", risk: "guard", value, guardAllowed: allowed });
+    expect(switchBlock(guard("1", ["1"]), "0", 1)).toBe("guard");
+    expect(switchBlock(guard("0", ["0", "1"]), "1", 1)).toBeNull();
+    expect(switchBlock(guard("1", []), "0", 1)).toBe("guard");
+    expect(switchBlock(s({ class: "infra" }), "0", 1)).toBe("locked");
+  });
+});
+
+describe("needs first", () => {
+  const card = (id: string) => FEATURE_GROUPS.flatMap((g) => g.features).find((f) => f.id === id)!;
+  const connectors = (accounts: Array<{ services: string[]; status?: string }>, kek: string | null = "k1") => ({
+    enabled: kek !== null, reason: null, kek_id: kek, sources: [], clients: [],
+    providers: [{ id: "google", services: ["gmail", "calendar"], service_kinds: { gmail: ["mailbox"], calendar: ["calendar"] } }],
+    accounts: accounts.map((a) => ({ status: "active", member_id: null, ...a })),
+  }) as unknown as ConnectorsReport;
+  const telegram = (connected: boolean, owner: boolean) => ({
+    bot: { connected }, chats: owner ? [{ state: "approved", member_id: null }] : [{ state: "approved", member_id: "m1" }],
+  }) as unknown as TelegramReport;
+  const daemons = (enabled: boolean) => ({ daemons: [{ name: "digest", enabled }, { name: "loops_reply_judge", enabled }] }) as unknown as DaemonsReport;
+  const ctx = (over: Partial<NeedsContext>): NeedsContext => ({
+    settings: [s({ key: "MEMRAIN_DAEMONS", value: "1" }), s({ key: "MEMRAIN_CONNECTORS_ENABLED", value: "1" })],
+    connectors: null, telegram: null, daemons: null, ...over,
+  });
+
+  it("names nothing a report that did not load cannot tell", () => {
+    expect(missingNeeds(card("digest"), ctx({}))).toEqual([]);
+    expect(missingNeeds(card("reply-judge"), ctx({}))).toEqual([]);
+  });
+
+  it("asks for a mailbox, not any account, before the reply judge", () => {
+    expect(missingNeeds(card("reply-judge"), ctx({ connectors: connectors([{ services: ["calendar"] }]), daemons: daemons(true) })).map((m) => m.text))
+      .toEqual(["a mailbox connected"]);
+    expect(missingNeeds(card("reply-judge"), ctx({ connectors: connectors([{ services: ["gmail"], status: "revoked" }]) })).map((m) => m.text))
+      .toEqual(["a mailbox connected"]);
+    expect(missingNeeds(card("reply-judge"), ctx({ connectors: connectors([{ services: ["gmail"] }]), daemons: daemons(true) }))).toEqual([]);
+  });
+
+  it("asks for the owner's own linked Telegram chat, background tasks and the digest task", () => {
+    const off = ctx({ settings: [s({ key: "MEMRAIN_DAEMONS", value: "0" })], telegram: telegram(true, false), daemons: daemons(false) });
+    expect(missingNeeds(card("digest"), off).map((m) => m.text)).toEqual(["Telegram linked to your chat", "background tasks on", "the “Morning digest” task on"]);
+    expect(missingNeeds(card("digest"), ctx({ telegram: telegram(true, true), daemons: daemons(true) }))).toEqual([]);
+  });
+
+  it("counts only the owner's own mailbox, and asks to resume paused background tasks", () => {
+    const member = { ...connectors([{ services: ["gmail"] }]) };
+    (member.accounts[0] as { member_id: string | null }).member_id = "m1";
+    expect(missingNeeds(card("reply-judge"), ctx({ connectors: member })).map((m) => m.text)).toEqual(["a mailbox connected"]);
+    const paused = { ...daemons(true), paused_all: { by: "owner", reason: null, at: null } } as unknown as DaemonsReport;
+    expect(missingNeeds(card("digest"), ctx({ telegram: telegram(true, true), daemons: paused })).map((m) => m.text)).toEqual(["background tasks resumed"]);
+    const one = { daemons: [{ name: "digest", enabled: true, paused: { by: "owner", reason: null, at: null } }] } as unknown as DaemonsReport;
+    expect(missingNeeds(card("digest"), ctx({ telegram: telegram(true, true), daemons: one })).map((m) => m.text)).toEqual(["the “Morning digest” task resumed"]);
+  });
+
+  it("asks for conversation facts and the quarantine write gate before an account's facts", () => {
+    const settings = [s({ key: "MEMRAIN_CONNECTORS_ENABLED", value: "1" }), s({ key: "MEMRAIN_FACTS_EXTRACTION", value: null, default: "off" }),
+      s({ key: "MEMRAIN_WRITE_GATE_ROWS", type: "string", risk: "guard", default: "flag" }),
+      s({ key: "MEMRAIN_WRITE_GATE_EXTERNAL", type: "string", risk: "guard", default: "flag" })];
+    expect(missingNeeds(card("account-facts"), ctx({ settings })).map((m) => m.text)).toEqual([
+      "facts from conversations on", "facts held for review (row write gate: quarantine)", "outside text held for review (outside write gate: quarantine)",
+    ]);
+    settings[1] = s({ key: "MEMRAIN_FACTS_EXTRACTION", value: "1" });
+    settings[2] = s({ key: "MEMRAIN_WRITE_GATE_ROWS", type: "string", risk: "guard", value: "quarantine" });
+    settings[3] = s({ key: "MEMRAIN_WRITE_GATE_EXTERNAL", type: "string", risk: "guard", value: "reject" });
+    expect(missingNeeds(card("account-facts"), ctx({ settings }))).toEqual([]);
+  });
+
+  it("names a missing connector key", () => {
+    expect(missingNeeds(card("connectors"), ctx({ connectors: connectors([], null) })).map((m) => m.text)).toEqual(["a connector key on the server"]);
+  });
+});

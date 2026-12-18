@@ -222,7 +222,7 @@ export async function runInit(opts: InitOptions): Promise<void> {
     let result: MigrationResult;
     let initialized = false;
     try {
-      result = await storage.init();
+      result = await storage.init({ freshInstallDefaults: true });
       initialized = true;
     } finally {
       // Quiet ONLY when init already failed — there the close error is the

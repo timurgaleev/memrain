@@ -1198,8 +1198,18 @@ export const OPERATIONS: readonly Operation[] = [
   {
     name: "whoami",
     description:
-      "Show the calling identity and grant: client_id, scopes, write_source, read_sources, is_public, operator, bound_slug_prefixes, takes_holders, budget_usd_per_day, spent_today_usd, spend_id and callable_tools. Unscoped read_sources is null; absent grant fields are null. callable_tools matches tools/list. Reveals only the caller's auth context, no corpus or Bedrock call.",
+      "Show the calling identity and grant: client_id, scopes, write_source, read_sources, is_public, operator, bound_slug_prefixes, takes_holders, budget_usd_per_day, spent_today_usd, spend_id, callable_tools and tool_packs. Unscoped read_sources is null; absent grant fields are null. callable_tools is every tool you may call, listed or in an unloaded pack. Reveals only the caller's auth context, no corpus or Bedrock call.",
     params: {},
+  },
+  {
+    name: "request_tools",
+    description:
+      "Load more tools. tools/list shows the core tools; the rest are in packs. {} lists each pack and the tools in it you may call; {pack} adds a pack to your tools/list and returns its schemas; {tools} returns schemas by name. Never adds a tool your grant refuses, and a granted tool is callable whether listed or not. A host that does not reload tools/list mid-session lists the pack from its next session. Read-only; no LLM.",
+    params: {
+      // Kept equal to TOOL_PACK_NAMES in mcp/packs.ts (tests/tool_packs.test.ts); packs.ts cannot be imported here.
+      pack: str({ enum: ["code", "takes", "graph", "chronicle", "ontology", "ops"], description: "Pack to add." }),
+      tools: arr({ items: { type: "string" }, description: "Tool names, at most 20." }),
+    },
   },
   {
     name: "purge_deleted_pages",
@@ -1563,7 +1573,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "get_skill",
     outputRedaction: "retrieval",
     description:
-      "Fetch one brain-resident skill's full markdown body by slug (as returned by list_skills). Returns {slug, description, body, frontmatter, usable_tools, unavailable_tools}, or an error when the slug is unknown. Read-only; no LLM.",
+      "Fetch one brain-resident skill's full markdown body by slug (as returned by list_skills). Returns {slug, description, body, frontmatter, usable_tools, unavailable_tools, needs_pack when a usable tool is in an unloaded pack}, or an error when the slug is unknown. Read-only; no LLM.",
     params: {
       name: str({ ...req, description: "Skill slug exactly as returned by list_skills." }),
     },

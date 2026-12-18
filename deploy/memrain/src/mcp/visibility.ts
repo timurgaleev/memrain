@@ -12,10 +12,12 @@
  *             read floor (mcp/read-floor.ts) and a narrowed tool surface
  *             (mcp/surface.ts).
  *
- * Both layers ask this module, and `tools/list` advertises exactly the tools
- * for which it finds no refusal. Listing and calling therefore cannot drift:
- * a listed tool is never turned away for scope or permission, and a hidden
- * tool is one the caller could not have called. Refusals that depend on the
+ * Both layers ask this module, and `tools/list` advertises the tools for
+ * which it finds no refusal, narrowed by tool packs (`listedToolDefs`).
+ * Listed is a subset of callable: a listed tool is never turned away for
+ * scope or permission, and a tool the grant refuses is never listed. A tool
+ * left out only because its pack is not loaded stays callable; packs never
+ * make anything newly reachable. Refusals that depend on the
  * ARGUMENTS (a slug outside the bound prefixes, `extract_facts persist`) are
  * not tool-level and stay in dispatch.
  */
@@ -30,6 +32,8 @@ import { OPERATIONS, WRITE_SCOPED_TOOLS } from "./operations.ts";
 import { readForceSurfaceEnv, toolOnSurface } from "./surface.ts";
 import { refusedUnderFloor } from "./read-floor.ts";
 import { TOOL_DEFS, type ToolDef } from "./tool_defs.ts";
+import { listedNames, toolPacksEnabled } from "./packs.ts";
+import { loadedPacks, packStateKey } from "./pack-state.ts";
 
 const OP_BY_NAME = new Map(OPERATIONS.map((o) => [o.name, o]));
 
@@ -135,7 +139,8 @@ export type ToolRefusal =
   | { kind: "insufficient_scope"; requiredScope: string }
   | { kind: "slug_bound" }
   | { kind: "trust_floor"; floor: string }
-  | { kind: "tool_surface"; surface: "starter" | "verbs"; forced?: true };
+  | { kind: "tool_surface"; surface: "starter" | "verbs"; forced?: true }
+  | { kind: "tool_packs_off" };
 
 /** What the transport knows about the caller of one request. */
 export interface CallerContext {
@@ -218,13 +223,21 @@ export function forcedSurfaceRefusal(name: string): ToolRefusal | null {
   return forced !== null && !toolOnSurface(name, forced) ? { kind: "tool_surface", surface: forced, forced: true } : null;
 }
 
+/**
+ * With MEMRAIN_MCP_TOOL_PACKS=off every callable tool is listed, so
+ * `request_tools` has nothing to load: /mcp neither lists nor runs it.
+ */
+export function packsOffRefusal(name: string): ToolRefusal | null {
+  return name === "request_tools" && !toolPacksEnabled() ? { kind: "tool_packs_off" } : null;
+}
+
 /** Every tool-level refusal a /mcp caller meets, ingress first, as a call would. */
 export function toolRefusal(
   name: string,
   ctx: CallerContext,
   forbidPublic: (name: string) => boolean,
 ): ToolRefusal | null {
-  return ingressRefusal(name, ctx, forbidPublic) ?? forcedSurfaceRefusal(name) ?? dispatchRefusal(name, ctx.authInfo);
+  return ingressRefusal(name, ctx, forbidPublic) ?? forcedSurfaceRefusal(name) ?? packsOffRefusal(name) ?? dispatchRefusal(name, ctx.authInfo);
 }
 
 /** The `tools/list` answer for this caller: every tool it can actually call. */
@@ -233,4 +246,22 @@ export function visibleToolDefs(
   forbidPublic: (name: string) => boolean,
 ): ToolDef[] {
   return TOOL_DEFS.filter((t) => toolRefusal(t.name, ctx, forbidPublic) === null);
+}
+
+/**
+ * The `tools/list` answer: the callable tools above, narrowed by tool packs
+ * (mcp/packs.ts) to core plus the packs this credential loaded. It only
+ * filters `visibleToolDefs`, so listed is always a subset of callable, and
+ * `tools/call` never asks it: a granted tool in an unloaded pack stays
+ * callable. With MEMRAIN_MCP_TOOL_PACKS=off it is every callable tool, as
+ * before packs existed (`request_tools` is then refused, see packsOffRefusal).
+ */
+export function listedToolDefs(
+  ctx: CallerContext,
+  forbidPublic: (name: string) => boolean,
+): ToolDef[] {
+  const callable = visibleToolDefs(ctx, forbidPublic);
+  if (!toolPacksEnabled()) return callable;
+  const shown = listedNames(loadedPacks(packStateKey(ctx)));
+  return callable.filter((t) => shown.has(t.name));
 }

@@ -13,6 +13,8 @@ import { createAdminAuth } from "../src/http/admin.ts";
 import { handleAdminApi } from "../src/http/admin-api.ts";
 import { settingsRegistry } from "../src/core/settings-registry.ts";
 import { putRuntimeConfigRow } from "./helpers/runtime-config-row.ts";
+import { applyFreshInstallDefaults } from "../src/core/fresh-install.ts";
+import { writeSettings } from "../src/core/settings-write.ts";
 import { listDaemons } from "../src/core/daemons/registry.ts";
 import { daemonCapKey } from "../src/core/daemons/caps.ts";
 import { PAID_PATH_ROLES, paidPathWallet, spendPathCapKey } from "../src/core/budget.ts";
@@ -142,6 +144,21 @@ describe("GET /admin/api/settings", () => {
     const body = await (await call("/admin/api/settings", { headers: { cookie } }))!.json() as { settings: Array<{ key: string; dbRevision: number | null }> };
     expect(body.settings.find((s) => s.key === "MEMRAIN_SEARCH_MODE")?.dbRevision).toBe(0);
     expect(body.settings.find((s) => s.key === "MEMRAIN_RERANK")?.dbRevision).toBeNull();
+  });
+});
+
+describe("GET /admin/api/settings: values the new-install defaults wrote", () => {
+  it("labels a value as set at install until someone changes it", async () => {
+    await applyFreshInstallDefaults(storage.engine(), {});
+    type Row = { key: string; dbValue: string | null; setAtInstall?: boolean };
+    const read = async () => ((await (await call("/admin/api/settings", { headers: { cookie } }))!.json()) as { settings: Row[] }).settings;
+    const before = await read();
+    expect(before.find((x) => x.key === "MEMRAIN_CHAT")).toMatchObject({ dbValue: "1", setAtInstall: true });
+    expect(before.find((x) => x.key === "MEMRAIN_RERANK")?.setAtInstall).toBeUndefined();
+    await writeSettings(storage.engine(), [{ key: "MEMRAIN_CHAT", value: "0" }], { via: "cli", who: "operator" }, { env: {} });
+    const after = await read();
+    expect(after.find((x) => x.key === "MEMRAIN_CHAT")?.setAtInstall).toBeUndefined();
+    expect(after.find((x) => x.key === "MEMRAIN_DAEMONS")).toMatchObject({ setAtInstall: true });
   });
 });
 

@@ -1,8 +1,9 @@
-import React, { useEffect, useId, useRef, useState } from "react";
+import React, { createContext, useContext, useEffect, useId, useRef, useState } from "react";
 import { tool } from "../api.ts";
 import { useAsync, useNow } from "../hooks.ts";
 import { Markdown } from "../components/Markdown.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
+import { InfoTip } from "../components/InfoTip.tsx";
 import { ApiError } from "../lib/passkey-fetch.ts";
 import { buildHash } from "../lib/route.ts";
 import { parseChronicle } from "../lib/tool-result.ts";
@@ -32,7 +33,17 @@ function effectiveModel(report: ModelsReport | null, picked: string | null): str
   return ids[0] ?? null;
 }
 
-export function ChatView({ threadId }: { threadId: string | null }) {
+/**
+ * The control that fixes what keeps Ask from answering: switching Ask on, or
+ * setting the daily spending limit. Only the owner's admin passes one (the
+ * settings path is the owner's); without one the copy points at the owner
+ * instead.
+ */
+export type AskFix = (need: "chat" | "limit") => React.ReactNode;
+
+const FixContext = createContext<AskFix | null>(null);
+
+export function ChatView({ threadId, fix = null }: { threadId: string | null; fix?: AskFix | null }) {
   const now = useNow(30_000);
   const models = useAsync((s) => chatApi.models(s), []);
   const extras = useAsync((s) => chatApi.extras(s), []).data ?? NO_EXTRAS;
@@ -161,7 +172,7 @@ export function ChatView({ threadId }: { threadId: string | null }) {
   const blank = threadId === null && !showTurn;
 
   return (
-    <>
+    <FixContext.Provider value={fix}>
       <div className="page-head">
         <div className="page-head-text">
           <h1 className="page-title">Ask</h1>
@@ -181,7 +192,7 @@ export function ChatView({ threadId }: { threadId: string | null }) {
         </button>
       </div>
 
-      {models.data && !models.data.enabled && <DisabledNote />}
+      {models.data && !models.data.enabled && <DisabledNote code={models.data.disabled_code ?? null} fix={fix} />}
 
       <div className="chat">
         {drawer && <div className="chat-backdrop" aria-hidden="true" onClick={closeDrawer} />}
@@ -273,7 +284,7 @@ export function ChatView({ threadId }: { threadId: string | null }) {
           />
         </section>
       </div>
-    </>
+    </FixContext.Provider>
   );
 }
 
@@ -287,12 +298,44 @@ function withoutTurn(messages: ChatMessage[], answerId: string | null): ChatMess
   return [...messages.slice(0, from), ...messages.slice(i + 1)];
 }
 
-function DisabledNote() {
+// Why Ask cannot answer yet, and the one action that fixes it. Only the owner gets the action.
+function DisabledNote({ code, fix }: { code: string | null; fix: AskFix | null }) {
+  if (code === "budget_unset") {
+    const c = outcomeCopy("budget_unset");
+    return (
+      <div className="warning-bar" role="status">
+        <strong>{c.title}.</strong>{" "}
+        {fix ? (
+          <>
+            Ask is on, but it answers only inside a daily limit on AI spending.{" "}
+            <InfoTip label="Daily spending limit">
+              The most Memrain may spend on AI in a day, for every paid feature together. An answer costs about two cents
+              at most. You can change the amount any time under Autonomy, Spend caps.
+            </InfoTip>
+            {fix("limit")}
+          </>
+        ) : <>Ask works once the brain's owner sets a daily spending limit.</>}
+      </div>
+    );
+  }
+  if (code === "no_model") {
+    return (
+      <div className="warning-bar" role="status">
+        <strong>Ask has no model it can use.</strong>{" "}
+        {fix ? "No listed model can answer within the most an answer may cost; see the chat settings under Settings." : "Ask the brain's owner to check it."}
+      </div>
+    );
+  }
   const c = outcomeCopy("chat_disabled");
   return (
     <div className="warning-bar" role="status">
-      <strong>{c.title}.</strong> To turn it on, set <code>MEMRAIN_CHAT=1</code> in the server's <code>.env</code> and restart
-      Memrain. Each answer then costs a little money, inside the per-answer and daily caps.
+      <strong>{c.title}.</strong>{" "}
+      {fix ? (
+        <>
+          Each answer costs a little money, inside the daily spending limit.{" "}
+          {fix("chat")}
+        </>
+      ) : <>Ask the brain's owner to turn it on.</>}
     </div>
   );
 }
@@ -367,14 +410,18 @@ function pagesLookedAt(citations: Citation[], trace: TraceEvent[]): string[] {
 
 function Outcome({ code, pages, onRetry, live = false }: { code: string; pages: string[]; onRetry?: () => void; live?: boolean }) {
   const c = outcomeCopy(code);
+  const fix = useContext(FixContext);
   return (
     <div className={code === "refused" ? "chat-outcome" : "chat-outcome chat-outcome-problem"} role={live ? "alert" : undefined}>
       <p className="chat-outcome-title">{c.title}</p>
       <p className="chat-outcome-detail">
         {c.detail}
         {c.spendLink && <> <a href="#spend">Open Spend</a> for today's totals and caps.</>}
-        {c.enableHint && <> To turn it on, set <code>MEMRAIN_CHAT=1</code> in the server's <code>.env</code> and restart Memrain.</>}
+        {c.enableHint && !fix && <> Ask the brain's owner to turn it on.</>}
+        {c.limitHint && !fix && <> Ask the brain's owner to set one.</>}
       </p>
+      {c.enableHint && fix?.("chat")}
+      {c.limitHint && fix?.("limit")}
       {code === "refused" && pages.length > 0 && (
         <ul className="chat-looked">
           {pages.map((s) => <li key={s}><a className="mono" href={buildHash({ name: "page", param: s })}>{s}</a></li>)}

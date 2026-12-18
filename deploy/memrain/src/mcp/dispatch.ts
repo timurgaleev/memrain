@@ -142,6 +142,7 @@ import { getSkillDetail, listSkillCatalog } from "../core/skillpack/brain-reside
 import { pageEditResponse, parsePageEdits } from "../core/page-edit.ts";
 import { isPublicMcpToolForbidden } from "../http/public_guard.ts";
 import { describeCaller } from "./caller-capabilities.ts";
+import { packsNeeded, requestTools, toolPacksReport, type RequestToolsContext } from "./request-tools.ts";
 import {
   listConcepts,
   listTakes,
@@ -290,7 +291,7 @@ import {
 } from "../core/write-requests.ts";
 import { hasScope } from "../core/scope.ts";
 import { insufficientScopeChallenge } from "../http/oauth-metadata.ts";
-import { ADMIN_PANEL_ONLY_TOOLS, dispatchRefusal, forcedSurfaceRefusal, SLUG_PARAMS_BY_WRITE_TOOL } from "./visibility.ts";
+import { ADMIN_PANEL_ONLY_TOOLS, dispatchRefusal, forcedSurfaceRefusal, packsOffRefusal, SLUG_PARAMS_BY_WRITE_TOOL } from "./visibility.ts";
 import { READ_FLOOR_FILTERED, strictestFloor } from "./read-floor.ts";
 import { narrowReadSources, readsFederatedScope } from "./read-source-filter.ts";
 import { withRequestCost } from "../core/request-cost.ts";
@@ -451,6 +452,12 @@ export interface DispatchOptions {
   memberPrincipal?: `member:${string}`;
   /** Set by the /mcp transport only: the operator's MEMRAIN_MCP_FORCE_SURFACE applies to this call. */
   mcpIngress?: boolean;
+  /** Set by the /mcp transport only: this request's full `tools/call` predicate (ingress walls included). */
+  toolCallable?: (name: string) => boolean;
+  /** Set by the /mcp transport only: the caller's tool-pack key (mcp/pack-state.ts), null when it keeps no packs. */
+  toolPackKey?: string | null;
+  /** Set by the /mcp transport only: asks it to send tools/list_changed with this response; true when it will. */
+  notifyToolListChanged?: () => boolean;
   /**
    * Set by the owner's own webhook job (VoiceNotes), never a member's: its write
    * into a source no member but the owner holds gets the chronicle backstop, as
@@ -729,7 +736,7 @@ async function dispatchToolInner(
     // and trusted-local path (`authInfo === undefined`) are the operator and
     // pass all of them. tools/list asks the same predicate (mcp/visibility.ts),
     // so a listed tool is never refused here.
-    const refusal = (opts.mcpIngress === true ? forcedSurfaceRefusal(req.name) : null) ?? dispatchRefusal(req.name, opts.authInfo);
+    const refusal = (opts.mcpIngress === true ? forcedSurfaceRefusal(req.name) ?? packsOffRefusal(req.name) : null) ?? dispatchRefusal(req.name, opts.authInfo);
     if (refusal?.kind === "no_write_source") {
       throw new OperationError(
         "permission_denied",
@@ -779,6 +786,13 @@ async function dispatchToolInner(
         "permission_denied",
         `tool '${req.name}' is not on this credential's '${refusal.surface}' tool surface`,
         "Ask the brain owner to widen this credential's tool surface in admin → Credentials.",
+      );
+    }
+    if (refusal?.kind === "tool_packs_off") {
+      throw new OperationError(
+        "permission_denied",
+        "tool packs are off on this server (MEMRAIN_MCP_TOOL_PACKS=off)",
+        "tools/list already lists every tool you may call.",
       );
     }
     if (refusal?.kind === "slug_bound") {
@@ -1058,7 +1072,7 @@ async function dispatchToolInner(
       case "get_brain_identity":
         return await callGetBrainIdentity(storage, readSources);
       case "whoami":
-        return await callWhoami(storage, opts.authInfo, readSources, opts.isPublic ?? false, access, memberSources);
+        return await callWhoami(storage, opts.authInfo, readSources, opts.isPublic ?? false, access, memberSources, toolPacksReport(packContext(opts)));
       case "purge_deleted_pages":
         requireOwnWriteSource(req.name, opts.authInfo, writeSource);
         return await callPurgeDeletedPages(storage, args, writeSource);
@@ -1151,7 +1165,9 @@ async function dispatchToolInner(
       case "list_skills":
         return callListSkills(args, callerCanCall(opts));
       case "get_skill":
-        return callGetSkill(args, callerCanCall(opts));
+        return callGetSkill(args, callerCanCall(opts), packContext(opts));
+      case "request_tools":
+        return jsonResult({ ok: true, ...requestTools(args, packContext(opts)) });
       case "get_recent_transcripts":
         return await callGetRecentTranscripts(storage, args, redact, readSources, remote);
       case "chronicle_day":
@@ -3147,6 +3163,16 @@ function seesPrincipal(opts: DispatchOptions): boolean {
   return hasScope(opts.authInfo.scopes ?? [], "admin");
 }
 
+/** What request_tools, whoami and get_skill need to know about this caller's tool packs. */
+function packContext(opts: DispatchOptions): RequestToolsContext {
+  return {
+    callable: opts.toolCallable ?? callerCanCall(opts),
+    // Only /mcp has a tools/list to narrow; the CLI and in-process callers keep no packs.
+    key: opts.mcpIngress === true ? opts.toolPackKey ?? null : null,
+    ...(opts.notifyToolListChanged !== undefined ? { notify: opts.notifyToolListChanged } : {}),
+  };
+}
+
 /** The tools/list predicate for this caller, as the skill catalog needs it. */
 function callerCanCall(opts: DispatchOptions): (tool: string) => boolean {
   const isPublic = opts.isPublic ?? false;
@@ -3969,6 +3995,7 @@ async function callWhoami(
   isPublic: boolean,
   access: CallerAccess,
   memberSources: MemberSources | null = null,
+  toolPacks: ReturnType<typeof toolPacksReport> = null,
 ): Promise<ToolCallResult> {
   const capabilities = await describeCaller(storage.engine(), {
     authInfo,
@@ -3988,6 +4015,7 @@ async function callWhoami(
     // A member is told when the owner reads its personal source (core/member-isolation.ts).
     ...(authInfo?.memberId !== undefined && !access.owner ? ownerReadsMembersNotice(memberSources) : {}),
     ...capabilities,
+    tool_packs: toolPacks,
   });
 }
 
@@ -4694,12 +4722,13 @@ function callListSkills(args: Record<string, unknown>, callable: (tool: string) 
   }) });
 }
 
-function callGetSkill(args: Record<string, unknown>, callable: (tool: string) => boolean): ToolCallResult {
+function callGetSkill(args: Record<string, unknown>, callable: (tool: string) => boolean, packs: RequestToolsContext): ToolCallResult {
   const name = typeof args["name"] === "string" ? args["name"] : "";
   if (!name) return errResult("get_skill: `name` is required");
   const skill = getSkillDetail(name, { callable });
   if (!skill) return errResult(`get_skill: skill not found: ${name}`);
-  return jsonResult({ ok: true, skill });
+  const needs = packsNeeded(packs, skill.usable_tools);
+  return jsonResult({ ok: true, skill: needs.length > 0 ? { ...skill, needs_pack: needs } : skill });
 }
 
 async function callGetRecentTranscripts(

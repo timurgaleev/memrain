@@ -356,7 +356,8 @@ async function turn(
   const refusal = (status: ChatStatus, code: ChatErrorCode, model: string | null = null) =>
     finish({ status, code, answer: "", citations: [], gaps: [], model, cost_usd: null });
 
-  if (!cfg.enabled) return refusal("disabled", "chat_disabled");
+  // On but with no brain-wide daily cap is its own answer: the owner has a limit to set, not a switch to flip.
+  if (!cfg.enabled) return cfg.disabledCode === "budget_unset" ? refusal("budget", "budget_unset") : refusal("disabled", "chat_disabled");
   const model = t.model!;
   const answerCap = cfg.answerCapUsd;
 

@@ -377,6 +377,8 @@ describe("HTTP server end-to-end with public guard", () => {
   });
 
   it("internal MCP tools/list returns full set", async () => {
+    // index sits in the ops tool pack; with packs off the operator is listed every tool.
+    process.env["MEMRAIN_MCP_TOOL_PACKS"] = "off";
     const r = await fetch(`${url}/mcp`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -387,6 +389,7 @@ describe("HTTP server end-to-end with public guard", () => {
       }),
     });
     const body = (await r.json()) as { result: { tools: { name: string }[] } };
+    delete process.env["MEMRAIN_MCP_TOOL_PACKS"];
     const names = body.result.tools.map((t) => t.name).sort();
     expect(names).toContain("index");
     expect(names).toContain("log_friction");

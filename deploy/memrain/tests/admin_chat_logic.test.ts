@@ -178,6 +178,7 @@ describe("chat copy", () => {
     expect(answerOutcome("ok", null)).toBeNull();
     expect(answerOutcome("refused", null)).toBe("refused");
     expect(answerOutcome("budget", null)).toBe("budget_exhausted");
+    expect(answerOutcome("budget", "budget_unset")).toBe("budget_unset");
     expect(answerOutcome("disabled", null)).toBe("chat_disabled");
     expect(answerOutcome("error", "timeout")).toBe("timeout");
     expect(answerOutcome("error", null)).toBe("provider_error");
@@ -192,6 +193,7 @@ describe("chat copy", () => {
     expect(outcomeCopy("budget_exhausted")).toMatchObject({ retry: false, spendLink: true });
     expect(outcomeCopy("budget_exhausted").detail).toContain("00:00 UTC");
     expect(outcomeCopy("chat_disabled")).toMatchObject({ retry: false, enableHint: true });
+    expect(outcomeCopy("budget_unset")).toMatchObject({ title: "Set a daily spending limit first", retry: false, limitHint: true, spendLink: false });
     expect(outcomeCopy("timeout").retry).toBe(true);
     expect(outcomeCopy("db_busy").retry).toBe(true);
     expect(outcomeCopy("invalid_params").retry).toBe(false);

@@ -13,6 +13,7 @@ import { CommandPalette } from "../src/components/CommandPalette.tsx";
 import { ClientGrantEditor } from "../src/components/ClientGrant.tsx";
 import { CredentialsSection } from "../src/pages/Credentials.tsx";
 import { SettingsPage } from "../src/pages/Settings.tsx";
+import { FeaturesPage } from "../src/pages/Features.tsx";
 import { NotificationsPage } from "../src/pages/Notifications.tsx";
 import { CollectionsPage } from "../src/pages/Collections.tsx";
 import { ChangeDialog, CredentialReads } from "../src/components/CollectionChange.tsx";
@@ -63,6 +64,8 @@ const VIEWS: Record<string, () => React.ReactElement> = {
   grant: () => <ClientGrantEditor clientId="client-1" onClose={() => {}} onSaved={() => {}} />,
   credentials: () => <CredentialsSection setError={() => {}} />,
   settings: () => <SettingsPage />,
+  settingsfind: () => <SettingsPage param="q=MEMRAIN_RERANK" />,
+  features: () => <FeaturesPage />,
   notifications: () => <NotificationsPage param={null} onChange={() => {}} />,
   collections: () => <CollectionsPage />,
   overview: () => <OverviewPage />,

@@ -10,7 +10,7 @@ Agents reach it over MCP; the owner also has an admin panel and an optional
 Telegram bot. Teams and managed hosting are Memrain Pro, not this repo.
 - **Memrain** — knowledge brain (Bun + Postgres + pgvector). Pages with
   version history, links, tags, facts, timelines, the code graph and hybrid
-  search (a keyword arm and a vector arm fused with RRF) behind 108 MCP tools,
+  search (a keyword arm and a vector arm fused with RRF) behind 109 MCP tools,
   all declared in `deploy/memrain/src/mcp/operations.ts`. Connectors (Google,
   Microsoft, Slack, Fireflies, GitHub, webhooks), open loops, notifications
   and the Ask chat. Bedrock Titan v2 embeddings by default (none with
@@ -60,7 +60,7 @@ The owner signs in separately to the admin panel (`/admin`, passkeys).
 | What Memrain is, who it is for, what it costs (short product page) | `README.md` |
 | Onboarding (`make init` flow), local try-out, credentials, day-to-day operation | `docs/QUICKSTART.md` |
 | Every env knob, with its default | `docs/CONFIGURATION.md` |
-| The 108 MCP tools and their parameters | `docs/TOOLS.md` |
+| The 109 MCP tools and their parameters | `docs/TOOLS.md` |
 | The Ask chat, connectors, notifications | `docs/CHAT.md`, `docs/connectors/ENABLE.md`, `docs/NOTIFICATIONS.md` |
 | Every error code: class, retryable, what to do (generated) | `docs/ERRORS.md` |
 | Connecting a client (Claude Code, claude.ai, ChatGPT, GitHub Copilot, Codex) | `docs/clients/*.md` |

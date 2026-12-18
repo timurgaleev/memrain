@@ -230,7 +230,7 @@ export function OverviewPage() {
         </Tile>
       </div>
 
-      <section className="corpus" aria-label="Corpus">
+      <section className="corpus" aria-label="What the brain holds">
         {(["pages", "facts", "entities"] as const).map((k) => (
           <div className="corpus-cell" key={k}>
             <div className="corpus-value">
@@ -321,13 +321,13 @@ function retentionNote(d: AdminTimeseries): React.ReactNode {
 function activityEmpty(d: AdminTimeseries): React.ReactNode {
   return d.request_log.db_enabled
     ? <>No agent has called the brain in this range. Connect one from the <a href="#setup">setup guide</a>.{retentionNote(d)}</>
-    : <>No agent calls recorded in this range. Calls with an OAuth connection or a personal access token are always logged; calls with the shared bearer are logged only with <code>MEMRAIN_REQUEST_LOG_DB</code> on.{retentionNote(d)} If someone else runs your brain, ask them.</>;
+    : <>No agent calls recorded in this range. Some calls are not logged on this server. <InfoTip label="Which calls are logged">Calls from an app with its own key (an OAuth client or a personal access token) are always logged. Calls with the server's shared key, or from inside the server, are logged only when <code>MEMRAIN_REQUEST_LOG_DB</code> is on.</InfoTip>{retentionNote(d)}</>;
 }
 
 function oauthOnly(d: AdminTimeseries): React.ReactNode {
   return d.request_log.db_enabled
     ? null
-    : <>Calls with the shared bearer are not logged on this instance (<code>MEMRAIN_REQUEST_LOG_DB</code>); OAuth and personal-access-token calls are.</>;
+    : <>Calls with the server's shared key are not logged here. <InfoTip label="Which calls are logged">Calls from an app with its own key (an OAuth client or a personal access token) are always logged. Calls with the server's shared key, or from inside the server, are logged only when <code>MEMRAIN_REQUEST_LOG_DB</code> is on.</InfoTip></>;
 }
 
 function TrendCharts({ trends, now }: { trends: AsyncState<AdminTimeseries>; now: number }) {

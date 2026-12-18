@@ -141,7 +141,10 @@ export function overviewRoute(path: string): Response | null {
     ] });
     case "/admin/api/onboarding": return Response.json({
       mcp_url: "https://brain.example.test/mcp", public_url_set: true,
-      steps: { credential: { done: true }, agent_connected: { done: true, last_seen: "2026-11-09T11:00:00Z" }, first_page: { done: true, pages: 9120 }, first_search: { done: true, source: "agent" } },
+      steps: {
+        credential: { done: true }, agent_connected: { done: true, last_seen: "2026-11-09T11:00:00Z" }, first_page: { done: true, pages: 9120 }, first_search: { done: true, source: "agent" },
+        spend_limit: { done: true }, source: { done: true, accounts: 3 }, ask: { done: false }, alerts: { done: false }, passkeys: { done: false, count: 1 },
+      },
     });
     case "/admin/api/timeseries": return Response.json({
       days: 30, since: DAYS[0], generated_at: "2026-11-09T12:00:00Z", buckets: DAYS,

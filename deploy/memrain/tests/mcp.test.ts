@@ -87,7 +87,8 @@ describe("MCP HTTP transport", () => {
       ["_meta", "capabilities", "instructions", "protocolVersion", "serverInfo"],
     );
     // The shipped pack offers read-only skills as prompts, so the handshake advertises them.
-    expect(r.result.capabilities).toEqual({ prompts: {}, tools: {} });
+    // Tool packs are on, so the server may send tools/list_changed.
+    expect(r.result.capabilities).toEqual({ prompts: {}, tools: { listChanged: true } });
   });
 
   it("refuses an unsupported MCP-Protocol-Version header after initialize, accepts a supported or absent one", async () => {
@@ -109,8 +110,10 @@ describe("MCP HTTP transport", () => {
   });
 
   it("tools/list returns the registered tools", async () => {
-    const r = await rpc({ jsonrpc: "2.0", id: 2, method: "tools/list" });
-    expect(r.result.tools.length).toBe(TOOL_DEFS.length - ADMIN_PANEL_ONLY_TOOLS.size);
+    // With tool packs off the operator is listed every tool (packs: tool_packs.test.ts).
+    process.env["MEMRAIN_MCP_TOOL_PACKS"] = "off";
+    const r = await rpc({ jsonrpc: "2.0", id: 2, method: "tools/list" }).finally(() => delete process.env["MEMRAIN_MCP_TOOL_PACKS"]);
+    expect(r.result.tools.length).toBe(TOOL_DEFS.length - ADMIN_PANEL_ONLY_TOOLS.size - 1) // request_tools is refused with packs off;
     const names = r.result.tools.map((t: any) => t.name).sort();
     expect(names).toEqual([
       "add_fact",
@@ -263,14 +266,15 @@ describe("MCP HTTP transport", () => {
   });
 
   it("batch request returns batch response", async () => {
+    process.env["MEMRAIN_MCP_TOOL_PACKS"] = "off";
     const r = await rpc([
       { jsonrpc: "2.0", id: 1, method: "ping" },
       { jsonrpc: "2.0", id: 2, method: "tools/list" },
-    ]);
+    ]).finally(() => delete process.env["MEMRAIN_MCP_TOOL_PACKS"]);
     expect(Array.isArray(r)).toBe(true);
     expect(r.length).toBe(2);
     expect(r[0].result).toEqual({});
-    expect(r[1].result.tools.length).toBe(TOOL_DEFS.length - ADMIN_PANEL_ONLY_TOOLS.size);
+    expect(r[1].result.tools.length).toBe(TOOL_DEFS.length - ADMIN_PANEL_ONLY_TOOLS.size - 1) // request_tools is refused with packs off;
   });
 });
 

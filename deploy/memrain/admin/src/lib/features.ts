@@ -1,0 +1,325 @@
+// The Features page's registry: each card is a plain name over one or more
+// Settings keys, so a switch here saves exactly what the Settings row saves.
+// Costs come from docs/CONFIGURATION.md's cost column and the cap settings it
+// names, read live from GET /admin/api/settings. Every card serves one person.
+// No DOM, so the root test runner can load it.
+import { buildHash } from "./route.ts";
+import { editMode, stateText, type SettingView } from "./settings.ts";
+import type { ConnectorsReport, DaemonsReport, TelegramReport } from "./automation.ts";
+
+export const LIMIT_KEY = "MEMRAIN_DAILY_BUDGET_USD";
+/** What the one-click limit stores: the amount docs/CONFIGURATION.md suggests. */
+export const SUGGESTED_LIMIT = "1.00";
+
+/** Something another part of Memrain must have before a card does anything. */
+export type Need =
+  /** The daily spending limit: the page offers the one-click amount beside it. */
+  | { kind: "limit" }
+  /** A switch that must be on, or a setting that must hold one of `values`. */
+  | { kind: "setting"; key: string; label: string; values?: readonly string[] }
+  | { kind: "connector_key" }
+  | { kind: "telegram" }
+  | { kind: "mailbox" }
+  | { kind: "task"; daemon: string; label: string };
+
+type Caps = (key: string, fallback: string) => string;
+
+export interface FeatureItem {
+  key: string;
+  /** Only on a card with several switches. */
+  name?: string;
+  /** "amount": the daily limit; "choice": one of `choices`. */
+  kind?: "amount" | "choice";
+  choices?: readonly { value: string; label: string }[];
+  /** The cost line when the docs mark the key as paid; a free key reads "Free". */
+  cost?: (caps: Caps) => string;
+  /** Refuses every paid call while no daily limit is set (a `requiresBrainCap` path: chat, background tasks). */
+  gated?: boolean;
+}
+
+export interface Feature {
+  id: string;
+  name: string;
+  purpose: string;
+  /** The longer help behind the (i) icon. */
+  help: string;
+  needs?: readonly Need[];
+  items: readonly FeatureItem[];
+  /** A card-level cost line, for a card whose switches carry their own. */
+  cost?: (caps: Caps) => string;
+  /** A card with no switch here: it opens the page that holds them. */
+  link?: { href: string; label: string };
+}
+
+export interface FeatureGroup { id: string; title: string; features: readonly Feature[] }
+
+const needSetting = (key: string, label: string, values?: readonly string[]): Need => (values ? { kind: "setting", key, label, values } : { kind: "setting", key, label });
+const daemons = needSetting("MEMRAIN_DAEMONS", "background tasks");
+const connectors = needSetting("MEMRAIN_CONNECTORS_ENABLED", "connected accounts");
+const sonnet = (key: string, fallback: string, per: string) => (c: Caps) => `Sonnet, up to ${c(key, fallback)} ${per}`;
+
+export const FEATURE_GROUPS: readonly FeatureGroup[] = [
+  {
+    id: "basics",
+    title: "Basics",
+    features: [
+      {
+        id: "limit", name: "Daily spending limit", purpose: "The most Memrain may spend on AI in a day, for every paid feature together.",
+        help: "Set, it caps every paid call together. Unset, Ask and the paid background tasks refuse to run, and this page lets no other paid feature be switched on. 0 refuses every paid call.",
+        items: [{ key: LIMIT_KEY, kind: "amount" }],
+      },
+      {
+        id: "connectors", name: "Connected accounts", purpose: "Reads your mail, calendar and drive into memory.",
+        help: "The one switch for connected accounts: connecting, syncing and the accounts list. Each account still has its own sync switch.",
+        needs: [{ kind: "connector_key" }],
+        items: [{ key: "MEMRAIN_CONNECTORS_ENABLED" }],
+      },
+      {
+        id: "daemons", name: "Background tasks", purpose: "Keeps accounts syncing and alerts going after the first connect.",
+        help: "Starts the scheduler that runs each background task on its timetable. Pause or turn single tasks on and off under Autonomy.",
+        items: [{ key: "MEMRAIN_DAEMONS" }],
+      },
+      {
+        id: "cycle", name: "Nightly upkeep", purpose: "Tidies the brain and runs the overnight steps on a schedule.",
+        help: "The maintenance cycle. Only the server's own configuration can switch it.",
+        items: [{ key: "MEMRAIN_CYCLE" }],
+      },
+      {
+        id: "embed-gaps", name: "Fill missing search vectors", purpose: "Makes text saved during an outage findable by meaning.",
+        help: "A step of the nightly upkeep that adds the search vector to text stored without one, after an outage or a refused call.",
+        items: [{ key: "MEMRAIN_EMBED_GAPS", cost: () => "Titan embeddings, only for text stored without a vector" }],
+      },
+      {
+        id: "alerts", name: "Health alerts", purpose: "Warns you when something stops working.",
+        help: "Each alert opens a notification and sends it to the channels chosen under Notifications.",
+        link: { href: "#notifications", label: "Choose where alerts go" },
+        items: [
+          { key: "MEMRAIN_ALERT_CONNECTOR_STALLED", name: "An account stops syncing" },
+          { key: "MEMRAIN_ALERT_JOBS_FAILING", name: "Background jobs keep failing" },
+          { key: "MEMRAIN_ALERT_DISK_LOW", name: "Disk space runs low" },
+          { key: "MEMRAIN_ALERT_SOURCE_UNREAD", name: "A source nobody can read" },
+          { key: "MEMRAIN_ALERT_TELEGRAM_WEBHOOK", name: "The Telegram bot stops receiving" },
+          { key: "MEMRAIN_ALERT_WEBHOOK_FAILING", name: "Voice notes stop arriving" },
+        ],
+      },
+      {
+        id: "oauth-approval", name: "Approve new app sign-ins", purpose: "An app that signs in waits until you approve it.",
+        help: "Every new sign-in by an AI app needs your approval in this admin. Apps already signed in keep working. A security guard: it can be turned on here, and only off on the server.",
+        items: [{ key: "MEMRAIN_OAUTH_REQUIRE_LOGIN" }],
+      },
+    ],
+  },
+  {
+    id: "ask",
+    title: "Ask and search",
+    features: [
+      {
+        id: "chat", name: "Ask", purpose: "Ask questions about everything Memrain holds and get answers with sources.",
+        help: "One AI answer per question, from your whole brain, with numbered sources. The model changes nothing.",
+        items: [{ key: "MEMRAIN_CHAT", gated: true, cost: (c) => `Up to ${c("MEMRAIN_CHAT_ANSWER_MAX_USD", "0.02")} an answer` }],
+      },
+      {
+        id: "chat-share", name: "Share an answer by link", purpose: "Send one Ask answer to someone as a password link.",
+        help: "The link shows the answer and the titles of its sources, never a page, and works for 7 days. Five wrong passwords lock it for 15 minutes.",
+        needs: [needSetting("MEMRAIN_CHAT", "Ask")],
+        items: [{ key: "MEMRAIN_CHAT_SHARE" }],
+      },
+      {
+        id: "rerank", name: "Better search order", purpose: "A second look puts the best matches first.",
+        help: "A cheap model reorders the top search results. Skipped when the first result is already a clear match.",
+        items: [{ key: "MEMRAIN_RERANK", cost: () => "About $1–3 a month (Haiku)" }],
+      },
+      {
+        id: "search-mode", name: "Search mode", purpose: "How much work each search does.",
+        help: "Conservative runs no optional step. Balanced adds a cheap model's reorder and more signals. Thorough also rewrites the question.",
+        items: [{
+          key: "MEMRAIN_SEARCH_MODE", kind: "choice",
+          choices: [{ value: "conservative", label: "Conservative" }, { value: "balanced", label: "Balanced" }, { value: "tokenmax", label: "Thorough" }],
+          cost: () => "Free when Conservative; Balanced and Thorough call Haiku on searches",
+        }],
+      },
+      {
+        id: "contextual", name: "Context notes for search", purpose: "Each passage gets a short note on where it fits.",
+        help: "A cheap model writes a line placing each passage in its document before it is indexed, on every page saved from then on. Older text needs a contextual reindex on the server.",
+        items: [{ key: "MEMRAIN_CONTEXTUAL_LLM", cost: (c) => `Haiku on every page saved, up to ${c("MEMRAIN_CONTEXTUAL_LLM_BUDGET_USD", "5.0")} each, or for a whole reindex` }],
+      },
+    ],
+  },
+  {
+    id: "mail",
+    title: "Mail and messages",
+    features: [
+      {
+        id: "digest", name: "Morning digest", purpose: "Today's events, open promises and replies owed, on Telegram at 07:00.",
+        help: "One message a day to your confirmed Telegram chats. Nothing is sent on an empty day. Send /digest off in the chat to stop it.",
+        needs: [{ kind: "telegram" }, daemons, { kind: "task", daemon: "digest", label: "Morning digest" }],
+        items: [{ key: "MEMRAIN_DIGEST" }],
+      },
+      {
+        id: "reply-judge", name: "Close mail that needs no reply", purpose: "Receipts, notices and newsletters leave your replies-owed list.",
+        help: "A cheap model looks at each mail Memrain thinks you owe a reply to and closes the ones that need none. When unsure it leaves the mail open.",
+        needs: [{ kind: "mailbox" }, daemons, { kind: "task", daemon: "loops_reply_judge", label: "Close mail that needs no reply" }],
+        items: [{ key: "MEMRAIN_LOOPS_REPLY_JUDGE", gated: true, cost: (c) => `Haiku, up to ${c("MEMRAIN_DAEMON_LOOPS_REPLY_JUDGE_MAX_USD_PER_DAY", "1")} a day` }],
+      },
+      {
+        id: "account-facts", name: "Facts from an account's mail and chats", purpose: "Pulls names, dates and decisions out of one account's messages.",
+        help: "Switched on per account, each with its own daily cap, on the account's card under Connections. The facts are held for your review first.",
+        needs: [{ kind: "limit" }, connectors, needSetting("MEMRAIN_FACTS_EXTRACTION", "facts from conversations"),
+          needSetting("MEMRAIN_WRITE_GATE_ROWS", "facts held for review (row write gate: quarantine)", ["quarantine"]),
+          // The outside-text gate caps the row gate for mail and chat rows: off or flag lowers quarantine (connectors-facts.ts).
+          needSetting("MEMRAIN_WRITE_GATE_EXTERNAL", "outside text held for review (outside write gate: quarantine)", ["quarantine", "reject"])],
+        cost: () => "Haiku, up to each account's own daily cap",
+        link: { href: "#connections", label: "Choose accounts" },
+        items: [],
+      },
+    ],
+  },
+  {
+    id: "thinking",
+    title: "Extra AI work",
+    features: [
+      {
+        id: "facts", name: "Facts from conversations", purpose: "Turns saved conversations into facts you can search.",
+        help: "A model reads each saved conversation page and stores the facts in it. A page can opt out with facts_extraction: false.",
+        items: [{ key: "MEMRAIN_FACTS_EXTRACTION", cost: sonnet("MEMRAIN_FACTS_WRITE_BUDGET_USD", "0.25", "a page") }],
+      },
+      {
+        id: "overnight", name: "Overnight thinking", purpose: "Steps of the nightly upkeep that write new pages from what you have.",
+        help: "Each step spends at most its own cap per run, inside the daily limit when one is set. The timeline step runs when a conversation page is saved; the others run with the maintenance cycle (every 6 hours on a standard install).",
+        cost: () => "Sonnet; each step has its own cap",
+        items: [
+          { key: "MEMRAIN_DEEP_SYNTH", name: "Think through top topics", cost: sonnet("MEMRAIN_DEEP_SYNTH_BUDGET_USD", "1.0", "a run") },
+          { key: "MEMRAIN_REFLECTIONS", name: "Reflect on recent conversations", cost: sonnet("MEMRAIN_REFLECTIONS_BUDGET_USD", "1.0", "a run") },
+          { key: "MEMRAIN_PATTERNS", name: "Find recurring themes", cost: sonnet("MEMRAIN_PATTERNS_BUDGET_USD", "1.0", "a run") },
+          { key: "MEMRAIN_DRIFT", name: "Check views against newer text", cost: sonnet("MEMRAIN_DRIFT_BUDGET_USD", "1.0", "a run") },
+          { key: "MEMRAIN_ENRICH_THIN", name: "Expand short pages", cost: sonnet("MEMRAIN_ENRICH_THIN_BUDGET_USD", "1.0", "a run") },
+          { key: "MEMRAIN_AUTO_THINK", name: "Answer your standing questions", cost: sonnet("MEMRAIN_AUTO_THINK_BUDGET_USD", "2.0", "a run") },
+          { key: "MEMRAIN_AUTO_CHRONICLE", name: "Build the timeline from conversations", cost: sonnet("MEMRAIN_CHRONICLE_WRITE_BUDGET_USD", "0.05", "a page") },
+        ],
+      },
+      {
+        id: "agent", name: "Research agent", purpose: "A read-only agent that researches a question across your brain.",
+        help: "Started from the server with memrain agent run. It uses Memrain's read tools and writes nothing.",
+        items: [{ key: "MEMRAIN_AGENT_ENABLED", cost: sonnet("MEMRAIN_AGENT_MAX_USD", "0.25", "a job") }],
+      },
+    ],
+  },
+];
+
+/** The Settings page opened on one row: its search narrowed to the key. */
+export function advancedHref(key: string): string {
+  return buildHash({ name: "settings", param: `q=${key}` });
+}
+
+/** A dollar amount as the owner reads it: $0.25, $1.00. */
+export function usd(v: string): string {
+  return `$${Number(v).toFixed(2)}`;
+}
+
+/** A cap's value in dollars: the effective setting, else its documented default, else the code default given. */
+export function capReader(settings: readonly SettingView[]): Caps {
+  return (key, fallback) => {
+    const row = settings.find((s) => s.key === key);
+    for (const v of [row ? nextValue(row) : null, row?.default, fallback]) {
+      const t = (v ?? "").trim();
+      if (t !== "" && Number.isFinite(Number(t)) && Number(t) >= 0) return usd(t);
+    }
+    return usd(fallback);
+  };
+}
+
+/**
+ * What a row holds once Memrain restarts: a saved value, or the default when a
+ * reset waits for the restart; the running value otherwise. A switch flipped
+ * here applies at that restart too, so every check reads this, not `value`.
+ */
+export function nextValue(s: SettingView): string | null {
+  if (s.locked) return s.value ?? s.default;
+  if (s.dbValue !== null) return s.dbValue;
+  return s.pendingRestart ? s.default : s.value ?? s.default;
+}
+
+/** The daily limit after the next restart, as dollars; null when there is none (blank, malformed or negative is off). */
+export function dailyLimit(settings: readonly SettingView[]): number | null {
+  const row = settings.find((s) => s.key === LIMIT_KEY);
+  const v = (row ? nextValue(row) ?? "" : "").trim();
+  const n = Number(v);
+  return v !== "" && Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+/** Whether a switch is on after the next restart. */
+export function isOn(s: SettingView): boolean {
+  return stateText({ ...s, value: nextValue(s) }).tone === "on";
+}
+
+/** The value a choice row holds after the next restart. */
+export function chosen(s: SettingView): string {
+  return (nextValue(s) ?? "").trim().toLowerCase();
+}
+
+/** Whether a value costs money: a paid key, except search mode's free choice. */
+export function paidValue(s: SettingView, value: string): boolean {
+  if (!s.paid) return false;
+  if (s.key === "MEMRAIN_SEARCH_MODE") return value !== "conservative";
+  return value !== "0";
+}
+
+/** Why the switch cannot be flipped here; null when it can. */
+export function switchBlock(s: SettingView, to: string, limit: number | null): "locked" | "guard" | "limit" | null {
+  const mode = editMode(s);
+  if (mode === "none") return "locked";
+  if (mode === "host" || mode === "choice") return s.guardAllowed?.includes(to) && to !== chosen(s) ? null : "guard";
+  if (limit === null && paidValue(s, to)) return "limit";
+  return null;
+}
+
+export interface NeedsContext {
+  settings: readonly SettingView[];
+  connectors: ConnectorsReport | null;
+  telegram: TelegramReport | null;
+  daemons: DaemonsReport | null;
+}
+
+/**
+ * The owner's own connected accounts on the page read; members' accounts are not this page's business.
+ * shortcut: one page (the owner's accounts come first); an owner with more accounts than a page holds needs the server's own count.
+ */
+export function ownAccounts(r: ConnectorsReport) {
+  return r.accounts.filter((a) => a.member_id === null);
+}
+
+/** A missing need in words, with where to fix it. */
+export interface Missing { text: string; href: string | null }
+
+/** What a card still needs, leaving out anything a report that failed to load cannot tell. */
+export function missingNeeds(f: Feature, ctx: NeedsContext): Missing[] {
+  const out: Missing[] = [];
+  for (const n of f.needs ?? []) {
+    if (n.kind === "setting") {
+      const s = ctx.settings.find((x) => x.key === n.key);
+      if (s && (n.values ? !n.values.includes(chosen(s)) : !isOn(s))) {
+        out.push({ text: n.values ? n.label : `${n.label} on`, href: n.values ? advancedHref(n.key) : null });
+      }
+    }
+    if (n.kind === "connector_key" && ctx.connectors && ctx.connectors.kek_id === null) {
+      out.push({ text: "a connector key on the server", href: "#connections" });
+    }
+    if (n.kind === "mailbox" && ctx.connectors) {
+      const mail = new Set(ctx.connectors.providers.flatMap((p) => Object.entries(p.service_kinds).filter(([, k]) => k.includes("mailbox")).map(([svc]) => svc)));
+      if (!ownAccounts(ctx.connectors).some((a) => a.status !== "revoked" && a.services.some((svc) => mail.has(svc)))) {
+        out.push({ text: "a mailbox connected", href: "#connections" });
+      }
+    }
+    if (n.kind === "telegram" && ctx.telegram) {
+      const linked = ctx.telegram.bot.connected && ctx.telegram.chats.some((c) => c.state === "approved" && c.member_id === null);
+      if (!linked) out.push({ text: "Telegram linked to your chat", href: "#connections" });
+    }
+    if (n.kind === "task" && ctx.daemons) {
+      const d = ctx.daemons.daemons.find((x) => x.name === n.daemon);
+      if (ctx.daemons.paused_all) out.push({ text: "background tasks resumed", href: "#autonomy" });
+      else if (d && (!d.enabled || d.env_disabled)) out.push({ text: `the “${n.label}” task on`, href: "#autonomy" });
+      else if (d?.paused) out.push({ text: `the “${n.label}” task resumed`, href: "#autonomy" });
+    }
+  }
+  return out;
+}

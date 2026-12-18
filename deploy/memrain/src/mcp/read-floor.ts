@@ -28,6 +28,7 @@ export const READ_FLOOR_TEXT_FREE: ReadonlySet<string> = new Set([
   "get_skill",
   "list_brain_skillpack",
   "daemons_status",
+  "request_tools",
 ]);
 
 /** Write tools whose answer is text they read from the brain: a dry run's

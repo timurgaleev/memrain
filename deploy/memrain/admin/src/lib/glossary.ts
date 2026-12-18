@@ -82,7 +82,7 @@ export interface GlossaryTerm { id: string; term: string; text: string; see?: st
 export const GLOSSARY: readonly GlossaryTerm[] = [
   { id: "brain", term: "Brain", text: "This memory server: the pages, facts and links your agents read and write, shared across every session and every connected app.", see: ["page", "fact", "agent"] },
   { id: "agent", term: "Agent", text: "An AI app or script that uses the brain, such as Claude Code, claude.ai or ChatGPT. Each one connects with its own credential, so its calls can be told apart.", see: ["credential", "mcp"] },
-  { id: "credential", term: "Credential", text: "What an agent shows to reach the brain: a personal access token for a command-line tool, or an OAuth client for apps that sign in through the browser. Manage them on the Agents page.", see: ["agent"] },
+  { id: "credential", term: "Credential", text: "What an agent shows to reach the brain: a personal access token for a command-line tool, or an OAuth client for apps that sign in through the browser. Manage them on the Connect an app page.", see: ["agent"] },
   { id: "mcp", term: "MCP", text: "Model Context Protocol, the standard way AI apps call tools on a server. The brain offers its tools over MCP at one address, ending in /mcp.", see: ["tool-call"] },
   { id: "tool-call", term: "Tool call", text: "One request from an agent to one of the brain's tools, such as search or page_put. The MCP handshake and this panel's own requests are not counted.", see: ["mcp"] },
   { id: "page", term: "Page", text: "One note or document in the brain, addressed by a slug such as people/alice. Every edit keeps the earlier version.", see: ["document", "link"] },

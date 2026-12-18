@@ -247,7 +247,7 @@ function chatCell(c: CollectionView, cred: CredentialReadsView, view: Collection
     return { mark: "✓", state: "granted", label: `Stop ${cred.name} seeing ${c.display_name}`, pending: { title: `Stop ${cred.name} seeing ${c.display_name}?`, change: changes.grant(c.id, cred.kind, cred.id, false), done: `${cred.name} no longer sees ${c.display_name}.` } };
   }
   if (cred.mode === "all_open" && c.visibility === "open") {
-    return { mark: "✓ auto", state: "open", label: `${cred.name} sees ${c.display_name} automatically (an Automatic collection)`, tip: `${c.display_name} is Automatic and ${cred.name} sees every Automatic collection. To stop it, change ${c.display_name} to “${PICKED_CHATS}”, or change what ${cred.name} sees under Agents → Credentials → Permissions.`, pending: null };
+    return { mark: "✓ auto", state: "open", label: `${cred.name} sees ${c.display_name} automatically (an Automatic collection)`, tip: `${c.display_name} is Automatic and ${cred.name} sees every Automatic collection. To stop it, change ${c.display_name} to “${PICKED_CHATS}”, or change what ${cred.name} sees under Connect an app → Credentials → Permissions.`, pending: null };
   }
   const name = view.collections.find((x) => x.id === c.id)?.display_name ?? c.id;
   return { mark: "—", state: "none", label: `Let ${cred.name} see ${name}`, pending: { title: `Let ${cred.name} see ${name}?`, explain: `${cred.name} ${who}.`, change: changes.grant(c.id, cred.kind, cred.id, true), done: `${cred.name} can see ${name} now.` } };
@@ -307,7 +307,7 @@ function Matrices({ view, ask }: { view: CollectionsOverview; ask: Ask }) {
         <InfoTip label="the boxes">
           <strong>✓</strong> Sees it (ticked). Click to take it away.{" "}
           <strong>✓ auto</strong> Sees it automatically: the collection is Automatic and this chat sees every Automatic collection.{" "}
-          <strong>✓ paused</strong> Ticked, but this chat sees nothing until you choose what it sees (Agents → Credentials → Permissions).{" "}
+          <strong>✓ paused</strong> Ticked, but this chat sees nothing until you choose what it sees (Connect an app → Credentials → Permissions).{" "}
           <strong>—</strong> Doesn't see it. Click to let it see.{" "}
           <strong>Not allowed</strong> This chat may not use this collection, or it is someone's private collection.
         </InfoTip>

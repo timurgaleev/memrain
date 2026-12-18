@@ -19,7 +19,7 @@
  *   - Cookie sessions are in-memory (Map), so a restart signs everyone out.
  *
  * This increment ships the AUTH routes (`/admin/login`, `/admin/api/issue-magic-link`,
- * `/admin/auth/:nonce`, `/admin/api/sign-out-everywhere`) + `requireAdmin`. The
+ * `/admin/auth/:nonce`, `/admin/api/sign-out`, `/admin/api/sign-out-everywhere`) + `requireAdmin`. The
  * data endpoints (A2) and the embedded SPA (B/C) build on top.
  */
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
@@ -563,6 +563,17 @@ export function createAdminAuth(opts: AdminAuthOptions): AdminAuth {
       const headers = new Headers();
       appendReturnToClears(req, headers);
       return Response.json({ dismissed: true }, { headers });
+    }
+
+    // POST /admin/api/sign-out — end this browser's session only. Signing
+    // yourself out needs no session check or cooldown: it can only take access away.
+    if (p === "/admin/api/sign-out" && req.method === "POST") {
+      if (!isSameOriginPost(req, url, opts.publicUrl)) return Response.json({ error: "Cross-origin request refused" }, { status: 403 });
+      for (const id of COOKIE_NAMES.flatMap((name) => readCookies(req, name))) sessions.delete(id);
+      const headers = new Headers();
+      headers.append("Set-Cookie", buildSetCookie(req, "", 0));
+      for (const clear of buildLegacyCookieClears(req)) headers.append("Set-Cookie", clear);
+      return Response.json({ signed_out: true }, { headers });
     }
 
     // POST /admin/api/sign-out-everywhere — clear all sessions (requires a

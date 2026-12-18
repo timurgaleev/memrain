@@ -7,6 +7,7 @@ import { parseSearch } from "../lib/tool-result.ts";
 import type { SearchHit } from "../lib/tool-result.ts";
 import { buildHash } from "../lib/route.ts";
 import { PageIntro } from "../components/PageIntro.tsx";
+import { InfoTip } from "../components/InfoTip.tsx";
 
 const K = 20;
 const MAX_OFFSET = 100;
@@ -49,7 +50,8 @@ export function SearchPage({ query }: { query: string | null }) {
       <h1 className="page-title">Search</h1>
       <PageIntro>
         Search the brain the way an agent does. Results are passages from your pages, ranked by meaning and by keywords.
-        Paid stages are off here, so each query costs one embedding.
+        Paid search stages are off here, so a search costs a tiny fraction of a cent.{" "}
+        <InfoTip label="Cost of a search">Each search turns your words into an embedding once: a list of numbers that captures their meaning. That is the only paid step here.</InfoTip>
       </PageIntro>
       <form className="search-form" onSubmit={submit} role="search">
         <input

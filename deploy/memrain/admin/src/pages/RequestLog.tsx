@@ -2,6 +2,7 @@ import { useState, useEffect } from "react";
 import { api } from "../api";
 import { useDebounced } from "../hooks.ts";
 import { PageIntro } from "../components/PageIntro.tsx";
+import { InfoTip } from "../components/InfoTip.tsx";
 
 interface Row {
   id: number;
@@ -41,7 +42,7 @@ export function RequestLogPage() {
         Every tool call an agent made: who called, which tool, how long it took and whether it worked. Your own clicks in
         this panel are not counted.
         {data?.db_enabled === false && (
-          <> Calls with an OAuth connection or a personal access token are always logged; calls with the shared bearer or from inside the server are logged only with <code>MEMRAIN_REQUEST_LOG_DB</code> on.</>
+          <> Some calls are not logged on this server. <InfoTip label="Which calls are logged">Calls from an app with its own key (an OAuth client or a personal access token) are always logged. Calls with the server's shared key, or from inside the server, are logged only when <code>MEMRAIN_REQUEST_LOG_DB</code> is on.</InfoTip></>
         )}
         {data && data.retention_days !== undefined && (
           data.retention_days === null

@@ -23,6 +23,8 @@ async function rpc(method: string, params: Record<string, unknown>, ctx: McpRequ
 }
 const tools = ["context_delta", "quarantine_list", "extraction_review"];
 it("advertises all helpers to the operator and restricts tenant metadata lists", async () => {
+  // Listing by grant alone: quarantine_list and extraction_review sit in the ops tool pack.
+  process.env["MEMRAIN_MCP_TOOL_PACKS"] = "off";
   const local = await rpc("tools/list", {}, { isPublic: false });
   for (const name of tools) expect(local.result.tools.map((tool: any) => tool.name)).toContain(name);
   const remote = await rpc("tools/list", {}, reader);
@@ -30,6 +32,7 @@ it("advertises all helpers to the operator and restricts tenant metadata lists",
   expect(names).toContain("context_delta");
   expect(names).not.toContain("quarantine_list");
   expect(names).not.toContain("extraction_review");
+  delete process.env["MEMRAIN_MCP_TOOL_PACKS"];
 });
 it("denies public and unauthenticated internal calls and refuses admin-scoped tenant lists", async () => {
   for (const ctx of [{ isPublic: true }, { isPublic: false, internalAuthOk: false }]) {

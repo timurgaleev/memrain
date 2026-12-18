@@ -103,6 +103,7 @@ export const MATRIX: MatrixRow[] = [
   write("forget_fact"),
   wide("get_brain_identity", "brain-level identity card, no tenant content"),
   wide("whoami", "echoes the caller's own grant"),
+  wide("request_tools", "tool pack names and schemas from the code, filtered by the caller's own grant; no tenant content"),
   write("purge_deleted_pages"),
   iso("query", { q: KEYWORD }, "AAA_QUERY_FACT"),
   iso("code_callers", { name: CODE_SYM }, "callerAAA"),

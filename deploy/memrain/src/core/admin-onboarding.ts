@@ -5,9 +5,18 @@
  * only page does not untick "first page"; only the credential step reports
  * the current state. An OAuth sign-in that made no call is the one exception:
  * revoking the client deletes its tokens, and nothing else records it.
+ *
+ * The owner steps (spending limit, a connected account, Ask, an alerts
+ * channel, a second passkey) report the current state: each is a setting or
+ * a row the owner can take away again.
  */
 import type { Engine } from "./engine/interface.ts";
 import { AGENT_CALL, NOT_PANEL_ROW } from "./admin-timeseries.ts";
+import { brainDailyCapUsd } from "./budget.ts";
+import { chatConfig } from "./chat/config.ts";
+import { loadKek } from "./connectors/vault.ts";
+import { telegramNotifyOn } from "./telegram/store.ts";
+import { loadWebhookConfig } from "./notifications/webhook.ts";
 
 export interface OnboardingSteps {
   /** An active credential exists now. */
@@ -16,6 +25,16 @@ export interface OnboardingSteps {
   first_page: { done: boolean; pages: number };
   /** "agent" when an agent searched; "any" when only some other search ran. */
   first_search: { done: boolean; source: "agent" | "any" | null };
+  /** A brain-wide daily spending limit is in effect. */
+  spend_limit: { done: boolean };
+  /** At least one connected account (mail, calendar, drive…) that is not revoked. */
+  source: { done: boolean; accounts: number };
+  /** The Ask switch is on (it also needs the spending limit to answer). */
+  ask: { done: boolean };
+  /** At least one channel that can send alerts now (the signed webhook, Telegram, Slack or Teams), as the Notifications page judges it. */
+  alerts: { done: boolean };
+  /** Two or more owner passkeys, so losing one device does not lock the owner out. */
+  passkeys: { done: boolean; count: number };
 }
 
 export interface OnboardingStatus {
@@ -26,7 +45,7 @@ export interface OnboardingStatus {
   steps: OnboardingSteps;
 }
 
-export async function onboardingSteps(engine: Engine): Promise<OnboardingSteps> {
+export async function onboardingSteps(engine: Engine, env: NodeJS.ProcessEnv = process.env): Promise<OnboardingSteps> {
   // last_seen takes the newest of: a successful agent call, a PAT that
   // authenticated, and an issued OAuth access token (a completed sign-in).
   // GREATEST skips NULLs.
@@ -37,6 +56,9 @@ export async function onboardingSteps(engine: Engine): Promise<OnboardingSteps> 
     ever_page: boolean;
     agent_search: boolean;
     any_search: boolean;
+    accounts: number;
+    channels: boolean;
+    passkeys: number;
   }>(
     `SELECT
        (EXISTS (SELECT 1 FROM access_tokens WHERE revoked_at IS NULL)
@@ -50,7 +72,10 @@ export async function onboardingSteps(engine: Engine): Promise<OnboardingSteps> 
        EXISTS (SELECT 1 FROM page_versions) AS ever_page,
        EXISTS (SELECT 1 FROM mcp_request_log
                 WHERE (${NOT_PANEL_ROW}) AND (operation IN ('search', 'query')) AND status = 'success') AS agent_search,
-       EXISTS (SELECT 1 FROM search_telemetry) AS any_search`,
+       EXISTS (SELECT 1 FROM search_telemetry) AS any_search,
+       (SELECT count(*) FROM connector_accounts WHERE status <> 'revoked')::int AS accounts,
+       EXISTS (SELECT 1 FROM notification_channels WHERE type IN ('slack', 'teams')) AS channels,
+       (SELECT count(*) FROM admin_passkeys)::int AS passkeys`,
   );
   const row = r.rows[0];
   const lastSeen = row?.last_seen_ms == null ? null : new Date(Number(row.last_seen_ms)).toISOString();
@@ -61,5 +86,12 @@ export async function onboardingSteps(engine: Engine): Promise<OnboardingSteps> 
     agent_connected: { done: lastSeen !== null, last_seen: lastSeen },
     first_page: { done: pages > 0 || row?.ever_page === true, pages },
     first_search: { done: source !== null, source },
+    spend_limit: { done: brainDailyCapUsd(env) !== null },
+    source: { done: Number(row?.accounts ?? 0) > 0, accounts: Number(row?.accounts ?? 0) },
+    ask: { done: chatConfig(env).disabledCode !== "chat_off" },
+    alerts: {
+      done: loadWebhookConfig(env).config !== null || (row?.channels === true && loadKek(env).kek !== null) || await telegramNotifyOn(engine, env),
+    },
+    passkeys: { done: Number(row?.passkeys ?? 0) >= 2, count: Number(row?.passkeys ?? 0) },
   };
 }

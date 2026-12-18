@@ -214,6 +214,7 @@ export async function runServe(opts: ServeOptions): Promise<void> {
   // the last known-good settings apply instead (core/settings-boot.ts).
   let boot: BootRecord = { safeMode: false, attempts: 0, rows: null, revision: null };
   await storage.init({
+    freshInstallDefaults: true,
     beforeOverlay: async (engine) => {
       boot = await bootBookkeeping(engine);
       return boot.rows ? { rows: boot.rows } : {};

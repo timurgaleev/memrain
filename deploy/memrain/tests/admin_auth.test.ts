@@ -95,6 +95,33 @@ describe("admin auth — sign-out-everywhere", () => {
   });
 });
 
+describe("admin auth — sign-out", () => {
+  it("ends this session only and expires its cookie", async () => {
+    const a = createAdminAuth({ bootstrapToken: BOOT });
+    const login = () => a.handleAuthRoute(
+      req("/admin/login", { method: "POST", body: JSON.stringify({ token: BOOT }) }),
+      new URL("http://localhost:8080/admin/login"),
+    );
+    const mine = cookieFrom((await login())!);
+    const other = cookieFrom((await login())!);
+
+    const out = await a.handleAuthRoute(
+      req("/admin/api/sign-out", { method: "POST", headers: { cookie: mine } }),
+      new URL("http://localhost:8080/admin/api/sign-out"),
+    );
+    expect(out?.status).toBe(200);
+    expect(out!.headers.get("Set-Cookie")).toContain("Max-Age=0");
+    expect(a.requireAdmin(req("/x", { headers: { cookie: mine } }))).toBe(false);
+    expect(a.requireAdmin(req("/x", { headers: { cookie: other } }))).toBe(true);
+    const foreign = await a.handleAuthRoute(
+      req("/admin/api/sign-out", { method: "POST", headers: { cookie: other, origin: "https://evil.example.test", "sec-fetch-site": "cross-site" } }),
+      new URL("http://localhost:8080/admin/api/sign-out"),
+    );
+    expect(foreign?.status).toBe(403);
+    expect(a.requireAdmin(req("/x", { headers: { cookie: other } }))).toBe(true);
+  });
+});
+
 describe("admin auth — non-auth path", () => {
   it("returns null so a later dispatcher can handle it", async () => {
     const a = createAdminAuth({ bootstrapToken: BOOT });

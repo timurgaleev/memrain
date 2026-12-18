@@ -5,7 +5,7 @@ export type RouteName =
   | "login" | "overview" | "ask" | "office" | "search" | "pages" | "page" | "entity" | "graph"
   | "timeline" | "spend" | "agents" | "log" | "jobs" | "calibration" | "glossary" | "setup"
   | "enroll" | "security" | "notifications" | "connections" | "autonomy" | "approvals" | "labelling"
-  | "access" | "collections" | "settings";
+  | "access" | "collections" | "features" | "settings";
 
 /** `quote` is a passage a page link asks the page view to highlight (`#page/<slug>?q=<quote>`). */
 export interface Route { name: RouteName; param: string | null; quote?: string }
@@ -14,7 +14,7 @@ const NAMES: ReadonlySet<string> = new Set<RouteName>([
   "login", "overview", "ask", "office", "search", "pages", "page", "entity", "graph",
   "timeline", "spend", "agents", "log", "jobs", "calibration", "glossary", "setup",
   "enroll", "security", "notifications", "connections", "autonomy", "approvals", "labelling",
-  "access", "collections", "settings",
+  "access", "collections", "features", "settings",
 ]);
 
 export function parseHash(hash: string): Route {

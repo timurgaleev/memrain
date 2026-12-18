@@ -1157,6 +1157,9 @@ a.hbar-label:hover { color: #b8d1ff; text-decoration: underline; }
 .step-detail { display: grid; gap: 10px; margin-top: 8px; font-size: 13px; color: var(--text-secondary); max-width: 80ch; }
 .step-detail .btn { justify-self: start; }
 .step-detail .hint { margin: 0; }
+.inline-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+.inline-actions .turn-on { margin-top: 0; }
+.warning-bar .inline-actions { margin-top: 8px; }
 .setup-foot { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); font-size: 12px; }
 .setup-actions { display: inline-flex; gap: 16px; }
 .setup-actions .btn-link { font-size: 12px; }
@@ -2077,3 +2080,45 @@ details.how > * + * { margin-top: 6px; }
 .matrix-collection summary::-webkit-details-marker { display: none; }
 .matrix-collection summary::after { content: ""; margin-left: auto; width: 7px; height: 7px; border-right: 1.5px solid var(--text-muted); border-bottom: 1.5px solid var(--text-muted); transform: rotate(-45deg); transition: transform 0.15s ease-out; }
 .matrix-collection[open] summary::after { transform: rotate(45deg); }
+
+/* An in-place "Turn on" for a setting a page depends on (components/TurnOnSetting.tsx). */
+.turn-on { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 8px; }
+.turn-on .setting-error { margin: 0; }
+.turn-on .restart-banner-action { margin: 0; }
+
+/* Features: one card per feature, the same keys and save path as Settings (pages/Features.tsx). */
+.feature-group + .feature-group .section-title { margin-top: 28px; }
+/* Columns, not a grid row: a tall card (Health alerts) leaves no hole beside a short one. */
+.feature-grid { list-style: none; margin: 0; padding: 0; columns: 2 340px; column-gap: 12px; }
+.feature-card { display: flex; flex-direction: column; gap: 8px; break-inside: avoid; margin-bottom: 12px; }
+.panel.feature-card + .panel.feature-card { margin-top: 0; }
+.feature-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.feature-name { margin: 0; font-size: 14px; font-weight: 600; line-height: 1.4; color: var(--text-primary); text-wrap: balance; }
+.feature-purpose { margin: 0; font-size: 13px; line-height: 1.5; color: var(--text-secondary); }
+.feature-control { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px 8px; flex: none; }
+.feature-choice { display: flex; flex-wrap: wrap; gap: 4px; }
+.feature-items { list-style: none; margin: 4px 0 0; padding: 8px 0 0; border-top: 1px solid var(--border); display: grid; gap: 8px; }
+.feature-item { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px; }
+.feature-item-name { min-width: 0; }
+.feature-item-cost { display: block; font-size: 12px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.feature-meta { padding-top: 4px; display: grid; gap: 4px; font-size: 12px; color: var(--text-muted); }
+.feature-cost { font-variant-numeric: tabular-nums; }
+.feature-cost.is-paid { color: var(--text-primary); }
+.feature-needs { color: #fcd34d; }
+.feature-needs-label { color: var(--text-muted); }
+.feature-needs .btn-link { font-size: 12px; }
+.feature-link, .feature-change { justify-self: start; font-size: 12px; }
+.feature-locked { display: inline-flex; align-items: center; gap: 4px; }
+.feature-guard { font-size: 12px; color: var(--text-muted); }
+.feature-card .setting-error { margin: 0; }
+@media (max-width: 640px) {
+  .feature-head { flex-direction: column; }
+  .feature-control { justify-content: flex-start; }
+  .feature-item { align-items: flex-start; }
+  .feature-choice .switch-btn { min-height: 44px; }
+  .feature-needs .btn-link { min-height: 44px; display: inline-flex; align-items: center; }
+}
+/* A save in flight: the pressed control keeps focus, so it is marked, not disabled. */
+.feature-card [aria-disabled="true"] { opacity: 0.6; cursor: progress; }
+.feature-title { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.feature-title .info-link { display: block; margin-top: 6px; }

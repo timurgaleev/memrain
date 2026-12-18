@@ -113,6 +113,9 @@ async function callable(ctx: McpRequestContext): Promise<string[]> {
 }
 
 beforeAll(async () => {
+  // The subject here is the grant; tool packs narrow the listing further and
+  // are pinned in tool_packs.test.ts, so the listing is compared unnarrowed.
+  process.env["MEMRAIN_MCP_TOOL_PACKS"] = "off";
   tmp = mkdtempSync(join(tmpdir(), "memrain-tools-visibility-"));
   storage = new Storage({ dbPath: join(tmp, "db") });
   await storage.init();
@@ -126,6 +129,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  delete process.env["MEMRAIN_MCP_TOOL_PACKS"];
   await storage.close();
   rmSync(tmp, { recursive: true, force: true });
 });
@@ -154,12 +158,13 @@ describe("tools/list equals the callable set", () => {
 });
 
 describe("what each caller sees", () => {
+  // request_tools is refused while packs are off (see beforeAll), so it drops out like an admin-panel tool.
   it("the operator sees every tool but the admin-panel-only ones", async () => {
-    expect(await listed(CALLERS["operator"]!)).toEqual(TOOL_DEFS.map((t) => t.name).filter((n) => !ADMIN_PANEL_ONLY_TOOLS.has(n)).sort());
+    expect(await listed(CALLERS["operator"]!)).toEqual(TOOL_DEFS.map((t) => t.name).filter((n) => !ADMIN_PANEL_ONLY_TOOLS.has(n) && n !== "request_tools").sort());
   });
 
   it("the public bearer loses exactly the ingress denylist", async () => {
-    const expected = TOOL_DEFS.map((t) => t.name).filter((n) => !isPublicMcpToolForbidden(n)).sort();
+    const expected = TOOL_DEFS.map((t) => t.name).filter((n) => !isPublicMcpToolForbidden(n) && n !== "request_tools").sort();
     expect(await listed(CALLERS["public bearer"]!)).toEqual(expected);
   });
 

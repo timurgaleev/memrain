@@ -81,6 +81,8 @@ function contractClauses(c: (name: string) => boolean): string[] {
     out.push("- For a procedure or workflow, call `list_skills` with `query`, match the task against its `triggers` and description, then read the match with `get_skill`. Use only its `usable_tools`.");
   }
 
+  if (c("request_tools")) out.push("- More tools come in packs: call `request_tools` to list them, then with a pack name to add one.");
+
   out.push("- Errors are JSON with an `error` code and usually a `suggestion`; follow the suggestion before retrying.");
 
   if (c("whoami")) out.push("- Call `whoami` to see who you are and what scope you hold.");

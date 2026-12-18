@@ -54,6 +54,8 @@ export interface ChatConfig {
   enabled: boolean;
   /** Why chat is off, for the operator. */
   disabledReason: string | null;
+  /** The same reason as a code a page can act on: switched off, no brain-wide daily cap, or no usable model. */
+  disabledCode: "chat_off" | "budget_unset" | "no_model" | null;
   models: ChatModel[];
   defaultModel: string | null;
   answerCapUsd: number;
@@ -134,17 +136,23 @@ export function chatConfig(env: NodeJS.ProcessEnv = process.env): ChatConfig {
   const priced = chatModels(env);
   const models = priced.filter((m) => minAnswerUsd(m.id) <= answerCapUsd);
   let disabledReason: string | null = null;
-  if (!flagOn(env["MEMRAIN_CHAT"])) disabledReason = "Chat is off. Set MEMRAIN_CHAT=1 and restart.";
-  else if (brainDailyCapUsd(env) === null) {
+  let disabledCode: ChatConfig["disabledCode"] = null;
+  if (!flagOn(env["MEMRAIN_CHAT"])) {
+    disabledReason = "Chat is off. Set MEMRAIN_CHAT=1 and restart.";
+    disabledCode = "chat_off";
+  } else if (brainDailyCapUsd(env) === null) {
     disabledReason = "Chat needs a brain-wide daily cap. Set MEMRAIN_DAILY_BUDGET_USD and restart.";
+    disabledCode = "budget_unset";
   } else if (priced.length === 0) {
     disabledReason = "No chat model has a price. Set MEMRAIN_CHAT_MODELS to priced model ids.";
   } else if (models.length === 0) {
     disabledReason = "No chat model can answer within MEMRAIN_CHAT_ANSWER_MAX_USD. Raise it or list a cheaper model in MEMRAIN_CHAT_MODELS.";
   }
+  if (disabledReason !== null && disabledCode === null) disabledCode = "no_model";
   return {
     enabled: disabledReason === null,
     disabledReason,
+    disabledCode,
     models,
     defaultModel: models[0]?.id ?? null,
     answerCapUsd,

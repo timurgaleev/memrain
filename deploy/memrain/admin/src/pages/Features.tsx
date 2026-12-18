@@ -1,0 +1,313 @@
+import { useCallback, useRef, useState } from "react";
+import { settingsApi } from "../api-settings.ts";
+import { automationApi } from "../api-automation.ts";
+import { useAsync } from "../hooks.ts";
+import { Section } from "../components/Tile.tsx";
+import { PageIntro } from "../components/PageIntro.tsx";
+import { InfoTip } from "../components/InfoTip.tsx";
+import { RestartBanner } from "../components/RestartBanner.tsx";
+import { Toast, type ToastSpec } from "../components/Toast.tsx";
+import { saveSetting } from "../components/TurnOnSetting.tsx";
+import { lockText, originLabel, plainLabel, type SettingsReport, type SettingView } from "../lib/settings.ts";
+import {
+  FEATURE_GROUPS,
+  LIMIT_KEY,
+  SUGGESTED_LIMIT,
+  advancedHref,
+  capReader,
+  chosen,
+  dailyLimit,
+  isOn,
+  missingNeeds,
+  ownAccounts,
+  switchBlock,
+  usd,
+  type Feature,
+  type FeatureItem,
+  type Missing,
+  type NeedsContext,
+} from "../lib/features.ts";
+
+let toastSeq = 0;
+
+type Save = (s: SettingView, value: string, what: string) => Promise<void>;
+
+interface CardState {
+  ctx: NeedsContext;
+  limit: number | null;
+  /** A save is running or its reload has not landed yet: controls ignore clicks until then. */
+  busy: string | null;
+  failures: Record<string, string>;
+  save: Save;
+  /** Store the suggested daily limit through the same save. */
+  setLimit: () => void;
+}
+
+/** Every feature as a plain on/off card: the same keys and save path as Settings, with what each costs and needs first. */
+export function FeaturesPage() {
+  const report = useAsync<SettingsReport>((signal) => settingsApi.list(signal), []);
+  const connectors = useAsync(() => automationApi.connectors({ limit: 50 }), []);
+  const telegram = useAsync(() => automationApi.telegram(), []);
+  const daemons = useAsync(() => automationApi.daemons(), []);
+  const [busy, setBusy] = useState<string | null>(null);
+  // The report a save left behind: until a newer one loads, rows still carry the old revision.
+  const [settleFrom, setSettleFrom] = useState<SettingsReport | null>(null);
+  const loaded = useRef(report.data);
+  loaded.current = report.data;
+  const [failures, setFailures] = useState<Record<string, string>>({});
+  const [toast, setToast] = useState<ToastSpec | null>(null);
+  const closeToast = useCallback(() => setToast(null), []);
+  const { reload } = report;
+
+  const save = useCallback<Save>(async (s, value, what) => {
+    setBusy(s.key);
+    setFailures(({ [s.key]: _, ...rest }) => rest);
+    const out = await saveSetting(s, value);
+    setSettleFrom(loaded.current);
+    setBusy(null);
+    // Reload after a refusal too: a conflict is fixed by the fresh revision.
+    reload();
+    if (!out.ok) {
+      setFailures((f) => ({ ...f, [s.key]: out.text }));
+      return;
+    }
+    setToast({ id: ++toastSeq, message: `${what}. ${out.applied === "live" ? "It applies now." : "It applies after Memrain restarts."}` });
+  }, [reload]);
+  const settling = settleFrom !== null && report.data === settleFrom && report.status !== "error";
+
+  return (
+    <>
+      <div className="page-head">
+        <div className="page-head-text">
+          <h1 className="page-title">
+            Features{" "}
+            <InfoTip label="Features">
+              Each switch saves the same setting as its row under Settings, with the same passkey check and Change history.
+              Paid features spend only inside the daily spending limit.
+            </InfoTip>
+          </h1>
+          <PageIntro>Switch what Memrain does on or off, and see what each one costs.</PageIntro>
+        </div>
+      </div>
+      <Section state={report}>
+        {(r) => {
+          // Unreadable database: nothing can change. Stored settings off: stored values are not what runs.
+          const settings = r.database === "unavailable" ? r.settings.map((s) => ({ ...s, locked: true }))
+            : r.database === "disabled" ? r.settings.map((s) => ({ ...s, dbValue: null, pendingRestart: false }))
+            : r.settings;
+          const limitRow = settings.find((s) => s.key === LIMIT_KEY);
+          const state: CardState = {
+            ctx: { settings, connectors: connectors.data, telegram: telegram.data, daemons: daemons.data },
+            limit: dailyLimit(settings),
+            busy: busy ?? (settling ? "settling" : null),
+            failures,
+            save,
+            setLimit: () => { if (limitRow) void save(limitRow, SUGGESTED_LIMIT, `Daily spending limit set to ${usd(SUGGESTED_LIMIT)} a day`); },
+          };
+          return (
+            <>
+              {r.database === "unavailable" && (
+                <div className="warning-bar" role="alert">
+                  The database could not be read, so nothing can be switched here right now.
+                </div>
+              )}
+              {r.database === "disabled" && (
+                <div className="warning-bar" role="status">
+                  The server environment turns stored settings off (MEMRAIN_NO_DB_CONFIG=1), so a change saved here is not applied.
+                </div>
+              )}
+              <RestartBanner report={r} />
+              {FEATURE_GROUPS.map((g) => (
+                <section key={g.id} className="feature-group" aria-labelledby={`features-${g.id}`}>
+                  <h2 id={`features-${g.id}`} className="section-title">{g.title}</h2>
+                  <ul className="feature-grid">
+                    {g.features.map((f) => <FeatureCard key={f.id} f={f} st={state} />)}
+                  </ul>
+                </section>
+              ))}
+            </>
+          );
+        }}
+      </Section>
+      <Toast toast={toast} onClose={closeToast} />
+    </>
+  );
+}
+
+interface Row { item: FeatureItem; s: SettingView }
+
+function FeatureCard({ f, st }: { f: Feature; st: CardState }) {
+  const { settings } = st.ctx;
+  const rows: Row[] = f.items.flatMap((item) => {
+    const s = settings.find((x) => x.key === item.key);
+    return s ? [{ item, s }] : [];
+  });
+  // A server that predates every key of this card.
+  if (f.items.length > 0 && rows.length === 0) return null;
+  const caps = capReader(settings);
+  const single = rows.length === 1 && !f.link ? rows[0]! : null;
+  const missing: Missing[] = missingNeeds(f, st.ctx);
+  // A paid switch that is off cannot be turned on; a gated one that is on refuses every call.
+  const needsLimit = st.limit === null && (
+    rows.some(({ item, s }) => !item.kind && s.paid && (!isOn(s) || item.gated))
+    || (single?.item.kind === "choice" && single.s.paid)
+    || Boolean(f.needs?.some((n) => n.kind === "limit")));
+  const cost = single?.item.kind === "amount"
+    ? st.limit === null ? "Not set: Ask and paid background tasks stay off"
+      : st.limit === 0 ? "Every paid call is refused"
+      : `About ${usd(String(st.limit * 30))} a month at most`
+    : single
+    ? single.s.paid ? single.item.cost?.(caps) ?? "Costs money" : "Free"
+    : f.cost?.(caps) ?? (rows.some((r) => r.s.paid) ? "Costs money" : "Free");
+  const paid = rows.some((r) => r.s.paid) || Boolean(f.cost);
+  const facts = f.id === "account-facts" && st.ctx.connectors ? ownAccounts(st.ctx.connectors) : undefined;
+
+  return (
+    <li className="panel feature-card" aria-labelledby={`feature-${f.id}`}>
+      <div className="feature-head">
+        <div className="feature-title">
+          <h3 id={`feature-${f.id}`} className="feature-name">{f.name}</h3>
+          <InfoTip label={f.name}>
+            {f.help}
+            {rows.map(({ item, s }) => (
+              <a key={s.key} className="info-link" href={advancedHref(s.key)}>
+                {rows.length === 1 ? "Advanced setting" : `Advanced: ${item.name ?? plainLabel(s.label)}`}
+              </a>
+            ))}
+          </InfoTip>
+        </div>
+        {single && <Control row={single} name={f.name} st={st} />}
+      </div>
+      <p className="feature-purpose">{f.purpose}</p>
+      {!single && rows.length > 0 && (
+        <ul className="feature-items">
+          {rows.map((row) => (
+            <li key={row.s.key} className="feature-item">
+              <span className="feature-item-name">
+                {row.item.name ?? plainLabel(row.s.label)}
+                {row.s.paid && row.item.cost && <span className="feature-item-cost">{row.item.cost(caps)}</span>}
+              </span>
+              <Control row={row} name={row.item.name ?? f.name} st={st} />
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="feature-meta">
+        <span className={`feature-cost${paid ? " is-paid" : ""}`}>{cost}</span>
+        {facts && (
+          <span>
+            {facts.filter((a) => a.facts_extraction).length} of {facts.length} {facts.length === 1 ? "account" : "accounts"} on
+          </span>
+        )}
+        {(needsLimit || missing.length > 0) && (
+          <div className="feature-needs">
+            <span className="feature-needs-label">Needs first:</span>{" "}
+            {needsLimit && <LimitNeed st={st} />}
+            {missing.map((m, i) => (
+              <span key={m.text}>
+                {(needsLimit || i > 0) && ", "}
+                {m.href ? <a href={m.href}>{m.text}</a> : m.text}
+              </span>
+            ))}
+          </div>
+        )}
+        {f.link && <a href={f.link.href} className="feature-link">{f.link.label}</a>}
+      </div>
+      {rows.map(({ s }) => st.failures[s.key] && (
+        <p key={s.key} className="setting-error" role="alert">{st.failures[s.key]}</p>
+      ))}
+    </li>
+  );
+}
+
+// The limit a paid card waits for, with the one-click amount the docs suggest.
+function LimitNeed({ st }: { st: CardState }) {
+  const s = st.ctx.settings.find((x) => x.key === LIMIT_KEY);
+  return (
+    <span className="feature-limit-need">
+      a daily spending limit{" "}
+      {s && !s.locked && (
+        <button type="button" className="btn-link" aria-disabled={st.busy !== null || undefined}
+          onClick={() => { if (st.busy === null) st.setLimit(); }}>
+          Set {usd(SUGGESTED_LIMIT)} a day
+        </button>
+      )}
+    </span>
+  );
+}
+
+function Locked({ s }: { s: SettingView }) {
+  return (
+    <span className="feature-locked">
+      <span className="setting-origin origin-locked">{s.lockReason ? originLabel(s) : "Locked"}</span>
+      <InfoTip label={`Why ${plainLabel(s.label)} is locked`}>{lockText(s) ?? "It cannot be changed here."}</InfoTip>
+    </span>
+  );
+}
+
+function Control({ row, name, st }: { row: Row; name: string; st: CardState }) {
+  const { item, s } = row;
+  const busy = st.busy === s.key;
+  const pending = s.pendingRestart ? <span className="setting-tag tag-pending">Waiting for a restart</span> : null;
+
+  if (item.kind === "amount") {
+    return (
+      <div className="feature-control">
+        {pending}
+        {st.limit === null
+          ? <span className="setting-state state-off">Not set</span>
+          : <span className="setting-state state-value">{usd(String(st.limit))} a day</span>}
+        {s.locked
+          ? <Locked s={s} />
+          : st.limit === null
+            ? (
+              <button type="button" className="btn btn-primary btn-sm" aria-disabled={st.busy !== null || undefined}
+                onClick={() => { if (st.busy === null) st.setLimit(); }}>
+                {busy ? "Saving…" : `Set ${usd(SUGGESTED_LIMIT)} a day`}
+              </button>
+            )
+            : <a href="#autonomy" className="feature-change">Change</a>}
+      </div>
+    );
+  }
+
+  if (item.kind === "choice") {
+    const now = chosen(s);
+    return (
+      <div className="feature-control">
+        {pending}
+        {s.locked ? <><span className="setting-state state-value">{item.choices?.find((c) => c.value === now)?.label ?? now}</span><Locked s={s} /></> : (
+          <div className="feature-choice" role="group" aria-label={name}>
+            {item.choices?.map((c) => {
+              const block = c.value === now ? null : switchBlock(s, c.value, st.limit);
+              return (
+                <button key={c.value} type="button" className={`switch-btn${c.value === now ? " on" : ""}`} aria-pressed={c.value === now}
+                  disabled={block !== null} aria-disabled={st.busy !== null || undefined}
+                  title={block === "limit" ? "Needs a daily spending limit first" : undefined}
+                  onClick={() => { if (c.value !== now && st.busy === null) void st.save(s, c.value, `${name} set to ${c.label}`); }}>
+                  {c.label}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  const on = isOn(s);
+  const to = on ? "0" : "1";
+  const block = switchBlock(s, to, st.limit);
+  return (
+    <div className="feature-control">
+      {pending}
+      {block === "locked" && <Locked s={s} />}
+      {block === "guard" && on && <span className="feature-guard">Off on the server only</span>}
+      <button type="button" className={`switch-btn${on ? " on" : ""}`} aria-pressed={on} aria-label={name}
+        disabled={block !== null} aria-disabled={st.busy !== null || undefined}
+        onClick={() => { if (st.busy === null) void st.save(s, to, `${name} turned ${on ? "off" : "on"}`); }}>
+        {busy ? "Saving…" : on ? "On" : "Off"}
+      </button>
+    </div>
+  );
+}

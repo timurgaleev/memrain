@@ -3,9 +3,9 @@
  * fence, the takes-holder filter, the daily spend cap and what has been spent
  * against it today, and the exact set of tools the caller can call.
  *
- * `callable_tools` comes from the same predicate as `tools/list` (see
- * visibility.ts), so whoami can never claim a tool the caller would be
- * refused. A caller without `authInfo` (operator, public bearer, bridge)
+ * `callable_tools` comes from the callable predicate (visibility.ts) that
+ * `tools/list` narrows with tool packs, so whoami can never claim a tool the
+ * caller would be refused, and it lists granted tools in unloaded packs too. A caller without `authInfo` (operator, public bearer, bridge)
  * carries no per-principal knobs: every one of them reads as null.
  */
 import type { AuthInfo } from "../core/auth-info.ts";
@@ -41,7 +41,7 @@ export interface CallerCapabilities {
   spent_today_usd: number | null;
   /** The key spend is booked under (an enrollment id or the client id); null without a grant. */
   spend_id: string | null;
-  /** Every tool this caller can call, in tools/list order. */
+  /** Every tool this caller can call, in catalog order; tools/list shows a subset of it. */
   callable_tools: string[];
 }
 

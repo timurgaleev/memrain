@@ -28,6 +28,7 @@ import { requestRestart, requestSelfRestart, RESTART_EXIT_DELAY_MS, safeBootStat
 import { listDaemons } from "../core/daemons/registry.ts";
 import { daemonCapKey } from "../core/daemons/caps.ts";
 import { PAID_PATH_ROLES, spendPathCapKey } from "../core/budget.ts";
+import { keysAtInstallDefault } from "../core/fresh-install.ts";
 
 // Every paid daemon's and paid path's cap, each with the default it runs at when unset.
 function capDefaults(): Map<string, string> {
@@ -135,8 +136,11 @@ export async function handleAdminSettings(req: Request, url: URL, engine: Engine
     console.error(`[admin] settings: stored settings unreadable (SQLSTATE ${/^[0-9A-Z]{5}$/.test(raw) ? raw : "unknown"}); answering from the environment and boot state`);
   }
   const caps = capDefaults();
+  // Only labels a stored value: an unreadable history leaves the plain "changed here".
+  const atInstall = rows === null ? new Set<string>() : await keysAtInstallDefault(engine).catch(() => new Set<string>());
   const settings = resolveEffectiveSettings(boot.realEnv, rows, boot.applied, [...caps.keys()])
-    .map((s) => (caps.has(s.key) ? { ...s, default: caps.get(s.key)! } : s));
+    .map((s) => (caps.has(s.key) ? { ...s, default: caps.get(s.key)! } : s))
+    .map((s) => (s.dbValue !== null && atInstall.has(s.key) ? { ...s, setAtInstall: true } : s));
   const database = rows === null ? "unavailable" : dbConfigDisabled(boot.realEnv) ? "disabled" : "ok";
   let safeBoot: SafeBootState | null = null;
   if (rows !== null) safeBoot = await safeBootState(engine).catch(() => null);

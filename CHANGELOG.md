@@ -48,6 +48,22 @@ keep their names.
 
 ## [Unreleased]
 
+### Added
+
+- Tool packs: `tools/list` now shows the core memory tools (about 51 KB instead of about 94 KB), and the rest sit in six packs (`code`, `takes`, `graph`, `chronicle`, `ontology`, `ops`). The new `request_tools` tool lists the packs and the tools in each that your credential may call, adds a pack to that credential's `tools/list` (`request_tools {"pack": "code"}`), and returns the schemas in its answer. A client that accepts an SSE answer gets `notifications/tools/list_changed`, and `initialize` advertises `tools.listChanged`. Packs only change what is listed: every tool your grant allows stays callable by name, and a pack never lists a tool your grant refuses. Each personal access token or OAuth session keeps its own packs in memory for 24 hours without a request; a restart drops them, and the listing stays under 94,000 B by dropping the least recently loaded pack from the list. `whoami` adds `tool_packs` (`callable_tools` is still every tool you may call), and `get_skill` adds `needs_pack` when a skill's tool is in a pack you have not loaded. Hosts that do not reload `tools/list` mid-session show a loaded pack from their next session. `MEMRAIN_MCP_TOOL_PACKS=off` lists every callable tool again (see docs/TOOLS.md "Tool packs").
+- New installs start ready to use: on the very first start of a new brain (`memrain serve` or `memrain init`), Memrain sets a daily spending limit of $1.00 and turns on connected accounts, background tasks (account sync, finding and closing mail that needs no reply, alert delivery), Ask and the reply judge. A brain that already exists keeps every value it has, set or not, and a setting the server environment fixes is left to it. Each value is written as an ordinary setting with a Change history entry ("defaults for a new install"), shows "Set at install" in Settings, and can be changed or reset there.
+- The admin's Get started checklist has six steps, each ticked from the brain's current state with its next action in place: set a daily spending limit, connect a source, turn on Ask, choose where alerts go, add a second passkey, and connect an app.
+- A Features page in the admin (next to Settings) lists 18 features as cards with an on/off switch, one line on what each does, what it costs a month or per use (from the documented cost and the feature's own cap), and what it needs first (a daily spending limit, a connector key, a mailbox, a linked Telegram chat, background tasks), with links. Each switch saves the same setting as its row under Settings, through the same save path (Change history entry, passkey where Settings asks for one, then the usual restart), and the (i) opens that row. A paid feature cannot be switched on while no daily spending limit is set: the card says so and offers $1.00 a day. A value the server environment sets is shown read-only with where it comes from.
+- A plain "Sign out" in the sidebar ends this browser's session only; "Sign out everywhere" stays on the Security page.
+
+### Changed
+
+- Ask, Connections and Autonomy, which used to say "set MEMRAIN_…=1 in .env and restart", now have a button that switches the setting on in place, through the same save path as Settings.
+- Ask with chat switched on but no daily spending limit now says "Set a daily spending limit first" and offers to set one, instead of telling you to switch chat on. A question asked in that state is answered with the new `budget_unset` code (Telegram replies say the same), not "today's limit is used up".
+- Background tasks have plain names on Autonomy and in the spend caps ("Sync connected accounts", "Close mail that needs no reply" and so on); the server name is behind the (i).
+- `memrain migrate-engine` refuses a destination that Memrain already started on as a new brain (it would otherwise keep the new-install defaults wherever the copied brain left a setting unset); copy into a database nothing has started on.
+- The "Agents" page is now called "Connect an app", and a few explanations with technical terms (request logging, search cost) moved behind an (i).
+
 ## [0.30.0] — 2026-12-17
 
 Migrations 225 to 227 apply on start. Each is a quick schema change; 227 adds four nullable columns to `open_loops` and rewrites no row.

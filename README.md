@@ -97,13 +97,15 @@ search them. Each result points to the exact page it came from.
 - **Skills and evals.** A skill pack for your agents, and a bench to measure
   retrieval before you change a setting.
 
-### The 108 tools
+### The 109 tools
 
-A client sees up to 108 MCP tools ([docs/TOOLS.md](./docs/TOOLS.md)); its
+A client may call up to 109 MCP tools ([docs/TOOLS.md](./docs/TOOLS.md)); its
 scopes, its tool surface and the ingress it comes through decide which. They
 cover search, pages, links and tags, facts and entities, timelines and the
 chronicle, synthesis and takes, the code graph, open loops, skills, sources and
-the brain's own health.
+the brain's own health. `tools/list` starts with the core memory tools; an
+agent adds the rest in packs with `request_tools`
+([docs/TOOLS.md](./docs/TOOLS.md#tool-packs)).
 
 Coming from 0.26 or earlier? Read
 [UPGRADING.md](./UPGRADING.md#026x--0270) first.
@@ -177,7 +179,7 @@ To report a vulnerability, see [SECURITY.md](./SECURITY.md).
 | [docs/QUICKSTART.md](./docs/QUICKSTART.md) | Install, connect, credentials, day-to-day operation |
 | [docs/README.md](./docs/README.md) | Every document, one line each |
 | [docs/HOW-IT-WORKS.md](./docs/HOW-IT-WORKS.md) | How ingest, search, connectors, caps and the safety checks work, what it costs |
-| [docs/TOOLS.md](./docs/TOOLS.md) | The 108 MCP tools and their parameters |
+| [docs/TOOLS.md](./docs/TOOLS.md) | The 109 MCP tools and their parameters |
 | [docs/CHAT.md](./docs/CHAT.md) | The Ask chat: turning it on, money, privacy |
 | [docs/connectors/ENABLE.md](./docs/connectors/ENABLE.md) | Sync mail, calendars, chats, meetings and files |
 | [docs/TRANSCRIPTS.md](./docs/TRANSCRIPTS.md) | Importing ChatGPT, Claude, Codex and Claude Code history |

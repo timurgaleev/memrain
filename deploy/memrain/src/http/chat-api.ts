@@ -239,6 +239,7 @@ export async function handleChatRoutes(
       answer_cap_usd: cfg.answerCapUsd,
       models: cfg.models,
       ...(cfg.disabledReason ? { disabled_reason: cfg.disabledReason } : {}),
+      ...(cfg.disabledCode ? { disabled_code: cfg.disabledCode } : {}),
     });
   }
 

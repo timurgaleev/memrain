@@ -5,9 +5,10 @@ import { Section } from "../components/Tile.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
 import { fmtAgo, fmtUsd } from "../lib/format.ts";
-import { daemonView, type DaemonRow, type DaemonsReport, type PausedSpendPath } from "../lib/automation.ts";
+import { daemonLabel, daemonView, type DaemonRow, type DaemonsReport, type PausedSpendPath } from "../lib/automation.ts";
 import { SettingsSection } from "../components/SettingsSection.tsx";
 import { capSettings } from "../lib/settings.ts";
+import { TurnOnSetting } from "../components/TurnOnSetting.tsx";
 
 type Flash = { ok: boolean; message: string };
 type Control = "pause" | "resume" | "enable" | "disable";
@@ -33,7 +34,7 @@ export function AutonomyPage() {
 
   const control = (action: Control, daemon: string) => act(async () => {
     await automationApi.controlDaemon(action, daemon);
-    const who = daemon === "all" ? "Every daemon" : daemon;
+    const who = daemon === "all" ? "Every background task" : daemonLabel(daemon);
     return {
       pause: `${who} is paused. A run already going stops at its next checkpoint.`,
       resume: `${who} is resumed.`,
@@ -85,7 +86,7 @@ export function AutonomyPage() {
             <div className="status-line" role="status">
               <span className={`dot dot-${!r.scheduler.enabled_here ? "idle" : r.scheduler.leader?.live ? "ok" : "warn"}`} aria-hidden="true" />
               {!r.scheduler.enabled_here
-                ? "Background work is off on this server; nothing runs on a schedule here."
+                ? "Background tasks are off on this server; nothing runs on a schedule here."
                 : r.scheduler.leader
                   ? <span title={`Scheduler ${r.scheduler.leader.holder}`}>
                     {r.scheduler.leader.live ? "Background work is running" : "Background work isn't answering"}
@@ -94,6 +95,7 @@ export function AutonomyPage() {
                   : "Background work hasn't started yet."}
               {r.paused_all && <span className="warn-text"> · All background tasks paused{r.paused_all.by ? ` by ${r.paused_all.by}` : ""}{r.paused_all.reason ? `: ${r.paused_all.reason}` : ""}</span>}
             </div>
+            {!r.scheduler.enabled_here && <TurnOnSetting settingKey="MEMRAIN_DAEMONS" label="Turn on background tasks" />}
 
             <h2 className="section-title">
               Background tasks{" "}
@@ -211,7 +213,8 @@ function DaemonLine({ d, report, now, busy, onControl }: {
   return (
     <tr>
       <th scope="row">
-        <span className="mono">{d.name}</span>
+        <span>{daemonLabel(d.name)}</span>{" "}
+        {daemonLabel(d.name) !== d.name && <InfoTip label={daemonLabel(d.name)}>Its name on the server: <code>{d.name}</code>.</InfoTip>}
         {d.paid && <span className="badge badge-write daemon-paid">paid</span>}
       </th>
       <td data-label="Status">
@@ -226,15 +229,15 @@ function DaemonLine({ d, report, now, busy, onControl }: {
       <td data-label="Next run">{d.next_window ?? "—"}</td>
       <td className="row-actions">
         {d.paused ? (
-          <button className="btn btn-secondary btn-sm" disabled={busy} aria-label={`Resume ${d.name}`} onClick={() => onControl("resume", d.name)}>Resume</button>
+          <button className="btn btn-secondary btn-sm" disabled={busy} aria-label={`Resume ${daemonLabel(d.name)}`} onClick={() => onControl("resume", d.name)}>Resume</button>
         ) : (
-          <button className="btn btn-secondary btn-sm" disabled={busy || !d.enabled} aria-label={`Pause ${d.name}`} onClick={() => onControl("pause", d.name)}>Pause</button>
+          <button className="btn btn-secondary btn-sm" disabled={busy || !d.enabled} aria-label={`Pause ${daemonLabel(d.name)}`} onClick={() => onControl("pause", d.name)}>Pause</button>
         )}
         <button
           className="btn btn-secondary btn-sm"
           disabled={busy || d.env_disabled}
-          title={d.env_disabled ? "Switched off by the environment; change MEMRAIN_DAEMONS_DISABLED to switch it on." : undefined}
-          aria-label={`${d.enabled ? "Turn off" : "Turn on"} ${d.name}`}
+          title={d.env_disabled ? "Switched off in the server's configuration (MEMRAIN_DAEMONS_DISABLED)." : undefined}
+          aria-label={`${d.enabled ? "Turn off" : "Turn on"} ${daemonLabel(d.name)}`}
           onClick={() => onControl(d.enabled ? "disable" : "enable", d.name)}
         >
           {d.enabled ? "Turn off" : "Turn on"}

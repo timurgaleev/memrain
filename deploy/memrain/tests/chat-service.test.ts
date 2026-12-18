@@ -99,6 +99,32 @@ describe("chat turn (P5-C1)", () => {
     expect(s.calls).toHaveLength(0);
   });
 
+  it("2b. chat on with no brain-wide daily limit answers budget_unset, not 'limit used up', and calls no model", async () => {
+    await page("notes/garden", "The garden plan is to plant tomatoes in May.");
+    // Booked through the paid-call chokepoint, as a live call is: the wallet refuses an unset cap there.
+    const calls: SonnetCallInput[] = [];
+    const booked: SonnetFn = (input) => trackedInvoke(
+      { operation: "chat", model: MODEL, worstCase: { input: input.system + input.user, maxOutputTokens: input.maxTokens } },
+      async (meter) => {
+        calls.push(input);
+        const usage = { inputTokens: 900, outputTokens: 120 };
+        meter.report(usage);
+        return { text: answer(["page://notes/garden"]), modelId: MODEL, usage };
+      },
+    );
+    const saved = process.env["MEMRAIN_DAILY_BUDGET_USD"];
+    delete process.env["MEMRAIN_DAILY_BUDGET_USD"];
+    setSpendLedgerEngine(storage.engine());
+    try {
+      const { result } = await turn(ctx(booked, { env: { MEMRAIN_CHAT: "1" } }), "what is the garden plan?");
+      expect(result).toMatchObject({ status: "budget", code: "budget_unset", cost_usd: null });
+      expect(calls).toHaveLength(0);
+    } finally {
+      setSpendLedgerEngine(null);
+      if (saved !== undefined) process.env["MEMRAIN_DAILY_BUDGET_USD"] = saved;
+    }
+  });
+
   it("3. a citation outside the gathered evidence is dropped and traced", async () => {
     await page("notes/garden", "The garden plan is to plant tomatoes in May.");
     const s = stub(() => answer(["page://notes/garden", "page://notes/invented"]));

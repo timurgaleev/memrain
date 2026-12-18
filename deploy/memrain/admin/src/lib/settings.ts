@@ -2,6 +2,7 @@
 // and origin read to the owner, search, filters and grouping. No DOM, so the
 // root test runner can load it.
 import type { RouteName } from "./route.ts";
+import { daemonLabel } from "./automation.ts";
 
 export type SettingClass = "secret" | "infra" | "behaviour" | "dead";
 export type SettingOrigin = "env" | "env_empty" | "db" | "default";
@@ -23,6 +24,8 @@ export interface SettingView {
   doc: string;
   value: string | null;
   origin: SettingOrigin;
+  /** A stored value nobody has changed since the new-install defaults wrote it (core/fresh-install.ts). */
+  setAtInstall?: boolean;
   set?: boolean;
   source?: string;
   locked: boolean;
@@ -209,7 +212,7 @@ export type SettingsFilter = "all" | "changed" | "locked" | "pending";
 /** Server labels made plain: the per-task and per-feature caps and a few terse alert names. */
 export function plainLabel(label: string): string {
   const daemon = /^Daemon (\S+): most USD per day$/.exec(label);
-  if (daemon) return `Background task ${daemon[1]}: most it may spend a day (USD)`;
+  if (daemon) return `${daemonLabel(daemon[1]!)}: most it may spend a day (USD)`;
   const path = /^Paid path (\S+): most USD per day$/.exec(label);
   if (path) return `Paid feature ${path[1]}: most it may spend a day (USD)`;
   return PLAIN[label] ?? label;
@@ -277,7 +280,7 @@ const RELATED: readonly RelatedHit[] = [
     terms: ["grant", "grants", "credential", "credentials", "token", "permissions", "read set", "read-shared"],
     title: "Credential grants",
     route: "agents",
-    note: "Which sources an access token reads: CLI-only for now, collections coming. OAuth clients are edited under Agents → Permissions.",
+    note: "Which sources an access token reads: CLI-only for now, collections coming. OAuth clients are edited under Connect an app → Permissions.",
   },
   {
     terms: ["facts", "fact extraction", "connector", "item cap", "account cap"],

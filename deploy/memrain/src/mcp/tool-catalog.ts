@@ -7,6 +7,7 @@
  */
 import { OPERATIONS, operationAnnotations, type Operation, type ParamDef } from "./operations.ts";
 import { OPERATOR_ONLY_TOOLS } from "./visibility.ts";
+import { CORE_TOOLS, packForOp, TOOL_PACK_NAMES, TOOL_PACKS, UNLISTED_TOOLS } from "./packs.ts";
 
 type Scope = NonNullable<Operation["scope"]>;
 
@@ -58,12 +59,19 @@ function operatorOnly(op: Operation): string {
   return OPERATOR_ONLY_TOOLS.has(op.name) ? "yes" : "no";
 }
 
+/** Where `tools/list` shows a tool: core, a pack, or nowhere (admin panel only). */
+function packOf(op: Operation): string {
+  if (CORE_TOOLS.has(op.name)) return "core";
+  if (UNLISTED_TOOLS.has(op.name)) return "not listed";
+  return packForOp(op.name) ?? "core";
+}
+
 function toolSection(op: Operation): string[] {
   const lines = [
     "",
     `### ${op.name}`,
     "",
-    `Scope: ${scopeOf(op)}. Effect: ${effect(op)}.${OPERATOR_ONLY_TOOLS.has(op.name) ? " Operator only." : ""}`,
+    `Scope: ${scopeOf(op)}. Effect: ${effect(op)}. Pack: ${packOf(op)}.${OPERATOR_ONLY_TOOLS.has(op.name) ? " Operator only." : ""}`,
     "",
     cell(op.description),
   ];
@@ -99,16 +107,46 @@ export function renderToolCatalog(): string {
     "  nothing more.",
     "- **Operator only** tools expose brain-wide state and are refused to tenant",
     "  credentials.",
+    "- **Pack** is where `tools/list` shows the tool: `core` on every connection,",
+    "  or a tool pack loaded with `request_tools` (see [Tool packs](#tool-packs)).",
     "",
     "| Scope | Who may call |",
     "|---|---|",
     ...SCOPE_ORDER.map((s) => `| ${s} | ${SCOPE_MEANING[s]} |`),
     "",
+    "## Tool packs",
+    "",
+    "`tools/list` shows the core tools, so a session starts with a smaller tool list.",
+    "The rest are in packs. An agent calls `request_tools` to see the packs and the",
+    "tools in each it may call, and `request_tools {\"pack\": \"<name>\"}` to add one:",
+    "the answer carries the pack's schemas, the pack joins that credential's",
+    "`tools/list`, and a client that accepts an SSE answer is sent",
+    "`notifications/tools/list_changed`.",
+    "",
+    "- Packs change only what is listed. Every tool the credential's grant allows",
+    "  stays callable by name, listed or not, and a pack never lists a tool the",
+    "  grant refuses. `whoami` reports `callable_tools` (the grant) and `tool_packs`.",
+    "- Each credential (a personal access token, an OAuth session) keeps its own",
+    "  packs, in memory, for 24 hours without a request; a restart drops them.",
+    "  Sessions that share one credential share its packs. The",
+    "  listing stays under the session context budget: loading a pack that would",
+    "  pass it drops the least recently loaded pack from the list (still callable).",
+    "- Hosts that do not reload `tools/list` mid-session (it may be the case for",
+    "  Claude.ai, ChatGPT, Cursor or Codex) list a loaded pack from their next",
+    "  session; the `request_tools` answer carries the schemas meanwhile. Every tool",
+    "  named in the server instructions and every daily-use tool is in core.",
+    "- `MEMRAIN_MCP_TOOL_PACKS=off` lists every callable tool again",
+    "  ([CONFIGURATION.md](CONFIGURATION.md)).",
+    "",
+    "| Pack | What it holds | Tools |",
+    "|---|---|---|",
+    ...TOOL_PACK_NAMES.map((p) => `| \`${p}\` | ${TOOL_PACKS[p].summary} | ${[...TOOL_PACKS[p].ops].map((n) => `\`${n}\``).join(", ")} |`),
+    "",
     "## All tools",
     "",
-    "| Tool | Scope | Effect | Operator only |",
-    "|---|---|---|---|",
-    ...OPERATIONS.map((op) => `| [\`${op.name}\`](#${op.name}) | ${scopeOf(op)} | ${effect(op)} | ${operatorOnly(op)} |`),
+    "| Tool | Scope | Effect | Operator only | Pack |",
+    "|---|---|---|---|---|",
+    ...OPERATIONS.map((op) => `| [\`${op.name}\`](#${op.name}) | ${scopeOf(op)} | ${effect(op)} | ${operatorOnly(op)} | ${packOf(op)} |`),
   ];
   for (const scope of SCOPE_ORDER) {
     const ops = OPERATIONS.filter((op) => scopeOf(op) === scope);

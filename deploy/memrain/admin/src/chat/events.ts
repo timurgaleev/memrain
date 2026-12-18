@@ -71,7 +71,14 @@ export interface ChatModel {
   estimate_usd: number | null;
 }
 
-export interface ModelsReport { enabled: boolean; default: string | null; answer_cap_usd: number | null; models: ChatModel[] }
+export interface ModelsReport {
+  enabled: boolean;
+  default: string | null;
+  answer_cap_usd: number | null;
+  models: ChatModel[];
+  /** Why Ask is off: "chat_off", "budget_unset" (on, but no daily spending limit) or "no_model"; null when on. */
+  disabled_code?: string | null;
+}
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -217,5 +224,5 @@ export function parseModels(v: unknown): ModelsReport {
     if (!mid || input === null || output === null) continue;
     models.push({ id: mid, label: str(m.label) || mid, input_usd_per_m: input, output_usd_per_m: output, estimate_usd: num(m.estimate_usd) });
   }
-  return { enabled: o.enabled === true, default: str(o.default), answer_cap_usd: num(o.answer_cap_usd), models };
+  return { enabled: o.enabled === true, default: str(o.default), answer_cap_usd: num(o.answer_cap_usd), models, ...(str(o.disabled_code) ? { disabled_code: str(o.disabled_code) } : {}) };
 }

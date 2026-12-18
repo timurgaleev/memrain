@@ -3,7 +3,7 @@
 <!-- Generated from deploy/memrain/src/mcp/operations.ts.
      Do not edit by hand: run `bun scripts/gen-catalogs.ts` in deploy/memrain. -->
 
-Memrain serves 108 tools over MCP. This page lists each one with the
+Memrain serves 109 tools over MCP. This page lists each one with the
 parameters it accepts — the same definitions clients receive from `tools/list`.
 A client only sees the tools its credential may call, so a token may list
 fewer. From a shell, `memrain call <tool> --args '<json>'` runs any of them
@@ -15,6 +15,8 @@ locally. Errors are described in [ERRORS.md](ERRORS.md).
   nothing more.
 - **Operator only** tools expose brain-wide state and are refused to tenant
   credentials.
+- **Pack** is where `tools/list` shows the tool: `core` on every connection,
+  or a tool pack loaded with `request_tools` (see [Tool packs](#tool-packs)).
 
 | Scope | Who may call |
 |---|---|
@@ -23,124 +25,158 @@ locally. Errors are described in [ERRORS.md](ERRORS.md).
 | admin | A credential granted the `admin` scope. |
 | agent | A credential granted the `agent` scope; these queue background work that may spend. |
 
+## Tool packs
+
+`tools/list` shows the core tools, so a session starts with a smaller tool list.
+The rest are in packs. An agent calls `request_tools` to see the packs and the
+tools in each it may call, and `request_tools {"pack": "<name>"}` to add one:
+the answer carries the pack's schemas, the pack joins that credential's
+`tools/list`, and a client that accepts an SSE answer is sent
+`notifications/tools/list_changed`.
+
+- Packs change only what is listed. Every tool the credential's grant allows
+  stays callable by name, listed or not, and a pack never lists a tool the
+  grant refuses. `whoami` reports `callable_tools` (the grant) and `tool_packs`.
+- Each credential (a personal access token, an OAuth session) keeps its own
+  packs, in memory, for 24 hours without a request; a restart drops them.
+  Sessions that share one credential share its packs. The
+  listing stays under the session context budget: loading a pack that would
+  pass it drops the least recently loaded pack from the list (still callable).
+- Hosts that do not reload `tools/list` mid-session (it may be the case for
+  Claude.ai, ChatGPT, Cursor or Codex) list a loaded pack from their next
+  session; the `request_tools` answer carries the schemas meanwhile. Every tool
+  named in the server instructions and every daily-use tool is in core.
+- `MEMRAIN_MCP_TOOL_PACKS=off` lists every callable tool again
+  ([CONFIGURATION.md](CONFIGURATION.md)).
+
+| Pack | What it holds | Tools |
+|---|---|---|
+| `code` | Code symbol definitions, references, callers, callees, blast radius and call flow. | `code_def`, `code_refs`, `code_callers`, `code_callees`, `code_blast`, `code_flow` |
+| `takes` | Takes (opinions with reasoning), their status, scorecards and calibration. | `takes_add`, `takes_update`, `takes_resolve`, `takes_search`, `list_takes`, `set_take_status`, `takes_scorecard`, `takes_calibration`, `get_calibration_profile` |
+| `graph` | Link graph traversal, orphans, wanted pages, experts, contradictions, trajectories and anomalies. | `graph_neighbors`, `graph_query`, `traverse_graph`, `relational_recall`, `list_link_sources`, `find_orphans`, `wanted_pages`, `find_experts`, `find_contradictions`, `find_trajectory`, `find_anomalies`, `get_recent_salience` |
+| `chronicle` | Dated events: day views, since a date, on this day, last seen, and backfill. | `chronicle_day`, `chronicle_since`, `chronicle_on_this_day`, `chronicle_last_seen`, `volunteer_chronicle`, `chronicle_backfill` |
+| `ontology` | Ontology dimensions, entries, proposals and conflicts. | `ontology_get`, `ontology_propose`, `ontology_dimensions`, `ontology_conflicts` |
+| `ops` | Brain health, jobs, ingest logs, raw data, source status and maintenance. | `stats`, `advisor`, `list_concepts`, `jobs_submit`, `jobs_cancel`, `jobs_list`, `jobs_get`, `jobs_logs`, `retry_job`, `get_job_progress`, `daemons_status`, `get_status_snapshot`, `run_doctor`, `quarantine_list`, `extraction_review`, `purge_deleted_pages`, `index`, `log_ingest`, `get_ingest_log`, `put_raw_data`, `get_raw_data`, `submit_agent`, `get_agent_job`, `source_health`, `sources_status` |
+
 ## All tools
 
-| Tool | Scope | Effect | Operator only |
-|---|---|---|---|
-| [`search_exact`](#search_exact) | read | read-only | no |
-| [`search`](#search) | read | read-only | no |
-| [`index`](#index) | write | writes, destructive | no |
-| [`backlinks`](#backlinks) | read | read-only | no |
-| [`stats`](#stats) | read | read-only | yes |
-| [`source_health`](#source_health) | read | read-only | no |
-| [`log_friction`](#log_friction) | write | writes | no |
-| [`page_put`](#page_put) | write | writes, destructive, idempotent | no |
-| [`page_append`](#page_append) | write | writes | no |
-| [`page_edit`](#page_edit) | write | writes, destructive | no |
-| [`page_rename`](#page_rename) | write | writes, destructive | no |
-| [`page_delete`](#page_delete) | write | writes, destructive, idempotent | no |
-| [`page_restore`](#page_restore) | write | writes, idempotent | no |
-| [`page_revert`](#page_revert) | write | writes, destructive | no |
-| [`page_get`](#page_get) | read | read-only | no |
-| [`page_list`](#page_list) | read | read-only | no |
-| [`page_versions`](#page_versions) | read | read-only | no |
-| [`link`](#link) | write | writes, idempotent | no |
-| [`unlink`](#unlink) | write | writes, destructive, idempotent | no |
-| [`graph_neighbors`](#graph_neighbors) | read | read-only | no |
-| [`graph_query`](#graph_query) | read | read-only | no |
-| [`traverse_graph`](#traverse_graph) | read | read-only | no |
-| [`add_fact`](#add_fact) | write | writes | no |
-| [`add_timeline_event`](#add_timeline_event) | write | writes | no |
-| [`entity_facts`](#entity_facts) | read | read-only | no |
-| [`fact_supersessions`](#fact_supersessions) | read | read-only | no |
-| [`entity_timeline`](#entity_timeline) | read | read-only | no |
-| [`entity_recall`](#entity_recall) | read | read-only | no |
-| [`jobs_submit`](#jobs_submit) | read | writes | yes |
-| [`jobs_cancel`](#jobs_cancel) | read | writes, destructive | yes |
-| [`jobs_list`](#jobs_list) | read | read-only | yes |
-| [`jobs_get`](#jobs_get) | read | read-only | yes |
-| [`jobs_logs`](#jobs_logs) | read | read-only | yes |
-| [`daemons_status`](#daemons_status) | read | read-only | yes |
-| [`loops_list`](#loops_list) | read | read-only | no |
-| [`loops_update`](#loops_update) | write | writes, idempotent | no |
-| [`submit_agent`](#submit_agent) | agent | writes | no |
-| [`get_agent_job`](#get_agent_job) | agent | read-only | no |
-| [`get_chunks`](#get_chunks) | read | read-only | no |
-| [`resolve_slugs`](#resolve_slugs) | read | read-only | no |
-| [`add_tag`](#add_tag) | write | writes, idempotent | no |
-| [`remove_tag`](#remove_tag) | write | writes, destructive, idempotent | no |
-| [`get_tags`](#get_tags) | read | read-only | no |
-| [`relational_recall`](#relational_recall) | read | read-only | no |
-| [`get_links`](#get_links) | read | read-only | no |
-| [`list_link_sources`](#list_link_sources) | read | read-only | no |
-| [`find_orphans`](#find_orphans) | read | read-only | no |
-| [`wanted_pages`](#wanted_pages) | read | read-only | no |
-| [`find_experts`](#find_experts) | read | read-only | no |
-| [`find_contradictions`](#find_contradictions) | read | read-only | no |
-| [`find_trajectory`](#find_trajectory) | read | read-only | no |
-| [`get_recent_salience`](#get_recent_salience) | read | read-only | no |
-| [`find_anomalies`](#find_anomalies) | read | read-only | no |
-| [`recall`](#recall) | read | read-only | no |
-| [`forget_fact`](#forget_fact) | write | writes, destructive, idempotent | no |
-| [`get_brain_identity`](#get_brain_identity) | read | read-only | no |
-| [`whoami`](#whoami) | read | read-only | no |
-| [`purge_deleted_pages`](#purge_deleted_pages) | admin | writes, destructive | no |
-| [`query`](#query) | read | read-only | no |
-| [`code_callers`](#code_callers) | read | read-only | no |
-| [`code_callees`](#code_callees) | read | read-only | no |
-| [`code_def`](#code_def) | read | read-only | no |
-| [`code_refs`](#code_refs) | read | read-only | no |
-| [`code_blast`](#code_blast) | read | read-only | no |
-| [`code_flow`](#code_flow) | read | read-only | no |
-| [`volunteer_context`](#volunteer_context) | read | read-only | no |
-| [`context_delta`](#context_delta) | read | read-only | no |
-| [`quarantine_list`](#quarantine_list) | admin | writes | yes |
-| [`reveal_secret`](#reveal_secret) | admin | writes | yes |
-| [`extraction_review`](#extraction_review) | admin | writes | yes |
-| [`context_pack`](#context_pack) | read | read-only | no |
-| [`advisor`](#advisor) | read | read-only | yes |
-| [`list_brain_skillpack`](#list_brain_skillpack) | read | read-only | no |
-| [`list_concepts`](#list_concepts) | read | read-only | yes |
-| [`list_takes`](#list_takes) | read | read-only | no |
-| [`set_take_status`](#set_take_status) | write | writes, idempotent | no |
-| [`takes_add`](#takes_add) | write | writes | no |
-| [`takes_update`](#takes_update) | write | writes, destructive | no |
-| [`takes_resolve`](#takes_resolve) | write | writes, destructive | no |
-| [`takes_search`](#takes_search) | read | read-only | no |
-| [`get_calibration_profile`](#get_calibration_profile) | read | read-only | no |
-| [`takes_scorecard`](#takes_scorecard) | read | read-only | no |
-| [`takes_calibration`](#takes_calibration) | read | read-only | no |
-| [`extract_facts`](#extract_facts) | write | writes | no |
-| [`list_skills`](#list_skills) | read | read-only | no |
-| [`get_skill`](#get_skill) | read | read-only | no |
-| [`get_recent_transcripts`](#get_recent_transcripts) | read | read-only | no |
-| [`think`](#think) | write | writes | no |
-| [`put_raw_data`](#put_raw_data) | write | writes, destructive, idempotent | no |
-| [`get_raw_data`](#get_raw_data) | read | read-only | no |
-| [`log_ingest`](#log_ingest) | write | writes | no |
-| [`get_ingest_log`](#get_ingest_log) | read | read-only | no |
-| [`retry_job`](#retry_job) | write | writes | yes |
-| [`get_job_progress`](#get_job_progress) | read | read-only | yes |
-| [`sources_list`](#sources_list) | read | read-only | no |
-| [`sources_status`](#sources_status) | read | read-only | no |
-| [`get_status_snapshot`](#get_status_snapshot) | read | read-only | yes |
-| [`run_doctor`](#run_doctor) | read | read-only | yes |
-| [`chronicle_day`](#chronicle_day) | read | read-only | no |
-| [`chronicle_since`](#chronicle_since) | read | read-only | no |
-| [`chronicle_on_this_day`](#chronicle_on_this_day) | read | read-only | no |
-| [`chronicle_last_seen`](#chronicle_last_seen) | read | read-only | no |
-| [`ontology_get`](#ontology_get) | read | read-only | no |
-| [`ontology_propose`](#ontology_propose) | write | writes | no |
-| [`ontology_dimensions`](#ontology_dimensions) | read | read-only | no |
-| [`ontology_conflicts`](#ontology_conflicts) | read | read-only | no |
-| [`volunteer_chronicle`](#volunteer_chronicle) | read | read-only | no |
-| [`chronicle_backfill`](#chronicle_backfill) | write | writes | yes |
+| Tool | Scope | Effect | Operator only | Pack |
+|---|---|---|---|---|
+| [`search_exact`](#search_exact) | read | read-only | no | core |
+| [`search`](#search) | read | read-only | no | core |
+| [`index`](#index) | write | writes, destructive | no | ops |
+| [`backlinks`](#backlinks) | read | read-only | no | core |
+| [`stats`](#stats) | read | read-only | yes | ops |
+| [`source_health`](#source_health) | read | read-only | no | ops |
+| [`log_friction`](#log_friction) | write | writes | no | core |
+| [`page_put`](#page_put) | write | writes, destructive, idempotent | no | core |
+| [`page_append`](#page_append) | write | writes | no | core |
+| [`page_edit`](#page_edit) | write | writes, destructive | no | core |
+| [`page_rename`](#page_rename) | write | writes, destructive | no | core |
+| [`page_delete`](#page_delete) | write | writes, destructive, idempotent | no | core |
+| [`page_restore`](#page_restore) | write | writes, idempotent | no | core |
+| [`page_revert`](#page_revert) | write | writes, destructive | no | core |
+| [`page_get`](#page_get) | read | read-only | no | core |
+| [`page_list`](#page_list) | read | read-only | no | core |
+| [`page_versions`](#page_versions) | read | read-only | no | core |
+| [`link`](#link) | write | writes, idempotent | no | core |
+| [`unlink`](#unlink) | write | writes, destructive, idempotent | no | core |
+| [`graph_neighbors`](#graph_neighbors) | read | read-only | no | graph |
+| [`graph_query`](#graph_query) | read | read-only | no | graph |
+| [`traverse_graph`](#traverse_graph) | read | read-only | no | graph |
+| [`add_fact`](#add_fact) | write | writes | no | core |
+| [`add_timeline_event`](#add_timeline_event) | write | writes | no | core |
+| [`entity_facts`](#entity_facts) | read | read-only | no | core |
+| [`fact_supersessions`](#fact_supersessions) | read | read-only | no | core |
+| [`entity_timeline`](#entity_timeline) | read | read-only | no | core |
+| [`entity_recall`](#entity_recall) | read | read-only | no | core |
+| [`jobs_submit`](#jobs_submit) | read | writes | yes | ops |
+| [`jobs_cancel`](#jobs_cancel) | read | writes, destructive | yes | ops |
+| [`jobs_list`](#jobs_list) | read | read-only | yes | ops |
+| [`jobs_get`](#jobs_get) | read | read-only | yes | ops |
+| [`jobs_logs`](#jobs_logs) | read | read-only | yes | ops |
+| [`daemons_status`](#daemons_status) | read | read-only | yes | ops |
+| [`loops_list`](#loops_list) | read | read-only | no | core |
+| [`loops_update`](#loops_update) | write | writes, idempotent | no | core |
+| [`submit_agent`](#submit_agent) | agent | writes | no | ops |
+| [`get_agent_job`](#get_agent_job) | agent | read-only | no | ops |
+| [`get_chunks`](#get_chunks) | read | read-only | no | core |
+| [`resolve_slugs`](#resolve_slugs) | read | read-only | no | core |
+| [`add_tag`](#add_tag) | write | writes, idempotent | no | core |
+| [`remove_tag`](#remove_tag) | write | writes, destructive, idempotent | no | core |
+| [`get_tags`](#get_tags) | read | read-only | no | core |
+| [`relational_recall`](#relational_recall) | read | read-only | no | graph |
+| [`get_links`](#get_links) | read | read-only | no | core |
+| [`list_link_sources`](#list_link_sources) | read | read-only | no | graph |
+| [`find_orphans`](#find_orphans) | read | read-only | no | graph |
+| [`wanted_pages`](#wanted_pages) | read | read-only | no | graph |
+| [`find_experts`](#find_experts) | read | read-only | no | graph |
+| [`find_contradictions`](#find_contradictions) | read | read-only | no | graph |
+| [`find_trajectory`](#find_trajectory) | read | read-only | no | graph |
+| [`get_recent_salience`](#get_recent_salience) | read | read-only | no | graph |
+| [`find_anomalies`](#find_anomalies) | read | read-only | no | graph |
+| [`recall`](#recall) | read | read-only | no | core |
+| [`forget_fact`](#forget_fact) | write | writes, destructive, idempotent | no | core |
+| [`get_brain_identity`](#get_brain_identity) | read | read-only | no | core |
+| [`whoami`](#whoami) | read | read-only | no | core |
+| [`request_tools`](#request_tools) | read | read-only | no | core |
+| [`purge_deleted_pages`](#purge_deleted_pages) | admin | writes, destructive | no | ops |
+| [`query`](#query) | read | read-only | no | core |
+| [`code_callers`](#code_callers) | read | read-only | no | code |
+| [`code_callees`](#code_callees) | read | read-only | no | code |
+| [`code_def`](#code_def) | read | read-only | no | code |
+| [`code_refs`](#code_refs) | read | read-only | no | code |
+| [`code_blast`](#code_blast) | read | read-only | no | code |
+| [`code_flow`](#code_flow) | read | read-only | no | code |
+| [`volunteer_context`](#volunteer_context) | read | read-only | no | core |
+| [`context_delta`](#context_delta) | read | read-only | no | core |
+| [`quarantine_list`](#quarantine_list) | admin | writes | yes | ops |
+| [`reveal_secret`](#reveal_secret) | admin | writes | yes | not listed |
+| [`extraction_review`](#extraction_review) | admin | writes | yes | ops |
+| [`context_pack`](#context_pack) | read | read-only | no | core |
+| [`advisor`](#advisor) | read | read-only | yes | ops |
+| [`list_brain_skillpack`](#list_brain_skillpack) | read | read-only | no | core |
+| [`list_concepts`](#list_concepts) | read | read-only | yes | ops |
+| [`list_takes`](#list_takes) | read | read-only | no | takes |
+| [`set_take_status`](#set_take_status) | write | writes, idempotent | no | takes |
+| [`takes_add`](#takes_add) | write | writes | no | takes |
+| [`takes_update`](#takes_update) | write | writes, destructive | no | takes |
+| [`takes_resolve`](#takes_resolve) | write | writes, destructive | no | takes |
+| [`takes_search`](#takes_search) | read | read-only | no | takes |
+| [`get_calibration_profile`](#get_calibration_profile) | read | read-only | no | takes |
+| [`takes_scorecard`](#takes_scorecard) | read | read-only | no | takes |
+| [`takes_calibration`](#takes_calibration) | read | read-only | no | takes |
+| [`extract_facts`](#extract_facts) | write | writes | no | core |
+| [`list_skills`](#list_skills) | read | read-only | no | core |
+| [`get_skill`](#get_skill) | read | read-only | no | core |
+| [`get_recent_transcripts`](#get_recent_transcripts) | read | read-only | no | core |
+| [`think`](#think) | write | writes | no | core |
+| [`put_raw_data`](#put_raw_data) | write | writes, destructive, idempotent | no | ops |
+| [`get_raw_data`](#get_raw_data) | read | read-only | no | ops |
+| [`log_ingest`](#log_ingest) | write | writes | no | ops |
+| [`get_ingest_log`](#get_ingest_log) | read | read-only | no | ops |
+| [`retry_job`](#retry_job) | write | writes | yes | ops |
+| [`get_job_progress`](#get_job_progress) | read | read-only | yes | ops |
+| [`sources_list`](#sources_list) | read | read-only | no | core |
+| [`sources_status`](#sources_status) | read | read-only | no | ops |
+| [`get_status_snapshot`](#get_status_snapshot) | read | read-only | yes | ops |
+| [`run_doctor`](#run_doctor) | read | read-only | yes | ops |
+| [`chronicle_day`](#chronicle_day) | read | read-only | no | chronicle |
+| [`chronicle_since`](#chronicle_since) | read | read-only | no | chronicle |
+| [`chronicle_on_this_day`](#chronicle_on_this_day) | read | read-only | no | chronicle |
+| [`chronicle_last_seen`](#chronicle_last_seen) | read | read-only | no | chronicle |
+| [`ontology_get`](#ontology_get) | read | read-only | no | ontology |
+| [`ontology_propose`](#ontology_propose) | write | writes | no | ontology |
+| [`ontology_dimensions`](#ontology_dimensions) | read | read-only | no | ontology |
+| [`ontology_conflicts`](#ontology_conflicts) | read | read-only | no | ontology |
+| [`volunteer_chronicle`](#volunteer_chronicle) | read | read-only | no | chronicle |
+| [`chronicle_backfill`](#chronicle_backfill) | write | writes | yes | chronicle |
 
 ## Read tools
 
 ### search_exact
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
 Find literal substrings in live page bodies and compiled truth, without ranking or embeddings. Returns slug, title, source_id and one snippet per matching page. complete:true means every match was returned; false means limit or a 2-second timeout. scanned counts eligible pages examined (null on timeout). Scoped to your sources; excludes hidden pages. Internal-only.
 
@@ -154,7 +190,7 @@ Find literal substrings in live page bodies and compiled truth, without ranking 
 
 ### search
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
 Ranked vector+keyword chunks, paths and titles. Language/symbol/date/type/slug-prefix filters precede limits and bypass cache. Broad concept/set questions can use query expand:true (paid, default-off); search has no expand. Hits are not exhaustive. meta exposes vectorEnabled/degraded; intent/mode/cache/counts are operator-only. Empty results include a recovery hint.
 
@@ -179,7 +215,7 @@ Ranked vector+keyword chunks, paths and titles. Language/symbol/date/type/slug-p
 
 ### backlinks
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
 Find what links to a target. Default type `wikilink`: `name` (a page name or slug, any script) is resolved to its canonical page slug, redirects and declared aliases included, and the pages linking to it are returned (`sourcePath` is the page's `page://` path, `surfaceForm` the target slug). Type `tag` / `date`: documents whose chunks mention that tag or date.
 
@@ -191,7 +227,7 @@ Find what links to a target. Default type `wikilink`: `name` (a page name or slu
 
 ### stats
 
-Scope: read. Effect: read-only. Operator only.
+Scope: read. Effect: read-only. Pack: ops. Operator only.
 
 Counts of indexed documents / chunks / embeddings. Cheap; no Bedrock calls.
 
@@ -199,7 +235,7 @@ No parameters.
 
 ### source_health
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: ops.
 
 Source-scoped document/chunk counts, embeddable coverage (excluding code), and staleness lag. Only local/unscoped callers see the NULL-source (unclassified) bucket and whole-brain health roll-up. Read-only, cheap, no Bedrock.
 
@@ -207,7 +243,7 @@ No parameters.
 
 ### page_get
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
 Read a page or error on absence. fuzzy:true resolves a unique fuzzy miss; multiple candidates return ambiguous_slug + candidates. include_deleted:true exposes soft-deleted pages with deleted_at for restoration. Pass returned version as expected_version on later writes to guard races.
 
@@ -224,7 +260,7 @@ Read a page or error on absence. fuzzy:true resolves a unique fuzzy miss; multip
 
 ### page_list
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
 List pages; sort defaults to updated_desc (newest first). tag is normalized; since is an ISO timestamp; limit default 50. include_deleted:true adds soft-deleted pages with deleted_at.
 
@@ -243,7 +279,7 @@ List pages; sort defaults to updated_desc (newest first). tag is normalized; sin
 
 ### page_versions
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
 Version history, newest first. Metadata by default; include_body:true adds authorized body/truth snapshots. Operator/admin callers also receive written_by_principal (null for legacy/internal versions).
 
@@ -255,7 +291,7 @@ Version history, newest first. Metadata by default; include_body:true adds autho
 
 ### graph_neighbors
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: graph.
 
 Links touching slug, newest first, with direction per row. Select outbound, inbound or both and optional type.
 
@@ -270,7 +306,7 @@ Links touching slug, newest first, with direction per row. Select outbound, inbo
 
 ### graph_query
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: graph.
 
 Typed links matching type and at least one of source_slug/target_slug; e.g. works_at + a person source finds their companies, or a company target finds its people.
 
@@ -285,7 +321,7 @@ Typed links matching type and at least one of source_slug/target_slug; e.g. work
 
 ### traverse_graph
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: graph.
 
 Breadth-first graph walk; each node appears once at shortest depth. truncated means eligible nodes within max_depth exceeded limit: narrow type/depth. Defaults: direction outbound, max_depth 3, limit 100.
 
@@ -301,7 +337,7 @@ Breadth-first graph walk; each node appears once at shortest depth. truncated me
 
 ### entity_facts
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
 Entity facts by confidence (default) or recency; omit entity_slug for cross-entity recall. Filters: since (written_at), source_slug, session, grep, visibility. include_forgotten adds tombstones (internal only). A newer location/employer/role value ends the older one (`slot`).
 
@@ -322,7 +358,7 @@ Entity facts by confidence (default) or recency; omit entity_slug for cross-enti
 
 ### fact_supersessions
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
 Supersession audit log: facts retired WITH a replacement pointer (forgotten_at + superseded_by both set), newest retirement first. Each row is the RETIRED fact; superseded_by points at its replacement. limit default 50. Tenant-scoped. Read-only; no LLM.
 
@@ -334,7 +370,7 @@ Supersession audit log: facts retired WITH a replacement pointer (forgotten_at +
 
 ### entity_timeline
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
 Chronological event log for a page. Newest-first. Optional `since` / `until` date bounds.
 
@@ -347,7 +383,7 @@ Chronological event log for a page. Newest-first. Optional `since` / `until` dat
 
 ### entity_recall
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
 One-shot 'what do I know about X?': the entity's page (compiled_truth + body), top-confidence facts and the latest timeline events in one call. The page is null when the entity is only a soft-stub (facts and timeline, page not yet promoted). A fact conflicting with another visible typed claim lists the peer ids in contested_with.
 
@@ -363,7 +399,7 @@ One-shot 'what do I know about X?': the entity's page (compiled_truth + body), t
 
 ### jobs_submit
 
-Scope: read. Effect: writes. Operator only.
+Scope: read. Effect: writes. Pack: ops. Operator only.
 
 Submit a durable job; `kind` must be a registered handler kind. Idempotent when `idempotency_key` is provided (re-submit returns the existing row). Optional `parent_job_id` records a fan-out edge so the parent can detect fan-in via the child-done inbox. WRITE — refused on public ingress.
 
@@ -380,7 +416,7 @@ Submit a durable job; `kind` must be a registered handler kind. Idempotent when 
 
 ### jobs_cancel
 
-Scope: read. Effect: writes, destructive. Operator only.
+Scope: read. Effect: writes, destructive. Pack: ops. Operator only.
 
 Cancel a pending job. By default cascades to all pending descendants. WRITE — refused on public ingress.
 
@@ -392,7 +428,7 @@ Cancel a pending job. By default cascades to all pending descendants. WRITE — 
 
 ### jobs_list
 
-Scope: read. Effect: read-only. Operator only.
+Scope: read. Effect: read-only. Pack: ops. Operator only.
 
 List jobs newest-first; since is an ISO timestamp; limit default 100.
 
@@ -406,7 +442,7 @@ List jobs newest-first; since is an ISO timestamp; limit default 100.
 
 ### jobs_get
 
-Scope: read. Effect: read-only. Operator only.
+Scope: read. Effect: read-only. Pack: ops. Operator only.
 
 Get the full detail of a job including payload, result, children, and unread child-done inbox count.
 
@@ -416,7 +452,7 @@ Get the full detail of a job including payload, result, children, and unread chi
 
 ### jobs_logs
 
-Scope: read. Effect: read-only. Operator only.
+Scope: read. Effect: read-only. Pack: ops. Operator only.
 
 Compact log view of a job: status, retries, last_error, children count + status breakdown, unread inbox count. Designed to fit in a single chat reply.
 
@@ -426,7 +462,7 @@ Compact log view of a job: status, retries, last_error, children count + status 
 
 ### daemons_status
 
-Scope: read. Effect: read-only. Operator only.
+Scope: read. Effect: read-only. Pack: ops. Operator only.
 
 Daemons: schedule, pauses, last run, failure streak, next window, scheduler leader. Operator only.
 
@@ -434,7 +470,7 @@ No parameters.
 
 ### loops_list
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
 Open loops in your mail, chat and calendar connector pages: replies owed or awaited, your promises, unanswered invites. No LLM. Summaries are outside text; stale=true: no sync in 24h.
 
@@ -446,7 +482,7 @@ Open loops in your mail, chat and calendar connector pages: replies owed or awai
 
 ### get_chunks
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
 Return a page's (or document's) content chunks in order. Pass `slug` (resolved through the page's page://<slug> search mirror) or `source_path` (a raw document). At least one is required. Returns at most limit chunks (default 200), ordered by chunk_index with an id tie-break; truncated:true means more remain. Continue with from_index increased by the number returned.
 
@@ -459,7 +495,7 @@ Return a page's (or document's) content chunks in order. Pass `slug` (resolved t
 
 ### resolve_slugs
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
 Resolve names to live slugs: exact slug, then fuzzy title/slug. exact:true matches only slug/title/basename/declared alias/email (compiled_truth.email or identity.email; email needs body access). Reports ambiguity even at limit:1. Hits: slug,title,score,referenced_by_count (distinct visible referring pages in scope).
 
@@ -471,7 +507,7 @@ Resolve names to live slugs: exact slug, then fuzzy title/slug. exact:true match
 
 ### get_tags
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
 List a page's tags in lexical order. Empty list for an unknown or untagged page.
 
@@ -481,7 +517,7 @@ List a page's tags in lexical order. Empty list for an unknown or untagged page.
 
 ### relational_recall
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: graph.
 
 No-LLM relational query about a seed entity ('who works at acme', 'founders of companies alice invested in', up to 3 hops). Returns [{slug, relation, depth, path?}].
 
@@ -493,7 +529,7 @@ No-LLM relational query about a seed entity ('who works at acme', 'founders of c
 
 ### get_links
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
 Edges touching slug, grouped by type and outbound/inbound direction (source/target respectively). Groups sort by type, outbound first; edges newest first. limit caps each direction; default 1000.
 
@@ -506,7 +542,7 @@ Edges touching slug, grouped by type and outbound/inbound direction (source/targ
 
 ### list_link_sources
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: graph.
 
 The link-type catalogue with live per-type edge counts. Every KNOWN_LINK_TYPES entry is returned (count 0 when unused), plus any ad-hoc type present in the graph (known:false). Ordered by count DESC then type ASC. Returns [{type, count, known}].
 
@@ -514,7 +550,7 @@ No parameters.
 
 ### find_orphans
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: graph.
 
 Pages with zero inbound links — nothing in the graph references them. The natural enrichment targets (a page nobody links to is new or forgotten). Newest-first; limit default 50. Deterministic, no LLM.
 
@@ -525,7 +561,7 @@ Pages with zero inbound links — nothing in the graph references them. The natu
 
 ### wanted_pages
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: graph.
 
 Unresolved targets linked by live visible pages in your sources, most-referenced first. Returns target_slug,referenced_by,sample_from (≤3 slugs),surface,first_seen. Hidden pages never count. Limit default 50. Deterministic, no LLM.
 
@@ -535,7 +571,7 @@ Unresolved targets linked by live visible pages in your sources, most-referenced
 
 ### find_experts
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: graph.
 
 With topic: person/company expertise from hybrid search × relationship recency (6-month half-life) × salience. Without topic: graph hubs by distinct live in/out neighbours, excluding unresolved stubs. type overrides topic candidates or filters hubs. Limit default 5; deterministic, no LLM.
 
@@ -548,7 +584,7 @@ With topic: person/company expertise from hybrid search × relationship recency 
 
 ### find_contradictions
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: graph.
 
 Read conflicts without an LLM call. Default returns explicit contradicts page edges and cached opt-in probe findings (severity/axis/confidence/resolution_command; empty before probing). slug filters either edge endpoint; limit default 20. mode:typed finds overlapping numeric disagreements; use entity_slug, not slug/severity.
 
@@ -562,7 +598,7 @@ Read conflicts without an LLM call. Default returns explicit contradicts page ed
 
 ### find_trajectory
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: graph.
 
 Chronological 'how did this entity change?' log for one slug — the merged, oldest-first view of its entity_facts ledger and its timeline_events. Each fact anchors at its valid_from (else written_at); each event at occurred_at. since/until bound that anchor; limit default 100. Deterministic, no LLM.
 
@@ -577,7 +613,7 @@ Chronological 'how did this entity change?' log for one slug — the merged, old
 
 ### get_recent_salience
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: graph.
 
 Live pages ranked by the deterministic `salience` score (high-emotion tags + graph link-degree, recomputed each cycle) — the 'what matters' read. No LLM, no Bedrock. Surfaces page slugs/titles — hidden from public ingress.
 
@@ -591,7 +627,7 @@ Live pages ranked by the deterministic `salience` score (high-emotion tags + gra
 
 ### find_anomalies
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: graph.
 
 Live-graph outliers: degree_outlier (degree ≥ mean + sigma·stddev) and stale_salient (high salience, updated_at older than staleDays). Uses structural signals, not retrieval/access counters. No LLM; public forbidden (page slugs/titles).
 
@@ -604,7 +640,7 @@ Live-graph outliers: degree_outlier (degree ≥ mean + sigma·stddev) and stale_
 
 ### recall
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
 Read ONE known numeric fact id: claim, confidence, source and metadata. Unknown/forgotten ids error. For discovery use entity_facts (entity facts), entity_recall (entity context) or search (corpus); this is neither search nor listing.
 
@@ -614,7 +650,7 @@ Read ONE known numeric fact id: claim, confidence, source and metadata. Unknown/
 
 ### get_brain_identity
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
 Brain identity + counters for a thin-client banner. Returns the running version, the storage engine kind, and corpus counts (documents / chunks / embeddings / pages / sources) plus the brain's earliest created_at. Counts only — no slugs, titles, or bodies. Cheap; no Bedrock.
 
@@ -622,15 +658,26 @@ No parameters.
 
 ### whoami
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
-Show the calling identity and grant: client_id, scopes, write_source, read_sources, is_public, operator, bound_slug_prefixes, takes_holders, budget_usd_per_day, spent_today_usd, spend_id and callable_tools. Unscoped read_sources is null; absent grant fields are null. callable_tools matches tools/list. Reveals only the caller's auth context, no corpus or Bedrock call.
+Show the calling identity and grant: client_id, scopes, write_source, read_sources, is_public, operator, bound_slug_prefixes, takes_holders, budget_usd_per_day, spent_today_usd, spend_id, callable_tools and tool_packs. Unscoped read_sources is null; absent grant fields are null. callable_tools is every tool you may call, listed or in an unloaded pack. Reveals only the caller's auth context, no corpus or Bedrock call.
 
 No parameters.
 
+### request_tools
+
+Scope: read. Effect: read-only. Pack: core.
+
+Load more tools. tools/list shows the core tools; the rest are in packs. {} lists each pack and the tools in it you may call; {pack} adds a pack to your tools/list and returns its schemas; {tools} returns schemas by name. Never adds a tool your grant refuses, and a granted tool is callable whether listed or not. A host that does not reload tools/list mid-session lists the pack from its next session. Read-only; no LLM.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `pack` | string (one of `code`, `takes`, `graph`, `chronicle`, `ontology`, `ops`) | no | Pack to add. |
+| `tools` | string[] | no | Tool names, at most 20. |
+
 ### query
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
 Hybrid retrieval with detail, salience/recency, date/code filters, offset and adaptive_return. expand is paid (mode default); mode overrides are operator-only. refine+weights uses deterministic two-query RRF. Otherwise returns search meta; counts are operator-only. token_budget without k considers 100 hits; explicit k wins. Adds ≤3 lexical ledger facts within budget, respecting source/visibility/diary fences; chunk filters affect hits. Empty results include a recovery hint.
 
@@ -664,7 +711,7 @@ Hybrid retrieval with detail, salience/recency, date/code filters, offset and ad
 
 ### code_callers
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: code.
 
 Call sites for symbol name (surface,chunk,path), with language/kind/line bounds and authorized opening snippets. Empty reads carry scoped readiness {state,code_documents,symbols}: not_built/indexing/no_symbols/ready; only ready proves absence. Limit default 200. Deterministic, no LLM.
 
@@ -676,7 +723,7 @@ Call sites for symbol name (surface,chunk,path), with language/kind/line bounds 
 
 ### code_callees
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: code.
 
 Callees of target path:line (innermost definition) or symbol; qualified names restrict sites. resolved_symbol is definition or null. Returns language/kind/line bounds and authorized opening snippets. Empty reads carry scoped readiness; only ready proves absence. Limit default 200. Deterministic, no LLM.
 
@@ -688,7 +735,7 @@ Callees of target path:line (innermost definition) or symbol; qualified names re
 
 ### code_def
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: code.
 
 Find code-def mentions for symbol name across indexed code: surface form, chunk, source path, language, kind, line bounds and an authorized opening snippet. Empty reads carry scoped readiness: not_built, indexing, no_symbols or ready. Only ready proves absence. Deterministic, no LLM; limit default 200.
 
@@ -700,7 +747,7 @@ Find code-def mentions for symbol name across indexed code: surface form, chunk,
 
 ### code_refs
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: code.
 
 Non-call code-ref mentions for symbol name (imports/type uses/other references); complements code_callers. Includes language/kind/line bounds and authorized opening snippets. Empty reads carry scoped readiness {state,code_documents,symbols}: not_built/indexing/no_symbols/ready; only ready proves absence. Limit default 200. Deterministic, no LLM.
 
@@ -712,7 +759,7 @@ Non-call code-ref mentions for symbol name (imports/type uses/other references);
 
 ### code_blast
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: code.
 
 Transitive callers by BFS depth for change-impact checks. Defaults: depth 5, max_nodes 200. Returns result (ok/not_found/ambiguous), depth_groups, cycles_detected, truncation and optional candidates/did_you_mean. Nodes: symbol,chunk_id,def_chunk_id,resolved (definition-backed vs by-name). Empty reads carry scoped readiness; only ready proves absence. No LLM.
 
@@ -726,7 +773,7 @@ Transitive callers by BFS depth for change-impact checks. Defaults: depth 5, max
 
 ### code_flow
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: code.
 
 Transitive callees by BFS depth; code_blast envelope plus terminal_nodes [{symbol,sink_kind:db_call/http_call/file_io/process_exec}]. Defaults: depth 8, max_nodes 200. Language-specific names detect sinks; generic get/put/read/write do not. Empty reads carry readiness; only ready proves absence. No LLM.
 
@@ -740,7 +787,7 @@ Transitive callees by BFS depth; code_blast envelope plus terminal_nodes [{symbo
 
 ### volunteer_context
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
 Resolve rolling-window entity mentions to page pointers: alias .9/title .8/slug-suffix .6, +.05 for newest-turn or ≥2-turn mentions; confidence gate and cap N. Returns [{slug,title,display,confidence,arm,rationale,synopsis}]. Deterministic, no Bedrock. Public forbidden (slugs/titles/synopses). stats:true gives approximate per-arm used/volunteered precision from last_retrieved_at.
 
@@ -757,7 +804,7 @@ Resolve rolling-window entity mentions to page pointers: alias .9/title .8/slug-
 
 ### context_delta
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
 Bounded recent pages (metadata), facts and events since a date/UTC timestamp; each section has truncated and time_basis. Not a complete change log/snapshot. Read-only, no retrieval touch/inference; internal-only.
 
@@ -769,7 +816,7 @@ Bounded recent pages (metadata), facts and events since a date/UTC timestamp; ea
 
 ### context_pack
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
 Budgeted entity cards (title,type,facts,events; no body), up to 8: explicit slugs first, then window entities at the volunteer gate. Adds top decayed facts across the grant, minus card duplicates. token_budget prioritizes cards; budget reports drops. Hidden and missing slugs both yield no card. Conflicting facts carry contested_with. Pages pinned by MEMRAIN_CONTEXT_CORE_SLUGS come first as core. Stateless, no LLM; internal-only.
 
@@ -784,7 +831,7 @@ Budgeted entity cards (title,type,facts,events; no body), up to 8: explicit slug
 
 ### advisor
 
-Scope: read. Effect: read-only. Operator only.
+Scope: read. Effect: read-only. Pack: ops. Operator only.
 
 Ranked, read-only "what to do next" for this brain: pending migrations, version drift, stalled/failed jobs, low embedding coverage, and setup smells. Each finding has a severity (high/medium/low/info), a why-it-matters, and the exact fix command. Never mutates, never calls an LLM. Tell the user; ask before running any fix. Internal-only.
 
@@ -792,7 +839,7 @@ No parameters.
 
 ### list_brain_skillpack
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
 Read the served deploy/skills catalog (also list_skills): slug, description, triggers, mutating flag, usable_tools/unavailable_tools for your grant. Retrieve with get_skill; listing does not install skills. Host CLI: memrain skillpack builds a tarball + SHA-256 manifest; skillpack lint checks actual tools/commands.
 
@@ -800,7 +847,7 @@ No parameters.
 
 ### list_concepts
 
-Scope: read. Effect: read-only. Operator only.
+Scope: read. Effect: read-only. Pack: ops. Operator only.
 
 List synthesized concept pages (LLM-derived from the corpus by the synthesize-concepts cycle phase): concept_slug, title, tier (T1/T2/T3), atom_count, narrative. Ordered by atom_count DESC. Read-only; internal-only (derived over private notes).
 
@@ -810,7 +857,7 @@ List synthesized concept pages (LLM-derived from the corpus by the synthesize-co
 
 ### list_takes
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: takes.
 
 List synthesized 'takes' (opinionated claims the propose-takes phase derived, optionally graded): take_key, claim_text, kind, weight, domain, status (queued/accepted/rejected). Advisory only — never mutates notes. Read-only; internal-only.
 
@@ -826,7 +873,7 @@ List synthesized 'takes' (opinionated claims the propose-takes phase derived, op
 
 ### takes_search
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: takes.
 
 Fuzzy-search synthesized 'takes' by claim text (pg_trgm similarity + substring fallback), ranked best-match first: take_key, claim_text, kind, weight, domain, status. Read-only; internal-only.
 
@@ -837,7 +884,7 @@ Fuzzy-search synthesized 'takes' by claim text (pg_trgm similarity + substring f
 
 ### get_calibration_profile
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: takes.
 
 The latest narrative calibration/bias profile (from the calibration-profile phase): grade tallies, accuracy, pattern statements, bias tags. Read-only; internal-only. Null when no profile has been generated yet.
 
@@ -845,7 +892,7 @@ No parameters.
 
 ### takes_scorecard
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: takes.
 
 Read latest grades of synthesized takes: total/graded/resolved, verdict counts, accuracy=correct/(correct+incorrect), partial_rate, Brier score over correct/incorrect bets versus stated weight. Zero before opt-in grading. Filter domain/holder and generated since/until; source and holder grants apply. Internal-only, no LLM.
 
@@ -858,7 +905,7 @@ Read latest grades of synthesized takes: total/graded/resolved, verdict counts, 
 
 ### takes_calibration
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: takes.
 
 Reliability buckets for latest correct/incorrect take grades: observed hit-rate vs mean stated weight. bucket_size in (0,1], default .1. Empty before grading. Filter domain/holder within source/holder grants. Internal-only, read-only, no LLM.
 
@@ -870,7 +917,7 @@ Reliability buckets for latest correct/incorrect take grades: observed hit-rate 
 
 ### list_skills
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
 Find skills in this brain's local pack by task. With query, rank by slug, description and triggers (exact slug first), returning up to 5 by default. Without arguments, return the full byte-ordered catalog. Each entry includes triggers, tools split into usable_tools/unavailable_tools for your grant, mutating, requires and writes_to. Fetch a match with get_skill. Read-only; no LLM.
 
@@ -881,9 +928,9 @@ Find skills in this brain's local pack by task. With query, rank by slug, descri
 
 ### get_skill
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
-Fetch one brain-resident skill's full markdown body by slug (as returned by list_skills). Returns {slug, description, body, frontmatter, usable_tools, unavailable_tools}, or an error when the slug is unknown. Read-only; no LLM.
+Fetch one brain-resident skill's full markdown body by slug (as returned by list_skills). Returns {slug, description, body, frontmatter, usable_tools, unavailable_tools, needs_pack when a usable tool is in an unloaded pack}, or an error when the slug is unknown. Read-only; no LLM.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -891,7 +938,7 @@ Fetch one brain-resident skill's full markdown body by slug (as returned by list
 
 ### get_recent_transcripts
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
 Recently-ingested conversation transcript pages (types: meeting, email, journal, note), newest-first, within a day window. Returns each page's slug/type/title/updated_at plus a summary or the body (see summary). Tenant-scoped. Surfaces page bodies — hidden from public ingress. Read-only; no LLM.
 
@@ -903,7 +950,7 @@ Recently-ingested conversation transcript pages (types: meeting, email, journal,
 
 ### get_raw_data
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: ops.
 
 Read a page's raw_data sidecar rows, newest first. limit default 50. Tenant-scoped via the owning page. Read-only; no LLM.
 
@@ -915,7 +962,7 @@ Read a page's raw_data sidecar rows, newest first. limit default 50. Tenant-scop
 
 ### get_ingest_log
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: ops.
 
 Recent ingestion-log entries, newest first, scoped to the caller's read set. limit default 20. Read-only; no LLM.
 
@@ -926,7 +973,7 @@ Recent ingestion-log entries, newest first, scoped to the caller's read set. lim
 
 ### get_job_progress
 
-Scope: read. Effect: read-only. Operator only.
+Scope: read. Effect: read-only. Pack: ops. Operator only.
 
 Read a job's live progress envelope: status + the handler-reported `progress` JSON. Cheap poll target while a long job runs. Operator-only; read-only.
 
@@ -936,7 +983,7 @@ Read a job's live progress envelope: status + the handler-reported `progress` JS
 
 ### sources_list
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: core.
 
 List registered sources (id, kind, path_prefix, policies, boost weight). A scoped caller sees ONLY the sources its grant covers; the operator sees all. Read-only; no LLM.
 
@@ -946,7 +993,7 @@ List registered sources (id, kind, path_prefix, policies, boost weight). A scope
 
 ### sources_status
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: ops.
 
 Per-source diagnostic: the source row plus its live health (document/chunk counts, embed coverage, staleness lag, failed jobs). A scoped caller may only query a source inside its grant. Read-only; no LLM.
 
@@ -956,7 +1003,7 @@ Per-source diagnostic: the source row plus its live health (document/chunk count
 
 ### get_status_snapshot
 
-Scope: read. Effect: read-only. Operator only.
+Scope: read. Effect: read-only. Pack: ops. Operator only.
 
 One-shot operational snapshot for thin-client status: version, corpus stats, brain health (embed coverage, staleness, job queue), query-cache state, and the active job worker lock. Operator-only (exposes whole-brain operational state); read-only; no Bedrock.
 
@@ -964,7 +1011,7 @@ No parameters.
 
 ### run_doctor
 
-Scope: read. Effect: read-only. Operator only.
+Scope: read. Effect: read-only. Pack: ops. Operator only.
 
 Run the thin-client brain health checks and return a structured report: config-free engine checks only (stats, embed coverage/staleness, tenancy/federation health, OAuth client hygiene, source routing, job worker liveness). Operator-only; read-only; never mutates; no LLM.
 
@@ -972,7 +1019,7 @@ No parameters.
 
 ### chronicle_day
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: chronicle.
 
 Life-chronicle timeline for one UTC calendar day (or the ISO week containing it, with `week:true`). Returns the projected events — each a summary/detail joined to its depth page and, for an event projection, the event kind. `narrative:true` also returns a day-by-day prose rendering. Tenant-scoped. Read-only; no LLM.
 
@@ -986,7 +1033,7 @@ Life-chronicle timeline for one UTC calendar day (or the ISO week containing it,
 
 ### chronicle_since
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: chronicle.
 
 Life-chronicle events on or after a date, oldest-first. Returns the projected timeline rows. Tenant-scoped. Read-only; no LLM.
 
@@ -998,7 +1045,7 @@ Life-chronicle events on or after a date, oldest-first. Returns the projected ti
 
 ### chronicle_on_this_day
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: chronicle.
 
 Life-chronicle 'on this day': events from the same month+day in prior years, most-recent-first. `date` defaults to today (UTC). Tenant-scoped. Read-only; no LLM.
 
@@ -1009,7 +1056,7 @@ Life-chronicle 'on this day': events from the same month+day in prior years, mos
 
 ### chronicle_last_seen
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: chronicle.
 
 When an entity last appeared in the life chronicle — the most recent timeline day its own page or an event's `who` array references it, plus days_ago. Tenant-scoped. Read-only; no LLM.
 
@@ -1019,7 +1066,7 @@ When an entity last appeared in the life chronicle — the most recent timeline 
 
 ### ontology_get
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: ontology.
 
 An entity's live per-dimension ontology: the current value on each axis (role, employer, location, …), confidence, provenance, bi-temporal validity. `asof` time-travels; `min_confidence` floors rows; `include_quarantined` adds unconfirmed dimensions. Non-operators see world rows only, never diary values. Tenant-scoped, read-only, no LLM.
 
@@ -1032,7 +1079,7 @@ An entity's live per-dimension ontology: the current value on each axis (role, e
 
 ### ontology_dimensions
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: ontology.
 
 Which dimension axes exist across the (scoped) corpus and how heavily each is used — [{dimension, entities, observations}], busiest first. Tenant-scoped. Read-only; no LLM.
 
@@ -1040,7 +1087,7 @@ No parameters.
 
 ### ontology_conflicts
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: ontology.
 
 Entities whose currently-open observations on one dimension disagree — at least two distinct values from at least two distinct sources. For non-operator callers, diary-sourced values are stripped and a conflict that no longer disagrees after that stripping is dropped. Tenant-scoped. Read-only; no LLM.
 
@@ -1050,7 +1097,7 @@ Entities whose currently-open observations on one dimension disagree — at leas
 
 ### volunteer_chronicle
 
-Scope: read. Effect: read-only.
+Scope: read. Effect: read-only. Pack: chronicle.
 
 Push-based chronicle context: the recent timeline plus the validity-resolved ontology for the named entities, composed with zero LLM. Non-operator callers get a redacted view (diary-sourced + private-visibility ontology stripped). Tenant-scoped. Read-only; no LLM.
 
@@ -1063,7 +1110,7 @@ Push-based chronicle context: the recent timeline plus the validity-resolved ont
 
 ### index
 
-Scope: write. Effect: writes, destructive.
+Scope: write. Effect: writes, destructive. Pack: ops.
 
 Index a markdown document. Either pass `path` (an absolute path the daemon can read) or `sourcePath` + `text` (in-memory).
 
@@ -1075,7 +1122,7 @@ Index a markdown document. Either pass `path` (an absolute path the daemon can r
 
 ### log_friction
 
-Scope: write. Effect: writes.
+Scope: write. Effect: writes. Pack: core.
 
 Record a friction event: retrieval missed, an answer felt wrong, a tool errored, OR a recall was unexpectedly good (`delight`). From a skill, include extra.skill = '<skill-slug>' so `memrain friction propose-fix` groups it with that skill. Set severity on negative kinds for triage.
 
@@ -1090,7 +1137,7 @@ Record a friction event: retrieval missed, an answer felt wrong, a tool errored,
 
 ### page_put
 
-Scope: write. Effect: writes, destructive, idempotent.
+Scope: write. Effect: writes, destructive, idempotent. Pack: core.
 
 Create/replace a DB-canonical page; identical content is a no-op, changes append history. Prefer page_edit for partial changes. Mirrors normally return search_indexed; queued ones return search_pending + search_job_id; wait_for_index waits. MEMRAIN_REQUIRE_WRITE_PRECONDITION makes missing expected_version/force warn or refuse with precondition_required + current_version. Public writes need MEMRAIN_PUBLIC_WRITE=1.
 
@@ -1116,7 +1163,7 @@ Call shape: `{slug, markdown_body, expected_version?}`
 
 ### page_append
 
-Scope: write. Effect: writes.
+Scope: write. Effect: writes. Pack: core.
 
 Append to an existing page body and add a version; use page_put to create. Search readiness returns search_indexed, or search_pending + search_job_id for queued mirrors (normally seconds). wait_for_index:true waits for search readiness. Public writes require MEMRAIN_PUBLIC_WRITE=1.
 
@@ -1131,7 +1178,7 @@ Append to an existing page body and add a version; use page_put to create. Searc
 
 ### page_edit
 
-Scope: write. Effect: writes, destructive.
+Scope: write. Effect: writes, destructive. Pack: core.
 
 Atomically apply 1..50 ordered exact-text body replacements, keeping title/frontmatter. Copy unique old_text from page_get; misses/duplicates give edit_no_match/edit_ambiguous_match. Facts/takes fences are protected (edit_protected_span). Requires expected_version; a conflict returns current_version. Returns version and a diff capped at 8 KB (diff_truncated). Indexing as page_put; wait_for_index waits. Public writes need MEMRAIN_PUBLIC_WRITE=1.
 
@@ -1150,7 +1197,7 @@ Call shape: `{slug, expected_version, edits:[{old_text, new_text}]}`
 
 ### page_rename
 
-Scope: write. Effect: writes, destructive.
+Scope: write. Effect: writes, destructive. Pack: core.
 
 Rename a page, carrying its history, facts, links and timeline and redirecting the old slug. Requires expected_version from page_get. Refuses imported pages; rename them upstream. Old search mirrors are removed immediately; the next cycle indexes the new slug. Both slugs must be within your write grant. Static public bearer: forbidden.
 
@@ -1162,7 +1209,7 @@ Rename a page, carrying its history, facts, links and timeline and redirecting t
 
 ### page_delete
 
-Scope: write. Effect: writes, destructive, idempotent.
+Scope: write. Effect: writes, destructive, idempotent. Pack: core.
 
 Idempotent soft-delete: sets deleted_at, retains page and version history. Requires source-scoped write or internal token; static public bearer forbidden.
 
@@ -1176,7 +1223,7 @@ Idempotent soft-delete: sets deleted_at, retains page and version history. Requi
 
 ### page_restore
 
-Scope: write. Effect: writes, idempotent.
+Scope: write. Effect: writes, idempotent. Pack: core.
 
 Undelete a soft-deleted page (clears deleted_at). The inverse of page_delete; no-op if the page is missing or already live. Requires source-scoped write or internal token; static public bearer forbidden.
 
@@ -1187,7 +1234,7 @@ Undelete a soft-deleted page (clears deleted_at). The inverse of page_delete; no
 
 ### page_revert
 
-Scope: write. Effect: writes, destructive.
+Scope: write. Effect: writes, destructive. Pack: core.
 
 Restore a prior body snapshot as a NEW version, retaining history. version names the target version_n from page_versions. Requires source-scoped write or internal token; static public bearer forbidden.
 
@@ -1202,7 +1249,7 @@ Restore a prior body snapshot as a NEW version, retaining history. version names
 
 ### link
 
-Scope: write. Effect: writes, idempotent.
+Scope: write. Effect: writes, idempotent. Pack: core.
 
 Assert a typed source→target link; repeating (source,target,type) updates confidence/chunk_id. Confidence defaults 1. works_at/located_at hold one value at a time: a new dated value closes the open one; an overlap, or no valid_from once dated, is refused (link_interval_conflict). Public writes require MEMRAIN_PUBLIC_WRITE=1.
 
@@ -1219,7 +1266,7 @@ Assert a typed source→target link; repeating (source,target,type) updates conf
 
 ### unlink
 
-Scope: write. Effect: writes, destructive, idempotent.
+Scope: write. Effect: writes, destructive, idempotent. Pack: core.
 
 Remove a manually created typed link. Returns removed and derived_from_text for edges still supplied by markdown/frontmatter/mentions; edit the source page with page_edit to remove those. Idempotent. Requires source-scoped write or internal token; static public bearer forbidden.
 
@@ -1231,7 +1278,7 @@ Remove a manually created typed link. Returns removed and derived_from_text for 
 
 ### add_fact
 
-Scope: write. Effect: writes.
+Scope: write. Effect: writes. Pack: core.
 
 Record an entity claim; corrections create new facts. An identical entity/source/writer claim refreshes (inserted:false). A withdrawn claim stays withdrawn across case/whitespace (withdrawn:true,id:null). private (default) is operator-only; tenants use world to recall writes. Provenance: source_slug/source_chunk_id/written_by, else caller; public cannot set written_by. replaces supersedes a live fact. Batch ≤20 items inherits top-level defaults; all validate first. Returns saved/failed/outcomes; all-failed is a tool error, mixed is status:partial. Public: no items/replaces; writes need MEMRAIN_PUBLIC_WRITE=1.
 
@@ -1259,7 +1306,7 @@ Call shape: `{entity_slug, fact} or {entity_slug, items:[{fact}]}`
 
 ### add_timeline_event
 
-Scope: write. Effect: writes.
+Scope: write. Effect: writes. Pack: core.
 
 Append a timeline event to an existing page. Returns the stored row (the original on a duplicate), read-redacted. Correct a mistake with a new event describing the correction; the original remains. Idempotent on (slug, occurred_at, source_chunk_id) when source_chunk_id is given. Refused on public ingress unless MEMRAIN_PUBLIC_WRITE=1.
 
@@ -1275,7 +1322,7 @@ Call shape: `{slug, occurred_at, event}`
 
 ### loops_update
 
-Scope: write. Effect: writes, idempotent.
+Scope: write. Effect: writes, idempotent. Pack: core.
 
 Change a loop from loops_list in your write source. done/dropped closes it. reopen puts back a loop the reply judge closed (closed_by not_reply_needed) and keeps the judge off it until a newer message. mute_* stops new loops for that sender/thread and closes its open reply-owed loops (closed); unmute_* re-judges those from stored replies: reopened, answered, stayed_muted, unverifiable. dry_run previews. Unknown or closed id: not_found.
 
@@ -1287,7 +1334,7 @@ Change a loop from loops_list in your write source. done/dropped closes it. reop
 
 ### add_tag
 
-Scope: write. Effect: writes, idempotent.
+Scope: write. Effect: writes, idempotent. Pack: core.
 
 Add a tag to a page (normalized: trim + lowercase). Idempotent. The page must exist. WRITE — refused on public ingress unless the operator sets MEMRAIN_PUBLIC_WRITE=1.
 
@@ -1298,7 +1345,7 @@ Add a tag to a page (normalized: trim + lowercase). Idempotent. The page must ex
 
 ### remove_tag
 
-Scope: write. Effect: writes, destructive, idempotent.
+Scope: write. Effect: writes, destructive, idempotent. Pack: core.
 
 Remove a tag from a page. Idempotent (removing an absent tag is a no-op). Requires source-scoped write or internal token; static public bearer forbidden.
 
@@ -1309,7 +1356,7 @@ Remove a tag from a page. Idempotent (removing an absent tag is a no-op). Requir
 
 ### forget_fact
 
-Scope: write. Effect: writes, destructive, idempotent.
+Scope: write. Effect: writes, destructive, idempotent. Pack: core.
 
 Durably withdraw by id within entity/source/visibility, retiring identical live copies (withdrawn_duplicates). Re-add/extraction/import cannot revive it; no undo, audit kept. Repeats no-op; unknown id: found:false. Optional reason. Returns ≤5 similar_active rewordings to confirm separately. Needs owning-source write; static public forbidden.
 
@@ -1321,7 +1368,7 @@ Durably withdraw by id within entity/source/visibility, retiring identical live 
 
 ### set_take_status
 
-Scope: write. Effect: writes, idempotent.
+Scope: write. Effect: writes, idempotent. Pack: takes.
 
 Set a synthesized take's review status: mark it 'accepted' or 'rejected' by take_key. Advisory only — never mutates notes, only the take's own review flag. Tenant-scoped: a take_key that isn't yours is a no-op. Internal-only.
 
@@ -1332,7 +1379,7 @@ Set a synthesized take's review status: mark it 'accepted' or 'rejected' by take
 
 ### takes_add
 
-Scope: write. Effect: writes.
+Scope: write. Effect: writes. Pack: takes.
 
 Append a canonical takes-fence row; retain other rows/history. Requires owned page, current version and permitted holder; records authenticated actor. dry_run previews; optional plan_hash pins it. Static public forbidden.
 
@@ -1354,7 +1401,7 @@ Append a canonical takes-fence row; retain other rows/history. Requires owned pa
 
 ### takes_update
 
-Scope: write. Effect: writes, destructive.
+Scope: write. Effect: writes, destructive. Pack: takes.
 
 Patch a canonical takes row at the required page version; retain unrelated bytes/rows and holder. Changed claims clear old resolution. dry_run previews; plan_hash pins it. Static public forbidden.
 
@@ -1377,7 +1424,7 @@ Patch a canonical takes row at the required page version; retain unrelated bytes
 
 ### takes_resolve
 
-Scope: write. Effect: writes, destructive.
+Scope: write. Effect: writes, destructive. Pack: takes.
 
 Resolve an active take atomically in its page/ledger. Requires current version and holder permission; actor/time are server-set. dry_run previews; plan_hash pins the request, but apply's timestamp may change after_hash. Static public forbidden.
 
@@ -1397,7 +1444,7 @@ Resolve an active take atomically in its page/ledger. Requires current version a
 
 ### extract_facts
 
-Scope: write. Effect: writes.
+Scope: write. Effect: writes. Pack: core.
 
 Extract events, preferences, commitments and beliefs from text OR a source_ref page in your grant. Preview by default; persist:true needs write scope and stores rows in your source. entity_hints steer; session_id and visibility stamp stored facts. Input is sanitized and DATA-fenced. Paid, budget-guarded Bedrock; enabled:false unless MEMRAIN_FACTS_EXTRACTION=1. Internal-only.
 
@@ -1412,7 +1459,7 @@ Extract events, preferences, commitments and beliefs from text OR a source_ref p
 
 ### think
 
-Scope: write. Effect: writes.
+Scope: write. Effect: writes. Pack: core.
 
 Multi-hop cited synthesis from pages, takes, graph and trajectories, with conflicts/gaps. Paid, budget-guarded Sonnet; off unless MEMRAIN_THINK=1 (ran:false). save writes synthesis/<slug> + evidence; take queues its anchor-pinned headline; both operator-only, else ignored. rounds 1..3 feeds gaps into scoped retrieval. synthesis_status: ok/empty_answer/not_json/output_truncated/no_llm/model_unusable/llm_error. A failed composition keeps synthesis:null and adds a cited extractive fallback (no model call, never saved).
 
@@ -1433,7 +1480,7 @@ Multi-hop cited synthesis from pages, takes, graph and trajectories, with confli
 
 ### put_raw_data
 
-Scope: write. Effect: writes, destructive, idempotent.
+Scope: write. Effect: writes, destructive, idempotent. Pack: ops.
 
 Upsert a page payload keyed by (slug,source), REPLACING the prior payload, not keeping history; max 1 MB. source is a data-provider/importer label, not tenant ownership. Requires a live page (else not_found) in the caller’s write source. Write; public forbidden.
 
@@ -1445,7 +1492,7 @@ Upsert a page payload keyed by (slug,source), REPLACING the prior payload, not k
 
 ### log_ingest
 
-Scope: write. Effect: writes.
+Scope: write. Effect: writes. Pack: ops.
 
 Append one ingestion-event row to the audit log (importer/webhook runs, absorb outcomes). Stamped with the caller's write source. WRITE.
 
@@ -1458,7 +1505,7 @@ Append one ingestion-event row to the audit log (importer/webhook runs, absorb o
 
 ### retry_job
 
-Scope: write. Effect: writes. Operator only.
+Scope: write. Effect: writes. Pack: ops. Operator only.
 
 Re-queue a failed or cancelled job for another attempt (status -> pending, next_attempt_at = now). Returns the refreshed row, or found:false when the id is unknown or the job is not in a retryable state. Operator-only. WRITE — refused on public ingress.
 
@@ -1468,7 +1515,7 @@ Re-queue a failed or cancelled job for another attempt (status -> pending, next_
 
 ### ontology_propose
 
-Scope: write. Effect: writes.
+Scope: write. Effect: writes. Pack: ontology.
 
 Record a dimensional observation about an entity (entity has dimension=value, e.g. role=advisor). Sourced, confidence-weighted, and bi-temporal: a novel dimension lands quarantined, a same-value re-observation corroborates, a different value supersedes forward (or closes a backdated interval). WRITE — refused on public ingress.
 
@@ -1484,7 +1531,7 @@ Record a dimensional observation about an entity (entity has dimension=value, e.
 
 ### chronicle_backfill
 
-Scope: write. Effect: writes. Operator only.
+Scope: write. Effect: writes. Pack: chronicle. Operator only.
 
 Enqueue one paid chronicle-extract job per eligible scoped conversation page, excluding diary/events. Returns pages_enqueued and per-page MEMRAIN_CHRONICLE_WRITE_BUDGET_USD for worst-case spend. dry_run:true counts only. Operator-only write; public forbidden.
 
@@ -1497,7 +1544,7 @@ Enqueue one paid chronicle-extract job per eligible scoped conversation page, ex
 
 ### purge_deleted_pages
 
-Scope: admin. Effect: writes, destructive.
+Scope: admin. Effect: writes, destructive. Pack: ops.
 
 HARD-delete pages soft-deleted over older_than_hours ago (default 720) with versions, aliases, links, raw_data, tags, redirects, facts on them, synthesis output and secret originals only they held. Returns slugs, count, ttl_hours, per-table counts. Admin scope in the owning source or internal token; never the public bearer.
 
@@ -1510,7 +1557,7 @@ HARD-delete pages soft-deleted over older_than_hours ago (default 720) with vers
 
 ### quarantine_list
 
-Scope: admin. Effect: writes. Operator only.
+Scope: admin. Effect: writes. Pack: ops. Operator only.
 
 Operator-only, read-only quarantined IDs/sources/paths/fixed reason codes. No titles, bodies or free-form details. Default 20.
 
@@ -1521,7 +1568,7 @@ Operator-only, read-only quarantined IDs/sources/paths/fixed reason codes. No ti
 
 ### reveal_secret
 
-Scope: admin. Effect: writes. Operator only.
+Scope: admin. Effect: writes. Pack: not listed. Operator only.
 
 Admin panel only, audited: kept original of a page's redaction marker.
 
@@ -1532,7 +1579,7 @@ Admin panel only, audited: kept original of a page's redaction marker.
 
 ### extraction_review
 
-Scope: admin. Effect: writes. Operator only.
+Scope: admin. Effect: writes. Pack: ops. Operator only.
 
 Operator-only metadata candidates: missing same-source entity pages and similar facts from at most 200 recent eligible rows; scanned/scan_truncated report bounds. No queues, merges, deletes or models.
 
@@ -1545,7 +1592,7 @@ Operator-only metadata candidates: missing same-source entity pages and similar 
 
 ### submit_agent
 
-Scope: agent. Effect: writes.
+Scope: agent. Effect: writes. Pack: ops.
 
 Queue a read-only research agent under your own grant: it reads only your sources with your client's read tools, spends your daily budget, and stops if your grant changes. Returns a job_id; poll get_agent_job. Needs the 'agent' scope, a client daily budget and a free concurrency slot. Writes nothing.
 
@@ -1556,7 +1603,7 @@ Queue a read-only research agent under your own grant: it reads only your source
 
 ### get_agent_job
 
-Scope: agent. Effect: read-only.
+Scope: agent. Effect: read-only. Pack: ops.
 
 Status and answer of an agent job you submitted with submit_agent: status, stop_reason, final_text, cost_usd, turns and an error when it failed. A job that is not yours reads as not found.
 

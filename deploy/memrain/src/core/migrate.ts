@@ -39,6 +39,12 @@ export interface MigrationFile {
 export interface MigrationResult {
   applied: { id: number; name: string }[];
   skipped: number;
+  /**
+   * The database had no `migrations` table before this run: a new, empty
+   * brain. An existing brain always has one, whatever its version, so this is
+   * the one signal that tells a fresh install from an upgrade.
+   */
+  fresh: boolean;
 }
 
 const FILENAME_RE = /^(\d+)_([\w-]+)\.sql$/;
@@ -378,8 +384,11 @@ async function applyPending(engine: Engine, dir: string): Promise<MigrationResul
   const onDisk = discoverMigrations(dir);
   const recorded = await recordedMigrationIds(engine);
   if (recorded && onDisk.every((f) => recorded.has(f.id))) {
-    return { applied: [], skipped: onDisk.length };
+    return { applied: [], skipped: onDisk.length, fresh: false };
   }
+  // recorded is also null for a pre-name `migrations` table, which is an old brain, not a new one.
+  const fresh = recorded === null
+    && (await engine.query<{ present: boolean }>(`SELECT to_regclass('migrations') IS NOT NULL AS present`)).rows[0]?.present !== true;
 
   await engine.exec(`
     CREATE TABLE IF NOT EXISTS migrations (
@@ -422,7 +431,7 @@ async function applyPending(engine: Engine, dir: string): Promise<MigrationResul
     }
   }
 
-  return { applied, skipped };
+  return { applied, skipped, fresh };
 }
 
 /**

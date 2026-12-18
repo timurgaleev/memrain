@@ -88,6 +88,7 @@ describe("Telegram reply text", () => {
   // Value: protects=a fixed polite sentence for each refusal; fails_when=a budget refusal or an empty answer sends nothing or raw codes.
   it("puts refusals into short sentences", () => {
     expect(formatAnswer(answer({ status: "budget", answer: "" }))).toBe(REPLIES.budget);
+    expect(formatAnswer(answer({ status: "budget", code: "budget_unset", answer: "" }))).toBe(REPLIES.budgetUnset);
     expect(formatAnswer(answer({ status: "refused", answer: "" }))).toBe(REPLIES.refused);
     expect(formatAnswer(answer({ status: "error", code: "timeout", answer: "" }))).toBe(REPLIES.timeout);
   });

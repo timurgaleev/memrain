@@ -120,7 +120,7 @@ export async function runMigrationsSwitched(e: Engine): Promise<MigrationResult>
   // chain down past 218 again (218's down refuses a brain that reads through collections).
   await e.query(`UPDATE access_state SET model = 'collections', switched_at = now(), switched_by = 'migration-221' WHERE id = 1 AND model = 'legacy'`);
   const rest = await runMigrations(e);
-  return { ...rest, applied: [...first.applied, ...rest.applied] };
+  return { ...rest, applied: [...first.applied, ...rest.applied], fresh: first.fresh };
 }
 
 /**

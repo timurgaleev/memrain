@@ -20,6 +20,7 @@ export const REPLIES = {
   budget: "I can't answer right now: today's spending limit for answers is reached. Please try again tomorrow.",
   refused: "I couldn't find anything in your brain that answers that.",
   disabled: "Answers are turned off on this brain.",
+  budgetUnset: "Answers are off until the brain owner sets a daily spending limit in Memrain.",
   busy: "An answer is still on its way. Wait for it, then ask again.",
   tooLong: "That question is too long. Please keep it under 4,000 characters.",
   timeout: "That took too long to answer. Please try again.",
@@ -66,13 +67,14 @@ export function replyForChatError(code: ChatErrorCode | null): string {
   if (code === "rate_limited") return REPLIES.busy;
   if (code === "invalid_params") return REPLIES.tooLong;
   if (code === "budget_exhausted") return REPLIES.budget;
+  if (code === "budget_unset") return REPLIES.budgetUnset;
   if (code === "chat_disabled") return REPLIES.disabled;
   if (code === "timeout") return REPLIES.timeout;
   return REPLIES.error;
 }
 
 export function formatAnswer(a: ChatAnswer, publicUrl?: string, member = false): string {
-  if (a.status === "budget") return REPLIES.budget;
+  if (a.status === "budget") return a.code === "budget_unset" ? REPLIES.budgetUnset : REPLIES.budget;
   if (a.status === "disabled") return REPLIES.disabled;
   if (a.status === "refused") return REPLIES.refused;
   // A stored failed turn: rate_limited there is the provider throttling, not a turn in flight.
