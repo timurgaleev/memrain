@@ -48,6 +48,10 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.32.0] — 2026-12-18
+
+Migrations 228 and 229 (byte-identical to Memrain Pro's).
+
 ### Added
 
 - `memrain speaker backfill [--preview | --apply --expect HASH] [--json]` stamps the `speaker_owner` marker on stored pages that prove it: a Gmail thread whose labels include sent and that has exactly one message from one of the account's own addresses, and a ChatGPT or Claude.ai export part. The preview counts, per source and page kind, the pages it would stamp and why each other page cannot be proven, and prints a plan hash; `--apply --expect` refuses if anything changed since. Each stamped page gets one page version under its importer's own name; the body and its hash stay as they are, so no fact is extracted again and no model is called.
