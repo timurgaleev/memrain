@@ -48,6 +48,10 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.31.0] — 2026-12-18
+
+No migrations: the last migration is still 227.
+
 ### Added
 
 - Tool packs: `tools/list` now shows the core memory tools (about 51 KB instead of about 94 KB), and the rest sit in six packs (`code`, `takes`, `graph`, `chronicle`, `ontology`, `ops`). The new `request_tools` tool lists the packs and the tools in each that your credential may call, adds a pack to that credential's `tools/list` (`request_tools {"pack": "code"}`), and returns the schemas in its answer. A client that accepts an SSE answer gets `notifications/tools/list_changed`, and `initialize` advertises `tools.listChanged`. Packs only change what is listed: every tool your grant allows stays callable by name, and a pack never lists a tool your grant refuses. Each personal access token or OAuth session keeps its own packs in memory for 24 hours without a request; a restart drops them, and the listing stays under 94,000 B by dropping the least recently loaded pack from the list. `whoami` adds `tool_packs` (`callable_tools` is still every tool you may call), and `get_skill` adds `needs_pack` when a skill's tool is in a pack you have not loaded. Hosts that do not reload `tools/list` mid-session show a loaded pack from their next session. `MEMRAIN_MCP_TOOL_PACKS=off` lists every callable tool again (see docs/TOOLS.md "Tool packs").
