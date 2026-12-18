@@ -373,10 +373,11 @@ export async function undoFactsRelink(engine: Engine, id: string): Promise<{ rec
     if (linked.rows.length > 0) {
       throw new FactsRelinkError("undo_changed", `${linked.rows.length} of the receipt's facts were superseded or consolidated since the relink; nothing was undone`);
     }
-    // The withdrawal trigger fires on insert only: a claim forgotten at its old key since the relink stays forgotten.
+    // The withdrawal trigger fires on insert only: a claim withdrawn at its old key since the relink stays withdrawn.
+    // Forgotten rows are checked too: a purge restore can make them live again.
     const live = await tx.query<{ id: number | string; visibility: string | null }>(
       // scope: upstream the fact ids the receipt names
-      `SELECT id, visibility FROM entity_facts WHERE id = ANY($1::bigint[]) AND forgotten_at IS NULL`, [moves.map((m) => m.id)],
+      `SELECT id, visibility FROM entity_facts WHERE id = ANY($1::bigint[])`, [moves.map((m) => m.id)],
     );
     const visibility = new Map(live.rows.map((row) => [Number(row.id), row.visibility]));
     for (const m of moves) {
