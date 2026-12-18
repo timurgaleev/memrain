@@ -132,6 +132,16 @@ describe("hybridEvidence", () => {
     expect(recent).not.toContain("old-doc");
   });
 
+  // Value: protects=a page that opts out of model reads (model-read-opt-out.ts) never reaches this phase's model; fails_when=the phase's selection stops applying the shared predicate; why_new=only quarantine was covered; seam=none
+  it("leaves out evidence from a document that opts out of model reads", async () => {
+    await seedDoc("open-doc", "the metric target was finally hit this quarter");
+    await seedDoc("held-doc", "the metric target was quietly moved in a private thread");
+    await engine.query(`UPDATE documents SET frontmatter = '{"ingest_tier":"private"}'::jsonb WHERE id = 'held-doc'`);
+    const out = await hybridEvidence(storage, "metric target", { embedQuery: async () => new Array(1024).fill(0.01) as number[] });
+    expect(out).toContain("open-doc");
+    expect(out).not.toContain("held-doc");
+  });
+
   it("reports no evidence when nothing matches", async () => {
     const out = await hybridEvidence(storage, "completely absent phrase", {
       embedQuery: async () => new Array(1024).fill(0.01) as number[],

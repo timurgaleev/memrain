@@ -60,6 +60,7 @@ import { BudgetTracker } from "./budget.ts";
 import type { LlmFn } from "./llm/haiku.ts";
 import { bumpDocumentClock } from "./generation.ts";
 import { clearCache } from "./search/query-cache.ts";
+import { docOptOutSql } from "./model-read-opt-out.ts";
 
 export interface ContextualReembedOptions {
   /** Re-embed even chunks already marked `contextual_embedded`. Default false. */
@@ -123,6 +124,8 @@ export interface ContextualReembedResult {
 interface CandidateDoc {
   id: string;
   title: string | null;
+  /** The document opts out of model reads (model-read-opt-out.ts): no paid per-chunk call. */
+  opted_out: boolean;
 }
 
 interface ChunkRow {
@@ -155,7 +158,7 @@ async function findCandidateDocs(
     ? "length(btrim(c.content)) > 0"
     : "length(btrim(c.content)) > 0 AND NOT c.contextual_embedded";
   const r = await engine.query<CandidateDoc>(
-    `SELECT d.id, d.title
+    `SELECT d.id, d.title, ${docOptOutSql("d")} AS opted_out
        FROM documents d
       WHERE ${embeddableDocFragment()}
         AND EXISTS (
@@ -308,7 +311,8 @@ async function runContextualReembedBody(
       if (pending.length === 0) continue;
 
       // The per-chunk LLM tier needs the whole document; load it once per doc.
-      const docText = llmActive ? await documentText(engine, doc.id) : "";
+      const docLlm = llmActive && doc.opted_out !== true;
+      const docText = docLlm ? await documentText(engine, doc.id) : "";
 
       // Embed OUTSIDE the transaction so a Bedrock failure never half-writes a
       // document (indexer.ts's ordering). Collect vectors first, then commit.
@@ -316,13 +320,13 @@ async function runContextualReembedBody(
       for (const ch of pending) {
         // Never trade a Haiku-situated vector for a deterministic one: a run
         // without the LLM tier leaves such a chunk exactly as it is.
-        if (ch.contextual_tier === "llm" && !llmActive) {
+        if (ch.contextual_tier === "llm" && !docLlm) {
           tierKept++;
           continue;
         }
         let prefix = deterministicPrefix;
         let tier: "llm" | "deterministic" = "deterministic";
-        if (llmActive) {
+        if (docLlm) {
           const llmCtx = await generateChunkContext(docText, ch.content, {
             ...(opts.llmFn ? { llmFn: opts.llmFn } : {}),
             ...(llmBudget ? { budget: llmBudget } : {}),

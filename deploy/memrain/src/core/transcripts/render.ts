@@ -18,6 +18,7 @@ import { createHash } from "node:crypto";
 import type { TranscriptMessage, TranscriptSession } from "./types.ts";
 import { neutralizeOutsideText } from "../neutralize-outside-text.ts";
 import { OUTSIDE_NEUTRALIZED } from "../fence-carry.ts";
+import { SPEAKER_OWNER_KEY, speakerOwnerFromTurns } from "../speaker-owner.ts";
 
 /**
  * Fact extraction reads a page body through a 12,000-character window, so a
@@ -212,10 +213,20 @@ function jsonbKeyOrder(obj: Record<string, unknown>): Record<string, unknown> {
   return out;
 }
 
-export function renderSession(session: TranscriptSession, budget: number = PART_BUDGET_BYTES): RenderedPart[] {
+/**
+ * `owner`: whose import this is (the member the source belongs to, null for
+ * the brain's owner). Given, and the session shows the user turns are a
+ * person's own (`ownerBasis`), each part the owner spoke in carries the
+ * speaker_owner marker; omitted, no part does.
+ */
+export function renderSession(
+  session: TranscriptSession,
+  budget: number = PART_BUDGET_BYTES,
+  owner?: { member: string | null },
+): RenderedPart[] {
   const base = sessionBaseSlug(session);
   const title = cleanTitle(session.title);
-  const blocks = session.messages.flatMap((m) => messageBlocks(m, budget));
+  const blocks = session.messages.flatMap((m, index) => messageBlocks(m, budget).map((b) => ({ ...b, index })));
   return packBlocks(blocks, budget).map((part, i) => {
     const body = `${part.map((b) => b.text).join(TURN_SEPARATOR)}\n`;
     const truth: Record<string, unknown> = {
@@ -227,6 +238,11 @@ export function renderSession(session: TranscriptSession, budget: number = PART_
     };
     if (session.origin) truth.transcript_origin = session.origin;
     if (session.startedAt !== null) truth.date = utcDate(session.startedAt);
+    const marker = owner && session.ownerBasis
+      ? speakerOwnerFromTurns([...new Set(part.map((b) => b.index))].map((n) => session.messages[n]!)
+        .map((m) => ({ label: m.speaker, owner: m.role === "user" })), session.ownerBasis, owner.member)
+      : null;
+    if (marker) truth[SPEAKER_OWNER_KEY] = jsonbKeyOrder({ ...marker });
     truth[OUTSIDE_NEUTRALIZED] = 1;
     return {
       slug: `${base}-p${i + 1}`,

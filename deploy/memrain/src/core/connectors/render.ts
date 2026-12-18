@@ -19,7 +19,7 @@ import { OUTSIDE_NEUTRALIZED } from "../fence-carry.ts";
 import { calendarLoopSignals, chatLoopSignals, mailLoopSignals, type LoopSignals } from "../loops/signals.ts";
 import { FORWARD_MARKER } from "../loops/detect.ts";
 import { redactMeetingCredentials } from "./meeting-redact.ts";
-import { isPrivateParticipant, type MailTier } from "./mail-tiers.ts";
+import { classifyMailTier } from "./mail-tiers.ts";
 import {
   serviceAccountRef,
   shortHash,
@@ -317,7 +317,7 @@ function messageText(m: MailMessage): string {
   return text.length > MAX_MAIL_MESSAGE_CHARS ? `${text.slice(0, MAX_MAIL_MESSAGE_CHARS)}\n[message truncated]` : text;
 }
 
-function isNoiseSender(email: string | null): boolean {
+export function isNoiseSender(email: string | null): boolean {
   const address = (email ?? "").trim().toLowerCase();
   if (address === "") return false;
   const local = address.replace(/@[^@]*$/, "");
@@ -325,11 +325,15 @@ function isNoiseSender(email: string | null): boolean {
     || NOISE_LOCAL_SUFFIXES.some(p => local.endsWith(p)) || NOISE_LOCAL_PART.test(local) || BULK_LOCAL_PART.test(local);
 }
 
-function isBulk(messages: readonly MailMessage[]): boolean {
-  return messages.some(m => m.listUnsubscribe || m.autoSubmitted === true || m.listId === true
+function isBulkMessage(m: MailMessage): boolean {
+  return m.listUnsubscribe || m.autoSubmitted === true || m.listId === true
     || BULK_PRECEDENCE.has((m.precedence ?? "").trim().toLowerCase())
     || m.categories.some(c => BULK_CATEGORIES.has(c.toLowerCase()))
-    || isNoiseSender(m.from.email));
+    || isNoiseSender(m.from.email);
+}
+
+function isBulk(messages: readonly MailMessage[]): boolean {
+  return messages.some(isBulkMessage);
 }
 
 export function renderMailThread(ctx: ConnectorContext, thread: MailThread): RenderedConnectorPage {
@@ -344,8 +348,11 @@ export function renderMailThread(ctx: ConnectorContext, thread: MailThread): Ren
 
   const lines = [`# ${subject}`, "", `Mail thread · ${messages.length} message${messages.length === 1 ? "" : "s"}`, ""];
   const bodies: string[] = [];
+  const turns: Array<{ label: string; owner: boolean }> = [];
   messages.forEach((m, i) => {
-    lines.push(`## Message ${i + 1}`, "", `From: ${g.person(m.from)}`);
+    const sender = g.person(m.from);
+    turns.push({ label: sender, owner: m.sent === true });
+    lines.push(`## Message ${i + 1}`, "", `From: ${sender}`);
     if (m.to.length) lines.push(`To: ${m.to.map(p => g.person(p)).join(", ")}`);
     if (m.cc.length) lines.push(`Cc: ${m.cc.map(p => g.person(p)).join(", ")}`);
     lines.push(`Date: ${iso(m.date, "message date")}`);
@@ -361,18 +368,18 @@ export function renderMailThread(ctx: ConnectorContext, thread: MailThread): Ren
   const participants = messages.flatMap(m => [m.from, ...m.to, ...m.cc]);
   const bulk = isBulk(messages);
   const loop = mailLoopSignals(ctx, thread.threadId, messages, bodies, subject, p => g.person(p));
-  const list = ctx.privateSenders;
-  const tier: MailTier = list && participants.some(p => isPrivateParticipant(p, list))
-    ? "private"
-    : bulk && !loop.messages.some(m => m.mine) ? "record" : "full";
+  const tier = classifyMailTier(ctx, messages, loop.messages.map(m => m.mine), isBulkMessage);
   const truth = baseTruth(ctx, "mail", thread.threadId, first, last);
   truth["messages"] = messages.length;
-  // Kept and searchable; connector-facts (and, for private, the reply judge) never send it to a model.
+  // Kept and searchable, but no model reads it (model-read-opt-out.ts); a none thread is not stored at all (noneTierSkip).
   if (tier !== "full") Object.assign(truth, { ingest_tier: tier, facts_extraction: false });
   if (thread.labels !== undefined) {
     truth["labels"] = [...new Set(thread.labels.map(l => g.line(l, 100).toLowerCase()).filter(l => l !== ""))].sort();
   }
   if (dedupe) truth["dedupe_key"] = shortHash(`message-id:${dedupe.trim().toLowerCase()}`);
+  // Which sender is the account's own, only when the provider marked every message sent or not.
+  const owner = messages.every((m) => m.sent !== undefined) ? speakerOwnerFromTurns(turns, "gmail_sent", ctx.member ?? null) : null;
+  if (owner) truth[SPEAKER_OWNER_KEY] = owner;
   return {
     slug, type: CONNECTOR_PAGE_TYPES.mail, title: subject, body: finish(lines), truth, findings: g.findings,
     kind: "mail", externalId: thread.threadId, occurredAt: first,

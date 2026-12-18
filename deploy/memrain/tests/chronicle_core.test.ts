@@ -147,6 +147,22 @@ describe("runChronicleExtract", () => {
     return slug;
   }
 
+  // Value: protects=a page that opts out of model reads (model-read-opt-out.ts) never reaches this phase's model; fails_when=the phase's selection stops applying the shared predicate; why_new=only quarantine was covered; seam=none
+  it("never sends a page that opts out of model reads to the judge", async () => {
+    await putPage(storage, {
+      slug: "meetings/held", type: "meeting", title: "Held",
+      compiled_truth: { date: "2026-01-10", attendees: ["people/alice"], ingest_tier: "private" },
+      markdown_body: LONG_BODY,
+    });
+    let calls = 0;
+    const res = await runChronicleExtract(storage, {
+      slug: "meetings/held", sourceId: "default",
+      judge: async (...args: Parameters<ReturnType<typeof stubJudge>>) => { calls++; return stubJudge([])(...args); },
+    });
+    expect(res).toMatchObject({ status: "skipped", reason: "model_read_opt_out" });
+    expect(calls).toBe(0);
+  });
+
   it("writes an event page + timeline projection on the happy path", async () => {
     const slug = await seedDepth();
     const res = await runChronicleExtract(storage, {

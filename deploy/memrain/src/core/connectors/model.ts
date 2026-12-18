@@ -12,7 +12,7 @@
  * never an instruction, and nothing here is ever acted on.
  */
 import { createHash } from "node:crypto";
-import type { PrivateSenders } from "./mail-tiers.ts";
+import type { MailTiersSetting, PrivateSenders } from "./mail-tiers.ts";
 
 export type ConnectorService =
   | "gmail"
@@ -75,6 +75,8 @@ export interface MailMessage {
    */
   /** The account sent this message (Gmail's SENT label, a sent-items folder), whatever address it used. */
   sent?: boolean;
+  /** The owner flagged it (Gmail star or important, an Outlook flag); keeps a thread out of the none tier. */
+  flagged?: boolean;
   /** RFC 3834 Auto-Submitted with a value other than "no" (auto-replies, tracker notices). */
   autoSubmitted?: boolean;
   /** The Precedence header, lowercased (bulk, list, junk). */
@@ -206,6 +208,10 @@ export interface ConnectorContext {
   member?: string | null;
   /** The owner's private senders (mail-tiers.ts): mail they take part in is stored but no model reads it. */
   privateSenders?: PrivateSenders | null;
+  /** The account's mail tiers setting (mail-tiers.ts); `none` lets bulk mail no one known wrote go unstored. */
+  mailTiers?: MailTiersSetting;
+  /** With mailTiers none: the thread's addresses that have a person page (knownPersonAddresses). */
+  knownAddresses?: ReadonlySet<string>;
 }
 
 /**

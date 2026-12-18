@@ -21,8 +21,8 @@
  * skipped when its search mirror is quarantined, when it was read at this
  * body and extractor version (`facts_backfill_scans`), while it is parked
  * after a failure (`synth_failures`, phase connector-facts), and when its
- * frontmatter or its truth says `facts_extraction: false` (the renderer stamps
- * the truth of record and private mail, connectors/mail-tiers.ts).
+ * page opts out of model reads (model-read-opt-out.ts: `facts_extraction: false`
+ * in its truth or frontmatter, or a record / private / none mail tier).
  *
  * Writes: facts carry `written_by = connector-facts:<account>` and the page as
  * `source_slug`, private by default, HIGH notability only. The write gate
@@ -35,7 +35,8 @@
 import type { Engine } from "../engine/interface.ts";
 import type { Storage } from "../storage.ts";
 import { brainDailyCapUsd, daySpendUsd, paidPathWallet, runInWallet, runWithSpendClient } from "../budget.ts";
-import { FACTS_EXTRACT_VERSION, factsExtractionEnabled, factsExtractionOptedOut } from "../facts-extract.ts";
+import { FACTS_EXTRACT_VERSION, factsExtractionEnabled } from "../facts-extract.ts";
+import { modelReadablePageSql } from "../model-read-opt-out.ts";
 import { DEFAULT_HAIKU_MODEL } from "../llm/haiku.ts";
 import type { SonnetFn } from "../llm/sonnet.ts";
 import { PAGE_MIRROR_PATH_SQL, notSynthesizedPageSql, pageSourcePath } from "../page-index.ts";
@@ -127,7 +128,7 @@ export async function connectorFactsScheduled(engine: Engine, env: NodeJS.Proces
 /**
  * The live pages `accountId` may have read, newest first: its own mapped
  * mail, chat and meeting pages in its source, long enough to carry a claim,
- * whose truth does not say `facts_extraction: false`, not quarantined, not read at this body, not parked, and not owned by a
+ * that does not opt out of model reads (model-read-opt-out.ts), not quarantined, not read at this body, not parked, and not owned by a
  * lower-id account that has the phase enabled. `$1` account id, `$2` source,
  * `$3` types, `$4` extractor version, `$5` model, `$6` limit.
  */
@@ -138,7 +139,7 @@ export function eligibleConnectorPagesSql(): string {
              AND p.deleted_at IS NULL
              AND p.type = ANY($3::text[])
              AND length(btrim(p.markdown_body)) >= 80
-             AND p.compiled_truth->>'facts_extraction' IS DISTINCT FROM 'false'
+             AND ${modelReadablePageSql("p")}
              AND ${notSynthesizedPageSql("p")}
              AND EXISTS (
                SELECT 1 FROM connector_items ci
@@ -313,11 +314,6 @@ async function runAccount(
       }
       out.pagesConsidered += 1;
       const docId = pageSourcePath(page.slug, page.source_id);
-      // An opted-out page is parked on this body without any call.
-      if (factsExtractionOptedOut(page.markdown_body)) {
-        await recordSynthSkip(engine, { docId, phase: CONNECTOR_FACTS_PHASE, contentHash: page.content_hash, model });
-        continue;
-      }
       try {
         // Fails closed: facts drawn from outside text are written at the
         // external tier, never at one the gate trusts more (the owner's it

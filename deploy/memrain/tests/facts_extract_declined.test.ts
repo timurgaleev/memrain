@@ -35,7 +35,7 @@ const TOUCHY = "SENSITIVE PASSAGE the model will not read. ".repeat(10);
 
 function answer(fact: string): SonnetCallResult {
   return {
-    text: JSON.stringify({ facts: [{ fact, kind: "fact", entity: "people/alice" }] }),
+    text: JSON.stringify({ facts: [{ fact, kind: "fact", entity: "people/alice-example" }] }),
     modelId: MODEL, usage: { inputTokens: 100, outputTokens: 20 },
   };
 }

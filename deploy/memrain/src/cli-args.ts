@@ -101,6 +101,7 @@ export const VALUELESS_FLAGS: ReadonlySet<string> = new Set([
   "--strict",
   "--team",
   "--transcripts",
+  "--undo",
   "--verify-only",
   "--wait",
   "--with-calibration",
@@ -369,6 +370,8 @@ export const COMMAND_FLAGS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["trust", new Set(["--all", "--json"])],
   ["member", new Set(["--all", "--clear", "--client", "--email", "--enrollment", "--name", "--token"])],
   ["identity", new Set(["--json", "--member"])],
+  ["speaker", new Set(["--preview", "--apply", "--expect", "--json"])],
+  ["facts", new Set(["--preview", "--apply", "--expect", "--undo", "--json"])],
   ["collections", new Set(["--accept-dropped", "--accept-no-open-collection", "--accept-unbound-owner-ceiling", "--apply", "--client", "--dry-run", "--enrollment", "--expected-revision", "--group", "--json", "--name", "--open", "--oracle-hash", "--restricted", "--token"])],
   ["access", new Set(["--expect", "--source", "--yes"])],
   ["secrets", new Set(["--apply", "--dir", "--json", "--kinds", "--limit", "--plan-hash", "--slug", "--slug-prefixes", "--source", "--transcripts", "--yes"])],
@@ -379,7 +382,7 @@ export const COMMAND_FLAGS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
       "--source", "--token-file", "--url", "--plan-hash",
     ]),
   ],
-  ["connectors", new Set(["--apply", "--cap", "--days", "--disable", "--dry-run", "--enable", "--export", "--forget", "--full", "--json", "--new-file", "--old-file", "--plan-hash", "--source", "--token-file", "--yes"])],
+  ["connectors", new Set(["--apply", "--cap", "--days", "--disable", "--dry-run", "--enable", "--expect", "--export", "--forget", "--full", "--json", "--new-file", "--old-file", "--plan-hash", "--preview", "--source", "--token-file", "--yes"])],
   ["daemons", new Set(["--json", "--reason", "--source"])],
   ["waiting", new Set(["--dry-run", "--json", "--limit", "--source", "--stale", "--type"])],
   ["version", new Set(["--json"])],
@@ -403,7 +406,7 @@ export const SAFETY_FLAG_COMMANDS: ReadonlyMap<string, ReadonlySet<string>> = ne
       "connectors", "import", "migrate-engine", "reindex", "skillify", "transcripts", "waiting", "write-gate",
     ]),
   ],
-  ["--apply", new Set(["code", "collections", "config", "embed", "import", "mirror-adopt", "erase", "atoms-retire", "purge-leftovers", "eval-prune", "page-retype", "quarantine", "search", "secrets", "transcripts", "connectors", "sources"])],
+  ["--apply", new Set(["code", "collections", "config", "embed", "import", "mirror-adopt", "erase", "atoms-retire", "purge-leftovers", "eval-prune", "page-retype", "quarantine", "search", "secrets", "transcripts", "connectors", "sources", "speaker", "facts"])],
   ["--fix", new Set(["lint", "skillpack"])],
 ]);
 
@@ -436,6 +439,7 @@ export class UnknownFlagError extends Error {}
 export const SUBCOMMAND_FLAGS: ReadonlyMap<string, ReadonlyMap<string, string>> = new Map([
   ["skillpack", new Map([["--fix", "check"], ["--strict", "check"]])],
   ["config", new Map([["--apply", "import-env"], ["--dry-run", "import-env"], ["--overwrite", "import-env"], ["--unpin", "import-env"], ["--pattern", "unset"]])],
+  ["connectors", new Map([["--preview", "tiers"], ["--expect", "tiers"]])],
 ]);
 
 /**

@@ -244,3 +244,34 @@ describe("daily caps on a connector account", () => {
     expect(await row(id)).toMatchObject({ spend: 2, items: 100 });
   });
 });
+
+describe("admin mail tiers control", () => {
+  // Value: protects=the Connections page's bulk mail control saves through the account's config and the account list
+  // shows it; fails_when=the route stops validating the value, writes to a non-mail account or one a Pro member connected, or the list
+  // stops reporting the setting; why_new=the setting is new; seam=none (the real admin API handler).
+  it("saves record or none on the owner's mail account and shows it in the account list", async () => {
+    const id = await account();
+    const path = `/admin/api/connectors/accounts/${id}/mail-tiers`;
+    expect(await (await admin("GET", path)).json()).toEqual({ account_id: id, mail_tiers: "record" });
+    expect((await admin("POST", path, { mail_tiers: "drop" })).status).toBe(400);
+    const saved = await admin("POST", path, { mail_tiers: "none" });
+    expect(saved.status).toBe(200);
+    expect(await saved.json()).toEqual({ ok: true, account_id: id, mail_tiers: "none" });
+    const cfg = (await storage.engine().query<{ v: string }>(`SELECT config->>'mail_tiers' AS v FROM connector_accounts WHERE id = $1`, [id])).rows[0];
+    expect(cfg?.v).toBe("none");
+    const list = await (await admin("GET", "/admin/api/connectors?limit=200")).json() as { accounts: Array<{ id: string; mail_tiers?: string }> };
+    expect(list.accounts.find((a) => a.id === id)?.mail_tiers).toBe("none");
+  });
+
+  it("refuses an account without mail, and one a member connected on a brain moved from Pro", async () => {
+    const cal = (await createAccount(storage.engine(), {
+      sourceId: "cal", provider: "google", services: ["calendar"], principalRef: "admin:operator", accountLabel: "tiers-cal@example.test",
+    })).id;
+    expect((await admin("POST", `/admin/api/connectors/accounts/${cal}/mail-tiers`, { mail_tiers: "none" })).status).toBe(400);
+    // Lite adds no second member; a brain moved from Pro can still hold one, written here as Pro wrote it.
+    const id = await account();
+    await storage.engine().query(`INSERT INTO members (id) VALUES ('bea')`);
+    await storage.engine().query(`UPDATE connector_accounts SET member_id = 'bea' WHERE id = $1`, [id]);
+    expect((await admin("POST", `/admin/api/connectors/accounts/${id}/mail-tiers`, { mail_tiers: "none" })).status).toBe(409);
+  });
+});

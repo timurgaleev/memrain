@@ -13,10 +13,10 @@ const CONNECTOR_CALENDAR_TYPE = CONNECTOR_PAGE_TYPES.calendar;
 
 export type ChronicleEligibility = { ok: true } | { ok: false; reason: string };
 
-const ELIGIBLE_TYPES = ["meeting", "conversation", "calendar-event"];
+export const ELIGIBLE_TYPES = ["meeting", "conversation", "calendar-event"];
 // Directory rescue: a meetings/… page that frontmatter-typed itself 'note' is
 // still conversation-shape. life/diary is excluded explicitly below.
-const RESCUE_SLUG_PREFIXES = [
+export const RESCUE_SLUG_PREFIXES = [
   "meetings/",
   "conversations/",
   "cal/",

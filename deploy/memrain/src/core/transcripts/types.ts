@@ -3,6 +3,7 @@
  * sessions of plain messages; everything after that (secret redaction,
  * rendering, splitting, idempotent writes) is shared and format-blind.
  */
+import type { SpeakerOwnerBasis } from "../speaker-owner.ts";
 
 export const TRANSCRIPT_FORMATS = ["chatgpt", "claude-ai", "codex", "claude-code"] as const;
 export type TranscriptFormat = (typeof TRANSCRIPT_FORMATS)[number];
@@ -34,6 +35,14 @@ export interface TranscriptSession {
   startedAt: number | null;
   messages: TranscriptMessage[];
   origin?: "agent";
+  /**
+   * Set only when the source shows a person typed the user turns: an
+   * interactive Claude Code or Codex session (`session_user`) or an
+   * assistant's data export (`export_user`). The renderer then stamps
+   * speaker_owner on the parts; anything driven by a program or another agent
+   * leaves it unset and its pages speaker-unknown.
+   */
+  ownerBasis?: Extract<SpeakerOwnerBasis, "session_user" | "export_user">;
 }
 
 /**

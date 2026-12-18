@@ -161,6 +161,7 @@ export const CONFIG_KEY_TYPES: Readonly<Record<string, ConfigValueType>> = {
   MEMRAIN_FACTS_MODEL: "string",
   MEMRAIN_FACTS_WRITE_BUDGET_USD: "string",
   MEMRAIN_FACT_DECAY: "flag",
+  MEMRAIN_FACT_TYPES: "flag",
   MEMRAIN_FEEDBACK: "flag",
   MEMRAIN_FILE_EXTRACT_MAX_BYTES: "int",
   MEMRAIN_FILE_EXTRACT_MAX_CHARS: "int",

@@ -33,6 +33,7 @@ import type { Engine } from "../core/engine/interface.ts";
 import { OperationError } from "../core/operation-error.ts";
 import type { ConnectorClient, ConnectorResponse, FetchFn } from "../core/connectors/client.ts";
 import { credentialMetas, getAccount, listAccounts, listAccountsPage, setAccountConfig, setAccountEnabled, type ConnectorAccount, type CredentialMeta } from "../core/connectors/accounts.ts";
+import { MAIL_SERVICES, MAIL_TIERS_CONFIG, MAIL_TIERS_SETTINGS, mailTiersSetting } from "../core/connectors/mail-tiers.ts";
 import { writeMemberAudit } from "../core/members.ts";
 import { ApiKeyConnectError, connectApiKey } from "../core/connectors/api-key-connect.ts";
 import { listAccountStatus, type AccountStatus } from "../core/connectors/account-status.ts";
@@ -355,6 +356,7 @@ function describeAccount(
     last_run: status?.last_run ?? null,
     needs_reconnect: status?.needs_reconnect ?? account.status === "needs_reconnect",
     grant_expiry: status?.grant_expiry ?? null,
+    ...(account.services.some((s) => MAIL_SERVICES.includes(s)) ? { mail_tiers: mailTiersSetting(account.config) } : {}),
   };
 }
 
@@ -435,6 +437,9 @@ export async function handleAdminConnectors(req: Request, url: URL, deps: AdminC
 
   const facts = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/facts$/.exec(p);
   if (facts) return factsAction(req, facts[1]!, deps);
+
+  const tiers = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/mail-tiers$/.exec(p);
+  if (tiers) return mailTiersAction(req, tiers[1]!, deps);
 
   const acct = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/(enable|disable|disconnect|preview|delete-data|retry-held|deletions\/confirm|deletions\/reject)$/.exec(p);
   if (acct) return accountAction(req, acct[1]!, acct[2]!, deps);
@@ -716,6 +721,38 @@ async function factsState(engine: Engine, id: string): Promise<{ on: boolean; ca
   );
   const row = r.rows[0];
   return row ? { on: row.on, cap: Number(row.cap), source_kind: row.source_kind } : null;
+}
+
+/**
+ * A mail account's tiers setting (connectors/mail-tiers.ts): `record` (the
+ * default) keeps bulk mail no model reads; `none` leaves bulk mail no one
+ * known wrote unstored from the next sync on. Saved in the account's config.
+ */
+async function mailTiersAction(req: Request, id: string, deps: AdminConnectorDeps): Promise<Response | null> {
+  if (req.method !== "GET" && req.method !== "POST") return null;
+  if (!UUID_RE.test(id)) return json({ error: "invalid account id" }, 400);
+  const engine = deps.storage.engine();
+  const account = await getAccount(engine, id);
+  if (!account) return json({ error: "account_not_found" }, 404);
+  if (!account.services.some((s) => MAIL_SERVICES.includes(s))) {
+    return json({ error: "no_mail", message: "Only a Gmail or Outlook mail account has mail tiers." }, 400);
+  }
+  if (req.method === "GET") return json({ account_id: id, mail_tiers: mailTiersSetting(account.config) });
+  if (await memberOwned(engine, account)) return json(MEMBER_SOURCE, 409);
+  const body = await readBody(req);
+  const value = body?.mail_tiers;
+  if (typeof value !== "string" || !(MAIL_TIERS_SETTINGS as readonly string[]).includes(value)) {
+    return json({ error: "invalid_mail_tiers", message: `mail_tiers is one of: ${MAIL_TIERS_SETTINGS.join(", ")}` }, 400);
+  }
+  const saved = await engine.transaction(async (tx) => {
+    const before = await lockAccountRow(tx, id);
+    if (!before) return null;
+    await setAccountConfig(tx, id, { [MAIL_TIERS_CONFIG]: value });
+    await writeConnectorAudit(tx, { accountId: id, action: "account_mail_tiers", detail: { from: mailTiersSetting(before.config), to: value } });
+    return (await getAccount(tx, id))!;
+  });
+  if (!saved) return json({ error: "account_not_found" }, 404);
+  return json({ ok: true, account_id: id, mail_tiers: mailTiersSetting(saved.config) });
 }
 
 /**

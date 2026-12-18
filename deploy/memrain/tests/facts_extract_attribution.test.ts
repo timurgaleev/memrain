@@ -74,13 +74,13 @@ describe("the extractor prompt", () => {
 describe("the claim identity includes the speaker", () => {
   it("an assistant's identical claim does not refresh the user's row", async () => {
     const user = await addFact(storage, {
-      entity_slug: "people/alice",
+      entity_slug: "people/alice-example",
       fact: "Use Postgres for the ledger.",
       written_by: "facts-extract",
       attributed_to: "user",
     });
     const assistant = await addFact(storage, {
-      entity_slug: "people/alice",
+      entity_slug: "people/alice-example",
       fact: "Use Postgres for the ledger.",
       written_by: "facts-extract",
       attributed_to: "assistant",
@@ -91,38 +91,38 @@ describe("the claim identity includes the speaker", () => {
 
     // The same speaker restating it is still a refresh, not a twin.
     const again = await addFact(storage, {
-      entity_slug: "people/alice",
+      entity_slug: "people/alice-example",
       fact: "Use Postgres for the ledger.",
       written_by: "facts-extract",
       attributed_to: "assistant",
     });
     expect(again).toMatchObject({ id: assistant.id, inserted: false });
 
-    const rows = await listFacts(storage, "people/alice", { decay: false });
+    const rows = await listFacts(storage, "people/alice-example", { decay: false });
     expect(rows.map((r) => r.attributed_to).sort()).toEqual(["assistant", "user"]);
     expect((await recallFact(storage, user.id!))?.attributed_to).toBe("user");
   });
 
   it("stores an unknown speaker as NULL, and a NULL claim matches only NULL", async () => {
     const a = await addFact(storage, {
-      entity_slug: "people/alice",
+      entity_slug: "people/alice-example",
       fact: "Likes tea.",
       attributed_to: "narrator",
     });
-    const b = await addFact(storage, { entity_slug: "people/alice", fact: "Likes tea." });
+    const b = await addFact(storage, { entity_slug: "people/alice-example", fact: "Likes tea." });
     expect(b).toMatchObject({ id: a.id, inserted: false });
-    const rows = await listFacts(storage, "people/alice", { decay: false });
+    const rows = await listFacts(storage, "people/alice-example", { decay: false });
     expect(rows.map((r) => r.attributed_to)).toEqual([null]);
   });
 
   it("a speaker's claim adopts the legacy row with no speaker instead of duplicating it", async () => {
     const legacy = await addFact(storage, {
-      entity_slug: "people/alice",
+      entity_slug: "people/alice-example",
       fact: "Prefers Postgres.",
       written_by: "facts-extract",
     });
     const user = await addFact(storage, {
-      entity_slug: "people/alice",
+      entity_slug: "people/alice-example",
       fact: "Prefers Postgres.",
       written_by: "facts-extract",
       attributed_to: "user",
@@ -130,18 +130,18 @@ describe("the claim identity includes the speaker", () => {
     expect(user).toMatchObject({ id: legacy.id, inserted: false });
     // The other speaker stays apart: the adopted row now belongs to the user.
     const assistant = await addFact(storage, {
-      entity_slug: "people/alice",
+      entity_slug: "people/alice-example",
       fact: "Prefers Postgres.",
       written_by: "facts-extract",
       attributed_to: "assistant",
     });
     expect(assistant.inserted).toBe(true);
-    const rows = await listFacts(storage, "people/alice", { decay: false });
+    const rows = await listFacts(storage, "people/alice-example", { decay: false });
     expect(rows.map((r) => r.attributed_to).sort()).toEqual(["assistant", "user"]);
   });
 
   it("keeps one chunk's user and assistant claims apart, and a re-emit dates only its own row", async () => {
-    const base = { entity_slug: "people/alice", fact: "Ship on Friday.", source_chunk_id: "c1" };
+    const base = { entity_slug: "people/alice-example", fact: "Ship on Friday.", source_chunk_id: "c1" };
     const user = await addFact(storage, { ...base, written_by: "w1", attributed_to: "user", valid_from: "2026-01-01" });
     const assistant = await addFact(storage, { ...base, written_by: "w2", attributed_to: "assistant", valid_from: "2026-01-01" });
     expect(user.inserted).toBe(true);
@@ -152,17 +152,17 @@ describe("the claim identity includes the speaker", () => {
     // tuple: it corrects the assistant row's date and leaves the user's alone.
     const again = await addFact(storage, { ...base, written_by: "w3", attributed_to: "assistant", valid_from: "2026-02-02" });
     expect(again.inserted).toBe(false);
-    const rows = await listFacts(storage, "people/alice", { decay: false });
+    const rows = await listFacts(storage, "people/alice-example", { decay: false });
     const byWho = Object.fromEntries(rows.map((r) => [r.attributed_to, r.valid_from]));
     expect(byWho).toEqual({ user: "2026-01-01", assistant: "2026-02-02" });
   });
 
   it("a speaker's chunk claim adopts a legacy row from the same chunk", async () => {
-    const base = { entity_slug: "people/alice", fact: "Ship on Monday.", source_chunk_id: "c2" };
+    const base = { entity_slug: "people/alice-example", fact: "Ship on Monday.", source_chunk_id: "c2" };
     const legacy = await addFact(storage, { ...base, written_by: "old-extractor" });
     const user = await addFact(storage, { ...base, written_by: "facts-extract", attributed_to: "user" });
     expect(user).toMatchObject({ id: legacy.id, inserted: false });
-    const rows = await listFacts(storage, "people/alice", { decay: false });
+    const rows = await listFacts(storage, "people/alice-example", { decay: false });
     expect(rows.map((r) => r.attributed_to)).toEqual(["user"]);
   });
 
@@ -183,7 +183,7 @@ describe("writeExtractedFacts", () => {
         {
           fact: "Assistant recommended pgvector.",
           kind: "belief",
-          entity: "people/alice",
+          entity: "people/alice-example",
           confidence: 0.8,
           notability: "medium",
           attributed_to: "assistant",
@@ -191,7 +191,7 @@ describe("writeExtractedFacts", () => {
         {
           fact: "Alice prefers Postgres.",
           kind: "preference",
-          entity: "people/alice",
+          entity: "people/alice-example",
           confidence: 0.9,
           notability: "high",
         },
@@ -199,7 +199,7 @@ describe("writeExtractedFacts", () => {
       { writtenBy: "facts-extract" },
     );
     expect(w.written).toBe(2);
-    const rows = await listFacts(storage, "people/alice", { decay: false, order: "recency" });
+    const rows = await listFacts(storage, "people/alice-example", { decay: false, order: "recency" });
     const byFact = Object.fromEntries(rows.map((r) => [r.fact, r.attributed_to]));
     expect(byFact).toEqual({
       "Assistant recommended pgvector.": "assistant",

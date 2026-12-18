@@ -28,6 +28,7 @@ import { hybridSearch, type SearchOptions } from "../core/search/index.ts";
 import { resolveSearchKnobs } from "../core/search/hybrid.ts";
 import { applyTokenBudget, estTokens } from "../core/search/token-budget.ts";
 import { matchQueryFacts, supersededClaims, type QueryFactBounds } from "../core/facts-query-match.ts";
+import { factTypesEnabled, readSlotHistory, type SlotHistory, type SlotReadScope } from "../core/fact-slots.ts";
 import { frameExternal, frameMarkedContent, markChunkTrust, markExternalChunks, readExternalTrust, readTrustTiers } from "../core/trust-frame.ts";
 import { meetsMinTrust, parseMinTrust, principalTier, type TrustTier } from "../core/trust-tier.ts";
 import { runTakeMutation } from "../core/synthesis/takes-write-page.ts";
@@ -166,6 +167,7 @@ import {
   extractFactsForPage,
   extractFactsOnDemand,
 } from "../core/facts-extract.ts";
+import { modelReadOptedOut } from "../core/model-read-opt-out.ts";
 import { getFactsQueue } from "../core/facts-queue.ts";
 import {
   getTimelineForDate,
@@ -2193,11 +2195,13 @@ async function callPageEdit(
  */
 function maybeEnqueueFactExtraction(
   storage: Storage,
-  page: { slug: string; type: string; markdown_body: string; source_id?: string; content_hash: string },
+  page: { slug: string; type: string; markdown_body: string; source_id?: string; content_hash: string; compiled_truth?: unknown },
   writeSource?: string,
   extractionBody = page.markdown_body,
 ): void {
   if (!factsExtractionEnabled()) return;
+  // A page whose truth keeps models away (model-read-opt-out.ts) is not read on write either.
+  if (modelReadOptedOut(page)) return;
   // Diary interiority is never mined for facts — a hard privacy invariant that
   // sits above the generic prose gate (which admits type 'journal').
   if (isDiaryPage(page.type, page.slug)) return;
@@ -3432,10 +3436,47 @@ async function callEntityFacts(
   if (query && !entitySlug) for (const fact of facts) {
     groups.set(fact.entity_slug, [...(groups.get(fact.entity_slug) ?? []), fact]);
   }
+  // A request narrowed to one page, a pattern or a session gets no history: it would show facts outside that narrowing.
+  const narrowed = opts.source_slug !== undefined || opts.grep !== undefined || opts.session !== undefined;
+  const history = redact || narrowed ? {} : await slotHistoryField(storage, facts, {
+    ...(readSources !== undefined ? { sourceIds: readSources } : {}),
+    ...(opts.visibility ? { visibility: opts.visibility } : {}),
+    ...(remote ? { excludeDiary: true } : {}),
+    ...(opts.knownAsOf ? { knownAsOf: new Date(opts.knownAsOf).toISOString() } : {}),
+  }, opts.since !== undefined ? new Date(opts.since).toISOString() : undefined);
   return jsonResult({ ok: true, entity_slug: entitySlug ?? null, facts: out,
     ...(query && !entitySlug ? { facts_groups: [...groups].map(([entity_slug, facts]) => ({ entity_slug, facts })) } : {}),
+    ...history,
     ...(hint ? { hint } : {}),
   });
+}
+
+/**
+ * With typed facts on, the history of every slot the shown facts carry, read
+ * under the caller's own scope: each value oldest first and when a later one
+ * ended it ("who led X before"). Absent when no slot changed.
+ */
+const SLOT_HISTORY_STINTS = 20;
+
+async function slotHistoryField(
+  storage: Storage,
+  facts: ReadonlyArray<{ source_id: string; entity_slug: string; slot?: { dimension: string } }>,
+  scope: SlotReadScope,
+  since?: string,
+): Promise<{ slot_history?: SlotHistory[] }> {
+  if (!factTypesEnabled()) return {};
+  const shown = facts.filter(f => f.slot);
+  const keys = new Map(shown.map(f => [`${f.source_id}\u0000${f.entity_slug}`, { source_id: f.source_id, entity_slug: f.entity_slug }]));
+  if (keys.size === 0) return {};
+  // Only the slots the shown facts carry; a value that ended before `since` is left out.
+  const slots = new Set(shown.map(f => `${f.source_id}\u0000${f.entity_slug}\u0000${f.slot!.dimension}`));
+  const from = since !== undefined ? new Date(since).getTime() : Number.NEGATIVE_INFINITY;
+  // The newest SLOT_HISTORY_STINTS values of each slot: the response stays bounded however often a value changed.
+  const history = (await readSlotHistory(storage.engine(), scope, [...keys.values()]))
+    .filter(h => slots.has(`${h.source_id}\u0000${h.entity_slug}\u0000${h.dimension}`))
+    .map(h => ({ ...h, stints: h.stints.filter(st => st.until === null || new Date(st.until).getTime() > from).slice(-SLOT_HISTORY_STINTS) }))
+    .filter(h => h.stints.length > 1);
+  return history.length > 0 ? { slot_history: history } : {};
 }
 
 async function callEntityTimeline(
@@ -3542,7 +3583,13 @@ async function callEntityRecall(
     };
     return jsonResult(budgeted(visible));
   }
-  return jsonResult(budgeted({ ok: true, ...visibleRecall }));
+  const kept = budgeted({ ok: true, ...visibleRecall });
+  // History of the facts the budget kept only.
+  const history = await slotHistoryField(storage, kept.facts as ReadonlyArray<{ source_id: string; entity_slug: string; slot?: { dimension: string } }>, {
+    ...(readSources !== undefined ? { sourceIds: readSources } : {}),
+    ...(remote ? { visibility: ["world"], excludeDiary: true } : {}),
+  });
+  return jsonResult({ ...kept, ...history });
 
   /**
    * One budget across all three arms. Without it a caller under a context

@@ -224,6 +224,8 @@ export async function autoThinkPhase(
         // pinned to `sourceId`, so pages/takes from another tenant must never
         // feed it (they would become durably attributed to this source).
         sourceIds: [sourceId],
+        // No reader asked: pages that opt out of model reads stay out of the prompt.
+        fenceModelOptOut: true,
         ...(opts.pagesFn ? { pagesFn: opts.pagesFn } : {}),
         ...(opts.embedFn !== undefined ? { embedFn: opts.embedFn } : {}),
       });

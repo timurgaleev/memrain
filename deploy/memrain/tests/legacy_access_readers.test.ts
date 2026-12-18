@@ -23,6 +23,7 @@ import { demoLoaded } from "../src/core/demo-brain.ts";
 import { memberAppSources } from "../src/core/collection-access.ts";
 import { NO_SOURCE_SENTINEL } from "../src/core/auth-info.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
+import { migrationIdsFrom, revertLaterThan } from "./helpers/migrations.ts";
 import { seedMember } from "./helpers/member-seed.ts";
 
 setDefaultTimeout(120_000);
@@ -123,18 +124,12 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const db = await open();
     const e = db.storage.engine();
     try {
-      const { revertMigration, runMigrations } = await import("../src/core/migrate.ts");
-      await revertMigration(e, 227);
-      await revertMigration(e, 226);
-      await revertMigration(e, 225);
-      await revertMigration(e, 224);
-      await revertMigration(e, 223);
-      await revertMigration(e, 222);
-      await revertMigration(e, 221);
+      const { runMigrations } = await import("../src/core/migrate.ts");
+      await revertLaterThan(e, 220);
       await brain(e);
       const rev = async () => Number((await e.query<{ r: string }>(`SELECT revision::text AS r FROM access_state`)).rows[0]!.r);
       const before = { sets: await snapshot(e), revision: await rev() };
-      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual([221, 222, 223, 224, 225, 226, 227]);
+      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual(migrationIdsFrom(221));
       expect({ sets: await snapshot(e), revision: await rev() }).toEqual(before);
     } finally { await db.close(); }
   });

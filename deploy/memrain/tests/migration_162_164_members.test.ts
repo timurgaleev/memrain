@@ -42,13 +42,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const e = db.storage.engine();
     try {
       // 221 dropped group_sources; take it back off to see 163's own work.
-      await revertMigration(e, 227);
-      await revertMigration(e, 226);
-      await revertMigration(e, 225);
-      await revertMigration(e, 224);
-      await revertMigration(e, 223);
-      await revertMigration(e, 222);
-      await revertMigration(e, 221);
+      await revertLaterThan(e, 220);
       for (const t of ["groups", "group_sources", "group_members"]) expect(await table(e, t)).toBe(t);
       await e.query(`INSERT INTO sources (id, kind, path_prefix) VALUES ('sales', 'other', 'sales/')`);
       await e.query(`INSERT INTO members (id) VALUES ('alice')`);

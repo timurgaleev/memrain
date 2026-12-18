@@ -90,6 +90,30 @@ describe("the indexer records the tier it used", () => {
   });
 });
 
+describe("a document that opts out of model reads gets no paid context", () => {
+  // Value: protects=no chunk of an opted-out document is sent to the contextual model, at index time or on a re-embed;
+  // fails_when=the indexer or the re-embed stops checking model-read-opt-out.ts; why_new=only connector pages were left out; seam=none
+  it("indexes it without calling the model", async () => {
+    let calls = 0;
+    const counting: LlmFn = async (input) => { calls++; return situating(input); };
+    await indexDocument(storage, { sourcePath: SRC, text: `---\nfacts_extraction: false\n---\n${doc([1, 2])}` }, { embedFn, contextualLlmFn: counting });
+    expect(calls).toBe(0);
+    // Like a connector page: no paid tier, and no wrapping unless MEMRAIN_CONTEXTUAL_RETRIEVAL asks for it.
+    expect((await tierRows()).map((r) => r.tier)).toEqual(["none", "none"]);
+  });
+
+  it("re-embeds it deterministic without calling the model", async () => {
+    await indexDocument(storage, { sourcePath: SRC, text: doc([1, 2]) }, { embedFn });
+    await storage.engine().query(`UPDATE documents SET frontmatter = frontmatter || '{"ingest_tier":"private"}'::jsonb WHERE source_path = $1`, [SRC]);
+    let calls = 0;
+    const counting: LlmFn = async (input) => { calls++; return situating(input); };
+    const r = await runContextualReembed(storage.engine(), { embed: embedFn, llmFn: counting, force: true });
+    expect(calls).toBe(0);
+    expect(r.chunks).toBe(2);
+    expect((await tierRows()).map((row) => row.tier)).toEqual(["deterministic", "deterministic"]);
+  });
+});
+
 describe("a re-embed never lowers a chunk's tier", () => {
   it("keeps an llm chunk when a forced re-embed runs without the LLM tier", async () => {
     await indexDocument(storage, { sourcePath: SRC, text: doc([1, 2]) }, { embedFn, contextualLlmFn: situating });

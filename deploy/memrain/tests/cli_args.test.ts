@@ -168,6 +168,15 @@ describe("strict flag validation", () => {
     );
   });
 
+  // Value: protects=connectors' --preview and --expect only reach `tiers`, the one subcommand that reads them;
+  // fails_when=`connectors github sync … --preview` is accepted and runs a real sync; why_new=the flags are new; seam=none
+  it("reads connectors' --preview and --expect only on tiers", () => {
+    expect(() => parseArgs(["connectors", "github", "sync", "o/r", "--preview"])).toThrow(/--preview is only read by 'connectors tiers'/);
+    expect(() => parseArgs(["connectors", "rotate-kek", "--expect", "abc"])).toThrow(/--expect is only read by 'connectors tiers'/);
+    expect(() => parseArgs(["connectors", "tiers", "--preview"])).not.toThrow();
+    expect(() => parseArgs(["connectors", "tiers", "--apply", "--expect", "abc"])).not.toThrow();
+  });
+
   it("accepts every flag the CLI actually reads", () => {
     for (const f of VALUELESS_FLAGS) expect(KNOWN_FLAGS.has(f)).toBe(true);
     for (const f of VALUE_FLAGS) expect(KNOWN_FLAGS.has(f)).toBe(true);

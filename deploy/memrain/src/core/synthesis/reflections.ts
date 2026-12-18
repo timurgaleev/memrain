@@ -35,6 +35,7 @@ import { BudgetTracker, BudgetExhausted } from "../budget.ts";
 import { callWithTruncationRetry } from "../llm/truncation.ts";
 import { filterWorthwhile, worthGateEnabled } from "./worth-gate.ts";
 import { quarantineFilterFragment } from "../quarantine.ts";
+import { modelReadablePageSql } from "../model-read-opt-out.ts";
 import { PAGE_MIRROR_PATH_SQL } from "../page-index.ts";
 import { recordSynthFailure, recordSynthSkip } from "./synth-failures.ts";
 
@@ -164,6 +165,7 @@ async function gatherTranscripts(
         AND p.slug NOT LIKE 'wiki/agents/%'
         AND length(btrim(p.markdown_body)) >= 200
         AND p.updated_at >= $3::timestamptz
+        AND ${modelReadablePageSql("p")}
         -- Text the gate quarantined in search is not fed to the model either.
         AND NOT EXISTS (
           SELECT 1 FROM documents qd

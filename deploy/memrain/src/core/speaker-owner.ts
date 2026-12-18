@@ -88,6 +88,23 @@ export function speakerOwnerFromTurns(
   return buildSpeakerOwner(label, basis, owned.length, member);
 }
 
+/** The member a source belongs to: the one holding it for her own connectors, else the one whose personal source it is. */
+function holderSql(source: string): string {
+  return `COALESCE((SELECT ms.member_id FROM member_sources ms WHERE ms.source_id = ${source}),
+                     (SELECT m.id FROM members m WHERE m.personal_source_id = ${source} AND m.status <> 'removed' ORDER BY m.id LIMIT 1))`;
+}
+
+/**
+ * Whom a transcript import into `sourceId` stamps as the owner: the member the
+ * source belongs to, else the brain's owner (`member: null`) on the `default`
+ * source. Any other source is nobody's own (a project or team source a client
+ * pushes into), so its pages get no marker: null.
+ */
+export async function transcriptImportOwner(engine: Pick<Engine, "query">, sourceId: string): Promise<{ member: string | null } | null> {
+  const holder = await sourceHolder(engine, sourceId);
+  return holder !== null ? { member: holder } : sourceId === "default" ? { member: null } : null;
+}
+
 export type SpeakerOwnerStatus = "trusted" | "absent" | "invalid" | "untrusted_writer" | "member_mismatch";
 export interface SpeakerOwnerRead { slug: string; source_id: string; status: SpeakerOwnerStatus; marker: SpeakerOwnerMarker | null }
 
@@ -100,8 +117,7 @@ export async function readSpeakerOwner(engine: Pick<Engine, "query">, page: { sl
   const r = await engine.query<{ marker: unknown; written_by: string | null; principal: string | null; holder: string | null }>(
     // scope: upstream the caller already read this page within its own scope
     `SELECT p.compiled_truth->'${SPEAKER_OWNER_KEY}' AS marker, v.written_by, v.written_by_principal AS principal,
-            COALESCE((SELECT ms.member_id FROM member_sources ms WHERE ms.source_id = p.source_id),
-                     (SELECT m.id FROM members m WHERE m.personal_source_id = p.source_id AND m.status <> 'removed' ORDER BY m.id LIMIT 1)) AS holder
+            ${holderSql("p.source_id")} AS holder
        FROM pages p
        LEFT JOIN LATERAL (SELECT pv.written_by, pv.written_by_principal FROM page_versions pv
                            WHERE pv.slug = p.slug ORDER BY pv.version_n DESC LIMIT 1) v ON true
@@ -115,12 +131,29 @@ export async function readSpeakerOwner(engine: Pick<Engine, "query">, page: { sl
   if (row.marker === null || row.marker === undefined) return read("absent");
   const marker = parseSpeakerOwner(row.marker);
   if (!marker) return read("invalid");
-  const writer = row.written_by ?? "";
-  const trustedWriter = row.principal === null &&
-    (SPEAKER_OWNER_WRITERS.includes(writer) || writer.startsWith(SPEAKER_OWNER_CONNECTOR_PREFIX));
-  if (!trustedWriter) return read("untrusted_writer");
-  const expected = row.holder ?? await ownerMemberId(engine);
-  const member = marker.member ?? null;
-  if (row.holder !== null ? member !== row.holder : member !== null && member !== expected) return read("member_mismatch");
+  if (!speakerOwnerWriterTrusted(row.written_by, row.principal)) return read("untrusted_writer");
+  if (!await speakerOwnerMemberHonored(engine, row.holder, marker.member ?? null)) return read("member_mismatch");
   return read("trusted", marker);
+}
+
+/** Whether a page version's writer may stamp the marker: a trusted importer, never a credential. */
+export function speakerOwnerWriterTrusted(writtenBy: string | null, principal: string | null): boolean {
+  const writer = writtenBy ?? "";
+  return principal === null && (SPEAKER_OWNER_WRITERS.includes(writer) || writer.startsWith(SPEAKER_OWNER_CONNECTOR_PREFIX));
+}
+
+/**
+ * Whether a marker for `member` (null: the brain's owner) is honored on a
+ * source `holder` holds (null: no member holds it).
+ */
+export async function speakerOwnerMemberHonored(engine: Pick<Engine, "query">, holder: string | null, member: string | null): Promise<boolean> {
+  if (holder !== null) return member === holder;
+  return member === null || member === await ownerMemberId(engine);
+}
+
+/** The member a source belongs to (holderSql), or null. */
+export async function sourceHolder(engine: Pick<Engine, "query">, sourceId: string): Promise<string | null> {
+  // scope: upstream the caller names the source it already works in
+  const r = await engine.query<{ holder: string | null }>(`SELECT ${holderSql("$1")} AS holder`, [sourceId]);
+  return r.rows[0]?.holder ?? null;
 }

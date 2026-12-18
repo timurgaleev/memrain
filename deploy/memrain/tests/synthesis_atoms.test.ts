@@ -164,6 +164,27 @@ describe("extractAtomsPhase", () => {
     expect(calls).toBe(0);
   });
 
+  // Value: protects=a page that opts out of model reads (model-read-opt-out.ts) never reaches this phase's model; fails_when=the phase's selection stops applying the shared predicate; why_new=only quarantine was covered; seam=none
+  it("never extracts from a document that opts out of model reads, nor from the mirror of such a page", async () => {
+    await seedDoc("fm", "F".repeat(500));
+    await engine.query(`UPDATE documents SET frontmatter = '{"facts_extraction":"false"}'::jsonb WHERE id = 'fm'`);
+    await engine.query(`INSERT INTO pages (slug, type, compiled_truth, markdown_body, content_hash, source_id)
+                        VALUES ('mail/x', 'connector-mail', '{"ingest_tier":"private","facts_extraction":false}'::jsonb, 'body', 'h', 'default')`);
+    await engine.query(`INSERT INTO documents (id, source_path, title, source_id) VALUES ('mirror', 'page://mail/x', 'x', 'default')`);
+    await engine.query(`INSERT INTO chunks (id, document_id, chunk_index, content) VALUES ('mirrorc0', 'mirror', 0, $1)`, ["M".repeat(500)]);
+    await seedDoc("open", "O".repeat(500));
+    const seen: string[] = [];
+    const llm: LlmFn = async (input) => {
+      seen.push(input.user);
+      return { text: "[]", modelId: "fake-nova" };
+    };
+    const r = await extractAtomsPhase(engine, { llmFn: llm });
+    expect(r.documentsScanned).toBe(1);
+    expect(seen.join("")).toContain("OOOO");
+    expect(seen.join("")).not.toContain("FFFF");
+    expect(seen.join("")).not.toContain("MMMM");
+  });
+
   // Value: protects=atoms come from notes, never from source code; fails_when=discoverDocuments stops
   // excluding kind=code; why_new=code documents were picked up as atom sources; seam=llmFn
   it("never extracts from a code document, and still extracts from a note", async () => {

@@ -104,9 +104,9 @@ describe("writeExtractedFacts canonicalization (2a)", () => {
   });
 
   it("falls back to the slugify floor for a novel entity", async () => {
-    const r = await writeExtractedFacts(storage, [xfact("Zorblax")]);
+    const r = await writeExtractedFacts(storage, [xfact("Zorblax Industries")]);
     expect(r.written).toBe(1);
-    expect((await listFacts(storage, "zorblax")).map((f) => f.fact)).toEqual(["Zorblax claim"]);
+    expect((await listFacts(storage, "zorblax-industries")).map((f) => f.fact)).toEqual(["Zorblax Industries claim"]);
   });
 
   it("skips a fact with no entity", async () => {
@@ -157,12 +157,12 @@ async function metaFor(slug: string): Promise<{ fact: string; kind: string | nul
 describe("addFact kind/notability (2b)", () => {
   it("persists a valid kind + notability", async () => {
     await addFact(storage, {
-      entity_slug: "people/alice",
+      entity_slug: "people/alice-example",
       fact: "founded Acme in 2017",
       kind: "event",
       notability: "high",
     });
-    expect(await metaFor("people/alice")).toEqual([
+    expect(await metaFor("people/alice-example")).toEqual([
       { fact: "founded Acme in 2017", kind: "event", notability: "high" },
     ]);
   });
@@ -174,21 +174,21 @@ describe("addFact kind/notability (2b)", () => {
   // unreadable kind now floors instead of dropping.
   it("floors an unrecognized kind and drops notability (never trips the CHECK)", async () => {
     await addFact(storage, {
-      entity_slug: "people/alice",
+      entity_slug: "people/alice-example",
       fact: "junk meta",
       kind: "nonsense",
       notability: "urgent",
     });
-    expect(await metaFor("people/alice")).toEqual([
+    expect(await metaFor("people/alice-example")).toEqual([
       { fact: "junk meta", kind: DEFAULT_FACT_KIND, notability: null },
     ]);
   });
 
   it("writeExtractedFacts threads kind + notability through", async () => {
     await writeExtractedFacts(storage, [
-      { fact: "likes tea", kind: "preference", entity: "Bob", confidence: 0.9, notability: "low" },
+      { fact: "likes tea", kind: "preference", entity: "Bob Lane", confidence: 0.9, notability: "low" },
     ]);
-    expect(await metaFor("bob")).toEqual([
+    expect(await metaFor("bob-lane")).toEqual([
       { fact: "likes tea", kind: "preference", notability: "low" },
     ]);
   });

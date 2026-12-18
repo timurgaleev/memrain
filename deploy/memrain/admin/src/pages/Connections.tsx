@@ -46,6 +46,7 @@ import { WebhooksSection } from "./ConnectionWebhooks.tsx";
 import { TelegramCard } from "./ConnectionTelegram.tsx";
 import { UnreadSourcesBanner } from "./ConnectionUnreadSources.tsx";
 import { FactsPanel, FactsSummary, OnOffBadge } from "./ConnectionFacts.tsx";
+import { MailTiersRow } from "./ConnectionMailTiers.tsx";
 import { withReauth } from "../lib/passkey-ceremony.ts";
 import { parseHash } from "../lib/route.ts";
 
@@ -501,6 +502,7 @@ function AccountRow({ account: a, grouped, connectorsOn, keyBased, onOpen, onDon
                 {a.facts_extraction ? "Change" : "Set up"}
               </button>
             </dd>
+            <MailTiersRow account={a} onSaved={onDone} />
             <dt>Saved in</dt><dd>source <span className="mono">{a.source_id}</span></dd>
             <dt>Permissions</dt>
             <dd>

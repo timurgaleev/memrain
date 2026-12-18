@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { migrationsThrough } from "./helpers/migration-120.ts";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { revertMigration, runMigrations } from "../src/core/migrate.ts";
+import { migrationIdsFrom, revertLaterThan } from "./helpers/migrations.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
 
 const hasTable = async (e: Engine) => (await e.query<{ n: number }>(
@@ -17,13 +18,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const e = db.storage.engine();
     try {
       // 221 dropped the table again; take it back off to see 200's own work.
-      await revertMigration(e, 227);
-      await revertMigration(e, 226);
-      await revertMigration(e, 225);
-      await revertMigration(e, 224);
-      await revertMigration(e, 223);
-      await revertMigration(e, 222);
-      await revertMigration(e, 221);
+      await revertLaterThan(e, 220);
       expect(await hasTable(e)).toBe(true);
       await e.query(`INSERT INTO credential_read_shared (credential_kind, credential_id, actor, via) VALUES ('token', '7', 'ops', 'cli')`);
       await expect(e.query(`INSERT INTO credential_read_shared (credential_kind, credential_id, actor, via) VALUES ('token', '7', 'ops', 'cli')`)).rejects.toThrow();
@@ -74,7 +69,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await e.query(`DELETE FROM sources WHERE id = 'wiki'`);
       expect((await e.query(`SELECT 1 FROM source_share_restrictions`)).rows).toEqual([]);
       // 221 then removes the lists again (an empty brain is switched by it).
-      expect((await runMigrations(e)).applied.map(m => m.id)).toEqual([221, 222, 223, 224, 225, 226, 227]);
+      expect((await runMigrations(e)).applied.map(m => m.id)).toEqual(migrationIdsFrom(221));
       expect(await hasTable(e)).toBe(false);
       expect((await runMigrations(e)).applied).toEqual([]);
     } finally { await db.close(); }

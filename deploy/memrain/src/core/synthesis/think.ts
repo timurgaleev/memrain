@@ -47,6 +47,7 @@ import { isDiarySourcePath } from "../pages.ts";
 import { pageContentDate, questionDateWindow, resolveThinkTemporalContext } from "./think-temporal.ts";
 import { thinkQuoteVerifyEnabled, verifyQuotes, type QuoteCheck } from "./quote-verify.ts";
 import { quarantineFilterFragment } from "../quarantine.ts";
+import { dropOptedOutHits, takeSourceOptOutSql } from "../model-read-opt-out.ts";
 import { frameForRead, markExternalChunks, readTrustTiers } from "../trust-frame.ts";
 import { meetsMinTrust, type TrustTier } from "../trust-tier.ts";
 
@@ -194,6 +195,11 @@ export interface ThinkOptions {
    */
   fenceOwnerOnly?: boolean;
   /**
+   * A run no reader asked for (auto-think, deep-synth): drop pages that opt
+   * out of model reads (core/model-read-opt-out.ts) from every page stream.
+   */
+  fenceModelOptOut?: boolean;
+  /**
    * Drop pages below this trust tier (core/trust-tier.ts) from every page
    * stream. Set by the background synthesis no reader asked for, so outside
    * text never reaches a paid prompt on its own.
@@ -299,6 +305,19 @@ interface TakeGatherRow {
   kind: string;
   weight: number;
   domain: string | null;
+}
+
+/** Takes whose source document opts out of model reads are dropped, for a run no reader asked for. */
+async function dropOptedOutTakes(engine: Engine, takes: TakeGatherRow[]): Promise<TakeGatherRow[]> {
+  if (takes.length === 0) return takes;
+  const r = await engine.query<{ take_key: string }>(
+    // scope: upstream the caller already scoped these takes; this only drops opted-out ones
+    `SELECT t.take_key FROM synth_takes t WHERE t.take_key = ANY($1::text[]) AND ${takeSourceOptOutSql("t")}`,
+    [takes.map((t) => t.take_key)],
+  );
+  if (r.rows.length === 0) return takes;
+  const out = new Set(r.rows.map((row) => row.take_key));
+  return takes.filter((t) => !out.has(t.take_key));
 }
 
 /** Neutralize a value before it lands inside an XML attribute. sourcePath is a
@@ -1475,8 +1494,10 @@ async function runThinkSteps(
   // trajectories), not only the hybrid pages; an inferred question day keeps
   // its own narrower graph rule.
   const explicitWindow = questionWindow ? undefined : window;
-  const fence = async (hits: SearchHit[]): Promise<SearchHit[]> =>
-    fenceOwnerOnlyHits(engine, opts.fenceDiary ? hits.filter((h) => !isDiarySourcePath(h.sourcePath)) : hits, opts.fenceOwnerOnly === true);
+  const fence = async (hits: SearchHit[]): Promise<SearchHit[]> => {
+    const kept = await fenceOwnerOnlyHits(engine, opts.fenceDiary ? hits.filter((h) => !isDiarySourcePath(h.sourcePath)) : hits, opts.fenceOwnerOnly === true);
+    return opts.fenceModelOptOut === true ? dropOptedOutHits(engine, kept) : kept;
+  };
   const rawPagesFn = opts.pagesFn ?? ((q, kk) => gatherPages(storage, q, kk, scopeIds, window, opts.embedQuery, diagnostics.note, opts.minTrust));
   const pagesFn = async (q: string, kk: number): Promise<SearchHit[]> =>
     markExternalChunks(engine, await keepMinTrust(engine, await fence(await rawPagesFn(q, kk)), opts.minTrust, scopeIds), scopeIds);
@@ -1489,7 +1510,8 @@ async function runThinkSteps(
       : Promise.resolve<TakeGatherRow[]>([]),
   ]);
   // Fuse the keyword + vector take streams (RRF, dedup by take_key).
-  const takes = takesVec.length > 0 ? fuseTakeStreams(takesKw, takesVec, maxTakes) : takesKw;
+  const fused = takesVec.length > 0 ? fuseTakeStreams(takesKw, takesVec, maxTakes) : takesKw;
+  const takes = opts.fenceModelOptOut === true ? await dropOptedOutTakes(engine, fused) : fused;
   traceGather(trace, "pages", hybridPages, Date.now() - gatherStarted);
   trace({ step: "gather", note: "takes", count: takes.length });
 

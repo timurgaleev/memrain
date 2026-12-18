@@ -21,6 +21,7 @@ import { createHash } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
 import { takeOwnerSourceSql, takeOwnerFilterSql, currentTakeGradeSql } from "./takes-owner.ts";
 import { notSynthesizedDocSql } from "../page-index.ts";
+import { docOptOutSql, dropOptedOutHits, modelReadableDocSql, takeSourceOptOutSql } from "../model-read-opt-out.ts";
 import { Storage } from "../storage.ts";
 import { hybridSearch } from "../search/hybrid.ts";
 import { resolveLlmFn, type LlmFn, type LlmCallResult } from "../llm/haiku.ts";
@@ -379,7 +380,8 @@ async function discoverTakeDocuments(
       engine,
       `d.deleted_at IS NULL
           AND ${quarantineFilterFragment("d")}
-          AND ${notSynthesizedDocSql("d")}`,
+          AND ${notSynthesizedDocSql("d")}
+          AND ${modelReadableDocSql("d")}`,
       cursor,
     );
     if (page.ids.length > 0) {
@@ -934,8 +936,10 @@ export async function hybridEvidence(
     ...(opts.since ? { since: opts.since } : {}),
     ...(opts.embedQuery ? { embedQuery: opts.embedQuery } : {}),
   });
-  if (hits.length === 0) return `No corpus evidence found for claim: ${claim}`;
-  return hits
+  // Grading hands the evidence to a model: a page that opts out of model reads is left out.
+  const readable = await dropOptedOutHits(storage.engine(), hits);
+  if (readable.length === 0) return `No corpus evidence found for claim: ${claim}`;
+  return readable
     .map((h, i) => `[${i + 1}] (${h.sourcePath}) ${h.content.slice(0, 800)}`)
     .join("\n\n");
 }
@@ -959,10 +963,11 @@ async function keywordEvidence(
     // be graded against another tenant's chunks. Unscoped
     // (operator / legacy) takes keep the whole-corpus scan.
     const params: unknown[] = [needle];
-    let scope = "";
+    // scope: upstream an opt-out check on the chunk's own document; it only narrows the read below
+    let scope = ` AND NOT EXISTS (SELECT 1 FROM documents od WHERE od.id = chunks.document_id AND ${docOptOutSql("od")})`;
     if (typeof sourceId === "string" && sourceId.length > 0) {
       params.push(sourceId);
-      scope = ` AND EXISTS (SELECT 1 FROM documents d WHERE d.id = chunks.document_id AND d.source_id = $${params.length})`;
+      scope += ` AND EXISTS (SELECT 1 FROM documents d WHERE d.id = chunks.document_id AND d.source_id = $${params.length})`;
     }
     const { rows } = await engine.query<{ content: string }>(
       `SELECT content FROM chunks
@@ -1052,12 +1057,15 @@ export async function gradeTakesPhase(
     // eligible statuses because operator-authored fence rows enter as
     // 'accepted' and are exactly the takes calibration wants judged; only
     // 'rejected' stays out. A resolved or superseded take is never re-graded.
+    // scope: upstream the documents read is an opt-out check on the take's own source; it only narrows this read
     `SELECT t.id, t.take_key, t.claim_text, ${takeOwnerSourceSql("t")} AS source_id, t.generated_at
        FROM synth_takes t
       WHERE ${takeOwnerSourceSql("t")} IS NOT NULL AND t.status IN ('queued', 'graded', 'accepted')
         AND t.active
         AND t.resolved_at IS NULL
         AND t.generated_at <= now() - ($2 * interval '1 day')
+        -- A claim drawn from a source that has since opted out of model reads is not sent to the judge.
+        AND NOT ${takeSourceOptOutSql("t")}
         AND NOT EXISTS (
           SELECT 1 FROM synth_take_grades g
            WHERE g.take_id = t.id AND g.prompt_version = $1 AND ${currentTakeGradeSql("g", "t")}

@@ -43,7 +43,7 @@ import type { Storage } from "./storage.ts";
 import type { Engine } from "./engine/interface.ts";
 import { validateSlug, getPage, lockPageSlugs } from "./pages.ts";
 import { parseFactsFence } from "./facts-fence.ts";
-import { fenceBounds } from "./fence-shared.ts";
+import { fenceBounds, hasRepeatedFenceMarker } from "./fence-shared.ts";
 import { deadlockSafeTransaction } from "./retry.ts";
 import { LEGACY_FENCE_WRITER } from "./brand.ts";
 import { readQuarantineVerdict } from "./quarantine.ts";
@@ -104,7 +104,7 @@ export async function reconcileFactsForPage(
   removed: number;
   added: number;
   unchanged?: number;
-  skipped?: "malformed_rows" | "mixed_fence_brands" | "quarantined";
+  skipped?: "malformed_rows" | "mixed_fence_brands" | "quarantined" | "repeated_fence";
   fenceAbsent?: true;
   retained?: number;
   superseded_rows?: number[];
@@ -137,6 +137,12 @@ export async function reconcileFactsForPage(
       `[memrain] facts-reconcile skipped for '${pageSlug}' (both memrain: and memex: facts fences present)`,
     );
     return { removed: 0, added: 0, skipped: "mixed_fence_brands" };
+  }
+  // Repeated-fence guard: the parser reads one block, so projecting it would
+  // delete the rows only the page's other block holds.
+  if (hasRepeatedFenceMarker(body, "facts")) {
+    console.warn(`[memrain] facts-reconcile skipped for '${pageSlug}' (the facts fence repeats; merge it into one block)`);
+    return { removed: 0, added: 0, skipped: "repeated_fence" };
   }
   // Absent fence: keep the prior projection untouched and say how much of it
   // there is, so the caller can surface facts that outlive their fence.

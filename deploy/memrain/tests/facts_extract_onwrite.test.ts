@@ -41,7 +41,7 @@ function fakeSonnet(): { fn: SonnetFn; calls: () => number } {
           {
             fact: "prefers tea over coffee",
             kind: "preference",
-            entity: "people/alice",
+            entity: "people/alice-example",
             confidence: 0.9,
             notability: "medium",
           },
@@ -278,7 +278,7 @@ describe("extractFactsForPage", () => {
     );
     expect(rows.rows).toHaveLength(1);
     // slugifyEntity kebab-slugs each path segment, preserving the namespace.
-    expect(rows.rows[0]!.entity_slug).toBe("people/alice");
+    expect(rows.rows[0]!.entity_slug).toBe("people/alice-example");
     expect(rows.rows[0]!.source_id).toBe("tenant-a");
     expect(rows.rows[0]!.source_slug).toBe("notes/alice-sync");
   });

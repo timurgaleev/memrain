@@ -10,6 +10,9 @@ export interface ConnectorNotice {
   created_at: string;
 }
 
+/** What a mail account does with bulk mail no one known wrote: keep it unread by AI, or not save it. */
+export type MailTiersSetting = "record" | "none";
+
 export interface ConnectorAccountView {
   id: string;
   source_id: string;
@@ -28,6 +31,8 @@ export interface ConnectorAccountView {
   /** Paid fact extraction from this account's pages, and its own daily cap. */
   facts_extraction?: boolean;
   facts_cap_usd_daily?: number;
+  /** A mail account's bulk mail setting (absent on accounts without mail). */
+  mail_tiers?: MailTiersSetting;
   last_success_at: string | null;
   held_items: number;
   held_deletes: number;

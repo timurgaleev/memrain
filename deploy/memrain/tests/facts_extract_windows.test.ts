@@ -42,7 +42,7 @@ function counting(): { fn: SonnetFn; users: string[] } {
     users.push(input.user);
     const n = users.length;
     return {
-      text: JSON.stringify({ facts: [{ fact: `Claim ${n}.`, kind: "fact", entity: "people/alice" }] }),
+      text: JSON.stringify({ facts: [{ fact: `Claim ${n}.`, kind: "fact", entity: "people/alice-example" }] }),
       modelId: "eu.anthropic.claude-sonnet-4-6-v1:0",
       usage: { inputTokens: 100, outputTokens: 20 },
     };

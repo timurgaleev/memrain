@@ -219,7 +219,7 @@ describe("memrain transcripts ingest run controls", () => {
     const sonnetFn: SonnetFn = async () => {
       calls++;
       return {
-        text: JSON.stringify({ facts: [{ fact: "keeps one-line notes", kind: "preference", entity: "people/alice", confidence: 0.9, notability: "medium" }] }),
+        text: JSON.stringify({ facts: [{ fact: "keeps one-line notes", kind: "preference", entity: "people/alice-example", confidence: 0.9, notability: "medium" }] }),
         modelId: "eu.anthropic.claude-sonnet-4-6",
         usage: { inputTokens: 100, outputTokens: 40 },
       };

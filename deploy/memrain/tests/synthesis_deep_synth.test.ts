@@ -81,6 +81,26 @@ describe("runDeepSynthPhase", () => {
     expect(prompts.join("\n")).not.toContain("Leeds");
   });
 
+  // Value: protects=a page that opts out of model reads (model-read-opt-out.ts) never reaches this phase's model; fails_when=the phase's selection stops applying the shared predicate; why_new=only quarantine was covered; seam=none
+  it("leaves a page that opts out of model reads out of the pages it gathers", async () => {
+    const embedFn = (t: string) => Promise.resolve(deterministicEmbed(t));
+    await indexDocument(storage, { sourcePath: "notes/held.md", text: "---\nfacts_extraction: false\n---\n# Held\n\nThe warehouse moves to Leeds." }, { embedFn });
+    await indexDocument(storage, { sourcePath: "notes/plan.md", text: "# Plan\n\nThe warehouse moves to York." }, { embedFn });
+    const hits = (await engine.query<{ chunkId: string; documentId: string; sourcePath: string; content: string }>(
+      `SELECT c.id::text AS "chunkId", d.id AS "documentId", d.source_path AS "sourcePath", c.content
+         FROM chunks c JOIN documents d ON d.id = c.document_id ORDER BY d.source_path`,
+    )).rows.map(r => ({ ...r, title: null, score: 1, intent: "topic" }) as SearchHit);
+    const prompts: string[] = [];
+    const sonnet: SonnetFn = async (input) => {
+      prompts.push(JSON.stringify(input));
+      return { text: okResponse, modelId: "eu.anthropic.claude-sonnet-4-6", usage: { inputTokens: 100, outputTokens: 50 } };
+    };
+    const r = await runDeepSynthPhase(storage, { questions: ["Where does the warehouse move?"], sonnetFn: sonnet, pagesFn: async () => hits });
+    expect(r.syntheses[0]!.pagesGathered).toBe(1);
+    expect(prompts.join("\n")).toContain("York");
+    expect(prompts.join("\n")).not.toContain("Leeds");
+  });
+
   it("retains quote diagnostics from the shared think path", async () => {
     const result = await runDeepSynthPhase(storage, {
       questions: ["What is the project?"],

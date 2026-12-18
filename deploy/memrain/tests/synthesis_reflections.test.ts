@@ -114,6 +114,18 @@ describe("reflectionsPhase", () => {
     expect(lastPrompt).not.toContain("Entry 1:");
   });
 
+  // Value: protects=a page that opts out of model reads (model-read-opt-out.ts) never reaches this phase's model; fails_when=the phase's selection stops applying the shared predicate; why_new=only quarantine was covered; seam=none
+  it("leaves a page that opts out of model reads out of the prompt", async () => {
+    const slugs = await seedTranscripts(3);
+    await putPage(storage, {
+      slug: slugs[0]!, type: "note", title: "Journal 1", markdown_body: transcriptBody(1), source_id: "default",
+      compiled_truth: { ingest_tier: "private", facts_extraction: false },
+    });
+    await reflectionsPhase(storage, { sonnetFn: fakeSonnet("[]") });
+    expect(lastPrompt).toContain("Entry 2:");
+    expect(lastPrompt).not.toContain("Entry 1:");
+  });
+
   it("writes a reflection page from structured output, citing transcripts", async () => {
     const slugs = await seedTranscripts(3);
     const payload = JSON.stringify([

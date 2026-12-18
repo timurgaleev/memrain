@@ -213,6 +213,18 @@ describe("patternsPhase", () => {
     expect((await getPage(storage, "patterns/deadline-anxiety"))?.markdown_body).toBe("human edit");
   });
 
+  // Value: protects=a page that opts out of model reads (model-read-opt-out.ts) never reaches this phase's model; fails_when=the phase's selection stops applying the shared predicate; why_new=only quarantine was covered; seam=none
+  it("leaves a reflection that opts out of model reads out of the prompt", async () => {
+    const slugs = await seedReflections(4);
+    await putPage(storage, {
+      slug: slugs[0]!, type: "note", title: "Reflection 1", markdown_body: "Felt anxious about the deadline again today. Entry 1.",
+      source_id: "default", compiled_truth: { facts_extraction: false },
+    });
+    await patternsPhase(storage, { sonnetFn: fakeSonnet("[]") });
+    expect(lastPrompt).toContain("Entry 2.");
+    expect(lastPrompt).not.toContain("Entry 1.");
+  });
+
   it("shows existing pattern pages to the model so a known theme keeps its slug", async () => {
     await seedReflections(3);
     await putPage(storage, {

@@ -88,6 +88,23 @@ describe("autoThinkPhase", () => {
     expect(page!.markdown_body).toContain("What is the status of auth?");
   });
 
+  // Value: protects=a page that opts out of model reads (model-read-opt-out.ts) never reaches this phase's model; fails_when=the phase's selection stops applying the shared predicate; why_new=only quarantine was covered; seam=none
+  it("keeps a page that opts out of model reads out of the prompt", async () => {
+    await storage.engine().query(
+      `INSERT INTO documents (id, source_path, title, frontmatter) VALUES ('held', 'notes/held.md', 'Held', '{"ingest_tier":"private"}'::jsonb)`,
+    );
+    const pagesFn = async () => [
+      { chunkId: "c1", documentId: "d1", sourcePath: "notes/roadmap.md", title: "Roadmap", content: "Auth is planned for the roadmap.", score: 1, intent: "other" },
+      { chunkId: "c2", documentId: "held", sourcePath: "notes/held.md", title: "Held", content: "Auth was promised privately to the clinic.", score: 0.9, intent: "other" },
+    ] as unknown as SearchHit[];
+    await autoThinkPhase(storage, {
+      sonnetFn: fakeSonnet(JSON.stringify({ answer: "Auth is planned.", citations: [], gaps: [] })),
+      pagesFn, embedFn: null, questions: ["What is the status of auth?"], cooldownHours: 0,
+    });
+    expect(lastPrompt).toContain("Auth is planned for the roadmap");
+    expect(lastPrompt).not.toContain("promised privately");
+  });
+
   it("does not persist an empty synthesis", async () => {
     const r = await autoThinkPhase(storage, {
       sonnetFn: fakeSonnet("not json at all"),

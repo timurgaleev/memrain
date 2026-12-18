@@ -7,7 +7,7 @@
  * Untrusted turn text is run through the shared prompt-injection sanitizer and
  * fenced in <turn>…</turn> before the model sees it.
  */
-import { parseFrontmatter } from "./frontmatter.ts";
+import { bodyOptsOut, pageOptOutSql } from "./model-read-opt-out.ts";
 import type { Storage } from "./storage.ts";
 import { createHash } from "node:crypto";
 import { pageEntityHints } from "./facts-extract-hints.ts";
@@ -23,6 +23,9 @@ import {
 } from "./llm/date-grounding.ts";
 import { stripPastedContent } from "./transcripts/pasted-content.ts";
 import { inferSubject, resolveOwnerEntity } from "./facts-owner.ts";
+import { readSpeakerOwner, type SpeakerOwnerBasis } from "./speaker-owner.ts";
+import { ownerIdentity } from "./owner-identity.ts";
+import { ownerMemberId } from "./brain-owner.ts";
 import { buildGazetteer, type GazetteerEntry } from "./gazetteer.ts";
 import { PAGE_MIRROR_PATH_SQL, isSynthesizedPageSlug } from "./page-index.ts";
 import { quarantineFilterFragment } from "./quarantine.ts";
@@ -52,10 +55,12 @@ import {
 } from "./ingest-log.ts";
 import { keepQuietClaims, keptQuiet, windowMessages } from "./fact-keep-quiet.ts";
 import { RowGateError, rowHoldVerdict } from "./write-gate-rows.ts";
+import { factTypesEnabled } from "./fact-slots.ts";
+import { ENTITY_TYPES } from "./search/entity-anchor.ts";
 import {
   SLOT_KINDS,
   SLOT_TAG_MAX_FACTS,
-  SLOT_TAG_WORST_CASE,
+  slotTagWorstCase,
   tagSlots,
   type SlotCandidate,
   type SlotTagResult,
@@ -513,6 +518,12 @@ export interface ExtractTurnOptions {
    * absent → the line says the date is unknown.
    */
   observationDate?: string | null;
+  /**
+   * The speaker the page's trusted speaker_owner marker names as the owner,
+   * and the owner's entity: the extractor is told to file that speaker's
+   * first-person claims there.
+   */
+  owner?: { label: string; entity: string };
 }
 
 /** Cap + sanitize caller-supplied entity hints before they reach the prompt:
@@ -565,7 +576,7 @@ export interface ExtractTurnResult {
  */
 export function buildExtractorUserMessage(
   turnText: string,
-  opts: { observationDate?: string | null; entityHints?: string[] } = {},
+  opts: { observationDate?: string | null; entityHints?: string[]; owner?: { label: string; entity: string } } = {},
 ): string {
   const { text: unpasted } = stripPastedContent(turnText);
   const { text: clean } = sanitizeForPrompt(unpasted, EXTRACT_WINDOW_CHARS);
@@ -574,7 +585,10 @@ export function buildExtractorUserMessage(
     hints.length > 0
       ? `Known canonical entity slugs (prefer these over inventing new names): ${hints.join(", ")}\n`
       : "";
-  return `${observationDateLine(opts.observationDate)}\n${hintBlock}<turn>\n${clean}\n</turn>`;
+  const ownerLine = opts.owner
+    ? `The brain's owner is the speaker labelled ${JSON.stringify(opts.owner.label)} in this conversation. Set entity to ${JSON.stringify(opts.owner.entity)} for that speaker's first-person claims about themselves.\n`
+    : "";
+  return `${observationDateLine(opts.observationDate)}\n${hintBlock}${ownerLine}<turn>\n${clean}\n</turn>`;
 }
 
 /**
@@ -595,6 +609,7 @@ export async function extractFactsFromTurn(
   const user = buildExtractorUserMessage(turnText, {
     observationDate: opts.observationDate ?? null,
     ...(opts.entityHints ? { entityHints: opts.entityHints } : {}),
+    ...(opts.owner ? { owner: opts.owner } : {}),
   });
   const maxTokens = opts.maxTokens ?? DEFAULT_EXTRACTION_MAX_TOKENS;
   const call = (cap: number) =>
@@ -692,6 +707,51 @@ export function slugifyEntity(name: string): string | null {
 }
 
 /**
+ * The key an entity no page backs is filed under: its slug, except that a
+ * person key (`people/…`) needs at least two words. A first name alone
+ * ("people/alice") names nobody in particular, and facts filed under it pile
+ * onto the wrong people, so it gives null: the caller keeps the fact on its
+ * source page instead (the ledger has no entity-less row). Any other key is
+ * kept as before: a bare one-word name ("memrain", "acme") is mostly a
+ * project, company or product, and the extractor gives no type to tell a
+ * person from one, so only the `people/` namespace marks a person.
+ */
+export function unbackedEntityKey(name: string): string | null {
+  const slug = slugifyEntity(name);
+  if (slug === null) return null;
+  const parts = slug.split("/").filter(Boolean);
+  if (parts[0] !== "people" || parts.length !== 2) return slug;
+  return (parts.at(-1) ?? "").split("-").filter(Boolean).length >= 2 ? slug : null;
+}
+
+/** The first word of an owner slug's name (`people/ora-lee` gives `ora`), or null. */
+export function ownerFirstName(ownerSlug: string | null | undefined): string | null {
+  return (ownerSlug ?? "").split("/").pop()?.split("-").find(Boolean) ?? null;
+}
+
+/** Whether `text` holds `name` as a whole word ("Ann" is not in "Annual"), case ignored. */
+export function namesWord(text: string, name: string): boolean {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|[^\\p{L}\\p{N}_])${escaped}(?:$|[^\\p{L}\\p{N}_])`, "iu").test(text);
+}
+
+const GENERIC_OWNER_LABELS = new Set(["user", "owner", "self", "me", "the user", "the owner"]);
+
+/**
+ * Whether the extractor named the owner: the owner entity itself, or (for a
+ * claim the owner made) the owner's own speaker label, or its name part when
+ * the label is `Name <address>`. A generic label such as `User` never counts.
+ */
+function namesOwner(f: ExtractedFact, owner: string, label: string | undefined): boolean {
+  const e = (f.entity ?? "").trim().toLowerCase();
+  if (e === "") return false;
+  if (e === owner) return true;
+  if (f.attributed_to !== "user" || !label || GENERIC_OWNER_LABELS.has(label.trim().toLowerCase())) return false;
+  const full = label.trim().toLowerCase();
+  return e === full || e === full.replace(/\s*<[^<>]*>$/, "");
+}
+
+/**
  * Persist extracted facts into the entity_facts ledger via the existing
  * `addFact` path. Facts with no resolvable entity are skipped (a fact ledger is
  * keyed by entity). Returns the count written. Best-effort per fact — one bad
@@ -702,8 +762,11 @@ export function slugifyEntity(name: string): string | null {
  * instead of attaching to the existing `people/alice-smith`. So each entity is
  * run through the shared slug-canonicalize cascade (exact → alias → exact-tail
  * → prefix → trgm-with-margin) first; only a CONFIDENT unique match reattaches
- * onto an existing page. Anything ambiguous falls back to the slugify floor
- * (the prior behavior), so a genuinely new entity still gets its own row. The
+ * onto an existing page. Anything ambiguous falls back to the slugify floor,
+ * so a genuinely new entity still gets its own row, except a one-word
+ * `people/` key (unbackedEntityKey): that first name stays on the live source
+ * page's slug, the name kept in the claim's text. The owner's own first name
+ * is never held: it keeps its key. The
  * resolver is per-batch (its cache collapses a repeated mention to one DB hit).
  */
 export async function writeExtractedFacts(
@@ -732,8 +795,14 @@ export async function writeExtractedFacts(
      * changes nothing.
      */
     firstParty?: boolean;
-    /** Owner entity slug for `firstParty`; omitted → MEMRAIN_OWNER_ENTITY. */
+    /** Owner entity slug for `firstParty` and `ownerLabel`; omitted → MEMRAIN_OWNER_ENTITY. */
     ownerEntity?: string;
+    /**
+     * The speaker label the page's trusted speaker_owner marker names: a claim
+     * the extractor files under the owner entity or under that label lands on
+     * the owner entity.
+     */
+    ownerLabel?: string;
     /** Insert-time dedup / supersede knobs threaded to addFact (default OFF). */
     dedup?: NonNullable<Parameters<typeof addFact>[1]["dedup"]>;
     /**
@@ -773,15 +842,25 @@ export async function writeExtractedFacts(
     ...(opts.sourceId ? { sourceIds: [opts.sourceId] } : {}),
   });
   const owner =
-    opts.firstParty === true
+    opts.firstParty === true || opts.ownerLabel !== undefined
       ? resolveOwnerEntity(opts.ownerEntity ?? process.env["MEMRAIN_OWNER_ENTITY"])
       : null;
+  const ownerName = ownerFirstName(opts.ownerEntity ?? resolveOwnerEntity(process.env["MEMRAIN_OWNER_ENTITY"]));
   // Built on the first owner claim only, so a batch without one reads nothing.
   let gazetteer: GazetteerEntry[] | undefined;
   // `exact`: the person was named exactly (the owner, a gazetteer name, or an
   // exact slug, alias or tail match). Only those facts are slot-tagged: a slot
   // ends the entity's earlier value, so a prefix or fuzzy guess must not.
   const planned: Array<{ f: ExtractedFact; slug: string; exact: boolean; validFrom: ReturnType<typeof resolveValidFrom> }> = [];
+  // Whether the source page is a live page of this source: read once, on the first fact it would hold.
+  let sourceLive: boolean | undefined;
+  const sourcePageLive = async (): Promise<boolean> => {
+    sourceLive ??= (await storage.engine().query(
+      `SELECT 1 FROM pages WHERE slug = $1 AND source_id = $2 AND deleted_at IS NULL LIMIT 1`,
+      [opts.sourceSlug, opts.sourceId ?? "default"],
+    )).rows.length > 0;
+    return sourceLive;
+  };
   for (const f of facts) {
     // Notability gate: high-only drops non-HIGH facts.
     if (notabilityFilter === "high-only" && f.notability !== "high") {
@@ -793,7 +872,8 @@ export async function writeExtractedFacts(
     // owner slug is used as given — it names the operator's page exactly.
     let slug: string | null;
     let exact = true;
-    if (owner !== null && f.entity === null && f.attributed_to === "user") {
+    let heldFact: string | undefined;
+    if (owner !== null && opts.firstParty === true && f.entity === null && f.attributed_to === "user") {
       if (gazetteer === undefined) {
         try {
           gazetteer = await buildGazetteer(storage, opts.sourceSlug ?? "", opts.sourceId ? [opts.sourceId] : undefined);
@@ -804,6 +884,8 @@ export async function writeExtractedFacts(
       }
       // A claim whose subject is a known entity is about it, not the speaker.
       slug = inferSubject(f.fact, gazetteer) ?? owner;
+    } else if (owner !== null && namesOwner(f, owner, opts.ownerLabel)) {
+      slug = owner;
     } else {
       // A placeholder entity ("team", "unknown", "the user") would mint a junk
       // page, or resolve onto one, and every later fact would hang another edge
@@ -816,11 +898,25 @@ export async function writeExtractedFacts(
       // ambiguous / novel entity degrades to the legacy slugify floor.
       try {
         const r = await resolver.resolve(f.entity);
-        slug = r.resolved ? r.slug : slugifyEntity(f.entity);
+        slug = r.resolved ? r.slug : unbackedEntityKey(f.entity);
         exact = r.resolved && EXACT_RESOLVE_STAGES.has(r.stage);
       } catch {
-        slug = slugifyEntity(f.entity);
+        slug = unbackedEntityKey(f.entity);
         exact = false;
+      }
+      // A first name no page uniquely backs names nobody yet: the fact stays on
+      // the live page it came from instead of minting a key. The name goes into
+      // the claim's own text, so two people's held claims never collapse into
+      // one row and the name is searched and gated like the rest of the claim.
+      // The owner's first name is never held: it keeps the key it had before
+      // the rule, like every other name the extractor gives no person type.
+      if (slug === null && ownerName !== null && slugifyEntity(f.entity.split("/").pop() ?? "") === ownerName) {
+        slug = slugifyEntity(f.entity);
+      } else if (slug === null && opts.sourceSlug && await sourcePageLive()) {
+        const name = (f.entity.split("/").filter(Boolean).pop() ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
+        slug = opts.sourceSlug;
+        exact = false;
+        if (name !== "" && !namesWord(f.fact, name)) heldFact = `${name}: ${f.fact}`;
       }
     }
     // The observation date is prompt context only: a claim the model left
@@ -834,7 +930,7 @@ export async function writeExtractedFacts(
       skipped += 1;
       continue;
     }
-    planned.push({ f, slug, exact, validFrom });
+    planned.push({ f: heldFact === undefined ? f : { ...f, fact: heldFact }, slug, exact, validFrom });
   }
   // Before the paid slot call: a batch the gate cannot assess stops here.
   const gated = opts.gateOnError === "throw"
@@ -925,7 +1021,10 @@ async function gateHeldFirst(
 /** Resolver stages that name an existing page exactly (no prefix, name-variant or fuzzy guess). */
 const EXACT_RESOLVE_STAGES: ReadonlySet<string> = new Set(["redirect", "exact", "alias", "exact_tail"]);
 
-/** Slots by planned index for facts about a live person page named exactly, tagged in batches. */
+/**
+ * Slots by planned index for facts about a live person page named exactly
+ * (with typed facts on, also a company, organization or project page), tagged in batches.
+ */
 async function slotsFor(
   storage: Storage,
   planned: ReadonlyArray<{ f: ExtractedFact; slug: string; exact: boolean }>,
@@ -935,14 +1034,18 @@ async function slotsFor(
   const out = new Map<number, { dimension: string; value: string }>();
   const kinds = planned.flatMap((p, i) => p.exact && SLOT_KINDS.has(p.f.kind) ? [i] : []);
   if (kinds.length === 0) return out;
-  const people = new Map((await storage.engine().query<{ slug: string; title: string | null }>(
-    `SELECT slug, title FROM pages WHERE source_id = $1 AND deleted_at IS NULL AND type = 'person' AND slug = ANY($2::text[])`,
-    [sourceId, [...new Set(kinds.map((i) => planned[i]!.slug))]],
-  )).rows.map((p) => [p.slug, p.title || p.slug]));
+  const types = factTypesEnabled() ? ENTITY_TYPES : ["person"];
+  const people = new Map((await storage.engine().query<{ slug: string; title: string | null; type: string }>(
+    `SELECT slug, title, type FROM pages WHERE source_id = $1 AND deleted_at IS NULL AND type = ANY($3::text[]) AND slug = ANY($2::text[])`,
+    [sourceId, [...new Set(kinds.map((i) => planned[i]!.slug))], types],
+  )).rows.map((p) => [p.slug, { name: p.title || p.slug, type: p.type }]));
   const picked = kinds.filter((i) => people.has(planned[i]!.slug));
   for (let start = 0; start < picked.length; start += SLOT_TAG_MAX_FACTS) {
     const batch = picked.slice(start, start + SLOT_TAG_MAX_FACTS);
-    const slots = await tag(batch.map((i) => ({ fact: planned[i]!.f.fact, person: people.get(planned[i]!.slug)!, entity_slug: planned[i]!.slug })));
+    const slots = await tag(batch.map((i) => {
+      const page = people.get(planned[i]!.slug)!;
+      return { fact: planned[i]!.f.fact, person: page.name, type: page.type, entity_slug: planned[i]!.slug };
+    }));
     if (slots === null) break;
     batch.forEach((i, n) => { if (slots[n]) out.set(i, slots[n]!); });
   }
@@ -957,7 +1060,7 @@ async function slotsFor(
 function budgetedSlotTagger(budget: BudgetTracker, modelId: string, sonnetFn?: SonnetFn) {
   const fn = resolveSonnetFn(sonnetFn, { modelId, feature: "facts_extract" });
   return async (candidates: SlotCandidate[]): Promise<SlotTagResult["slots"] | null> => {
-    const hold = budget.reserve(modelId, SLOT_TAG_WORST_CASE);
+    const hold = budget.reserve(modelId, slotTagWorstCase());
     if (hold === null) return null;
     let result: SlotTagResult;
     try {
@@ -1014,8 +1117,6 @@ const MIN_EXTRACTION_BODY_CHARS = 80;
 
 export type EligibilityResult = { ok: true } | { ok: false; reason: string };
 
-const OFF_VALUES: ReadonlySet<string> = new Set(["false", "no", "off", "0"]);
-
 /**
  * A page whose frontmatter sets `facts_extraction: false` is left out of
  * automatic extraction, on write and in the backfill: a draft still being
@@ -1023,9 +1124,7 @@ const OFF_VALUES: ReadonlySet<string> = new Set(["false", "no", "off", "0"]);
  * the line puts it back in.
  */
 export function factsExtractionOptedOut(body: string | undefined): boolean {
-  if (body === undefined || !body.startsWith("---")) return false;
-  const value = parseFrontmatter(body).frontmatter.facts_extraction;
-  return value === false || (typeof value === "string" && OFF_VALUES.has(value.trim().toLowerCase()));
+  return bodyOptsOut(body);
 }
 
 /**
@@ -1224,24 +1323,45 @@ function errorClass(e: unknown): string {
 }
 
 /**
- * Owner mapping rule for the page path: a page is first-party — its `user`
- * turns are the operator's own — only when it is a `transcripts/` page owned
- * by the operator's `default` source. A tenant token can only write under its
- * own source, so a session it pushed never maps onto the owner, whatever the
- * model labels its speakers; a slug with no live page on file never maps
- * either. Even then only facts the model attributes to `user` map (see
- * `writeExtractedFacts`). The conversation-command path decides per turn
- * instead, from the turn's speaker label (`isOwnerSpeaker`).
+ * Whether a `transcripts/` page records an agent-driven session (its user
+ * turns are another agent's, never the owner's). Which speaker is the owner
+ * is the page's speaker_owner marker alone (pageSpeakerOwner): a transcript
+ * without one is speaker-unknown, whatever source it is in. The
+ * conversation-command path decides per turn instead, from the turn's speaker
+ * label (`isOwnerSpeaker`).
  */
-async function transcriptAttribution(storage: Storage, slug: string, sourceId: string): Promise<{ firstParty: boolean; agent: boolean }> {
-  if (!slug.startsWith("transcripts/")) return { firstParty: false, agent: false };
+async function transcriptAttribution(storage: Storage, slug: string, sourceId: string): Promise<{ agent: boolean }> {
+  if (!slug.startsWith("transcripts/")) return { agent: false };
   const r = await storage.engine().query<{ source_id: string; origin: string | null }>(
     `SELECT source_id, compiled_truth->>'transcript_origin' AS origin
        FROM pages WHERE slug = $1 AND source_id = $2 AND deleted_at IS NULL`,
     [slug, sourceId],
   );
-  const page = r.rows[0];
-  return { firstParty: page?.source_id === "default" && page.origin !== "agent", agent: page?.origin === "agent" };
+  return { agent: r.rows[0]?.origin === "agent" };
+}
+
+/**
+ * The owner a page's trusted speaker_owner marker names (speaker-owner.ts):
+ * the label, the basis, and the entity of the member the marker is for (the
+ * brain's owner when it names none). Null when the marker is absent or not
+ * honored, or that person has no entity in this source: the page stays
+ * speaker-unknown, as before.
+ */
+async function pageSpeakerOwner(storage: Storage, slug: string, sourceId: string): Promise<{ label: string; basis: SpeakerOwnerBasis; entity: string } | null> {
+  try {
+    const read = await readSpeakerOwner(storage.engine(), { slug, source_id: sourceId });
+    if (read?.status !== "trusted" || !read.marker) return null;
+    const member = read.marker.member;
+    const forOwner = member === undefined || member === await ownerMemberId(storage.engine());
+    // MEMRAIN_OWNER_ENTITY is the brain owner's page: never another member's.
+    const identity = await ownerIdentity(storage.engine(), forOwner ? {} : { member, env: "" });
+    const entity = identity.entity;
+    if (!entity || (entity.source_id !== null && entity.source_id !== sourceId)) return null;
+    return { label: read.marker.label, basis: read.marker.basis, entity: entity.slug };
+  } catch (e) {
+    console.error(`[facts-extract] speaker owner unreadable, ${slug} stays speaker-unknown: ${errorClass(e)}`);
+    return null;
+  }
 }
 
 export async function pageObservationDate(
@@ -1287,10 +1407,10 @@ async function isQuarantinedPage(
   expectedHash: string,
 ): Promise<boolean> {
   if (isSynthesizedPageSlug(slug)) return true;
-  let row: { title: string | null; markdown_body: string; fresh: boolean; quarantined: boolean } | undefined;
+  let row: { title: string | null; markdown_body: string; fresh: boolean; quarantined: boolean; opted_out: boolean } | undefined;
   try {
-    const r = await storage.engine().query<{ title: string | null; markdown_body: string; fresh: boolean; quarantined: boolean }>(
-      `SELECT p.title, p.markdown_body,
+    const r = await storage.engine().query<{ title: string | null; markdown_body: string; fresh: boolean; quarantined: boolean; opted_out: boolean }>(
+      `SELECT p.title, p.markdown_body, ${pageOptOutSql("p")} AS opted_out,
               COALESCE(d.frontmatter->>'page_content_hash' = p.content_hash
                        AND COALESCE(d.frontmatter->>'page_title', '') = COALESCE(p.title, ''), false) AS fresh,
               COALESCE(NOT (${quarantineFilterFragment("d")}), false) AS quarantined
@@ -1307,6 +1427,8 @@ async function isQuarantinedPage(
     return true;
   }
   if (!row) return true;
+  // Checked again when the job runs: a page that opted out of model reads after it was queued is not read.
+  if (row.opted_out === true) return true;
   if (row?.fresh === true) return row.quarantined === true;
   if (!sanityGateEnabled()) return false;
   return assessContentSanity({
@@ -1376,6 +1498,7 @@ async function extractFactsForPageRun(
       ? opts.observationDate
       : await pageObservationDate(storage, opts.slug, opts.sourceId);
   const entityHints = await pageEntityHints(storage, opts.slug, sourceId);
+  const speaker = await pageSpeakerOwner(storage, opts.slug, sourceId);
 
   const facts: ExtractedFact[] = [];
   let windowsRun = 0;
@@ -1396,6 +1519,7 @@ async function extractFactsForPageRun(
         modelId,
         observationDate,
         entityHints,
+        ...(speaker ? { owner: { label: speaker.label, entity: speaker.entity } } : {}),
         // The truncation retry widens the SAME hold taken above — nothing
         // here bills past `cap`.
         canAffordRetry: (projected) => budget.widen(hold, modelId, projected),
@@ -1538,7 +1662,11 @@ async function extractFactsForPageRun(
     writtenBy: opts.writtenBy ?? ON_WRITE_WRITER,
     ...(opts.gateOnError ? { gateOnError: opts.gateOnError } : {}),
     ...(opts.notabilityFilter ? { notabilityFilter: opts.notabilityFilter } : {}),
-    firstParty: attribution.firstParty,
+    // An AI-session or export page's only human speaker is the owner, so a user
+    // claim left without an entity is theirs; on mail or chat it may be anyone's.
+    // Only a trusted marker says so: an unmarked transcript maps no claim to the owner.
+    firstParty: speaker?.basis === "session_user" || speaker?.basis === "export_user",
+    ...(speaker ? { ownerEntity: speaker.entity, ownerLabel: speaker.label } : {}),
     ...(opts.sourceId ? { sourceId: opts.sourceId } : {}),
     tagSlots: budgetedSlotTagger(budget, modelId, opts.sonnetFn),
   });

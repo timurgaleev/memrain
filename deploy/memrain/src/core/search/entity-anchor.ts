@@ -43,7 +43,7 @@ export const ENTITY_ANCHOR_MAX = 10;
 /** RRF weight of the list: on par with the title arm. */
 export const ENTITY_ANCHOR_WEIGHT = 1.0;
 
-const ENTITY_TYPES = ["person", "company", "organization", "project"];
+export const ENTITY_TYPES = ["person", "company", "organization", "project"];
 
 /** Default OFF; `MEMRAIN_ENTITY_ANCHOR=1` turns the list on. */
 export function entityAnchorEnabled(raw: string | undefined = process.env["MEMRAIN_ENTITY_ANCHOR"]): boolean {

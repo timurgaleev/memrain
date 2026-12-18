@@ -72,6 +72,7 @@ import { planWriteGate } from "./write-gate-index.ts";
 import type { Storage } from "./storage.ts";
 import type { Engine } from "./engine/interface.ts";
 import { isConnectorPageMirror } from "./connectors/page-kind.ts";
+import { documentOptedOut } from "./model-read-opt-out.ts";
 import type { TrustTier } from "./trust-tier.ts";
 import {
   checkLocalWriteOwner,
@@ -453,7 +454,9 @@ async function indexDocumentBody(
   // connector pipeline handles under its own caps.
   const llmActive =
     (contextualLlmEnabled() || opts.contextualLlmFn !== undefined) && !isCode && !skipEmbed && !keywordOnly &&
-    !(await isConnectorPageMirror(storage.engine(), input.sourcePath));
+    !(await isConnectorPageMirror(storage.engine(), input.sourcePath)) &&
+    // Nor does a document that opts out of model reads (model-read-opt-out.ts).
+    !(await documentOptedOut(storage.engine(), { sourcePath: input.sourcePath, sourceId: input.sourceId ?? null, frontmatter }));
   const wrapActive =
     (contextualRetrievalEnabled() || llmActive) && !isCode;
   const deterministicPrefix = wrapActive

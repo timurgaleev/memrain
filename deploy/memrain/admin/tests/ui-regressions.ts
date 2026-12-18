@@ -934,6 +934,21 @@ try {
     await page.getByText(`Daily caps for ${OWNER}: $2.50 and 100 items.`, { exact: false }).waitFor();
     assert.deepEqual(automation.posts, [{ path: `/admin/api/connectors/${account().id}/caps`, body: { spend_cap_usd_daily: 2.5, item_cap_daily: 100 } }]);
   });
+  await check("Connections saves a mail account's bulk mail setting, explained behind its (i), and shows none on an account without mail", "connections", async (page) => {
+    const mail = account({ id: "2a3b4c5d-6e7f-4a8b-9c0d-1e2f3a4b5c6d", source_id: "mail", services: ["gmail"], account_label: "mail@example.test", mail_tiers: "record" });
+    automation.reset(scenario({ accounts: [account(), mail] }));
+    await manage(page, OWNER);
+    await page.getByRole("button", { name: `Edit daily caps for ${OWNER}` }).waitFor();
+    assert.equal(await page.getByLabel("Bulk mail", { exact: true }).count(), 0);
+    await manage(page, "mail@example.test");
+    const select = page.getByLabel("Bulk mail", { exact: true });
+    await select.waitFor();
+    assert.equal(await select.inputValue(), "record");
+    await page.getByRole("button", { name: "About Bulk mail" }).waitFor();
+    await select.selectOption("none");
+    await page.getByText("Bulk mail no one you know wrote is no longer saved for mail@example.test", { exact: false }).waitFor();
+    assert.deepEqual(automation.posts, [{ path: `/admin/api/connectors/accounts/${mail.id}/mail-tiers`, body: { mail_tiers: "none" } }]);
+  });
   await check("A bring-your-own app shows the callback to register and saves its client", "connections", async (page) => {
     automation.reset(scenario({ accounts: [] }));
     await openTab(page, "Add account");

@@ -9,7 +9,7 @@
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { createHash } from "node:crypto";
 import { storageEngines } from "./helpers/storage-engines.ts";
-import { revertMigration } from "../src/core/migrate.ts";
+import { revertLaterThan } from "./helpers/migrations.ts";
 import { countQueries } from "./helpers/query-count.ts";
 import { registerSource } from "../src/core/sources.ts";
 import type { MemberActor } from "../src/core/members.ts";
@@ -279,13 +279,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     try {
       const e = db.storage.engine();
       // Built as the switch found the brain: members added before it, then the collections written by hand.
-      await revertMigration(e, 227);
-      await revertMigration(e, 226);
-      await revertMigration(e, 225);
-      await revertMigration(e, 224);
-      await revertMigration(e, 223);
-      await revertMigration(e, 222);
-      await revertMigration(e, 221);
+      await revertLaterThan(e, 220);
       for (const id of ["person-tom", "person-alice", "tom-mail"]) await registerSource(e, { id, kind: "other", pathPrefix: `/${id}` });
       await seedMember(e, "tom", { personalSource: "person-tom" }, OPS);
       await e.query(`INSERT INTO member_sources (source_id, member_id, kind) VALUES ('tom-mail', 'tom', 'mailbox')`);

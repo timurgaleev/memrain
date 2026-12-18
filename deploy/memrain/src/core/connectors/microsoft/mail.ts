@@ -58,7 +58,7 @@
 import { createHash } from "node:crypto";
 import type { ConnectorClient, ConnectorResponse } from "../client.ts";
 import { renderMailThread } from "../render.ts";
-import { privateSendersFromEnv } from "../mail-tiers.ts";
+import { applyNoneTier, hasStoredPage, knownPersonAddresses, mailTiersSetting, privateSendersFromEnv } from "../mail-tiers.ts";
 import { retentionDays } from "../retention.ts";
 import { syncItemFromPage } from "../sync-item.ts";
 import { ownAddresses, shortHash, type ConnectorContext, type MailAttachment, type MailMessage, type MailThread, type Person } from "../model.ts";
@@ -104,7 +104,7 @@ const DELTA_SELECT = "conversationId,receivedDateTime,parentFolderId";
 const BACKFILL_PAGE = 1000;
 const MESSAGE_SELECT = [
   "conversationId", "parentFolderId", "receivedDateTime", "sentDateTime", "isDraft", "subject", "from", "sender",
-  "toRecipients", "ccRecipients", "replyTo", "body", "internetMessageId", "internetMessageHeaders", "categories", "changeKey",
+  "toRecipients", "ccRecipients", "replyTo", "body", "internetMessageId", "internetMessageHeaders", "categories", "changeKey", "flag",
 ].join(",");
 const ATTACHMENT_EXPAND = "attachments($select=name,contentType,size,isInline)";
 
@@ -274,6 +274,7 @@ export function normalizeOutlookMessage(m: Json, sentFolderIds: ReadonlySet<stri
     precedence: precedence === "" ? null : precedence,
     listId: headers.has("list-id"),
     sent: typeof m.parentFolderId === "string" && sentFolderIds.has(m.parentFolderId),
+    flagged: isRecord(m.flag) && m.flag.flagStatus === "flagged",
     replyTo: people(m.replyTo, MAX_REPLY_TO).map(p => p.email).filter((a): a is string => a !== null),
     calendarMethod: MEETING_METHOD[odataType] ?? null,
   };
@@ -565,12 +566,16 @@ class Adapter implements SyncAdapter {
     if (normalized === null) return { kind: "gone" };
     if (normalized.newestMs < this.windowLow()) return { kind: "old" };
     const label = this.account.accountLabel ?? "";
+    const tiers = mailTiersSetting(this.account.config);
     const ctx: ConnectorContext = {
-      service: "outlook_mail", accountLabel: label, ownAddresses: ownAddresses(label, this.account.config),
-      privateSenders: privateSendersFromEnv(this.env),
+      service: "outlook_mail", accountLabel: label, ownAddresses: ownAddresses(label, this.account.config), member: this.account.memberId ?? null,
+      privateSenders: privateSendersFromEnv(this.env), mailTiers: tiers,
+      ...(tiers === "none" && this.engine ? { knownAddresses: await knownPersonAddresses(this.engine, normalized.thread.messages) } : {}),
     };
     try {
-      return { kind: "item", item: syncItemFromPage(renderMailThread(ctx, normalized.thread), normalized.version, { enrich: true }) };
+      const page = renderMailThread(ctx, normalized.thread);
+      const stored = page.truth["ingest_tier"] === "none" && this.engine !== null && await hasStoredPage(this.engine, this.account.id, conversationId);
+      return { kind: "item", item: applyNoneTier(page, normalized.version, stored) ?? syncItemFromPage(page, normalized.version, { enrich: true }) };
     } catch (e) {
       // The message can quote mail text; only the error's kind is kept.
       return { kind: "item", item: { externalId: conversationId, version: normalized.version, failure: { code: "render_failed", message: `the conversation could not be rendered (${e instanceof Error ? e.name : "error"})` } } };

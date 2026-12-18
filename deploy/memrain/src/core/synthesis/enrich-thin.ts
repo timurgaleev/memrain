@@ -30,6 +30,7 @@ import { BudgetTracker, BudgetExhausted } from "../budget.ts";
 import { callWithTruncationRetry } from "../llm/truncation.ts";
 import { parseModelJson } from "../llm/json-output.ts";
 import { quarantineFilterFragment } from "../quarantine.ts";
+import { modelReadablePageSql } from "../model-read-opt-out.ts";
 import { PAGE_MIRROR_PATH_SQL } from "../page-index.ts";
 import { recordLineageRefs } from "../folder-rules.ts";
 
@@ -164,6 +165,7 @@ async function gatherThinPages(
         AND slug NOT LIKE 'drafts/%'
         AND slug NOT LIKE 'drift-reports/%'
         AND slug NOT LIKE 'wiki/agents/%'
+        AND ${modelReadablePageSql("pages")}
         AND length(btrim(coalesce(markdown_body, ''))) < $3
       ORDER BY length(btrim(coalesce(markdown_body, ''))) ASC, updated_at ASC
       LIMIT $4`,
@@ -191,6 +193,8 @@ async function gatherEvidence(
         AND p.source_id = $2
         AND p.slug <> $1
         AND length(btrim(coalesce(p.markdown_body, ''))) >= 40
+        -- A neighbour that opts out of model reads (a private or record mail thread) is not evidence.
+        AND ${modelReadablePageSql("p")}
         -- Text the gate quarantined in search is not fed to the model either.
         AND NOT EXISTS (
           SELECT 1 FROM documents qd

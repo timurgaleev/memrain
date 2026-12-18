@@ -111,8 +111,8 @@ describe("the extractor", () => {
 describe("valid_from on the write paths", () => {
   it("the conversation command prefers the model's date to the turn's", async () => {
     const { fn, users } = recording([
-      { fact: "Alice flew to Lisbon the week of 2026-03-02.", kind: "event", entity: "people/alice", valid_from: "2026-03-02" },
-      { fact: "Alice likes Lisbon.", kind: "preference", entity: "people/alice" },
+      { fact: "Alice flew to Lisbon the week of 2026-03-02.", kind: "event", entity: "people/alice-example", valid_from: "2026-03-02" },
+      { fact: "Alice likes Lisbon.", kind: "preference", entity: "people/alice-example" },
     ]);
     await runExtractConversationFacts(storage, {
       text: "[2026-03-09 10:00] Alice: I flew to Lisbon last week and loved it.\n",
@@ -120,7 +120,7 @@ describe("valid_from on the write paths", () => {
       modelId: MODEL,
     });
     expect(users[0]!.split("\n")[0]).toStartWith("Observation date: 2026-03-09 ");
-    const rows = await listFacts(storage, "people/alice", { decay: false });
+    const rows = await listFacts(storage, "people/alice-example", { decay: false });
     const byFact = Object.fromEntries(rows.map((r) => [r.fact, r.valid_from]));
     expect(byFact).toEqual({
       "Alice flew to Lisbon the week of 2026-03-02.": "2026-03-02",
@@ -140,7 +140,7 @@ describe("valid_from on the write paths", () => {
     expect(await pageObservationDate(storage, "transcripts/chatgpt/abc-p1", undefined)).toBe("2026-03-09");
     expect(await pageObservationDate(storage, "transcripts/chatgpt/missing", undefined)).toBeNull();
 
-    const { fn, users } = recording([{ fact: "Alice likes Lisbon.", kind: "preference", entity: "people/alice" }]);
+    const { fn, users } = recording([{ fact: "Alice likes Lisbon.", kind: "preference", entity: "people/alice-example" }]);
     const r = await extractFactsForPage(storage, {
       slug: "transcripts/chatgpt/abc-p1",
       type: "conversation",
@@ -150,7 +150,7 @@ describe("valid_from on the write paths", () => {
     });
     expect(r.factsWritten).toBe(1);
     expect(users[0]!.split("\n")[0]).toStartWith("Observation date: 2026-03-09 ");
-    const rows = await listFacts(storage, "people/alice", { decay: false });
+    const rows = await listFacts(storage, "people/alice-example", { decay: false });
     expect(rows[0]!.valid_from).toBeNull();
   });
 });

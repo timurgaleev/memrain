@@ -35,7 +35,7 @@ function fakeSonnet(): SonnetFn {
         {
           fact: "prefers tea",
           kind: "preference",
-          entity: "people/alice",
+          entity: "people/alice-example",
           confidence: 0.8,
           notability: "medium",
         },
@@ -112,6 +112,16 @@ describe("conversationFactsBackfillPhase", () => {
     expect(third.factsWritten).toBe(1);
   });
 
+  // Value: protects=a page that opts out of model reads (model-read-opt-out.ts) never reaches this phase's model; fails_when=the phase's selection stops applying the shared predicate; why_new=only quarantine was covered; seam=none
+  it("never selects a page whose truth opts out of model reads", async () => {
+    let calls = 0;
+    const counting: SonnetFn = async (input) => { calls += 1; return fakeSonnet()(input); };
+    await putPage(storage, { slug: "meetings/held", type: "meeting", markdown_body: LONG_BODY, compiled_truth: { ingest_tier: "private" } });
+    const r = await conversationFactsBackfillPhase(storage, { sonnetFn: counting });
+    expect(calls).toBe(0);
+    expect(r.pagesConsidered).toBe(0);
+  });
+
   it("leaves out a page whose search mirror is quarantined", async () => {
     await putPage(storage, { slug: "notes/held", type: "note", markdown_body: LONG_BODY });
     const e = storage.engine();
@@ -158,7 +168,7 @@ describe("output cap", () => {
     const facts = Array.from({ length: 10 }, (_, i) => ({
       fact: `Alice confirmed detail number ${i} of the Acme rollout plan`,
       kind: "fact",
-      entity: "people/alice",
+      entity: "people/alice-example",
       confidence: 0.8,
       notability: "medium",
     }));
@@ -188,7 +198,7 @@ describe("output cap", () => {
     await putPage(storage, { slug: "notes/endless", type: "note", markdown_body: LONG_BODY });
     const facts = Array.from({ length: 3 }, (_, i) => ({
       fact: `Alice confirmed detail number ${i} of the Acme rollout plan`,
-      kind: "fact", entity: "people/alice", confidence: 0.8, notability: "medium",
+      kind: "fact", entity: "people/alice-example", confidence: 0.8, notability: "medium",
     }));
     const cut = `${JSON.stringify({ facts }).slice(0, -2)},{"fact":"Alice confirmed det`;
     const caps: number[] = [];
@@ -344,7 +354,7 @@ describe("zero-yield memo (facts_backfill_scans)", () => {
     await putPage(storage, { slug: "notes/alice-sync", type: "note", markdown_body: LONG_BODY });
     await storage.engine().query(
       `INSERT INTO entity_facts (entity_slug, fact, source_slug, source_id, written_by)
-       VALUES ('people/alice', 'prefers tea', 'notes/alice-sync', 'default', 'facts-extract')`,
+       VALUES ('people/alice-example', 'prefers tea', 'notes/alice-sync', 'default', 'facts-extract')`,
     );
     const r = await conversationFactsBackfillPhase(storage, { sonnetFn: fakeSonnet() });
     expect(r.pagesConsidered).toBe(0);
@@ -354,7 +364,7 @@ describe("zero-yield memo (facts_backfill_scans)", () => {
     await putPage(storage, { slug: "notes/alice-sync", type: "note", markdown_body: LONG_BODY });
     await storage.engine().query(
       `INSERT INTO entity_facts (entity_slug, fact, source_slug, source_id, written_by, written_at)
-       VALUES ('people/alice', 'prefers tea', 'notes/alice-sync', 'default', 'facts-extract', NOW() - interval '1 hour')`,
+       VALUES ('people/alice-example', 'prefers tea', 'notes/alice-sync', 'default', 'facts-extract', NOW() - interval '1 hour')`,
     );
     const r = await conversationFactsBackfillPhase(storage, { sonnetFn: fakeSonnet() });
     expect(r.pagesConsidered).toBe(1);

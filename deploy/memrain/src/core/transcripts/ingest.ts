@@ -39,6 +39,9 @@ import { loadKek, seal, unseal, type Sealed } from "../connectors/vault.ts";
 import { renderSession, sessionBaseSlug, type RenderedPart } from "./render.ts";
 import type { TranscriptSession } from "./types.ts";
 import type { TrustTier } from "../trust-tier.ts";
+import { SPEAKER_OWNER_KEY, transcriptImportOwner } from "../speaker-owner.ts";
+import { ownerMemberId } from "../brain-owner.ts";
+import { carryForwardFences, FenceCarryHeldError } from "../fence-carry.ts";
 
 export const TRANSCRIPT_PAGE_TYPE = "conversation";
 const WRITTEN_BY = "transcripts-ingest";
@@ -57,6 +60,8 @@ export interface PreparedSession {
 export interface PrepareSessionOptions {
   /** Fingerprints the owner allowed in the session's source (restored false positives): left in place. */
   allow?: ReadonlySet<string>;
+  /** Whose import this is (transcriptImportOwner); omitted, no part carries speaker_owner. */
+  owner?: { member: string | null } | null;
 }
 
 /**
@@ -87,7 +92,7 @@ export function prepareSession(session: TranscriptSession, opts: PrepareSessionO
       title: title === null ? null : sweep(title),
       messages: session.messages.map((m, i) => ({ ...m, text: sweep(texts[i]!) })),
     };
-    return { session: clean, base, parts: renderSession(clean), findings, originals };
+    return { session: clean, base, parts: renderSession(clean, undefined, opts.owner ?? undefined), findings, originals };
   });
 }
 
@@ -166,6 +171,13 @@ export interface IngestTranscriptsOptions {
   signal?: AbortSignal;
   /** Originals redacted before the sessions got here (a push), for the part writes to seal. */
   secretOriginals?: ReadonlyMap<string, SecretOriginal>;
+  /**
+   * Set for a pushed log: the member the pushing credential is bound to, if
+   * any. A pushed log is the pusher's word, so its parts carry speaker_owner
+   * only when the pusher is the person the source belongs to. Omitted (a local
+   * import) the source alone decides.
+   */
+  pushedBy?: { memberId?: string };
 }
 
 export interface IngestTranscriptsResult {
@@ -233,6 +245,50 @@ async function staleParts(storage: Storage, base: string, sourceId: string, keep
     .sort();
 }
 
+/** transcriptImportOwner, held to the pusher for a pushed log (IngestTranscriptsOptions.pushedBy). */
+async function importOwner(engine: ReturnType<Storage["engine"]>, sourceId: string, pushedBy: IngestTranscriptsOptions["pushedBy"]): Promise<{ member: string | null } | null> {
+  const owner = await transcriptImportOwner(engine, sourceId);
+  if (owner === null || pushedBy === undefined) return owner;
+  const pusher = pushedBy.memberId ?? null;
+  if (owner.member !== null) return pusher === owner.member ? owner : null;
+  // The default source: an operator credential (no member) or the owner member's own.
+  return pusher === null || pusher === await ownerMemberId(engine) ? owner : null;
+}
+
+/** Sorted-key JSON, so two truths compare by content. */
+function truthKey(truth: unknown): string {
+  return JSON.stringify(truth, (_k, v: unknown) => v !== null && typeof v === "object" && !Array.isArray(v)
+    ? Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+    : v);
+}
+
+/**
+ * A part stored before speaker_owner existed gets the marker only on a write
+ * it needs anyway: when the stored part has the same text and the same truth
+ * but for the marker, it is left as it is. Adding the marker alone would
+ * rewrite every part of a session imported again.
+ */
+async function truthToWrite(storage: Storage, part: RenderedPart, sourceId: string): Promise<Record<string, unknown>> {
+  if (!(SPEAKER_OWNER_KEY in part.truth)) return part.truth;
+  const { [SPEAKER_OWNER_KEY]: _marker, ...plain } = part.truth;
+  const r = await storage.engine().query<{ markdown_body: string; compiled_truth: Record<string, unknown> | null }>(
+    `SELECT markdown_body, compiled_truth FROM pages WHERE slug = $1 AND source_id = $2 AND deleted_at IS NULL`,
+    [part.slug, sourceId],
+  );
+  const row = r.rows[0];
+  const stored = row?.compiled_truth ?? null;
+  if (row === undefined || stored === null || SPEAKER_OWNER_KEY in stored || truthKey(stored) !== truthKey(plain)) return part.truth;
+  // The body as putPage would store it: managed fences on the stored page are carried into the new text.
+  let body: string;
+  try {
+    body = carryForwardFences({ slug: part.slug, markdown_body: row.markdown_body, compiled_truth: stored }, part.body);
+  } catch (e) {
+    if (e instanceof FenceCarryHeldError) return part.truth;
+    throw e;
+  }
+  return body === row.markdown_body ? plain : part.truth;
+}
+
 async function writeSession(
   storage: Storage,
   prepared: PreparedSession,
@@ -251,7 +307,7 @@ async function writeSession(
         allowAdHocType: true,
         title: part.title,
         markdown_body: part.body,
-        compiled_truth: part.truth,
+        compiled_truth: await truthToWrite(storage, part, sourceId),
         written_by: WRITTEN_BY,
         source_id: sourceId,
         outsideText: true,
@@ -339,12 +395,13 @@ export async function ingestSessions(
   };
   const touched: string[] = [];
   const allow = await allowedSecretFingerprints(engine, sourceId);
+  const owner = await importOwner(engine, sourceId, opts.pushedBy);
 
   for (const session of sessions) {
     opts.signal?.throwIfAborted();
     let prepared: PreparedSession;
     try {
-      prepared = prepareSession(session, { allow });
+      prepared = prepareSession(session, { allow, owner });
       for (const [fingerprint, original] of opts.secretOriginals ?? []) {
         if (!prepared.originals.has(fingerprint)) prepared.originals.set(fingerprint, original);
       }

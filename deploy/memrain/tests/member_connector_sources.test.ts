@@ -31,6 +31,7 @@ import { builtinProviders } from "../src/core/connectors/providers.ts";
 import { kekFromBytes } from "../src/core/connectors/vault.ts";
 import { ensureMemberSource, heldSources, MemberSourceError } from "../src/core/member-sources.ts";
 import { revertMigration, runMigrations } from "../src/core/migrate.ts";
+import { migrationIdsFrom, revertLaterThan } from "./helpers/migrations.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
 import { seedGroup, seedGroupMember, seedMember } from "./helpers/member-seed.ts";
 
@@ -213,25 +214,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
       await seedMember(e, "alice", {}, OPS);
       await e.transaction((tx) => ensureMemberSource(tx, "alice", "mailbox"));
       await asSwitchedByTest(e);
-      await revertMigration(e, 227);
-      await revertMigration(e, 226);
-      await revertMigration(e, 225);
-      await revertMigration(e, 224);
-      await revertMigration(e, 223);
-      await revertMigration(e, 222);
-      await revertMigration(e, 221);
-      await revertMigration(e, 220);
-      await revertMigration(e, 219);
-      await revertMigration(e, 218);
-      await revertMigration(e, 217);
-      await revertMigration(e, 216);
-      await revertMigration(e, 215);
-      await revertMigration(e, 214);
-      await revertMigration(e, 213);
-      await revertMigration(e, 212);
-      await revertMigration(e, 211);
-      await revertMigration(e, 210);
-      await revertMigration(e, 209);
+      await revertLaterThan(e, 208);
       await expect(revertMigration(e, 208)).rejects.toThrow("holds a connector source");
       expect((await e.query(`SELECT source_id FROM member_sources`)).rows).toEqual([{ source_id: "m-alice-mailbox" }]);
       await e.query(`DELETE FROM sources WHERE id = 'm-alice-mailbox'`);
@@ -240,7 +223,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
       await expect(e.query(`SELECT 1 FROM member_sources`)).rejects.toThrow();
       await expect(e.query(`SELECT member_id FROM connector_accounts`)).rejects.toThrow();
       expect((await e.query(`SELECT admin_session_hash FROM connector_oauth_states`)).rows).toEqual([{ admin_session_hash: "a" }]);
-      expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual([208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227]);
+      expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual(migrationIdsFrom(208));
       expect((await runMigrations(e)).applied).toEqual([]);
     } finally {
       await db.close();

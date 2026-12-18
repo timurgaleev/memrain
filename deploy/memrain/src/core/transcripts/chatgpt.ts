@@ -151,6 +151,8 @@ export function parseChatGptExport(items: readonly unknown[]): AdapterResult {
       title,
       startedAt: toEpochMs(conv["create_time"]) ?? messages.find((m) => m.ts !== null)?.ts ?? null,
       messages,
+      // An export holds the account holder's own conversations: the user turns are theirs.
+      ownerBasis: "export_user",
     });
   });
   return { sessions, skipped, skippedMessages };

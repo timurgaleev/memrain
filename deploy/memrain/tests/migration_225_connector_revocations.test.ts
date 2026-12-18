@@ -5,7 +5,8 @@
  */
 import { describe, expect, it } from "bun:test";
 import { storageEngines } from "./helpers/storage-engines.ts";
-import { discoverMigrations, revertMigration, runMigrations } from "../src/core/migrate.ts";
+import { revertMigration, runMigrations } from "../src/core/migrate.ts";
+import { migrationIdsFrom, revertLaterThan } from "./helpers/migrations.ts";
 
 for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) describe(`migration 225 (${name})`, () => {
   // Value: protects=a pending sealed token is never dropped by a down migration, and the queue's rules hold;
@@ -14,7 +15,6 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const db = await open();
     const e = db.storage.engine();
     try {
-      expect(Math.max(...discoverMigrations().map((m) => m.id))).toBe(227);
       const row = (state: string, sealed: boolean, decision = "revoke", manual: string | null = null) => e.query(
         `INSERT INTO connector_revocations (account_id, provider, decision, manual_reason, reason, state, kek_id, nonce, ciphertext)
          VALUES (gen_random_uuid(), 'google', $1, $2, 'app_switched', $3, $4, $4, $4)`,
@@ -25,13 +25,12 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await expect(row("manual", false, "manual", null)).rejects.toThrow();
       await row("manual", false, "manual", "no_revoke_api");
       await row("pending", true);
-      await revertMigration(e, 227);
-      await revertMigration(e, 226);
+      await revertLaterThan(e, 225);
       await expect(revertMigration(e, 225)).rejects.toThrow(/pending/);
       await e.query(`UPDATE connector_revocations SET state = 'done', kek_id = NULL, nonce = NULL, ciphertext = NULL WHERE state = 'pending'`);
       await revertMigration(e, 225);
       expect((await e.query(`SELECT to_regclass('connector_revocations') AS t`)).rows).toEqual([{ t: null }]);
-      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual([225, 226, 227]);
+      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual(migrationIdsFrom(225));
       expect((await runMigrations(e)).applied).toEqual([]);
     } finally {
       await db.close();

@@ -11,7 +11,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { storageEngines } from "./helpers/storage-engines.ts";
-import { discoverMigrations, revertMigration, runMigrations } from "../src/core/migrate.ts";
+import { revertMigration, runMigrations } from "../src/core/migrate.ts";
+import { migrationIdsFrom, revertLaterThan } from "./helpers/migrations.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { addMember, type MemberActor } from "../src/core/members.ts";
 import { resolveQuiescence } from "../src/core/quiescence.ts";
@@ -96,13 +97,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const e = db.storage.engine();
     try {
       // The triggers on a brain still in legacy mode (221 switches an empty brain; a member then gets a personal collection).
-      await revertMigration(e, 227);
-      await revertMigration(e, 226);
-      await revertMigration(e, 225);
-      await revertMigration(e, 224);
-      await revertMigration(e, 223);
-      await revertMigration(e, 222);
-      await revertMigration(e, 221);
+      await revertLaterThan(e, 220);
       await registerSource(e, { id: "s1", kind: "other", pathPrefix: "/s1" });
       await registerSource(e, { id: "s2", kind: "other", pathPrefix: "/s2" });
       await registerSource(e, { id: "p-alice", kind: "other", pathPrefix: "/p-alice" });
@@ -173,14 +168,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const db = await open();
     const e = db.storage.engine();
     try {
-      expect(Math.max(...discoverMigrations().map((m) => m.id))).toBe(227);
-      await revertMigration(e, 227);
-      await revertMigration(e, 226);
-      await revertMigration(e, 225);
-      await revertMigration(e, 224);
-      await revertMigration(e, 223);
-      await revertMigration(e, 222);
-      await revertMigration(e, 221);
+      await revertLaterThan(e, 220);
       await registerSource(e, { id: "s1", kind: "other", pathPrefix: "/s1" });
       const noop = `UPDATE sources SET kind = kind WHERE id = 's1'`;
 
@@ -193,7 +181,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       );
       expect(args.rows[0]!.n).toBe(0);
 
-      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual([220, 221, 222, 223, 224, 225, 226, 227]);
+      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual(migrationIdsFrom(220));
       expect((await runMigrations(e)).applied).toEqual([]);
       before = await revision(e);
       await e.query(noop);

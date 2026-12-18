@@ -32,6 +32,7 @@ import { BudgetTracker } from "../budget.ts";
 import { isJunkConceptSlug } from "../entity-junk.ts";
 import { synthPagesEnabled, slugifyTitle } from "./atoms.ts";
 import { readAtomCompletion } from "./atoms-lifecycle.ts";
+import { modelReadableDocSql, pageOptOutSql } from "../model-read-opt-out.ts";
 
 const DEFAULT_MAX_CONCEPTS = 30;
 export const CONCEPT_PROMPT_VERSION = 1;
@@ -242,7 +243,10 @@ export async function synthesizeConceptsPhase(
   const { rows } = await engine.query<AtomRow>(
     `SELECT a.id, a.title, a.body, a.concepts, a.source_hash, d.frontmatter AS source_frontmatter FROM synth_atoms a
        LEFT JOIN documents d ON a.source_kind = 'document' AND d.id = a.source_ref
-      WHERE ${atomSourceLiveSql("a", "d")}${memberSources.length === 0 ? "" : `
+      WHERE ${atomSourceLiveSql("a", "d")}
+        -- An atom drawn from a source that has since opted out of model reads backs no concept narrative.
+        AND (d.id IS NULL OR ${modelReadableDocSql("d")})
+        AND NOT (a.source_kind = 'page' AND EXISTS (SELECT 1 FROM pages op WHERE op.slug = a.source_ref AND ${pageOptOutSql("op")}))${memberSources.length === 0 ? "" : `
         AND NOT COALESCE(memrain_ref_source(a.source_ref) = ANY($1::text[]), false)
         AND NOT EXISTS (SELECT 1 FROM derived_origins o
                          WHERE o.row_kind = 'atom' AND o.row_id = a.id::text AND o.origin_source_id = ANY($1::text[]))`}`,

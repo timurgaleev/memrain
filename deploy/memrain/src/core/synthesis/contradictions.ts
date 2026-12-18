@@ -29,6 +29,7 @@ import { callWithTruncationRetry } from "../llm/truncation.ts";
 import { parseModelJson } from "../llm/json-output.ts";
 import { excludeEmptyExtractionTombstone } from "./takes.ts";
 import { quarantineFilterFragment } from "../quarantine.ts";
+import { takeSourceOptOutSql } from "../model-read-opt-out.ts";
 
 export const PROBE_CONTRADICTIONS_PROMPT_VERSION = "v3-sonnet";
 
@@ -298,7 +299,8 @@ function liveTake(t: string): string {
             SELECT 1 FROM documents dd
              WHERE dd.id = ${t}.source_ref
                AND (dd.deleted_at IS NOT NULL OR NOT (${quarantineFilterFragment("dd")}))
-          )`;
+          )
+          AND NOT ${takeSourceOptOutSql(t)}`;
 }
 
 /** The day a fact dates from: when it became true, else when it was written. */

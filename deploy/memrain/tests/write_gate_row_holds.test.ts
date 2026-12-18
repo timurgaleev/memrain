@@ -100,12 +100,12 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
 
   it("holds an agent's instruction-like fact out of entity_facts, with a quarantine receipt and no text in it", async () => {
     await withDb(async (s) => {
-      const r = await addFact(s, { entity_slug: "people/alice", fact: HOSTILE, written_by_principal: AGENT });
+      const r = await addFact(s, { entity_slug: "people/alice-example", fact: HOSTILE, written_by_principal: AGENT });
       expect(r).toMatchObject({ id: null, inserted: false });
       expect(r.held?.hold_id).toBeGreaterThan(0);
       expect(await factRows(s, HOSTILE)).toBe(0);
       const [hold] = await listRowHolds(s.engine());
-      expect(hold).toMatchObject({ id: r.held!.hold_id, kind: "fact", source_id: "default", slug: "people/alice", origin: "agent", status: "held" });
+      expect(hold).toMatchObject({ id: r.held!.hold_id, kind: "fact", source_id: "default", slug: "people/alice-example", origin: "agent", status: "held" });
       expect(hold!.payload["fact"]).toBe(HOSTILE);
       const receipts = await s.engine().query<{ target_table: string; target_id: string; verdict: string; reason_families: string[] }>(
         `SELECT target_table, target_id, verdict, reason_families FROM write_gate_receipts`);
@@ -457,7 +457,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
 
   it("holds facts an agent asked the extractor to persist", async () => {
     await withDb(async (s) => {
-      const w = await writeExtractedFacts(s, [{ fact: HOSTILE, entity: "people/xan", confidence: 0.9, kind: "fact", notability: "medium" } as never], { principal: AGENT, writtenBy: "extract-facts" });
+      const w = await writeExtractedFacts(s, [{ fact: HOSTILE, entity: "people/xan-example", confidence: 0.9, kind: "fact", notability: "medium" } as never], { principal: AGENT, writtenBy: "extract-facts" });
       expect(w.written).toBe(0);
       expect(await factRows(s, HOSTILE)).toBe(0);
       expect((await listRowHolds(s.engine()))[0]).toMatchObject({ kind: "fact", origin: "agent" });

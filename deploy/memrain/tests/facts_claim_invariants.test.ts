@@ -48,7 +48,7 @@ import {
 let tmp: string;
 let storage: Storage;
 
-const E = "people/alice";
+const E = "people/alice-example";
 
 beforeEach(async () => {
   tmp = mkdtempSync(join(tmpdir(), "memrain-claim-inv-"));

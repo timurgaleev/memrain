@@ -115,6 +115,10 @@ export function parseClaudeCodeSession(records: readonly unknown[]): AdapterResu
   // A turn record whose content the adapter could not read: with no kept
   // turn, that is a format change, not an empty session.
   let sawUnreadable = false;
+  // The `entrypoint` of every kept user turn: only `cli`, the terminal a person
+  // types into, makes the user turns the owner's. An SDK or `claude -p` run, or
+  // a record with no entrypoint, stays speaker-unknown.
+  const userEntrypoints = new Set<unknown>();
 
   for (const raw of records) {
     const rec = asRecord(raw);
@@ -159,6 +163,9 @@ export function parseClaudeCodeSession(records: readonly unknown[]): AdapterResu
       continue;
     }
     lastApiId = apiId;
+    // A turn some other origin delivered (a channel message, say) is not one the person typed here.
+    const originKind = asRecord(rec["origin"])?.["kind"];
+    if (type === "user") userEntrypoints.add(originKind === undefined || originKind === "human" ? rec["entrypoint"] : "non-human-origin");
     messages.push({
       id: uuid ?? "",
       role: type,
@@ -189,6 +196,7 @@ export function parseClaudeCodeSession(records: readonly unknown[]): AdapterResu
         startedAt: messages.find((m) => m.ts !== null)?.ts ?? null,
         messages,
         ...(messages.some(m => m.role === "user") && messages.filter(m => m.role === "user").every(m => m.speaker === "Agent") ? { origin: "agent" as const } : {}),
+        ...(userEntrypoints.size === 1 && userEntrypoints.has("cli") ? { ownerBasis: "session_user" as const } : {}),
       },
     ],
     skipped: [],

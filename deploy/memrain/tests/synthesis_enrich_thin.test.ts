@@ -89,6 +89,25 @@ describe("enrichThinPhase", () => {
     expect(lastPrompt).not.toContain("quarantined neighbour text");
   });
 
+  // Value: protects=a page that opts out of model reads (model-read-opt-out.ts) never reaches this phase's model; fails_when=the phase's selection stops applying the shared predicate; why_new=only quarantine was covered; seam=none
+  it("takes no evidence from a neighbour that opts out of model reads, and never expands such a stub", async () => {
+    await putPage(storage, { slug: "people/erin", type: "person", title: "Erin", markdown_body: "stub", source_id: "default" });
+    await putPage(storage, {
+      slug: "notes/erin-mail", type: "note", title: "Mail",
+      markdown_body: "Erin private mail text that is stored for search and must never reach the model.",
+      source_id: "default", compiled_truth: { ingest_tier: "private", facts_extraction: false },
+    });
+    await link("people/erin", "notes/erin-mail");
+    await putPage(storage, { slug: "people/finn", type: "person", title: "Finn", markdown_body: "stub", source_id: "default", compiled_truth: { facts_extraction: false } });
+    await putPage(storage, { slug: "notes/finn-ctx", type: "note", title: "Ctx", markdown_body: "Finn runs the night shift at the depot and keeps its logs.", source_id: "default" });
+    await link("people/finn", "notes/finn-ctx");
+    lastPrompt = "";
+    const r = await enrichThinPhase(storage, { sonnetFn: fakeSonnet("{}") });
+    expect(r.pagesEnriched).toBe(0);
+    expect(lastPrompt).not.toContain("private mail text");
+    expect(lastPrompt).not.toContain("night shift");
+  });
+
   it("skips a thin page with no neighbour evidence", async () => {
     await putPage(storage, { slug: "people/bob", type: "person", title: "Bob", markdown_body: "a short stub about Bob", source_id: "default" });
     const r = await enrichThinPhase(storage, { sonnetFn: fakeSonnet("{}") });

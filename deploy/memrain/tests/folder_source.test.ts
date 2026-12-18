@@ -16,7 +16,8 @@ import { addFolderSource, folderFileSummary, getFolderSource, upsertFolderFile }
 import { folderMassDelete, syncFolderSource } from "../src/core/folder-sync.ts";
 import { folderSlug, isExcluded, isIncluded } from "../src/core/folder-files.ts";
 import { runFolder, runSourcesAdd } from "../src/commands/folder.ts";
-import { discoverMigrations, revertMigration, runMigrations } from "../src/core/migrate.ts";
+import { revertMigration, runMigrations } from "../src/core/migrate.ts";
+import { migrationIdsFrom, revertLaterThan } from "./helpers/migrations.ts";
 import { deterministicEmbed } from "./det-embed.ts";
 
 const embedFn = async (t: string) => deterministicEmbed(t);
@@ -285,32 +286,7 @@ describe("folder sync (PGLite)", () => {
     await own.init();
     const e = own.engine();
     try {
-      expect(Math.max(...discoverMigrations().map(m => m.id))).toBe(227);
-      await revertMigration(e, 227);
-      await revertMigration(e, 226);
-      await revertMigration(e, 225);
-      await revertMigration(e, 224);
-      await revertMigration(e, 223);
-      await revertMigration(e, 222);
-      await revertMigration(e, 221);
-      await revertMigration(e, 220);
-      await revertMigration(e, 219);
-      await revertMigration(e, 218);
-      await revertMigration(e, 217);
-      await revertMigration(e, 216);
-      await revertMigration(e, 215);
-      await revertMigration(e, 214);
-      await revertMigration(e, 213);
-      await revertMigration(e, 212);
-      await revertMigration(e, 211);
-      await revertMigration(e, 210);
-      await revertMigration(e, 209);
-      await revertMigration(e, 208);
-      await revertMigration(e, 207);
-      await revertMigration(e, 206);
-      await revertMigration(e, 205);
-      await revertMigration(e, 204);
-      await revertMigration(e, 203);
+      await revertLaterThan(e, 202);
       await e.query(`INSERT INTO sources (id, kind, path_prefix) VALUES ('usb', 'folder', 'folder:usb')`);
       await expect(revertMigration(e, 202)).rejects.toThrow("folder source exists");
       expect((await e.query(`SELECT 1 FROM folder_sources`)).rows).toEqual([]);
@@ -318,7 +294,7 @@ describe("folder sync (PGLite)", () => {
       await revertMigration(e, 202);
       await expect(e.query(`SELECT 1 FROM folder_sources`)).rejects.toThrow();
       await expect(e.query(`INSERT INTO sources (id, kind, path_prefix) VALUES ('usb', 'folder', 'folder:usb')`)).rejects.toThrow();
-      expect((await runMigrationsSwitched(e)).applied.map(m => m.id)).toEqual([202, 203, 204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227]);
+      expect((await runMigrationsSwitched(e)).applied.map(m => m.id)).toEqual(migrationIdsFrom(202));
     } finally {
       await own.close();
     }

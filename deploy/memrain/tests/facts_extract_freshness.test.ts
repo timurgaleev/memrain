@@ -36,6 +36,24 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     expect(result.factsWritten).toBe(0);
     expect((await db.storage.engine().query("SELECT id FROM entity_facts WHERE source_slug = $1", [slug])).rows).toHaveLength(0);
   });
+  // Value: protects=a page that opts out of model reads (model-read-opt-out.ts) never reaches this phase's model; fails_when=the phase's selection stops applying the shared predicate; why_new=only quarantine was covered; seam=none
+  it("queues nothing for a page whose truth opts out of model reads", async () => {
+    const slug = "notes/opted-out-append";
+    await putPage(db.storage, { slug, markdown_body: BODY, compiled_truth: { ingest_tier: "private", facts_extraction: false } });
+    const saved = process.env.MEMRAIN_FACTS_EXTRACTION;
+    process.env.MEMRAIN_FACTS_EXTRACTION = "1";
+    const jobs: Array<() => Promise<void>> = [];
+    const queue = spyOn(getFactsQueue(), "enqueue").mockImplementation(job => jobs.push(job));
+    try {
+      const result = await dispatchTool(db.storage, { name: "page_append", arguments: { slug, content: "Alice will relocate to Rome next spring." } });
+      expect(result.isError).toBeFalsy();
+      expect(jobs).toHaveLength(0);
+    } finally {
+      queue.mockRestore();
+      if (saved === undefined) delete process.env.MEMRAIN_FACTS_EXTRACTION; else process.env.MEMRAIN_FACTS_EXTRACTION = saved;
+    }
+  });
+
   it("queues only the stored append and 500 preceding characters", async () => {
     const slug = "notes/append-tail";
     const old = `OLD_START ${BODY.repeat(100)} CONTEXT_END`;

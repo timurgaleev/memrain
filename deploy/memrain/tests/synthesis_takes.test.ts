@@ -135,6 +135,18 @@ describe("proposeTakesPhase", () => {
     expect(rows[0]?.source_ref).toBe("d1");
   });
 
+  // Value: protects=a page that opts out of model reads (model-read-opt-out.ts) never reaches this phase's model; fails_when=the phase's selection stops applying the shared predicate; why_new=only quarantine was covered; seam=none
+  it("never reads a document that opts out of model reads", async () => {
+    await seedDoc("d1", "Z".repeat(500));
+    await engine.query(`UPDATE documents SET frontmatter = '{"ingest_tier":"private"}'::jsonb WHERE id = 'd1'`);
+    await seedDoc("d2", "Y".repeat(500));
+    const seen: string[] = [];
+    const r = await proposeTakesPhase(engine, { llmFn: async (input) => { seen.push(input.user); return { text: "[]", modelId: "fake-nova" }; } });
+    expect(r.documentsScanned).toBe(1);
+    expect(seen.join("")).toContain("YYYY");
+    expect(seen.join("")).not.toContain("ZZZZ");
+  });
+
   it("is idempotent across runs", async () => {
     await seedDoc("d1", "Y".repeat(500));
     const llm = fakeLlm(`[{"claim_text":"stable claim","kind":"judgment","weight":0.5}]`);
@@ -180,6 +192,36 @@ describe("gradeTakesPhase", () => {
     );
     expect(rows[0]?.verdict).toBe("correct");
     expect(Number(rows[0]?.confidence)).toBeCloseTo(0.88, 5);
+  });
+
+  // Value: protects=a claim drawn from a source that later opted out of model reads is never sent to the judge;
+  // fails_when=the grade candidate query stops checking the source's opt-out; why_new=derived text was not covered; seam=none
+  it("does not grade a take whose source document opts out of model reads", async () => {
+    await seedTake(1, "the claim");
+    await engine.query(`UPDATE documents SET frontmatter = '{"ingest_tier":"private"}'::jsonb WHERE id = 'd1'`);
+    let calls = 0;
+    const r = await gradeTakesPhase(engine, {
+      evidenceFn: async () => "e",
+      llmFn: async () => { calls++; return { text: `{"verdict":"correct","confidence":0.9,"reasoning":"r"}`, modelId: "fake-nova" }; },
+    });
+    expect(r.gradesWritten).toBe(0);
+    expect(calls).toBe(0);
+  });
+
+  it("does not grade a take from the takes fence of a page that opts out of model reads", async () => {
+    await engine.query(`INSERT INTO pages (slug, type, compiled_truth, markdown_body, content_hash, source_id)
+                        VALUES ('notes/held', 'note', '{"facts_extraction": false}'::jsonb, 'body', 'h', 'default')`);
+    await engine.query(
+      `INSERT INTO synth_takes (take_key, source_ref, source_hash, prompt_version, claim_text, kind, weight, status, model_id, generated_at)
+       VALUES ('tk-page', 'notes/held', 'h', 'v1-nova', 'page claim', 'prediction', 0.7, 'queued', 'm', now() - interval '365 days')`,
+    );
+    let calls = 0;
+    const r = await gradeTakesPhase(engine, {
+      evidenceFn: async () => "e",
+      llmFn: async () => { calls++; return { text: `{"verdict":"correct","confidence":0.9,"reasoning":"r"}`, modelId: "fake-nova" }; },
+    });
+    expect(r.gradesWritten).toBe(0);
+    expect(calls).toBe(0);
   });
 
   it("records a parse failure as unresolvable rather than dropping the take", async () => {

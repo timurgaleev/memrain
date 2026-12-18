@@ -85,9 +85,11 @@ async function resolvePerson(storage: Storage, p: Person, slug: string, scope: s
   return null;
 }
 
+/** A wanted person key, only for a name of two or more words: a first name alone names nobody in particular. */
 function wantedTarget(name: string): string | null {
   const target = slugifyTarget(name.replace(/\//g, " "));
-  return target === "unknown" || target === "" ? null : `${PEOPLE_PREFIX}${target}`;
+  if (target === "unknown" || target.split("-").filter(Boolean).length < 2) return null;
+  return `${PEOPLE_PREFIX}${target}`;
 }
 
 async function syncLinks(storage: Storage, input: EnrichInput, people: Person[]): Promise<{ linked: string[]; wanted: Map<string, string> }> {

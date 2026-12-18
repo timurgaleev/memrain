@@ -8,7 +8,8 @@
  */
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { storageEngines } from "./helpers/storage-engines.ts";
-import { discoverMigrations, revertMigration, runMigrations } from "../src/core/migrate.ts";
+import { runMigrations } from "../src/core/migrate.ts";
+import { migrationIdsFrom, revertLaterThan } from "./helpers/migrations.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
 
 setDefaultTimeout(60_000);
@@ -23,7 +24,6 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const db = await open();
     const e = db.storage.engine();
     try {
-      expect(Math.max(...discoverMigrations().map((m) => m.id))).toBe(227);
       await e.query(`INSERT INTO members (id) VALUES ('alice')`);
       expect((await e.query(`SELECT digest_opt_in FROM members WHERE id = 'alice'`)).rows).toEqual([{ digest_opt_in: false }]);
       await e.query(`INSERT INTO telegram_bot (id, token_kek_id, token_nonce, token_ciphertext, bot_id) VALUES (1, 'k', 'n', 'c', 1)`);
@@ -39,15 +39,11 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await expect(row("alice", 23, "sending", null)).rejects.toThrow();
       await expect(row("operator", 24, "queued", null)).rejects.toThrow();
 
-      await revertMigration(e, 227);
-      await revertMigration(e, 226);
-      await revertMigration(e, 225);
-      await revertMigration(e, 224);
-      await revertMigration(e, 223);
+      await revertLaterThan(e, 222);
       expect(await table(e, "digest_deliveries")).toBe(false);
       expect(await column(e, "members", "digest_opt_in")).toBe(false);
       expect(await column(e, "telegram_bot", "owner_digest")).toBe(false);
-      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual([223, 224, 225, 226, 227]);
+      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual(migrationIdsFrom(223));
       expect(await table(e, "digest_deliveries")).toBe(true);
       expect((await e.query(`SELECT digest_opt_in FROM members WHERE id = 'alice'`)).rows).toEqual([{ digest_opt_in: false }]);
       expect((await runMigrations(e)).applied).toEqual([]);

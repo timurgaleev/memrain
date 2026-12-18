@@ -343,6 +343,20 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
+  // Value: protects=a page that opts out of model reads (model-read-opt-out.ts) never reaches this phase's model; fails_when=the phase's selection stops applying the shared predicate; why_new=only quarantine was covered; seam=none
+  it("never sends a thread whose page opts out of model reads to the model", async () => {
+    const { db, e } = await setup();
+    try {
+      await storeThread(db.storage, SRC, "t-ask", [m("bob@example.com", 30, "Can you approve the budget?", "Budget")]);
+      const held = await storeThread(db.storage, SRC, "t-held", [m("eve@example.com", 30, "Can you confirm the venue?", "Venue")]);
+      await e.query(`UPDATE pages SET compiled_truth = compiled_truth || '{"ingest_tier":"record","facts_extraction":false}'::jsonb WHERE slug = $1`, [held]);
+      expect(await sweepLoops(e, SRC, NOW)).toMatchObject({ opened: 2 });
+      const model = stub(byContent);
+      expect(await judgeReplyLoops(e, SRC, { llmFn: model.fn })).toMatchObject({ candidates: 1, kept: 1 });
+      expect(model.prompts.join("\n")).not.toContain("Venue");
+    } finally { await db.close(); }
+  });
+
   it("the daemon targets only sources with loops to judge, and only while the switch is on", async () => {
     const { db, e } = await setup();
     try {

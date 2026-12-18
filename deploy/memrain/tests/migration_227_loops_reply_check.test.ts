@@ -9,7 +9,8 @@
  */
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { storageEngines } from "./helpers/storage-engines.ts";
-import { discoverMigrations, revertMigration, runMigrations } from "../src/core/migrate.ts";
+import { runMigrations } from "../src/core/migrate.ts";
+import { migrationIdsFrom, revertLaterThan } from "./helpers/migrations.ts";
 import { registerSource } from "../src/core/sources.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
 
@@ -25,7 +26,6 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const db = await open();
     const e = db.storage.engine();
     try {
-      expect(Math.max(...discoverMigrations().map((m) => m.id))).toBe(227);
       await registerSource(e, { id: "mail", kind: "mailbox", pathPrefix: "mail/" });
       const insert = (key: string) => e.query<{ id: number }>(
         `INSERT INTO open_loops (source_id, dedup_key, loop_type, detector, kind, summary, opened_at, last_activity_at)
@@ -42,11 +42,11 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const ownerClosed = (await insert("k2")).rows[0]!.id;
       await e.query(`UPDATE open_loops SET status = 'dropped', closed_at = now(), closed_by = 'owner' WHERE id = $1`, [ownerClosed]);
 
-      await revertMigration(e, 227);
+      await revertLaterThan(e, 226);
       expect(await columns(e)).toEqual([]);
       expect((await e.query(`SELECT status, closed_by, closed_at FROM open_loops WHERE id = $1`, [id])).rows).toEqual([{ status: "open", closed_by: null, closed_at: null }]);
       expect((await e.query(`SELECT status, closed_by FROM open_loops WHERE id = $1`, [ownerClosed])).rows).toEqual([{ status: "dropped", closed_by: "owner" }]);
-      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual([227]);
+      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual(migrationIdsFrom(227));
       expect(await columns(e)).toEqual(COLUMNS);
       expect((await runMigrations(e)).applied).toEqual([]);
     } finally {

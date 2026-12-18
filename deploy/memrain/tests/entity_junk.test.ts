@@ -11,6 +11,7 @@ import { Storage } from "../src/core/storage.ts";
 import { isJunkConceptName, isJunkConceptSlug, isJunkEntityName, isJunkEntitySlug } from "../src/core/entity-junk.ts";
 import { writeExtractedFacts, type ExtractedFact } from "../src/core/facts-extract.ts";
 import { listFacts } from "../src/core/facts.ts";
+import { putPage } from "../src/core/pages.ts";
 
 describe("isJunkEntityName", () => {
   it("rejects placeholders, roles and generic nouns", () => {
@@ -80,6 +81,9 @@ describe("writeExtractedFacts", () => {
   });
 
   it("skips facts whose entity is a placeholder and writes the rest", async () => {
+    // Backed by pages: a one-word key no page backs is skipped by its own rule (unbackedEntityKey).
+    await putPage(storage, { slug: "people/bob", markdown_body: "Bob." });
+    await putPage(storage, { slug: "us", markdown_body: "The United States." });
     const r = await writeExtractedFacts(storage, [
       fact("team", "shipped the release"),
       fact("The User", "prefers dark mode"),

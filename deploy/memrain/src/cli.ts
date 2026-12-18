@@ -103,6 +103,8 @@ import { runMember } from "./commands/members.ts";
 import { runCollections } from "./commands/collections.ts";
 import { runAccess } from "./commands/access.ts";
 import { runIdentity } from "./commands/identity.ts";
+import { runSpeaker } from "./commands/speaker.ts";
+import { runFacts } from "./commands/facts.ts";
 import { assertNotWrapped } from "./core/startup-guard.ts";
 import { runSecretsAudit, runSecretStore } from "./commands/secrets.ts";
 import {
@@ -400,6 +402,8 @@ function printUsage(): void {
   console.log("                               widen a Gmail account's history window; the dry run counts the threads the");
   console.log("                               backfill would add or re-render and prints the plan hash --apply needs");
   console.log("  connectors revocations [run | clear <id>] [--json]   old OAuth app grants a reconnect left to end at providers");
+  console.log("  connectors tiers [--preview | --apply --expect HASH] [--json]");
+  console.log("                               pages each model-reading phase leaves out, mail tiers, and the restamp plan ($0)");
   console.log("  daemons status [--json]      background daemons: schedule, pauses, last run, scheduler leader");
   console.log("  daemons pause|resume <name|all> [--source ID] [--reason TEXT] [--json]");
   console.log("  daemons enable|disable <name> [--source ID] [--json]");
@@ -414,6 +418,12 @@ function printUsage(): void {
   console.log("  member disable|enable|remove <id>   disable stops every key bound to the member");
   console.log("  member owner [<id> | --clear]   name the brain owner: its keys read private facts");
   console.log("  identity [--member <id>] [--json]   who the brain takes its owner to be, and why");
+  console.log("  speaker backfill [--preview | --apply --expect HASH] [--json]");
+  console.log("                               stamp speaker_owner on stored mail and transcript pages that prove it ($0, no re-extraction)");
+  console.log("  facts relink [--preview | --apply --expect HASH | --undo RECEIPT] [--json]");
+  console.log("                               move facts off one-word keys no page backs, with a receipt to undo");
+  console.log("  facts types --preview [--json]");
+  console.log("                               read-only: how typed facts (MEMRAIN_FACT_TYPES=1) would type the stored facts");
   console.log("  member bind <id> --token NAME|--client ID|--enrollment ID");
   console.log("  member unbind --token NAME|--client ID|--enrollment ID");
   console.log("  collections list | show <id> | create <id> --name N --open|--restricted");
@@ -2091,6 +2101,9 @@ async function dispatch(parsed: ParsedArgs, argv: readonly string[]): Promise<nu
       if (days !== undefined) opts.days = days;
       const planHash = values.get("--plan-hash");
       if (planHash !== undefined) opts.planHash = planHash;
+      if (positional[0] === "tiers" && flags.has("--preview") && flags.has("--apply")) throw new Error("connectors tiers: --preview and --apply are exclusive");
+      const expectHash = values.get("--expect");
+      if (expectHash !== undefined) opts.expect = expectHash;
       const cap = values.get("--cap");
       if (cap !== undefined) opts.cap = cap;
       const exportPath = values.get("--export");
@@ -2169,6 +2182,21 @@ async function dispatch(parsed: ParsedArgs, argv: readonly string[]): Promise<nu
       }
       if (flags.has("--json")) opts.json = true;
       return await runQuarantine(opts);
+    }
+    case "speaker": {
+      if (flags.has("--preview") && flags.has("--apply")) throw new Error("speaker: --preview and --apply are exclusive");
+      const expect = values.get("--expect");
+      return await runSpeaker({
+        sub: positional[0], apply: flags.has("--apply"), json: flags.has("--json"), ...(expect !== undefined ? { expect } : {}),
+      });
+    }
+    case "facts": {
+      if (flags.has("--preview") && (flags.has("--apply") || flags.has("--undo"))) throw new Error("facts: --preview stands alone");
+      const expect = values.get("--expect");
+      return await runFacts({
+        sub: positional[0], apply: flags.has("--apply"), preview: flags.has("--preview"), json: flags.has("--json"), ...(expect !== undefined ? { expect } : {}),
+        ...(flags.has("--undo") ? { undo: positional[1] ?? "" } : {}),
+      });
     }
     case "identity": {
       const member = values.get("--member");

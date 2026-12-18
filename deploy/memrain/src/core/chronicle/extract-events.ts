@@ -12,6 +12,7 @@
 import { createHash } from "node:crypto";
 import type { Storage } from "../storage.ts";
 import { isSynthesizedPageSlug } from "../page-index.ts";
+import { modelReadOptedOut } from "../model-read-opt-out.ts";
 import { getPage, putPage } from "../pages.ts";
 import { upsertEventProjection } from "../chronicle.ts";
 import { sanitizeForPrompt } from "../llm/sanitize.ts";
@@ -354,6 +355,8 @@ export async function runChronicleExtract(
   if (isSynthesizedPageSlug(opts.slug)) return { slug: opts.slug, status: "skipped", events_written: 0, reason: "synthesized_page" };
   const page = await getPage(storage, opts.slug, [sourceId], { withVersion: true });
   if (!page) return { slug: opts.slug, status: "skipped", events_written: 0, reason: "page_not_found" };
+  // A page that opts out of model reads (model-read-opt-out.ts) is never sent to the judge.
+  if (modelReadOptedOut(page)) return { slug: opts.slug, status: "skipped", events_written: 0, reason: "model_read_opt_out" };
   if (await sharedPageHasForeignWriter(storage.engine(), opts.slug, sourceId)) {
     return { slug: opts.slug, status: "skipped", events_written: 0, reason: "not_owner_authored" };
   }

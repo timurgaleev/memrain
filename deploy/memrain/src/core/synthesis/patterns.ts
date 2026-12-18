@@ -38,6 +38,7 @@
 import type { Engine } from "./../engine/interface.ts";
 import type { Storage } from "../storage.ts";
 import { putPage } from "../pages.ts";
+import { modelReadablePageSql } from "../model-read-opt-out.ts";
 import { verifyQuotes, unverifiedQuotesFrontmatter } from "./quote-verify.ts";
 import { resolveSonnetFn, resolveFactsModel, type SonnetFn, type SonnetUsage } from "../llm/sonnet.ts";
 import { sanitizeForPrompt } from "../llm/sanitize.ts";
@@ -197,6 +198,7 @@ async function gatherReflections(
         AND deleted_at IS NULL
         AND source_id = $2
         AND updated_at >= $3::timestamptz
+        AND ${modelReadablePageSql("pages")}
       ORDER BY updated_at DESC
       LIMIT $4`,
     [prefix.replace(/([%_])/g, "\\$1") + "%", sourceId, since, limit],

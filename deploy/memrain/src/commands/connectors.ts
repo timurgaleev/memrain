@@ -28,6 +28,7 @@
  * Exit codes: 0 success or nothing_new; 1 partial or a usage error; 2
  * auth_required or forbidden (the credential or its grant needs attention).
  */
+import { runConnectorsTiers } from "./connectors-tiers.ts";
 import { statSync, readFileSync } from "node:fs";
 import { loadConfig } from "../core/config.ts";
 import type { EmbedFn } from "../core/indexer.ts";
@@ -68,6 +69,8 @@ export interface ConnectorsCmdOptions {
   dryRun?: boolean;
   /** `redact-meetings`: write the changes (needs `yes`). */
   apply?: boolean;
+  /** `tiers --apply`: the plan hash the preview printed. */
+  expect?: string;
   yes?: boolean;
   json?: boolean;
   configPath?: string;
@@ -346,6 +349,21 @@ export async function runConnectors(opts: ConnectorsCmdOptions): Promise<number>
       ...(opts.json ? { json: true } : {}), ...(opts.configPath ? { configPath: opts.configPath } : {}),
     });
   }
+  if (opts.sub === "tiers") {
+    if (opts.yes || opts.dryRun || opts.days !== undefined || opts.planHash !== undefined) {
+      console.error("memrain connectors tiers: takes --preview, or --apply --expect <hash>, and --json");
+      return 2;
+    }
+    return runConnectorsTiers({
+      ...(opts.apply ? { apply: true } : {}), ...(opts.expect !== undefined ? { expect: opts.expect } : {}),
+      ...(opts.json ? { json: true } : {}), ...(opts.configPath ? { configPath: opts.configPath } : {}),
+      ...(opts.storage ? { storage: opts.storage } : {}),
+    });
+  }
+  if (opts.expect !== undefined) {
+    console.error("memrain connectors: --expect belongs to tiers --apply only");
+    return 2;
+  }
   if ((opts.days !== undefined || opts.planHash !== undefined) && opts.sub !== "gmail-widen") {
     console.error("memrain connectors: --days and --plan-hash belong to gmail-widen only");
     return 2;
@@ -377,6 +395,6 @@ export async function runConnectors(opts: ConnectorsCmdOptions): Promise<number>
   if (opts.sub === "github") return runGithubSync(opts);
   if (opts.sub === "redact-meetings") return runRedactMeetings(opts);
   if (opts.sub === "rotate-kek") return runRotateKek(opts);
-  console.error("memrain connectors: subcommand required (github sync <owner/repo> | status | redact-meetings | rotate-kek | gmail-widen <account-id> | facts <account-id> | revocations)");
+  console.error("memrain connectors: subcommand required (github sync <owner/repo> | status | redact-meetings | rotate-kek | gmail-widen <account-id> | facts <account-id> | revocations | tiers)");
   return 1;
 }

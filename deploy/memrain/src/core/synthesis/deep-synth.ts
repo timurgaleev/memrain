@@ -218,6 +218,7 @@ async function deepSynthRun(
         // No reader asked these questions: outside text (connector, GitHub,
         // webhook pages) stays out of an unattended paid prompt.
         minTrust: "agent",
+        fenceModelOptOut: true,
         ...(opts.k !== undefined ? { k: opts.k } : {}),
         ...(opts.pagesFn ? { pagesFn: opts.pagesFn } : {}),
       });

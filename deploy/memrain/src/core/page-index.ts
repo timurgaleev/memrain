@@ -32,6 +32,7 @@ import type { Storage } from "./storage.ts";
 import { logIngest } from "./ingest-log.ts";
 import type { QuarantineVerdict } from "./quarantine.ts";
 import { reconcileUnownedMirrors } from "./page-mirror-adoption.ts";
+import { mirrorPageSlugSql } from "./model-read-opt-out.ts";
 
 const SYNTHESIZED_SLUG_PATTERN = "^(?:atoms|concepts|patterns|reflections|synthesis|drafts/think|drift-reports)/";
 const SYNTHESIZED_SLUG = new RegExp(SYNTHESIZED_SLUG_PATTERN);
@@ -48,10 +49,7 @@ export function notSynthesizedPageSql(alias: string): string {
 /** Exclude generated page mirrors, including tenant-qualified truth mirrors. */
 export function notSynthesizedDocSql(alias: string): string {
   if (!/^[a-z_]\w*$/i.test(alias)) throw new Error("invalid document SQL alias");
-  const path = `regexp_replace(${alias}.source_path, '^page(-truth)?://', '')`;
-  const slug = `CASE WHEN COALESCE(${alias}.source_id, 'default') <> 'default'
-    AND left(${path}, length(${alias}.source_id) + 1) = ${alias}.source_id || '/'
-    THEN substring(${path} FROM length(${alias}.source_id) + 2) ELSE ${path} END`;
+  const slug = mirrorPageSlugSql(alias);
   return `NOT (${alias}.source_path ~ '^page(-truth)?://' AND (${slug}) ~ '${SYNTHESIZED_SLUG_PATTERN}')`;
 }
 

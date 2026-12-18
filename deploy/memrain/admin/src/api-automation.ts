@@ -12,6 +12,7 @@ import type {
   DriveFoldersReport,
   DriveScopeReport,
   HoldDecisionStatus,
+  MailTiersSetting,
   PausedSpendPath,
   ReposReport,
   RowHoldDecisionStatus,
@@ -132,6 +133,9 @@ export const automationApi = {
   /** Turning it on or raising its cap needs a passkey step-up: the caller wraps it in withReauth. */
   setFacts: (id: string, body: { enable: true; cap_usd: number } | { enable: false }) =>
     call<{ ok: true; facts_extraction: boolean; facts_cap_usd_daily: number }>(account(id, "facts"), post(body)),
+  /** A mail account's bulk mail setting: kept unread by AI (`record`, the default) or not saved (`none`). */
+  setMailTiers: (id: string, mailTiers: MailTiersSetting) =>
+    call<{ ok: true; account_id: string; mail_tiers: MailTiersSetting }>(account(id, "mail-tiers"), post({ mail_tiers: mailTiers })),
 
   webhooks: () => call<WebhooksReport>("/admin/api/webhooks"),
   /** The URL comes back once, here; afterwards only its state is shown. */

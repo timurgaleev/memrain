@@ -68,6 +68,16 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect((await events(page.slug)).map(r => r.event)).toEqual(["Event: Design review"]);
   });
 
+  it("never records a stranger known by a first name alone as a wanted person key", async () => {
+    const page = renderCalendarEvent({ service: "google_calendar", accountLabel: OWNER }, event({
+      attendees: [{ name: "Alice", email: "alice@example.net", response: null }, { name: "Dana Fox", email: "dana@example.net", response: null }],
+    }));
+    await write(page, "cal");
+    await enrich(page, "cal");
+    const wanted = (await db.storage.engine().query<{ target_slug: string }>("SELECT target_slug FROM wanted_links WHERE from_slug = $1", [page.slug])).rows;
+    expect(wanted).toEqual([{ target_slug: "people/dana-fox" }]);
+  });
+
   it("does not duplicate the chronicle event on a re-run, and moves it when the event is rescheduled", async () => {
     const page = renderCalendarEvent({ service: "google_calendar", accountLabel: OWNER }, event());
     await write(page, "cal");

@@ -84,7 +84,7 @@
  */
 import type { ConnectorClient, ConnectorResponse } from "../client.ts";
 import { renderMailThread } from "../render.ts";
-import { privateSendersFromEnv } from "../mail-tiers.ts";
+import { applyNoneTier, hasStoredPage, knownPersonAddresses, mailTiersSetting, privateSendersFromEnv } from "../mail-tiers.ts";
 import { retentionDays } from "../retention.ts";
 import { syncItemFromPage } from "../sync-item.ts";
 import { ownAddresses, SENDAS_ALIASES, type ConnectorContext, type MailMessage, type MailThread } from "../model.ts";
@@ -296,6 +296,7 @@ export function normalizeGmailMessage(m: RawMessage): MailMessage {
     precedence: precedence === "" ? null : precedence,
     listId: partHeader(p, "List-Id") !== "",
     sent: m.labelIds.includes("SENT"),
+    flagged: m.labelIds.includes("STARRED") || m.labelIds.includes("IMPORTANT"),
     replyTo: parseAddressList(partHeader(p, "Reply-To"), 10).map(a => a.email).filter((a): a is string => a !== null),
     calendarMethod: calendarMethod(p),
   };
@@ -657,9 +658,18 @@ class Adapter implements SyncAdapter {
       : messages.map(rawMessage).filter((m): m is RawMessage => m !== null && listedIds.has(m.id)).map(m => m.internalDateMs);
     const label = this.account.accountLabel ?? "";
     const own = ownAddresses(label, { ...this.account.config, [SENDAS_ALIASES]: this.aliases });
-    const ctx: ConnectorContext = { service: "gmail", accountLabel: label, ownAddresses: own, privateSenders: privateSendersFromEnv(this.env) };
+    const tiers = mailTiersSetting(this.account.config);
+    const ctx: ConnectorContext = {
+      service: "gmail", accountLabel: label, ownAddresses: own, member: this.account.memberId ?? null,
+      privateSenders: privateSendersFromEnv(this.env), mailTiers: tiers,
+      ...(tiers === "none" && this.engine ? { knownAddresses: await knownPersonAddresses(this.engine, normalized.thread.messages) } : {}),
+    };
     try {
-      const item = syncItemFromPage(renderMailThread(ctx, normalized.thread), version, { enrich: true });
+      const page = renderMailThread(ctx, normalized.thread);
+      const stored = page.truth["ingest_tier"] === "none" && this.engine !== null && await hasStoredPage(this.engine, this.account.id, threadId);
+      const skip = applyNoneTier(page, version, stored);
+      if (skip) return { kind: "item", item: skip, listedAt };
+      const item = syncItemFromPage(page, version, { enrich: true });
       return { kind: "item", item: item.enrich ? { ...item, enrich: { ...item.enrich, ownAddresses: own } } : item, listedAt };
     } catch (e) {
       // The message can quote mail text; only the error's kind is kept.

@@ -120,6 +120,8 @@ interface FenceLocation {
   endLine: number;
   beginIdx: number;
   endIdx: number;
+  /** A second begin or end marker of this brand follows the first. */
+  repeated?: true;
 }
 
 /** Markers count only on their own line, outside fenced code examples. */
@@ -154,6 +156,8 @@ export function locateFenceMarkers(
           locations[j] = { ...loc, beginLine: i, beginIdx: offset + line.indexOf(loc.begin), endLine: -1, endIdx: -1 };
         } else if (trimmed === loc.end && loc.endLine === -1) {
           locations[j] = { ...loc, endLine: i, endIdx: offset + line.indexOf(loc.end) };
+        } else if (trimmed === loc.begin || trimmed === loc.end) {
+          locations[j] = { ...loc, repeated: true };
         }
       }
     }
@@ -177,4 +181,14 @@ export function fenceBounds(
 /** True when the body carries a `kind` begin marker of any brand. */
 export function hasFenceMarker(body: string, kind: FenceKind): boolean {
   return fenceBounds(body, kind) !== null;
+}
+
+/**
+ * True when one brand's `kind` fence repeats its begin or end marker. Readers
+ * see only the first block, so a reconcile or rewrite of such a page would
+ * drop what the other block holds.
+ */
+export function hasRepeatedFenceMarker(body: string, kind: FenceKind): boolean {
+  const loc = locateFenceMarkers(body, kind, true);
+  return loc !== null && loc.brand !== "both" && loc.repeated === true;
 }

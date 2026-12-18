@@ -1,7 +1,8 @@
 /**
  * MEMRAIN_OWNER_ENTITY: a first-person claim the operator makes as `User` in a
  * first-party transcript lands on the owner's entity instead of being dropped.
- * Unset, nothing changes.
+ * On the page path a transcript is first-party only when its trusted
+ * speaker_owner marker says so. Unset, nothing changes.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -211,33 +212,23 @@ describe("the callers decide what is first-party", () => {
     expect(await listFacts(storage, "people/robin", { decay: false })).toHaveLength(0);
   });
 
-  it("the page path maps on transcripts/ pages only", async () => {
+  it("the page path maps a transcript's user claims only when a trusted marker names the owner", async () => {
     process.env["MEMRAIN_OWNER_ENTITY"] = "people/robin";
     const body = "User: I prefer Postgres over MySQL, and I have for years now. ".repeat(3);
+    const extract = (slug: string, fact: string) => extractFactsForPage(storage, {
+      slug, type: "conversation", body, sonnetFn: stub([{ ...OWNER_CLAIM, fact }]), modelId: MODEL, observationDate: null,
+    });
+    // Unmarked, even on the default source: speaker-unknown, nothing lands on the owner.
+    await putPage(storage, { slug: "transcripts/claude-code/s1-p1", type: "conversation", markdown_body: body, allowAdHocType: true });
+    expect((await extract("transcripts/claude-code/s1-p1", "Prefers Postgres over MySQL.")).factsWritten).toBe(0);
+    // The importer's marker: the owner's user turns map.
     await putPage(storage, {
-      slug: "transcripts/claude-code/s1-p1",
-      type: "conversation",
-      markdown_body: body,
-      allowAdHocType: true,
+      slug: "transcripts/claude-code/s2-p1", type: "conversation", markdown_body: body, allowAdHocType: true,
+      compiled_truth: { speaker_owner: { label: "User", basis: "session_user", turns: 1 } }, written_by: "transcripts-ingest",
     });
-    const transcript = await extractFactsForPage(storage, {
-      slug: "transcripts/claude-code/s1-p1",
-      type: "conversation",
-      body,
-      sonnetFn: stub([{ ...OWNER_CLAIM }]),
-      modelId: MODEL,
-      observationDate: null,
-    });
-    expect(transcript.factsWritten).toBe(1);
+    expect((await extract("transcripts/claude-code/s2-p1", "Prefers Postgres for new services.")).factsWritten).toBe(1);
+    expect((await listFacts(storage, "people/robin", { decay: false })).map((f) => f.fact)).toEqual(["Prefers Postgres for new services."]);
     await putPage(storage, { slug: "notes/someone-elses-chat", markdown_body: body });
-    const note = await extractFactsForPage(storage, {
-      slug: "notes/someone-elses-chat",
-      type: "note",
-      body,
-      sonnetFn: stub([{ ...OWNER_CLAIM, fact: "Another claim." }]),
-      modelId: MODEL,
-      observationDate: null,
-    });
-    expect(note.factsWritten).toBe(0);
+    expect((await extract("notes/someone-elses-chat", "Another claim.")).factsWritten).toBe(0);
   });
 });

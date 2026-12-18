@@ -70,9 +70,9 @@ describe("budget pricing", () => {
 describe("parseFactsResponse", () => {
   it("drops prompt-sanitizer artifacts even with the junk gate off, preserving secret markers", () => {
     const result = parseFactsResponse(JSON.stringify({ facts: [
-      { fact: "Works for [redacted](RDS)", kind: "fact", entity: "people/alice" },
-      { fact: "Uses [REDACTED:api-key:abc123] in a vault", kind: "fact", entity: "people/alice" },
-      { fact: "Works for Royal Dutch Shell (RDS)", kind: "fact", entity: "people/alice" },
+      { fact: "Works for [redacted](RDS)", kind: "fact", entity: "people/alice-example" },
+      { fact: "Uses [REDACTED:api-key:abc123] in a vault", kind: "fact", entity: "people/alice-example" },
+      { fact: "Works for Royal Dutch Shell (RDS)", kind: "fact", entity: "people/alice-example" },
     ] }), { junkFilter: false });
     expect(result.facts.map(f => f.fact)).toEqual(["Uses [REDACTED:api-key:abc123] in a vault", "Works for Royal Dutch Shell (RDS)"]);
     expect(result.junk_skipped).toBe(1);
@@ -214,7 +214,7 @@ describe("truncated extractor output", () => {
   /** `n` complete facts, then a fact the output cap cut mid-string. */
   function cutAfter(n: number, factText = (i: number) => `Alice confirmed rollout detail ${i}`): string {
     const facts = Array.from({ length: n }, (_, i) => ({
-      fact: factText(i), kind: "fact", entity: "people/alice", confidence: 0.8, notability: "medium",
+      fact: factText(i), kind: "fact", entity: "people/alice-example", confidence: 0.8, notability: "medium",
     }));
     return `${JSON.stringify({ facts }).slice(0, -2)},{"fact":"Alice confirmed rollout det`;
   }
@@ -431,7 +431,7 @@ describe("runExtractConversationFacts (stubbed model)", () => {
   });
 
   it("extracts facts from each turn and writes them to entity_facts", async () => {
-    const transcript = "Alice: I really enjoy a cup of tea\nBob: me too, every morning";
+    const transcript = "Alice Lane: I really enjoy a cup of tea\nBob Hart: me too, every morning";
     const report = await runExtractConversationFacts(storage, {
       text: transcript,
       sourceSlug: "chat-log",
@@ -444,8 +444,8 @@ describe("runExtractConversationFacts (stubbed model)", () => {
     expect(report.budgetExhausted).toBe(false);
     expect(report.spentUsd).toBeGreaterThan(0);
 
-    const aliceFacts = await listFacts(storage, "alice");
-    expect(aliceFacts.some((f) => f.fact === "Alice likes tea")).toBe(true);
+    const aliceFacts = await listFacts(storage, "alice-lane");
+    expect(aliceFacts.some((f) => f.fact === "Alice Lane likes tea")).toBe(true);
   });
 
   it("stops before spending when the budget is too small (strict pre-ceiling)", async () => {
@@ -497,7 +497,7 @@ describe("runExtractConversationFacts (stubbed model)", () => {
           ? '{"facts":[{"fact":"Grace gave up cof'
           : JSON.stringify({
               facts: [
-                { fact: "Grace likes tea", kind: "preference", entity: "Grace", confidence: 0.9, notability: "medium" },
+                { fact: "Grace likes tea", kind: "preference", entity: "Grace Hopper", confidence: 0.9, notability: "medium" },
               ],
             }),
         modelId: "eu.anthropic.claude-sonnet-4-6-v1:0",

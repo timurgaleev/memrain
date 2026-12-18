@@ -35,7 +35,8 @@ import * as dispatch from "../src/mcp/dispatch.ts";
 import { handleHookRoute } from "../src/http/hooks.ts";
 import { handleAdminWebhooks, voicenotesEvents } from "../src/http/admin-webhooks.ts";
 import { evaluatePublicGuard } from "../src/http/public_guard.ts";
-import { revertMigration, runMigrations } from "../src/core/migrate.ts";
+import { runMigrations } from "../src/core/migrate.ts";
+import { migrationIdsFrom, revertLaterThan } from "./helpers/migrations.ts";
 import { seedMember } from "./helpers/member-seed.ts";
 
 const NOW = new Date("2026-11-29T12:00:00Z");
@@ -601,33 +602,10 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
   // fails_when=it leaves a table behind or the forward run is not idempotent.
   it("migration 204 reverts and reapplies", async () => {
     const e = db.storage.engine();
-    await revertMigration(e, 227);
-    await revertMigration(e, 226);
-    await revertMigration(e, 225);
-    await revertMigration(e, 224);
-    await revertMigration(e, 223);
-    await revertMigration(e, 222);
-    await revertMigration(e, 221);
-    await revertMigration(e, 220);
-    await revertMigration(e, 219);
-    await revertMigration(e, 218);
-    await revertMigration(e, 217);
-    await revertMigration(e, 216);
-    await revertMigration(e, 215);
-    await revertMigration(e, 214);
-    await revertMigration(e, 213);
-    await revertMigration(e, 212);
-    await revertMigration(e, 211);
-    await revertMigration(e, 210);
-    await revertMigration(e, 209);
-    await revertMigration(e, 208);
-    await revertMigration(e, 207);
-    await revertMigration(e, 206);
-    await revertMigration(e, 205);
-    await revertMigration(e, 204);
+    await revertLaterThan(e, 203);
     const left = await e.query(`SELECT 1 FROM pg_tables WHERE tablename IN ('webhook_tokens', 'webhook_recordings')`);
     expect(left.rows).toEqual([]);
-    expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual([204, 205, 206, 207, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227]);
+    expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual(migrationIdsFrom(204));
     expect((await runMigrations(e)).applied).toEqual([]);
   });
 });

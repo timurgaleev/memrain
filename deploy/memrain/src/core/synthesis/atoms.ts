@@ -8,6 +8,7 @@
 import { createHash } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
 import { notSynthesizedDocSql } from "../page-index.ts";
+import { modelReadableDocSql } from "../model-read-opt-out.ts";
 import type { Storage } from "../storage.ts";
 import { putPage } from "../pages.ts";
 import { resolveLlmFn, type LlmFn } from "../llm/haiku.ts";
@@ -315,7 +316,8 @@ async function discoverDocumentsPage(
     `d.deleted_at IS NULL
         AND COALESCE(d.frontmatter->>'kind','') <> 'code'
         AND ${quarantineFilterFragment("d")}
-        AND ${notSynthesizedDocSql("d")}`,
+        AND ${notSynthesizedDocSql("d")}
+        AND ${modelReadableDocSql("d")}`,
     cursor,
   );
   if (page.ids.length === 0) return { docs: [], next: null };

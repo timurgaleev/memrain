@@ -367,7 +367,8 @@ describe("connector-facts phase", () => {
     const { fn, users } = model(oneFact);
     await connectorFactsPhase(storage, { sonnetFn: fn });
     expect(users).toHaveLength(0);
-    expect((await storage.engine().query<{ kind: string }>("SELECT kind FROM synth_failures WHERE phase = 'connector-facts'")).rows).toEqual([{ kind: "skipped" }]);
+    // Left out of the selection (model-read-opt-out.ts), so nothing is parked either.
+    expect((await storage.engine().query<{ kind: string }>("SELECT kind FROM synth_failures WHERE phase = 'connector-facts'")).rows).toEqual([]);
   });
 
   it("never reads calendar pages or another account's pages", async () => {

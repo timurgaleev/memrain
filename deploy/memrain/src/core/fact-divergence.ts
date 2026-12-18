@@ -1,3 +1,6 @@
+import { factTypesEnabled } from "./fact-slots.ts";
+import { structuralDiscriminatorDiverges } from "./fact-dedup-veto.ts";
+
 const NEGATIONS = new Set("no not never neither without cannot can't won't isn't aren't wasn't weren't doesn't don't didn't hasn't haven't hadn't nicht kein keine keinen keinem keiner keines nie ohne \u043D\u0435 \u043D\u0435\u0442 \u043D\u0438\u043A\u043E\u0433\u0434\u0430 \u0431\u0435\u0437".split(" "));
 const DATE_WORDS = new Set((
   "january february march april may june july august september october november december " +
@@ -17,9 +20,14 @@ function protectedTerms(text: string): { negated: boolean; numbers: string[]; cu
   };
 }
 
-/** Conservative veto: different amounts, dates or polarity must survive dedup. */
+/**
+ * Conservative veto: different amounts, dates or polarity must survive dedup.
+ * With typed facts on, so must different names, versions, paths and signs
+ * (fact-dedup-veto.ts).
+ */
 export function claimsDiverge(left: string, right: string): boolean {
   const a = protectedTerms(left); const b = protectedTerms(right);
-  return a.negated !== b.negated || JSON.stringify(a.numbers) !== JSON.stringify(b.numbers)
+  return (factTypesEnabled() && structuralDiscriminatorDiverges(left, right))
+    || a.negated !== b.negated || JSON.stringify(a.numbers) !== JSON.stringify(b.numbers)
     || JSON.stringify(a.currency) !== JSON.stringify(b.currency) || JSON.stringify(a.dates) !== JSON.stringify(b.dates);
 }

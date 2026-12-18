@@ -84,6 +84,16 @@ describe("driftPhase", () => {
     expect(lastPrompt).not.toContain("pushed to Q4");
   });
 
+  // Value: protects=a page that opts out of model reads (model-read-opt-out.ts) never reaches this phase's model; fails_when=the phase's selection stops applying the shared predicate; why_new=only quarantine was covered; seam=none
+  it("does not re-read a source that opts out of model reads", async () => {
+    await seedDriftedTake("The project will ship in Q1.", "The project has been pushed to Q4.");
+    await storage.engine().query(`UPDATE documents SET frontmatter = '{"ingest_tier":"record"}'::jsonb WHERE id = 'doc1'`);
+    lastPrompt = "";
+    const r = await driftPhase(storage, { sonnetFn: fakeSonnet("[]") });
+    expect(r.candidatesConsidered).toBe(0);
+    expect(lastPrompt).not.toContain("pushed to Q4");
+  });
+
   it("skips when no take has shifted evidence", async () => {
     const r = await driftPhase(storage, { sonnetFn: fakeSonnet("[]") });
     expect(r.ran).toBe(false);

@@ -5,7 +5,7 @@
  * database guard would have to.
  */
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
-import { revertMigration } from "../src/core/migrate.ts";
+import { revertLaterThan } from "./helpers/migrations.ts";
 import { createHash } from "node:crypto";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { registerSource } from "../src/core/sources.ts";
@@ -60,13 +60,7 @@ async function mintToken(e: Engine, name: string, source: string | null, member?
 async function brain(storage: Storage): Promise<Engine> {
   const e = storage.engine();
   // The brain as the switch found it: built before collections (221 switched the empty template; take it back off).
-  await revertMigration(e, 227);
-  await revertMigration(e, 226);
-  await revertMigration(e, 225);
-  await revertMigration(e, 224);
-  await revertMigration(e, 223);
-  await revertMigration(e, 222);
-  await revertMigration(e, 221);
+  await revertLaterThan(e, 220);
   for (const [id, kind] of [
     ["notes", "vault"], ["wiki", "vault"], ["mail", "mailbox"], ["arch", "vault"], ["calls", "transcript"],
     ["person-alice", "other"], ["person-bob", "other"],

@@ -4,7 +4,8 @@
  */
 import { describe, expect, it } from "bun:test";
 import { storageEngines } from "./helpers/storage-engines.ts";
-import { discoverMigrations, revertMigration, runMigrations } from "../src/core/migrate.ts";
+import { runMigrations } from "../src/core/migrate.ts";
+import { migrationIdsFrom, revertLaterThan } from "./helpers/migrations.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { createAccount } from "../src/core/connectors/accounts.ts";
 import { openNotice } from "../src/core/connectors/sync-store.ts";
@@ -16,18 +17,14 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const db = await open();
     const e = db.storage.engine();
     try {
-      expect(Math.max(...discoverMigrations().map((m) => m.id))).toBe(227);
       await registerSource(e, { id: "cal", kind: "calendar", pathPrefix: "/cal" });
       const a = await createAccount(e, { sourceId: "cal", provider: "google", services: ["calendar"], principalRef: "admin:operator", accountLabel: "a@example.test" });
       await openNotice(e, a.id, "identity_changed", "renamed");
       await openNotice(e, a.id, "needs_reconnect", "reconnect");
-      await revertMigration(e, 227);
-      await revertMigration(e, 226);
-      await revertMigration(e, 225);
-      await revertMigration(e, 224);
+      await revertLaterThan(e, 223);
       expect((await e.query<{ kind: string }>(`SELECT kind FROM connector_notices ORDER BY kind`)).rows).toEqual([{ kind: "needs_reconnect" }]);
       await expect(openNotice(e, a.id, "identity_changed", "renamed")).rejects.toThrow();
-      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual([224, 225, 226, 227]);
+      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual(migrationIdsFrom(224));
       await openNotice(e, a.id, "identity_changed", "renamed");
       expect((await runMigrations(e)).applied).toEqual([]);
     } finally {

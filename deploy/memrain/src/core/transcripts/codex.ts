@@ -53,6 +53,13 @@ function isRepeatedUserTurn(previous: TranscriptMessage | undefined, text: strin
   return previous?.role === "user" && previous.text === text;
 }
 
+/**
+ * `session_meta` sources a person types into (the CLI and the IDE extension).
+ * `exec` is headless (a script or another agent drives it), so its user turns
+ * stay speaker-unknown.
+ */
+const CODEX_INTERACTIVE_SOURCES: ReadonlySet<string> = new Set(["cli", "vscode"]);
+
 function nonEmpty(v: unknown): string | null {
   return typeof v === "string" && v.trim() ? v.trim() : null;
 }
@@ -61,6 +68,7 @@ export function parseCodexRollout(records: readonly unknown[]): AdapterResult {
   let id: string | null = null;
   let startedAt: number | null = null;
   let sawMeta = false;
+  let interactive = false;
   const messages: TranscriptMessage[] = [];
   let skippedMessages = 0;
   // A conversation record the adapter could not read (an unknown event kind,
@@ -95,6 +103,7 @@ export function parseCodexRollout(records: readonly unknown[]): AdapterResult {
       if (payload["originator"] === "codex_exec") {
         return { sessions: [], skipped: [{ index: 0, ...(id !== null ? { id } : {}), reason: "exec rollout" }], skippedMessages: 0 };
       }
+      interactive = typeof payload["source"] === "string" && CODEX_INTERACTIVE_SOURCES.has(payload["source"]);
       continue;
     }
     if (type === "event_msg" && (payload["type"] === "user_message" || payload["type"] === "item_completed")) {
@@ -152,6 +161,7 @@ export function parseCodexRollout(records: readonly unknown[]): AdapterResult {
         title: titleFromText(messages.find((m) => m.role === "user")?.text),
         startedAt: startedAt ?? messages.find((m) => m.ts !== null)?.ts ?? null,
         messages,
+        ...(interactive ? { ownerBasis: "session_user" as const } : {}),
       },
     ],
     skipped: [],

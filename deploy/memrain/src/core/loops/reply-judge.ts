@@ -18,13 +18,15 @@
  *   no verdict  (model error, unreadable answer, no budget) nothing is
  *               written, the loop stays open and the next run asks again.
  *
- * A thread with one of the owner's private senders (connectors/mail-tiers.ts)
- * is never sent: its loop stays as the detector opened it.
+ * A thread that opts out of model reads (model-read-opt-out.ts: one of the
+ * owner's private senders, a record-tier bulk thread, `facts_extraction:
+ * false`) is never sent: its loop stays as the detector opened it.
  *
  * Spend runs through callHaiku's tracked chokepoint under the operation
  * `loops-reply-judge`, inside the daemon's wallet (its day and run caps).
  */
 import type { Engine } from "../engine/interface.ts";
+import { modelReadablePageSql } from "../model-read-opt-out.ts";
 import { isBudgetRefusal } from "../budget.ts";
 import { resolveLlmFn, type LlmFn } from "../llm/haiku.ts";
 import { parseModelJson } from "../llm/json-output.ts";
@@ -126,7 +128,7 @@ export async function judgeReplyLoops(
     `SELECT l.id, l.counterparty_label, p.title, p.markdown_body, ${replyCheckKeySql("l.")} AS check_key
        FROM open_loops l JOIN pages p ON p.slug = l.page_slug AND p.source_id = l.source_id AND p.deleted_at IS NULL
       WHERE l.source_id = $1 AND l.status = 'open' AND l.loop_type = 'unanswered_inbound' AND l.detector = 'deterministic' AND l.kind = 'mail'
-        AND p.compiled_truth->>'ingest_tier' IS DISTINCT FROM 'private'
+        AND ${modelReadablePageSql("p")}
         AND l.reply_check_key IS DISTINCT FROM ${replyCheckKeySql("l.")}
       ORDER BY l.last_activity_at DESC, l.id DESC
       LIMIT ${limit}`,

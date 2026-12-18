@@ -1,6 +1,6 @@
 /**
  * A Pro v0.61 brain (migration 223, already on collections) opened by this
- * build: the migrator applies only 224 to 227 (Pro's own later migrations), the
+ * build: the migrator applies only 224 onwards (Pro's own later migrations), the
  * legacy switch never runs, and a credential reads exactly what it read
  * before. A Pro team (three members, a group grant, personal collections, a folder rule, a queued offboarding)
  * keeps its isolation, grows no further, and the doctor names the offboarding
@@ -11,7 +11,8 @@ import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { createHash } from "node:crypto";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { groupReads, readsExactly } from "./helpers/collections.ts";
-import { revertMigration, runMigrations } from "../src/core/migrate.ts";
+import { runMigrations } from "../src/core/migrate.ts";
+import { migrationIdsFrom, revertLaterThan } from "./helpers/migrations.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { OAuthProvider } from "../src/core/oauth-provider.ts";
 import { effectiveReadSourceIds, type AuthInfo } from "../src/core/auth-info.ts";
@@ -43,14 +44,11 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
   // Value: protects=a Pro database moves to Lite without a migration and without a change in what a credential
   // reads; fails_when=a Lite-only migration lands, or the switch hook touches a brain already on collections;
   // why_new=Lite and Pro share one schema from this release on; seam=none
-  it("applies only 224 to 227 and a credential reads the same sources", async () => {
+  it("applies only 224 onwards and a credential reads the same sources", async () => {
     const db = await open();
     const e = db.storage.engine();
     try {
-      await revertMigration(e, 227);
-      await revertMigration(e, 226);
-      await revertMigration(e, 225);
-      await revertMigration(e, 224);
+      await revertLaterThan(e, 223);
       expect((await e.query<{ id: number }>(`SELECT max(id)::int AS id FROM migrations`)).rows[0]!.id).toBe(223);
       await registerSource(e, { id: "work", kind: "other", pathPrefix: "/work" });
       await e.query(`INSERT INTO pages (slug, type, title, content_hash, markdown_body, source_id) VALUES ('work/plan', 'note', 'Plan', 'h1', 'Plan.', 'work')`);
@@ -64,7 +62,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const state = async () => (await e.query(`SELECT model, revision::text AS revision, switched_by FROM access_state`)).rows;
       const stateBefore = await state();
 
-      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual([224, 225, 226, 227]);
+      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual(migrationIdsFrom(224));
       expect(effectiveReadSourceIds(await provider.verifyAccessToken(TOKEN))).toEqual(before);
       expect(before).toEqual(["work"]);
       expect(await state()).toEqual(stateBefore);

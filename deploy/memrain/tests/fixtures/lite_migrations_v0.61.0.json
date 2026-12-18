@@ -106,6 +106,8 @@
     "migrations-down/225_connector_revocations.down.sql": "66129c28a6c4849ea0ebd134e96942a0f776617b332d8518b99a7931f6448d2f",
     "migrations-down/226_meeting_participants.down.sql": "d493f5a7fb24f14378afcf8e2be70aaa5f666255fdb83f839cf835f2955ff87a",
     "migrations-down/227_loops_reply_check.down.sql": "8a4884d198891d87802a65de4d109fe762e136191c4240297d6bffc9d1bbed7f",
+    "migrations-down/228_fact_relink_receipts.down.sql": "c305c56810675dd7189f480408c0a236b983e8c1ed52c0f20a048f14209d1747",
+    "migrations-down/229_fact_types.down.sql": "9f025082c534d2a0556e746007d42661779210e5fee3c08a118b68174c6be401",
     "migrations/001_initial.sql": "610bb290437c2d8b97087bdebe4b64671366fa156f4cdc1ec5f990ec6b0adda0",
     "migrations/002_entities.sql": "edf63a3cdaae551203ae0dd80112be404eb629e0c67a12c2f48f5c1a082aaab5",
     "migrations/003_cycle_snapshots.sql": "6705ff58a7a2bcc28f39ff20608cb2bad5a92ef20e69d205f395da4b34c67e98",
@@ -329,6 +331,8 @@
     "migrations/224_connector_identity_notice.sql": "6545af8b5ec809325bdc9082410a804ba6059f2d782736b53bcfcfb2926d2468",
     "migrations/225_connector_revocations.sql": "e905c6102ed6dd4c7907ef62ca6c8b1fc032886f9b1d56d74465e25f93d82ada",
     "migrations/226_meeting_participants.sql": "a2a9b863d29d92f7aa32b09e604e4c7d352601890e1011ac80161995ce4d70bb",
-    "migrations/227_loops_reply_check.sql": "0346618f45a9c5c0f066dd883109d0d049b83d5a565a8def2f5558eff9f8b68d"
+    "migrations/227_loops_reply_check.sql": "0346618f45a9c5c0f066dd883109d0d049b83d5a565a8def2f5558eff9f8b68d",
+    "migrations/228_fact_relink_receipts.sql": "d2d3ba6217f3aac493c3f631a76e7b59448766ab367d01e5325c63ac76186813",
+    "migrations/229_fact_types.sql": "aba4973dd441d3af1e1a1e35e4a4b4c4bd699289d8f5583745d813e7c60d0239"
   }
 }

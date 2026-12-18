@@ -23,6 +23,7 @@ interface Account {
   last_run: Record<string, unknown> | null;
   needs_reconnect: boolean;
   grant_expiry: { granted_at: string; expires_at: string; days: number; state: string; due_soon: boolean } | null;
+  mail_tiers?: "record" | "none";
 }
 
 export interface MemberAccount {
@@ -333,6 +334,10 @@ export async function automationRoute(request: Request): Promise<Response | null
     const a = st.connectors.accounts.find((x) => x.id === acct[1]);
     if (!a) return Response.json({ error: "account_not_found" }, { status: 404 });
     switch (acct[2]) {
+      case "mail-tiers":
+        if (body.mail_tiers !== "record" && body.mail_tiers !== "none") return Response.json({ error: "invalid_mail_tiers" }, { status: 400 });
+        a.mail_tiers = body.mail_tiers;
+        return Response.json({ ok: true, account_id: a.id, mail_tiers: a.mail_tiers });
       case "enable": case "disable":
         a.enabled = acct[2] === "enable";
         return Response.json({ ok: true, enabled: a.enabled });

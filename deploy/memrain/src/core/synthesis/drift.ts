@@ -37,6 +37,7 @@ import { BudgetTracker, BudgetExhausted } from "../budget.ts";
 import { callWithTruncationRetry } from "../llm/truncation.ts";
 import { parseModelJson } from "../llm/json-output.ts";
 import { quarantineFilterFragment } from "../quarantine.ts";
+import { modelReadableDocSql } from "../model-read-opt-out.ts";
 
 export interface DriftPhaseResult {
   ran: boolean;
@@ -149,6 +150,7 @@ async function gatherCandidates(
       WHERE d.source_id = $1
         -- A source the gate quarantined is not re-read into a drift check.
         AND ${quarantineFilterFragment("d")}
+        AND ${modelReadableDocSql("d")}
         AND t.status <> 'rejected'
         AND t.weight >= 0.3 AND t.weight <= 0.85
         AND d.updated_at > t.generated_at

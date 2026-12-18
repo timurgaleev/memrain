@@ -829,7 +829,10 @@ export function registerIngestCaptureHandler(storage: Storage): void {
     const ref = typeof payload.ref === "string" ? payload.ref : "push";
     const secretOriginals = openQueuedOriginals(payload.sealed_originals, sourceId, typeof payload.client_id === "string" ? payload.client_id : "");
     const run = () =>
-      ingestSessions(storage, sessions, { sourceId, ref, remote: true, secretOriginals, ...(ctx.signal ? { signal: ctx.signal } : {}) });
+      ingestSessions(storage, sessions, {
+        sourceId, ref, remote: true, secretOriginals, pushedBy: auth.memberId ? { memberId: auth.memberId } : {},
+        ...(ctx.signal ? { signal: ctx.signal } : {}),
+      });
     // Paid calls book under who the credential spends as now; the cap is looked
     // up when each call books, so a cap lowered after the push binds the job.
     const result = await runWithSpendClient({ clientId: auth.spendId ?? auth.clientId }, run);

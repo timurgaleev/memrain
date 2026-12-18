@@ -1,7 +1,8 @@
 import { describe, expect, it } from "bun:test";
 import { runMigrationsSwitched } from "./helpers/collections.ts";
 import { storageEngines } from "./helpers/storage-engines.ts";
-import { discoverMigrations, revertMigration, runMigrations } from "../src/core/migrate.ts";
+import { runMigrations } from "../src/core/migrate.ts";
+import { migrationIdsFrom, revertLaterThan } from "./helpers/migrations.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
 
 /** The offboarding's batched reads: table, key columns after source_id (with their types), and the index for them. */
@@ -48,7 +49,6 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       `SELECT indexname FROM pg_indexes WHERE indexname = ANY($1::text[]) ORDER BY indexname`, [INDEXES],
     )).rows.map((r) => r.indexname);
     try {
-      expect(Math.max(...discoverMigrations().map((m) => m.id))).toBe(227);
       expect(await present()).toEqual(INDEXES);
 
       for (const [table, key, index] of BATCHED) {
@@ -83,28 +83,10 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await e.query(`INSERT INTO member_offboard_operations (operation_id, member_id, result) VALUES ('op', 'alice', '{}'::jsonb)`);
       await expect(e.query(`INSERT INTO member_offboard_operations (operation_id, member_id, result) VALUES ('op', 'alice', '{}'::jsonb)`)).rejects.toThrow();
 
-      await revertMigration(e, 227);
-      await revertMigration(e, 226);
-      await revertMigration(e, 225);
-      await revertMigration(e, 224);
-      await revertMigration(e, 223);
-      await revertMigration(e, 222);
-      await revertMigration(e, 221);
-
-      await revertMigration(e, 220);
-      await revertMigration(e, 219);
-      await revertMigration(e, 218);
-
-      await revertMigration(e, 217);
-      await revertMigration(e, 216);
-      await revertMigration(e, 215);
-      await revertMigration(e, 214);
-      await revertMigration(e, 213);
-      await revertMigration(e, 212);
-      await revertMigration(e, 211);
+      await revertLaterThan(e, 210);
       expect(await present()).toEqual([]);
       await expect(e.query(`SELECT 1 FROM member_offboard_operations`)).rejects.toThrow();
-      expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual([211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227]);
+      expect((await runMigrationsSwitched(e)).applied.map((m) => m.id)).toEqual(migrationIdsFrom(211));
       expect(await present()).toEqual(INDEXES);
       expect((await runMigrations(e)).applied).toEqual([]);
     } finally { await db.close(); }
