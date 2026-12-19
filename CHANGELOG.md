@@ -48,6 +48,8 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.36.0] — 2026-12-19
+
 Migrations 236 to 242 (byte-identical to Memrain Pro's). Lite serves 119 MCP tools.
 
 ### Added
