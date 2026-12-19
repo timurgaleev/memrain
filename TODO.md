@@ -4810,3 +4810,15 @@ searchable (only exact-slug or graph walk). Real blind spot. Build = pages.searc
 (weighted title A / truth+body B / timeline C, trigger-maintained) + a new page arm in
 core/search/hybrid.ts alongside the chunk arm. MEDIUM-HIGH risk (touches live ranking) —
 needs its own spec + careful eval, not a schema-only change. HIGH value.
+
+## Follow-ups from the batch lane review (2026-12-19)
+
+- **A batch Bedrock created but never confirmed.** When the send succeeds at
+  Bedrock but storing its job id keeps failing for 25 hours, the send is
+  released and the job's cost never reaches the ledger. Before releasing,
+  look the job up by its name (`ListModelInvocationJobs` with the name
+  filter) and book it if it exists (`core/llm/batch/lane.ts`, the released
+  branch).
+- **Pickup books at the price override in force at pickup**, not at send.
+  Store the send-time price on the batch row if overrides start to change
+  often.

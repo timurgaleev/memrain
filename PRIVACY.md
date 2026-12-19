@@ -82,6 +82,7 @@ configured region:
   | Contextual retrieval | `MEMRAIN_CONTEXTUAL_LLM` | Each document and its chunks |
   | Agent and skill jobs | `MEMRAIN_AGENT_ENABLED`, `MEMRAIN_SKILLOPT_ENABLED` | What the job reads |
   | Reply judge for mail loops | `MEMRAIN_LOOPS_REPLY_JUDGE` plus the `loops_reply_judge` daemon | The last 3,000 characters of a mail thread with an open reply-owed loop (never a thread with one of `MEMRAIN_CONNECTOR_PRIVATE_SENDERS`) |
+  | Batch fact backfill | `MEMRAIN_BEDROCK_BATCH` plus a batch role and bucket | The same pages as fact extraction. They wait as a file in the operator's own S3 bucket, under the batch prefix, until the answers are read; the file is then deleted, and a bucket rule removes any leftover after 7 days |
 
   docs/CONFIGURATION.md lists every switch with its default and cost. Bedrock
   requests stay inside AWS, though cross-region inference profiles can route
