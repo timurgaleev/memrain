@@ -12,13 +12,30 @@
  *       rejected, and sits in the preview group named. The group id covers the
  *       declared id fields read, so confirm must pass the preview's --id-field:
  *       a veto from a custom id field cannot vanish between the two
+ *   memrain dedupe classes [--source ID] [--kind K] [--sample N] [--seed S] [--json]
+ *       read-only: groups per class and kind, how many an automatic run could
+ *       merge, and a seeded sample of each class (the same seed, the same pick)
+ *   memrain dedupe auto [--source ID] [--json]
+ *   memrain dedupe auto --apply --expect <hash> [--source ID] [--json]
+ *       the person pairs an automatic merge proves (core/dedupe-auto.ts): the
+ *       preview counts them and prints a plan hash; --apply merges them only
+ *       while the plan still hashes to it
+ *   memrain dedupe merges [--source ID] [--json]
+ *       the merges still in place, newest first, with their record ids
+ *   memrain dedupe undo <merge id>
+ *       put both pages back exactly as before that merge, or refuse (and
+ *       change nothing) when a later write changed what it moved
  *
- * Nothing is merged without `confirm`. A trusted local CLI only: no MCP
+ * Nothing is merged without `confirm` or `auto --apply` (or the dedupe_auto
+ * daemon, off until enabled); every merge is recorded and can be undone. A trusted local CLI only: no MCP
  * operation reads the finder, since it walks every source it is given.
  */
 import { loadConfig } from "../core/config.ts";
 import { Storage } from "../core/storage.ts";
-import { mergePage } from "../core/entity-merge.ts";
+import { mergePage, undoMergeRecord } from "../core/entity-merge.ts";
+import { lockPageSlugs } from "../core/pages.ts";
+import { listMergeRecords } from "../core/entity-merge-record.ts";
+import { applyAutoMerges, AutoMergeError, dedupeClasses, planAutoMerges } from "../core/dedupe-auto.ts";
 import {
   classifyGroup,
   entityPageOf,
@@ -47,10 +64,22 @@ export interface DedupeOptions {
   idFields?: string;
   /** confirm: the preview group the pair was listed in. */
   group?: string;
+  /** auto: merge the plan (with `expect`). */
+  apply?: boolean;
+  expect?: string;
+  /** classes: groups sampled per class, and the sample's seed. */
+  sample?: string;
+  seed?: string;
   configPath?: string;
 }
 
-const USAGE = "usage: memrain dedupe [--preview] [--json] [--source ID] [--kind person|company] [--id-field F,G] | reject <a> <b> [--source ID] | confirm <a> <b> --group ID [--source ID] [--id-field F,G]";
+const USAGE = "usage: memrain dedupe [--preview] [--json] [--source ID] [--kind person|company] [--id-field F,G] | reject <a> <b> [--source ID] | confirm <a> <b> --group ID [--source ID] [--id-field F,G] | classes [--sample N] [--seed S] | auto [--apply --expect HASH] | merges | undo <merge id>";
+
+function nonNegativeInt(raw: string | undefined, flag: string): number | undefined {
+  if (raw === undefined) return undefined;
+  if (!/^\d{1,9}$/.test(raw)) throw new Error(`memrain dedupe: ${flag} must be a whole number, got ${raw}`);
+  return Number(raw);
+}
 
 function evidenceText(e: DuplicateEvidence): string {
   const parts: string[] = [e.rule.replace("_", " ")];
@@ -103,7 +132,14 @@ export async function runDedupe(opts: DedupeOptions): Promise<number> {
       console.log(opts.json ? JSON.stringify(result, null, 2) : renderPreview(result));
       return 0;
     }
-    if ((sub !== "reject" && sub !== "confirm") || opts.preview) {
+    if (sub === "classes" || sub === "auto" || sub === "merges" || sub === "undo") {
+      if (opts.preview || (sub !== "undo" && opts.args.length) || (sub !== "auto" && (opts.apply || opts.expect !== undefined))) {
+        console.error(USAGE);
+        return 1;
+      }
+      return runRecordSub(storage, sub, opts, kind);
+    }
+    if ((sub !== "reject" && sub !== "confirm") || opts.preview || opts.apply || opts.expect !== undefined) {
       console.error(USAGE);
       return 1;
     }
@@ -131,6 +167,85 @@ export async function runDedupe(opts: DedupeOptions): Promise<number> {
   });
 }
 
+async function runRecordSub(storage: Storage, sub: "classes" | "auto" | "merges" | "undo", opts: DedupeOptions, kind: EntityKind | undefined): Promise<number> {
+  const engine = storage.engine();
+  const out = (v: unknown, text: string) => console.log(opts.json ? JSON.stringify(v, null, 2) : text);
+  if (sub === "classes") {
+    const sample = nonNegativeInt(opts.sample, "--sample");
+    const seed = nonNegativeInt(opts.seed, "--seed");
+    const r = await dedupeClasses(engine, { ...(opts.sourceId ? { sourceId: opts.sourceId } : {}), ...(kind ? { kind } : {}), ...(sample !== undefined ? { sample } : {}), ...(seed !== undefined ? { seed } : {}) });
+    const lines = [
+      `${r.groups} group(s) over ${r.pages_scanned} page(s)${r.truncated ? " (scan truncated)" : ""}: ${r.by_class.clean} clean, ${r.by_class.likely} likely, ${r.by_class.conflict} conflict`,
+      `  person: ${r.by_kind.person.clean} clean, ${r.by_kind.person.likely} likely, ${r.by_kind.person.conflict} conflict; company: ${r.by_kind.company.clean} clean, ${r.by_kind.company.likely} likely, ${r.by_kind.company.conflict} conflict`,
+      `  an automatic run could merge ${r.auto_eligible} person pair(s) (memrain dedupe auto shows which)`,
+      `sample (seed ${r.seed}):`,
+    ];
+    for (const cls of ["clean", "likely", "conflict"] as const) {
+      for (const g of r.sample[cls]) lines.push(`  ${cls.toUpperCase()}  ${g.kind}  ${g.source_id}: ${g.members.join("  ")}  (${g.id})`);
+    }
+    out(r, lines.join("\n"));
+    return 0;
+  }
+  if (sub === "auto") {
+    const scope = opts.sourceId ? { sourceId: opts.sourceId } : {};
+    if (!opts.apply) {
+      if (opts.expect !== undefined) {
+        console.error("memrain dedupe auto: --expect goes with --apply");
+        return 1;
+      }
+      const plan = await planAutoMerges(engine, scope);
+      const lines = [
+        `would merge ${plan.pairs.length} pair(s) of person pages (${plan.pairs.length} page(s) folded away), ${plan.set_aside.length} set aside (a page in another group); ${plan.pages_scanned} page(s) read${plan.truncated ? " (scan truncated)" : ""}`,
+        ...plan.pairs.map((p) => `  ${p.source_id}: ${p.from} -> ${p.to}  "${p.name}", only these two carry the ${p.keys.join(" and ")}`),
+        `plan_hash ${plan.plan_hash}`,
+      ];
+      if (plan.pairs.length) {
+        lines.push("Review every pair above: two people with one name who share a family address or phone look the same to this check.");
+        lines.push(`apply with: memrain dedupe auto --apply --expect ${plan.plan_hash}${opts.sourceId ? ` --source ${opts.sourceId}` : ""}`);
+      }
+      lines.push("The dedupe_auto daemon merges such pairs daily without asking; enable it only after reviewing a preview (memrain daemons enable dedupe_auto).");
+      out({ ok: true, preview: true, ...plan }, lines.join("\n"));
+      return 0;
+    }
+    if (!opts.expect) {
+      console.error("memrain dedupe auto --apply: --expect <plan hash> from the preview is required");
+      return 1;
+    }
+    try {
+      const { plan, outcomes } = await applyAutoMerges(storage, { ...scope, expect: opts.expect });
+      const merged = outcomes.filter((o) => o.merged);
+      const lines = [`merged ${merged.length} of ${plan.pairs.length} planned pair(s)`];
+      for (const o of outcomes) lines.push(o.merged ? `  merge ${o.merge_id}: ${o.from} -> ${o.to}` : `  left: ${o.from} -> ${o.to} (${o.reason ?? "refused"})`);
+      if (merged.length) lines.push("undo any one with: memrain dedupe undo <merge id>");
+      out({ ok: true, plan_hash: plan.plan_hash, outcomes }, lines.join("\n"));
+      return outcomes.length === merged.length ? 0 : 1;
+    } catch (e) {
+      if (!(e instanceof AutoMergeError)) throw e;
+      out({ ok: false, error: e.code, message: e.message }, `memrain dedupe auto: ${e.message}`);
+      return 1;
+    }
+  }
+  if (sub === "merges") {
+    const rows = await listMergeRecords(engine, opts.sourceId);
+    out(rows, rows.length ? rows.map((r) => `${r.id}  ${r.merged_at}  ${r.source_id}: ${r.from_slug} -> ${r.to_slug}  (${r.rows} row(s), by ${r.merged_by ?? "unknown"})`).join("\n") : "no merges in place");
+    return 0;
+  }
+  const raw = opts.args[0];
+  if (opts.args.length !== 1 || !raw || !/^\d{1,18}$/.test(raw)) {
+    console.error("memrain dedupe undo: one merge id is required (memrain dedupe merges lists them)");
+    return 1;
+  }
+  const r = await undoMergeRecord(storage, Number(raw), { undone_by: "dedupe-undo" });
+  if (r.status === "refused") {
+    const drift = r.drift ? ` (${Object.entries(r.drift).map(([t, n]) => `${t}: ${n}`).join(", ")})` : "";
+    if (opts.json) console.log(JSON.stringify({ ok: false, ...r }, null, 2));
+    else console.error(`memrain dedupe undo: nothing changed: ${r.reason}${drift}`);
+    return 1;
+  }
+  out({ ok: true, ...r }, `undone merge ${r.id}: ${r.from_slug} is back, ${r.rows} row(s) restored`);
+  return 0;
+}
+
 export type PairOutcome =
   | { ok: true; result?: Record<string, unknown> }
   | { ok: false; error: string; evidence?: DuplicateEvidence[] };
@@ -151,7 +266,11 @@ export async function rejectDuplicatePair(storage: Storage, sourceId: string, a:
   if (a === b) return { ok: false, error: "two different page slugs are required" };
   const pair = await pairPages(storage, sourceId, a, b, idFields);
   if ("error" in pair) return { ok: false, error: pair.error };
-  await recordRejection(storage.engine(), pair.pa, pair.pb, "operator");
+  // Under the page locks a merge takes, in its order: a merge that rechecks the pair waits for this, or this for it.
+  await storage.engine().transaction(async (tx) => {
+    await lockPageSlugs(tx, a, b);
+    await recordRejection(tx, pair.pa, pair.pb, "operator");
+  });
   return { ok: true };
 }
 

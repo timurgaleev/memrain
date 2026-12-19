@@ -8,9 +8,11 @@ import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bu
 import { readFileSync } from "node:fs";
 import {
   benchQrelsPath,
+  benchSplit,
   decoyReport,
   loadBenchQrels,
   openBenchBrain,
+  readBenchSnapshot,
   runBench,
   type BenchBrain,
 } from "../src/eval/bench/harness.ts";
@@ -27,6 +29,26 @@ describe("bench qrels", () => {
     for (const q of qrels.queries) expect(q.tags.length).toBeGreaterThan(0);
     expect(qrels.queries.filter((q) => q.decoy_output !== undefined).length).toBeGreaterThanOrEqual(3);
     expect(readFileSync(benchQrelsPath(), "utf8")).not.toMatch(/@[a-z0-9-]+\.(com|org|net|io)\b/);
+  });
+
+  it("every query lands in dev or the sealed holdout by a stable hash, and an explicit split wins", () => {
+    // Value: protects=the holdout stays the same queries run after run, so tuning on dev cannot leak into it;
+    // fails_when=the draw depends on order or on the file, ignores an explicit split, or leaves a split empty
+    const qrels = loadBenchQrels();
+    const splits = qrels.queries.map((q) => q.split);
+    expect(new Set(splits)).toEqual(new Set(["dev", "sealed"]));
+    expect(loadBenchQrels().queries.map((q) => q.split)).toEqual(splits);
+    const sealed = splits.filter((s) => s === "sealed").length / splits.length;
+    expect(sealed).toBeGreaterThan(0.1);
+    expect(sealed).toBeLessThan(0.5);
+    const drawn = qrels.queries.find((q) => q.split === "sealed")!;
+    expect(benchSplit({ id: drawn.id })).toBe("sealed");
+    expect(benchSplit({ id: drawn.id, split: "dev" })).toBe("dev");
+    // Families: the named-thing classes each have queries.
+    const kinds = new Set(qrels.queries.flatMap((q) => q.tags.filter((t) => t.startsWith("kind:"))));
+    for (const k of ["kind:title-in-query", "kind:alias", "kind:paraphrase", "kind:generic-to-named", "kind:short-vs-rich", "kind:abstention"]) {
+      expect(kinds.has(k)).toBe(true);
+    }
   });
 
   it("a decoy whose wrong answer the scorer accepts is reported as passed", () => {
@@ -65,19 +87,42 @@ describe("bench brain", () => {
 });
 
 describe("runBench", () => {
-  it("scores every non-decoy query, reports per tag, rejects every decoy and spends nothing", async () => {
+  it("scores every dev query, reports per tag, rejects every decoy and spends nothing", async () => {
     const report = await runBench();
     const qrels = loadBenchQrels();
     expect(report.ok).toBe(true);
-    expect(report.queries).toBe(qrels.queries.filter((q) => !q.decoy_output).length);
+    expect(report.queries).toBe(qrels.queries.filter((q) => !q.decoy_output && q.split === "dev").length);
     expect(report.decoys.passed).toEqual([]);
     expect(report.decoys.total).toBeGreaterThanOrEqual(3);
     expect(report.spend).toEqual({ calls: 0, usd: 0 });
     expect(report.overall.n).toBeGreaterThan(40);
     expect(report.overall.hit_at_5).toBeGreaterThan(0.5);
     expect(report.by_tag["kind:code"]!.n).toBeGreaterThanOrEqual(5);
-    expect(report.by_tag["lang:de"]!.n).toBe(5);
+    expect(report.by_tag["lang:de"]!.n).toBe(qrels.queries.filter((q) => q.lang === "de" && q.split === "dev" && q.expected_paths.length > 0 && !q.decoy_output).length);
     // Every scored query has its ranked pages in the snapshot.
     expect(Object.keys(report.ranked).length).toBe(report.queries);
+    expect(report.by_split.dev.overall).toEqual(report.overall);
+    expect(Object.keys(report.by_split.dev.by_family).every((k) => k.startsWith("kind:"))).toBe(true);
+  });
+
+  it("keeps the sealed holdout out of a default run and reports it only in aggregate when asked", async () => {
+    // Value: protects=the holdout cannot be tuned against from the bench output; fails_when=a default run, --json
+    // or the snapshot carries a sealed query's ranking, or --sealed prints per-query sealed results
+    const sealedIds = loadBenchQrels().queries.filter((q) => q.split === "sealed" && !q.decoy_output).map((q) => q.id);
+    expect(sealedIds.length).toBeGreaterThan(0);
+    const plain = await runBench();
+    expect(plain.by_split.sealed).toBeUndefined();
+    const withSealed = await runBench({ sealed: true });
+    for (const r of [plain, withSealed]) {
+      for (const id of sealedIds) {
+        expect(r.ranked[id]).toBeUndefined();
+        expect(r.per_query[id]).toBeUndefined();
+      }
+    }
+    expect(withSealed.by_split.sealed!.overall.n).toBeGreaterThan(0);
+    expect(withSealed.by_split.sealed!.errors).toBe(0);
+    expect(withSealed.overall).toEqual(plain.overall);
+    const snapshot = readBenchSnapshot();
+    expect(sealedIds.filter((id) => id in snapshot.ranked)).toEqual([]);
   });
 });

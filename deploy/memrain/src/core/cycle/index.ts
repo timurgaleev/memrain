@@ -75,6 +75,8 @@ import {
   probeContradictionsPhase,
   type ProbeContradictionsResult,
 } from "../synthesis/contradictions.ts";
+import { runEdgeContradictionsPhase, type EdgeContradictionsResult } from "../synthesis/edge-contradictions.ts";
+import { runPeopleSynthPhase, type PeopleSynthResult } from "../synthesis/people.ts";
 import {
   reflectionsPhase,
   type ReflectionsPhaseResult,
@@ -138,6 +140,8 @@ export type PhaseName =
   | "grade-takes"
   | "calibration-profile"
   | "probe-contradictions"
+  | "edge-contradictions"
+  | "synthesize-people"
   | "reflections"
   | "patterns"
   // Autopilot synthesis phases — opt-in, paid, each default-OFF behind its own
@@ -190,6 +194,10 @@ export const SYNTHESIS_PHASES: readonly PhaseName[] = [
   "grade-takes",
   "calibration-profile",
   "probe-contradictions",
+  // Self-gated (MEMRAIN_EDGE_CONTRADICTIONS): a review list of relationships that cannot both hold.
+  "edge-contradictions",
+  // Self-gated (MEMRAIN_PEOPLE_SYNTH): private pages for the people the owner approved.
+  "synthesize-people",
   // reflections runs BEFORE patterns so a fresh brain can populate reflections/
   // and then mine them for cross-session themes in the same tick.
   "reflections",
@@ -261,6 +269,8 @@ export interface PhaseResult {
     | GradeTakesResult
     | CalibrationProfileResult
     | ProbeContradictionsResult
+    | EdgeContradictionsResult
+    | PeopleSynthResult
     | ReflectionsPhaseResult
     | PatternsPhaseResult
     | EnrichThinPhaseResult
@@ -436,6 +446,8 @@ function derivePhaseRuleStatus(
     phase === "grade-takes" ||
     phase === "calibration-profile" ||
     phase === "probe-contradictions" ||
+    phase === "edge-contradictions" ||
+    phase === "synthesize-people" ||
     phase === "reflections" ||
     phase === "patterns" ||
     phase === "enrich-thin" ||
@@ -1065,6 +1077,34 @@ async function runPhases(
           signal,
         );
         break;
+      case "edge-contradictions":
+        r = await runFenced(
+          engine,
+          p,
+          // Paid utility model, default-OFF (MEMRAIN_EDGE_CONTRADICTIONS), own day cap; writes the review list only.
+          () => runEdgeContradictionsPhase(engine, {}),
+          progress,
+          signal,
+        );
+        break;
+      case "synthesize-people": {
+        // Paid Sonnet, default-OFF (MEMRAIN_PEOPLE_SYNTH): owner-approved people only, into an owner-only source.
+        const storage = options.storage;
+        r = await runFenced(
+          engine,
+          p,
+          () =>
+            storage
+              ? runPeopleSynthPhase(storage, {})
+              : Promise.resolve<PeopleSynthResult>({
+                  ran: false, reason: "no storage handle", approved: 0, written: 0, skippedNoEvidence: 0,
+                  budgetExhausted: false, spentUsd: 0, errors: [],
+                }),
+          progress,
+          signal,
+        );
+        break;
+      }
       case "reflections": {
         // Paid Sonnet, default-OFF (MEMRAIN_REFLECTIONS). Writes real
         // reflections/<slug> pages, so it needs the Storage handle (putPage).
@@ -1133,6 +1173,7 @@ async function runPhases(
                   pagesEnriched: 0,
                   pagesSkippedChanged: 0,
                   pagesSkippedInsufficient: 0,
+                  pagesSkippedEvidenceNarrowed: 0,
                   spentUsd: 0,
                   budgetExhausted: false,
                   errors: [],

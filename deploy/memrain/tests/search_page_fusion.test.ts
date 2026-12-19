@@ -3,14 +3,11 @@ import { fuseByPage, pageKeyFor } from "../src/core/search/page-fusion.ts";
 import { reciprocalRankFusion } from "../src/core/rrf.ts";
 import {
   FIXED_NOW,
-  clearRankFlags,
   openRankFixture,
   runSearch,
-  withRankFlag,
   type RankFixture,
 } from "./rank-flags-fixture.ts";
 
-const FLAG = "MEMRAIN_RANK_PAGE_FUSION";
 
 describe("pageKeyFor", () => {
   it("puts a page, its compiled-truth mirror and its file twin on one key", () => {
@@ -71,7 +68,6 @@ describe("fuseByPage", () => {
 describe("page fusion in hybridSearch", () => {
   let fx: RankFixture;
   beforeAll(async () => {
-    clearRankFlags();
     setSystemTime(FIXED_NOW);
     fx = await openRankFixture();
   });
@@ -82,11 +78,11 @@ describe("page fusion in hybridSearch", () => {
 
   const zephyrHits = (ids: string[]): string[] => ids.filter((id) => id.startsWith("zephyr_"));
 
-  // Value: protects=a page and its truth mirror share one result cap with fusion off too;
+  // Value: protects=a page and its truth mirror share one result cap;
   // fails_when=the cap is keyed by document again (three zephyr chunks come back).
   it("gives a page and its compiled-truth mirror one per-page cap", async () => {
-    const off = await runSearch(fx.storage, "zephyr rollout");
-    expect(zephyrHits(off.hits.map((h) => h.chunkId))).toHaveLength(2);
+    const capped = await runSearch(fx.storage, "zephyr rollout");
+    expect(zephyrHits(capped.hits.map((h) => h.chunkId))).toHaveLength(2);
     // An exact-intent search keeps every chunk, so the cap is what drops the third.
     const all = await runSearch(fx.storage, "zephyr rollout", { intent: "exact" });
     expect(zephyrHits(all.hits.map((h) => h.chunkId))).toHaveLength(3);
@@ -103,8 +99,8 @@ describe("page fusion in hybridSearch", () => {
     }
   });
 
-  it("carries the page vote on the lead chunk under page fusion", async () => {
-    const on = await withRankFlag(FLAG, () => runSearch(fx.storage, "zephyr rollout", { explain: true }));
+  it("carries the page vote on the lead chunk", async () => {
+    const on = await runSearch(fx.storage, "zephyr rollout", { explain: true });
     const ids = zephyrHits(on.hits.map((h) => h.chunkId));
     expect(ids).toHaveLength(2);
     // The lead carries every list's vote for the page.

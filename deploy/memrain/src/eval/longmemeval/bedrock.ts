@@ -30,7 +30,8 @@ function singleAttemptClient(timeoutMs: number): BedrockRuntimeClient {
   });
 }
 
-export function bedrockBoundary(calls: BoundaryCalls = {}): LmeBedrock {
+/** `operation` labels the calls in the spend log (another eval reuses this boundary). */
+export function bedrockBoundary(calls: BoundaryCalls = {}, operation = "longmemeval"): LmeBedrock {
   const embed = calls.embed ?? embedText;
   const converse = calls.converse ?? callSonnet;
   const embedClient = singleAttemptClient(embedTimeoutMs());
@@ -42,7 +43,7 @@ export function bedrockBoundary(calls: BoundaryCalls = {}): LmeBedrock {
       return { vector, inputTokens };
     },
     converse: async ({ modelId, system, user, maxTokens }) => {
-      const r = await converse({ system, user, maxTokens, temperature: 0 }, { modelId, operation: "longmemeval", client: chatClient, maxAttempts: 1 });
+      const r = await converse({ system, user, maxTokens, temperature: 0 }, { modelId, operation, client: chatClient, maxAttempts: 1 });
       return {
         text: r.text, inputTokens: r.usage.inputTokens, outputTokens: r.usage.outputTokens,
         ...(r.stopReason ? { stopReason: r.stopReason } : {}),

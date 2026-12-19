@@ -261,6 +261,8 @@ Read a page or error on absence. fuzzy:true resolves a unique fuzzy miss; multip
 | `lines` | string | no | Body lines "N-M" (1-based, "N-" to the end); returns numbered body_lines and total_lines instead of the body. |
 | `grep` | string | no | Only body lines containing this text (case-insensitive substring, not a regex; "a\|b" matches either), numbered, with total_matches. |
 | `context` | integer (0–5) | no | Lines either side of each grep match (default 0). |
+| `section` | string | no | Only the sections under this heading (to the next same-or-higher heading). |
+| `known_as_of` | string | no | ISO time: the page as stored then (latest version written by that time). |
 | `fuzzy` | boolean | no | Fuzzy slug resolution on a miss (default false). |
 | `include_deleted` | boolean | no | Surface soft-deleted pages (default false). |
 | `include_quarantined` | boolean | no | Admin-only quarantined body access. Others receive metadata, quarantined and notice:page_quarantined, without body. |
@@ -1203,7 +1205,7 @@ Append to an existing page body and add a version; use page_put to create. Searc
 
 Scope: write. Effect: writes, destructive. Pack: core.
 
-Atomically apply 1..50 ordered exact-text body replacements, keeping title/frontmatter. Copy unique old_text from page_get; misses/duplicates give edit_no_match/edit_ambiguous_match. Facts/takes fences are protected (edit_protected_span). Requires expected_version; a conflict returns current_version. Returns version and a diff capped at 8 KB (diff_truncated). Indexing as page_put; wait_for_index waits. Public writes need MEMRAIN_PUBLIC_WRITE=1.
+Atomically apply 1..50 ordered exact-text or heading-section body replacements, keeping title/frontmatter. Copy unique old_text from page_get; misses/duplicates give edit_no_match/edit_ambiguous_match. Facts/takes fences are protected (edit_protected_span). Requires expected_version; a conflict returns current_version. Returns version and a diff capped at 8 KB (diff_truncated). Indexing as page_put; wait_for_index waits. Public writes need MEMRAIN_PUBLIC_WRITE=1.
 
 Call shape: `{slug, expected_version, edits:[{old_text, new_text}]}`
 

@@ -1,10 +1,9 @@
 /**
- * With every MEMRAIN_RANK_* flag unset, search must return exactly what it
- * returned before the flags existed: same hits, same order, same scores, same
- * evidence, same explain record, and the same query-cache key. The golden file
- * was captured from the pipeline before any flag was wired in. Regenerate it
- * only for an intended ranking change (MEMRAIN_UPDATE_GOLDEN=1), never to make
- * a flag change pass.
+ * Search over the ranking fixture must return exactly the pinned output: same
+ * hits, same order, same scores, same evidence, same explain record, and the
+ * same query-cache key. Regenerate the golden file only for an intended
+ * ranking change (MEMRAIN_UPDATE_GOLDEN=1), in the commit that makes it, so
+ * the diff shows what moved.
  */
 import { afterAll, beforeAll, describe, expect, it, setSystemTime } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -12,7 +11,6 @@ import { join } from "node:path";
 import {
   FIXED_NOW,
   RANK_FIXTURE_QUERIES,
-  clearRankFlags,
   failingEmbed,
   openRankFixture,
   runSearch,
@@ -23,9 +21,9 @@ import { queryCacheKey, rankingSignature } from "../src/core/search/query-cache.
 import type { SearchHit } from "../src/core/search/hybrid.ts";
 import type { SearchMeta } from "../src/core/search/search-meta.ts";
 
-const GOLDEN = join(import.meta.dir, "fixtures", "rank_flags_off_golden.json");
+const GOLDEN = join(import.meta.dir, "fixtures", "search_ranking_golden.json");
 
-/** The meta fields that existed before the flags; later additions are not pinned here. */
+/** The meta fields pinned here; later additions are not. */
 const PINNED_META_KEYS = ["vectorEnabled", "intent", "mode", "cache", "degraded", "retrieved", "returned"] as const;
 
 function pinMeta(meta: SearchMeta | undefined): Record<string, unknown> | null {
@@ -41,7 +39,6 @@ function pinHits(hits: SearchHit[]): unknown[] {
 let fx: RankFixture;
 
 beforeAll(async () => {
-  clearRankFlags();
   setSystemTime(FIXED_NOW);
   fx = await openRankFixture();
 });
@@ -74,8 +71,8 @@ async function capture(): Promise<Record<string, unknown>> {
   return out;
 }
 
-describe("ranking flags unset", () => {
-  it("search output and cache keys match the pre-flag golden", async () => {
+describe("ranking golden", () => {
+  it("search output and cache keys match the pinned golden", async () => {
     const actual = await capture();
     if (process.env.MEMRAIN_UPDATE_GOLDEN === "1") {
       writeFileSync(GOLDEN, `${JSON.stringify(actual, null, 2)}\n`);

@@ -1161,6 +1161,20 @@ function resolveRef(
   return null;
 }
 
+/**
+ * Whether an inline ref (page or take, kind unknown) resolves to gathered
+ * evidence by the same rule validateCitations applies to the citation array,
+ * so the stored-answer check (synthesis-verify.ts) never disagrees with it.
+ */
+export function inlineRefResolves(ref: string, evidence: { pageRefs: readonly string[]; takeRefs: readonly string[] }): boolean {
+  const pages = [...evidence.pageRefs];
+  const takes = [...evidence.takeRefs];
+  const pagesLc = new Map(pages.map((r) => [r.toLowerCase(), r]));
+  const takesLc = new Map(takes.map((r) => [r.toLowerCase(), r]));
+  return resolveRef({ ref, kind: "page" }, pages, takes, pagesLc, takesLc) !== null
+    || resolveRef({ ref, kind: "take" }, pages, takes, pagesLc, takesLc) !== null;
+}
+
 /** Render the latest calibration profile into anti-bias guidance. Numbers are
  *  from our own tables (trusted); pattern statements are LLM-derived so they are
  *  sanitized. Returns "" when no profile exists. */

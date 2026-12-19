@@ -120,3 +120,21 @@ const RELATIVE_PHRASE_RE =
 export function hasUnresolvedRelativeDate(text: string): boolean {
   return RELATIVE_PHRASE_RE.test(text);
 }
+
+/**
+ * Anchors every relative time phrase not already followed by a parenthesis
+ * to `day`, the date the text was written: "last week" becomes
+ * "last week (as of 2026-03-09)". A stored answer is read long after it was
+ * written, when "last week" no longer means what it meant. Returns the text
+ * and how many phrases were anchored; an invalid day changes nothing.
+ */
+export function anchorRelativeDates(text: string, day: string): { text: string; anchored: number } {
+  const valid = calendarDay(day);
+  if (valid === null) return { text, anchored: 0 };
+  let anchored = 0;
+  const out = text.replace(new RegExp(RELATIVE_PHRASE_RE.source, "gi"), (phrase) => {
+    anchored++;
+    return `${phrase} (as of ${valid})`;
+  });
+  return { text: out, anchored };
+}

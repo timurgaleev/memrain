@@ -1,5 +1,5 @@
 /**
- * Page-grain RRF (MEMRAIN_RANK_PAGE_FUSION, default off).
+ * Page-grain RRF, the fusion hybridSearch runs.
  *
  * Chunk-grain RRF splits one page's agreement across its chunks: the keyword
  * arm picks the chunk with the query's words, the vector arm picks the chunk

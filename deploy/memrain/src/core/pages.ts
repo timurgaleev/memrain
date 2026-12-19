@@ -245,6 +245,20 @@ export interface PageInput {
    * In-process writers only; no tool argument reaches it.
    */
   trust_tier?: TrustTier;
+  /**
+   * Runs inside the page's write transaction, after the row is written and
+   * under its slug lock: a check that must hold at commit (an approval, a
+   * source still owner-only, evidence still readable) and bookkeeping that
+   * must commit with the page. Throwing rolls the whole write back. In-process
+   * writers only; no tool argument reaches it.
+   */
+  withinWrite?: (tx: Engine, written: PutResult) => Promise<void>;
+  /**
+   * Runs inside the same transaction just before the row is written, so it
+   * still sees the page as it was (who could read it). Throwing writes
+   * nothing. In-process writers only.
+   */
+  beforeWrite?: (tx: Engine) => Promise<void>;
 }
 
 /**
@@ -600,7 +614,7 @@ async function putPageScanned(
     }, echo, secretFindings);
   });
   const appendContent = scanned.append;
-  const edits = input.edits?.map((e, i) => ({ old_text: e.old_text, new_text: scanned.newTexts![i]! }));
+  const edits = input.edits?.map((e, i) => ({ ...e, new_text: scanned.newTexts![i]! }));
   const writtenByPrincipal = input.written_by_principal ?? null;
   let edited: PutResult["edited"];
   let takePrepared: PreparedTakeMutation | undefined;
@@ -1033,7 +1047,9 @@ async function putPageScanned(
     };
   };
   const result = await engine.transaction(async (tx) => {
+    if (input.beforeWrite) await input.beforeWrite(tx);
     const r = await writeLocked(tx);
+    if (input.withinWrite) await input.withinWrite(tx, r);
     if (takePrepared && r.changed) {
       const projected = await syncTakesFromFence(tx, input.slug, body, { changedRowNums: takePrepared.changedRowNums, deactivateMissing: false });
       // A row the write gate held is accounted for: the page keeps it, the owner decides.
@@ -1374,6 +1390,8 @@ interface PageVersionOptions {
   withPrincipal?: boolean;
   includeBody?: boolean;
   version?: number;
+  /** The latest version written at or before this ISO time. */
+  knownAsOf?: string;
 }
 
 export function pageVersions(storage: Storage, slug: string, limit: number | undefined, sourceIds: readonly string[] | undefined, opts: PageVersionOptions & { includeBody: false }): Promise<PageVersionMetadata[]>;
@@ -1396,11 +1414,12 @@ export async function pageVersions(
   const params: unknown[] = [slug, cap];
   const sourceFilter = andSourceScope("source_id", sourceIds, params);
   const versionFilter = opts.version === undefined ? "" : ` AND version_n = $${params.push(opts.version)}`;
+  const asOfFilter = opts.knownAsOf === undefined ? "" : ` AND written_at <= $${params.push(opts.knownAsOf)}::timestamptz`;
   const r = await storage.engine().query<PageVersionRow | PageVersionMetadata>(
     `SELECT slug, source_id, version_n, hash_prev, hash_new,${opts.includeBody === false ? "" : " body_snapshot, compiled_truth_snapshot,"}
             written_by, change_reason, written_at::text AS written_at${opts.withPrincipal === true ? ", written_by_principal" : ""}
        FROM page_versions
-       WHERE slug = $1${sourceFilter}${versionFilter}
+       WHERE slug = $1${sourceFilter}${versionFilter}${asOfFilter}
        ORDER BY version_n DESC
        LIMIT $2`,
     params,
@@ -1843,6 +1862,8 @@ export async function renamePage(
       `UPDATE page_versions SET slug = $2 WHERE slug = $1 RETURNING 1 AS one`,
       [fromSlug, toSlug],
     );
+    // The hashes of pruned versions follow the page, so its purge still tombstones them.
+    await tx.query(`UPDATE page_version_pruned_hashes SET slug = $2 WHERE slug = $1`, [fromSlug, toSlug]);
     await move(
       "timeline_events",
       `UPDATE timeline_events SET slug = $2 WHERE slug = $1 RETURNING 1 AS one`,

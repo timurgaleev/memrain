@@ -1,5 +1,5 @@
 /**
- * Exact lookup (MEMRAIN_RANK_EXACT_LOOKUP, default off).
+ * Exact lookup.
  *
  * When the whole query is one page's title or slug, the caller named that page
  * and it belongs at rank 1, whatever the fused scores say. The exact-match

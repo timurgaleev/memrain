@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { storageEngines } from "./helpers/storage-engines.ts";
-import { checkCyclePhaseHealth, checkMaintenanceHeld } from "../src/core/doctor-maintenance.ts";
+import { checkCyclePhaseHealth, checkMaintenanceHeld, checkSynthesisBreaker } from "../src/core/doctor-maintenance.ts";
 
 for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) describe(`maintenance diagnostics ${engine.name}`, () => {
   let db: Awaited<ReturnType<typeof engine.open>>;
@@ -33,5 +33,22 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     expect(result.detail).not.toContain("DO NOT PRINT");
     await db.storage.engine().exec(`UPDATE synth_failures SET next_eligible_at = now() - interval '1 day'; UPDATE chunks SET embed_failures = 0;`);
     expect(await checkMaintenanceHeld(db.storage.engine())).toMatchObject({ status: "ok" });
+  });
+  it("trips the synthesis circuit breaker on 3+ consecutive failures, backoff expired or not", async () => {
+    // Value: protects=a synthesis phase stuck failing the same documents is named in doctor even after its backoff
+    // runs out; fails_when=expired rows drop out, skipped transcripts count as failures, or fewer than 3 failures trip it
+    const e = db.storage.engine();
+    await e.exec(`DELETE FROM synth_failures`);
+    expect(await checkSynthesisBreaker(e)).toMatchObject({ ok: true, status: "ok" });
+    await e.exec(`INSERT INTO synth_failures (doc_id, phase, content_hash, model, attempts, kind, next_eligible_at) VALUES
+      ('a', 'propose_takes', 'h', 'm', 3, 'llm_error', now() - interval '1 day'),
+      ('b', 'propose_takes', 'h', 'm', 4, 'unparseable', 'infinity'::timestamptz),
+      ('c', 'extract_atoms', 'h', 'm', 2, 'unparseable', now() + interval '1 day'),
+      ('d', 'reflections', 'h', 'm', 3, 'skipped', 'infinity'::timestamptz)`);
+    const r = await checkSynthesisBreaker(e);
+    expect(r).toMatchObject({ ok: true, status: "warn" });
+    expect(r.detail).toContain("propose_takes failed 3+ times in a row on 2 document(s) (1 call errors, 1 parked for good)");
+    expect(r.detail).not.toContain("extract_atoms");
+    expect(r.detail).not.toContain("reflections");
   });
 });

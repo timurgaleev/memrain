@@ -15,6 +15,7 @@ import { NOTIFICATIONS_DAEMON } from "../notifications/daemon.ts";
 import { LOOPS_EXTRACT_DAEMON, LOOPS_REPLY_JUDGE_DAEMON, LOOPS_SWEEP_DAEMON } from "../loops/daemon.ts";
 import { FOLDER_SYNC_DAEMON } from "../folder-daemon.ts";
 import { DIGEST_DAEMON } from "../digest/daemon.ts";
+import { DEDUPE_AUTO_DAEMON } from "../dedupe-daemon.ts";
 
 export type DaemonLane = "short" | "long";
 
@@ -68,7 +69,7 @@ export const CYCLE_DAEMON: DaemonSpec = {
   defaultEnabled: true,
 };
 
-const BUILTIN: readonly DaemonSpec[] = [CYCLE_DAEMON, CONNECTOR_SYNC_DAEMON, NOTIFICATIONS_DAEMON, LOOPS_SWEEP_DAEMON, LOOPS_REPLY_JUDGE_DAEMON, LOOPS_EXTRACT_DAEMON, FOLDER_SYNC_DAEMON, DIGEST_DAEMON];
+const BUILTIN: readonly DaemonSpec[] = [CYCLE_DAEMON, CONNECTOR_SYNC_DAEMON, NOTIFICATIONS_DAEMON, LOOPS_SWEEP_DAEMON, LOOPS_REPLY_JUDGE_DAEMON, LOOPS_EXTRACT_DAEMON, FOLDER_SYNC_DAEMON, DIGEST_DAEMON, DEDUPE_AUTO_DAEMON];
 const registry = new Map<string, DaemonSpec>(BUILTIN.map(d => [d.name, d]));
 
 /** Add a daemon. Throws on a malformed name, cron or zone, or a duplicate. */

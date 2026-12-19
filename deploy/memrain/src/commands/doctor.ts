@@ -75,7 +75,7 @@ import { checkConnectorHealth } from "../core/connectors/health.ts";
 import { checkMixedScriptTargets } from "../core/mixed-script-targets.ts";
 import { checkDbBackends, checkJsonbIntegrity, checkPageVersionStorage } from "../core/doctor-storage.ts";
 import { checkTrustTiers, checkUnpricedDerivedModels, checkWriteGateHoldsStranded } from "../core/doctor-trust.ts";
-import { checkCyclePhaseHealth, checkMaintenanceHeld } from "../core/doctor-maintenance.ts";
+import { checkCyclePhaseHealth, checkMaintenanceHeld, checkSynthesisBreaker } from "../core/doctor-maintenance.ts";
 import { checkContextualCoverage, checkEmbedBacklog } from "../core/doctor-embed.ts";
 import { checkSecretExposure, checkSecretStore } from "../core/doctor-secrets.ts";
 import { checkConnectorAccounts } from "../core/connectors/doctor.ts";
@@ -464,6 +464,7 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<void> {
       ["queue-health", checkQueueHealth],
       ["cycle-phase-health", checkCyclePhaseHealth],
       ["maintenance-held", checkMaintenanceHeld],
+      ["synthesis-breaker", checkSynthesisBreaker],
       ["db-backends", checkDbBackends],
       ["jsonb-integrity", checkJsonbIntegrity],
       ["page-version-storage", checkPageVersionStorage],

@@ -5,8 +5,11 @@
  * `runThink` pipeline (GATHER → SYNTHESIZE) over a small set of standing
  * questions and REPORTS across the corpus with citations.
  *
- * Standing questions: supplied explicitly, else the top `synth_concepts` titles
- * (memrain's own primitive — listConcepts) treated as questions. The auto-think
+ * Standing questions: supplied explicitly, else the owner's own questions
+ * (standing_questions, oldest first) and then the top `synth_concepts` titles
+ * (memrain's own primitive — listConcepts) treated as questions. A question
+ * whose answer the owner pinned is never asked, and its page never rewritten
+ * (standing-questions.ts); the pin is checked again right before each save. The auto-think
  * phase runs `think` over each question, budget-capped, default-OFF, and (by
  * default) returns/stages the syntheses rather than committing them. Questions
  * come from memrain's synth_concepts read, and a BudgetTracker driven through a
@@ -26,6 +29,7 @@ import { BudgetTracker, BudgetExhausted, runAsPath, type BudgetHold } from "../b
 import { runThink, type ThinkSynthesis, type ThinkResult } from "./think.ts";
 import { listConcepts } from "./reads.ts";
 import { persistThinkSynthesis, standingSynthesisSlug } from "./think-persist.ts";
+import { ownerStandingQuestions, pinnedStandingSlugs, refuseIfPinned, StandingAnswerPinned } from "./standing-questions.ts";
 
 export const DEEP_SYNTH_PROMPT_VERSION = "v1-sonnet";
 
@@ -162,12 +166,21 @@ async function deepSynthRun(
   const supplied = (opts.questions ?? [])
     .map((q) => (typeof q === "string" ? q.trim() : ""))
     .filter((q) => q.length > 0);
-  const questions = (
-    supplied.length > 0 ? supplied : await deriveStandingQuestions(storage, maxQuestions)
-  ).slice(0, maxQuestions);
+  const engine = storage.engine();
+  const candidates = supplied.length > 0
+    ? supplied
+    : [...await ownerStandingQuestions(engine, maxQuestions), ...await deriveStandingQuestions(storage, maxQuestions)];
+  // One question per answer page, and none the owner pinned.
+  const pinned = await pinnedStandingSlugs(engine, candidates.map(standingSynthesisSlug));
+  const bySlug = new Map<string, string>();
+  for (const q of candidates) {
+    const slug = standingSynthesisSlug(q);
+    if (!pinned.has(slug) && !bySlug.has(slug)) bySlug.set(slug, q);
+  }
+  const questions = [...bySlug.values()].slice(0, maxQuestions);
 
   if (questions.length === 0) {
-    return { ...blank("no standing questions (empty synth_concepts and none supplied)"), ran: true };
+    return { ...blank("no standing questions (none of the owner's unpinned, empty synth_concepts, none supplied)"), ran: true };
   }
 
   const modelId = resolveModel("deep", opts.modelId);
@@ -237,13 +250,16 @@ async function deepSynthRun(
       });
       if (opts.persistSourceId !== undefined) {
         try {
+          const slug = standingSynthesisSlug(question);
+          // Pinned while the question ran: the owner's answer stays. Asked under the pin lock in the save's own
+          // transaction, so a pin cannot land between the check and the write.
           const page = await persistThinkSynthesis(storage, {
-            question, result: res, sourceId: opts.persistSourceId, slug: standingSynthesisSlug(question),
+            question, result: res, sourceId: opts.persistSourceId, slug, withinWrite: (tx) => refuseIfPinned(tx, slug),
           });
           if (page.slug) saved.push(page.slug);
         } catch (e) {
           // The synthesis is paid for and still returned; a failed save must not end the run.
-          console.warn(`[deep-synth] saving "${question}" failed:`, e instanceof Error ? e.message : e);
+          if (!(e instanceof StandingAnswerPinned)) console.warn(`[deep-synth] saving "${question}" failed:`, e instanceof Error ? e.message : e);
         }
       }
     }

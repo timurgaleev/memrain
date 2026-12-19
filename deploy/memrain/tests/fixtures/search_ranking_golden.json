@@ -149,6 +149,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.016793893129770993,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 5
+            }
+          ],
           "recency": 0.9353885259363951,
           "salience": 2,
           "final": 0.03141762987877968
@@ -166,6 +172,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.01800327332242226,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 1
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.016840055295090584
         },
@@ -182,6 +194,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.017684887459807074,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 2
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.01654224081237998
         },
@@ -198,6 +216,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.017377567140600316,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 3
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.016254776912006864
         },
@@ -214,6 +238,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.017080745341614908,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 4
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.015977133206988115
         },
@@ -230,6 +260,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.01651651651651652,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 6
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.01544936003798851
         },
@@ -246,6 +282,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.016248153618906944,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 7
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.01519833646277747
         },
@@ -262,6 +304,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.015988372093023256,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 8
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.01495533980421562
         },
@@ -278,6 +326,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.015736766809728183,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 9
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.014719991109156432
         },
@@ -294,6 +348,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.015027322404371588,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 12
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.014056384952596104
         },
@@ -411,7 +471,7 @@
         "sourcePath": "page-truth://projects/zephyr",
         "title": "Zephyr",
         "content": "zephyr is the edge fleet rollout program",
-        "score": 0.06453291699193339,
+        "score": 0.06557377049180328,
         "intent": "factual",
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -572,12 +632,22 @@
         "sourcePath": "page-truth://projects/zephyr",
         "title": "Zephyr",
         "content": "zephyr is the edge fleet rollout program",
-        "score": 0.06453291699193339,
+        "score": 0.06557377049180328,
         "intent": "factual",
         "explain": {
-          "base": 0.032266458495966696,
+          "base": 0.03278688524590164,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 1
+            },
+            {
+              "arm": "title",
+              "rank": 1
+            }
+          ],
           "compiled_truth": 2,
-          "final": 0.06453291699193339
+          "final": 0.06557377049180328
         },
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -592,6 +662,16 @@
         "intent": "factual",
         "explain": {
           "base": 0.03225806451612903,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 2
+            },
+            {
+              "arm": "title",
+              "rank": 2
+            }
+          ],
           "final": 0.03225806451612903
         },
         "evidence": "weak_semantic",
@@ -607,6 +687,12 @@
         "intent": "factual",
         "explain": {
           "base": 0.015625,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 4
+            }
+          ],
           "final": 0.015625
         },
         "evidence": "weak_semantic",
@@ -622,6 +708,12 @@
         "intent": "factual",
         "explain": {
           "base": 0.015384615384615385,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 5
+            }
+          ],
           "final": 0.015384615384615385
         },
         "evidence": "weak_semantic",
@@ -637,6 +729,12 @@
         "intent": "factual",
         "explain": {
           "base": 0.015151515151515152,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 6
+            }
+          ],
           "final": 0.015151515151515152
         },
         "evidence": "weak_semantic",
@@ -652,6 +750,12 @@
         "intent": "factual",
         "explain": {
           "base": 0.014925373134328358,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 7
+            }
+          ],
           "final": 0.014925373134328358
         },
         "evidence": "weak_semantic",
@@ -667,6 +771,12 @@
         "intent": "factual",
         "explain": {
           "base": 0.014705882352941176,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 8
+            }
+          ],
           "final": 0.014705882352941176
         },
         "evidence": "weak_semantic",
@@ -682,6 +792,12 @@
         "intent": "factual",
         "explain": {
           "base": 0.014492753623188406,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 9
+            }
+          ],
           "final": 0.014492753623188406
         },
         "evidence": "weak_semantic",
@@ -697,6 +813,12 @@
         "intent": "factual",
         "explain": {
           "base": 0.014285714285714285,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 10
+            }
+          ],
           "final": 0.014285714285714285
         },
         "evidence": "weak_semantic",
@@ -712,6 +834,12 @@
         "intent": "factual",
         "explain": {
           "base": 0.014084507042253521,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 11
+            }
+          ],
           "final": 0.014084507042253521
         },
         "evidence": "weak_semantic",
@@ -725,7 +853,7 @@
         "sourcePath": "page-truth://projects/zephyr",
         "title": "Zephyr",
         "content": "zephyr is the edge fleet rollout program",
-        "score": 0.06453291699193339,
+        "score": 0.06557377049180328,
         "intent": "factual",
         "evidence": "weak_semantic",
         "create_safety": "unknown"
@@ -828,7 +956,7 @@
         "sourcePath": "page://projects/zephyr",
         "title": "Zephyr",
         "content": "zephyr rollout plan for the edge fleet",
-        "score": 0.04696339065113635,
+        "score": 0.047508531555300264,
         "intent": "topic",
         "evidence": "high_vector_match",
         "create_safety": "exists"
@@ -950,7 +1078,7 @@
           "sourcePath": "page://projects/zephyr",
           "title": "Zephyr",
           "content": "zephyr rollout plan for the edge fleet",
-          "score": 0.030421149838756375,
+          "score": 0.030668476260209677,
           "intent": "topic",
           "evidence": "keyword_exact",
           "create_safety": "probable"
@@ -997,12 +1125,26 @@
         "sourcePath": "page://projects/zephyr",
         "title": "Zephyr",
         "content": "zephyr rollout plan for the edge fleet",
-        "score": 0.04696339065113635,
+        "score": 0.047508531555300264,
         "intent": "topic",
         "explain": {
-          "base": 0.05020736234082241,
+          "base": 0.050790158568323904,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 1
+            },
+            {
+              "arm": "keyword",
+              "rank": 1
+            },
+            {
+              "arm": "title",
+              "rank": 1
+            }
+          ],
           "recency": 0.9353885259363951,
-          "final": 0.04696339065113635
+          "final": 0.047508531555300264
         },
         "evidence": "high_vector_match",
         "create_safety": "exists"
@@ -1017,6 +1159,20 @@
         "intent": "topic",
         "explain": {
           "base": 0.049644025636567016,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 3
+            },
+            {
+              "arm": "keyword",
+              "rank": 3
+            },
+            {
+              "arm": "title",
+              "rank": 1
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.04643645196173703
         },
@@ -1033,6 +1189,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.01651651651651652,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 6
+            }
+          ],
           "recency": 0.9353885259363951,
           "salience": 2,
           "final": 0.03089872007597702
@@ -1050,6 +1212,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.017080745341614908,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 4
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.015977133206988115
         },
@@ -1066,6 +1234,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.016793893129770993,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 5
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.01570881493938984
         },
@@ -1082,6 +1256,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.016248153618906944,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 7
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.01519833646277747
         },
@@ -1098,6 +1278,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.015988372093023256,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 8
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.01495533980421562
         },
@@ -1114,6 +1300,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.015736766809728183,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 9
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.014719991109156432
         },
@@ -1130,6 +1322,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.015492957746478877,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 10
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.01449193490887373
         },
@@ -1146,6 +1344,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.015256588072122056,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 11
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.014270837427601038
         },
@@ -1428,6 +1632,16 @@
         "intent": "topic",
         "explain": {
           "base": 0.03439671594537308,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 1
+            },
+            {
+              "arm": "title",
+              "rank": 1
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.03217429342519542
         },
@@ -1444,6 +1658,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.01651651651651652,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 6
+            }
+          ],
           "recency": 0.9353885259363951,
           "salience": 2,
           "final": 0.03089872007597702
@@ -1461,6 +1681,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.017684887459807074,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 2
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.01654224081237998
         },
@@ -1477,6 +1703,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.017377567140600316,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 3
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.016254776912006864
         },
@@ -1493,6 +1725,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.017080745341614908,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 4
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.015977133206988115
         },
@@ -1509,6 +1747,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.016793893129770993,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 5
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.01570881493938984
         },
@@ -1525,6 +1769,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.016248153618906944,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 7
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.01519833646277747
         },
@@ -1541,6 +1791,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.015988372093023256,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 8
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.01495533980421562
         },
@@ -1557,6 +1813,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.015736766809728183,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 9
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.014719991109156432
         },
@@ -1573,6 +1835,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.015492957746478877,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 10
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.01449193490887373
         },
@@ -1685,17 +1953,6 @@
   "vehicle repair": {
     "hits": [
       {
-        "chunkId": "veh_k1_c0",
-        "documentId": "veh_k1",
-        "sourcePath": "notes/invoice",
-        "title": "Invoice",
-        "content": "vehicle repair invoice paper stack folder",
-        "score": 0.0315890150421117,
-        "intent": "topic",
-        "evidence": "high_vector_match",
-        "create_safety": "exists"
-      },
-      {
         "chunkId": "car_b_c0",
         "documentId": "car_b",
         "sourcePath": "notes/car-b",
@@ -1707,12 +1964,23 @@
         "create_safety": "unknown"
       },
       {
+        "chunkId": "veh_k1_c0",
+        "documentId": "veh_k1",
+        "sourcePath": "notes/invoice",
+        "title": "Invoice",
+        "content": "vehicle repair invoice paper stack folder",
+        "score": 0.02398526059743162,
+        "intent": "topic",
+        "evidence": "high_vector_match",
+        "create_safety": "exists"
+      },
+      {
         "chunkId": "veh_k2_c0",
         "documentId": "veh_k2",
         "sourcePath": "notes/receipt",
         "title": "Receipt",
         "content": "vehicle repair receipt paper stack folder",
-        "score": 0.031064044915639653,
+        "score": 0.023644252272040533,
         "intent": "topic",
         "evidence": "high_vector_match",
         "create_safety": "exists"
@@ -1843,22 +2111,6 @@
     },
     "explain": [
       {
-        "chunkId": "veh_k1_c0",
-        "documentId": "veh_k1",
-        "sourcePath": "notes/invoice",
-        "title": "Invoice",
-        "content": "vehicle repair invoice paper stack folder",
-        "score": 0.0315890150421117,
-        "intent": "topic",
-        "explain": {
-          "base": 0.03377100976355114,
-          "recency": 0.9353885259363951,
-          "final": 0.0315890150421117
-        },
-        "evidence": "high_vector_match",
-        "create_safety": "exists"
-      },
-      {
         "chunkId": "car_b_c0",
         "documentId": "car_b",
         "sourcePath": "notes/car-b",
@@ -1868,6 +2120,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.016793893129770993,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 5
+            }
+          ],
           "recency": 0.9353885259363951,
           "salience": 2,
           "final": 0.03141762987877968
@@ -1876,17 +2134,53 @@
         "create_safety": "unknown"
       },
       {
+        "chunkId": "veh_k1_c0",
+        "documentId": "veh_k1",
+        "sourcePath": "notes/invoice",
+        "title": "Invoice",
+        "content": "vehicle repair invoice paper stack folder",
+        "score": 0.02398526059743162,
+        "intent": "topic",
+        "explain": {
+          "base": 0.02564202995051767,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 3
+            },
+            {
+              "arm": "keyword",
+              "rank": 1
+            }
+          ],
+          "recency": 0.9353885259363951,
+          "final": 0.02398526059743162
+        },
+        "evidence": "high_vector_match",
+        "create_safety": "exists"
+      },
+      {
         "chunkId": "veh_k2_c0",
         "documentId": "veh_k2",
         "sourcePath": "notes/receipt",
         "title": "Receipt",
         "content": "vehicle repair receipt paper stack folder",
-        "score": 0.031064044915639653,
+        "score": 0.023644252272040533,
         "intent": "topic",
         "explain": {
-          "base": 0.03320977759967943,
+          "base": 0.025277466653090316,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 4
+            },
+            {
+              "arm": "keyword",
+              "rank": 2
+            }
+          ],
           "recency": 0.9353885259363951,
-          "final": 0.031064044915639653
+          "final": 0.023644252272040533
         },
         "evidence": "high_vector_match",
         "create_safety": "exists"
@@ -1901,6 +2195,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.01800327332242226,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 1
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.016840055295090584
         },
@@ -1917,6 +2217,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.017684887459807074,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 2
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.01654224081237998
         },
@@ -1933,6 +2239,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.01651651651651652,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 6
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.01544936003798851
         },
@@ -1949,6 +2261,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.016248153618906944,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 7
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.01519833646277747
         },
@@ -1965,6 +2283,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.015988372093023256,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 8
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.01495533980421562
         },
@@ -1981,6 +2305,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.015736766809728183,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 9
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.014719991109156432
         },
@@ -1997,6 +2327,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.015027322404371588,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 12
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.014056384952596104
         },
@@ -2005,17 +2341,6 @@
       }
     ],
     "detailLow": [
-      {
-        "chunkId": "veh_k1_c0",
-        "documentId": "veh_k1",
-        "sourcePath": "notes/invoice",
-        "title": "Invoice",
-        "content": "vehicle repair invoice paper stack folder",
-        "score": 0.0315890150421117,
-        "intent": "topic",
-        "evidence": "high_vector_match",
-        "create_safety": "exists"
-      },
       {
         "chunkId": "car_b_c0",
         "documentId": "car_b",
@@ -2028,17 +2353,6 @@
         "create_safety": "unknown"
       },
       {
-        "chunkId": "veh_k2_c0",
-        "documentId": "veh_k2",
-        "sourcePath": "notes/receipt",
-        "title": "Receipt",
-        "content": "vehicle repair receipt paper stack folder",
-        "score": 0.031064044915639653,
-        "intent": "topic",
-        "evidence": "high_vector_match",
-        "create_safety": "exists"
-      },
-      {
         "chunkId": "zephyr_truth_c0",
         "documentId": "zephyr_truth",
         "sourcePath": "page-truth://projects/zephyr",
@@ -2048,6 +2362,28 @@
         "intent": "topic",
         "evidence": "weak_semantic",
         "create_safety": "unknown"
+      },
+      {
+        "chunkId": "veh_k1_c0",
+        "documentId": "veh_k1",
+        "sourcePath": "notes/invoice",
+        "title": "Invoice",
+        "content": "vehicle repair invoice paper stack folder",
+        "score": 0.02398526059743162,
+        "intent": "topic",
+        "evidence": "high_vector_match",
+        "create_safety": "exists"
+      },
+      {
+        "chunkId": "veh_k2_c0",
+        "documentId": "veh_k2",
+        "sourcePath": "notes/receipt",
+        "title": "Receipt",
+        "content": "vehicle repair receipt paper stack folder",
+        "score": 0.023644252272040533,
+        "intent": "topic",
+        "evidence": "keyword_exact",
+        "create_safety": "probable"
       },
       {
         "chunkId": "veh_v_c0",
@@ -2287,6 +2623,16 @@
         "intent": "topic",
         "explain": {
           "base": 0.033187335752721814,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 5
+            },
+            {
+              "arm": "title",
+              "rank": 1
+            }
+          ],
           "recency": 0.9353885259363951,
           "title": 1.25,
           "final": 0.03880381633686835
@@ -2304,6 +2650,16 @@
         "intent": "topic",
         "explain": {
           "base": 0.03439671594537308,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 1
+            },
+            {
+              "arm": "keyword",
+              "rank": 1
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.03217429342519542
         },
@@ -2320,6 +2676,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.017080745341614908,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 4
+            }
+          ],
           "recency": 0.9353885259363951,
           "salience": 2,
           "final": 0.03195426641397623
@@ -2337,6 +2699,16 @@
         "intent": "topic",
         "explain": {
           "base": 0.03381391971787159,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 2
+            },
+            {
+              "arm": "keyword",
+              "rank": 2
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.03162915252103152
         },
@@ -2353,6 +2725,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.017377567140600316,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 3
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.016254776912006864
         },
@@ -2369,6 +2747,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.01651651651651652,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 6
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.01544936003798851
         },
@@ -2385,6 +2769,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.016248153618906944,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 7
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.01519833646277747
         },
@@ -2401,6 +2791,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.015988372093023256,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 8
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.01495533980421562
         },
@@ -2417,6 +2813,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.015736766809728183,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 9
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.014719991109156432
         },
@@ -2433,6 +2835,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.015027322404371588,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 12
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.014056384952596104
         },
@@ -2550,18 +2958,7 @@
         "sourcePath": "notes/car-b",
         "title": "Car tips",
         "content": "car maintenance tips for winter tires and the spare wheel kit",
-        "score": 0.061591453296082746,
-        "intent": "topic",
-        "evidence": "high_vector_match",
-        "create_safety": "exists"
-      },
-      {
-        "chunkId": "car_a_c0",
-        "documentId": "car_a",
-        "sourcePath": "notes/car-a",
-        "title": "Car log",
-        "content": "car maintenance schedule",
-        "score": 0.03187647894248482,
+        "score": 0.04675186800888452,
         "intent": "topic",
         "evidence": "high_vector_match",
         "create_safety": "exists"
@@ -2572,7 +2969,18 @@
         "sourcePath": "notes/garage",
         "title": "Garage",
         "content": "car maintenance",
-        "score": 0.031687492214715895,
+        "score": 0.024444840058801112,
+        "intent": "topic",
+        "evidence": "high_vector_match",
+        "create_safety": "exists"
+      },
+      {
+        "chunkId": "car_a_c0",
+        "documentId": "car_a",
+        "sourcePath": "notes/car-a",
+        "title": "Car log",
+        "content": "car maintenance schedule",
+        "score": 0.02427272449780473,
         "intent": "topic",
         "evidence": "high_vector_match",
         "create_safety": "exists"
@@ -2719,29 +3127,23 @@
         "sourcePath": "notes/car-b",
         "title": "Car tips",
         "content": "car maintenance tips for winter tires and the spare wheel kit",
-        "score": 0.061591453296082746,
+        "score": 0.04675186800888452,
         "intent": "topic",
         "explain": {
-          "base": 0.032922925387835505,
+          "base": 0.024990614441246402,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 5
+            },
+            {
+              "arm": "keyword",
+              "rank": 2
+            }
+          ],
           "recency": 0.9353885259363951,
           "salience": 2,
-          "final": 0.061591453296082746
-        },
-        "evidence": "high_vector_match",
-        "create_safety": "exists"
-      },
-      {
-        "chunkId": "car_a_c0",
-        "documentId": "car_a",
-        "sourcePath": "notes/car-a",
-        "title": "Car log",
-        "content": "car maintenance schedule",
-        "score": 0.03187647894248482,
-        "intent": "topic",
-        "explain": {
-          "base": 0.034078330082757895,
-          "recency": 0.9353885259363951,
-          "final": 0.03187647894248482
+          "final": 0.04675186800888452
         },
         "evidence": "high_vector_match",
         "create_safety": "exists"
@@ -2752,12 +3154,48 @@
         "sourcePath": "notes/garage",
         "title": "Garage",
         "content": "car maintenance",
-        "score": 0.031687492214715895,
+        "score": 0.024444840058801112,
         "intent": "topic",
         "explain": {
-          "base": 0.03387628919543813,
+          "base": 0.026133354623235266,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 1
+            },
+            {
+              "arm": "keyword",
+              "rank": 3
+            }
+          ],
           "recency": 0.9353885259363951,
-          "final": 0.031687492214715895
+          "final": 0.024444840058801112
+        },
+        "evidence": "high_vector_match",
+        "create_safety": "exists"
+      },
+      {
+        "chunkId": "car_a_c0",
+        "documentId": "car_a",
+        "sourcePath": "notes/car-a",
+        "title": "Car log",
+        "content": "car maintenance schedule",
+        "score": 0.02427272449780473,
+        "intent": "topic",
+        "explain": {
+          "base": 0.02594935026972443,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 2
+            },
+            {
+              "arm": "keyword",
+              "rank": 1
+            }
+          ],
+          "recency": 0.9353885259363951,
+          "final": 0.02427272449780473
         },
         "evidence": "high_vector_match",
         "create_safety": "exists"
@@ -2772,6 +3210,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.017377567140600316,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 3
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.016254776912006864
         },
@@ -2788,6 +3232,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.017080745341614908,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 4
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.015977133206988115
         },
@@ -2804,6 +3254,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.01651651651651652,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 6
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.01544936003798851
         },
@@ -2820,6 +3276,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.016248153618906944,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 7
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.01519833646277747
         },
@@ -2836,6 +3298,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.015988372093023256,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 8
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.01495533980421562
         },
@@ -2852,6 +3320,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.015736766809728183,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 9
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.014719991109156432
         },
@@ -2868,6 +3342,12 @@
         "intent": "topic",
         "explain": {
           "base": 0.015027322404371588,
+          "arms": [
+            {
+              "arm": "vector",
+              "rank": 12
+            }
+          ],
           "recency": 0.9353885259363951,
           "final": 0.014056384952596104
         },
@@ -2882,29 +3362,7 @@
         "sourcePath": "notes/car-b",
         "title": "Car tips",
         "content": "car maintenance tips for winter tires and the spare wheel kit",
-        "score": 0.061591453296082746,
-        "intent": "topic",
-        "evidence": "high_vector_match",
-        "create_safety": "exists"
-      },
-      {
-        "chunkId": "car_a_c0",
-        "documentId": "car_a",
-        "sourcePath": "notes/car-a",
-        "title": "Car log",
-        "content": "car maintenance schedule",
-        "score": 0.03187647894248482,
-        "intent": "topic",
-        "evidence": "high_vector_match",
-        "create_safety": "exists"
-      },
-      {
-        "chunkId": "veh_v_c0",
-        "documentId": "veh_v",
-        "sourcePath": "notes/garage",
-        "title": "Garage",
-        "content": "car maintenance",
-        "score": 0.031687492214715895,
+        "score": 0.04675186800888452,
         "intent": "topic",
         "evidence": "high_vector_match",
         "create_safety": "exists"
@@ -2919,6 +3377,28 @@
         "intent": "topic",
         "evidence": "weak_semantic",
         "create_safety": "unknown"
+      },
+      {
+        "chunkId": "veh_v_c0",
+        "documentId": "veh_v",
+        "sourcePath": "notes/garage",
+        "title": "Garage",
+        "content": "car maintenance",
+        "score": 0.024444840058801112,
+        "intent": "topic",
+        "evidence": "high_vector_match",
+        "create_safety": "exists"
+      },
+      {
+        "chunkId": "car_a_c0",
+        "documentId": "car_a",
+        "sourcePath": "notes/car-a",
+        "title": "Car log",
+        "content": "car maintenance schedule",
+        "score": 0.02427272449780473,
+        "intent": "topic",
+        "evidence": "keyword_exact",
+        "create_safety": "probable"
       },
       {
         "chunkId": "veh_k1_c0",
@@ -2978,7 +3458,7 @@
     ]
   },
   "__cache__": {
-    "rankingSignature": "11:tb=1.25:rd=:nd=0.85:gsf=undefined:ah=1:af=1:mode=conservative:gs=:cr=:bb=:xp=:rb=:cb=:sx=:mt=0.6:rw=",
-    "key": "a54fc07071ce294f231debeeb76558d4630d6f70c19ddcf315205cd66707f3bd"
+    "rankingSignature": "12:tb=1.25:rd=:nd=0.85:gsf=undefined:ah=1:af=1:mode=conservative:gs=:cr=:bb=:xp=:rb=:cb=:sx=:mt=0.6:rw=",
+    "key": "34951e03a9b6869dcfbd5f131aef1a61834fd14be3d9530f69190a5208a837e1"
   }
 }

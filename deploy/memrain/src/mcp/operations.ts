@@ -525,7 +525,7 @@ export const OPERATIONS: readonly Operation[] = [
     // The diff quotes the stored lines around the edit.
     outputRedaction: "retrieval",
     description:
-      "Atomically apply 1..50 ordered exact-text body replacements, keeping title/frontmatter. Copy unique old_text from page_get; misses/duplicates give edit_no_match/edit_ambiguous_match. Facts/takes fences are protected (edit_protected_span). Requires expected_version; a conflict returns current_version. Returns version and a diff capped at 8 KB (diff_truncated). Indexing as page_put; wait_for_index waits. Public writes need MEMRAIN_PUBLIC_WRITE=1.",
+      "Atomically apply 1..50 ordered exact-text or heading-section body replacements, keeping title/frontmatter. Copy unique old_text from page_get; misses/duplicates give edit_no_match/edit_ambiguous_match. Facts/takes fences are protected (edit_protected_span). Requires expected_version; a conflict returns current_version. Returns version and a diff capped at 8 KB (diff_truncated). Indexing as page_put; wait_for_index waits. Public writes need MEMRAIN_PUBLIC_WRITE=1.",
     params: {
       reason: str({ description: "Optional one-line reason, ≤500 code points, trimmed and secret-scanned; stored only with a new version." }),
       slug: str({ ...req, description: "The page to edit; it must exist." }),
@@ -541,9 +541,11 @@ export const OPERATIONS: readonly Operation[] = [
           type: "object",
           properties: {
             old_text: { type: "string", minLength: 1, description: "Exact text to replace; must occur exactly once." },
+            heading: { type: "string", minLength: 1, description: "Instead of old_text: replace this section's body (to the next same-or-higher heading)." },
+            expect_matches: { type: "integer", minimum: 1, maximum: 50, description: "With heading: sections it must match (default 1)." },
             new_text: { type: "string", description: "Replacement text; empty deletes old_text." },
           },
-          required: ["old_text", "new_text"],
+          required: ["new_text"],
           additionalProperties: false,
         },
         description: "1 to 50 replacements, applied in order, all or nothing.",
@@ -622,6 +624,8 @@ export const OPERATIONS: readonly Operation[] = [
       lines: str({ description: 'Body lines "N-M" (1-based, "N-" to the end); returns numbered body_lines and total_lines instead of the body.' }),
       grep: str({ description: 'Only body lines containing this text (case-insensitive substring, not a regex; "a|b" matches either), numbered, with total_matches.' }),
       context: int({ minimum: 0, maximum: 5, description: "Lines either side of each grep match (default 0)." }),
+      section: str({ description: "Only the sections under this heading (to the next same-or-higher heading)." }),
+      known_as_of: str({ description: "ISO time: the page as stored then (latest version written by that time)." }),
       fuzzy: bool({ description: "Fuzzy slug resolution on a miss (default false)." }),
       include_deleted: bool({ description: "Surface soft-deleted pages (default false)." }),
       include_quarantined: bool({

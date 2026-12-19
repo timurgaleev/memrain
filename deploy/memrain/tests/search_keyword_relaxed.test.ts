@@ -2,7 +2,6 @@ import { afterAll, beforeAll, describe, expect, it, setSystemTime } from "bun:te
 import { keywordSearchRelaxed, keywordSearchScored, RARE_LEXEME_CHUNK_CAP } from "../src/core/search/keyword.ts";
 import {
   FIXED_NOW,
-  clearRankFlags,
   failingEmbed,
   openRankFixture,
   runSearch,
@@ -43,7 +42,6 @@ const EXTRA = [
 
 let fx: RankFixture;
 beforeAll(async () => {
-  clearRankFlags();
   setSystemTime(FIXED_NOW);
   fx = await openRankFixture(EXTRA);
 });

@@ -25,6 +25,8 @@ import { TERMINAL_STOP_REASONS } from "../llm/converse.ts";
 import { phaseFenceCheck, PhaseStoppedError } from "../cycle/phase-context.ts";
 import { lockAtomSource } from "./atoms-source.ts";
 import { MODEL_DERIVED_TIER, lowerModelPageTier } from "../trust-derived.ts";
+import { recordLineageRefs } from "../folder-rules.ts";
+import { slugifyTitle } from "./slugify-title.ts";
 import { readAtomCompletion, readCurrentAtomPage, retireCompletedAtomPages, validateCompletedPages,
   type AtomPageSnapshot } from "./atoms-lifecycle.ts";
 
@@ -119,24 +121,8 @@ export function synthPagesEnabled(
   return (raw ?? "").trim() !== "0";
 }
 
-/** Kebab page-slug segment from a free-text title. */
-export function slugifyTitle(title: string): string {
-  // Measured linear through slugifyTitle: 0.6 ms at 800 K chars, ratio 1.99 on
-  // a doubling (`-`*n, `!`*n and `-a`*n/2 all agree). The `-+` run the rule
-  // warns about cannot reach either trim: the `[^a-z0-9]+` collapse on the line
-  // above rewrites EVERY run of non-alphanumerics to a single `-`, so by the
-  // time these two run the string has no two adjacent dashes to back over.
-  const s = title
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    // eslint-disable-next-line regexp/no-super-linear-move
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 60)
-    // ...and this one also sees at most 60 chars, whatever the title was.
-    // eslint-disable-next-line regexp/no-super-linear-move
-    .replace(/^-+|-+$/g, "");
-  return s.length > 0 ? s : "atom";
-}
+// A leaf module, so folder-rules.ts and owner-only.ts can use it without importing this one (an import cycle).
+export { slugifyTitle } from "./slugify-title.ts";
 
 /** Stable 16-char content hash of a document's text (source-change signal). */
 export function contentHash16(text: string): string {
@@ -449,6 +435,9 @@ async function writeAtomPage(storage: Storage, doc: SourceDoc, atom: StagedAtom)
   if (result.held === "source_busy") throw new Error("atom page publication held: source_busy");
   if (result.held) return { held: result.held };
   await lowerModelPageTier(storage.engine(), atom.slug, doc.sourceId!, doc.id);
+  // The atom restates its note: it follows the note's folder rules, not every rule of the source
+  // (core/folder-rules.ts). Recorded after the write; a failure leaves the page judged by all of them.
+  await recordLineageRefs(storage.engine(), "page", atom.slug, { pages: [doc.id], takes: [], facts: [], events: [] });
   return { slug: atom.slug, version: result.version_n, hash: result.content_hash, atom_key: atom.key, source_hash: doc.contentHash16 };
 }
 

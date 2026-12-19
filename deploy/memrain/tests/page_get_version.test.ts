@@ -50,6 +50,49 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(JSON.parse(diary.content[0]!.text).error).toBe("not_found");
   });
 
+  it("known_as_of reads the version stored at that time, for an unrestricted reader only", async () => {
+    const e = db.storage.engine();
+    await e.query(`UPDATE page_versions SET written_at = CASE version_n WHEN 1 THEN '2026-01-01T00:00:00Z'::timestamptz
+                     ELSE '2026-02-01T00:00:00Z'::timestamptz END WHERE slug = 'notes/history'`);
+    const at = async (known_as_of: string, opts: DispatchOptions = {}) => JSON.parse((await read({ slug: "notes/history", known_as_of }, opts)).content[0]!.text);
+    expect(await at("2026-01-15")).toMatchObject({ version: 1, current_version: 2, page: { markdown_body: "Old content" } });
+    expect(await at("2026-03-01T00:00:00Z")).toMatchObject({ version: 2, page: { markdown_body: "Current content" } });
+    const before = await at("2025-12-31");
+    expect(before.error).toBe("version_not_found");
+    expect(before.message).toContain("had no stored version at 2025-12-31");
+    // A credential that is not the owner: today's folder and quarantine verdicts say nothing about an old body.
+    const member = await at("2026-01-15", { authInfo: auth });
+    expect(member.error).toBe("permission_denied");
+    expect(JSON.stringify(member)).not.toContain("Old content");
+    expect((await at("2026-01-15", { isPublic: true })).error).toBe("permission_denied");
+    expect((await at("not a date")).error).toBe("invalid_params");
+    // JS Date reads these, Postgres does not: refused as bad input, never a failed cast.
+    for (const bad of ["1", "2026", "2026-02-31", "January 5, 2026"]) expect((await at(bad)).error).toBe("invalid_params");
+    expect((await at("2026-01-15T10:00:00+02:00")).version).toBe(1);
+    expect(JSON.parse((await read({ slug: "notes/history", known_as_of: "2026-01-15", version: 1 })).content[0]!.text).error).toBe("invalid_params");
+  });
+
+  it("known_as_of refuses a time whose stored version was pruned, instead of an older body", async () => {
+    const e = db.storage.engine();
+    // v1 written 2026-01-01, v2 2026-02-01 (the test above); a version written 2026-01-20 was pruned.
+    const prune = await e.query<{ id: string }>(`INSERT INTO page_version_prunes (pages, versions, bytes, plan_hash, export_file, export_sha256)
+      VALUES (1, 1, 1, 'h', '/x.jsonl', $1) RETURNING id::text AS id`, ["b".repeat(64)]);
+    await e.query(`INSERT INTO page_version_pruned_hashes (slug, content_hash, written_at, version_n, prune_id) VALUES ('notes/history', 'gone', '2026-01-20T00:00:00Z', 7, $1)`,
+      [prune.rows[0]!.id]);
+    const at = async (known_as_of: string) => JSON.parse((await read({ slug: "notes/history", known_as_of })).content[0]!.text);
+    expect(await at("2026-01-15")).toMatchObject({ version: 1, page: { markdown_body: "Old content" } });
+    const gone = await at("2026-01-25");
+    expect(gone.error).toBe("version_not_found");
+    expect(gone.message).toContain("pruned");
+    expect(JSON.stringify(gone)).not.toContain("Old content");
+    expect(await at("2026-03-01")).toMatchObject({ version: 2 });
+    // A pruned later version written in the same instant as the one found (one transaction).
+    await e.query(`INSERT INTO page_version_pruned_hashes (slug, content_hash, written_at, version_n, prune_id) VALUES ('notes/history', 'same', '2026-01-01T00:00:00Z', 8, $1)`,
+      [prune.rows[0]!.id]);
+    expect((await at("2026-01-15")).error).toBe("version_not_found");
+    await e.query(`DELETE FROM page_version_prunes`);
+  });
+
   it("withholds historical bodies and headings under current quarantine and public redaction", async () => {
     const held = await read({ slug: "notes/held-history", version: 1, max_bytes: 10 }, { authInfo: auth });
     expect(held.isError).toBeFalsy();

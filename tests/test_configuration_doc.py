@@ -26,7 +26,6 @@ NOT_ENV = {
 
 # Documented rows the source reads without spelling the full name:
 # resolve-model.ts builds MEMRAIN_<FEATURE>_MODEL at run time,
-# search/ranking-flags.ts builds MEMRAIN_RANK_<FLAG>,
 # connectors/retention.ts builds MEMRAIN_CONNECTOR_RETENTION_DAYS_<KIND>, and
 # connectors/oauth-connect.ts builds MEMRAIN_<PROVIDER>_OAUTH_CLIENT_ID and
 # MEMRAIN_<PROVIDER>_OAUTH_TENANT.
@@ -44,11 +43,6 @@ DOC_ONLY = {
     "MEMRAIN_EXPANSION_MODEL",
     "MEMRAIN_INTENT_MODEL",
     "MEMRAIN_RERANK_MODEL",
-    "MEMRAIN_RANK_METADATA_GATE",
-    "MEMRAIN_RANK_ENTITY_TRUTH_SOFT",
-    "MEMRAIN_RANK_PAGE_FUSION",
-    "MEMRAIN_RANK_KEYWORD_CONFIDENCE",
-    "MEMRAIN_RANK_EXACT_LOOKUP",
 }
 
 QUIESCENCE_SWITCHES = (

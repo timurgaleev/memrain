@@ -14,6 +14,7 @@ function fake(overrides: Partial<BenchReport>): BenchReport {
   return {
     ok: true, qrels_sha256: "x", embed_model: "m", mail_noise: true, queries: 10,
     overall: metrics, by_tag: { "noise:mail": metrics }, abstention: { n: 0, returned_any: 0 },
+    by_split: { dev: { overall: metrics, by_family: {} }, sealed: { overall: metrics, by_family: {} } },
     decoys: { total: 3, passed: [] }, errors: [], spend: { calls: 0, usd: 0 },
     ranked: { q1: ["/bench/vault/a.md"] }, per_query: {}, ...overrides,
   };

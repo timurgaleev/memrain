@@ -14,6 +14,8 @@ import { autoThinkPhase } from "../src/core/synthesis/auto-think.ts";
 import { probeContradictionsPhase, type CandidatePair } from "../src/core/synthesis/contradictions.ts";
 import { driftPhase } from "../src/core/synthesis/drift.ts";
 import { enrichThinPhase } from "../src/core/synthesis/enrich-thin.ts";
+import { runEdgeContradictionsPhase } from "../src/core/synthesis/edge-contradictions.ts";
+import { runPeopleSynthPhase } from "../src/core/synthesis/people.ts";
 import { patternsPhase } from "../src/core/synthesis/patterns.ts";
 import { reflectionsPhase } from "../src/core/synthesis/reflections.ts";
 import { conversationFactsBackfillPhase } from "../src/core/cycle/conversation-facts-backfill.ts";
@@ -31,6 +33,7 @@ const ENV_KEYS = [
   "MEMRAIN_AUTO_THINK", "MEMRAIN_PROBE_CONTRADICTIONS", "MEMRAIN_DRIFT", "MEMRAIN_ENRICH_THIN", "MEMRAIN_PATTERNS",
   "MEMRAIN_REFLECTIONS", "MEMRAIN_FACTS_BACKFILL", "MEMRAIN_FACTS_FENCE", "MEMRAIN_RECHUNK_SWEEP", "MEMRAIN_TIMELINE_ANCHOR",
   "MEMRAIN_MEETING_TIMELINE", "MEMRAIN_TYPED_LINKS", "MEMRAIN_VAULT_PATHS", "MEMRAIN_CODE_PATHS",
+  "MEMRAIN_EDGE_CONTRADICTIONS", "MEMRAIN_PEOPLE_SYNTH",
 ] as const;
 
 let tmp: string;
@@ -155,6 +158,24 @@ const ROWS: Row[] = [
       const r = await enrichThinPhase(storage, {});
       expect(r.ran).toBe(false);
       expect(r.reason).toContain("MEMRAIN_ENRICH_THIN");
+    },
+  },
+  {
+    phase: "runEdgeContradictionsPhase",
+    flag: "MEMRAIN_EDGE_CONTRADICTIONS",
+    run: async () => {
+      const r = await runEdgeContradictionsPhase(storage.engine(), {});
+      expect(r.ran).toBe(false);
+      expect(r.reason).toContain("MEMRAIN_EDGE_CONTRADICTIONS");
+    },
+  },
+  {
+    phase: "runPeopleSynthPhase",
+    flag: "MEMRAIN_PEOPLE_SYNTH",
+    run: async () => {
+      const r = await runPeopleSynthPhase(storage, {});
+      expect(r.ran).toBe(false);
+      expect(r.reason).toContain("MEMRAIN_PEOPLE_SYNTH");
     },
   },
   {

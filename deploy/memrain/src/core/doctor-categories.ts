@@ -153,6 +153,7 @@ export const OPS_CHECK_NAMES: ReadonlySet<string> = new Set([
   "queue-health",
   "cycle-phase-health",
   "maintenance-held",
+  "synthesis-breaker",
   "db-backends",
   "schema-version",
   "invalid-indexes",

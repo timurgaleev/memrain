@@ -7,7 +7,7 @@
  * drop and the exact-lookup promotion — is one stage each, run in the order
  * of POST_FUSION_STAGES. A new ranking feature is a new stage: it declares
  * whether it can spend (`costClass`), when it runs (`enabled`) and what it
- * does (`apply`), and the pipeline, the shadow ranker and the bench see it
+ * does (`apply`), and the pipeline and the bench see it
  * without another edit to hybrid.ts.
  */
 import type { Engine } from "../../engine/interface.ts";
@@ -41,15 +41,6 @@ export interface HitPayload extends BoostablePayload, ChunkPayloadForRerank {
 
 export type Hit = ChunkScore<HitPayload>;
 
-/** The ranking flags a call runs under (ranking-flags.ts), read once per search. */
-export interface RankFlags {
-  metadataGate: boolean;
-  entityTruthSoft: boolean;
-  pageFusion: boolean;
-  keywordConfidence: boolean;
-  exactLookup: boolean;
-}
-
 /** What hybridSearch knows when fusion is done; every stage reads from it. */
 export interface StageInput {
   engine: Engine;
@@ -59,15 +50,12 @@ export interface StageInput {
   opts: Pick<SearchOptions, "detail" | "salience" | "recency" | "walkDepth" | "sourceIds">;
   detailResolved: SearchOptions["detail"];
   suggestions: QuerySuggestions;
-  rank: RankFlags;
   k: number;
   structural: boolean;
   graphFloorRatio: number | undefined;
   graphSignalsOn: boolean;
   backlinkBoostOn: boolean;
   rerankWanted: boolean;
-  /** Which arms voted, for the metadata-boost gate. */
-  votes: { vectorVoted: boolean; lexicalVoted: boolean };
   /** Per-signal attribution, only when the caller asked for explain. */
   explainAcc: Map<string, Partial<SearchExplain>> | null;
   /** What the rerank gate and the relational pin read; absent means neither acts. */
@@ -87,7 +75,6 @@ export interface RerankGateArms {
 
 /** Values every stage would otherwise recompute from the input. */
 export interface StageContext extends StageInput {
-  skipMetadata: boolean;
   canonical: boolean;
   recencyBoostMode: "off" | "on" | "strong";
   /** Set by the per-page cap: the candidates a per-document cap would have kept (type-diversity basis). */
@@ -96,7 +83,7 @@ export interface StageContext extends StageInput {
 
 export interface RankStage {
   name: string;
-  /** "paid" stages may call a model; the shadow ranker never runs them. */
+  /** "paid" stages may call a model. */
   costClass: "free" | "paid";
   enabled: (ctx: StageContext) => boolean;
   /** May score in place and return the same array, or return a new one. */

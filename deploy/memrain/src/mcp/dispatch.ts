@@ -9,7 +9,7 @@
  */
 import { andSourceScope, isNoGrant } from "../core/source-scope.ts";
 import { gatherDiagnostics } from "../core/gather-degraded.ts";
-import { pageBodyWindow } from "../core/page-window.ts";
+import { findSections, headingList, PAGE_BODY_MAX_BYTES, pageBodyWindow } from "../core/page-window.ts";
 import { resolveFactEntity, type EntityResolutionFeedback } from "../core/entity-resolve.ts";
 import { oversizedResultError } from "../core/result-size.ts";
 import { randomUUID } from "node:crypto";
@@ -39,7 +39,7 @@ import { runTakeMutation } from "../core/synthesis/takes-write-page.ts";
 import type { TakeFenceMutation } from "../core/synthesis/takes-write.ts";
 import { publicSearchMeta, type SearchMeta } from "../core/search/search-meta.ts";
 import { gradeConfidence } from "../core/search/confidence-grade.ts";
-import { listWantedPages, type ListWantedPagesOptions } from "../core/wanted-links.ts";
+import { brokenLinkAdvisory, listWantedPages, type BrokenLinkAdvisory, type ListWantedPagesOptions } from "../core/wanted-links.ts";
 import type { Evidence } from "../core/search/evidence.ts";
 import { resolveDateBoundary, validatePageFilters, type PageFilters } from "../core/search/filters.ts";
 import { indexDocument, indexFile } from "../core/indexer.ts";
@@ -106,6 +106,8 @@ import {
 } from "../core/page-index.ts";
 import { applyQuarantineVisibility, quarantineContent, redactQuarantinePage } from "./quarantine-read.ts";
 import { type QuarantineVerdict, readQuarantineVerdict } from "../core/quarantine.ts";
+import { prunedVersionWithin } from "../core/page-version-prune.ts";
+import { isCalendarDate } from "../core/effective-date.ts";
 import { outputRedactionEnabled, redactToolResult } from "../core/output-redaction.ts";
 import { capHitSnippets, searchSnippetChars } from "../core/search/snippet-cap.ts";
 import { withChunkWindows } from "../core/search/chunk-windows.ts";
@@ -597,6 +599,12 @@ const FACT_ID_TOOLS = new Set(["recall", "forget_fact", "correct"]);
 // digits covers every safe integer and the isSafeInteger check below drops
 // the few 16-digit values above 2^53.
 const CANONICAL_FACT_ID = /^[1-9]\d{0,15}$/;
+const ISO_TIME = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,6})?)?(?:Z|[+-]\d{2}(?::?\d{2})?)?)?$/;
+
+/** An ISO 8601 date or date-time Postgres reads as the same instant JS does. */
+function isIsoTime(s: string): boolean {
+  return ISO_TIME.test(s) && isCalendarDate(s) && !Number.isNaN(new Date(s).getTime());
+}
 
 /**
  * A fact id may come back as the canonical decimal string: JSON clients that
@@ -927,6 +935,7 @@ async function dispatchToolInner(
             writerPrincipal(opts),
             opts.trustCeiling,
             chronicleTrusted,
+            remote,
           ),
         );
       case "page_append":
@@ -940,6 +949,7 @@ async function dispatchToolInner(
             receipt,
             writerPrincipal(opts),
             chronicleTrusted,
+            remote,
           ),
         );
       case "page_edit":
@@ -2106,6 +2116,7 @@ async function callPagePut(
   principal?: string,
   trustCeiling?: TrustTier,
   chronicleTrusted?: boolean,
+  remote = true,
 ): Promise<ToolCallResult> {
   const input = asPageInput(args, remoteIdentity);
   if (typeof input === "string") return errResult(input);
@@ -2121,7 +2132,7 @@ async function callPagePut(
   if (args["refuse_lowering"] === true) input.refuseLowering = true;
   input.requireCleanNewSlug = true;
   const r = await putPage(storage, input);
-  const derived = await afterPageWrite(storage, r, writeSource, isPublic, "page_put", args["wait_for_index"] === true, false, chronicleTrusted);
+  const derived = await afterPageWrite(storage, r, writeSource, isPublic, remote, "page_put", args["wait_for_index"] === true, false, chronicleTrusted);
   return jsonResult({ ok: true, ...r, ...derived });
 }
 
@@ -2136,6 +2147,8 @@ async function afterPageWrite(
   r: { slug: string; changed: boolean; content_hash: string },
   writeSource: string | undefined,
   isPublic: boolean,
+  /** Not the operator or the brain owner: gets no broken-link advisory. */
+  remote: boolean,
   op: "page_put" | "page_edit" | "takes_add" | "takes_update" | "takes_resolve",
   waitForIndex: boolean,
   skipTakesSync = false,
@@ -2144,6 +2157,7 @@ async function afterPageWrite(
   let mirror: Awaited<ReturnType<typeof mirrorOrQueue>> = {};
   let chronicleBackstop = false;
   let bodyTimeline: BodyTimelineSyncResult | undefined;
+  let brokenLinks: BrokenLinkAdvisory | null = null;
   if (r.changed) {
     // Fetch the canonical row once: an omitted title lands as NULL while an
     // omitted body keeps the page's current one, so the stored row — not the
@@ -2159,7 +2173,7 @@ async function afterPageWrite(
     // to another tenant's view. A scoped caller can only reach a page it owns,
     // so for it the two are the same value.
     const derivedSource = page?.source_id ?? writeSource;
-    await syncWikilinksForPage(storage, r.slug, body, derivedSource);
+    brokenLinks = brokenLinkAdvisory(await syncWikilinksForPage(storage, r.slug, body, derivedSource), remote);
     // Gazetteer auto-link (opt-in, MEMRAIN_GAZETTEER=1) — derives `mentions`
     // edges from plain-text references to known entity pages.
     await syncMentionsForPage(storage, r.slug, body, derivedSource);
@@ -2221,6 +2235,7 @@ async function afterPageWrite(
   }
   return {
     ...mirror,
+    ...(brokenLinks ? { broken_links: brokenLinks } : {}),
     ...(chronicleBackstop ? { chronicle_backstop: true } : {}),
     ...(bodyTimeline && (bodyTimeline.derived > 0 || bodyTimeline.removed > 0)
       ? { body_timeline: bodyTimeline }
@@ -2302,7 +2317,7 @@ async function callPageEdit(
     ...(ctx.receipt !== undefined ? { receipt: ctx.receipt } : {}),
     ...(args["refuse_lowering"] === true ? { refuseLowering: true } : {}),
   });
-  const derived = await afterPageWrite(storage, r, ctx.writeSource, ctx.isPublic, "page_edit", args["wait_for_index"] === true, false, ctx.chronicleTrusted);
+  const derived = await afterPageWrite(storage, r, ctx.writeSource, ctx.isPublic, ctx.remote, "page_edit", args["wait_for_index"] === true, false, ctx.chronicleTrusted);
   return jsonResult({
     ...pageEditResponse(r, edits.length, r.edited, r.secrets_found),
     ...derived,
@@ -2553,6 +2568,7 @@ async function callPageAppend(
   receipt?: WriteRequestKey,
   principal?: string,
   chronicleTrusted = !isPublic && writeSource === undefined,
+  remote = true,
 ): Promise<ToolCallResult> {
   if (typeof args["slug"] !== "string") {
     return errResult("page_append: `slug` is required");
@@ -2574,6 +2590,7 @@ async function callPageAppend(
   });
   let mirror: Awaited<ReturnType<typeof mirrorOrQueue>> = {};
   let chronicleBackstop = false;
+  let brokenLinks: BrokenLinkAdvisory | null = null;
   if (r.changed) {
     const fresh = await getPage(storage, r.slug);
     const body = fresh?.markdown_body ?? "";
@@ -2581,7 +2598,7 @@ async function callPageAppend(
     // `default`. A scoped caller can only append to a page it owns, so its own
     // source is the owner and wins over a re-read that could race a rename.
     const derivedSource = writeSource ?? fresh?.source_id;
-    await syncWikilinksForPage(storage, r.slug, body, derivedSource);
+    brokenLinks = brokenLinkAdvisory(await syncWikilinksForPage(storage, r.slug, body, derivedSource), remote);
     await syncMentionsForPage(storage, r.slug, body, derivedSource);
     if (typedLinksEnabled() && fresh) {
       await syncTypedLinksForPage(storage, r.slug, fresh.type, fresh.compiled_truth, derivedSource);
@@ -2609,6 +2626,7 @@ async function callPageAppend(
     ok: true,
     ...response,
     ...mirror,
+    ...(brokenLinks ? { broken_links: brokenLinks } : {}),
     ...(facts.superseded_rows?.length ? { superseded_rows: facts.superseded_rows } : {}),
     ...(chronicleBackstop ? { chronicle_backstop: true } : {}),
   });
@@ -2805,10 +2823,30 @@ async function callPageGet(
   }
   const currentVersion = Number(page.version ?? 0);
   let snapshotWrittenAt: string | undefined;
-  if (typeof args["version"] === "number") {
-    const [snapshot] = await pageVersions(storage, page.slug, 1, scopeIds, { version: args["version"] });
+  const knownAsOf = typeof args["known_as_of"] === "string" ? args["known_as_of"] : undefined;
+  if (knownAsOf !== undefined && (typeof args["version"] === "number" || !isIsoTime(knownAsOf))) {
+    throw new OperationError("invalid_params", "page_get: `known_as_of` must be an ISO time, and goes without `version`",
+      "Pass e.g. 2026-01-31 or 2026-01-31T12:00:00Z.");
+  }
+  // Folder rules and quarantine judge the page as it is now, not its history:
+  // a past body is read only by a caller nothing restricts.
+  if (knownAsOf !== undefined && (remote || folderRestricted())) {
+    throw new OperationError("permission_denied", "page_get: `known_as_of` is for the brain owner, read without folder restrictions",
+      "Read the current page without known_as_of.");
+  }
+  if (typeof args["version"] === "number" || knownAsOf !== undefined) {
+    const [snapshot] = await pageVersions(storage, page.slug, 1, scopeIds,
+      knownAsOf !== undefined ? { knownAsOf } : { version: args["version"] as number });
+    // A version stored between the one found and the asked time was pruned: the found one is not the answer.
+    if (knownAsOf !== undefined && await prunedVersionWithin(storage.engine(), page.slug,
+      snapshot ? { written_at: snapshot.written_at, version_n: Number(snapshot.version_n) } : null, knownAsOf)) {
+      throw new OperationError("version_not_found", `page '${page.slug}' had a version at ${knownAsOf} that the owner pruned from its history`,
+        "Restore it from the prune's export (memrain pages versions restore), or read the current page.");
+    }
     if (!snapshot) throw new OperationError(
-      "version_not_found", `page version ${args["version"]} was not found`,
+      "version_not_found", knownAsOf !== undefined
+        ? `page '${page.slug}' had no stored version at ${knownAsOf}`
+        : `page version ${args["version"]} was not found`,
       "List available versions with page_versions, then pass one of their version_n values.",
     );
     page = { ...page, markdown_body: snapshot.body_snapshot, compiled_truth: snapshot.compiled_truth_snapshot,
@@ -2829,6 +2867,30 @@ async function callPageGet(
     quarantined !== null && untrusted && !(args["include_quarantined"] === true && isAdmin);
   const out = quarantineContent(row as unknown as Record<string, unknown>, withheld);
   const visible = redact ? redactBody(out) : out;
+  if (typeof args["section"] === "string" && windowBodyEnabled && typeof visible.markdown_body === "string") {
+    if (["lines", "grep", "offset", "max_bytes"].some((k) => args[k] !== undefined)) {
+      throw new OperationError("invalid_params", "page_get: `section` goes without `lines`, `grep`, `offset` or `max_bytes`",
+        "Read a section by heading, or part of the body by lines or bytes, in separate calls.");
+    }
+    const body = visible.markdown_body;
+    const sections = findSections(body, args["section"]).map((s) => ({ heading: s.heading, level: s.level, text: body.slice(s.start, s.end) }));
+    if (Buffer.byteLength(sections.map((s) => s.text).join("")) > PAGE_BODY_MAX_BYTES) {
+      throw new OperationError("invalid_params", "page_get: the section is larger than one page_get response",
+        "Read it with offset and max_bytes; the headings list gives each heading's byte offset.");
+    }
+    const { markdown_body: _whole, ...meta } = visible;
+    return jsonResult({
+      ok: true,
+      page: meta,
+      sections,
+      ...(sections.length === 0 ? { headings: headingList(body) } : {}),
+      version: Number(version ?? 0),
+      ...(snapshotWrittenAt !== undefined ? { written_at: snapshotWrittenAt, current_version: currentVersion } : {}),
+      ...(resolvedSlug ? { resolved_slug: resolvedSlug } : {}),
+      ...(quarantined ? { quarantined } : {}),
+      ...(withheld ? { notice: "page_quarantined" } : {}),
+    });
+  }
   // A line read (`lines` / `grep`) returns numbered lines instead of the body.
   const lineRead = typeof args["lines"] === "string" || typeof args["grep"] === "string";
   if (lineRead && windowBodyEnabled && typeof visible.markdown_body === "string") {
@@ -4883,7 +4945,7 @@ async function callTakeMutation(
     planHash: args.plan_hash as string | undefined, reason: args.reason as string | undefined,
   });
   const derived = result.dry_run ? {} : await afterPageWrite(storage, result, writeSource,
-    options.isPublic ?? false, tool, args.wait_for_index === true, true);
+    options.isPublic ?? false, remote, tool, args.wait_for_index === true, true);
   const trust = await readExternalTrust(storage.engine(), { pages: [result.slug] }, sourceIds);
   const external = remote || options.authInfo !== undefined || trust.pages.has(result.slug);
   const rowDiff = external ? { ...result.row_diff,

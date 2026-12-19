@@ -7,7 +7,6 @@
  * resolves; exact lookup runs last so nothing after it can demote the page the
  * whole query names.
  */
-import { skipMetadataBoosts } from "../metadata-boost-gate.ts";
 import { applySourceBoost } from "../source-boost.ts";
 import {
   recencyBoostMultiplierForPath,
@@ -30,6 +29,7 @@ import { rerank } from "../two-pass.ts";
 import { hitPageKey, pinRelationalRows, relationalPinMax } from "../relational-pin.ts";
 import { rerankConfident, rerankGateMode } from "../confidence-grade.ts";
 import { promoteExactLookup } from "../exact-lookup.ts";
+import { rankPriorFactors } from "../rank-priors.ts";
 import { feedbackRankStage } from "../feedback-boost.ts";
 import { mergeExplain, recordStageFactor, snapshotScores, type SearchExplain } from "../explain.ts";
 import type { SearchOptions } from "../hybrid.ts";
@@ -49,22 +49,8 @@ import type { Hit, RankStage, StageContext, StageInput } from "./types.ts";
 const COMPILED_TRUTH_BOOST = 2.0;
 const PAGE_TRUTH_PREFIX = "page-truth://";
 
-/**
- * The classifier reads every "tell me about X" as detail 'low', and at ×2 a
- * mirror that barely matches still outranks the page body that answers. With
- * MEMRAIN_RANK_ENTITY_TRUTH_SOFT the full ×2 needs the caller to ask for
- * detail 'low'; a classifier guess gets a tilt that only settles near-ties.
- */
-const COMPILED_TRUTH_SOFT_BOOST = 1.2;
-
-export function compiledTruthBoost(
-  requestedDetail: SearchOptions["detail"],
-  resolvedDetail: SearchOptions["detail"],
-  soft: boolean,
-): number {
-  if (resolvedDetail !== "low") return 1;
-  if (!soft || requestedDetail === "low") return COMPILED_TRUTH_BOOST;
-  return COMPILED_TRUTH_SOFT_BOOST;
+export function compiledTruthBoost(resolvedDetail: SearchOptions["detail"]): number {
+  return resolvedDetail === "low" ? COMPILED_TRUTH_BOOST : 1;
 }
 
 // Two-pass rerank candidate window (`top_n_in`, default 30). The
@@ -121,9 +107,9 @@ async function attributed(
 const compiledTruth: RankStage = {
   name: "compiled-truth",
   costClass: "free",
-  enabled: (ctx) => compiledTruthBoost(ctx.opts.detail, ctx.detailResolved, ctx.rank.entityTruthSoft) > 1,
+  enabled: (ctx) => compiledTruthBoost(ctx.detailResolved) > 1,
   apply: async (hits, ctx) => {
-    const truthBoost = compiledTruthBoost(ctx.opts.detail, ctx.detailResolved, ctx.rank.entityTruthSoft);
+    const truthBoost = compiledTruthBoost(ctx.detailResolved);
     for (const s of hits) {
       if (s.payload?.sourcePath?.startsWith(PAGE_TRUTH_PREFIX)) {
         s.score *= truthBoost;
@@ -163,7 +149,7 @@ const recencySalience: RankStage = {
   enabled: () => true,
   apply: async (hits, ctx) => {
     const nowMs = Date.now();
-    const { canonical, skipMetadata, recencyBoostMode, query: trimmed } = ctx;
+    const { canonical, recencyBoostMode, query: trimmed } = ctx;
     // Per-prefix recency decay (env-overridable); paths matching no prefix
     // (e.g. code chunks under `src/`) fall back to the original uniform decay.
     const recencyMap = getRecencyDecayMap();
@@ -172,7 +158,7 @@ const recencySalience: RankStage = {
     const recencyBoostMap = recencyBoostMode === "off" ? null : getRecencyBoostMap();
     return hits.map((s) => {
       const contentDate = s.payload?.effective_date ?? s.payload?.updated_at ?? null;
-      const decayF = canonical || skipMetadata
+      const decayF = canonical
         ? 1
         : recencyMultiplierForPath(
             // Decay on the content date (effective_date, already COALESCE'd with
@@ -184,7 +170,7 @@ const recencySalience: RankStage = {
             s.payload?.sourcePath ?? null,
             recencyMap,
           );
-      const boostF = recencyBoostMap && !skipMetadata
+      const boostF = recencyBoostMap
         ? recencyBoostMultiplierForPath(
             contentDate,
             nowMs,
@@ -194,7 +180,7 @@ const recencySalience: RankStage = {
           )
         : 1;
       const recencyF = decayF * boostF;
-      const salienceF = canonical || skipMetadata ? 1 : salienceMultiplier(s.payload?.frontmatter);
+      const salienceF = canonical ? 1 : salienceMultiplier(s.payload?.frontmatter);
       // Curation tiers act ONLY inside the arm SQL (the prefix factor shapes
       // per-arm LIMIT survival; there is no curation stage here). Multiplying
       // the fused score again would double-apply the tier map and over-tilt
@@ -204,9 +190,7 @@ const recencySalience: RankStage = {
       // Life-Chronicle lift for life/events + life/diary hits — gated on the same
       // recency-boost activation, so a non-temporal query leaves every hit at ×1
       // (bit-for-bit unchanged). Pure ranking; the diary read-fence lives elsewhere.
-      const chronicleF = skipMetadata
-        ? 1
-        : chronicleBoostMultiplier(s.payload?.sourcePath, recencyBoostMode);
+      const chronicleF = chronicleBoostMultiplier(s.payload?.sourcePath, recencyBoostMode);
       if (ctx.explainAcc) {
         const patch: Partial<SearchExplain> = {};
         if (recencyF !== 1) patch.recency = recencyF;
@@ -234,7 +218,7 @@ const mattering: RankStage = {
     const on = ctx.opts.salience !== undefined
       ? ctx.opts.salience !== "off"
       : !ctx.canonical && ctx.suggestions.suggestedSalience === "on";
-    return on && !ctx.skipMetadata;
+    return on;
   },
   apply: async (hits, ctx) => {
     const floor = computeFloorThreshold(hits, ctx.graphFloorRatio);
@@ -260,7 +244,7 @@ const mattering: RankStage = {
 const graphSignals: RankStage = {
   name: "graph-signals",
   costClass: "free",
-  enabled: (ctx) => ctx.graphSignalsOn && !ctx.skipMetadata,
+  enabled: (ctx) => ctx.graphSignalsOn,
   apply: async (hits, ctx) => {
     const floorThreshold = floorFor(hits, ctx);
     return attributed(hits, ctx, "graph", () => applyGraphSignals(hits, ctx.engine, {
@@ -280,7 +264,7 @@ const graphSignals: RankStage = {
 const backlink: RankStage = {
   name: "backlink",
   costClass: "free",
-  enabled: (ctx) => ctx.backlinkBoostOn && !ctx.skipMetadata,
+  enabled: (ctx) => ctx.backlinkBoostOn,
   apply: async (hits, ctx) => {
     const floorThreshold = floorFor(hits, ctx);
     return attributed(hits, ctx, "backlink", () => applyBacklinkBoost(hits, ctx.engine, {
@@ -318,7 +302,7 @@ const exactMatch: RankStage = {
 const aliasResolved: RankStage = {
   name: "alias-resolved",
   costClass: "free",
-  enabled: (ctx) => !ctx.skipMetadata,
+  enabled: () => true,
   apply: async (hits, ctx) => {
     try {
       const touched = await applyAliasResolvedBoost(hits, ctx.engine);
@@ -328,6 +312,23 @@ const aliasResolved: RankStage = {
     } catch {
       // Non-fatal — the boost is a nudge, never a dependency.
     }
+    return hits;
+  },
+};
+
+// 6g. Rank priors (rank-priors.ts) — an organization query prefers company
+//     pages over person pages, a quote request the document over the
+//     speaker's profile, a "when" question dated rows; each needs a competitor
+//     of the preferred kind in the set.
+const rankPriors: RankStage = {
+  name: "rank-priors",
+  costClass: "free",
+  enabled: () => true,
+  apply: async (hits, ctx) => {
+    const priors = rankPriorFactors(hits, ctx.query);
+    hits.forEach((s, i) => {
+      if (priors[i] !== 1) s.score *= priors[i]!;
+    });
     return hits;
   },
 };
@@ -447,12 +448,12 @@ const nearDuplicate: RankStage = {
   apply: async (hits) => dedupByTextSimilarity(hits, getNearDupThreshold()),
 };
 
-// 8b2. Exact lookup (MEMRAIN_RANK_EXACT_LOOKUP): the one page the whole query
-//      names goes to rank 1. See exact-lookup.ts.
+// 8b2. Exact lookup: the one page the whole query names goes to rank 1. See
+//      exact-lookup.ts.
 const exactLookup: RankStage = {
   name: "exact-lookup",
   costClass: "free",
-  enabled: (ctx) => ctx.rank.exactLookup,
+  enabled: () => true,
   apply: async (hits, ctx) => promoteExactLookup(hits, ctx.query),
 };
 
@@ -465,6 +466,7 @@ export const POST_FUSION_STAGES: readonly RankStage[] = [
   backlink,
   exactMatch,
   aliasResolved,
+  rankPriors,
   resort,
   feedbackRankStage,
   perDocument,
@@ -476,21 +478,11 @@ export const POST_FUSION_STAGES: readonly RankStage[] = [
 
 /** Derive the shared per-call values once. */
 export function stageContext(input: StageInput): StageContext {
-  // Metadata-boost gate (MEMRAIN_RANK_METADATA_GATE): on a query only the
-  // vector arm answered, the metadata stages stand down and the similarity
-  // order stands. See metadata-boost-gate.ts.
-  const skipMetadata = skipMetadataBoosts({ enabled: input.rank.metadataGate, ...input.votes });
   const canonical = isCanonicalQuery(input.query);
   // An explicit per-call recency bias overrides both the classifier and the
   // canonical gate (the agent asserted the temporal intent).
   const recencyBoostMode = input.opts.recency ?? (canonical ? "off" : input.suggestions.suggestedRecency);
-  return { ...input, skipMetadata, canonical, recencyBoostMode };
-}
-
-/** Whether any enabled stage could spend: the shadow ranker refuses such a call. */
-export function paidStageEnabled(input: StageInput): boolean {
-  const ctx = stageContext(input);
-  return POST_FUSION_STAGES.some((s) => s.costClass === "paid" && s.enabled(ctx));
+  return { ...input, canonical, recencyBoostMode };
 }
 
 /** Run every enabled stage, in order, over the hydrated candidates. */

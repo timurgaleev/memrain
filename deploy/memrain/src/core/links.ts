@@ -1177,7 +1177,7 @@ export async function syncWikilinksForPage(
   sourceSlug: string,
   body: string,
   sourceId?: string,
-): Promise<{ removed: number; added: number }> {
+): Promise<WikilinkSyncResult> {
   validateSlug(sourceSlug);
   // Tenant scope (mig047): stamp source_id on derived edges only when given,
   // else let the column DEFAULT 'default' apply (never pass NULL).
@@ -1267,8 +1267,15 @@ export async function syncWikilinksForPage(
     }
     await replaceWantedLinks(tx, sourceSlug, scope, wanted);
     await reconnectAppearedTargets(tx, scope ?? "default", wanted);
-    return { removed: del.rows[0]?.c ?? 0, added };
+    return { removed: del.rows[0]?.c ?? 0, added, wanted: [...wanted.values()] };
   });
+}
+
+export interface WikilinkSyncResult {
+  removed: number;
+  added: number;
+  /** The text of each link no page answers (recorded as wanted). */
+  wanted: string[];
 }
 
 /** A markdown path that a page could answer to: no file extension, no query. */

@@ -62,6 +62,29 @@ describe("attendee parsing", () => {
     expect(parseAttendee("Alex Kim (Jr.)")).toEqual({ name: "Alex Kim", fullName: "Alex Kim (Jr.)" });
   });
 
+  it("reads transcript speakers: timed turns anywhere, untimed ones under a Transcript heading or on a call page", () => {
+    const transcript = [
+      "**Ana Lee** (00:01): hello",
+      "[00:02] Bob Stone: hi",
+      "Chris Park [00:03]: morning",
+      "Summary: we met",
+      "Speaker 1 (00:04): noise",
+    ].join("\n");
+    expect(extractAttendees(transcript, {})).toEqual([{ name: "Ana Lee" }, { name: "Bob Stone" }, { name: "Chris Park" }]);
+    const untimed = "Fay Wong: hi there\n**Hal Diaz:** hello\nGus Hale: and me";
+    // Outside a transcript section on a meeting note: a "Name: words" line is a label, not a turn.
+    expect(extractAttendees(untimed, {})).toEqual([]);
+    expect(extractAttendees(`## Transcript\n${untimed}\n## Notes\nIvy Lane: later`, {})).toEqual([{ name: "Hal Diaz" }, { name: "Fay Wong" }, { name: "Gus Hale" }]);
+    expect(extractAttendees(untimed, {}, { transcriptLike: true })).toEqual([{ name: "Hal Diaz" }, { name: "Fay Wong" }, { name: "Gus Hale" }]);
+    // One plain speaker alone is not a conversation.
+    expect(extractAttendees("Fay Wong: hi there", {}, { transcriptLike: true })).toEqual([]);
+    expect(extractAttendees("", { speakers: ["Jo Ray"] })).toEqual([{ name: "Jo Ray" }]);
+    // Call notes about people are not turns: a negative qualifier names nobody, and one plain turn left is no conversation.
+    expect(extractAttendees("Alice Smith: declined\nBob Jones: joined late", {}, { transcriptLike: true })).toEqual([]);
+    expect(extractAttendees("Alice Smith: declined\nBob Jones: hello\nCy Park: hi", {}, { transcriptLike: true })).toEqual([{ name: "Bob Jones" }, { name: "Cy Park" }]);
+    expect(extractAttendees("**Alice Smith** (00:01): sorry, I missed the start", {})).toEqual([]);
+  });
+
   it("ends an attendee list at any heading, a deeper one too", () => {
     expect(extractAttendees("## Attendees\n- Ana Lee\n### Action items\n- Bob Stone", {})).toEqual([{ name: "Ana Lee" }]);
   });
@@ -131,6 +154,17 @@ describe("attendance links (PGLite)", () => {
     expect(await attended("meetings/2026-12-01-sync")).toEqual(["people/ana-lee", "people/bob-stone", "people/fay-wong"]);
     expect(await attended("connectors/cal/evt-1")).toEqual([]);
     expect((await previewAttendanceBackfill(e)).pages_changed).toBe(0);
+  });
+
+  it("links the exact speakers of an imported call transcript through the backfill", async () => {
+    const call = ["Ana Lee: thanks for joining", "Chris Park: glad to", "Dana: hi", "Bob Stone (00:10): one question"].join("\n");
+    await putPage(storage, { slug: "calls/2026-12-02-intro", type: "call", allowAdHocType: true, markdown_body: call });
+    const e = storage.engine();
+    const p = await previewAttendanceBackfill(e);
+    // Chris Park is two pages (ambiguous) and Dana a first name only: neither links.
+    expect(p).toMatchObject({ pages_changed: 1, links_to_add: 2, ambiguous: 1, single_word_skipped: 1 });
+    await applyAttendanceBackfill(e, p.plan_hash);
+    expect(await attended("calls/2026-12-02-intro")).toEqual(["people/ana-lee", "people/bob-stone"]);
   });
 
   it("refuses an apply after a page changed, and leaves a meeting page a connector item maps alone", async () => {

@@ -32,7 +32,7 @@
 import { createHash } from "node:crypto";
 import type { Engine } from "./engine/interface.ts";
 import { andSourceScope } from "./source-scope.ts";
-import { liveEndpointSql } from "./links.ts";
+import { escapeLike, liveEndpointSql } from "./links.ts";
 
 export const DEDUPE_PREVIEW_SCHEMA_VERSION = 1 as const;
 /** A key value carried by more pages than this in one source is counted, never a key. */
@@ -62,6 +62,8 @@ export interface EntityPage {
   fingerprint: string | null;
   /** Slugs the page itself declares a different entity (`distinct_from`). */
   distinctFrom?: ReadonlySet<string>;
+  /** The page's updated_at, read with its name and keys. */
+  revision?: string;
 }
 
 export interface DuplicateEvidence {
@@ -270,7 +272,7 @@ export function pageFingerprint(kind: EntityKind, variant: string, keys: Readonl
 const pageKey = (sourceId: string, slug: string) => `${sourceId}\t${slug}`;
 const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 
-function toPage(row: { slug: string; source_id: string; type: string; title: string | null; keys: Record<string, unknown> | null }, idFields: readonly string[]): EntityPage {
+function toPage(row: { slug: string; source_id: string; type: string; title: string | null; keys: Record<string, unknown> | null; revision?: string }, idFields: readonly string[]): EntityPage {
   const kind: EntityKind = COMPANY_TYPES.has(row.type.trim().toLowerCase()) ? "company" : "person";
   const truth = row.keys ?? {};
   const keys = new Map<string, PageKey>();
@@ -295,18 +297,23 @@ function toPage(row: { slug: string; source_id: string; type: string; title: str
     strict: strictNameFold(title, kind), variant, keys,
     fingerprint: pageFingerprint(kind, variant, keys),
     ...(distinct.length > 0 ? { distinctFrom: new Set(distinct) } : {}),
+    ...(row.revision !== undefined ? { revision: row.revision } : {}),
   };
 }
 
 /** Read the live person and company pages of the given sources (all when omitted). */
-export async function scanEntityPages(engine: Engine, opts: { sourceIds?: string[]; idFields?: readonly string[] } = {}): Promise<EntityScan> {
+export async function scanEntityPages(engine: Engine, opts: { sourceIds?: string[]; idFields?: readonly string[]; slugs?: readonly string[] } = {}): Promise<EntityScan> {
   const idFields = [...new Set([...DEFAULT_ID_FIELDS, ...(opts.idFields ?? [])].map((f) => f.trim()).filter(Boolean))].sort();
   const fields = [...new Set([...KEY_SPECS.flatMap((s) => s.fields), "aliases", "distinct_from", ...idFields])];
   const params: unknown[] = [fields];
-  const scope = andSourceScope("p.source_id", opts.sourceIds, params);
+  let scope = andSourceScope("p.source_id", opts.sourceIds, params);
+  if (opts.slugs) {
+    params.push([...opts.slugs]);
+    scope += ` AND p.slug = ANY($${params.length}::text[])`;
+  }
   // scope: operator-only the dedupe finder is a trusted local CLI and reads every source it is given
-  const { rows } = await engine.query<{ slug: string; source_id: string; type: string; title: string | null; keys: Record<string, unknown> | null }>(
-    `SELECT p.slug, p.source_id, p.type, p.title,
+  const { rows } = await engine.query<{ slug: string; source_id: string; type: string; title: string | null; keys: Record<string, unknown> | null; revision: string }>(
+    `SELECT p.slug, p.source_id, p.type, p.title, p.updated_at::text AS revision,
             (SELECT jsonb_object_agg(e.key, e.value) FROM jsonb_each(COALESCE(p.compiled_truth, '{}'::jsonb)) AS e
               WHERE e.key = ANY($1::text[])) AS keys
        FROM pages p
@@ -336,6 +343,31 @@ export async function scanEntityPages(engine: Engine, opts: { sourceIds?: string
     carriers.delete(cv);
   }
   return { pages, byKey: new Map(pages.map((p) => [pageKey(p.source_id, p.slug), p])), carriers, crowded, idFields, truncated: rows.length > MAX_PAGES };
+}
+
+/**
+ * The scan of `slugs` in one source and of every person or company page that
+ * shares a key value with one of them: every group those pages can be in,
+ * as a full scan of the source would group them, read without one. The
+ * candidates are found with a text test that can only over-match (a value
+ * inside the page's fields; a phone's digits inside the fields' digits) and
+ * judged by the same normalization as any scan.
+ */
+export async function scanEntityNeighborhood(engine: Engine, sourceId: string, slugs: readonly string[]): Promise<EntityScan> {
+  const own = await scanEntityPages(engine, { sourceIds: [sourceId], slugs });
+  const text: string[] = [];
+  const digits: string[] = [];
+  for (const p of own.pages) for (const k of p.keys.values()) for (const v of k.values) (k.key === "phone" ? digits : text).push(`%${escapeLike(v)}%`);
+  if (text.length + digits.length === 0) return own;
+  const r = await engine.query<{ slug: string }>(
+    // scope: upstream confined to the one source the caller names, as the scan above
+    `SELECT p.slug FROM pages p
+      WHERE p.source_id = $1 AND p.deleted_at IS NULL AND lower(btrim(p.type)) IN ('person', 'company', 'organization')
+        AND (lower(COALESCE(p.compiled_truth, '{}'::jsonb)::text) LIKE ANY($2::text[])
+             OR regexp_replace(COALESCE(p.compiled_truth, '{}'::jsonb)::text, '[^0-9]', '', 'g') LIKE ANY($3::text[]))`,
+    [sourceId, text, digits],
+  );
+  return scanEntityPages(engine, { sourceIds: [sourceId], slugs: [...new Set([...slugs, ...r.rows.map((x) => x.slug)])] });
 }
 
 /** The class and evidence of one set of pages (same source and kind). */

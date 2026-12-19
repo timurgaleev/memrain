@@ -15,7 +15,7 @@
  *              A/B: run both knob sets over the same qrels, interleaved per
  *              query, and print paired statistics per metric. A config's
  *              `env` map is applied around each of its queries, so a
- *              MEMRAIN_RANK_* flag can be flipped for one side only.
+ *              setting can be flipped for one side only.
  *
  * Eval queries always bypass the query cache — the metric must measure
  * retrieval, not cache reuse.
@@ -68,7 +68,6 @@ import {
   type Ci95,
   type PairedClusterStatistics,
 } from "../core/search/bootstrap.ts";
-import { RANKING_FLAG_ENV } from "../core/search/ranking-flags.ts";
 import { recordAbSnapshot, sealedRunRecorded } from "../core/eval-snapshot.ts";
 
 export type QrelSplit = "dev" | "sealed";
@@ -85,6 +84,42 @@ export interface Qrel {
   cluster?: string;
   /** The first page returned must be one of expected_paths. */
   expected_top1?: true;
+  /** Free tags; a `kind:*` tag names the query's family. */
+  tags?: string[];
+}
+
+export interface SplitScore {
+  n: number;
+  mean_recall: number;
+  mean_mrr: number;
+}
+
+/**
+ * Means per split (unlabelled queries are dev) and per `kind:*` family over
+ * the non-abstention queries a run scored. The sealed figures are for reading
+ * when a change is judged, never for tuning.
+ */
+export function splitBreakdown(report: Pick<EvalReport, "perQuery">, qrels: Qrels): {
+  by_split: Partial<Record<QrelSplit, SplitScore>>;
+  by_family: Record<string, SplitScore>;
+} {
+  const byId = new Map(qrels.queries.map((q) => [q.id, q]));
+  const groups = { split: new Map<string, QueryReport[]>(), family: new Map<string, QueryReport[]>() };
+  const add = (m: Map<string, QueryReport[]>, key: string, r: QueryReport) => m.set(key, [...(m.get(key) ?? []), r]);
+  for (const r of report.perQuery) {
+    if (r.abstention) continue;
+    const q = byId.get(r.id);
+    add(groups.split, q?.split ?? "dev", r);
+    for (const tag of q?.tags ?? []) if (tag.startsWith("kind:")) add(groups.family, tag, r);
+  }
+  const score = (rs: QueryReport[]): SplitScore => ({
+    n: rs.length,
+    mean_recall: rs.reduce((a, r) => a + r.recallAtK, 0) / rs.length,
+    mean_mrr: rs.reduce((a, r) => a + r.mrr, 0) / rs.length,
+  });
+  const out = (m: Map<string, QueryReport[]>) =>
+    Object.fromEntries([...m].sort(([a], [b]) => a.localeCompare(b)).map(([k, rs]) => [k, score(rs)]));
+  return { by_split: out(groups.split), by_family: out(groups.family) };
 }
 export interface Qrels {
   queries: Qrel[];
@@ -350,7 +385,6 @@ const RANKING_ENV_KNOBS: readonly string[] = [
   "MEMRAIN_SEARCH_EXCLUDE",
   "MEMRAIN_TITLE_BOOST",
   "MEMRAIN_UTILITY_MODEL",
-  ...RANKING_FLAG_ENV,
 ];
 
 /**

@@ -20,9 +20,9 @@ import { runIntegrity } from "./commands/integrity.ts";
 import { runEval } from "./commands/eval.ts";
 import { runEvalChronicle } from "./commands/eval-chronicle.ts";
 import { runEvalCode } from "./commands/eval-code.ts";
-import { runEvalLongMemEval } from "./commands/eval-longmemeval.ts";
+import { runEvalLocomo, runEvalLongMemEval } from "./commands/eval-longmemeval.ts";
+import { runEvalTakesQuality } from "./commands/eval-takes-quality.ts";
 import { runEvalBench } from "./commands/eval-bench.ts";
-import { runEvalPromote } from "./commands/eval-promote.ts";
 import { runEvalProbe } from "./commands/eval-probe.ts";
 import { runBenchCli, isBenchFamilySelector } from "./commands/bench.ts";
 import { runBacklinks } from "./commands/backlinks.ts";
@@ -106,6 +106,9 @@ import { runAccess } from "./commands/access.ts";
 import { runIdentity } from "./commands/identity.ts";
 import { runSpeaker } from "./commands/speaker.ts";
 import { runAttendance } from "./commands/attendance.ts";
+import { runPageVersions } from "./commands/page-versions.ts";
+import { runOwnerReview } from "./commands/owner-review.ts";
+import { runMentions } from "./commands/mentions.ts";
 import { runFacts } from "./commands/facts.ts";
 import { assertNotWrapped } from "./core/startup-guard.ts";
 import { runSecretsAudit, runSecretStore } from "./commands/secrets.ts";
@@ -147,6 +150,11 @@ function printUsage(): void {
   console.log("  dedupe reject <a> <b> [--source ID]   record two pages as different; never proposed again");
   console.log("  dedupe confirm <a> <b> --group ID [--source ID] [--id-field F,G]");
   console.log("                               fold a into b (memrain merge) when the preview group lists both and they are not a conflict");
+  console.log("  dedupe classes [--source ID] [--kind K] [--sample N] [--seed S] [--json]  counts per class + a seeded sample");
+  console.log("  dedupe auto [--source ID] [--apply --expect HASH] [--json]");
+  console.log("                               preview, then merge person pairs that alone hold one email or phone");
+  console.log("  dedupe merges [--source ID] [--json]   merges still in place, with their record ids");
+  console.log("  dedupe undo <merge id>       put both pages back as before that merge, or refuse if changed since");
   console.log("  models [--probe] [--max-cost-usd N] [--json]  resolved chat models and registered prices");
   console.log("  engine status [--probe] [--json]  inspect engine config; optionally test one connection");
   console.log("  init --pglite                initialize ~/.memrain/ + PGLite db");
@@ -203,7 +211,7 @@ function printUsage(): void {
   console.log("                               --bench scores the synthetic bench on its own brain, no model spend");
   console.log("  eval chronicle [--json]      deterministic Life Chronicle feature eval (own DB, no LLM)");
   console.log("  eval code [--json]           fixed code-retrieval eval: hit@5 and top-1 stability over this repo's own code");
-  console.log("  eval bench [--json] [--k12] [--write-snapshot]");
+  console.log("  eval bench [--json] [--k12] [--write-snapshot] [--sealed]");
   console.log("                               synthetic search bench (own DB, no model spend): metrics per tag, decoys,");
   console.log("                               snapshot match; --k12 also checks that mail noise displaces no page");
   console.log("  eval longmemeval --dry-run [--max-usd N] [--limit N]");
@@ -212,11 +220,13 @@ function printUsage(): void {
   console.log("  eval longmemeval --retrieval-only (--dry-run | --out DIR --max-usd N) [--limit N] [--dir CACHE]");
   console.log("                               lme-r: evidence-session recall@5/@10 and nDCG@10, no answer or judge model;");
   console.log("                               only embeddings are paid, cached in CACHE so a repeat run costs nothing");
-  console.log("  eval promote <FLAG> [--lme-r-base SUMMARY --lme-r SUMMARY] [--live] [--out DIR] [--json]");
-  console.log("                               may a ranking flag become a default: bench baseline x2 (noise) vs flag,");
-  console.log("                               paired stats, per-tag drops, decoys, top-1 and lme-r; exit 0 PASS 1 FAIL 3 not yet");
   console.log("                               LongMemEval-S answered from retrieval, Bedrock-Claude-judged; budgeted, resumable;");
   console.log("                               --limit N runs the first N questions in dataset order");
+  console.log("  eval longmemeval ... --dataset PATH  read a local LongMemEval-format file instead of the pinned set");
+  console.log("  eval locomo --in locomo10.json --out PATH --conversations a,b [--custodian]");
+  console.log("                               convert LoCoMo conversations to the LongMemEval format (sealed ones need --custodian)");
+  console.log("  eval takes-quality (--dry-run | --out DIR) [--max-usd N] [--limit N]");
+  console.log("                               paid: a Haiku judge scores a sample of takes on a 5-dimension rubric; --max-usd 0.05 default");
   console.log("  eval-probe [--limit N]       replay eval set, append a row to eval_snapshots (nightly probe)");
   console.log("  bench [--family push|continuity|fidelity|all] [--corpus DIR] [--json]");
   console.log("                               agent-facing behaviour bench (push / continuity / write-back");
@@ -306,6 +316,9 @@ function printUsage(): void {
   console.log("  rename <from> <to> --expected-version N [--source ID]");
   console.log("                               move a page and its history; refuses importer-managed pages");
   console.log("  pages [--limit N] [--filter S] catalogue of known wikilink targets");
+  console.log("  pages versions prune --keep N [--before DATE] [--apply --expect HASH --export FILE] [--json]");
+  console.log("                               preview, then delete old page versions; the export file is the undo");
+  console.log("  pages versions restore --from FILE [--json]   put pruned versions back from their export");
   console.log("  lint [<dir|file.md>] [--fix] [--dry-run]");
   console.log("                               DB frontmatter conformance (no target) or file lint with auto-repair");
   console.log("  reports [--since H|ISO|7d]          trend report from cycle_snapshots");
@@ -425,6 +438,10 @@ function printUsage(): void {
   console.log("  member owner [<id> | --clear]   name the brain owner: its keys read private facts");
   console.log("  identity [--member <id>] [--json]   who the brain takes its owner to be, and why");
   console.log("  attendance backfill [--preview | --apply --expect HASH] [--json]");
+  console.log("  edge-contradictions list [--limit N] | dismiss <id>   relationships that cannot both hold (review only)");
+  console.log("  standing list | add|remove|pin|unpin <question>   deep synthesis questions; a pinned answer is kept");
+  console.log("  people candidates [--limit N] | decisions | approve|reject <slug>...   private pages for approved people");
+  console.log("  mentions pass [--source ID] [--preview | --apply --expect HASH] [--json]  bring gazetteer mention links up to date");
   console.log("                               link people to the stored meeting pages no connector wrote, exact name or email only ($0)");
   console.log("  speaker backfill [--preview | --apply --expect HASH] [--json]");
   console.log("                               stamp speaker_owner on stored mail and transcript pages that prove it ($0, no re-extraction)");
@@ -664,10 +681,10 @@ async function dispatch(parsed: ParsedArgs, argv: readonly string[]): Promise<nu
       return 0;
     }
     case "eval": {
-      if (flags.has("--dry-run") && positional[0] !== "longmemeval") {
-        // Only the LongMemEval run has a free preview; any other eval would
+      if (flags.has("--dry-run") && positional[0] !== "longmemeval" && positional[0] !== "takes-quality") {
+        // Only the paid evals have a free preview; any other eval would
         // ignore the flag and spend.
-        throw new Error("memrain eval: --dry-run is supported only by 'eval longmemeval'");
+        throw new Error("memrain eval: --dry-run is supported only by 'eval longmemeval' and 'eval takes-quality'");
       }
       // `eval chronicle` brings its own in-memory DB — run it BEFORE any engine
       // connect (it needs no config and no gateway).
@@ -678,26 +695,13 @@ async function dispatch(parsed: ParsedArgs, argv: readonly string[]): Promise<nu
       if (positional.length === 1 && positional[0] === "code") {
         return await runEvalCode(flags.has("--json") ? { json: true } : {});
       }
-      if (positional[0] === "promote") {
-        if (positional.length !== 2) throw new Error("memrain eval promote: name one ranking flag, e.g. EXACT_LOOKUP");
-        const lmeBase = values.get("--lme-r-base");
-        const lmeCandidate = values.get("--lme-r");
-        const out = values.get("--out");
-        return await runEvalPromote({
-          flag: positional[1]!,
-          ...(lmeBase ? { lmeBase } : {}),
-          ...(lmeCandidate ? { lmeCandidate } : {}),
-          ...(out ? { outDir: out } : {}),
-          ...(flags.has("--live") ? { live: true } : {}),
-          ...(flags.has("--json") ? { json: true } : {}),
-        });
-      }
       // `eval bench` builds its own throwaway brain from the shipped corpus.
       if (positional.length === 1 && positional[0] === "bench") {
         return await runEvalBench({
           ...(flags.has("--json") ? { json: true } : {}),
           ...(flags.has("--k12") ? { k12: true } : {}),
           ...(flags.has("--write-snapshot") ? { writeSnapshot: true } : {}),
+          ...(flags.has("--sealed") ? { sealed: true } : {}),
         });
       }
       if (positional.length === 1 && positional[0] === "longmemeval") {
@@ -720,7 +724,31 @@ async function dispatch(parsed: ParsedArgs, argv: readonly string[]): Promise<nu
         const judgeModel = values.get("--judge-model");
         if (judgeModel) lmeOpts.judgeModel = judgeModel;
         if (flags.has("--retrieval-only")) lmeOpts.retrievalOnly = true;
+        const datasetPath = values.get("--dataset");
+        if (datasetPath) lmeOpts.datasetPath = datasetPath;
         return await runEvalLongMemEval(lmeOpts);
+      }
+      if (positional.length === 1 && positional[0] === "takes-quality") {
+        const tqOut = values.get("--out");
+        const tqMax = values.get("--max-usd");
+        const tqLimit = values.get("--limit");
+        return await runEvalTakesQuality({
+          ...(tqOut ? { out: tqOut } : {}),
+          ...(tqMax !== undefined ? { maxUsd: Number(tqMax) } : {}),
+          ...(tqLimit !== undefined ? { limit: Number(tqLimit) } : {}),
+          ...(flags.has("--dry-run") ? { dryRun: true } : {}),
+        });
+      }
+      if (positional.length === 1 && positional[0] === "locomo") {
+        const inPath = values.get("--in");
+        const outPath = values.get("--out");
+        const conversations = values.get("--conversations");
+        return runEvalLocomo({
+          ...(inPath ? { in: inPath } : {}),
+          ...(outPath ? { out: outPath } : {}),
+          ...(conversations ? { conversations } : {}),
+          ...(flags.has("--custodian") ? { custodian: true } : {}),
+        });
       }
       // Sub-subcommands: run-all / compare / gate (aggregate instruments).
       if (positional[0] === "run-all") {
@@ -977,6 +1005,13 @@ async function dispatch(parsed: ParsedArgs, argv: readonly string[]): Promise<nu
       if (idFields) opts.idFields = idFields;
       const group = values.get("--group");
       if (group) opts.group = group;
+      if (flags.has("--apply")) opts.apply = true;
+      const expect = values.get("--expect");
+      if (expect !== undefined) opts.expect = expect;
+      const sample = values.get("--sample");
+      if (sample !== undefined) opts.sample = sample;
+      const seed = values.get("--seed");
+      if (seed !== undefined) opts.seed = seed;
       return await runDedupe(opts);
     }
     case "salience": {
@@ -1751,6 +1786,20 @@ async function dispatch(parsed: ParsedArgs, argv: readonly string[]): Promise<nu
       return await runPageRetype(opts);
     }
     case "pages": {
+      if (positional[0] === "versions") {
+        if (flags.has("--preview") && flags.has("--apply")) throw new Error("pages versions: --preview and --apply are exclusive");
+        const keep = values.get("--keep");
+        if (keep !== undefined && !/^[1-9]\d*$/.test(keep)) throw new Error(`memrain pages versions: invalid --keep ${keep}`);
+        const before = values.get("--before");
+        const expect = values.get("--expect");
+        const exportPath = values.get("--export");
+        const from = values.get("--from");
+        return await runPageVersions({
+          sub: positional[1], apply: flags.has("--apply"), json: flags.has("--json"),
+          ...(keep !== undefined ? { keep: Number(keep) } : {}), ...(before !== undefined ? { before } : {}),
+          ...(expect !== undefined ? { expect } : {}), ...(exportPath !== undefined ? { exportPath } : {}), ...(from !== undefined ? { from } : {}),
+        });
+      }
       const limitStr = values.get("--limit");
       const filter = values.get("--filter");
       const opts: Parameters<typeof runPages>[0] = {};
@@ -2199,11 +2248,28 @@ async function dispatch(parsed: ParsedArgs, argv: readonly string[]): Promise<nu
         sub: positional[0], apply: flags.has("--apply"), json: flags.has("--json"), ...(expect !== undefined ? { expect } : {}),
       });
     }
+    case "standing":
+      return await runOwnerReview({ cmd, sub: positional[0] ?? "", args: positional.slice(1) });
+    case "edge-contradictions":
+    case "people": {
+      const limit = values.get("--limit");
+      const n = limit === undefined ? undefined : Number(limit);
+      if (n !== undefined && (!Number.isInteger(n) || n < 1)) throw new Error(`${cmd}: invalid --limit ${limit}`);
+      return await runOwnerReview({ cmd, sub: positional[0] ?? "", args: positional.slice(1), ...(n !== undefined ? { limit: n } : {}) });
+    }
     case "attendance": {
       if (flags.has("--preview") && flags.has("--apply")) throw new Error("attendance: --preview and --apply are exclusive");
       const expect = values.get("--expect");
       return await runAttendance({
         sub: positional[0], apply: flags.has("--apply"), json: flags.has("--json"), ...(expect !== undefined ? { expect } : {}),
+      });
+    }
+    case "mentions": {
+      if (flags.has("--preview") && flags.has("--apply")) throw new Error("mentions: --preview and --apply are exclusive");
+      const expect = values.get("--expect");
+      const src = values.get("--source");
+      return await runMentions({
+        sub: positional[0], apply: flags.has("--apply"), json: flags.has("--json"), ...(expect !== undefined ? { expect } : {}), ...(src ? { sourceId: src } : {}),
       });
     }
     case "facts": {

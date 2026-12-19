@@ -32,7 +32,6 @@ import type { Storage } from "../storage.ts";
 import { isOperationError } from "../operation-error.ts";
 import type { SourceKind } from "../sources.ts";
 import { embedText } from "../embedding.ts";
-import { reciprocalRankFusion } from "../rrf.ts";
 import { isStatementTimeoutError } from "../retry.ts";
 import { DEGRADED_REASONS } from "./search-meta.ts";
 import { vectorSearch } from "./vector.ts";
@@ -108,14 +107,12 @@ import {
   type SearchExplain,
 } from "./explain.ts";
 import type { DegradedReason, SearchCacheState, SearchMeta } from "./search-meta.ts";
-import { rankFlag } from "./ranking-flags.ts";
 import { downweightKeywordArm, KEYWORD_WEAK_WEIGHT } from "./arm-confidence.ts";
 import { fuseByPage, pageKeyFor, pageKeysForChunks } from "./page-fusion.ts";
 import { applyTimeScope, dayInRange, parseQueryTimeRange } from "./time-range.ts";
 import { dayInZone, pageContentDate, thinkTimeZone } from "../synthesis/think-temporal.ts";
 import { CACHE_HIT_CONFIDENCE, gradeConfidence } from "./confidence-grade.ts";
-import { paidStageEnabled, runPostFusionStages } from "./stages/pipeline.ts";
-import { shadowCopy, shadowFlag, startShadow } from "./shadow.ts";
+import { runPostFusionStages } from "./stages/pipeline.ts";
 import { fenceOwnerOnlyHits } from "../owner-only.ts";
 import { isDiarySourcePath } from "../pages.ts";
 import type { Hit as HitScore, HitPayload, RerankOutcome, StageInput } from "./stages/types.ts";
@@ -810,16 +807,6 @@ async function hybridSearchUnbounded(
   // explicit detail/salience/recency params override the heuristic).
   const detailResolved = opts.detail ?? suggestions.suggestedDetail;
   const temporalQuery = detailResolved === "high";
-  // Read per call so an eval run can flip one between queries; each is off by
-  // default and every stage below is untouched while it stays off.
-  const rank = {
-    metadataGate: rankFlag("METADATA_GATE"),
-    entityTruthSoft: rankFlag("ENTITY_TRUTH_SOFT"),
-    pageFusion: rankFlag("PAGE_FUSION"),
-    keywordConfidence: rankFlag("KEYWORD_CONFIDENCE"),
-    exactLookup: rankFlag("EXACT_LOOKUP"),
-  };
-
   const {
     rerankWanted,
     graphRerankOn,
@@ -1210,12 +1197,10 @@ async function hybridSearchUnbounded(
       rrfWeights.push(relationalArmWeight());
     }
   }
-  // 3d. Keyword-arm confidence (MEMRAIN_RANK_KEYWORD_CONFIDENCE): a keyword
-  //     arm that cannot separate its top two pages fuses at half weight, title
-  //     arm included. See arm-confidence.ts.
+  // 3d. Keyword-arm confidence: a keyword arm that cannot separate its top two
+  //     pages fuses at half weight, title arm included. See arm-confidence.ts.
   if (
     downweightKeywordArm({
-      enabled: rank.keywordConfidence,
       keywordRows: primaryKeywordRows,
       vectorVoted: vectorIds.length > 0,
       relationalVoted: relationalIds.length > 0,
@@ -1248,20 +1233,11 @@ async function hybridSearchUnbounded(
       trace.observe(`arm:${arm}${n > 1 ? `:${n}` : ""}`, list);
     });
   }
-  // 4a. Page-grain fusion (MEMRAIN_RANK_PAGE_FUSION), see page-fusion.ts. One
-  //     extra lookup maps every listed chunk to its page.
-  const pageKeys = rank.pageFusion ? await pageKeysForChunks(engine, lists.flat()) : null;
-  const pageFused = pageKeys
-    ? fuseByPage(lists, { k: opts.rrfK, weights: rrfWeights, pageOf: (id) => pageKeys.get(id) })
-    : null;
-  const fused = (
-    pageFused
-      ? pageFused.map(({ id, score }) => ({ id, score }))
-      : reciprocalRankFusion(lists, {
-          k: opts.rrfK,
-          weights: rrfWeights,
-        })
-  ).slice(0, fanout);
+  // 4a. Page-grain fusion, see page-fusion.ts. One extra lookup maps every
+  //     listed chunk to its page.
+  const pageKeys = await pageKeysForChunks(engine, lists.flat());
+  const pageFused = fuseByPage(lists, { k: opts.rrfK, weights: rrfWeights, pageOf: (id) => pageKeys.get(id) });
+  const fused = pageFused.map(({ id, score }) => ({ id, score })).slice(0, fanout);
 
   // 4b. Structural two-pass expansion (near_symbol / walk_depth) — default OFF.
   //     Widen the candidate set with code-graph neighbors BEFORE hydrate so the
@@ -1465,7 +1441,7 @@ async function hybridSearchUnbounded(
   trace?.observe("hydrated", scored.map((s) => s.chunkId));
   const explainAcc = explainOn ? new Map<string, Partial<SearchExplain>>() : null;
   if (explainAcc) for (const s of scored) explainAcc.set(s.chunkId, { base: s.score });
-  if (explainAcc && pageFused) {
+  if (explainAcc) {
     const votesById = new Map(pageFused.map((r) => [r.id, r.votes] as const));
     for (const s of scored) {
       const votes = votesById.get(s.chunkId);
@@ -1488,28 +1464,17 @@ async function hybridSearchUnbounded(
     opts,
     detailResolved,
     suggestions,
-    rank,
     k,
     structural,
     graphFloorRatio,
     graphSignalsOn,
     backlinkBoostOn,
     rerankWanted,
-    votes: {
-      vectorVoted: vectorIds.length > 0,
-      lexicalVoted: primaryKeywordIds.length > 0 || titleIds.length > 0 || relationalIds.length > 0 || aliasLists.length > 0,
-    },
     explainAcc,
     ...(rerankWanted ? { rerankGate: rerankGateArms(scored, vectorIds, primaryKeywordIds, relationalIds) } : {}),
     onRerank: (outcome) => { rerankOutcome = outcome; },
     ...(trace ? { onStage: (stage: string, list: readonly HitScore[]) => trace.observe(stage, list.map((h) => h.chunkId)) } : {}),
   };
-  // Shadow ranking (MEMRAIN_RANK_SHADOW, off by default): keep a copy of the
-  // candidates before the stages score them in place, rank it with the flag
-  // flipped once this call's result is decided, and record only aggregates.
-  const wanted = shadowFlag();
-  const shadow = wanted && !opts.noTelemetry && !graphRerankOn && !paidStageEnabled(stageInput) ? wanted : null;
-  const shadowHits = shadow ? shadowCopy(scored) : null;
   const final = await runPostFusionStages(scored, stageInput);
 
   // 8c. Alias-hop (default ON, exact-full-query-alias gated): if the whole
@@ -1734,17 +1699,6 @@ async function hybridSearchUnbounded(
   //     cache and never shrinks the eval window. Default OFF → `hits` unchanged.
   const kept = applyAdaptiveReturn(hits, intent, adaptiveCfg).kept;
   if (adaptiveCfg.enabled) trace?.observe("adaptive-return", kept.map((h) => h.chunkId));
-  // The shadow list takes the same alias hop, trim to k, token budget and
-  // return sizing, so it is compared with exactly what the caller got back.
-  if (shadow && shadowHits) {
-    // The shadow run reports to neither the trace nor this call's meta.
-    const { onStage: _onStage, onRerank: _onRerank, ...shadowInput } = stageInput;
-    startShadow(shadow, shadowHits, shadowInput, kept, async (shadowRanked) => {
-      let view = (await finishOrganic(await withAliasHop(shadowRanked))).slice(0, k);
-      if (tokenBudget !== undefined) view = applyTokenBudget(view, tokenBudget);
-      return applyAdaptiveReturn(view, intent, adaptiveCfg).kept;
-    });
-  }
   diagnostic?.mark("ranking");
   await report({
     vectorEnabled: queryVector !== null,

@@ -1,5 +1,5 @@
 /**
- * Keyword-arm confidence (MEMRAIN_RANK_KEYWORD_CONFIDENCE, default off).
+ * Keyword-arm confidence.
  *
  * On a paraphrase query the keyword arm still returns AND matches — pages that
  * happen to hold the query's content words — and fuses them at full weight
@@ -51,7 +51,6 @@ export function keywordMargin(rows: readonly ScoredKeywordRow[]): number {
 }
 
 export interface KeywordWeightInput {
-  enabled: boolean;
   keywordRows: readonly ScoredKeywordRow[];
   /** The vector arm returned rows, so there is another opinion to defer to. */
   vectorVoted: boolean;
@@ -62,7 +61,6 @@ export interface KeywordWeightInput {
 /** True when the keyword and title lists should fuse at {@link KEYWORD_WEAK_WEIGHT}. */
 export function downweightKeywordArm(input: KeywordWeightInput): boolean {
   return (
-    input.enabled &&
     input.keywordRows.length > 0 &&
     input.vectorVoted &&
     !input.relationalVoted &&

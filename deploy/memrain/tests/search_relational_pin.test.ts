@@ -117,9 +117,8 @@ describe("rerankWindow", () => {
   const ctxFor = (gate: StageInput["rerankGate"], outcomes: RerankOutcome[], q = query) => stageContext({
     engine: noDb, query: q, intent: "topic", opts: {}, detailResolved: "medium",
     suggestions: classifyQuerySuggestions(q),
-    rank: { metadataGate: false, entityTruthSoft: false, pageFusion: false, keywordConfidence: false, exactLookup: false },
     k: 3, structural: false, graphFloorRatio: undefined, graphSignalsOn: false, backlinkBoostOn: false,
-    rerankWanted: true, votes: { vectorVoted: true, lexicalVoted: true }, explainAcc: null,
+    rerankWanted: true, explainAcc: null,
     ...(gate ? { rerankGate: gate } : {}),
     onRerank: (o) => outcomes.push(o),
   });

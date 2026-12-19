@@ -27,6 +27,7 @@ import { MODEL_DERIVED_TIER, evidenceTier, lowerPageTier, type DerivationEvidenc
 import { lowerTier, principalTier, type TrustTier } from "../trust-tier.ts";
 import { recordDerivationOrigins } from "../owner-only.ts";
 import { recordLineageRefs } from "../folder-rules.ts";
+import { verifySynthesisText } from "./synthesis-verify.ts";
 
 /** Prompt-version marker for operator-committed think takes. */
 export const THINK_TAKE_PROMPT_VERSION = "think-take-v1";
@@ -100,6 +101,8 @@ export async function persistThinkSynthesis(
     sourceId?: string;
     /** Page slug. Default: a dated one (synthesisSlugFor). */
     slug?: string;
+    /** A check run in the page's write transaction; throwing rolls the write back (pages.ts withinWrite). */
+    withinWrite?: (tx: Engine) => Promise<void>;
   },
 ): Promise<PersistSynthesisResult> {
   const s = opts.result.synthesis;
@@ -108,9 +111,22 @@ export async function persistThinkSynthesis(
   }
   const warnings: string[] = [];
   const slug = opts.slug ?? synthesisSlugFor(opts.question);
+  // Before it is stored: inline citations naming nothing the run read go,
+  // and relative dates are anchored to the day the answer was written.
+  const check = {
+    pageRefs: [...(opts.result.evidence?.pages ?? []), ...s.citations.filter((c) => c.kind === "page").map((c) => c.ref)],
+    takeRefs: [...(opts.result.evidence?.takes ?? []), ...s.citations.filter((c) => c.kind === "take").map((c) => c.ref)],
+    writtenOn: opts.result.temporal?.reference_date ?? new Date().toISOString().slice(0, 10),
+  };
+  const answer = verifySynthesisText(s.answer, check);
+  const gaps = s.gaps.map((g) => verifySynthesisText(g, check));
+  const removed = answer.citationsRemoved + gaps.reduce((n, g) => n + g.citationsRemoved, 0);
+  const anchored = answer.datesAnchored + gaps.reduce((n, g) => n + g.datesAnchored, 0);
+  if (removed > 0) warnings.push(`SYNTHESIS_UNRESOLVED_CITATIONS_REMOVED:${removed}`);
+  if (anchored > 0) warnings.push(`SYNTHESIS_RELATIVE_DATES_ANCHORED:${anchored}`);
   // `s.answer` is the quote-checked text; quotes found in no evidence are
   // listed in frontmatter so a reviewer can find them without rereading.
-  const body = `${unverifiedQuotesFrontmatter(opts.result.unverified_quotes)}# ${opts.question}\n${renderAnswerWithGaps(s.answer, s.gaps)}`;
+  const body = `${unverifiedQuotesFrontmatter(opts.result.unverified_quotes)}# ${opts.question}\n${renderAnswerWithGaps(answer.text, gaps.map((g) => g.text))}`;
 
   const pageWrite = await putPage(storage, {
     slug,
@@ -122,6 +138,7 @@ export async function persistThinkSynthesis(
     written_by: "think",
         written_by_principal: "operator",
     onlyOverwriteWriter: "think",
+    ...(opts.withinWrite ? { withinWrite: async (tx: Engine) => opts.withinWrite!(tx) } : {}),
   });
 
   if (pageWrite.held) {

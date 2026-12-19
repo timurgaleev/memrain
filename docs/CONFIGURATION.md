@@ -279,20 +279,12 @@ to `environment:` before overriding.
 | `MEMRAIN_TRAJECTORY_REGRESSION_THRESHOLD` | `0.1` | Drop in `find_trajectory` score that counts as a regression. Must be in `(0, 1)`; anything else uses the default. | free |
 | `MEMRAIN_ORPHAN_EXCLUDE_WRITERS` | built-in list | Replaces the list of `written_by` values whose pages never count as orphans. Presence decides: set to empty, every page counts. CSV. | free |
 | `MEMRAIN_ORPHAN_EXCLUDE_EXTRA` | empty | Adds `written_by` values to that list. CSV. | free |
-| `MEMRAIN_RANK_METADATA_GATE` | off (`=1` on) | Ranking flag: the recency, salience, chronicle, mattering, graph, backlink and alias boosts apply only when a lexical arm (keyword, title or relational) voted for the query. Read per call and keyed into the query cache. Set with `memrain config set`; not compose-allowlisted. | free |
-| `MEMRAIN_RANK_ENTITY_TRUTH_SOFT` | off (`=1` on) | Ranking flag: the ×2 entity-truth boost needs an explicit `detail: "low"`; a low detail inferred by the intent classifier gets ×1.2. Set with `memrain config set`; not compose-allowlisted. | free |
-| `MEMRAIN_RANK_PAGE_FUSION` | off (`=1` on) | Ranking flag: fusion votes per page instead of per chunk, so a page's mirror and its truth copy pool their votes and agreement across arms counts once per arm. (They share one per-page result cap with or without it.) Set with `memrain config set`; not compose-allowlisted. | free |
-| `MEMRAIN_RANK_KEYWORD_CONFIDENCE` | off (`=1` on) | Ranking flag: when the keyword arm's top hit barely leads its runner-up and the vector arm voted, the keyword and title arms fuse at half weight. Set with `memrain config set`; not compose-allowlisted. | free |
-| `MEMRAIN_RANK_EXACT_LOOKUP` | off (`=1` on) | Ranking flag: when exactly one page's title or slug equals the whole query, its best chunk moves to rank 1. Set with `memrain config set`; not compose-allowlisted. | free |
-| `MEMRAIN_RANK_SHADOW` | unset | Shadow ranking: name one ranking flag read after fusion (`METADATA_GATE`, `ENTITY_TRUTH_SOFT`, `EXACT_LOOKUP`) and each search with telemetry that runs its ranking (not a query-cache hit) also ranks its candidates with that flag flipped, recording only daily counts in `search_telemetry_shadow` (shown by `memrain search stats`). Results do not change; other values are ignored. Read at server start. See `docs/eval/BENCH-AND-PROMOTE.md`. | free |
 
-The `MEMRAIN_RANK_*` flags ship off and are promoted one at a time, after a
-paired A/B on the live corpus says the change helps. `memrain eval
---config-a '{"name":"off"}' --config-b '{"name":"on","env":{"MEMRAIN_RANK_EXACT_LOOKUP":"1"}}'`
-sets the flag for the B side's queries only; see `docs/eval/PREREG-TEMPLATE.md`
-for the sealed run that decides a promotion. `memrain eval promote <FLAG>` runs
-the acceptance protocol on the search bench in one step; see
-`docs/eval/BENCH-AND-PROMOTE.md`.
+A ranking change is measured before it becomes a default. `memrain eval
+--config-a '{"name":"a"}' --config-b '{"name":"b","env":{"MEMRAIN_TITLE_BOOST":"1.2"}}'`
+applies a setting to the B side's queries only; see `docs/eval/PREREG-TEMPLATE.md`
+for the sealed run that decides it and `docs/eval/BENCH-AND-PROMOTE.md` for the
+search bench and lme-r.
 
 `near_symbol` and `walk_depth` are **search-tool parameters**, not env vars —
 pass them per call (`walk_depth` 1–2, capped at 2; inert unless `walk_depth > 0`
@@ -418,6 +410,7 @@ that stops making calls once the budget is spent. All default OFF.
 | `MEMRAIN_DRIFT_MAX_CANDIDATES` | `12` | Max takes judged per run. Code-only. | — |
 | `MEMRAIN_ENRICH_THIN` | off (`=1` on) | `enrich-thin` cycle phase: rewrites a few short real pages in place, expanding each from its linked neighbours only (one Sonnet call per page, citations as wiki links). Code-only. | **paid (Sonnet)** |
 | `MEMRAIN_ENRICH_THIN_BUDGET_USD` | `1.0` | USD ceiling for one run. `0` is a real cap. Code-only. | — |
+| `MEMRAIN_ENRICH_THIN_DAILY_USD` | `1.00` | USD ceiling for every enrich-thin run of one UTC day together, counted in the spend ledger (path `enrich-thin`). `0` spends nothing. Code-only. | — |
 | `MEMRAIN_ENRICH_THIN_COOLDOWN_HOURS` | `12` | Minimum hours between runs per tenant. Code-only. | — |
 | `MEMRAIN_ENRICH_THIN_MAX_PAGES` | `3` | Max pages rewritten per run. Code-only. | — |
 | `MEMRAIN_ENRICH_THIN_THRESHOLD` | `400` | Body length (characters) under which a page counts as thin. Code-only. | — |
@@ -431,6 +424,11 @@ that stops making calls once the budget is spent. All default OFF.
 | `MEMRAIN_REMEDIATION_MAX_USD` | `1.0` | USD ceiling for one `memrain doctor --remediate` run (the re-embed and re-run jobs it queues). Code-only. | — |
 | `MEMRAIN_PROBE_CONTRADICTIONS` | off | Latent-contradiction probe (mig 064): a paid cycle phase that caches LLM-suspected fact conflicts so `find_contradictions` can surface them. Paired candidates stay `source_id`-scoped (no cross-tenant pairing). Code-only. | **paid (Sonnet)** |
 | `MEMRAIN_PROBE_CONTRADICTIONS_BUDGET_USD` | `1.0` | USD ceiling for the contradiction probe. Code-only. | — |
+| `MEMRAIN_EDGE_CONTRADICTIONS` | off (`=1` on) | `edge-contradictions` cycle phase: for pages with two or more live `works_at` or `located_at` links, the utility model judges which pairs cannot both hold now; such pairs go to a review list (`memrain edge-contradictions list`). No edge is changed or removed; a judged pair is not judged again until its evidence changes. About $0.005 a page, at most 20 pages a run. Code-only. | **paid (Haiku)** |
+| `MEMRAIN_EDGE_CONTRADICTIONS_DAILY_USD` | `0.25` | USD ceiling for the `edge-contradictions` phase per UTC day, counted in the spend ledger (path `edge-contradictions`). `0` spends nothing. Code-only. | — |
+| `MEMRAIN_PEOPLE_SYNTH` | off (`=1` on) | `synthesize-people` cycle phase: writes a private page for each person the owner approved with `memrain people approve` (candidates: people named in two or more of the owner's own mail or chat pages who have no page; `memrain people candidates`). Grounded in those pages only. Nothing is written without approval. About $0.02 a person, at most 5 a run. Code-only. | **paid (Sonnet)** |
+| `MEMRAIN_PEOPLE_SYNTH_DAILY_USD` | `0.20` | USD ceiling for the `synthesize-people` phase per UTC day, counted in the spend ledger (path `people-synthesis`). `0` spends nothing. Code-only. | — |
+| `MEMRAIN_PEOPLE_SYNTH_SOURCE` | unset | The source the people pages are written to. It must be owner-only (`memrain sources owner-only <id> on`); unset or not owner-only, the phase writes nothing. Code-only. | free |
 | `MEMRAIN_CONTRADICTIONS_MODEL` | `MEMRAIN_FACTS_MODEL` | Model id for the contradiction probe only. Set with `memrain config set`; not compose-allowlisted. | **paid (Sonnet)** |
 | `MEMRAIN_FACTS_BACKFILL` | off | `conversation-facts-backfill` cycle phase: extracts facts from historical transcripts that predate on-write extraction. Synthesis-written pages (`reflections/`, `patterns/`) are excluded from the selector. No-ops unless set truthy. Code-only. | **paid (Sonnet)** |
 | `MEMRAIN_FACTS_BACKFILL_BUDGET_USD` | `1.0` | Brain-wide USD ceiling for the backfill. Code-only. | — |
@@ -895,6 +893,7 @@ job timeouts. The compose-allowlisted ones carry explicit defaults in
 | `MEMRAIN_LINKS_STALE_MAX_PER_CYCLE` | `200` | Most pages the links-stale cycle phase re-extracts per cycle when the link extractor version or the link switches (gazetteer, typed links, verb inference) changed. `0` turns the phase off. Set with `memrain config set`; not compose-allowlisted. | free |
 | `MEMRAIN_CONTEXT_CORE_SLUGS` | off (unset) | Comma-separated page slugs whose text `context_pack` puts in a `core` block ahead of the entity cards, inside the token budget. The text is the page body without its `## Timeline` section; the title is its own field. Each caller sees only the live, unquarantined pages its grant can read; a remote caller never gets a diary page, and the redacted public shape has no block. Set with `memrain config set`; not compose-allowlisted. | free |
 | `MEMRAIN_CONTEXT_CORE_MAX_CHARS` | `2000` | Characters of core page text per pack, across all core pages. Values above `2000` are capped at `2000`; `core.truncated` says when text was cut. Set with `memrain config set`; not compose-allowlisted. | free |
+| `MEMRAIN_CONTEXT_FRESH_HEAD` | off (`=1` on) | `context_pack` gives the first quarter of its brain-fact slots (rounded up) to the newest facts, newest first and ahead of the confidence order, so a tight budget trims older facts first; facts from outside content never take a head slot. Set with `memrain config set`; not compose-allowlisted. | free |
 | `MEMRAIN_CONTEXT_NEWER_MENTIONS` | on (`=0` off) | `context_pack` entity cards list up to 8 pages that mention the entity after its page was last written; trimmed first under the token budget. Set with `memrain config set`; not compose-allowlisted. | free |
 | `MEMRAIN_SYNTHESIS_ONCE_PER_DAY` | on | Runs each synthesis phase at most once per UTC day. `0` turns it off. Set with `memrain config set`; not compose-allowlisted. | free |
 | `MEMRAIN_WORKER_DRAIN_MS` | `8000` (8s) | On shutdown, how long the jobs worker lets a running job finish. A job still running after it is aborted and handed back to `pending` (`last_error = 'worker_shutdown'`) without spending its retry or stall budget, and the worker lock is released at once. `0` hands back immediately. Keep it under the compose `stop_grace_period` (30s). | free |

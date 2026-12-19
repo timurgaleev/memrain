@@ -53,6 +53,8 @@ export interface PurgeDeletedPagesResult {
   synthesis_evidence_rows: number;
   /** Rows the write gate holds for the owner on the purged pages, removed with them. */
   held_rows: number;
+  /** Merge records that folded or kept a purged page (each holds copies of its rows), removed with them. */
+  merge_record_rows: number;
   /** Live facts written on or about the purged pages, retired with cause 'purge' (on a dry run: that would be). */
   facts_retired: number;
   /** What synthesis derived from the purged pages, removed with them (on a dry run: that would be). */
@@ -108,8 +110,9 @@ function synthesisScope(pages: ReadonlyArray<PurgedPage>, factIds: readonly stri
 }
 
 /**
- * Record the hashes of what the pages held, now and in every kept version,
- * skipping the empty body every soft-delete marker carries.
+ * Record the hashes of what the pages held, now, in every kept version and
+ * in every version the owner pruned (migration 238), skipping the empty body
+ * every soft-delete marker carries.
  */
 async function tombstonePages(tx: Engine, pages: ReadonlyArray<PurgedPage>, purgeId: string): Promise<number> {
   if (pages.length === 0) return 0;
@@ -121,6 +124,8 @@ async function tombstonePages(tx: Engine, pages: ReadonlyArray<PurgedPage>, purg
      SELECT g.source_id, p.content_hash AS h, g.slug FROM gone g JOIN pages p ON p.slug = g.slug
      UNION
      SELECT g.source_id, v.hash_new, g.slug FROM gone g JOIN page_versions v ON v.slug = g.slug WHERE v.body_snapshot <> ''
+     UNION
+     SELECT g.source_id, h.content_hash, g.slug FROM gone g JOIN page_version_pruned_hashes h ON h.slug = g.slug
      ORDER BY 1, 2, 3`,
     [pages.map((p) => p.slug), pages.map((p) => p.source_id)],
   )).rows.filter((row) => row.h !== null && row.h !== hashBody(""));
@@ -156,7 +161,7 @@ export function purgePlanHash(entries: ReadonlyArray<{ slug: string; deleted_at:
 const FOREIGN_KEY_VIOLATION = "23503";
 
 type Leftovers = Pick<PurgeDeletedPagesResult,
-  "raw_data_rows" | "tags_rows" | "slug_aliases_rows" | "volunteer_event_rows" | "hot_memory_rows" | "synthesis_evidence_rows" | "held_rows">;
+  "raw_data_rows" | "tags_rows" | "slug_aliases_rows" | "volunteer_event_rows" | "hot_memory_rows" | "synthesis_evidence_rows" | "held_rows" | "merge_record_rows">;
 
 /** Tables that name a page by slug with no foreign key to pages: [result key, table, slug column]. */
 export const LEFTOVER_TABLES: ReadonlyArray<[keyof Leftovers, string, string]> = [
@@ -169,10 +174,13 @@ export const LEFTOVER_TABLES: ReadonlyArray<[keyof Leftovers, string, string]> =
   ["synthesis_evidence_rows", "synthesis_evidence", "synthesis_slug"],
   // A fact, take or timeline entry the write gate holds on the page.
   ["held_rows", "write_gate_row_holds", "slug"],
+  // A merge record of a purged page: its folded or kept page, with copies of that page's facts and timeline rows.
+  ["merge_record_rows", "entity_merges", "from_slug"],
+  ["merge_record_rows", "entity_merges", "to_slug"],
 ];
 
 const NO_LEFTOVERS: Leftovers = {
-  raw_data_rows: 0, tags_rows: 0, slug_aliases_rows: 0, volunteer_event_rows: 0, hot_memory_rows: 0, synthesis_evidence_rows: 0, held_rows: 0,
+  raw_data_rows: 0, tags_rows: 0, slug_aliases_rows: 0, volunteer_event_rows: 0, hot_memory_rows: 0, synthesis_evidence_rows: 0, held_rows: 0, merge_record_rows: 0,
 };
 
 /**
@@ -222,11 +230,19 @@ export async function leftovers(engine: Engine, slugs: string[], remove: boolean
   const out: Leftovers = { ...NO_LEFTOVERS };
   if (slugs.length === 0) return out;
   if (remove) await repointReplacedObservations(engine, slugs);
+  // A table listed under several columns (a merge record names two pages) is one query, so a row is counted once.
+  const byTable = new Map<string, { key: keyof Leftovers; columns: string[] }>();
   for (const [key, table, column] of LEFTOVER_TABLES) {
+    const entry = byTable.get(table) ?? { key, columns: [] };
+    entry.columns.push(column);
+    byTable.set(table, entry);
+  }
+  for (const [table, { key, columns }] of byTable) {
+    const where = columns.map((c) => `${c} = ANY($1::text[])`).join(" OR ");
     const r = await engine.query<{ n: number }>(
       remove
-        ? `WITH d AS (DELETE FROM ${table} WHERE ${column} = ANY($1::text[]) RETURNING 1) SELECT count(*)::int AS n FROM d`
-        : `SELECT count(*)::int AS n FROM ${table} WHERE ${column} = ANY($1::text[])`,
+        ? `WITH d AS (DELETE FROM ${table} WHERE ${where} RETURNING 1) SELECT count(*)::int AS n FROM d`
+        : `SELECT count(*)::int AS n FROM ${table} WHERE ${where}`,
       [slugs],
     );
     out[key] = r.rows[0]?.n ?? 0;
@@ -437,7 +453,7 @@ export async function purgeDeletedPages(
       });
       if (gone) {
         slugs.push(slug);
-        for (const [key] of LEFTOVER_TABLES) removed[key] += gone[key];
+        for (const key of Object.keys(NO_LEFTOVERS) as Array<keyof Leftovers>) removed[key] += gone[key];
         factsRetired += gone.facts_retired;
         tombstoned += gone.tombstoned;
         secretOriginals += gone.secret_originals;

@@ -41,7 +41,8 @@ const MIN_PHRASE_LEN = 4;
 /** Maximum phrase length — an unbounded TEXT title would bloat the scan regex. */
 const MAX_PHRASE_LEN = 200;
 /** Upper bound on gazetteer entries (defence vs an unbounded scan regex). */
-const MAX_ENTRIES = 5000;
+export const MAX_GAZETTEER_ENTRIES = 5000;
+const MAX_ENTRIES = MAX_GAZETTEER_ENTRIES;
 /** Upper bound on the body scanned (chars) — matches the indexer's file cap intent. */
 const MAX_BODY_LEN = 1_000_000;
 /**
@@ -106,7 +107,27 @@ export async function buildGazetteer(
   storage: Storage,
   sourceSlug: string,
   sourceIds?: string[],
+  cap: number = MAX_ENTRIES,
 ): Promise<GazetteerEntry[]> {
+  return gazetteerFromClaims((await loadGazetteerClaims(storage, sourceSlug, sourceIds, cap)).claims, undefined, cap);
+}
+
+/** Each usable phrase with every page that claims it, in the order first claimed. */
+export type GazetteerClaims = ReadonlyMap<string, ReadonlySet<string>>;
+
+/**
+ * The phrase claims {@link buildGazetteer} reads (the page `sourceSlug`
+ * excluded; "" excludes none), before ambiguous phrases are dropped, so a
+ * batch can derive any one page's gazetteer without reading again. `capped`:
+ * a title or alias read hit `cap` rows, so leaving a page out in memory may
+ * not give what a read without it would (the next row stays unread).
+ */
+export async function loadGazetteerClaims(
+  storage: Storage,
+  sourceSlug: string,
+  sourceIds?: string[],
+  cap: number = MAX_ENTRIES,
+): Promise<{ claims: GazetteerClaims; capped: boolean }> {
   const typeList = GAZETTEER_TYPES.map((t) => `'${t}'`).join(", ");
   // Tenant scope (mig047): when a write source is present, the entry table is
   // built ONLY from that source's entity pages, so a per-tenant auto-link never
@@ -116,12 +137,12 @@ export async function buildGazetteer(
   const pageParams: unknown[] = [sourceSlug];
   const pageScope = andSourceScope("source_id", sourceIds, pageParams);
   // LIMIT bounds the load on a large vault, preferring longer (more specific)
-  // titles/aliases.
+  // titles/aliases; the slug breaks a tie, so every read at the cap agrees.
   const r = await storage.engine().query<{ slug: string; title: string | null }>(
     `SELECT slug, title FROM pages
       WHERE deleted_at IS NULL AND slug <> $1 AND type IN (${typeList})${pageScope}
-      ORDER BY length(title) DESC NULLS LAST
-      LIMIT ${MAX_ENTRIES}`,
+      ORDER BY length(title) DESC NULLS LAST, slug COLLATE "C"
+      LIMIT ${Math.floor(cap)}`,
     pageParams,
   );
   const aliasParams: unknown[] = [sourceSlug];
@@ -131,32 +152,34 @@ export async function buildGazetteer(
        FROM page_aliases pa
        JOIN pages p ON p.slug = pa.slug AND p.deleted_at IS NULL
       WHERE p.slug <> $1 AND p.type IN (${typeList})${aliasScope}
-      ORDER BY length(pa.alias_norm) DESC
-      LIMIT ${MAX_ENTRIES}`,
+      ORDER BY length(pa.alias_norm) DESC, pa.alias_norm COLLATE "C", pa.slug COLLATE "C"
+      LIMIT ${Math.floor(cap)}`,
     aliasParams,
   );
 
-  // A phrase claimed by two DIFFERENT pages is ambiguous → drop it entirely
-  // (same safe posture as the canonicalizer). `null` marks an ambiguous key.
-  const byPhrase = new Map<string, string | null>();
+  const claims = new Map<string, Set<string>>();
   const add = (raw: string | null, slug: string) => {
     const phrase = normalizeAlias(raw);
     if (!isUsablePhrase(phrase)) return;
-    const prior = byPhrase.get(phrase);
-    if (prior === undefined) {
-      byPhrase.set(phrase, slug);
-    } else if (prior !== null && prior !== slug) {
-      byPhrase.set(phrase, null); // collision → ambiguous
-    }
+    claims.set(phrase, (claims.get(phrase) ?? new Set<string>()).add(slug));
   };
   for (const row of r.rows) add(row.title, row.slug);
   for (const row of aliasRows.rows) add(row.alias_norm, row.slug);
+  return { claims, capped: r.rows.length >= cap || aliasRows.rows.length >= cap };
+}
 
+/**
+ * The gazetteer of these claims, the page `exclude` left out: a phrase two
+ * different pages claim is ambiguous and dropped (same safe posture as the
+ * canonicalizer). Sorted longest-phrase-first, capped at MAX_ENTRIES.
+ */
+export function gazetteerFromClaims(claims: GazetteerClaims, exclude?: string, cap: number = MAX_ENTRIES): GazetteerEntry[] {
   const entries: GazetteerEntry[] = [];
-  for (const [phrase, slug] of byPhrase) {
-    if (slug === null) continue; // ambiguous
-    entries.push({ phrase, slug });
-    if (entries.length >= MAX_ENTRIES) break;
+  for (const [phrase, slugs] of claims) {
+    const others = [...slugs].filter((s) => s !== exclude);
+    if (others.length !== 1) continue; // ambiguous, or only the excluded page's
+    entries.push({ phrase, slug: others[0]! });
+    if (entries.length >= cap) break;
   }
   // Longest first → maximal munch (a regex alternation tries branches left to right).
   entries.sort(
@@ -212,7 +235,31 @@ export function scanMentions(
   body: string,
   entries: GazetteerEntry[],
 ): string[] {
-  if (typeof body !== "string" || body.length === 0 || entries.length === 0) {
+  if (entries.length === 0) return [];
+  return scanCompiled(body, compileGazetteer(entries));
+}
+
+/** A gazetteer turned into its scan: one regex and the phrase lookup, built once and reused across pages. */
+export interface CompiledGazetteer {
+  re: RegExp;
+  phraseToSlug: ReadonlyMap<string, string>;
+}
+
+export function compileGazetteer(entries: GazetteerEntry[]): CompiledGazetteer {
+  // One alternation, longest-first (entries pre-sorted) so the engine prefers
+  // the longest phrase at each start offset. Unicode-aware boundaries via
+  // lookaround on letters/numbers/underscore — `\b` is ASCII-only and would
+  // mis-anchor an accented name (José, Müller); the `u` flag + `\p{L}` fix that.
+  const alternation = entries.map((e) => phraseToPattern(e.phrase)).join("|");
+  return {
+    re: new RegExp(`(?<![\\p{L}\\p{N}_])(?:${alternation})(?![\\p{L}\\p{N}_])`, "giu"),
+    phraseToSlug: new Map(entries.map((e) => [e.phrase, e.slug])),
+  };
+}
+
+/** {@link scanMentions} over a compiled gazetteer. */
+export function scanCompiled(body: string, g: CompiledGazetteer): string[] {
+  if (typeof body !== "string" || body.length === 0 || g.phraseToSlug.size === 0) {
     return [];
   }
   // NFKC so the body matches the NFKC-normalized phrases; blank code spans
@@ -220,27 +267,16 @@ export function scanMentions(
   // — both replacements are offset-preserving so the positional scan stays valid.
   const text = stripCodeBlocks(body.slice(0, MAX_BODY_LEN).normalize("NFKC"));
   const masked = text.replace(WIKILINK_SPAN_RE, (m) => " ".repeat(m.length));
-  // One alternation, longest-first (entries pre-sorted) so the engine prefers
-  // the longest phrase at each start offset. Unicode-aware boundaries via
-  // lookaround on letters/numbers/underscore — `\b` is ASCII-only and would
-  // mis-anchor an accented name (José, Müller); the `u` flag + `\p{L}` fix that.
-  const alternation = entries.map((e) => phraseToPattern(e.phrase)).join("|");
-  const re = new RegExp(
-    `(?<![\\p{L}\\p{N}_])(?:${alternation})(?![\\p{L}\\p{N}_])`,
-    "giu",
-  );
-  const phraseToSlug = new Map(entries.map((e) => [e.phrase, e.slug]));
-
   const seen = new Set<string>();
   const out: string[] = [];
-  for (const match of masked.matchAll(re)) {
+  for (const match of masked.matchAll(g.re)) {
     const surface = match[0]!;
     // Proper-noun heuristic: a real entity mention in prose is capitalized
     // (`Alice`, `Acme`). A match whose first letter is LOWERCASE is almost
     // always the common-word sense (`mark the date`, `apple pie`) — skip it.
     if (/^\p{Ll}/u.test(surface)) continue;
     // normalizeAlias collapses the matched whitespace back to the phrase key.
-    const slug = phraseToSlug.get(normalizeAlias(surface));
+    const slug = g.phraseToSlug.get(normalizeAlias(surface));
     if (!slug || seen.has(slug)) continue;
     seen.add(slug);
     out.push(slug);

@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { LmeQuestion } from "../src/eval/longmemeval/dataset.ts";
 import {
+  axisStats,
   estimateLongMemEval,
   LME_RETRIEVAL_LABEL,
   runLongMemEval,
@@ -103,24 +104,31 @@ describe("runLongMemEval --retrieval-only", () => {
     expect(lines.filter((l) => l.t === "reserve").length).toBe(calls.embeds);
   });
 
-  it("records the ranking flags it ran under and which questions it covered", async () => {
-    // eval promote pairs two summaries by these: a baseline passed twice, or
-    // runs over different questions, must not count as measuring a flag.
-    const prev = process.env.MEMRAIN_RANK_EXACT_LOOKUP;
-    process.env.MEMRAIN_RANK_EXACT_LOOKUP = "1";
-    try {
-      const r = await runLongMemEval({ questions: QUESTIONS, dataset: DATASET, outDir: out, maxUsd: 1, bedrock: stub(calls), retrievalOnly: true });
-      expect(r.summary.ranking_flags).toEqual(["EXACT_LOOKUP"]);
-      const other = await runLongMemEval({ questions: QUESTIONS.slice(0, 1), dataset: DATASET, outDir: join(out, "one"), maxUsd: 1, bedrock: stub(calls), retrievalOnly: true });
-      expect(typeof r.summary.question_ids_sha256).toBe("string");
-      expect(other.summary.question_ids_sha256).not.toBe(r.summary.question_ids_sha256);
-      // Resuming the directory with different flags would mix two configurations.
-      delete process.env.MEMRAIN_RANK_EXACT_LOOKUP;
-      await expect(runLongMemEval({ questions: QUESTIONS, dataset: DATASET, outDir: out, maxUsd: 1, bedrock: stub(calls), retrievalOnly: true })).rejects.toThrow(/different/);
-    } finally {
-      if (prev === undefined) delete process.env.MEMRAIN_RANK_EXACT_LOOKUP;
-      else process.env.MEMRAIN_RANK_EXACT_LOOKUP = prev;
+  it("records which questions it covered", async () => {
+    const r = await runLongMemEval({ questions: QUESTIONS, dataset: DATASET, outDir: out, maxUsd: 1, bedrock: stub(calls), retrievalOnly: true });
+    const other = await runLongMemEval({ questions: QUESTIONS.slice(0, 1), dataset: DATASET, outDir: join(out, "one"), maxUsd: 1, bedrock: stub(calls), retrievalOnly: true });
+    expect(typeof r.summary.question_ids_sha256).toBe("string");
+    expect(other.summary.question_ids_sha256).not.toBe(r.summary.question_ids_sha256);
+  });
+
+  it("reports search latency and retrieved context size per question and as p50/p95/mean", async () => {
+    // Value: protects=a recall gain that costs latency or a bigger context is visible next to it; fails_when=the
+    // summary drops the latency or context axes, or the rows stop recording them
+    const r = await runLongMemEval({ questions: QUESTIONS, dataset: DATASET, outDir: out, maxUsd: 1, bedrock: stub(calls), retrievalOnly: true });
+    for (const axis of [r.summary.search_latency_ms!, r.summary.retrieved_context_chars!, r.summary.retrieved_context_tokens!]) {
+      expect(axis.n).toBe(QUESTIONS.length);
+      expect(axis.p50).toBeGreaterThan(0);
+      expect(axis.p95!).toBeGreaterThanOrEqual(axis.p50!);
     }
+    expect(r.summary.retrieved_context_tokens!.mean!).toBeLessThan(r.summary.retrieved_context_chars!.mean!);
+    const rows = readFileSync(join(out, "ledger.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>)
+      .filter((l) => l.t === "result");
+    expect(rows.every((row) => typeof row.search_latency_ms === "number" && typeof row.retrieved_context_chars === "number")).toBe(true);
+  });
+
+  it("axisStats picks nearest-rank percentiles", () => {
+    expect(axisStats([5, 1, 3, 2, 4])).toEqual({ n: 5, p50: 3, p95: 5, mean: 3 });
+    expect(axisStats([])).toEqual({ n: 0, p50: null, p95: null, mean: null });
   });
 
   it("prices only the embeddings in a dry run", () => {

@@ -1,5 +1,5 @@
 import { expect, it } from "bun:test";
-import { pageBodyWindow } from "../src/core/page-window.ts";
+import { findSections, pageBodyWindow } from "../src/core/page-window.ts";
 
 it("leaves a complete small page alone unless a window is requested", () => {
   expect(pageBodyWindow("small page")).toBeNull();
@@ -40,4 +40,34 @@ it("bounds the heading list and each heading even on adversarial input", () => {
   expect(window.headings).toHaveLength(200);
   expect(window.headings_truncated).toBe(true);
   expect(window.headings.every(h => h.text.length <= 200)).toBe(true);
+});
+
+it("finds sections by setext and closed ATX headings, not inside HTML comments or frontmatter", () => {
+  const body = [
+    "---", "# not a heading: frontmatter", "---",
+    "<!--", "## Goals", "-->",
+    "## Goals ##",
+    "atx body",
+    "",
+    "Goals",
+    "=====",
+    "setext body",
+    "",
+    "Notes",
+    "-----",
+    "notes body",
+    "",
+  ].join("\n");
+  const goals = findSections(body, "goals");
+  expect(goals.map((s) => [s.heading, s.level, body.slice(s.start, s.end)])).toEqual([
+    ["Goals", 2, "## Goals ##\natx body\n\n"],
+    ["Goals", 1, "Goals\n=====\nsetext body\n\nNotes\n-----\nnotes body\n"],
+  ]);
+  expect(findSections(body, "not a heading: frontmatter")).toEqual([]);
+  expect(findSections(body, "Notes").map((s) => s.level)).toEqual([2]);
+  // A rule after a blank line or a list item is not an underline.
+  expect(findSections("text\n\n---\n- item\n---\n", "text")).toEqual([]);
+  expect(findSections("# C# tips #\nx\n", "C# tips").length).toBe(1);
+  // A thematic break is not paragraph text a setext underline could turn into a heading.
+  for (const rule of ["***", "___", "* * *", "_ _ _"]) expect(findSections(`${rule}\n---\n# Real\n`, rule)).toEqual([]);
 });

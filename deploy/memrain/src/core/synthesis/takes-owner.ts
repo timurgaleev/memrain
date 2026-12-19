@@ -41,7 +41,7 @@ export function takeOwnerSourceSql(alias: string, excludeDiary = false): string 
            AND (take_mirrored_page.deleted_at IS NOT NULL
              ${excludeDiary ? "OR take_mirrored_page.slug LIKE 'life/diary/%' OR lower(btrim(take_mirrored_page.type)) IN ('diary','journal')" : ""})
       )
-      ${excludeDiary ? `AND take_doc.source_path NOT LIKE '%/life/diary/%'
+      ${excludeDiary ? `AND take_doc.source_path NOT LIKE '%/life/diary/%' AND take_doc.source_path NOT LIKE 'life/diary/%'
         AND lower(btrim(COALESCE(take_doc.frontmatter->>'type',''))) NOT IN ('diary','journal')` : ""}
   ) END)`;
 }

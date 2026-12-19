@@ -1,14 +1,13 @@
-# Search bench, lme-r and promoting a ranking flag
+# Search bench, lme-r and measuring a ranking change
 
 A ranking change becomes a default only after it is measured. This page covers
-the four instruments for that and how to run each one on the live host:
+the instruments for that and how to run each one on the live host:
 
 - the **search bench**: a synthetic corpus that ships with Memrain, scored on
   its own throwaway brain at no model spend;
 - **lme-r**: LongMemEval in retrieval-only mode, which pays only for embeddings;
-- **`eval promote`**: one verdict per ranking flag;
-- the **live eval set**, labelled on the admin Labelling page, and **shadow
-  ranking**, which measures a flag on real searches without changing results.
+- the **live eval set**, labelled on the admin Labelling page;
+- the paid **takes quality** eval.
 
 On the host every command runs inside the container. The CLI there is
 `bun run src/cli.ts`, not `memrain`:
@@ -24,15 +23,31 @@ survives a rebuild. Write anything you want to keep there. `/tmp` and
 ## The search bench
 
 ```bash
-bun run src/cli.ts eval bench [--k12] [--json] [--write-snapshot]
+bun run src/cli.ts eval bench [--k12] [--json] [--write-snapshot] [--sealed]
 ```
 
 The corpus is in `src/eval/bench/`. It holds 57 fictional pages (people,
 projects, meetings, code notes, decisions, transcripts and five German pages)
 and 20 mail-noise pages: newsletters, automatic replies, receipts and
 invitations that repeat the same names and terms, indexed under a `mailbox`
-source. `qrels.json` has 60 tagged queries (`kind:*`, `intent:*`, `noise:mail`,
+source. `qrels.json` has 67 tagged queries (`kind:*`, `intent:*`, `noise:mail`,
 plus a language), six questions the corpus cannot answer, and three decoys.
+The `kind:*` tag is the query's family: title in the query, alias, entity
+state, rare term, paraphrase, multi-session, generic-to-named (a generic label
+for a named thing), short-vs-rich (a two-word and a full-sentence form of one
+question) and abstention.
+
+Every query belongs to a split: `dev` or `sealed`, the holdout. A query that
+names no `split` is drawn by a hash of its id (seed 42, 30% sealed, the rule
+`eval qrels build` uses), so a query never moves between the two as the file
+grows. A run scores the dev queries only: the overall, per-tag and per-query
+figures, `--json` and the snapshot never hold a sealed query, and
+`by_split.dev` gives the dev figures by family. `--sealed` also scores the
+holdout and adds `by_split.sealed`, aggregate figures only. Run it for a
+release decision, never while tuning, and never change ranking code in
+reaction to it: a holdout that steered a change no longer measures it.
+`eval gate --bench --split dev` gates on the dev queries alone; the gate's
+output also carries `by_split` and `by_family` means.
 
 The command builds a temporary PGLite brain, embeds every page and query with
 the deterministic embedder, runs each query through the real hybrid search
@@ -97,6 +112,25 @@ evidence sessions came back:
 Questions without evidence sessions (the abstention ones) are left out of the
 averages; `recall_scored` says how many counted.
 
+Next to the scores the summary reports, as `n`, `p50`, `p95` and `mean`:
+`search_latency_ms` (the search call per question, query embedding included;
+a cache hit makes that a local read), `retrieved_context_chars` and
+`retrieved_context_tokens` (the chunk text handed back, tokens estimated as
+characters / 4). A judged run reports them too.
+
+To run the same harness on LoCoMo, convert its conversations first:
+
+```bash
+bun run src/cli.ts eval locomo --in locomo10.json --out /home/bun/.memrain/locomo-dev.json \
+  --conversations conv-44,conv-47,conv-48
+bun run src/cli.ts eval longmemeval --retrieval-only --dataset /home/bun/.memrain/locomo-dev.json \
+  --max-usd 1 --dir /home/bun/.memrain/longmemeval --out /home/bun/.memrain/lme-runs/locomo
+```
+
+One question per QA, except the adversarial category; the gold sessions are the
+ones holding the QA's evidence turns. Seven conversations (conv-26, 30, 41, 42,
+43, 49, 50) are the holdout and convert only with `--custodian`.
+
 Only embeddings are paid, and they go through the same ledger as the judged
 run: each call is reserved at its worst case before it is sent and settled
 after. `--max-usd` is required. `--answer-model` and `--judge-model` are
@@ -110,45 +144,19 @@ judged run cannot resume in a retrieval-only directory, and the reverse is
 refused too. All other options, exit codes, resume and `--settle` behave as in
 the judged run.
 
-## eval promote
+## Ranking changes
 
-```bash
-bun run src/cli.ts eval promote EXACT_LOOKUP
-bun run src/cli.ts eval promote EXACT_LOOKUP --live \
-  --lme-r-base /home/bun/.memrain/lme-runs/base/summary.json \
-  --lme-r /home/bun/.memrain/lme-runs/exact-lookup/summary.json
-```
-
-`<FLAG>` is one of the ranking flags (`METADATA_GATE`, `ENTITY_TRUTH_SOFT`,
-`PAGE_FUSION`, `KEYWORD_CONFIDENCE`, `EXACT_LOOKUP`), with
-or without the `MEMRAIN_RANK_` prefix. The command scores the bench three
-times on one brain: the baseline twice and `MEMRAIN_RANK_<FLAG>=1` once. The
-noise floor of each metric is the larger of 0.01 and twice the gap between the
-two baseline runs. It then compares the flag with the baseline query by query:
-
-| Verdict | When |
-|---|---|
-| `FAIL` | a metric drops by more than its noise overall; a tag with 10 or more queries drops by more than 0.05; a decoy passes; a query loses the expected top-1 it held; a query throws; the bench spends anything; or lme-r recall@5 falls by more than 0.01 |
-| `PASS` | nothing failed, nDCG@10 or MRR improved by at least the noise with a Holm-adjusted paired p-value below 0.05, and the lme-r figures were supplied |
-| `INCOMPLETE` | it would pass, but the lme-r figures are missing |
-| `NEUTRAL` | nothing failed and nothing improved beyond the noise; the flag stays opt-in |
-| `REFUSED` | the inputs cannot support a verdict, such as LongMemEval summaries that are not retrieval-only, cover different questions, or do not show the flag off in the base run and on in the other with no other ranking flag different |
-
-- `--lme-r-base` and `--lme-r` take the `summary.json` of two `eval longmemeval
-  --retrieval-only` runs over the same questions. For the second run, set the
-  flag for that command only:
-  `sudo docker exec -e MEMRAIN_RANK_EXACT_LOOKUP=1 deploy-memrain-1 bun run src/cli.ts eval longmemeval --retrieval-only ...`.
-  The cached vectors make that run free.
-- `--live` adds your labelled dev queries (see below), run three times against
-  the live brain. That costs one query embedding per query per run.
-
-The report is printed and written to `<config-dir>/promote/<FLAG>-<time>.json`
-(`/home/bun/.memrain/promote/` in the container), or to `--out DIR`. Exit 0
-`PASS`, 1 `FAIL`, 2 `REFUSED` or bad usage, 3 `NEUTRAL` or `INCOMPLETE`.
-
-The sealed split and, for a paid stage, the judged LongMemEval run remain
-separate steps. Run them once, under a pre-registration
-([PREREG-TEMPLATE.md](PREREG-TEMPLATE.md)).
+A ranking change becomes the default only after the bench, lme-r and, where the
+change is large, a sealed run under a pre-registration
+([PREREG-TEMPLATE.md](PREREG-TEMPLATE.md)) say it is not worse. The five
+ranking flags that used to ship off were measured that way on 2026-12-19 (lme-r
+over the first 100 questions and the bench, each flag on against the baseline):
+page-grain fusion, the keyword-arm confidence downweight and exact lookup are
+now the default ranking; the metadata-boost gate and the soft entity-truth
+boost changed no result on either eval and were removed, keeping the ranking
+they would have changed. The rank priors (an organization query prefers company
+pages over person pages, a quote request the document over the speaker's
+profile, a "when" question dated rows) were added the same way.
 
 ## The live eval set
 
@@ -178,8 +186,8 @@ queries then go to the sealed set, chosen by a hash of the query, so your own
 choices cannot tilt it. Dismiss captures that are not worth a label. The page
 shows how many dev and sealed labels exist against the target of 150.
 
-Labelled dev queries feed `eval promote --live`. Sealed ones are scored only by
-the sealed A/B run, once per pre-registration. That run reads a qrels file, so
+Labelled dev queries are what you tune and compare against. Sealed ones are
+scored only by the sealed A/B run, once per pre-registration. That run reads a qrels file, so
 export the labels first; the file keeps each label's split and every document
 you marked:
 
@@ -191,27 +199,22 @@ sudo docker exec deploy-memrain-1 bun run src/cli.ts eval qrels build \
 Then pass `--qrels /home/bun/.memrain/qrels.live.local.json --split sealed` to
 the sealed run described in [PREREG-TEMPLATE.md](PREREG-TEMPLATE.md).
 
-## Shadow ranking
+## Takes quality (paid)
 
 ```bash
-sudo docker exec deploy-memrain-1 bun run src/cli.ts config set MEMRAIN_RANK_SHADOW EXACT_LOOKUP
-sudo docker restart deploy-memrain-1
-# a few days later
-sudo docker exec deploy-memrain-1 bun run src/cli.ts search stats --days 7
+bun run src/cli.ts eval takes-quality --dry-run [--limit 20]
+bun run src/cli.ts eval takes-quality --out /home/bun/.memrain/takes-quality/run1 [--max-usd 0.05] [--limit 20]
 ```
 
-With `MEMRAIN_RANK_SHADOW=<FLAG>`, every search with telemetry on that runs its
-ranking also ranks its candidates a second time with that flag flipped, after
-its own result is ready. A result served from the query cache is not ranked
-again, so it is not counted: the rates cover distinct searches, not repeats of
-a cached one. It records only daily counts per flag in `search_telemetry_shadow`: how
-many searches were compared, how often the first page would have changed, and
-the mean overlap of the top five pages. The results people get do not change,
-and no query text is stored. `search stats` prints one line per shadowed flag.
+A Haiku judge scores a sample of your active takes, one call per take (about
+$0.001 each), on five dimensions from 1 to 10: accuracy, attribution, weight
+calibration, kind classification and signal density. The summary gives each
+dimension's mean and minimum and a verdict: `pass` when every mean is at least
+7, `inconclusive` under two scored takes. The judge sees only the take's row
+(claim, kind, holder, weight, domain), never its page, and never a take from a
+diary source or a source that opts out of model reads.
 
-Only flags read after fusion can be shadowed: `METADATA_GATE`,
-`ENTITY_TRUTH_SOFT` and `EXACT_LOOKUP`. Any other value is ignored. A search
-that could spend (the two-pass rerank or the graph rerank) is never shadowed.
-The setting is stored in the database and read at server start, which is why
-the restart is needed. Remove it with `config unset MEMRAIN_RANK_SHADOW` and
-another restart.
+Nothing runs it but this command. Each call is reserved at its worst case on
+`<out>/ledger.jsonl` before it is sent; a call that could pass `--max-usd`
+(default $0.05) is not sent. Running again with the same `--out` resumes and
+judges no take twice.

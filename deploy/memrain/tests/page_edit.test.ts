@@ -3,7 +3,7 @@
  * dispatchTool path over PGLite. Covers the match rules (once, in order, all
  * or nothing), the protected facts/takes fences, the version precondition,
  * the secret guard on new_text, tenant and slug-prefix scoping, the public
- * ingress, and the diff the response carries.
+ * ingress, the diff the response carries, and section edits by heading.
  */
 import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -134,6 +134,56 @@ describe("page_edit applies exact replacements", () => {
     expect(() => parsePageEdits([{ old_text: "", new_text: "b" }])).toThrow();
     expect(() => parsePageEdits([{ old_text: "a", new_text: "b", extra: 1 }])).toThrow();
     expect(() => parsePageEdits([{ old_text: "a" }])).toThrow();
+  });
+});
+
+describe("section edits by heading", () => {
+  const PAGE = "# Plan\n\n## Goals\n\nold goal\n\n### Detail\n\nnested\n\n```\n## Goals\n```\n\n## Notes\n\nkeep me\n";
+
+  it("replaces a section's body up to the next same-or-higher heading and nothing else", async () => {
+    await putPage(storage, { slug: "notes/plan", markdown_body: PAGE });
+    const r = payload(await edit({ slug: "notes/plan", expected_version: 1, edits: [{ heading: "goals", new_text: "\nnew goal\n\n" }] }));
+    expect(r).toMatchObject({ ok: true, version: 2, edits_applied: 1 });
+    expect((await getPage(storage, "notes/plan"))!.markdown_body).toBe("# Plan\n\n## Goals\n\nnew goal\n\n## Notes\n\nkeep me\n");
+  });
+
+  it("refuses with the actual count when the heading matches a different number of sections", async () => {
+    await putPage(storage, { slug: "notes/twice", markdown_body: "## Log\na\n## Log\nb\n" });
+    const twice = await edit({ slug: "notes/twice", expected_version: 1, edits: [{ heading: "Log", new_text: "x" }] });
+    expect(payload(twice)).toMatchObject({ error: "edit_ambiguous_match", edit_index: 0, match_count: 2 });
+    const none = await edit({ slug: "notes/twice", expected_version: 1, edits: [{ heading: "Missing", new_text: "x" }] });
+    expect(payload(none)).toMatchObject({ error: "edit_no_match", match_count: 0 });
+    expect(await version("notes/twice")).toBe(1);
+    const both = payload(await edit({ slug: "notes/twice", expected_version: 1, edits: [{ heading: "## Log", new_text: "x", expect_matches: 2 }] }));
+    expect(both.ok).toBe(true);
+    expect((await getPage(storage, "notes/twice"))!.markdown_body).toBe("## Log\n\nx\n\n## Log\n\nx\n");
+  });
+
+  it("will not replace a section that holds a facts fence", async () => {
+    await putPage(storage, { slug: "people/alice", markdown_body: `## Facts\n\n${FACTS}\n\n## Bio\nhi\n` });
+    const r = await edit({ slug: "people/alice", expected_version: 1, edits: [{ heading: "Facts", new_text: "gone" }] });
+    expect(payload(r).error).toBe("edit_protected_span");
+    const bio = payload(await edit({ slug: "people/alice", expected_version: 1, edits: [{ heading: "Bio", new_text: "hello" }] }));
+    expect(bio.ok).toBe(true);
+  });
+
+  it("validates the section edit shape", () => {
+    expect(parsePageEdits([{ heading: "Goals", new_text: "b" }])).toEqual([{ heading: "Goals", new_text: "b", expect_matches: 1 }]);
+    expect(() => parsePageEdits([{ heading: "", new_text: "b" }])).toThrow();
+    expect(() => parsePageEdits([{ heading: "a\nb", new_text: "b" }])).toThrow();
+    expect(() => parsePageEdits([{ heading: "a", new_text: "b", expect_matches: 0 }])).toThrow();
+    expect(() => parsePageEdits([{ heading: "a", old_text: "x", new_text: "b" }])).toThrow();
+    expect(() => parsePageEdits([{ old_text: "a", new_text: "b", expect_matches: 2 }])).toThrow();
+  });
+
+  it("page_get section reads the same span page_edit replaces", async () => {
+    await putPage(storage, { slug: "notes/plan", markdown_body: PAGE });
+    const r = payload(await dispatchTool(storage, { name: "page_get", arguments: { slug: "notes/plan", section: "Goals" } }));
+    expect(r.sections).toEqual([{ heading: "Goals", level: 2, text: "## Goals\n\nold goal\n\n### Detail\n\nnested\n\n```\n## Goals\n```\n\n" }]);
+    expect(r.page.markdown_body).toBeUndefined();
+    const miss = payload(await dispatchTool(storage, { name: "page_get", arguments: { slug: "notes/plan", section: "Nope" } }));
+    expect(miss.sections).toEqual([]);
+    expect(miss.headings).toEqual(["Plan", "Goals", "Detail", "Notes"]);
   });
 });
 

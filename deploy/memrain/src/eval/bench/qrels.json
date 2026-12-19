@@ -1,5 +1,5 @@
 {
-  "_doc": "Synthetic search bench. Paths are /bench/vault/<page>.md (vault source) and /bench/mail/<page>.md (mailbox source). Every query carries tags; decoy entries carry decoy_output, a wrong answer the scorer must reject.",
+  "_doc": "Synthetic search bench. Paths are /bench/vault/<page>.md (vault source) and /bench/mail/<page>.md (mailbox source). Every query carries tags; decoy entries carry decoy_output, a wrong answer the scorer must reject. The kind:* tag is the query family; a query without a split is drawn into dev or sealed (the holdout) by a hash of its id.",
   "_version": 1,
   "queries": [
     {
@@ -696,6 +696,90 @@
         "intent:topic"
       ],
       "lang": "de"
+    },
+    {
+      "id": "g-billing-platform",
+      "query": "the billing platform",
+      "expected_paths": [
+        "/bench/vault/projects/tidewater.md"
+      ],
+      "tags": [
+        "kind:generic-to-named",
+        "intent:topic"
+      ],
+      "lang": "en"
+    },
+    {
+      "id": "g-portal-search",
+      "query": "the customer portal search project",
+      "expected_paths": [
+        "/bench/vault/projects/kestrel.md"
+      ],
+      "tags": [
+        "kind:generic-to-named",
+        "intent:topic"
+      ],
+      "lang": "en"
+    },
+    {
+      "id": "g-analytics-migration",
+      "query": "the analytics migration",
+      "expected_paths": [
+        "/bench/vault/projects/quarry.md"
+      ],
+      "tags": [
+        "kind:generic-to-named",
+        "intent:topic"
+      ],
+      "lang": "en"
+    },
+    {
+      "id": "sv-kestrel-short",
+      "query": "Kestrel status",
+      "expected_paths": [
+        "/bench/vault/projects/kestrel.md"
+      ],
+      "tags": [
+        "kind:short-vs-rich",
+        "intent:entity"
+      ],
+      "lang": "en"
+    },
+    {
+      "id": "sv-kestrel-rich",
+      "query": "what is the current status of Kestrel, the hybrid search rewrite for the customer portal",
+      "expected_paths": [
+        "/bench/vault/projects/kestrel.md"
+      ],
+      "tags": [
+        "kind:short-vs-rich",
+        "intent:entity"
+      ],
+      "lang": "en"
+    },
+    {
+      "id": "sv-heron-short",
+      "query": "Heron pilot",
+      "expected_paths": [
+        "/bench/vault/projects/heron.md"
+      ],
+      "tags": [
+        "kind:short-vs-rich",
+        "intent:entity"
+      ],
+      "lang": "en"
+    },
+    {
+      "id": "sv-heron-rich",
+      "query": "how is the Heron appointment reminder pilot going with the three clinics",
+      "expected_paths": [
+        "/bench/vault/projects/heron.md"
+      ],
+      "tags": [
+        "kind:short-vs-rich",
+        "intent:entity"
+      ],
+      "lang": "en"
     },
     {
       "id": "abs-1",

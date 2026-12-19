@@ -1,4 +1,4 @@
-# Pre-registration: <flag or change>
+# Pre-registration: <change>
 
 Copy this file to `docs/eval/decisions/<id>.prereg.md` and fill it in
 **before** the sealed run, then leave it unchanged. The sealed run takes it as
@@ -11,7 +11,7 @@ under a new pre-registration is visible to anyone reading the history.
 
 ## Change under test
 
-- Flag / change: `MEMRAIN_RANK_<FLAG>=1` (B) against the current default (A)
+- Change: the setting or build under test (B) against the current default (A)
 - Code commit: `<git sha>`
 - Corpus: live brain, `<date>`
 
@@ -35,7 +35,7 @@ Promote to default on only if the sealed run shows all of:
 4. Errors: 0 on either side
 5. Every expected_top1 query answered at rank 1 by B
 
-Otherwise the flag stays off, and the decision file records the result as
+Otherwise the change stays out of the default, and the decision file records the result as
 inconclusive or rejected.
 
 ## Dev evidence
@@ -49,7 +49,7 @@ inconclusive or rejected.
 ```
 memrain eval --qrels <path> --split sealed --k 5 \
   --config-a '{"name":"off"}' \
-  --config-b '{"name":"<FLAG>","env":{"MEMRAIN_RANK_<FLAG>":"1"}}' \
+  --config-b '{"name":"<CHANGE>","env":{"<SETTING>":"<VALUE>"}}' \
   --prereg docs/eval/decisions/<id>.prereg.md --record
 ```
 

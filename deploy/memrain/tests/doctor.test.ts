@@ -174,6 +174,7 @@ describe("doctor", () => {
       "spend-wallet",
       "stale-locks",
       "stats",
+      "synthesis-breaker",
       "tenancy-isolation-config",
       "trust-tiers",
       "unread-sources",

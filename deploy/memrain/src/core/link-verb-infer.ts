@@ -103,7 +103,7 @@ export function inferLinkType(
   for (const [re, type, canEnd] of verbs) {
     const hit = verbFor(re, context, surface, canEnd);
     if (hit === "ended") ended = true;
-    if (hit === "yes") return targetTakesRole(type, targetSlug) ? type : "mentions";
+    if (hit === "yes") return targetTakesRole(type, targetSlug) && sourceTakesRole(pageType, type, targetSlug) ? type : "mentions";
   }
   // The prose said the role ended; the page-wide prior must not restore it.
   if (ended) return "mentions";
@@ -121,15 +121,36 @@ export function inferLinkType(
   return "mentions";
 }
 
+/** Where each role can point: an employer is a company or a fund; an investment, a company, a fund or a deal. */
+const ROLE_TARGET_PREFIXES: Partial<Record<InferredLinkType, readonly string[]>> = {
+  works_at: ["companies/", "funds/"],
+  invested_in: ["companies/", "funds/", "deals/"],
+};
+/** Source page types that are organizations: they employ, they are not employed. */
+const ORG_PAGE_TYPES: ReadonlySet<string> = new Set(["company", "organization", "fund", "deal"]);
+
 /**
- * Whether the target can hold the role: employment and investment point at a
- * company, so a namespaced target outside `companies/` (a person, a meeting,
- * a project) keeps the plain mention. A flat slug is unknown and allowed.
+ * Whether the target can hold the role: employment points at a company or a
+ * fund, investment at a company, a fund or a deal, so a namespaced target
+ * elsewhere (a person, a meeting, a project) keeps the plain mention. A flat
+ * slug is unknown and allowed.
  */
 export function targetTakesRole(type: InferredLinkType, targetSlug: string | undefined): boolean {
-  if (type !== "works_at" && type !== "invested_in") return true;
+  const prefixes = ROLE_TARGET_PREFIXES[type];
+  if (prefixes === undefined) return true;
   if (targetSlug === undefined || !targetSlug.includes("/")) return true;
-  return targetSlug.startsWith("companies/");
+  return prefixes.some((p) => targetSlug.startsWith(p));
+}
+
+/**
+ * Whether the source page can take the role: an organization page (company,
+ * fund, deal) does not work somewhere, and it does not found or advise a
+ * person; it may still invest in a company or a deal.
+ */
+export function sourceTakesRole(pageType: string, type: InferredLinkType, targetSlug: string | undefined): boolean {
+  if (!ORG_PAGE_TYPES.has(pageType.trim().toLowerCase())) return true;
+  if (type === "works_at") return false;
+  return !((type === "founded" || type === "advises") && targetSlug?.startsWith("people/") === true);
 }
 
 const CONTEXT_LINK_RE = /\[\[([^\]\n|#]{1,256})(?:#[^\]\n|]*)?(?:\|[^\]\n]{0,512})?\]\]/g;

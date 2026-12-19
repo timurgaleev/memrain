@@ -1,5 +1,5 @@
 /**
- * Shared corpus for the MEMRAIN_RANK_* flag tests. Each document exists to put
+ * Shared corpus for the ranking-stage tests. Each document exists to put
  * one ranking stage in play (a metadata boost on a vector-only query, a
  * compiled-truth mirror, an AND-miss the OR retry can recover, a tied keyword
  * arm, a page named only by its title). Every document carries a frontmatter
@@ -12,7 +12,6 @@ import { Storage } from "../src/core/storage.ts";
 import { writeDocumentTransaction } from "../src/core/indexer-tx.ts";
 import { hybridSearch, type SearchHit, type SearchOptions } from "../src/core/search/hybrid.ts";
 import type { SearchMeta } from "../src/core/search/search-meta.ts";
-import { RANKING_FLAG_ENV } from "../src/core/search/ranking-flags.ts";
 import { deterministicEmbed, deterministicEmbedQuery } from "./det-embed.ts";
 
 export const FIXED_NOW = new Date("2026-07-01T12:00:00Z");
@@ -104,21 +103,6 @@ export async function openRankFixture(
       rmSync(dir, { recursive: true, force: true });
     },
   };
-}
-
-export function clearRankFlags(): void {
-  for (const name of RANKING_FLAG_ENV) delete process.env[name];
-}
-
-export async function withRankFlag<T>(name: string, fn: () => Promise<T>): Promise<T> {
-  const prev = process.env[name];
-  process.env[name] = "1";
-  try {
-    return await fn();
-  } finally {
-    if (prev === undefined) delete process.env[name];
-    else process.env[name] = prev;
-  }
 }
 
 export async function failingEmbed(): Promise<number[]> {

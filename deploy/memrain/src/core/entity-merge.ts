@@ -17,7 +17,10 @@
  *      (migration 067, notes='merge') so a stale `[[stub]]` wikilink and a direct
  *      `page_get stub` still resolve to the canonical page;
  *   4. appends a merge marker to both version chains and bumps the canonical's
- *      generation so the cycle re-derives its salience/search projection.
+ *      generation so the cycle re-derives its salience/search projection;
+ *   5. writes a merge record (migration 236, entity-merge-record.ts) with every
+ *      row it changed, dropped or added, so `undoMergeRecord` can put the two
+ *      pages back exactly while nothing since has changed those rows.
  *
  * TENANCY: every substrate move is scoped to the STUB's owning `source_id`, so a
  * merge never drags a sibling tenant's rows that happen to share the slug text.
@@ -42,6 +45,7 @@ import { carryFactWithdrawals } from "./fact-withdrawals.ts";
 import { deadlockSafeTransaction } from "./retry.ts";
 import { BODY_TIMELINE_KEY_PREFIX } from "./timeline-body.ts";
 import { SINGLE_VALUE_LINK_TYPES, closeMergedSingleValues, lockSingleValueLink, openSingleValues } from "./links.ts";
+import { changeCounts, diffSnapshots, snapshotMerge, undoMerge, writeMergeRecord, type UndoOutcome } from "./entity-merge-record.ts";
 
 export interface MergeOptions {
   /** Caller identifier for the audit trail (marker version rows). */
@@ -51,6 +55,12 @@ export interface MergeOptions {
    * within this source — a page owned by another tenant reads as "not found".
    */
   source_id?: string;
+  /**
+   * Checked inside the merge transaction after both pages are locked and
+   * found live: a reason refuses the merge (merged:false) before anything is
+   * written.
+   */
+  recheck?: (tx: Engine) => Promise<string | null>;
 }
 
 export interface MergeResult {
@@ -61,6 +71,10 @@ export interface MergeResult {
   reason?: string;
   /** Per-table rows carried across (observability only). */
   moved?: Record<string, number>;
+  /** The merge record (`memrain dedupe undo <merge_id>`). */
+  merge_id?: number;
+  /** Rows the record holds, per table. */
+  recorded?: Record<string, number>;
 }
 
 /**
@@ -127,9 +141,14 @@ export async function mergePage(
         reason: "stub and canonical belong to different sources",
       };
     }
+    if (opts.recheck) {
+      const refused = await opts.recheck(tx);
+      if (refused !== null) return { from_slug: fromSlug, to_slug: toSlug, merged: false, reason: refused };
+    }
     // Taken before any row lock, in a fixed order, so a concurrent addLink on
     // the canonical waits here rather than deadlocking with the link re-point.
     for (const type of [...SINGLE_VALUE_LINK_TYPES].sort()) await lockSingleValueLink(tx, owner, toSlug, type);
+    const before = await snapshotMerge(tx, fromSlug, toSlug, owner, { lock: true });
 
     const moved: Record<string, number> = {};
     const move = async (
@@ -364,7 +383,31 @@ export async function mergePage(
     await bumpPageGeneration(tx, toSlug);
     await bumpPageGeneration(tx, fromSlug);
 
-    return { from_slug: fromSlug, to_slug: toSlug, merged: true, moved };
+    const changes = diffSnapshots(before, await snapshotMerge(tx, fromSlug, toSlug, owner, { since: before }), fromSlug, toSlug);
+    const mergeId = await writeMergeRecord(tx, { source_id: owner, from_slug: fromSlug, to_slug: toSlug, merged_by: writtenBy, changes });
+    return { from_slug: fromSlug, to_slug: toSlug, merged: true, moved, merge_id: mergeId, recorded: changeCounts(changes) };
+  });
+}
+
+/**
+ * Undo merge record `id` (entity-merge-record.ts): every row back as it was,
+ * the folded page live again, or a refusal that changes nothing. Takes the
+ * merge's locks in the merge's order.
+ */
+export async function undoMergeRecord(storage: Storage, id: number, opts: { undone_by?: string } = {}): Promise<UndoOutcome> {
+  const engine = storage.engine();
+  return undoMerge(engine, id, {
+    ...(opts.undone_by !== undefined ? { undone_by: opts.undone_by } : {}),
+    lock: async (tx, from, to, owner) => {
+      await lockPageSlugs(tx, from, to);
+      for (const type of [...SINGLE_VALUE_LINK_TYPES].sort()) await lockSingleValueLink(tx, owner, to, type);
+    },
+    marker: async (tx, slug, owner, marker) => {
+      // scope: operator-only the undo already checked both pages belong to the record's source
+      const r = await tx.query<{ content_hash: string }>(`SELECT content_hash FROM pages WHERE slug = $1`, [slug]);
+      await appendMarker(tx, slug, r.rows[0]?.content_hash ?? "", opts.undone_by ?? null, owner, marker);
+      await bumpPageGeneration(tx, slug);
+    },
   });
 }
 

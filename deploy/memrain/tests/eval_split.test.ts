@@ -132,7 +132,7 @@ describe("sealed runs", () => {
       qrelsPath,
       configPath: cfgPath,
       config: { name: "off" },
-      configB: { name: "on", env: { MEMRAIN_RANK_EXACT_LOOKUP: "1" } },
+      configB: { name: "on", env: { MEMRAIN_TITLE_BOOST: "1.5" } },
       split: "sealed",
       preregPath,
       record: true,

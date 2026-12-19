@@ -15,14 +15,25 @@
  *                                             are cached in the dataset directory so
  *                                             a repeat run costs nothing
  *
+ *   --dataset PATH                            read questions from a local file in the
+ *                                             LongMemEval format (e.g. a LoCoMo
+ *                                             conversion) instead of the pinned set
+ *
  * --limit N takes the first N questions in dataset file order, not a sample.
+ *
+ * `memrain eval locomo --in locomo10.json --out PATH --conversations a,b
+ * [--custodian]` converts LoCoMo conversations into that format (locomo.ts);
+ * the sealed conversations convert only with --custodian.
  *
  * Exit: 0 every selected question was scored; 1 refused, stopped (cap, price,
  * unsafe setting, bad dataset) or some questions were interrupted; 2 usage, a
  * mismatched ledger or a run directory in use; 75 a download or paid call
  * failed — try again later (the failed question is not repeated).
  */
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { basename } from "node:path";
+import { convertLocomo, type LocomoSample } from "../eval/longmemeval/locomo.ts";
 import {
   DatasetFetchError,
   LONGMEMEVAL_S_CLEANED,
@@ -56,6 +67,8 @@ export interface EvalLongMemEvalOptions {
   answerModel?: string;
   judgeModel?: string;
   retrievalOnly?: boolean;
+  /** A local dataset file in the LongMemEval format, read instead of the pinned set. */
+  datasetPath?: string;
   /** Seams for offline tests. */
   bedrock?: LmeBedrock;
   fetchFn?: typeof fetch;
@@ -103,7 +116,9 @@ export async function runEvalLongMemEval(opts: EvalLongMemEvalOptions): Promise<
   try {
     loaded = opts.loadQuestions
       ? await opts.loadQuestions()
-      : await loadPinned(opts.cacheDir ?? defaultCacheDir(), opts.fetchFn);
+      : opts.datasetPath
+        ? loadLocal(opts.datasetPath)
+        : await loadPinned(opts.cacheDir ?? defaultCacheDir(), opts.fetchFn);
   } catch (e) {
     console.error(`memrain eval longmemeval: ${e instanceof Error ? e.message : String(e)}`);
     return e instanceof DatasetFetchError ? EX_TEMPFAIL : 1;
@@ -139,6 +154,41 @@ export async function runEvalLongMemEval(opts: EvalLongMemEvalOptions): Promise<
   } catch (e) {
     console.error(`memrain eval longmemeval: ${e instanceof Error ? e.message : String(e)}`);
     return e instanceof ResumeMismatch || e instanceof RunLocked ? 2 : 1;
+  }
+}
+
+/** A local file: the summary names it by file name and pins its bytes by sha256. */
+function loadLocal(path: string): { questions: LmeQuestion[]; dataset: { url: string; sha256: string } } {
+  const bytes = readFileSync(path);
+  return {
+    questions: parseDataset(bytes.toString("utf8")),
+    dataset: { url: `file:${basename(path)}`, sha256: createHash("sha256").update(bytes).digest("hex") },
+  };
+}
+
+export interface EvalLocomoOptions {
+  in?: string;
+  out?: string;
+  conversations?: string;
+  custodian?: boolean;
+}
+
+/** `eval locomo`: write the LongMemEval-format file and print what was skipped. */
+export function runEvalLocomo(opts: EvalLocomoOptions): number {
+  if (!opts.in || !opts.out || !opts.conversations) {
+    console.error("memrain eval locomo: needs --in locomo10.json --out PATH --conversations conv-a,conv-b");
+    return 2;
+  }
+  try {
+    const samples = JSON.parse(readFileSync(opts.in, "utf8")) as LocomoSample[];
+    const ids = opts.conversations.split(",").map((s) => s.trim()).filter(Boolean);
+    const converted = convertLocomo(samples, ids, { custodian: opts.custodian === true });
+    writeFileSync(opts.out, `${JSON.stringify(converted.questions)}\n`, { mode: 0o600 });
+    console.log(JSON.stringify({ out: opts.out, questions: converted.questions.length, skipped: converted.skipped }, null, 2));
+    return 0;
+  } catch (e) {
+    console.error(`memrain eval locomo: ${e instanceof Error ? e.message : String(e)}`);
+    return 1;
   }
 }
 

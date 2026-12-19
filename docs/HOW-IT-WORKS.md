@@ -275,6 +275,18 @@ reasons — and neither is "chatting with the user":
   `--id-field` again: the group id covers the id fields read);
   `memrain dedupe reject <a> <b>` records the two as different, and the pair is
   not proposed again, even after a rename.
+  Every merge is recorded: `memrain dedupe merges` lists them and
+  `memrain dedupe undo <id>` puts both pages back exactly as they were, or
+  refuses and changes nothing when something the merge moved was changed
+  since (undo the newest merge of a page first). `memrain dedupe classes`
+  counts the groups per class with a seeded sample to check by hand.
+  `memrain dedupe auto` previews the person pairs it may merge by itself: two
+  pages of one source with the same full name (two or more words) that alone
+  carry an email or phone, with nothing that differs and neither page in
+  another group; `--apply --expect <hash>` merges exactly those. Two
+  namesakes who share a family address or phone pass this check, so review
+  every listed pair before you enable the `dedupe_auto` daemon, which does
+  the same daily and is off until enabled.
 - **Reflections, then patterns** — over your recent sessions the brain writes short
   **reflections** (what happened, what was decided), then makes a second pass that
   reads across many reflections and surfaces the **patterns** — themes that keep
@@ -394,7 +406,9 @@ attendee lines: the `attendees` / `participants` fields, an `Attendees:` or
 exact match links a person: an email one person page declares, or a full name
 that exactly one person page carries as its title or alias. A first name
 alone, a name two pages share, and a declined or optional attendee link
-nobody. Every write of such a page re-derives its links; for the pages already
+nobody. The speakers of a transcript count too: timestamped turns
+(`**Ana Lee** (00:12):`) anywhere, and `Ana Lee: words` turns on a call page or
+under a `## Transcript` heading when at least two people speak. Every write of such a page re-derives its links; for the pages already
 stored, `memrain attendance backfill` previews how many pages and links would
 change, and `--apply --expect <hash>` applies exactly that plan. No model is
 called.
@@ -568,6 +582,25 @@ A few that are easy to miss:
   with `written_at` and `current_version` identifying the snapshot. Page title
   and identity metadata remain current; current access and quarantine rules
   still apply. A missing snapshot returns `version_not_found`.
+  `known_as_of` (an ISO time) instead reads the latest version written by
+  then; a time before the first version returns `version_not_found`. Only the
+  owner reading without folder restrictions may use it.
+- `page_get` with `section` returns only the sections under that heading
+  (`sections`: heading, level and text, up to the next heading of the same or
+  a higher level). `page_edit` takes the same span as an edit
+  `{heading, new_text, expect_matches}`: it replaces the section's body and
+  refuses, naming the actual count, unless the heading matches exactly
+  `expect_matches` sections (default 1).
+- Saved versions are kept until the owner prunes them with
+  `memrain pages versions prune --keep N [--before DATE]` (preview, then
+  `--apply --expect <hash> --export <file>`). The export holds every deleted
+  version and is the undo: `memrain pages versions restore --from <file>`.
+  Restore skips versions whose page is gone, whose text a purge blocked, or
+  that hold a credential, and reports a version number taken by another row
+  as a conflict. Only an export this database's prune recorded restores. One
+  prune removes at most 50,000 versions and 256 MB; narrow a larger rule with
+  `--keep` or `--before`. `page_get {known_as_of}` refuses a time whose
+  version was pruned rather than answering with an older one.
 - `page_list` accepts a literal `slug_prefix` (`projects/x/` for that subtree).
   Follow `next_cursor` with the same filters, sort and source access until
   `complete:true`. The cursor preserves timestamp precision and breaks ties

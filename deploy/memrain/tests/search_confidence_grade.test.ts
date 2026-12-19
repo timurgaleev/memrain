@@ -3,7 +3,6 @@ import { gradeConfidence } from "../src/core/search/confidence-grade.ts";
 import { publicSearchMeta } from "../src/core/search/search-meta.ts";
 import {
   FIXED_NOW,
-  clearRankFlags,
   openRankFixture,
   runSearch,
   type RankFixture,
@@ -34,7 +33,6 @@ describe("gradeConfidence", () => {
 describe("confidence on the search meta", () => {
   let fx: RankFixture;
   beforeAll(async () => {
-    clearRankFlags();
     setSystemTime(FIXED_NOW);
     fx = await openRankFixture();
   });

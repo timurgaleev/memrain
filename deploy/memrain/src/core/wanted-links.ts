@@ -17,7 +17,7 @@ import { slugifyTarget, validateSlug, liveEndpointSql, escapeLike } from "./link
 import { lockPageSlugs } from "./pages.ts";
 import { normalizeAlias } from "./page-aliases.ts";
 import { andSourceScope } from "./source-scope.ts";
-import { andFolderPage, andFolderSlug, andFolderTest } from "./folder-access.ts";
+import { andFolderPage, andFolderSlug, andFolderTest, folderRestricted } from "./folder-access.ts";
 
 const MAX_SURFACE_LEN = 512;
 /** Below this a basename is too short to claim a dangling reference. */
@@ -70,6 +70,26 @@ export async function replaceWantedLinks(
      ON CONFLICT (source_id, from_slug, target_slug) DO NOTHING`,
     [scope ?? "default", fromSlug, targets, surfaces],
   );
+}
+
+/** At most this many link texts are named in a save response. */
+const BROKEN_LINK_NAMES = 5;
+
+export interface BrokenLinkAdvisory { count: number; names: string[] }
+
+/**
+ * The save response's broken-link advisory: the links in the page just saved
+ * that no page answers, by the text the writer typed. Null when every link
+ * resolves. Only the operator and the brain owner get it (`remote` false, and
+ * no folder rules): link resolution sees every page of the source, hidden ones
+ * too (owner-only lineage, quarantine, folder rules), so whether a name
+ * resolves (one match) or not (no match, or two) could tell any other caller
+ * that a hidden page exists.
+ */
+export function brokenLinkAdvisory(sync: { wanted: readonly string[] }, remote: boolean): BrokenLinkAdvisory | null {
+  if (remote || folderRestricted()) return null;
+  const names = [...new Set(sync.wanted)].sort();
+  return names.length ? { count: names.length, names: names.slice(0, BROKEN_LINK_NAMES).map((n) => n.slice(0, 200)) } : null;
 }
 
 interface WantedRow {

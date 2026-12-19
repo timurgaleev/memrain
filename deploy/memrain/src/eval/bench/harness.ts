@@ -12,6 +12,17 @@
  * (`decoy_output`) the scorer must reject; a scorer that passes any of them
  * would pass the same mistake from the search, so no other number counts.
  *
+ * The `kind:*` tag is the query's family (title in the query, alias, entity
+ * state, rare term, paraphrase, multi-session, generic-to-named, short vs
+ * rich, abstention). Every query also belongs to a split: dev, or sealed (the
+ * holdout). A query that names no split is drawn by a hash of its id, the
+ * same rule `eval qrels build` uses, so the split is stable as the file
+ * grows. A run scores the dev queries only: the overall, per-tag and per-query
+ * figures, the ranked pages and the snapshot never hold a sealed query. The
+ * sealed queries run only when asked (`sealed: true`, `eval bench --sealed`)
+ * and report aggregate figures alone, for a release decision
+ * (docs/eval/BENCH-AND-PROMOTE.md).
+ *
  * Zero model spend, measured. Chunks and queries are embedded with the
  * deterministic bag-of-words embedder, the intent comes from the zero-LLM
  * classifier, and every paid stage (rerank, graph rerank, expansion) is off.
@@ -39,7 +50,8 @@ import {
   recallAtK,
   reciprocalRank,
 } from "../../core/search/metrics.ts";
-import { loadQrels, type EvalOptions, type Qrel, type Qrels } from "../../commands/eval.ts";
+import { loadQrels, type EvalOptions, type Qrel, type QrelSplit, type Qrels } from "../../commands/eval.ts";
+import { isSealed } from "../../commands/eval-qrels.ts";
 import { deterministicEmbed, deterministicEmbedQuery } from "./deterministic-embed.ts";
 
 export const BENCH_DIR = dirname(fileURLToPath(import.meta.url));
@@ -75,6 +87,15 @@ export function benchSnapshotPath(): string {
 
 const TAG = /^[a-z0-9]+(?::[a-z0-9-]+)?$/;
 
+/** The holdout draw: the seed and fraction `eval qrels build` defaults to. */
+export const BENCH_SPLIT_SEED = 42;
+export const BENCH_SEALED_FRACTION = 0.3;
+
+/** A query's split: its own, else drawn by a hash of its id. */
+export function benchSplit(q: Pick<Qrel, "id" | "split">): QrelSplit {
+  return q.split ?? (isSealed(q.id, BENCH_SPLIT_SEED, BENCH_SEALED_FRACTION) ? "sealed" : "dev");
+}
+
 export function loadBenchQrels(path = benchQrelsPath()): BenchQrels {
   const qrels = loadQrels(path) as BenchQrels;
   for (const q of qrels.queries) {
@@ -87,6 +108,7 @@ export function loadBenchQrels(path = benchQrelsPath()): BenchQrels {
     if (q.decoy_output !== undefined && (!Array.isArray(q.decoy_output) || q.expected_paths.length === 0)) {
       throw new Error(`bench qrels: decoy ${q.id} needs expected_paths and a decoy_output list`);
     }
+    q.split = benchSplit(q);
   }
   return qrels;
 }
@@ -233,6 +255,14 @@ export function meanScores(scores: QueryScore[]): BenchMetrics {
   return { n, hit_at_5: avg((s) => s.hit5), mrr: avg((s) => s.rr), ndcg_at_10: avg((s) => s.ndcg10), recall_at_10: avg((s) => s.recall10) };
 }
 
+export interface SplitReport {
+  overall: BenchMetrics;
+  /** Sealed only: queries that threw (counted, never named). */
+  errors?: number;
+  /** By `kind:*` tag, the query family. */
+  by_family: Record<string, BenchMetrics>;
+}
+
 export interface BenchReport {
   ok: boolean;
   qrels_sha256: string;
@@ -242,6 +272,8 @@ export interface BenchReport {
   queries: number;
   overall: BenchMetrics;
   by_tag: Record<string, BenchMetrics>;
+  /** dev, and with `sealed: true` the holdout's aggregate figures alone. */
+  by_split: { dev: SplitReport; sealed?: SplitReport };
   abstention: { n: number; returned_any: number };
   decoys: DecoyReport;
   errors: { id: string; error: string }[];
@@ -251,6 +283,17 @@ export interface BenchReport {
   ranked: Record<string, string[]>;
   /** Per-query scores, for paired comparisons. */
   per_query: Record<string, QueryScore & { tags: string[] }>;
+}
+
+function splitReport(scored: readonly { q: BenchQrel; s: QueryScore }[]): SplitReport {
+  const families: Record<string, QueryScore[]> = {};
+  for (const { q, s } of scored) {
+    for (const tag of q.tags) if (tag.startsWith("kind:")) (families[tag] ??= []).push(s);
+  }
+  return {
+    overall: meanScores(scored.map((x) => x.s)),
+    by_family: Object.fromEntries(Object.entries(families).sort(([a], [b]) => a.localeCompare(b)).map(([t, s]) => [t, meanScores(s)])),
+  };
 }
 
 async function spendSnapshot(storage: Storage): Promise<{ calls: number; usd: number }> {
@@ -266,6 +309,8 @@ export interface RunBenchOptions {
   includeMail?: boolean;
   /** MEMRAIN_* variables set around every query, then restored. */
   env?: Record<string, string>;
+  /** Also score the sealed holdout, aggregate figures only. */
+  sealed?: boolean;
 }
 
 function applyEnv(overrides: Record<string, string>): () => void {
@@ -283,24 +328,38 @@ function applyEnv(overrides: Record<string, string>): () => void {
 }
 
 /** Score the bench on an already open brain. */
-export async function scoreBench(brain: BenchBrain, qrels: BenchQrels, opts: { env?: Record<string, string>; mailNoise?: boolean } = {}): Promise<BenchReport> {
+export async function scoreBench(
+  brain: BenchBrain,
+  qrels: BenchQrels,
+  opts: { env?: Record<string, string>; mailNoise?: boolean; sealed?: boolean } = {},
+): Promise<BenchReport> {
   const before = await spendSnapshot(brain.storage);
   const ranked: Record<string, string[]> = {};
   const perQuery: BenchReport["per_query"] = {};
   const errors: BenchReport["errors"] = [];
   const scored: { q: BenchQrel; s: QueryScore }[] = [];
+  const sealedScored: { q: BenchQrel; s: QueryScore }[] = [];
+  let sealedErrors = 0;
   let abstentions = 0;
   let returnedAny = 0;
   for (const q of scoredQrels(qrels).queries) {
+    const sealed = benchSplit(q) === "sealed";
+    if (sealed && !opts.sealed) continue;
     const restore = applyEnv(opts.env ?? {});
     let paths: string[];
     try {
       paths = await benchRankedPaths(brain.storage, q.query);
     } catch (e) {
-      errors.push({ id: q.id, error: e instanceof Error ? e.message : String(e) });
+      if (sealed) sealedErrors++;
+      else errors.push({ id: q.id, error: e instanceof Error ? e.message : String(e) });
       continue;
     } finally {
       restore();
+    }
+    // A sealed query leaves only its score in the holdout's aggregate.
+    if (sealed) {
+      if (q.expected_paths.length > 0) sealedScored.push({ q, s: scoreRanked(paths, q) });
+      continue;
     }
     ranked[q.id] = paths;
     if (q.expected_paths.length === 0) {
@@ -320,13 +379,14 @@ export async function scoreBench(brain: BenchBrain, qrels: BenchQrels, opts: { e
   }
   const decoys = decoyReport(qrels, 5);
   return {
-    ok: decoys.passed.length === 0 && spend.calls === 0 && errors.length === 0,
+    ok: decoys.passed.length === 0 && spend.calls === 0 && errors.length === 0 && sealedErrors === 0,
     qrels_sha256: qrels.sha256 ?? "",
     embed_model: BENCH_EMBED_MODEL,
     mail_noise: opts.mailNoise ?? true,
     queries: Object.keys(ranked).length + errors.length,
     overall: meanScores(scored.map((x) => x.s)),
     by_tag: Object.fromEntries(Object.entries(byTag).sort(([a], [b]) => a.localeCompare(b)).map(([t, s]) => [t, meanScores(s)])),
+    by_split: { dev: splitReport(scored), ...(opts.sealed ? { sealed: { ...splitReport(sealedScored), errors: sealedErrors } } : {}) },
     abstention: { n: abstentions, returned_any: returnedAny },
     decoys,
     errors,
@@ -394,7 +454,11 @@ export async function runBench(opts: RunBenchOptions = {}): Promise<BenchReport>
   const qrels = loadBenchQrels(opts.qrelsPath);
   const brain = await openBenchBrain({ ...(opts.includeMail !== undefined ? { includeMail: opts.includeMail } : {}) });
   try {
-    return await scoreBench(brain, qrels, { ...(opts.env ? { env: opts.env } : {}), mailNoise: opts.includeMail !== false });
+    return await scoreBench(brain, qrels, {
+      ...(opts.env ? { env: opts.env } : {}),
+      mailNoise: opts.includeMail !== false,
+      ...(opts.sealed ? { sealed: true } : {}),
+    });
   } finally {
     await brain.close();
   }

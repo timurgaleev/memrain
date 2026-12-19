@@ -101,8 +101,8 @@ export function LabellingPage() {
             Labelling{" "}
             <InfoTip label="Labelling">
               Open a captured query, mark every document that answers it, add tags such as intent:topic or kind:alias, and
-              save. Labels feed memrain eval promote --live. Leave the split on auto so three in ten go to the sealed set by
-              a hash of the query.
+              save. Labels feed memrain eval qrels build and the nightly search-quality probe. Leave the split on auto so
+              three in ten go to the sealed set by a hash of the query.
             </InfoTip>
           </h1>
           <PageIntro>Turn real searches into the test set that measures search quality.</PageIntro>

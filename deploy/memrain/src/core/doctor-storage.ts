@@ -46,6 +46,12 @@ export async function checkPageVersionStorage(engine: Engine): Promise<OpsCheckR
             sum(octet_length(body_snapshot) + octet_length(compiled_truth_snapshot::text))::float8 AS bytes
        FROM page_versions GROUP BY slug ORDER BY bytes DESC, slug LIMIT 5`,
   );
+  const prunes = await engine.query<{ runs: number; versions: number; last: string | null }>(
+    `SELECT count(*)::int AS runs, COALESCE(sum(versions), 0)::int AS versions, max(pruned_at)::text AS last FROM page_version_prunes`,
+  );
   const total = totals.rows[0]!;
-  return { ok: true, status: "ok", detail: `${total.versions} version(s); relation+indexes=${total.bytes} bytes; top snapshot payloads: ${top.rows.map(r => `${r.slug}=${r.bytes} bytes/${r.versions} versions`).join('; ') || 'none'}; no versions pruned` };
+  const pruned = prunes.rows[0]!;
+  const prunedText = pruned.runs === 0 ? "no versions pruned"
+    : `${pruned.versions} version(s) pruned by the owner in ${pruned.runs} run(s), last ${pruned.last}; their export files are the undo`;
+  return { ok: true, status: "ok", detail: `${total.versions} version(s); relation+indexes=${total.bytes} bytes; top snapshot payloads: ${top.rows.map(r => `${r.slug}=${r.bytes} bytes/${r.versions} versions`).join('; ') || 'none'}; ${prunedText}` };
 }

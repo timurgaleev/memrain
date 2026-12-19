@@ -46,6 +46,7 @@ import { registerConnectorRevoke } from "../core/connectors/revocations.ts";
 import { registerNotificationsDaemon } from "../core/notifications/job.ts";
 import { registerLoopsExtractDaemon, registerLoopsReplyJudgeDaemon, registerLoopsSweepDaemon } from "../core/loops/job.ts";
 import { registerDigestDaemon } from "../core/digest/job.ts";
+import { registerDedupeAutoDaemon } from "../core/dedupe-job.ts";
 import { registerFolderSyncDaemon, stopFolderWatchers } from "../core/folder-watch.ts";
 import { recordBootState } from "../core/settings-effective.ts";
 import {
@@ -679,6 +680,8 @@ export function startBackgroundWork(
   registerLoopsExtractDaemon(storage.engine());
   // The morning digest: free, sends nothing without MEMRAIN_DIGEST=1, and off until the operator enables it.
   registerDigestDaemon(storage.engine());
+  // Automatic duplicate-person merges: free, recorded and undoable, and off until the operator enables it.
+  registerDedupeAutoDaemon(storage);
   // Folder sources: off until enabled; runs here also start the folder watches.
   registerFolderSyncDaemon(storage, { watch: true });
   if (registerConnectorRuntimeIfEnabled(storage)) {

@@ -148,6 +148,22 @@ describe("inferLinkType — role prior skips list sections", () => {
   });
 });
 
+describe("inferLinkType — role targets for funds and deals", () => {
+  it("an investment may point at a fund or a deal, employment at a fund, never at a person", () => {
+    expect(inferLinkType("person", "she invested in [[funds/north-fund]]", undefined, "funds/north-fund", "funds/north-fund")).toBe("invested_in");
+    expect(inferLinkType("person", "he invested in [[deals/acme-seed]]", undefined, "deals/acme-seed", "deals/acme-seed")).toBe("invested_in");
+    expect(inferLinkType("person", "she works at [[funds/north-fund]]", undefined, "funds/north-fund", "funds/north-fund")).toBe("works_at");
+    expect(inferLinkType("person", "he works at [[deals/acme-seed]]", undefined, "deals/acme-seed", "deals/acme-seed")).toBe("mentions");
+    expect(inferLinkType("person", "he invested in [[people/bob]]", undefined, "people/bob", "people/bob")).toBe("mentions");
+  });
+
+  it("an organization page invests, but is not employed and does not found or advise a person", () => {
+    expect(inferLinkType("fund", "the fund invested in [[companies/acme]]", undefined, "companies/acme", "companies/acme")).toBe("invested_in");
+    expect(inferLinkType("company", "it works at [[companies/beta]]", undefined, "companies/beta", "companies/beta")).toBe("mentions");
+    expect(inferLinkType("company", "advised by and advises [[people/bob]]", undefined, "people/bob", "people/bob")).toBe("mentions");
+  });
+});
+
 describe("inferLinkType — role checks", () => {
   const acme = "companies/acme";
 

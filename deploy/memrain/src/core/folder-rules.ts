@@ -30,7 +30,7 @@
 import { createHash } from "node:crypto";
 import type { Engine } from "./engine/interface.ts";
 import { FOLDER_RULES_FLAG_KEY, OWNER_READS_RESTRICTED_KEY, READER_RE } from "./folder-access.ts";
-import { slugifyTitle } from "./synthesis/atoms.ts";
+import { slugifyTitle } from "./synthesis/slugify-title.ts";
 
 /**
  * Read path classes whose folder enforcement is incomplete. While one is
@@ -85,6 +85,11 @@ const SLUG_RE = /^(?:[a-z0-9][a-z0-9._-]*\/)*[a-z0-9][a-z0-9._-]*$/;
 const RULE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const MAX_READERS = 256;
 const LOCK = "memrain:access-rules";
+
+/** Holds the lock every rule change takes until the caller's transaction ends: no rule changes meanwhile. */
+export async function lockAccessRules(tx: Pick<Engine, "query">): Promise<void> {
+  await tx.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [LOCK]);
+}
 
 /**
  * Whether a rule's stored prefix covers `slug`: a folder covers the slugs
@@ -529,6 +534,75 @@ export async function vouchPages(engine: Engine, target: { slug: string } | { so
     const pages = Number(r.rows[0]?.n ?? 0);
     await audit(tx, { action: "vouch", outcome: "applied", source: "source" in target ? target.source : null, prefix: "slug" in target ? target.slug : target.prefix, detail: { pages } }, who);
     return { pages };
+  });
+}
+
+export interface AtomLineagePlan {
+  /** Live atom pages written before atoms recorded their note, with the note each restates. */
+  pages: number;
+  sample: string[];
+  plan_hash: string;
+}
+
+interface AtomLineageRow {
+  slug: string;
+  ref: string;
+  /** What the plan approves about the page and its note: a change to either between preview and apply is stale. */
+  version: string;
+  note_source: string | null;
+  note_path: string;
+  note_place: string | null;
+  note_updated: string;
+}
+
+async function atomPagesWithoutLineage(engine: Pick<Engine, "query">): Promise<AtomLineageRow[]> {
+  const r = await engine.query<AtomLineageRow>(
+    // scope: operator-only lists atom pages and the note each names, for the lineage backfill
+    `SELECT p.slug, d.id AS ref,
+            (SELECT max(v.version_n) FROM page_versions v WHERE v.slug = p.slug)::text AS version,
+            d.source_id AS note_source, d.source_path AS note_path,
+            memrain_doc_slug(d.source_id, d.source_path) AS note_place, d.updated_at::text AS note_updated
+       FROM pages p
+       -- A live note in the page's own source only: a page whose note is gone stays closed.
+       JOIN documents d ON d.id = p.compiled_truth #>> '{atom_origin,source_ref}' AND d.deleted_at IS NULL
+                       AND COALESCE(d.source_id, 'default') = p.source_id
+      WHERE p.deleted_at IS NULL AND p.type = 'atom'
+        AND NOT EXISTS (SELECT 1 FROM derived_origin_refs o WHERE o.row_kind = 'page' AND o.row_id = p.slug)
+        -- Only pages extraction alone ever wrote: anyone else's version may have set the origin it names.
+        AND NOT EXISTS (SELECT 1 FROM page_versions v WHERE v.slug = p.slug AND COALESCE(v.written_by, '') <> 'extract-atoms')
+      ORDER BY p.slug`,
+  );
+  return r.rows;
+}
+
+function atomLineageHash(rows: readonly AtomLineageRow[]): string {
+  return createHash("sha256").update(JSON.stringify(rows.map((x) =>
+    [x.slug, x.version, x.ref, x.note_source, x.note_path, x.note_place, x.note_updated]))).digest("hex");
+}
+
+/**
+ * The atom pages written before extraction recorded each atom's note as its
+ * input, written by extraction alone (a page anyone else wrote stays as it
+ * is: its origin could name another note). Until recorded, such a page is closed to every caller that fails any
+ * rule of its source; recording it lets the readers of its note read it, so
+ * it is a widening and waits for `applyAtomLineage` with this plan's hash.
+ */
+export async function previewAtomLineage(engine: Pick<Engine, "query">): Promise<AtomLineagePlan> {
+  const rows = await atomPagesWithoutLineage(engine);
+  return { pages: rows.length, sample: rows.slice(0, 10).map((x) => x.slug), plan_hash: atomLineageHash(rows) };
+}
+
+export async function applyAtomLineage(engine: Engine, expect: string, who: RuleActor): Promise<{ pages: number }> {
+  return engine.transaction(async (tx) => {
+    await tx.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [LOCK]);
+    const rows = await atomPagesWithoutLineage(tx);
+    if (atomLineageHash(rows) !== expect) {
+      await audit(tx, { action: "vouch", outcome: "refused", detail: { atom_lineage: true, reason: "stale_plan" } }, who);
+      throw new FolderRuleError("stale_plan", "the atom pages changed since the preview; run memrain access atom-lineage again");
+    }
+    for (const row of rows) await recordLineageRefs(tx, "page", row.slug, { pages: [row.ref], takes: [], facts: [], events: [] });
+    await audit(tx, { action: "vouch", outcome: "applied", detail: { atom_lineage: true, pages: rows.length } }, who);
+    return { pages: rows.length };
   });
 }
 

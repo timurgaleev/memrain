@@ -4,12 +4,19 @@
  * saved. Connector pages get theirs from enrich-deterministic.ts.
  *
  * Who attended is read from the page itself, with no model:
- *   - the `attendees` / `participants` frontmatter fields;
+ *   - the `attendees` / `participants` / `speakers` frontmatter fields;
  *   - an `Attendees:` / `Participants:` / `Present:` line (also bold);
- *   - the bullet list under an `## Attendees` / `## Participants` heading.
+ *   - the bullet list under an `## Attendees` / `## Participants` heading;
+ *   - the speakers of a transcript: a timestamped turn anywhere
+ *     (`**Ana Lee** (00:12):`, `[00:12] Ana Lee:`, `Ana Lee [00:12]:`), and,
+ *     under a `## Transcript` heading or on a call page, a bold turn
+ *     (`**Ana Lee:** words`) or a plain one (`Ana Lee: words`), the plain
+ *     ones only when at least two different speakers take turns.
  * Code spans and comments are skipped, and an entry with a negative
- * qualifier ("(declined)", "absent", "optional") or a placeholder ("Speaker
- * 1", "team") names nobody.
+ * qualifier ("(declined)", "absent", "optional"), a placeholder ("Speaker
+ * 1", "team") or a section label ("Summary", "Action items") names nobody;
+ * so does a turn line whose words carry a negative qualifier
+ * ("Ana Lee: declined").
  *
  * Identity is exact only. An email links the one `people/` page of the same
  * source that declares it (an alias, or its `email` field); a name of two or
@@ -35,7 +42,7 @@ import { normalizeAlias } from "./page-aliases.ts";
 export const ATTENDANCE_LINK_SOURCE = "attendance";
 const ATTENDANCE_TYPES: ReadonlySet<string> = new Set(["meeting", "call"]);
 const ATTENDANCE_SLUG_PREFIXES = ["meetings/", "calls/"];
-const FRONTMATTER_FIELDS = ["attendees", "participants"];
+const FRONTMATTER_FIELDS = ["attendees", "participants", "speakers"];
 const MAX_ENTRIES = 200;
 const MAX_LINE_CHARS = 8192;
 
@@ -47,6 +54,21 @@ const WIKILINK_RE = /^\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]$/;
 const INLINE_LABEL_RE = /^[ \t]*(?:[-*+][ \t]+)?(?:\*\*|__)?(?:attendees|participants|present)(?:\*\*|__)?[ \t]*:(?:\*\*|__)?(.*)$/i;
 const SECTION_HEADING_RE = /^(#{1,6})[ \t]+(?:attendees|participants|present)(?:[ \t]*:)?[ \t]*$/i;
 const BULLET_RE = /^[ \t]*[-*+][ \t](.*)$/;
+const TRANSCRIPT_HEADING_RE = /^(#{1,6})[ \t]+(?:call[ \t]+|meeting[ \t]+)?transcript[ \t]*(?::[ \t]*)?$/i;
+// Speaker turns. Each name class excludes the character that ends it, so every match is one pass.
+const TS = String.raw`\d{1,2}:\d{2}(?::\d{2})?`;
+const TS_BOLD_RE = new RegExp(String.raw`^\*\*([^*\n]{2,80})\*\*[ \t]*[([][ \t]*(?:\d{4}-\d{2}-\d{2}[ \t]+)?${TS}[ \t]*[)\]][ \t]*:`);
+const TS_PREFIX_RE = new RegExp(String.raw`^[[(]?(?:\d{4}-\d{2}-\d{2}[ \t]+)?${TS}[)\]]?[ \t]*(?:[-\u2013\u2014][ \t]*)?(?:\*\*)?([^:*[\]()\n]{2,80})(?:\*\*)?:`);
+const TS_SUFFIX_RE = new RegExp(String.raw`^([^:*[\]()\n]{2,80})[([]${TS}[)\]][ \t]*:`);
+const BOLD_TURN_RE = /^\*\*([^*:\n]{2,70})(?::\*\*|\*\*:)[ \t]+\S/;
+const PLAIN_TURN_RE = /^(\p{Lu}[\p{L}\p{M}'\u2019.-]{0,40}(?:[ \t]+[\p{L}\p{M}'\u2019.-]{1,40}){0,4}):[ \t]+\S/u;
+/** Line labels that look like a speaker turn and name nobody. */
+const SECTION_LABELS: ReadonlySet<string> = new Set([
+  "date", "time", "when", "where", "title", "subject", "topic", "topics", "duration", "location", "agenda", "summary", "notes",
+  "action items", "actions", "next steps", "decisions", "decision", "key points", "takeaways", "outcome", "outcomes", "status",
+  "owner", "tags", "links", "type", "context", "background", "overview", "transcript", "recording", "source", "platform",
+  "question", "questions", "answer", "highlights", "follow-ups", "follow ups", "from", "to", "cc", "project", "company",
+]);
 
 export interface AttendeeEntry {
   email?: string;
@@ -134,9 +156,37 @@ function frontmatterValues(raw: unknown): string[] {
   return [];
 }
 
-/** Every attendee the page names, deduplicated, at most {@link MAX_ENTRIES}. */
-export function extractAttendees(body: string, compiledTruth: Record<string, unknown> | null | undefined): AttendeeEntry[] {
+/** The speaker a turn line names, or null. */
+function speakerOf(line: string, inTranscript: boolean): { name: string; plain: boolean } | null {
+  if (/^(?: {4}|\t)/.test(line)) return null;
+  const t = line.trim();
+  const m = TS_BOLD_RE.exec(t) ?? TS_PREFIX_RE.exec(t) ?? TS_SUFFIX_RE.exec(t);
+  let name: string | undefined = m?.[1];
+  // What the line says after the name: the timed patterns end at the colon, the untimed ones one character into the words.
+  let said = m ? t.slice(m[0].length) : "";
+  let plain = false;
+  if (name === undefined && inTranscript) {
+    const turn = BOLD_TURN_RE.exec(t) ?? PLAIN_TURN_RE.exec(t);
+    name = turn?.[1];
+    plain = turn !== null && !t.startsWith("**");
+    said = turn ? t.slice(turn[0].length - 1) : "";
+  }
+  const cleaned = name?.replace(/\s+/g, " ").trim();
+  if (!cleaned || SECTION_LABELS.has(cleaned.toLowerCase()) || cleaned.split(" ").length > 6) return null;
+  // "Ana Lee: declined" is a note about her, not a turn she spoke.
+  if (NEGATIVE_RE.test(said)) return null;
+  return { name: cleaned, plain };
+}
+
+/**
+ * Every attendee the page names, deduplicated, at most {@link MAX_ENTRIES}.
+ * `transcriptLike` (a call page) reads untimed speaker turns outside a
+ * `## Transcript` heading too.
+ */
+export function extractAttendees(body: string, compiledTruth: Record<string, unknown> | null | undefined, opts: { transcriptLike?: boolean } = {}): AttendeeEntry[] {
   const raws: string[] = [];
+  const plainSpeakers: string[] = [];
+  let transcript: number | null = null;
   const truth = compiledTruth ?? {};
   for (const [k, v] of Object.entries(truth)) {
     if (FRONTMATTER_FIELDS.includes(k.toLowerCase())) raws.push(...frontmatterValues(v));
@@ -144,7 +194,11 @@ export function extractAttendees(body: string, compiledTruth: Record<string, unk
   let section: number | null = null;
   for (const line of stripCodeBlocks(body).split("\n")) {
     if (line.length > MAX_LINE_CHARS) continue;
-    if (/^#{1,6}[ \t]/.test(line)) {
+    const heading = /^(#{1,6})[ \t]/.exec(line);
+    if (heading) {
+      if (transcript !== null && heading[1]!.length <= transcript) transcript = null;
+      const tr = TRANSCRIPT_HEADING_RE.exec(line);
+      if (tr) transcript = tr[1]!.length;
       // Any other heading ends the list, a deeper one too ("### Action items").
       const sec = SECTION_HEADING_RE.exec(line);
       section = sec ? sec[1]!.length : null;
@@ -157,8 +211,17 @@ export function extractAttendees(body: string, compiledTruth: Record<string, unk
       continue;
     }
     const inline = INLINE_LABEL_RE.exec(line);
-    if (inline) raws.push(...splitAttendeeList(inline[1]!));
+    if (inline) {
+      raws.push(...splitAttendeeList(inline[1]!));
+      continue;
+    }
+    const speaker = speakerOf(line, transcript !== null || opts.transcriptLike === true);
+    if (speaker?.plain) {
+      if (!plainSpeakers.includes(speaker.name) && plainSpeakers.length < MAX_ENTRIES) plainSpeakers.push(speaker.name);
+    } else if (speaker) raws.push(speaker.name);
   }
+  // One "Name: words" line is a label as often as a turn; two different speakers make a conversation.
+  if (plainSpeakers.length >= 2) raws.push(...plainSpeakers);
   const out: AttendeeEntry[] = [];
   const seen = new Set<string>();
   for (const raw of raws) {
@@ -223,13 +286,18 @@ export interface AttendancePlan {
   skipped: number;
 }
 
+/** A call page: its untimed speaker turns are read anywhere, not only under a Transcript heading. */
+function isTranscriptLike(page: { slug: string; type?: string | null | undefined }): boolean {
+  return (page.type ?? "").trim().toLowerCase() === "call" || page.slug.startsWith("calls/");
+}
+
 export async function planAttendance(
   engine: Engine,
-  page: { slug: string; body: string; compiledTruth: Record<string, unknown> | null | undefined; sourceId: string },
+  page: { slug: string; type?: string | null | undefined; body: string; compiledTruth: Record<string, unknown> | null | undefined; sourceId: string },
 ): Promise<AttendancePlan> {
   const plan: AttendancePlan = { targets: [], ambiguous: 0, unmatched: 0, skipped: 0 };
   const targets = new Set<string>();
-  for (const e of extractAttendees(page.body, page.compiledTruth)) {
+  for (const e of extractAttendees(page.body, page.compiledTruth, { transcriptLike: isTranscriptLike(page) })) {
     const r = await resolveAttendee(engine, e, page.sourceId);
     if (r.status === "matched" && r.slug !== page.slug) targets.add(r.slug);
     else if (r.status === "ambiguous") plan.ambiguous++;
@@ -364,7 +432,7 @@ export async function previewAttendanceBackfill(engine: Engine): Promise<Attenda
       after = row.slug;
       if (!isAttendanceOrigin(row)) continue;
       out.pages_scanned++;
-      const plan = await planAttendance(engine, { slug: row.slug, body: row.markdown_body ?? "", compiledTruth: row.compiled_truth, sourceId: row.source_id });
+      const plan = await planAttendance(engine, { slug: row.slug, type: row.type, body: row.markdown_body ?? "", compiledTruth: row.compiled_truth, sourceId: row.source_id });
       if (plan.targets.length + plan.ambiguous + plan.unmatched + plan.skipped > 0) out.pages_with_attendees++;
       out.ambiguous += plan.ambiguous;
       out.unmatched += plan.unmatched;
@@ -394,7 +462,7 @@ async function planItem(engine: Engine, slug: string, sourceId: string): Promise
   );
   const row = r.rows[0];
   if (!row || !isAttendanceOrigin({ slug, type: row.type }) || await connectorMapped(engine, slug, sourceId)) return null;
-  const { targets } = await planAttendance(engine, { slug, body: row.markdown_body ?? "", compiledTruth: row.compiled_truth, sourceId });
+  const { targets } = await planAttendance(engine, { slug, type: row.type, body: row.markdown_body ?? "", compiledTruth: row.compiled_truth, sourceId });
   const now = await currentTargets(engine, slug, sourceId);
   return { targets, add: targets.filter((t) => !now.includes(t)), remove: now.filter((t) => !targets.includes(t)), hash: row.content_hash };
 }

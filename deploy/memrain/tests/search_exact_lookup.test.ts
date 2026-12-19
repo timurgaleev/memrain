@@ -2,14 +2,10 @@ import { afterAll, beforeAll, describe, expect, it, setSystemTime } from "bun:te
 import { promoteExactLookup } from "../src/core/search/exact-lookup.ts";
 import {
   FIXED_NOW,
-  clearRankFlags,
   openRankFixture,
   runSearch,
-  withRankFlag,
   type RankFixture,
 } from "./rank-flags-fixture.ts";
-
-const FLAG = "MEMRAIN_RANK_EXACT_LOOKUP";
 
 const hit = (documentId: string, score: number, title: string, sourcePath: string) => ({
   chunkId: `${documentId}_c0`,
@@ -59,7 +55,6 @@ describe("promoteExactLookup", () => {
 describe("exact lookup in hybridSearch", () => {
   let fx: RankFixture;
   beforeAll(async () => {
-    clearRankFlags();
     setSystemTime(FIXED_NOW);
     // A body that repeats the name, carrying frontmatter weight 2, outranks
     // the page that IS the name.
@@ -78,20 +73,11 @@ describe("exact lookup in hybridSearch", () => {
     await fx.close();
   });
 
-  it("puts the page the whole query names first", async () => {
-    const off = await runSearch(fx.storage, "Quandalore");
-    expect(off.hits[0]!.chunkId).not.toBe("quand_c0");
-
-    const on = await withRankFlag(FLAG, () => runSearch(fx.storage, "Quandalore"));
-    expect(on.hits[0]!.chunkId).toBe("quand_c0");
-    const rest = (hits: typeof off.hits): string[] =>
-      hits.map((h) => h.chunkId).filter((id) => id !== "quand_c0");
-    expect(rest(on.hits)).toEqual(rest(off.hits));
-  });
-
-  it("does nothing for a query that is not a page name", async () => {
-    const off = await runSearch(fx.storage, "zephyr rollout");
-    const on = await withRankFlag(FLAG, () => runSearch(fx.storage, "zephyr rollout"));
-    expect(on.hits).toEqual(off.hits);
+  it("puts the page the whole query names first, over a heavier body that repeats the name", async () => {
+    // Value: protects=a query that is exactly one page's name returns that page first; fails_when=the exact-lookup
+    // stage stops running by default and the weight-2 price sheet wins rank 1
+    const { hits } = await runSearch(fx.storage, "Quandalore");
+    expect(hits[0]!.chunkId).toBe("quand_c0");
+    expect(hits.map((h) => h.chunkId)).toContain("quand_sheet_c0");
   });
 });

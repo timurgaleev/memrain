@@ -2,6 +2,7 @@ import type { Engine } from "./engine/interface.ts";
 import type { OpsCheckResult } from "./doctor-ops.ts";
 import { embeddableChunkFragment } from "./embed-skip.ts";
 import { EMBED_GAPS_MAX_FAILURES } from "./cycle/embed-gaps.ts";
+import { GIVE_UP_AFTER } from "./synthesis/synth-failures.ts";
 
 export async function checkCyclePhaseHealth(engine: Engine): Promise<OpsCheckResult> {
   const { rows } = await engine.query<{ phase: string; last_run_at: string; total: number }>(
@@ -28,4 +29,25 @@ export async function checkMaintenanceHeld(engine: Engine): Promise<OpsCheckResu
   return { ok: true, status: held ? "warn" : "ok", detail:
     `synthesis backoff with >=3 failures: ${failures.rows.map(r => `${r.phase}=${r.n}`).join(', ') || 'none'}; embedding-held chunks=${n} (threshold ${EMBED_GAPS_MAX_FAILURES})` +
     (held ? "; correct the model/input failure first; synthesis retries after backoff or a content/model change; memrain embed retries held chunks explicitly" : "") };
+}
+
+/**
+ * Synthesis circuit breaker: a phase whose documents failed GIVE_UP_AFTER
+ * (3) or more times in a row on the same content and model. Unlike
+ * maintenance-held it also counts rows whose backoff has run out: those are
+ * eligible again and still failing, which a held count no longer shows.
+ */
+export async function checkSynthesisBreaker(engine: Engine): Promise<OpsCheckResult> {
+  const { rows } = await engine.query<{ phase: string; n: number; parked: number; llm_error: number }>(
+    `SELECT phase, count(*)::int AS n,
+            count(*) FILTER (WHERE next_eligible_at = 'infinity'::timestamptz)::int AS parked,
+            count(*) FILTER (WHERE kind = 'llm_error')::int AS llm_error
+       FROM synth_failures
+      WHERE attempts >= $1 AND kind <> 'skipped'
+      GROUP BY phase ORDER BY phase`, [GIVE_UP_AFTER],
+  );
+  if (rows.length === 0) return { ok: true, status: "ok", detail: `no synthesis document failed ${GIVE_UP_AFTER}+ times in a row` };
+  return { ok: true, status: "warn", detail:
+    `circuit breaker: ${rows.map(r => `${r.phase} failed ${GIVE_UP_AFTER}+ times in a row on ${r.n} document(s) (${r.llm_error} call errors, ${r.parked} parked for good)`).join('; ')}` +
+    "; call errors point at the model or Bedrock (throttling, access), unreadable answers at the prompt or the document; an edit or a model change retries a document" };
 }

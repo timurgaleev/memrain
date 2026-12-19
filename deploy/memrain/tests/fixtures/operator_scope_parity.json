@@ -15,7 +15,7 @@
       {
         "text": "SELECT qc.intent, qc.result_ids FROM query_cache qc WHERE qc.cache_key = $1 AND ( qc.clock_value = $2 OR ( qc.doc_generations <> '{}'::jsonb AND NOT EXISTS ( SELECT 1 FROM jsonb_each_text(qc.doc_generations) AS g(doc_id, stored_gen) LEFT JOIN documents d ON d.id = g.doc_id -- Compare as TEXT, not via (stored_gen)::bigint: a malformed snapshot -- value (only reachable by manual DB tampering — writes go through -- jsonb_object_agg of a BIGINT) would otherwise abort the read/prune/ -- stats query. As text, garbage simply fails to match → invalidate. WHERE d.id IS NULL -- document deleted → invalidate OR d.generation::text <> g.stored_gen -- document bumped → invalidate ) ) )",
         "params": [
-          "7be252433445c0562ce2fe2afad501184062196966880e3767a4a82940c36af9",
+          "a7b88a7bf4747a4794d4ddf1565c2e6b55877aa5ab499bfa24599b4a4cc513a0",
           2
         ]
       },
@@ -63,6 +63,15 @@
           null,
           null,
           null
+        ]
+      },
+      {
+        "text": "SELECT c.id, c.document_id, d.source_path, d.source_id FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.id = ANY($1::text[])",
+        "params": [
+          [
+            "doc_591b77a7c7fd5f22_c0",
+            "doc_9a6d8dae4a32247f_c0"
+          ]
         ]
       },
       {
@@ -176,7 +185,7 @@
       {
         "text": "SELECT qc.intent, qc.result_ids FROM query_cache qc WHERE qc.cache_key = $1 AND ( qc.clock_value = $2 OR ( qc.doc_generations <> '{}'::jsonb AND NOT EXISTS ( SELECT 1 FROM jsonb_each_text(qc.doc_generations) AS g(doc_id, stored_gen) LEFT JOIN documents d ON d.id = g.doc_id -- Compare as TEXT, not via (stored_gen)::bigint: a malformed snapshot -- value (only reachable by manual DB tampering — writes go through -- jsonb_object_agg of a BIGINT) would otherwise abort the read/prune/ -- stats query. As text, garbage simply fails to match → invalidate. WHERE d.id IS NULL -- document deleted → invalidate OR d.generation::text <> g.stored_gen -- document bumped → invalidate ) ) )",
         "params": [
-          "e23efb47030f4b517ae97aec90d0c9025b236bc8880e114bd097433dc5c35918",
+          "a0c61f62d2411a8efeac80a6948804b22c3295769c60ffc78d0d16d6da56d0c4",
           2
         ]
       },
@@ -313,7 +322,7 @@
       {
         "text": "SELECT qc.intent, qc.result_ids FROM query_cache qc WHERE qc.cache_key = $1 AND ( qc.clock_value = $2 OR ( qc.doc_generations <> '{}'::jsonb AND NOT EXISTS ( SELECT 1 FROM jsonb_each_text(qc.doc_generations) AS g(doc_id, stored_gen) LEFT JOIN documents d ON d.id = g.doc_id -- Compare as TEXT, not via (stored_gen)::bigint: a malformed snapshot -- value (only reachable by manual DB tampering — writes go through -- jsonb_object_agg of a BIGINT) would otherwise abort the read/prune/ -- stats query. As text, garbage simply fails to match → invalidate. WHERE d.id IS NULL -- document deleted → invalidate OR d.generation::text <> g.stored_gen -- document bumped → invalidate ) ) )",
         "params": [
-          "7be252433445c0562ce2fe2afad501184062196966880e3767a4a82940c36af9",
+          "a7b88a7bf4747a4794d4ddf1565c2e6b55877aa5ab499bfa24599b4a4cc513a0",
           2
         ]
       },
@@ -361,6 +370,15 @@
           null,
           null,
           null
+        ]
+      },
+      {
+        "text": "SELECT c.id, c.document_id, d.source_path, d.source_id FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.id = ANY($1::text[])",
+        "params": [
+          [
+            "doc_591b77a7c7fd5f22_c0",
+            "doc_9a6d8dae4a32247f_c0"
+          ]
         ]
       },
       {

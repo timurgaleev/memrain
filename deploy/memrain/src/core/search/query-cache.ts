@@ -56,7 +56,6 @@ import { collapseEnabled } from "./collapse.ts";
 import { entityAnchorEnabled } from "./entity-anchor.ts";
 import { relationalChainEnabled } from "./relational-plan.ts";
 import { resolveSearchMode } from "./mode.ts";
-import { rankFlagsSignature } from "./ranking-flags.ts";
 
 export interface CachedQuery {
   intent: string | null;
@@ -130,9 +129,11 @@ export function resolveSemanticCacheConfig(
  * entity's names with a required-phrase query, the rerank always running (its
  * gate shadow-only), the relational pin as a head block, the time grammar
  * (rolling windows, dates, months), redirect and twin folding, and chain hops
- * read by page type and weighted by hub degree.
+ * read by page type and weighted by hub degree; `12` = page-grain fusion, the
+ * keyword-arm confidence downweight, exact lookup and the rank priors as the
+ * default ranking.
  */
-const RANKING_VERSION = "11";
+const RANKING_VERSION = "12";
 
 /**
  * Signature of the ranking inputs that are NOT function arguments, so a change
@@ -160,9 +161,6 @@ const RANKING_VERSION = "11";
  *     serving the pre-flip ranking until the TTL/clock catches up. Per-call
  *     overrides of the same knobs are appended by hybrid.ts on top of this
  *     env-level signature;
- *   - the MEMRAIN_RANK_* flags (ranking-flags.ts), appended only when one is
- *     on, so the all-off key is the key every existing cached row was stored
- *     under;
  *   - the entity anchor (`:ea=1`, only when on) and multi-hop relational chains
  *     (`:rc=0`, only when turned off): either flip changes which pages fuse,
  *     and the default keys stay those of the rows already stored.
@@ -196,7 +194,7 @@ export function rankingSignature(): string {
     `mt=${getMaxTypeRatio()}`,
     `rw=${env["MEMRAIN_RERANK_WINDOW"] ?? ""}`,
   ].join(":");
-  return `${RANKING_VERSION}:tb=${getTitleBoost()}:rd=${recency}:nd=${getNearDupThreshold()}:gsf=${getGraphSignalsFloorRatio()}:ah=${aliasHopEnabled() ? 1 : 0}:af=${aliasFanoutEnabled() ? 1 : 0}:${knobs}${rankFlagsSignature()}${entityAnchorEnabled() ? ":ea=1" : ""}${relationalChainEnabled() ? "" : ":rc=0"}${pinSig()}${fanoutMaxSig()}${collapseEnabled() ? "" : ":co=0"}`;
+  return `${RANKING_VERSION}:tb=${getTitleBoost()}:rd=${recency}:nd=${getNearDupThreshold()}:gsf=${getGraphSignalsFloorRatio()}:ah=${aliasHopEnabled() ? 1 : 0}:af=${aliasFanoutEnabled() ? 1 : 0}:${knobs}${entityAnchorEnabled() ? ":ea=1" : ""}${relationalChainEnabled() ? "" : ":rc=0"}${pinSig()}${fanoutMaxSig()}${collapseEnabled() ? "" : ":co=0"}`;
 }
 
 /**

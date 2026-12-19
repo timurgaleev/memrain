@@ -17,7 +17,7 @@ import { Storage } from "../src/core/storage.ts";
 import { writeDocumentTransaction } from "../src/core/indexer-tx.ts";
 import { deterministicEmbed } from "./det-embed.ts";
 
-const FLAG = "MEMRAIN_RANK_METADATA_GATE";
+const FLAG = "MEMRAIN_TITLE_BOOST";
 const tmp = mkdtempSync(join(tmpdir(), "memrain-eval-ab-"));
 const cfgDir = join(tmp, ".memrain");
 const cfgPath = join(cfgDir, "config.json");

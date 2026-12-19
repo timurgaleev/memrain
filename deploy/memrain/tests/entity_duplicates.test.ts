@@ -166,6 +166,8 @@ describe("dedupe reject and confirm", () => {
     expect(await confirmDuplicatePair(storage, "default", "people/hal", "people/hal-example", [], "")).toMatchObject({ ok: false });
     const out = await confirmDuplicatePair(storage, "default", "people/hal", "people/hal-example", [], group!.id);
     expect(out.ok).toBe(true);
+    // The confirm leaves a merge record, so `memrain dedupe undo` can take it back.
+    expect(typeof (out as { result?: { merge_id?: unknown } }).result?.merge_id).toBe("number");
     expect(await getPage(storage, "people/hal-example", ["default"])).not.toBeNull();
     const stub = await storage.engine().query<{ deleted: boolean }>(`SELECT deleted_at IS NOT NULL AS deleted FROM pages WHERE slug = 'people/hal'`);
     expect(stub.rows[0]!.deleted).toBe(true);

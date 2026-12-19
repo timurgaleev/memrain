@@ -1,11 +1,11 @@
 /**
  * The post-fusion pipeline as a list of stages (core/search/stages). The
  * ranking itself is pinned by the bench snapshot and the search suites; this
- * file pins the contract the shadow ranker and future stages lean on: the
+ * file pins the contract future stages lean on: the
  * order, which stages can spend, and that a stage runs only when enabled.
  */
 import { describe, expect, it } from "bun:test";
-import { POST_FUSION_STAGES, paidStageEnabled, runPostFusionStages } from "../src/core/search/stages/pipeline.ts";
+import { POST_FUSION_STAGES, runPostFusionStages } from "../src/core/search/stages/pipeline.ts";
 import type { Hit, StageInput } from "../src/core/search/stages/types.ts";
 import { classifyQuerySuggestions } from "../src/core/search/query-intent.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
@@ -25,14 +25,12 @@ function input(overrides: Partial<StageInput> = {}): StageInput {
     opts: {},
     detailResolved: "medium",
     suggestions: classifyQuerySuggestions(query),
-    rank: { metadataGate: false, entityTruthSoft: false, pageFusion: false, keywordConfidence: false, exactLookup: false },
     k: 5,
     structural: false,
     graphFloorRatio: undefined,
     graphSignalsOn: false,
     backlinkBoostOn: false,
     rerankWanted: false,
-    votes: { vectorVoted: true, lexicalVoted: true },
     explainAcc: null,
     ...overrides,
   };
@@ -49,20 +47,17 @@ describe("post-fusion stages", () => {
   it("run in a fixed order, and only the two-pass rerank can spend", () => {
     expect(POST_FUSION_STAGES.map((s) => s.name)).toEqual([
       "compiled-truth", "source", "recency-salience-title", "mattering", "graph-signals", "backlink",
-      "exact-match", "alias-resolved", "sort", "feedback", "per-document", "type-diversity", "two-pass-rerank",
+      "exact-match", "alias-resolved", "rank-priors", "sort", "feedback", "per-document", "type-diversity", "two-pass-rerank",
       "near-duplicate", "exact-lookup",
     ]);
     expect(POST_FUSION_STAGES.filter((s) => s.costClass === "paid").map((s) => s.name)).toEqual(["two-pass-rerank"]);
-    expect(paidStageEnabled(input())).toBe(false);
-    expect(paidStageEnabled(input({ rerankWanted: true }))).toBe(true);
   });
 
   it("re-sorts after the source weights, so a mailbox hit falls behind a written page", async () => {
-    // The metadata gate stands the alias-resolved lookup down; nothing else
-    // enabled here reads the database.
+    // The alias-resolved lookup fails open on this database-less engine.
     const out = await runPostFusionStages(
       [hit("mail", 1.0, "mailbox"), hit("note", 0.9, "vault")],
-      input({ rank: { ...input().rank, metadataGate: true }, votes: { vectorVoted: true, lexicalVoted: false } }),
+      input(),
     );
     expect(out.map((h) => h.documentId)).toEqual(["note", "mail"]);
   });

@@ -51,7 +51,7 @@ import type { LmeQuestion, LmeSession } from "./dataset.ts";
 import { CapExceeded, SpendLedger, type Stage } from "./ledger.ts";
 import { EmbedCache } from "./embed-cache.ts";
 import { binaryGrades, ndcgAtK } from "../../core/search/metrics.ts";
-import { RANKING_FLAGS, rankFlag } from "../../core/search/ranking-flags.ts";
+import { estTokens } from "../../core/search/token-budget.ts";
 import {
   ANSWER_SYSTEM,
   JUDGE_SYSTEM,
@@ -161,7 +161,7 @@ function pidAlive(pid: number): boolean {
  * PID, and it is never removed by anyone but its owner: a lock left by a
  * crashed run is reported, and the operator removes it.
  */
-function acquireRunLock(outDir: string): () => void {
+export function acquireRunLock(outDir: string): () => void {
   const path = join(outDir, "run.lock");
   const mine = join(outDir, `.run.lock.${process.pid}.${randomBytes(4).toString("hex")}`);
   writeFileSync(mine, `${process.pid}\n`, { mode: 0o600, flag: "wx" });
@@ -231,10 +231,33 @@ export interface LongMemEvalSummary {
   recall_any_at_10?: number | null;
   recall_all_at_10?: number | null;
   ndcg_at_10?: number | null;
-  /** Retrieval-only runs: the MEMRAIN_RANK_* flags that were on, so two runs can be paired by what they measured. */
-  ranking_flags?: string[];
   /** Retrieval-only runs: sha256 of the sorted selected question ids. */
   question_ids_sha256?: string;
+  /**
+   * Wall time of the search call per scored question, query embedding
+   * included (a vector-cache hit makes that a local read).
+   */
+  search_latency_ms?: AxisStats;
+  /** Size of the retrieved chunk text handed back per question. */
+  retrieved_context_chars?: AxisStats;
+  /** The same in tokens, estimated as ceil(chars / 4) per chunk (the search token budget's rule). */
+  retrieved_context_tokens?: AxisStats;
+}
+
+export interface AxisStats {
+  n: number;
+  p50: number | null;
+  p95: number | null;
+  mean: number | null;
+}
+
+/** Nearest-rank p50 / p95 and the mean, rounded to 0.001. */
+export function axisStats(values: readonly number[]): AxisStats {
+  if (values.length === 0) return { n: 0, p50: null, p95: null, mean: null };
+  const sorted = [...values].sort((a, b) => a - b);
+  const at = (p: number) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(p * sorted.length) - 1))]!;
+  const round = (x: number) => Math.round(x * 1000) / 1000;
+  return { n: sorted.length, p50: round(at(0.5)), p95: round(at(0.95)), mean: round(sorted.reduce((a, b) => a + b, 0) / sorted.length) };
 }
 
 export interface SessionRecall {
@@ -543,12 +566,19 @@ async function runQuestion(
       calls.check();
     }
     let degraded: string[] = [];
+    const searchStart = performance.now();
     const hits = await hybridSearch(storage, q.question, {
       ...lmeSearchOptions(q.question, (text) => calls.embed("query_embed", text), (m) => { degraded = [...m.degraded]; }),
       embeddingModel: models.embed,
     });
+    const searchLatencyMs = Math.round((performance.now() - searchStart) * 1000) / 1000;
     await calls.drain();
     calls.check();
+    const context = {
+      search_latency_ms: searchLatencyMs,
+      retrieved_context_chars: hits.reduce((n, h) => n + h.content.length, 0),
+      retrieved_context_tokens: hits.reduce((n, h) => n + estTokens(h.content), 0),
+    };
 
     const rowSessions = hits.map((h) => sessions.get(h.sourcePath)?.id).filter((x): x is string => !!x);
     const retrieved = [...new Set(rowSessions)];
@@ -561,6 +591,7 @@ async function runQuestion(
         ...(gold.length > 0 ? scoreSessionRecall(rowSessions, gold) : {}),
         retrieved_session_ids: retrieved,
         search_degraded: degraded,
+        ...context,
       };
     }
     const evidenceRecall = gold.length === 0 ? null : gold.filter((id) => retrieved.includes(id)).length / gold.length;
@@ -580,6 +611,7 @@ async function runQuestion(
       retrieved_session_ids: retrieved,
       evidence_recall: evidenceRecall,
       search_degraded: degraded,
+      ...context,
     };
   } finally {
     if (opened) await storage.close();
@@ -595,8 +627,6 @@ function runHeader(dataset: { url: string; sha256: string }, models: LmeModels, 
       models: { embed: models.embed },
       retrieval_k: RETRIEVAL_K,
       bounds: { embed_max_input_bytes: EMBED_MAX_INPUT_BYTES },
-      // In the header, so resuming the directory under other flags is refused.
-      ranking_flags: RANKING_FLAGS.filter((f) => rankFlag(f)),
     };
   }
   return {
@@ -635,6 +665,9 @@ function summarize(
   const retrieval: Record<keyof SessionRecall, number[]> = {
     recall_any_at_5: [], recall_all_at_5: [], recall_any_at_10: [], recall_all_at_10: [], ndcg_at_10: [],
   };
+  const contextAxes: Record<"search_latency_ms" | "retrieved_context_chars" | "retrieved_context_tokens", number[]> = {
+    search_latency_ms: [], retrieved_context_chars: [], retrieved_context_tokens: [],
+  };
   const interrupted: string[] = [];
   let notRun = 0;
   for (const q of selected) {
@@ -654,7 +687,7 @@ function summarize(
     if (r.judge_verdict === "unparseable") unparseable++;
     if (r.answer_stop_reason === STOP_REASON_MAX_TOKENS) truncated++;
     if (typeof r.evidence_recall === "number") recalls.push(r.evidence_recall);
-    for (const [k, list] of Object.entries(retrieval)) {
+    for (const [k, list] of [...Object.entries(retrieval), ...Object.entries(contextAxes)]) {
       const v = (r as Record<string, unknown>)[k];
       if (typeof v === "number") list.push(v);
     }
@@ -697,10 +730,12 @@ function summarize(
           recall_any_at_10: meanOf(retrieval.recall_any_at_10),
           recall_all_at_10: meanOf(retrieval.recall_all_at_10),
           ndcg_at_10: meanOf(retrieval.ndcg_at_10),
-          ranking_flags: header.ranking_flags as string[],
           question_ids_sha256: createHash("sha256").update(selected.map((q) => q.question_id).sort().join("\n")).digest("hex"),
         }
       : {}),
+    search_latency_ms: axisStats(contextAxes.search_latency_ms),
+    retrieved_context_chars: axisStats(contextAxes.retrieved_context_chars),
+    retrieved_context_tokens: axisStats(contextAxes.retrieved_context_tokens),
   };
 }
 

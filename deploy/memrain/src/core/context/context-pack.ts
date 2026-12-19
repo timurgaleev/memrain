@@ -5,7 +5,10 @@
  *                   ├─> standing entities (dedupe, cap 8) ─> entity cards
  *   window text ────┘   (volunteer resolver, default gate)   (facts + recent)
  *
- *   top decayed facts across the grant, minus facts already on a card
+ *   top decayed facts across the grant, minus facts already on a card;
+ *   with MEMRAIN_CONTEXT_FRESH_HEAD=1 the first quarter of those slots goes to
+ *   the newest facts (outside content excluded), kept first so a tight budget
+ *   trims older facts before what just happened
  *
  *   each card also lists up to 8 newer pages that link to the entity
  *   (newer-mentions.ts); they are the first thing a tight budget trims
@@ -47,6 +50,13 @@ export const CONTEXT_PACK_CARD_FACTS = 5;
 export const CONTEXT_PACK_CARD_EVENTS = 3;
 /** listFacts' own row cap; the fenced over-fetch never asks for more. */
 const FACT_FETCH_CAP = 1000;
+/** Share of the fact slots the fresh head protects (rounded up). */
+export const FRESH_HEAD_RATIO = 0.25;
+
+/** MEMRAIN_CONTEXT_FRESH_HEAD: off by default, `=1` on. */
+export function freshHeadEnabled(env: string | undefined = process.env.MEMRAIN_CONTEXT_FRESH_HEAD): boolean {
+  return env?.trim() === "1";
+}
 
 export interface PackCardFact extends ExternalTrust {
   id: number;
@@ -506,37 +516,49 @@ export async function buildContextPack(
 
   const onCards = new Set<number>();
   for (const c of built) for (const f of c.facts) onCards.add(f.id);
-  const kept: FactRow[] = [];
-  // Fetch enough rows that excluding every card fact still leaves factsLimit;
+  // Fetch enough rows that excluding the skipped facts still leaves `want`;
   // fenced entities can eat more, so widen the read until it fills or runs dry.
-  for (let limit = factsLimit + onCards.size; ; limit = Math.min(FACT_FETCH_CAP, limit * 4)) {
-    const rows: FactRow[] = await listFacts(storage, null, {
-      limit,
-      order: "confidence",
-      ...(opts.decay !== undefined ? { decay: opts.decay } : {}),
-      ...(opts.sourceIds !== undefined ? { sourceIds: opts.sourceIds } : {}),
-      ...(opts.visibility?.length ? { visibility: opts.visibility } : {}),
-      ...(opts.remote ? { excludeOwnerOnly: true } : {}),
-    });
-    kept.length = 0;
-    const rowTiers = opts.minTrust === undefined ? undefined
-      : (await readTrustTiers(storage.engine(), { facts: rows.map(f => f.id) }, opts.sourceIds)).facts;
-    for (const f of rows) {
-      if (kept.length >= factsLimit) break;
-      if (onCards.has(f.id)) continue;
-      if (!keptAt(opts.minTrust, rowTiers, f.id)) continue;
-      if (isFenced && (await isFenced(f.entity_slug))) continue;
-      kept.push(f);
+  const fill = async (order: "confidence" | "recency", want: number, skip: ReadonlySet<number>, externalOut = false): Promise<FactRow[]> => {
+    const out: FactRow[] = [];
+    if (want <= 0) return out;
+    for (let limit = want + skip.size; ; limit = Math.min(FACT_FETCH_CAP, limit * 4)) {
+      const rows: FactRow[] = await listFacts(storage, null, {
+        limit,
+        order,
+        ...(opts.decay !== undefined ? { decay: opts.decay } : {}),
+        ...(opts.sourceIds !== undefined ? { sourceIds: opts.sourceIds } : {}),
+        ...(opts.visibility?.length ? { visibility: opts.visibility } : {}),
+        ...(opts.remote ? { excludeOwnerOnly: true } : {}),
+      });
+      out.length = 0;
+      const rowTiers = opts.minTrust === undefined ? undefined
+        : (await readTrustTiers(storage.engine(), { facts: rows.map(f => f.id) }, opts.sourceIds)).facts;
+      const external = externalOut
+        ? (await readExternalTrust(storage.engine(), { facts: rows.map(f => f.id) }, opts.sourceIds)).facts
+        : null;
+      for (const f of rows) {
+        if (out.length >= want) break;
+        if (skip.has(f.id) || external?.has(f.id)) continue;
+        if (!keptAt(opts.minTrust, rowTiers, f.id)) continue;
+        if (isFenced && (await isFenced(f.entity_slug))) continue;
+        out.push(f);
+      }
+      if (out.length >= want || rows.length < limit || limit >= FACT_FETCH_CAP) break;
     }
-    if (kept.length >= factsLimit || rows.length < limit || limit >= FACT_FETCH_CAP) break;
-  }
+    return out;
+  };
+  // The fresh head: the newest facts hold the first slots, so what just
+  // happened survives a tight budget; outside content never takes one.
+  const head = freshHeadEnabled() ? await fill("recency", Math.ceil(factsLimit * FRESH_HEAD_RATIO), onCards, true) : [];
+  const tail = await fill("confidence", factsLimit - head.length, new Set([...onCards, ...head.map(f => f.id)]));
+  const kept: FactRow[] = [...head, ...tail];
   const external = opts.redact ? null : await readExternalTrust(storage.engine(), { facts: kept.map(f => f.id) }, opts.sourceIds);
   const origins = opts.redact ? new Map() : await factProvenance(storage.engine(), kept.map(f => f.id), opts.sourceIds);
   const peers = opts.redact ? new Map<number, number[]>() : await contestedWith(storage.engine(), kept.map(f => f.id), {
     ...(opts.sourceIds !== undefined ? { sourceIds: opts.sourceIds } : {}),
     remote: opts.remote === true,
   });
-  const brainFacts: PackFact[] = speakerOrdered(kept).map((f) =>
+  const brainFacts: PackFact[] = [...head, ...speakerOrdered(tail)].map((f) =>
     opts.redact
       ? { id: f.id, entity_slug: f.entity_slug, confidence: f.confidence }
       : { id: f.id, entity_slug: f.entity_slug, fact: contextFactText(f, origins), confidence: f.confidence, ...(external?.facts.has(f.id)

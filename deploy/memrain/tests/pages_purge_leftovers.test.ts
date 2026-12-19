@@ -76,6 +76,21 @@ describe("purge leftovers (PGLite)", () => {
     expect(left.rows.map((row) => row.slug)).toEqual(["people/keep"]);
   });
 
+  it("a purged page takes the merge records that name it, with their copies of its rows", async () => {
+    await seedPurgeable(storage, "people/a");
+    await seedPurgeable(storage, "people/z");
+    const e = storage.engine();
+    const merge = `INSERT INTO entity_merges (source_id, from_slug, to_slug, changes, stub_deleted_at) VALUES ('default', $1, $2, '{"entity_facts": {"deleted": [{"fact": "a private fact"}]}}'::jsonb, now())`;
+    await e.query(merge, ["people/a", "people/keep"]);
+    await e.query(merge, ["people/b", "people/a"]);
+    await e.query(merge, ["people/c", "people/keep"]);
+    // Both of its pages are purged: one record, counted once.
+    await e.query(merge, ["people/a", "people/z"]);
+    expect(await purgeDeletedPages(e, undefined, undefined, { dryRun: true })).toMatchObject({ merge_record_rows: 3 });
+    expect(await purgeDeletedPages(e)).toMatchObject({ count: 2, merge_record_rows: 3 });
+    expect((await e.query<{ from_slug: string }>(`SELECT from_slug FROM entity_merges`)).rows).toEqual([{ from_slug: "people/c" }]);
+  });
+
   it("a purged page takes the observations and citations that name it, and only those", async () => {
     await seedPurgeable(storage, "people/a");
     const e = storage.engine();
