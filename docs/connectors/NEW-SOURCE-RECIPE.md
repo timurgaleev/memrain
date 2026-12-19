@@ -200,7 +200,7 @@ a reviewer found in a shipped connector.
 - [ ] Scoping (sites, drives, channels, projects) uses the admin picker
       pattern: list what the account can read, save the owner's choice in the
       account's `config`, read nothing that is not listed.
-- [ ] `memrain doctor` and the Connections page show the account and its
+- [ ] `memrain doctor` and the Sources page show the account and its
       last run without new code; if not, say why.
 - [ ] The owner's guide covers: what syncs, what is skipped or held, how
       deletions follow, the scopes and why, setup, limits, troubleshooting.
@@ -303,11 +303,11 @@ the provider's API doc links and this file. One prompt per round:
    docs/CONFIGURATION.md) and explain every line of the diff: only the
    constraint and function the migration names may change.
 3. **Operator setup**: the OAuth app or API key at the provider, the client
-   id and secret through the admin Connections page or the documented env
+   id and secret through the admin Sources page or the documented env
    names, the connector switch on (docs/connectors/ENABLE.md).
 4. **Live smoke** on the operator's own account before anyone relies on it: connect,
    first run, an edit, a deletion, an item that must be skipped, and a search
-   that finds a synced page. Check the run counts on the Connections page and
+   that finds a synced page. Check the run counts on the Sources page and
    that no `connector_stalled` alert opened.
 5. **Setup** from the owner's guide, with the provider's administrator when
    it needs consent.

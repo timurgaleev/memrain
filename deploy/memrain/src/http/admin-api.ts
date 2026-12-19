@@ -18,7 +18,7 @@ import { OPERATOR_CHAT_OWNER } from "../core/chat/store.ts";
 import { runWithIsolation } from "../core/member-isolation.ts";
 import { spendReport } from "../core/spend-report.ts";
 import { adminTimeseries, AGENT_CALL, NOT_PANEL_ROW, type TimeseriesDays } from "../core/admin-timeseries.ts";
-import { onboardingSteps, type OnboardingStatus } from "../core/admin-onboarding.ts";
+import { NO_TIMING, onboardingSteps, recordOnboardingTiming, type OnboardingStatus } from "../core/admin-onboarding.ts";
 import { graphHubs } from "../core/links.ts";
 import { requestLogDbEnabled } from "../mcp/request-log-db.ts";
 import { requestLogRetentionDays } from "../core/request-log-retention.ts";
@@ -1418,8 +1418,16 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
   }
 
   // GET /admin/api/spend/report?days=N — the ledger by model, feature and
-  // spender, with the calls the totals cannot price.
+  // spender, with the calls the totals cannot price. ?month=1: the current
+  // UTC month so far instead.
   if (p === "/admin/api/spend/report" && req.method === "GET") {
+    if (url.searchParams.get("month") === "1") {
+      try {
+        return Response.json(await spendReport(engine, { month: true }));
+      } catch (e) {
+        return serverError("spend-report", e);
+      }
+    }
     const raw = url.searchParams.get("days");
     const days = raw === null ? 7 : Number(raw);
     if (!Number.isInteger(days) || days < 1 || days > 366) {
@@ -1464,10 +1472,16 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
   // GET /admin/api/onboarding — first-run checklist state and the MCP address.
   if (p === "/admin/api/onboarding" && req.method === "GET") {
     try {
+      const steps = await onboardingSteps(engine);
       const status: OnboardingStatus = {
         mcp_url: `${resolveIssuer(url)}/mcp`,
         public_url_set: (process.env.MEMRAIN_PUBLIC_URL ?? "").trim().length > 0,
-        steps: await onboardingSteps(engine),
+        steps,
+        // A failed timing write (read-only database, lock timeout) must not take the checklist down with it.
+        timing: await recordOnboardingTiming(engine, steps).catch((e: unknown) => {
+          console.warn(`[admin] onboarding timing not recorded: ${e instanceof Error ? e.message : String(e)}`);
+          return NO_TIMING;
+        }),
       };
       return Response.json(status);
     } catch (e) {

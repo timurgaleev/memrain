@@ -59,6 +59,7 @@ const GRANT_FIELD: Record<string, string> = {
   tool_surface: "tool_surface", budget_usd_per_day: "budget_usd_per_day", min_trust: "min_trust",
 };
 const grantApplies: Record<string, unknown>[] = [];
+const registered: Record<string, unknown>[] = [];
 // GET /admin/api/settings as the server answers it (http/admin-settings.ts), trimmed to the rows the pages pick.
 const settingRow = (over: Record<string, unknown>) => ({
   type: "flag", default: "on (=0 off)", domain: "alerts", class: "behaviour", scope: "global", apply: "restart", risk: "low", paid: false,
@@ -119,7 +120,7 @@ async function shoot(page: Page, name: string): Promise<void> {
   if (shots === "") return;
   const markFile = Bun.file(join(marks, `${name}.js`));
   const markScript = marks !== "" && await markFile.exists() ? await markFile.text() : "";
-  for (const [tag, width] of [["desktop", 1280], ["mobile", 390]] as const) {
+  for (const [tag, width] of [["desktop", 1280], ["mobile", 375]] as const) {
     await page.setViewportSize({ width, height: 900 });
     if (markScript !== "") await page.evaluate(markScript);
     await page.screenshot({ path: join(shots, `${name}-${tag}.png`), fullPage: true });
@@ -168,6 +169,15 @@ const server = Bun.serve({
           min_trust: "member", budget_usd_per_day: 2.5, takes_holders: null, also_readable: ["team-docs"],
           takes_holders_effective: ["world"], effective_error: null },
       ] });
+    }
+    // Connect an app: a new key and a new OAuth app, each shown once.
+    if (path === "/admin/api/api-keys" && request.method === "POST") {
+      const { name } = await request.json() as { name: string };
+      return Response.json({ name, token: "mrn_fixture_token_1" });
+    }
+    if (path === "/admin/api/register-client" && request.method === "POST") {
+      registered.push(await request.json() as Record<string, unknown>);
+      return Response.json({ client_id: "client-9", client_secret: "secret-9" });
     }
     if (path === "/admin/api/client-grant") {
       return Response.json({ grant: GRANT, sources: [{ id: "default", name: "default", federated: true }, { id: "acme", name: HOSTILE_SOURCE, federated: false }] });
@@ -238,10 +248,13 @@ const server = Bun.serve({
       }
       return Response.json({ ok: true, data });
     }
+    // The App shell's sign-in reads: no parked OAuth request, no security notice.
+    if (path === "/admin/api/pending-resume") return Response.json({ redirect_to: null });
+    if (path === "/admin/api/security/notices") return Response.json({ notices: [] });
     if (path === "/index.css") return new Response(stylesheet, { headers: { "Content-Type": "text/css" } });
     // Office, Ask, Connections and the rest below render with the admin stylesheet and CSP, so layout and blocked styles show.
     const query = new URL(request.url).searchParams;
-    const styled = query.has("tour") || ["office", "ask", "palette", "settings", "settingsfind", "features", "notifications", "autonomy", "connections", "collections", "reads"].includes(query.get("view") ?? "");
+    const styled = query.has("tour") || ["app", "office", "ask", "palette", "settings", "settingsfind", "features", "notifications", "autonomy", "connections", "collections", "reads"].includes(query.get("view") ?? "");
     const csp: Record<string, string> = styled ? { "Content-Security-Policy": ADMIN_CSP } : {};
     const css = styled ? '<link rel="stylesheet" href="/index.css">' : "";
     return new Response(`<!doctype html>${css}<div id="root"></div><script type="module" src="/ui-fixture.js"></script>`, { headers: { "Content-Type": "text/html", ...csp } });
@@ -1903,7 +1916,7 @@ try {
     await alerts.getByRole("button", { name: "Turn off" }).waitFor();
     await shoot(page, "notifications-alerts");
   });
-  await check("Overview's Get started lists the owner's six steps, each ticked from the server, and opens the first one left", "overview&tour=1", async (page) => {
+  await check("Home's Get started lists the owner's six steps, each ticked from the server, and opens the first one left", "overview&tour=1", async (page) => {
     resetSettings();
     const setup = page.getByRole("region", { name: "Get started" });
     await setup.getByLabel("3 of 6 steps done").waitFor();
@@ -1916,7 +1929,7 @@ try {
     assert.equal(await setup.getByRole("link", { name: "Open Notifications" }).count(), 0);
     await shoot(page, "overview-checklist");
   });
-  await check("Overview names agents, keeps three counts and one spend line, and fits a 375 px phone", "overview&tour=1", async (page) => {
+  await check("Status names agents, keeps three counts and one spend line, and fits a 375 px phone", "status&tour=1", async (page) => {
     await page.getByText("1 access token expires within 24 h", { exact: true }).waitFor();
     await page.getByText("people & things", { exact: false }).waitFor();
     assert.equal(await page.getByText("chunks", { exact: true }).count(), 0);
@@ -1942,7 +1955,7 @@ try {
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no sideways scroll");
     // A webhook alert opens the Connections tab that holds the webhooks, not the account list.
     const hook = page.getByRole("row", { name: /A webhook keeps failing/ });
-    assert.equal(await hook.getByRole("link", { name: /Open Connections/ }).getAttribute("href"), "#connections/hooks");
+    assert.equal(await hook.getByRole("link", { name: /Open Sources/ }).getAttribute("href"), "#connections/hooks");
   }, { viewport: { width: 375, height: 800 } });
   await check("Connections opens the tab a notification link names", "connections#connections/hooks", async (page) => {
     automation.reset(scenario());
@@ -2066,27 +2079,161 @@ try {
     await page.getByText("Reranking", { exact: true }).waitFor();
     assert.equal(await page.getByText("Daily budget (USD)", { exact: true }).count(), 0);
   });
+  await check("Connect an app: a new key opens its setup with the key in the Claude Code command and Cursor config", "agents&tour=1", async (page) => {
+    await page.getByRole("button", { name: "Create a key", exact: true }).click();
+    await page.getByRole("dialog").or(page.locator(".modal")).first().locator("input").fill("laptop");
+    await page.getByRole("button", { name: "Create key", exact: true }).click();
+    const setup = page.getByRole("region", { name: "Set it up in your app" });
+    await setup.getByRole("tab", { name: "Claude Code", selected: true }).waitFor();
+    const command = await setup.getByLabel("Claude Code command", { exact: true }).textContent();
+    assert.equal(command, "claude mcp add --transport http --scope user memrain https://brain.example.test/mcp \\\n  --header \"Authorization: Bearer mrn_fixture_token_1\"");
+    await setup.getByRole("tab", { name: "Cursor" }).click();
+    assert.match(await setup.getByLabel("Cursor configuration", { exact: true }).textContent() ?? "", /"Authorization": "Bearer mrn_fixture_token_1"/);
+    // Claude.ai cannot use a key and says so instead of showing a config that would not work.
+    await setup.getByRole("tab", { name: "Claude.ai" }).click();
+    await setup.getByText("cannot use a key", { exact: false }).waitFor();
+    await shoot(page, "connect-app-key");
+  });
+  await check("Connect an app: a new OAuth app for Claude.ai opens on the Claude.ai tab with its ID, secret and both callbacks", "agents&tour=1", async (page) => {
+    registered.length = 0;
+    await page.getByRole("button", { name: "Add an app", exact: true }).click();
+    const modal = page.locator(".modal");
+    await modal.getByPlaceholder("claude-web").fill("claude-web");
+    await modal.getByRole("button", { name: "Claude.ai", exact: true }).click();
+    await modal.getByRole("button", { name: "Add app", exact: true }).click();
+    const setup = page.getByRole("region", { name: "Set it up in your app" });
+    await setup.getByRole("tab", { name: "Claude.ai", selected: true }).waitFor();
+    assert.deepEqual(registered[0]?.redirect_uris, ["https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback"]);
+    assert.equal(await setup.getByLabel("Client ID", { exact: true }).inputValue(), "client-9");
+    assert.equal(await setup.getByLabel("Client secret", { exact: true }).inputValue(), "secret-9");
+    assert.equal(await setup.getByLabel("Callback addresses this app needs", { exact: true }).textContent(), "https://claude.ai/api/mcp/auth_callback\nhttps://claude.com/api/mcp/auth_callback");
+    assert.equal(await setup.locator(".warning-bar").count(), 0);
+    // Registered for Claude.ai only, ChatGPT warns that its callback is missing.
+    await setup.getByRole("tab", { name: "ChatGPT" }).click();
+    await setup.getByText("https://chatgpt.com/connector_platform_oauth_redirect to this app's redirect addresses first", { exact: false }).waitFor();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no sideways scroll");
+    await shoot(page, "connect-app-oauth");
+  });
+  await check("Jobs with no recent job says what starts one and links to the next step", "jobs", async (page) => {
+    await page.getByText("No jobs yet. They start when an app saves text or a source syncs.", { exact: false }).waitFor();
+    assert.equal(await page.getByRole("link", { name: "Connect a source" }).getAttribute("href"), "#connections");
+  });
   await check("Approvals with nothing held says so", "approvals", async (page) => {
     automation.reset(scenario());
     await page.getByText("Nothing is waiting", { exact: false }).waitFor();
   });
+  await check("Home lists what needs you first: approvals, alerts, a limit near its end, expiring sign-ins and setup steps", "overview&tour=1", async (page) => {
+    const needs = page.getByRole("region", { name: "Needs you" });
+    const row = (text: string, link: string) => needs.getByRole("listitem").filter({ hasText: text }).getByRole("link", { name: link, exact: true });
+    assert.equal(await row("3 changes wait for your approval", "Review").getAttribute("href"), "#approvals");
+    assert.equal(await row("3 open alerts, 2 new", "Open alerts").getAttribute("href"), "#notifications");
+    assert.equal(await row("claude-web has used 85% of its daily limit", "Open Spend").getAttribute("href"), "#spend");
+    assert.equal(await row("1 app sign-in expires within 24 hours", "Open Connect an app").getAttribute("href"), "#agents");
+    // While the checklist is on Home it lists the steps itself; once dismissed, Needs you keeps them in view.
+    assert.equal(await needs.getByText("3 setup steps left").count(), 0);
+    const spend = page.getByRole("region", { name: "Spend this month" });
+    await spend.getByText("$0.92", { exact: true }).waitFor();
+    await spend.getByText("November so far, 310 model calls", { exact: true }).waitFor();
+    // The server's health, traffic and jobs moved to Activity → Status.
+    assert.equal(await page.getByRole("heading", { name: "Traffic" }).count(), 0);
+    await shoot(page, "home");
+    await page.getByRole("region", { name: "Get started" }).getByRole("button", { name: "Dismiss" }).click();
+    await page.reload();
+    assert.equal(await row("3 setup steps left", "Open the setup guide").getAttribute("href"), "#setup");
+  }, { before: () => { resetSettings(); const s = scenario(); s.holds = [{ id: 1 }, { id: 2 }]; s.proposals = [{ id: 3 }]; automation.reset(s); } });
+  await check("Home says once how long setup took, after the last of the six steps is done", "overview&tour=1", async (page) => {
+    const done = { done: true };
+    await page.route("**/admin/api/onboarding", (route) => route.fulfill({ json: {
+      mcp_url: "https://brain.example.test/mcp", public_url_set: true,
+      steps: {
+        credential: done, agent_connected: { done: true, last_seen: "2026-11-09T11:00:00Z" }, first_page: { done: true, pages: 3 }, first_search: { done: true, source: "agent" },
+        spend_limit: done, source: { done: true, accounts: 1 }, ask: done, alerts: done, passkeys: { done: true, count: 2 },
+      },
+      timing: { started_at: "2026-11-09T10:00:00Z", first_done: {}, setup_minutes: 23 },
+    } }));
+    // The view loaded before the route was set: load it again so every read gets the finished checklist.
+    await page.reload();
+    const said = page.getByRole("region", { name: "Needs you" }).getByText("Memrain is set up: all six steps took 23 minutes.", { exact: true });
+    await said.waitFor();
+    // The checklist is gone once every step is done.
+    assert.equal(await page.getByRole("region", { name: "Get started" }).count(), 0);
+    // The next visit, with the same answer from the server, does not say it again.
+    await Promise.all([page.waitForResponse("**/admin/api/onboarding"), page.reload()]);
+    await page.getByRole("region", { name: "Needs you" }).getByRole("listitem").first().waitFor();
+    await page.waitForTimeout(200);
+    assert.equal(await said.count(), 0);
+  }, { before: () => automation.reset(scenario()) });
+  await check("Home on a 375 px phone keeps every row and button on screen", "overview&tour=1", async (page) => {
+    await page.getByRole("region", { name: "Needs you" }).getByRole("link", { name: "Open alerts" }).waitFor();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no sideways scroll");
+  }, { before: () => automation.reset(scenario()), viewport: { width: 375, height: 800 } });
+  await check("The sidebar has ten items, and every old address opens its page under the right item and tab", "app#overview", async (page) => {
+    const nav = page.getByRole("navigation", { name: "Main" });
+    await nav.getByRole("link", { name: "Home", exact: true }).waitFor();
+    assert.deepEqual(await nav.locator(".nav-item .nav-label").allTextContents(), [
+      "Home", "Ask", "Library", "Sources", "Features", "Spend", "Activity", "Sharing", "Connect an app", "Settings",
+    ]);
+    // The unread count is read out as words, not as a bare number after the label.
+    await nav.getByRole("link", { name: "Activity 2 unread", exact: true }).waitFor();
+    const current = async () => nav.locator("[aria-current] .nav-label").textContent();
+    for (const [hash, item, tab, heading] of [
+      ["jobs", "Activity", "Jobs", "Jobs"], ["log", "Activity", "Request log", "Request log"],
+      ["calibration", "Activity", "Calibration", "Calibration"], ["labelling", "Activity", "Labelling", "Labelling"],
+      ["autonomy", "Activity", "Background tasks", "Background tasks"], ["approvals", "Activity", "Approvals", null],
+      ["activity", "Activity", "Status", "Status"], ["notifications/2", "Activity", "Notifications", null],
+      ["office", "Activity", "Office", "Office"], ["search", "Library", "Search", "Search"], ["library", "Library", "Search", "Search"],
+      ["page/notes%2Fhistory", "Library", "Pages", null], ["timeline", "Library", "Timeline", "Timeline"],
+      ["people", "Sharing", "Access", null], ["collections", "Sharing", "Collections", null],
+      ["security", "Settings", "Security", null], ["setup", "Settings", "Setup guide", "Setup guide"], ["glossary", "Settings", "Glossary", "Glossary"],
+      ["settings", "Settings", "All settings", null], ["connections/hooks", "Sources", null, "Sources"], ["agents", "Connect an app", null, "Connect an app"],
+      ["dashboard", "Home", null, "Home"], ["no-such-page", "Home", null, "Home"],
+    ] as const) {
+      await page.evaluate((h) => { window.location.hash = h; }, hash);
+      await page.waitForFunction((want) => document.querySelector('nav[aria-label="Main"] [aria-current] .nav-label')?.textContent === want, item);
+      assert.equal(await current(), item, hash);
+      const sub = page.locator("nav.subnav");
+      if (tab === null) assert.equal(await sub.count(), 0, `${hash}: no tabs`);
+      else assert.equal(await sub.locator('[aria-current="page"] .nav-label').textContent(), tab, hash);
+      // The sidebar link is the page itself only on the item's first tab.
+      const first = tab === null || ["Status", "Search", "Access", "All settings"].includes(tab);
+      assert.equal(await nav.locator("[aria-current]").getAttribute("aria-current"), first ? "page" : "true", hash);
+      if (heading !== null) await page.locator("main h1").filter({ hasText: heading }).first().waitFor();
+    }
+    // A notification's deep link opens it on the Notifications tab, the way the server writes it.
+    await page.evaluate(() => { window.location.hash = "notifications/2"; });
+    await page.getByRole("row", { name: /2 embed jobs failed/ }).waitFor();
+    // A tab bar links to its pages; the Activity item opens the first one.
+    assert.equal(await nav.getByRole("link", { name: /^Activity/ }).getAttribute("href"), "#activity");
+    // On a phone the tab row scrolls sideways and keeps the open tab in view.
+    await page.setViewportSize({ width: 375, height: 800 });
+    await page.evaluate(() => { window.location.hash = "labelling"; });
+    const open = page.locator('nav.subnav [aria-current="page"]');
+    await page.waitForFunction(() => document.querySelector('nav.subnav [aria-current="page"]')?.textContent === "Labelling");
+    const box = await open.boundingBox();
+    assert.ok(box !== null && box.x >= 0 && box.x + box.width <= 375, `the open tab is on screen: ${JSON.stringify(box)}`);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no sideways scroll");
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await shoot(page, "nav-activity");
+  }, { noWebGL: true, before: () => { resetSettings(); automation.reset(scenario()); } });
   // The page tour: every admin page on a busier brain loads without an error, and UI_SHOTS keeps a picture of each.
   const TOUR: Array<[string, string, string, ((page: Page) => Promise<void>)?]> = [
-    ["overview", "overview", "Overview"],
-    ["connections", "connections", "Connections"],
-    ["connections-move", "connections", "Connections", async (page) => {
+    ["home", "overview", "Home"],
+    ["status", "status", "Status"],
+    ["connections", "connections", "Sources"],
+    ["connections-move", "connections", "Sources", async (page) => {
       await page.getByRole("button", { name: /^Collection and access for owner@contoso\.example\.test: Work/ }).first().click();
       await page.getByRole("dialog").waitFor();
     }],
-    ["connections-manage", "connections", "Connections", async (page) => {
+    ["connections-manage", "connections", "Sources", async (page) => {
       await manage(page, "acme-org");
     }],
     ["collections", "collections", "Collections"],
     ["access", "access", "Access"],
     ["credentials", "credentials", "Credentials"],
+    ["agents", "agents", "Connect an app"],
     ["grant", "grant", "Permissions"],
     ["notifications", "notifications", "Notifications"],
-    ["autonomy", "autonomy", "Autonomy"],
+    ["autonomy", "autonomy", "Background tasks"],
     ["approvals", "approvals", "Approvals"],
     ["settings", "settings", "Settings"],
   ];

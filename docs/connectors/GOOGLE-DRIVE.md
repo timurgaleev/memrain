@@ -117,7 +117,7 @@ app is External and in Testing.
 docker exec deploy-memrain-1 bun run src/cli.ts sources register my-drive --kind drive --path-prefix drive/
 ```
 
-The Connections page only offers sources of the kind a service writes into,
+The Sources page only offers sources of the kind a service writes into,
 so Drive has nowhere to go without one. The `drive` kind needs migration 203.
 
 ### 4. Connect and turn sync on
@@ -197,7 +197,7 @@ Disconnecting revokes the token at Google, and Google revokes a grant as a
 whole: a Calendar or Gmail of the same Google account connected with the same
 client turns `needs_reconnect` too ([GOOGLE.md](./GOOGLE.md#disconnecting)).
 Pages already synced stay in the brain unless you also delete the account's
-data from the Connections page.
+data from the Sources page.
 
 ## Verification
 

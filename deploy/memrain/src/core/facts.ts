@@ -567,7 +567,7 @@ export interface AddFactResult {
 }
 
 /** Whether the page still holds the body a publication was read from. */
-async function pageStillAt(engine: Engine, p: NonNullable<AddFactInput["publish_if"]>): Promise<boolean> {
+export async function pageStillAt(engine: Engine, p: NonNullable<AddFactInput["publish_if"]>): Promise<boolean> {
   const r = await engine.query(
     `SELECT 1 FROM pages WHERE slug = $1 AND source_id = $2 AND content_hash = $3 AND deleted_at IS NULL`,
     [p.slug, p.source_id, p.content_hash],
@@ -828,7 +828,8 @@ export async function addFact(
     table: "entity_facts",
     fields: [{ field: "fact", text: fact }, { field: "context", text: factContext ?? "" }],
     slug: input.entity_slug,
-    payload: Object.fromEntries(cols.map((c, i) => [c, params[i]])),
+    // publish_if is no column: a release stores the fact only while the page still holds the body it was read from.
+    payload: { ...Object.fromEntries(cols.map((c, i) => [c, params[i]])), ...(input.publish_if ? { publish_if: input.publish_if } : {}) },
   }, { newFact: { principal: input.written_by_principal ?? null, sourceId: effectiveSource, sourceSlug, chunkId } },
   process.env, input.gate_on_error ? { onError: input.gate_on_error } : {});
   if (held !== null) return { id: null, entity_slug: input.entity_slug, inserted: false, held };

@@ -1,6 +1,7 @@
 import { useState, useEffect } from "react";
 import { api } from "../api";
 import { PageIntro } from "../components/PageIntro.tsx";
+import { InfoTip } from "../components/InfoTip.tsx";
 
 interface Profile {
   generated_at: string;
@@ -30,16 +31,21 @@ export function CalibrationPage() {
 
   return (
     <>
-      <h1 className="page-title">Calibration</h1>
-      <PageIntro>
-        How well the brain's predictions held up once their outcome was known. A well-calibrated brain that says 70% is
-        right about 70% of the time.
-      </PageIntro>
+      <h1 className="page-title">
+        Calibration{" "}
+        <InfoTip label="Calibration">
+          How well the brain's predictions held up once their outcome was known. A well-calibrated brain that says 70% is
+          right about 70% of the time. The profile is computed by the synthesis calibration phase of the nightly upkeep once
+          graded takes exist.
+        </InfoTip>
+      </h1>
+      <PageIntro>How often the brain's predictions came true.</PageIntro>
       {error && <div className="warning-bar">{error}</div>}
 
       {loaded && !profile ? (
         <div className="feed-empty">
-          No calibration profile yet. It is computed by the synthesis calibration cycle phase once graded takes exist.
+          No calibration yet. It appears after the nightly upkeep has graded predictions whose outcome is known.{" "}
+          <a href="#autonomy">See background tasks</a>
         </div>
       ) : !profile ? (
         <div className="feed-empty">Loading…</div>
@@ -53,7 +59,7 @@ export function CalibrationPage() {
           </div>
 
           <h2 className="section-title">Breakdown</h2>
-          <div className="health-panel" style={{ maxWidth: 360 }}>
+          <div className="health-panel measure-sm">
             <div className="health-row"><span>Partial</span><span className="mono">{profile.partial}</span></div>
             <div className="health-row"><span>Unresolvable</span><span className="mono">{profile.unresolvable}</span></div>
             <div className="health-row"><span>Model</span><span className="mono">{profile.model_id}</span></div>
@@ -63,15 +69,15 @@ export function CalibrationPage() {
           {profile.bias_tags.length > 0 && (
             <>
               <h2 className="section-title">Bias tags</h2>
-              <div>{profile.bias_tags.map((t, i) => <span key={`${t}:${i}`} className="badge badge-admin" style={{ marginRight: 6 }}>{t}</span>)}</div>
+              <div>{profile.bias_tags.map((t, i) => <span key={`${t}:${i}`} className="badge badge-admin mr-2">{t}</span>)}</div>
             </>
           )}
 
           {profile.pattern_statements.length > 0 && (
             <>
               <h2 className="section-title">Pattern statements</h2>
-              <ul style={{ paddingLeft: 18, color: "var(--text-secondary)", fontSize: 13 }}>
-                {profile.pattern_statements.map((s, i) => <li key={i} style={{ marginBottom: 6 }}>{s}</li>)}
+              <ul className="list-plain text-secondary text-sm">
+                {profile.pattern_statements.map((s, i) => <li key={i} className="mb-2">{s}</li>)}
               </ul>
             </>
           )}

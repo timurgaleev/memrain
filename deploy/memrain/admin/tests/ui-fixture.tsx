@@ -18,6 +18,9 @@ import { NotificationsPage } from "../src/pages/Notifications.tsx";
 import { CollectionsPage } from "../src/pages/Collections.tsx";
 import { ChangeDialog, CredentialReads } from "../src/components/CollectionChange.tsx";
 import { OverviewPage } from "../src/pages/Overview.tsx";
+import { StatusPage } from "../src/pages/Status.tsx";
+import { AgentsPage } from "../src/pages/Agents.tsx";
+import { App } from "../src/App.tsx";
 
 // Ask follows the hash like the real App does, so a thread link and a
 // source link both land where they would in the panel.
@@ -69,6 +72,9 @@ const VIEWS: Record<string, () => React.ReactElement> = {
   notifications: () => <NotificationsPage param={null} onChange={() => {}} />,
   collections: () => <CollectionsPage />,
   overview: () => <OverviewPage />,
+  status: () => <StatusPage />,
+  agents: () => <AgentsPage />,
+  app: () => <App />,
   change: () => <ChangeFixture />,
   reads: () => <CredentialReads kind="token" id={new URLSearchParams(location.search).get("id") ?? ""} />,
 };

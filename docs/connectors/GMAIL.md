@@ -17,7 +17,7 @@ attachment's name, type and size, nothing more).
   uses the same Google Cloud project and the same client as Google Calendar;
   you do not need a second one. If you have not set up Calendar, follow those
   steps first and skip its step 7.
-- A source of kind `mailbox` (step 3 below). The Connections page only offers
+- A source of kind `mailbox` (step 3 below). The Sources page only offers
   sources of the kind a service writes into, so Gmail has nowhere to go
   without one.
 
@@ -101,7 +101,7 @@ Check that `before` and `after` differ only by `me-mail`: a source missing from
 `after` is one the token would stop reading (your calendar, say). Then run the
 same command without `--dry-run`.
 
-Reload the Connections page after registering, so it lists the new source.
+Reload the Sources page after registering, so it lists the new source.
 
 ### 4. Connect Gmail
 
@@ -220,7 +220,7 @@ backfill is running: remove `gmail_history_days` first.
   soft-deleted and stays restorable with `page_restore` for 30 days. If only
   part of a thread goes, the page is rewritten without it. A run that would
   delete more than the mass-delete guard allows is held until you confirm it
-  on the Connections page.
+  on the Sources page.
 - Google keeps the change feed for about a week. If Memrain was off longer, it
   takes a new starting point and reads the 90-day window again; unchanged
   threads are not rewritten. Deletions made while it was off are not seen;
@@ -233,7 +233,7 @@ An External app in Testing gets refresh tokens that expire after 7 days
 About a week after you connect, the account turns `needs_reconnect`, the
 `doctor` command in [Verification](#verification) names it, and syncing
 pauses with nothing lost. Choose **Reconnect** on the account on the
-Connections page (it asks for the same scopes) and the sync carries on from
+Sources page (it asks for the same scopes) and the sync carries on from
 where it stopped.
 
 The Internal user type (a Google Workspace organization that owns the
@@ -243,7 +243,7 @@ assessment, which a brain of your own does not need.
 
 ## Verification
 
-On the Connections page the Gmail account reads **Syncing** and, after the
+On the Sources page the Gmail account reads **Syncing** and, after the
 first clean run, **Last sync** shows when. From the host:
 
 ```bash
@@ -276,13 +276,13 @@ whole grant, so a Calendar of the same Google account loses its access too
 and has to be reconnected. With sync off nothing is read from the mailbox,
 the grant stays as it is and the Calendar keeps syncing.
 
-Disconnect the account on the Connections page when you are done with it. Memrain revokes the token at
+Disconnect the account on the Sources page when you are done with it. Memrain revokes the token at
 Google and deletes the stored credential. Google revokes a grant as a whole:
 the scopes of every account connected with the same client and Google
 account go together, so a connected Google Calendar of the same Google
 account turns `needs_reconnect` too, and you reconnect it to keep it
 syncing. Pages already synced stay in the brain unless you also delete the
-account's data from the Connections page.
+account's data from the Sources page.
 
 ## Related
 

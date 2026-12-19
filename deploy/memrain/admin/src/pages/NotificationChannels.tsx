@@ -87,6 +87,11 @@ export function ChannelsCard() {
       {message && <p className="hint" role="status">{message}</p>}
       {error && <p className="error-text" role="alert">{error}</p>}
       {list.error !== null && !list.data && <p className="error-text" role="alert">Channels could not be loaded.</p>}
+      {list.data && !list.data.channels.some((c) => c.working) && (
+        <p className="empty-note">
+          No channel can send alerts yet. Add Slack or Teams below, or link Telegram on <a href="#connections/hooks">Sources</a>.
+        </p>
+      )}
       {list.data && (
         <ul className="account-list">
           {list.data.channels.map((c) => (

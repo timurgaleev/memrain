@@ -3,7 +3,7 @@
 <!-- Generated from deploy/memrain/src/mcp/operations.ts.
      Do not edit by hand: run `bun scripts/gen-catalogs.ts` in deploy/memrain. -->
 
-Memrain serves 109 tools over MCP. This page lists each one with the
+Memrain serves 112 tools over MCP. This page lists each one with the
 parameters it accepts — the same definitions clients receive from `tools/list`.
 A client only sees the tools its credential may call, so a token may list
 fewer. From a shell, `memrain call <tool> --args '<json>'` runs any of them
@@ -57,6 +57,7 @@ the answer carries the pack's schemas, the pack joins that credential's
 | `chronicle` | Dated events: day views, since a date, on this day, last seen, and backfill. | `chronicle_day`, `chronicle_since`, `chronicle_on_this_day`, `chronicle_last_seen`, `volunteer_chronicle`, `chronicle_backfill` |
 | `ontology` | Ontology dimensions, entries, proposals and conflicts. | `ontology_get`, `ontology_propose`, `ontology_dimensions`, `ontology_conflicts` |
 | `ops` | Brain health, jobs, ingest logs, raw data, source status and maintenance. | `stats`, `advisor`, `list_concepts`, `jobs_submit`, `jobs_cancel`, `jobs_list`, `jobs_get`, `jobs_logs`, `retry_job`, `get_job_progress`, `daemons_status`, `get_status_snapshot`, `run_doctor`, `quarantine_list`, `extraction_review`, `purge_deleted_pages`, `index`, `log_ingest`, `get_ingest_log`, `put_raw_data`, `get_raw_data`, `submit_agent`, `get_agent_job`, `source_health`, `sources_status` |
+| `review` | What the background runs learned (keep and undo by id), and number checks of a draft against allowed claims. | `learned`, `check_claims` |
 
 ## All tools
 
@@ -117,6 +118,9 @@ the answer carries the pack's schemas, the pack joins that credential's
 | [`find_anomalies`](#find_anomalies) | read | read-only | no | graph |
 | [`recall`](#recall) | read | read-only | no | core |
 | [`forget_fact`](#forget_fact) | write | writes, destructive, idempotent | no | core |
+| [`correct`](#correct) | write | writes, destructive, idempotent | no | core |
+| [`learned`](#learned) | write | writes, destructive | no | review |
+| [`check_claims`](#check_claims) | read | read-only | no | review |
 | [`get_brain_identity`](#get_brain_identity) | read | read-only | no | core |
 | [`whoami`](#whoami) | read | read-only | no | core |
 | [`request_tools`](#request_tools) | read | read-only | no | core |
@@ -651,6 +655,18 @@ Read ONE known numeric fact id: claim, confidence, source and metadata. Unknown/
 |---|---|---|---|
 | `id` | integer (≥ 1) | yes | Fact id (entity_facts.id). |
 
+### check_claims
+
+Scope: read. Effect: read-only. Pack: review.
+
+Check the numbers in a draft before stating them, against allowed-claims pages you can read (frontmatter claims: allowed; dated lines like `- 2026-03-01: ARR is $2.1M`). Per sentence: supported (with the cited line), conflicts (lines with another number) or not_found, which means no allowed claim covers it, not that it is false. Pages written by an agent or from outside text are skipped. No LLM.
+
+Call shape: `{text}`
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `text` | string | yes | The draft, at most 20,000 characters. |
+
 ### get_brain_identity
 
 Scope: read. Effect: read-only. Pack: core.
@@ -663,9 +679,11 @@ No parameters.
 
 Scope: read. Effect: read-only. Pack: core.
 
-Show the calling identity and grant: client_id, scopes, write_source, read_sources, is_public, operator, bound_slug_prefixes, takes_holders, budget_usd_per_day, spent_today_usd, spend_id, callable_tools and tool_packs. Unscoped read_sources is null; absent grant fields are null. callable_tools is every tool you may call, listed or in an unloaded pack. Reveals only the caller's auth context, no corpus or Bedrock call.
+Show the calling identity and grant: client_id, scopes, write_source, read_sources, is_public, operator, bound_slug_prefixes, takes_holders, budget_usd_per_day, spent_today_usd, spend_id, callable_tools and tool_packs. Unscoped read_sources is null; absent grant fields are null. callable_tools is every tool you may call, listed or in an unloaded pack. explain names tools: each comes back callable or not, with reason and fix. Reveals only the caller's auth context, no corpus or Bedrock call.
 
-No parameters.
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `explain` | string[] | no | Tool names (at most 20) to explain: callable, reason, fix. |
 
 ### request_tools
 
@@ -675,7 +693,7 @@ Load more tools. tools/list shows the core tools; the rest are in packs. {} list
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
-| `pack` | string (one of `code`, `takes`, `graph`, `chronicle`, `ontology`, `ops`) | no | Pack to add. |
+| `pack` | string (one of `code`, `takes`, `graph`, `chronicle`, `ontology`, `ops`, `review`) | no | Pack to add. |
 | `tools` | string[] | no | Tool names, at most 20. |
 
 ### query
@@ -831,6 +849,8 @@ Budgeted entity cards (title,type,facts,events; no body), up to 8: explicit slug
 | `facts_limit` | integer (1–25) | no | Max brain facts after the cards (default 10). |
 | `token_budget` | integer (200–8000) | no | Token budget for cards + facts (default 1500). |
 | `min_trust` | string (one of `owner`, `member`, `agent`, `external`) | no | Lowest tier kept for cards, facts, core. |
+| `include_rules` | boolean | no | Add your active standing rules (saved with correct) as a labelled rules section. |
+| `profile` | boolean | no | Add your own profile (facts saved with add_fact facet) as a labelled profile block. |
 
 ### advisor
 
@@ -1304,6 +1324,7 @@ Call shape: `{entity_slug, fact} or {entity_slug, items:[{fact}]}`
 | `written_by` | string | no |  |
 | `visibility` | string (one of `private`, `world`) | no | Who may read it back: private (default) is operator-only; world also tenant-scoped and public callers. Public ingress always writes private. |
 | `request_id` | string | no | Optional retry id (1-128 chars), retained 7 days. Same id+args replays the first result (replayed:true) without writing; changed args refused. |
+| `facet` | string | no | Save a profile fact about yourself: size.<item>, brand, diet, allergy, style, constraint, schedule, household, instruction or other. Sets claim_metric; entity_slug defaults to your profile. |
 | `replaces` | integer (≥ 1) | no | Id of a live fact in your own source that this fact replaces. Not combinable with `items` (put it on the item instead). |
 | `items` | array | no | Batch 1..20 {fact,entity_slug?,confidence?,visibility?,replaces?}, instead of fact. Items override top-level valid_from/kind/notability/claim_metric/value/unit/period defaults. |
 
@@ -1368,6 +1389,42 @@ Durably withdraw by id within entity/source/visibility, retiring identical live 
 | `id` | integer (≥ 1) | no | Fact id to forget (entity_facts.id); id or fact_id is required. |
 | `fact_id` | integer (≥ 1) | no | Alias of id: the fact_id other tools return. |
 | `reason` | string | no | Optional audit note stored on the forgotten row. |
+
+### correct
+
+Scope: write. Effect: writes, destructive, idempotent. Pack: core.
+
+Only when the user states a standing rule (rule, their words): saves rules/me/<name> and replaces (corrected_fact) or withdraws fact_id in one call. The brain owner's rule is active at once; anyone else's stays proposed, fact unchanged, until the owner approves (next says so). A fact fix with no rule: add_fact with replaces. {rule_id} reads a rule; the owner passes decision approve/reject/retire. dry_run previews. No LLM.
+
+Call shape: `{rule, fact_id?, corrected_fact?, entity?} or {rule_id, decision?}`
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `rule` | string | no | The standing rule in the user's words, at most 300 characters. |
+| `fact_id` | integer (≥ 1) | no | The wrong fact (entity_facts id). |
+| `corrected_fact` | string | no | The right fact; omit to withdraw fact_id. |
+| `entity` | string | no | The page the fact is about; defaults to the fact's own. |
+| `rule_id` | string | no | rules/me/<name>: read that rule, or decide it. |
+| `decision` | string (one of `approve`, `reject`, `retire`) | no | With rule_id, owner only. |
+| `dry_run` | boolean | no | Preview the rule and the fact change; writes nothing. |
+
+### learned
+
+Scope: write. Effect: writes, destructive. Pack: review.
+
+Brain owner only: what the background runs learned since `since` (default the last 24 h): facts extractors saved, conflicting claims, proposed takes, pages the enrichment pass filled, possible duplicate people. Each item has a stable id; questions first. keep marks items (a take is accepted); undo goes through the owning path: fact withdrawn, take rejected, page reverted (refused if edited since), newer conflicting fact withdrawn, duplicate pair recorded as different. dry_run previews undo. No LLM.
+
+Call shape: `{} or {action: keep|undo, ids: [..]}`
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `action` | string (one of `list`, `keep`, `undo`) | no | list (default), keep or undo. |
+| `ids` | integer[] | no | Item ids from list, at most 100 (keep/undo). |
+| `since` | string | no | ISO date or timestamp, within 30 days; default 24 hours ago. |
+| `limit` | integer (1–100) | no | Most items listed (default 15). |
+| `kinds` | string[] | no | Only these kinds. |
+| `reason` | string | no | Why it was wrong; recorded on the undo. |
+| `dry_run` | boolean | no | With undo: what each undo would do; changes nothing. |
 
 ### set_take_status
 

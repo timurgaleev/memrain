@@ -1375,6 +1375,8 @@ describe("admin overview charts, graph hubs and onboarding", () => {
           alerts: { done: false },
           passkeys: { done: false, count: 0 },
         },
+        // The first read starts the setup clock; no step is done yet.
+        timing: { started_at: expect.any(String), first_done: {}, setup_minutes: null },
       });
     });
     await withEnv({ MEMRAIN_PUBLIC_URL: undefined }, async () => {

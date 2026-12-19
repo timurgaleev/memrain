@@ -121,7 +121,7 @@ export function FactsPanel({ account: a, onClose, onSaved }: {
         )}
         <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>Close</button>
         {canTurnOn && (
-          <p id={`${id}-cap-hint`} className="muted small" style={{ flexBasis: "100%" }}>
+          <p id={`${id}-cap-hint`} className="muted small basis-full">
             Above $0 and at most ${view.max_cap_usd} a day. Turning it on or raising the cap asks for your passkey. A change
             applies from the next run; a run already under way finishes at the cap it started with.
           </p>

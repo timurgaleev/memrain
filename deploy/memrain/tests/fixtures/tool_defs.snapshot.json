@@ -1071,6 +1071,10 @@
           "type": "string",
           "description": "Optional retry id (1-128 chars), retained 7 days. Same id+args replays the first result (replayed:true) without writing; changed args refused."
         },
+        "facet": {
+          "type": "string",
+          "description": "Save a profile fact about yourself: size.<item>, brand, diet, allergy, style, constraint, schedule, household, instruction or other. Sets claim_metric; entity_slug defaults to your profile."
+        },
         "replaces": {
           "type": "integer",
           "minimum": 1,
@@ -2089,6 +2093,140 @@
     }
   },
   {
+    "name": "correct",
+    "description": "Only when the user states a standing rule (rule, their words): saves rules/me/<name> and replaces (corrected_fact) or withdraws fact_id in one call. The brain owner's rule is active at once; anyone else's stays proposed, fact unchanged, until the owner approves (next says so). A fact fix with no rule: add_fact with replaces. {rule_id} reads a rule; the owner passes decision approve/reject/retire. dry_run previews. No LLM.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "rule": {
+          "type": "string",
+          "description": "The standing rule in the user's words, at most 300 characters."
+        },
+        "fact_id": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The wrong fact (entity_facts id)."
+        },
+        "corrected_fact": {
+          "type": "string",
+          "description": "The right fact; omit to withdraw fact_id."
+        },
+        "entity": {
+          "type": "string",
+          "description": "The page the fact is about; defaults to the fact's own."
+        },
+        "rule_id": {
+          "type": "string",
+          "description": "rules/me/<name>: read that rule, or decide it."
+        },
+        "decision": {
+          "type": "string",
+          "enum": [
+            "approve",
+            "reject",
+            "retire"
+          ],
+          "description": "With rule_id, owner only."
+        },
+        "dry_run": {
+          "type": "boolean",
+          "description": "Preview the rule and the fact change; writes nothing."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "learned",
+    "description": "Brain owner only: what the background runs learned since `since` (default the last 24 h): facts extractors saved, conflicting claims, proposed takes, pages the enrichment pass filled, possible duplicate people. Each item has a stable id; questions first. keep marks items (a take is accepted); undo goes through the owning path: fact withdrawn, take rejected, page reverted (refused if edited since), newer conflicting fact withdrawn, duplicate pair recorded as different. dry_run previews undo. No LLM.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "list",
+            "keep",
+            "undo"
+          ],
+          "description": "list (default), keep or undo."
+        },
+        "ids": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "description": "Item ids from list, at most 100 (keep/undo)."
+        },
+        "since": {
+          "type": "string",
+          "description": "ISO date or timestamp, within 30 days; default 24 hours ago."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "Most items listed (default 15)."
+        },
+        "kinds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "fact_added",
+              "conflict_found",
+              "take_proposed",
+              "page_filled",
+              "duplicate_to_confirm"
+            ]
+          },
+          "description": "Only these kinds."
+        },
+        "reason": {
+          "type": "string",
+          "description": "Why it was wrong; recorded on the undo."
+        },
+        "dry_run": {
+          "type": "boolean",
+          "description": "With undo: what each undo would do; changes nothing."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "check_claims",
+    "description": "Check the numbers in a draft before stating them, against allowed-claims pages you can read (frontmatter claims: allowed; dated lines like `- 2026-03-01: ARR is $2.1M`). Per sentence: supported (with the cited line), conflicts (lines with another number) or not_found, which means no allowed claim covers it, not that it is false. Pages written by an agent or from outside text are skipped. No LLM.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "description": "The draft, at most 20,000 characters."
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "get_brain_identity",
     "description": "Brain identity + counters for a thin-client banner. Returns the running version, the storage engine kind, and corpus counts (documents / chunks / embeddings / pages / sources) plus the brain's earliest created_at. Counts only — no slugs, titles, or bodies. Cheap; no Bedrock.",
     "inputSchema": {
@@ -2103,10 +2241,18 @@
   },
   {
     "name": "whoami",
-    "description": "Show the calling identity and grant: client_id, scopes, write_source, read_sources, is_public, operator, bound_slug_prefixes, takes_holders, budget_usd_per_day, spent_today_usd, spend_id, callable_tools and tool_packs. Unscoped read_sources is null; absent grant fields are null. callable_tools is every tool you may call, listed or in an unloaded pack. Reveals only the caller's auth context, no corpus or Bedrock call.",
+    "description": "Show the calling identity and grant: client_id, scopes, write_source, read_sources, is_public, operator, bound_slug_prefixes, takes_holders, budget_usd_per_day, spent_today_usd, spend_id, callable_tools and tool_packs. Unscoped read_sources is null; absent grant fields are null. callable_tools is every tool you may call, listed or in an unloaded pack. explain names tools: each comes back callable or not, with reason and fix. Reveals only the caller's auth context, no corpus or Bedrock call.",
     "inputSchema": {
       "type": "object",
-      "properties": {},
+      "properties": {
+        "explain": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Tool names (at most 20) to explain: callable, reason, fix."
+        }
+      },
       "additionalProperties": false
     },
     "annotations": {
@@ -2128,7 +2274,8 @@
             "graph",
             "chronicle",
             "ontology",
-            "ops"
+            "ops",
+            "review"
           ],
           "description": "Pack to add."
         },
@@ -2752,6 +2899,14 @@
             "external"
           ],
           "description": "Lowest tier kept for cards, facts, core."
+        },
+        "include_rules": {
+          "type": "boolean",
+          "description": "Add your active standing rules (saved with correct) as a labelled rules section."
+        },
+        "profile": {
+          "type": "boolean",
+          "description": "Add your own profile (facts saved with add_fact facet) as a labelled profile block."
         }
       },
       "additionalProperties": false

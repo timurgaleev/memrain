@@ -14,7 +14,7 @@ shares or deletes a file. Every request it sends to Microsoft Graph is a read.
   OneDrive, personal or work. Files other people shared with the account sit
   in their drives, not in this one, and are not read.
 - **SharePoint** (service `sharepoint`): the document libraries of the sites
-  you choose on the Connections page (the account's `sharepoint_sites`
+  you choose on the Sources page (the account's `sharepoint_sites`
   setting), and nothing else.
   Without that list SharePoint reads no site at all; Memrain never walks the
   tenant's sites on its own. See [Choose the SharePoint sites](#5-choose-the-sharepoint-sites).
@@ -140,7 +140,7 @@ console instead ([MICROSOFT.md Part 5](./MICROSOFT.md#part-5-approve-memrain-for
 docker exec deploy-memrain-1 bun run src/cli.ts sources register my-files --kind drive --path-prefix drive/
 ```
 
-The Connections page offers OneDrive and SharePoint only for a source of kind
+The Sources page offers OneDrive and SharePoint only for a source of kind
 `drive` (migration 203). One account can carry both services into one source,
 or use one source each. OneDrive is the account's own files; SharePoint is the
 company's sites, which you choose after connecting ([step 5](#5-choose-the-sharepoint-sites)).
@@ -194,7 +194,7 @@ Every run resolves the chosen sites to their document libraries again, so a
 library added to a chosen site is picked up. A chosen site Graph no longer
 finds is skipped with a warning in the log. Unticking a site stops its sync;
 the pages already synced from it stay until you delete the account's data
-from the Connections page.
+from the Sources page.
 
 For automation, the picker writes the account setting `sharepoint_sites`
 (its `config`), the list of sites whose document libraries are read. Each

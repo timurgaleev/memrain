@@ -65,6 +65,28 @@ marked; this section is the one that stands.
   Code callers without a visible starting definition retain the stricter
   identity boundary.
 
+## Follow-ups from correct, learned and check_claims (0.34.0)
+
+- `check_claims` re-reads the words and numbers of every allowed line for each
+  claim, and lines per page are not capped (pages are, at 200). A very long
+  allowed-claims page and a long draft cost CPU on the event loop: compute each
+  line's words and numbers once and cap claims and lines per call.
+- `correct`: a fact step whose runner is still writing after the 5-minute stale
+  window can be taken over and run twice (two replacement facts). Make the
+  replace conditional on the old fact still being live in the same transaction.
+- `learned` undo marks the item `undone` before the owning path runs; a crash in
+  between leaves it decided with nothing undone. Mark it after, or let a
+  re-undo retry an item whose target is still live.
+- `whoami {explain: ["learned"]}` reports it callable while folder rules are on,
+  where the call is refused. Apply the same folder check in the explanation.
+- `correct {rule_id, decision}` from an owner credential looks only in that
+  credential's write source, so a rule another credential proposed in a
+  different source is decided from the brain host or the operator path. Let an
+  owner credential find rules across the sources it reads.
+- `learned` caps the candidate rows at 500 before it sorts questions first, so
+  with more than 500 newer changes a pending conflict or duplicate question can
+  fall off the list. Order by question first inside the query.
+
 ## Follow-ups from the purge cleanup of synthesis output
 
 - **Connector retention still misses legacy atom pages.** Retention finds the

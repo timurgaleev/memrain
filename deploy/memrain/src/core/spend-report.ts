@@ -101,13 +101,19 @@ const CHAT_GROUPS = {
   by_day: { column: UTC_DAY, order: "key" },
 } as const;
 
-export async function spendReport(engine: Engine, opts: { days?: number; now?: Date } = {}): Promise<SpendReport> {
-  const days = opts.days ?? 7;
+/**
+ * `month`: the window is the current UTC month so far instead of the last
+ * `days` days, and `days` reports how many of its days have begun.
+ */
+export async function spendReport(engine: Engine, opts: { days?: number; now?: Date; month?: boolean } = {}): Promise<SpendReport> {
+  const now = opts.now ?? new Date();
+  const days = opts.month ? now.getUTCDate() : opts.days ?? 7;
   if (!Number.isInteger(days) || days < 1 || days > 366) {
     throw new Error(`days must be a whole number from 1 to 366 (got ${days})`);
   }
-  const now = opts.now ?? new Date();
-  const since = new Date(now.getTime() - days * 86_400_000).toISOString();
+  const since = opts.month
+    ? new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString()
+    : new Date(now.getTime() - days * 86_400_000).toISOString();
 
   const groups = {} as Record<keyof typeof GROUPS, SpendGroup[]>;
   for (const [name, g] of Object.entries(GROUPS) as [keyof typeof GROUPS, (typeof GROUPS)[keyof typeof GROUPS]][]) {

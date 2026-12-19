@@ -175,7 +175,7 @@ export function ingressRefusal(
  * whatever MEMRAIN_TENANT_FAIL_CLOSED says: their unscoped fallback would
  * reach every source's rows.
  */
-const FAIL_CLOSED_WRITE_TOOLS: ReadonlySet<string> = new Set(["loops_update"]);
+const FAIL_CLOSED_WRITE_TOOLS: ReadonlySet<string> = new Set(["loops_update", "correct"]);
 
 /**
  * The per-credential gates dispatch applies before any handler runs, in the

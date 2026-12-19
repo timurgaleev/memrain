@@ -13,7 +13,7 @@
  */
 import { TOOL_DEFS } from "./tool_defs.ts";
 
-export const TOOL_PACK_NAMES = ["code", "takes", "graph", "chronicle", "ontology", "ops"] as const;
+export const TOOL_PACK_NAMES = ["code", "takes", "graph", "chronicle", "ontology", "ops", "review"] as const;
 export type ToolPackName = typeof TOOL_PACK_NAMES[number];
 
 export interface ToolPackSpec {
@@ -30,7 +30,7 @@ export const CORE_TOOLS: ReadonlySet<string> = new Set([
   "page_revert", "page_versions",
   "link", "unlink", "get_links", "backlinks", "get_chunks", "resolve_slugs",
   "add_tag", "remove_tag", "get_tags",
-  "add_fact", "forget_fact", "fact_supersessions", "entity_facts", "entity_recall", "entity_timeline", "add_timeline_event",
+  "add_fact", "forget_fact", "correct", "fact_supersessions", "entity_facts", "entity_recall", "entity_timeline", "add_timeline_event",
   "loops_list", "loops_update",
   "list_skills", "get_skill", "list_brain_skillpack",
   "get_recent_transcripts", "extract_facts", "log_friction", "sources_list",
@@ -84,6 +84,11 @@ export const TOOL_PACKS: Readonly<Record<ToolPackName, ToolPackSpec>> = {
       "extraction_review", "purge_deleted_pages", "index", "log_ingest", "get_ingest_log", "put_raw_data",
       "get_raw_data", "submit_agent", "get_agent_job", "source_health", "sources_status",
     ]),
+  },
+  review: {
+    name: "review",
+    summary: "What the background runs learned (keep and undo by id), and number checks of a draft against allowed claims.",
+    ops: new Set(["learned", "check_claims"]),
   },
 };
 

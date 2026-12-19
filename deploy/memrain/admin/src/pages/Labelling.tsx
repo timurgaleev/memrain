@@ -3,6 +3,7 @@ import { api } from "../api.ts";
 import { useAsync } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
+import { InfoTip } from "../components/InfoTip.tsx";
 import { fmtAgo } from "../lib/format.ts";
 import { latestOnly, parseTagInput } from "../lib/labels.ts";
 import type { EvalCandidate, EvalCandidateList, EvalPreview } from "../admin-types.ts";
@@ -96,12 +97,15 @@ export function LabellingPage() {
     <>
       <div className="page-head">
         <div className="page-head-text">
-          <h1 className="page-title">Labelling</h1>
-          <PageIntro>
-            Turn real queries into the live eval set. Open a captured query, mark every document that answers it, add tags
-            such as intent:topic or kind:alias, and save. Labels feed memrain eval promote --live. Leave the split on auto so
-            three in ten go to the sealed set by a hash of the query.
-          </PageIntro>
+          <h1 className="page-title">
+            Labelling{" "}
+            <InfoTip label="Labelling">
+              Open a captured query, mark every document that answers it, add tags such as intent:topic or kind:alias, and
+              save. Labels feed memrain eval promote --live. Leave the split on auto so three in ten go to the sealed set by
+              a hash of the query.
+            </InfoTip>
+          </h1>
+          <PageIntro>Turn real searches into the test set that measures search quality.</PageIntro>
         </div>
       </div>
 

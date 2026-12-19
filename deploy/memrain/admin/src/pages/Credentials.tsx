@@ -7,6 +7,20 @@ import { Dialog } from "../components/Dialog.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
 import { CredentialReads } from "../components/CollectionChange.tsx";
 import { copyText } from "../lib/clipboard.ts";
+import { AppSetup } from "../components/AppSetup.tsx";
+import { CHATGPT_CALLBACK, CLAUDE_AI_CALLBACKS } from "../lib/onboarding.ts";
+import { CLAUDE_CODE_CALLBACK } from "../lib/app-setup.ts";
+
+// The callback addresses each client signs in through, to fill the form with one click.
+const CALLBACK_PRESETS: ReadonlyArray<{ label: string; uris: readonly string[] }> = [
+  { label: "Claude.ai", uris: CLAUDE_AI_CALLBACKS },
+  { label: "ChatGPT", uris: [CHATGPT_CALLBACK] },
+  { label: "Claude Code", uris: [CLAUDE_CODE_CALLBACK] },
+];
+const mergeUris = (typed: string, add: readonly string[]) => {
+  const have = typed.split(",").map((s) => s.trim()).filter(Boolean);
+  return [...have, ...add.filter((u) => !have.includes(u))].join(", ");
+};
 
 // Credentials section of the Agents page: the unified view over OAuth
 // clients + legacy API keys (personal access tokens), with per-credential
@@ -107,7 +121,7 @@ export function CredentialsSection({ setError }: { setError: (s: string) => void
 
   return (
     <>
-      <h2 className="page-title" style={{ fontSize: 18, marginTop: 28 }}>
+      <h2 className="page-title section-page-title">
         Credentials{" "}
         <InfoTip label="Credentials">
           Each row is one way into your brain: an app that signs in (OAuth client, such as ChatGPT or Claude) or a key you created
@@ -120,7 +134,7 @@ export function CredentialsSection({ setError }: { setError: (s: string) => void
       </div>
 
       {rows.length === 0 ? (
-        <div className="feed-empty">No apps or keys yet. Apps like ChatGPT and Claude appear here once they connect; or create a key.</div>
+        <div className="feed-empty">No apps or keys yet. Use Add an app for Claude.ai or ChatGPT, or Create a key for a command-line tool such as Claude Code.</div>
       ) : (
         <div className="table-wrap">
           <table className="stack-table">
@@ -138,7 +152,7 @@ export function CredentialsSection({ setError }: { setError: (s: string) => void
                   <tr key={key}>
                     <th scope="row">
                       <span className="mono" title={r.id}>{r.name}</span>
-                      {!active && <span className="badge badge-off" style={{ marginLeft: 6 }}>{r.status}</span>}
+                      {!active && <span className="badge badge-off ml-2">{r.status}</span>}
                     </th>
                     <td data-label="Type">{r.auth_type === "oauth" ? "App sign-in" : "Key"}</td>
                     <td data-label="It may">{r.scope ? r.scope.split(/[\s,]+/).filter(Boolean).join(", ") : "nothing"}</td>
@@ -221,20 +235,20 @@ function TokenGrantView({ row, onClose }: { row: CredentialRow; onClose: () => v
   ];
   return (
     <Dialog title={`Permissions: ${row.name}`} onClose={onClose}>
-      <p style={{ fontSize: 12, marginTop: 0 }}>
+      <p className="text-xs mt-0">
         What this key may do. Only whoever runs the server changes these (<code>memrain auth permissions</code>); what it
         can see is chosen below.
       </p>
       <dl>
         {fields.map(([label, value]) => (
-          <div key={label} style={{ marginBottom: 8 }}>
-            <dt style={{ fontSize: 12 }}>{label}</dt>
-            <dd className="mono" style={{ margin: 0 }}>{value}</dd>
+          <div key={label} className="mb-2">
+            <dt className="text-xs">{label}</dt>
+            <dd className="mono m-0">{value}</dd>
           </div>
         ))}
       </dl>
       <CredentialReads kind="token" id={row.name} member={row.member_id ?? null} />
-      <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 12 }}>
+      <div className="row-end mt-3">
         <button className="btn btn-primary" onClick={onClose}>Close</button>
       </div>
     </Dialog>
@@ -252,12 +266,12 @@ function SecretOnce({ label, value }: { label: string; value: string }) {
     }
   };
   return (
-    <div style={{ marginBottom: 12 }}>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+    <div className="mb-3">
+      <div className="row-between mb-1">
         <label>{label}</label>
-        <button className="btn btn-secondary" style={{ fontSize: 12 }} onClick={copy}>{copied ? "Copied" : "Copy"}</button>
+        <button className="btn btn-secondary text-xs" onClick={copy}>{copied ? "Copied" : "Copy"}</button>
       </div>
-      <pre className="mono" style={{ margin: 0, padding: 8, overflowX: "auto", fontSize: 12, whiteSpace: "pre-wrap", wordBreak: "break-all" }}>
+      <pre className="mono code-out">
         {value}
       </pre>
     </div>
@@ -283,29 +297,31 @@ function MintApiKeyModal({ onClose, onDone, setError }: { onClose: () => void; o
   };
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
-      <div className="modal" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-title">Mint API key</div>
+    // Once the key is on screen a stray click outside must not close it: the key is shown only here.
+    <div className="modal-overlay" onClick={minted ? undefined : onClose}>
+      <div className={`modal${minted ? " modal-lg" : ""}`} onClick={(e) => e.stopPropagation()}>
+        <div className="modal-title">{minted ? `Key ${minted.name} created` : "Create a key"}</div>
         {minted ? (
           <>
-            <div style={{ marginBottom: 8, fontSize: 13 }}>
-              Store the token now — only its hash persists.
+            <div className="mb-2 text-sm">
+              Copy the key now: it is shown once, and only its hash is kept.
             </div>
-            <SecretOnce label={`Token — ${minted.name}`} value={minted.token} />
-            <div style={{ display: "flex", justifyContent: "flex-end" }}>
+            <SecretOnce label={`Key: ${minted.name}`} value={minted.token} />
+            <AppSetup cred={{ kind: "token", name: minted.name, token: minted.token }} />
+            <div className="row-end">
               <button className="btn btn-primary" onClick={onClose}>Done</button>
             </div>
           </>
         ) : (
           <>
-            <div style={{ marginBottom: 16 }}>
+            <div className="mb-4">
               <label>Key name</label>
               <input value={name} onChange={(e) => setName(e.target.value)} placeholder="my-agent" />
             </div>
-            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            <div className="row-end">
               <button className="btn btn-secondary" onClick={onClose}>Cancel</button>
               <button className="btn btn-primary" disabled={busy || name.trim() === ""} onClick={submit}>
-                {busy ? "Minting..." : "Mint"}
+                {busy ? "Creating…" : "Create key"}
               </button>
             </div>
           </>
@@ -323,7 +339,7 @@ function RegisterClientModal({ onClose, onDone, setError }: { onClose: () => voi
   const [source, setSource] = useState("");
   const [read, setRead] = useState("");
   const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<{ client_id: string; client_secret: string | null } | null>(null);
+  const [result, setResult] = useState<{ client_id: string; client_secret: string | null; redirect_uris: string[] } | null>(null);
 
   const submit = async () => {
     setBusy(true);
@@ -336,7 +352,7 @@ function RegisterClientModal({ onClose, onDone, setError }: { onClose: () => voi
       if (source.trim() !== "") payload.source = source.trim();
       if (readIds.length > 0) payload.read = readIds;
       const r = (await withReauth(() => api.registerClient(payload))) as { client_id: string; client_secret: string | null };
-      setResult(r);
+      setResult({ ...r, redirect_uris: uris });
       onDone();
     } catch (e) {
       setError(String((e as Error).message ?? e));
@@ -346,52 +362,59 @@ function RegisterClientModal({ onClose, onDone, setError }: { onClose: () => voi
   };
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
-      <div className="modal" style={{ maxWidth: 560 }} onClick={(e) => e.stopPropagation()}>
-        <div className="modal-title">Register OAuth client</div>
+    <div className="modal-overlay" onClick={result ? undefined : onClose}>
+      <div className={`modal ${result ? "modal-lg" : "modal-md"}`} onClick={(e) => e.stopPropagation()}>
+        <div className="modal-title">{result ? "App added" : "Add an app"}</div>
         {result ? (
           <>
-            <div style={{ marginBottom: 8, fontSize: 13 }}>
+            <div className="mb-2 text-sm">
               {result.client_secret
-                ? "Store the client secret now — it is not recoverable."
-                : "Public client — no secret minted; PKCE authenticates."}
+                ? "Copy the client secret now: it is shown once and cannot be recovered."
+                : "This app has no secret: it proves itself with PKCE when it signs in."}
             </div>
             <SecretOnce label="Client ID" value={result.client_id} />
             {result.client_secret && <SecretOnce label="Client secret" value={result.client_secret} />}
-            <div style={{ display: "flex", justifyContent: "flex-end" }}>
+            <AppSetup cred={{ kind: "oauth", clientId: result.client_id, clientSecret: result.client_secret, redirectUris: result.redirect_uris }} />
+            <div className="row-end">
               <button className="btn btn-primary" onClick={onClose}>Done</button>
             </div>
           </>
         ) : (
           <>
-            <div style={{ marginBottom: 12 }}>
+            <div className="mb-3">
               <label>Client name</label>
               <input value={name} onChange={(e) => setName(e.target.value)} placeholder="claude-web" />
             </div>
-            <div style={{ marginBottom: 12 }}>
+            <div className="mb-3">
               <label>Scopes (space-separated)</label>
               <input value={scopes} onChange={(e) => setScopes(e.target.value)} placeholder="read write" />
             </div>
-            <div style={{ marginBottom: 12 }}>
+            <div className="mb-3">
               <label>Redirect URIs (comma-separated — makes it a browser client)</label>
               <input value={redirectUris} onChange={(e) => setRedirectUris(e.target.value)} placeholder="https://example.com/callback" />
+              <div className="row mt-1 text-xs">
+                <span className="text-muted">Fill in for</span>
+                {CALLBACK_PRESETS.map((p) => (
+                  <button key={p.label} type="button" className="btn-link" onClick={() => setRedirectUris(mergeUris(redirectUris, p.uris))}>{p.label}</button>
+                ))}
+              </div>
             </div>
-            <div style={{ marginBottom: 12 }}>
+            <div className="mb-3">
               <label>Token TTL seconds (optional — empty = server default)</label>
               <input value={ttl} onChange={(e) => setTtl(e.target.value)} placeholder="3600" />
             </div>
-            <div style={{ marginBottom: 12 }}>
+            <div className="mb-3">
               <label>Write source id (optional — default tenant when empty)</label>
               <input value={source} onChange={(e) => setSource(e.target.value)} placeholder="acme" />
             </div>
-            <div style={{ marginBottom: 16 }}>
+            <div className="mb-4">
               <label>Federated read ids (comma-separated, optional)</label>
               <input value={read} onChange={(e) => setRead(e.target.value)} placeholder="acme, shared" />
             </div>
-            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end" }}>
+            <div className="row-end">
               <button className="btn btn-secondary" onClick={onClose}>Cancel</button>
               <button className="btn btn-primary" disabled={busy || name.trim() === ""} onClick={submit}>
-                {busy ? "Registering..." : "Register"}
+                {busy ? "Adding…" : "Add app"}
               </button>
             </div>
           </>

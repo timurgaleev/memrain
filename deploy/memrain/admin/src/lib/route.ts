@@ -5,17 +5,24 @@ export type RouteName =
   | "login" | "overview" | "ask" | "office" | "search" | "pages" | "page" | "entity" | "graph"
   | "timeline" | "spend" | "agents" | "log" | "jobs" | "calibration" | "glossary" | "setup"
   | "enroll" | "security" | "notifications" | "connections" | "autonomy" | "approvals" | "labelling"
-  | "access" | "collections" | "features" | "settings";
+  | "access" | "collections" | "features" | "settings" | "activity";
 
 /** `quote` is a passage a page link asks the page view to highlight (`#page/<slug>?q=<quote>`). */
 export interface Route { name: RouteName; param: string | null; quote?: string }
 
-const NAMES: ReadonlySet<string> = new Set<RouteName>([
+export const ROUTE_NAMES: ReadonlySet<RouteName> = new Set<RouteName>([
   "login", "overview", "ask", "office", "search", "pages", "page", "entity", "graph",
   "timeline", "spend", "agents", "log", "jobs", "calibration", "glossary", "setup",
   "enroll", "security", "notifications", "connections", "autonomy", "approvals", "labelling",
-  "access", "collections", "features", "settings",
+  "access", "collections", "features", "settings", "activity",
 ]);
+
+const NAMES: ReadonlySet<string> = ROUTE_NAMES;
+
+// The sidebar items' own names, each landing on the item's first tab (lib/nav.ts).
+const ALIASES: Readonly<Record<string, RouteName>> = {
+  home: "overview", dashboard: "overview", library: "search", sources: "connections", people: "access", sharing: "access", help: "setup", status: "activity",
+};
 
 export function parseHash(hash: string): Route {
   let s = hash.startsWith("#") ? hash.slice(1) : hash;
@@ -23,8 +30,8 @@ export function parseHash(hash: string): Route {
   const cut = s.indexOf("/");
   const head = cut === -1 ? s : s.slice(0, cut);
   let rest = cut === -1 ? "" : s.slice(cut + 1);
-  // `#dashboard` bookmarks predate the Overview page.
-  const name: RouteName = head === "" || head === "dashboard" || !NAMES.has(head) ? "overview" : (head as RouteName);
+  // `#dashboard` bookmarks predate the Overview page; an unknown name lands on Home.
+  const name: RouteName = Object.hasOwn(ALIASES, head) ? ALIASES[head]! : NAMES.has(head) ? (head as RouteName) : "overview";
   // A page link's quote follows the first raw "?": buildHash encodes any "?" in the slug.
   let quote = "";
   const ask = name === "page" ? rest.indexOf("?") : -1;

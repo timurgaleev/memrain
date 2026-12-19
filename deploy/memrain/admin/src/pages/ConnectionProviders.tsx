@@ -2,6 +2,7 @@ import { useId, useState } from "react";
 import { automationApi } from "../api-automation.ts";
 import { CopyField } from "../components/CopyField.tsx";
 import { Dialog } from "../components/Dialog.tsx";
+import { InfoTip } from "../components/InfoTip.tsx";
 import {
   adminConsentErrorCopy,
   adminConsentLine,
@@ -169,7 +170,15 @@ export function ProviderPanel({ provider: p, sources, accounts, client, adminCon
         )}
         {p.auth === "api_key" && (
           <div className="field connect-key">
-            <label htmlFor={keyField}>{keyView.label}</label>
+            <span className="label-row">
+              <label htmlFor={keyField}>{keyView.label}</label>
+              {p.id === "github" && (
+                <InfoTip label="the GitHub token">
+                  GitHub opens its page for a new fine-grained token: pick the repositories, give read-only access to Issues and Pull
+                  requests, then paste the token here. Classic tokens (ghp_…) don't work. After saving, choose the repositories under Manage.
+                </InfoTip>
+              )}
+            </span>
             <input
               id={keyField}
               type="password"
@@ -183,7 +192,13 @@ export function ProviderPanel({ provider: p, sources, accounts, client, adminCon
         )}
         {takesPaste && (
           <div className="field connect-key">
-            <label htmlFor={keyField}>{name} bot token (optional)</label>
+            <span className="label-row">
+              <label htmlFor={keyField}>{name} bot token (optional)</label>
+              <InfoTip label="the bot token" textId={`${keyField}-hint`}>
+                Leave the token empty to sign in to {name} with an app. Or paste the Bot User OAuth Token of an internal app you created for
+                this workspace; it is checked with {name} and may only read.
+              </InfoTip>
+            </span>
             <input
               id={keyField}
               type="password"
@@ -200,23 +215,13 @@ export function ProviderPanel({ provider: p, sources, accounts, client, adminCon
           {busy ? (p.auth === "oauth" && !pasted ? "Opening…" : "Checking…") : p.auth === "api_key" ? keyView.submit : connectButtonLabel(p.id, services)}
         </button>
       </form>
-      {p.id === "github" && (
-        <p className="hint">
-          GitHub opens its page for a new fine-grained token: pick the repositories, give read-only access to Issues and Pull requests,
-          then paste the token here. Classic tokens (ghp_…) don't work. After saving, choose the repositories under Manage.
-        </p>
-      )}
       {soloChosen(p, services) && (
         <p className="hint">
-          Signs you in to {name} as yourself and reads every channel, group message and direct message you are in into the
-          chat source you pick. It must be an owner-only source (<code>memrain sources owner-only &lt;source&gt; on</code>), so nobody
-          else reads your messages. Each person connects their own from their own page.
-        </p>
-      )}
-      {takesPaste && (
-        <p className="hint" id={`${keyField}-hint`}>
-          Leave the token empty to sign in to {name} with an app. Or paste the Bot User OAuth Token of an internal app you created for this
-          workspace; it is checked with {name} and may only read.
+          It reads every channel, group message and direct message you are in, private ones included. Save it into an owner-only chat
+          source (<code>memrain sources owner-only &lt;source&gt; on</code>), so nobody else reads your messages.{" "}
+          <InfoTip label={`your own ${name}`}>
+            Signs you in to {name} as yourself and reads into the chat source you pick. Each person connects their own from their own page.
+          </InfoTip>
         </p>
       )}
       {services.length > 0 && fitting.length === 0 && (
@@ -309,11 +314,15 @@ function TenantFields({ choice, directory, invalid, onChoice, onDirectory }: {
   return (
     <>
       <div className="field">
-        <label htmlFor={whoField}>Who can sign in</label>
+        <span className="label-row">
+          <label htmlFor={whoField}>Who can sign in</label>
+          <InfoTip label="account types">
+            It must match the app's supported account types. To read a personal and a work account with one app, choose common.
+          </InfoTip>
+        </span>
         <select id={whoField} value={choice} onChange={(e) => onChoice(e.target.value as TenantChoice)}>
           {TENANT_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
         </select>
-        <p className="hint">It must match the app's supported account types. To read a personal and a work account with one app, choose common.</p>
       </div>
       {choice === "tenant" && (
         <div className="field">
@@ -435,15 +444,17 @@ function OwnAppSettings({ provider: p, client, onDone, onError }: {
         ) : (
           <p className="hint">Set <code>MEMRAIN_PUBLIC_URL</code> to the brain's https address first; the redirect URL is built from it.</p>
         )}
-        {p.id === "microsoft" && (
-          <p className="hint">
-            The client ID is the app's Application (client) ID on its Overview page. The secret is the Value column under
-            Certificates &amp; secrets, shown once when you add it; the Secret ID beside it is not the secret.
-          </p>
-        )}
         <form className="own-app-form" onSubmit={(e) => { e.preventDefault(); void save(); }}>
           <div className="field">
-            <label htmlFor={idField}>Client ID</label>
+            <span className="label-row">
+              <label htmlFor={idField}>Client ID</label>
+              {p.id === "microsoft" && (
+                <InfoTip label="where to find the Microsoft values">
+                  The client ID is the app's Application (client) ID on its Overview page. The secret is the Value column under
+                  Certificates &amp; secrets, shown once when you add it; the Secret ID beside it is not the secret.
+                </InfoTip>
+              )}
+            </span>
             <input id={idField} value={clientId} autoComplete="off" spellCheck={false} onChange={(e) => setClientId(e.target.value)} />
           </div>
           <div className="field">
@@ -485,9 +496,10 @@ function OwnAppSettings({ provider: p, client, onDone, onError }: {
         <Dialog title={`Replace your ${name} app?`} onClose={() => setAskReplace(null)}>
           <p className="dialog-text">
             {askReplace.accounts === 1 ? "One connected account renews" : `${askReplace.accounts} connected accounts renew`} its access with
-            {client ? <> <span className="mono">{client.client_id}</span></> : " the server's app"}. Access granted to one app cannot be
-            renewed by another, so after the replacement every connected {name} account stops syncing until you choose
-            {" "}<strong>Reconnect</strong> on its row. To renew an expiring secret, keep the same client ID: that needs no reconnect.
+            {client ? <> <span className="mono">{client.client_id}</span></> : " the server's app"}. After the replacement every connected
+            {" "}{name} account stops syncing until you choose <strong>Reconnect</strong> on its row. To renew an expiring secret, keep the
+            same client ID: that needs no reconnect.{" "}
+            <InfoTip label="replacing an app">Access granted to one app cannot be renewed by another.</InfoTip>
           </p>
           <div className="dialog-actions">
             <button className="btn btn-secondary" onClick={() => setAskReplace(null)}>Cancel</button>

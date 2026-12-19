@@ -1,6 +1,7 @@
-import { useState, useEffect, useCallback, useId } from "react";
+import { useState, useEffect, useCallback, useId, useRef } from "react";
 import { LoginPage } from "./pages/Login";
 import { OverviewPage } from "./pages/Overview.tsx";
+import { StatusPage } from "./pages/Status.tsx";
 import { OfficePage } from "./pages/Office.tsx";
 import { AskPage } from "./pages/Ask.tsx";
 import { SearchPage } from "./pages/Search.tsx";
@@ -36,6 +37,7 @@ import { badgeText } from "./lib/notifications.ts";
 import { eventLabel, isPreAuthRoute, listOf } from "./lib/passkey.ts";
 import { buildHash, parseHash } from "./lib/route.ts";
 import type { Route, RouteName } from "./lib/route.ts";
+import { NAV, navPlace } from "./lib/nav.ts";
 
 interface PendingResume {
   handle?: string;
@@ -46,63 +48,6 @@ interface PendingResume {
   redirect_uri?: string | null;
   scope?: string | null;
 }
-
-const NAV: { section: string; items: { name: RouteName; label: string; also?: RouteName[] }[] }[] = [
-  {
-    section: "Brain",
-    items: [
-      { name: "overview", label: "Overview" },
-      { name: "ask", label: "Ask" },
-      { name: "office", label: "Office" },
-      { name: "search", label: "Search" },
-      { name: "pages", label: "Pages", also: ["page", "entity"] },
-      { name: "graph", label: "Graph" },
-      { name: "timeline", label: "Timeline" },
-    ],
-  },
-  {
-    section: "Operations",
-    items: [
-      { name: "notifications", label: "Notifications" },
-      { name: "spend", label: "Spend" },
-      { name: "jobs", label: "Jobs" },
-      { name: "log", label: "Request Log" },
-      { name: "agents", label: "Connect an app" },
-      { name: "calibration", label: "Calibration" },
-      { name: "labelling", label: "Labelling" },
-    ],
-  },
-  {
-    section: "Automation",
-    items: [
-      { name: "connections", label: "Connections" },
-      { name: "autonomy", label: "Autonomy" },
-      { name: "approvals", label: "Approvals" },
-    ],
-  },
-  {
-    section: "Sharing",
-    items: [
-      { name: "access", label: "Access" },
-      { name: "collections", label: "Collections" },
-    ],
-  },
-  {
-    section: "Account",
-    items: [
-      { name: "security", label: "Security" },
-      { name: "features", label: "Features" },
-      { name: "settings", label: "Settings" },
-    ],
-  },
-  {
-    section: "Help",
-    items: [
-      { name: "setup", label: "Setup guide" },
-      { name: "glossary", label: "Glossary" },
-    ],
-  },
-];
 
 function isTypingTarget(el: Element | null): boolean {
   if (!(el instanceof HTMLElement)) return false;
@@ -129,13 +74,18 @@ function BrandMark() {
   return (
     <svg viewBox="0 0 64 64" width="22" height="22" aria-hidden="true" fill="none" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round">
       <mask id={maskId} maskUnits="userSpaceOnUse">
-        <rect width="64" height="64" fill="#fff" />
-        <path d="M27.76 36.92 42.34 22.34" stroke="#000" strokeWidth="10" />
+        <rect width="64" height="64" fill="white" />
+        <path d="M27.76 36.92 42.34 22.34" stroke="black" strokeWidth="10" />
       </mask>
-      <path mask={`url(#${maskId})`} stroke="#8A93A8" d="M8 50V28a8 8 0 0 1 13.66-5.66l14.58 14.58" />
-      <path stroke="#FFFFFF" d="M36.24 36.92a6 6 0 1 1-8.48 0l14.58-14.58A8 8 0 0 1 56 28v22" />
+      <path mask={`url(#${maskId})`} className="brand-arc" d="M8 50V28a8 8 0 0 1 13.66-5.66l14.58 14.58" />
+      <path className="brand-loop" d="M36.24 36.92a6 6 0 1 1-8.48 0l14.58-14.58A8 8 0 0 1 56 28v22" />
     </svg>
   );
+}
+
+function UnreadBadge({ text }: { text: string }) {
+  if (text === "") return null;
+  return <><span className="badge badge-write nav-badge" aria-hidden="true">{text}</span><span className="sr-only">{text} unread</span></>;
 }
 
 function MenuIcon() {
@@ -168,6 +118,12 @@ export function App() {
     (signal) => api.notificationSummary(signal), [], { intervalMs: 60_000, enabled: signedIn },
   );
   const unreadBadge = badgeText(notificationSummary.data);
+  const place = navPlace(page);
+  const subnavRef = useRef<HTMLElement>(null);
+  // On a phone the tab row scrolls sideways: keep the open tab in view when a link lands on a later one.
+  useEffect(() => {
+    subnavRef.current?.querySelector('[aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [page]);
 
   useEffect(() => {
     const onHash = () => {
@@ -303,66 +259,54 @@ export function App() {
             <kbd>⌘K</kbd>
           </button>
         </div>
-        {NAV.map((group) => (
-          <div className="sidebar-nav" key={group.section}>
-            <div className="nav-section">{group.section}</div>
-            {group.items.map((item) => {
-              const current = page === item.name || (item.also?.includes(page) ?? false);
-              return (
-                <a
-                  key={item.name}
-                  href={buildHash({ name: item.name, param: null })}
-                  className={`nav-item ${current ? "active" : ""}`}
-                  aria-current={current ? "page" : undefined}
-                >
-                  {item.label}
-                  {item.name === "notifications" && unreadBadge !== "" && (
-                    <span className="badge badge-write" style={{ marginLeft: 8 }} aria-label={`${unreadBadge} unread`}>{unreadBadge}</span>
-                  )}
-                </a>
-              );
-            })}
-          </div>
-        ))}
-        <div style={{ marginTop: "auto", padding: "16px 12px", borderTop: "1px solid var(--border)" }}>
-          <button onClick={() => void handleSignOut()} className="btn btn-secondary" style={{ width: "100%", fontSize: 12 }}>
+        <div className="sidebar-nav">
+          {NAV.map((item) => {
+            const current = place?.item === item;
+            return (
+              <a
+                key={item.label}
+                href={buildHash({ name: item.tabs[0]!.name, param: null })}
+                className={`nav-item ${current ? "active" : ""}`}
+                // "page" only on the page the link opens; on another of its tabs the item is current, not the page.
+                aria-current={current ? (place.tab === item.tabs[0] ? "page" : "true") : undefined}
+              >
+                <span className="nav-label">{item.label}</span>
+                {item.label === "Activity" && <UnreadBadge text={unreadBadge} />}
+              </a>
+            );
+          })}
+        </div>
+        <div className="sidebar-foot">
+          <button onClick={() => void handleSignOut()} className="btn btn-secondary w-full text-xs">
             Sign out
           </button>
         </div>
       </nav>
       <main className="main">
         {pending && (
-          <div style={{
-            background: "rgba(136, 170, 255, 0.08)",
-            border: "1px solid rgba(136, 170, 255, 0.25)",
-            borderRadius: 8,
-            padding: "16px 18px",
-            marginBottom: 20,
-            fontSize: 13,
-            lineHeight: 1.6,
-          }}>
-            <div style={{ fontWeight: 600, marginBottom: 6 }}>
+          <div className="consent-panel">
+            <div className="strong mb-2">
               Send an authorization code to{" "}
-              <span style={{ fontFamily: "var(--font-mono)" }}>
+              <span className="mono-inherit">
                 {originOf(pending.redirect_uri) || "an unregistered callback"}
               </span>?
             </div>
-            <div style={{ color: "var(--text-secondary)" }}>
+            <div className="text-secondary">
               {/* The callback leads, because that is who actually receives the
                   credential; the name is client-supplied and can be anything. */}
-              Requested by <span style={{ fontFamily: "var(--font-mono)" }}>
+              Requested by <span className="mono-inherit">
                 {(pending.client_name || pending.client_id || "unknown client").slice(0, 60)}
               </span>
               {pending.scope ? `, granting "${pending.scope}"` : ""}
               {pending.resource ? `, for audience ${pending.resource}` : ""}. Full callback:{" "}
-              <span style={{ fontFamily: "var(--font-mono)", wordBreak: "break-all" }}>
+              <span className="mono-inherit break-all">
                 {pending.redirect_uri}
               </span>. Continue only if you started this.
             </div>
             {pendingError && (
-              <div style={{ marginTop: 10, color: "#ff8888" }}>{pendingError}</div>
+              <div className="mt-3 error-text">{pendingError}</div>
             )}
-            <div style={{ marginTop: 12, display: "flex", gap: 8 }}>
+            <div className="mt-3 row">
               <button className="btn btn-primary" onClick={confirmResume}>Continue</button>
               <button className="btn btn-secondary" onClick={dismissResume}>Not now</button>
             </div>
@@ -380,13 +324,29 @@ export function App() {
               </div>
             ))}
             {notices.some((n) => n.ackable !== false) && (
-              <button className="btn btn-secondary btn-sm" style={{ marginTop: 8 }} onClick={ackNotices}>
+              <button className="btn btn-secondary btn-sm mt-2" onClick={ackNotices}>
                 It was me, dismiss
               </button>
             )}
           </div>
         )}
+        {place && place.item.tabs.length > 1 && (
+          <nav className="subnav" aria-label={place.item.label} ref={subnavRef}>
+            {place.item.tabs.map((t) => (
+              <a
+                key={t.name}
+                href={buildHash({ name: t.name, param: null })}
+                className={`subnav-item${t === place.tab ? " active" : ""}`}
+                aria-current={t === place.tab ? "page" : undefined}
+              >
+                <span className="nav-label">{t.label}</span>
+                {t.name === "notifications" && <UnreadBadge text={unreadBadge} />}
+              </a>
+            ))}
+          </nav>
+        )}
         {page === "overview" && <OverviewPage />}
+        {page === "activity" && <StatusPage />}
         {page === "ask" && <AskPage threadId={route.param} />}
         {page === "office" && <OfficePage />}
         {page === "search" && <SearchPage query={route.param} />}

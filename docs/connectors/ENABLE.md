@@ -101,7 +101,7 @@ day counts against it. Pick a value you are happy to spend on a bad day.
 
 Each connector writes into a source of its own kind, never into a source that
 holds your notes: retention and upstream deletes only ever run in such a
-source. The Connections page offers only sources of the right kind, so
+source. The Sources page offers only sources of the right kind, so
 register one first (the id and prefix are yours to choose):
 
 ```bash
@@ -113,7 +113,7 @@ docker exec deploy-memrain-1 bun run src/cli.ts sources register team-chat --kin
 
 Then let your agents read it. A new source enters no token's or OAuth
 client's read set on its own, and Memrain never widens one for you. Once the
-source holds pages and no live credential reads it, the Connections page shows
+source holds pages and no live credential reads it, the Sources page shows
 a banner for it: "No chat can read <source> (<N> documents). Open it to:", with
 an unticked box for each token and OAuth client you hold. Tick the ones that
 should read it, press Preview to see each read set before and after, then
@@ -344,9 +344,9 @@ data is a separate, explicit action.
 | doctor: `connectors requested but closed: no connector key: ...` | The secret has no value yet, or fetch-secrets ran before you filled it | Fill it ([KEY.md](./KEY.md)), rerun `fetch-secrets.sh`, redeploy |
 | doctor: `... MEMRAIN_CONNECTOR_KEK must decode to 32 bytes` (or `is not base64`) | The value is not base64 of exactly 32 bytes | Put a new value in with [KEY.md](./KEY.md) step 3 before any account is connected |
 | `daemons status` shows `connector_sync` but it never runs | `MEMRAIN_DAEMONS` is not `1` in the running process, or no daily budget | Recheck steps 4 and 6; `status` says `MEMRAIN_DAEMONS is not 1` when that is it |
-| The admin Connections page answers `connectors_disabled` | Step 3 not applied, or the key failed to load | `docker exec deploy-memrain-1 bun run src/cli.ts doctor` names the reason |
-| An account shows `needs_reconnect` | The provider refused its token (expired or revoked). A reason with `unauthorized_client` (`connectors status` and `doctor` show it) means the provider would not renew this one account with the app: for a work account, its organization most likely disabled or removed the app, and only that account stops | Choose **Reconnect** on its row on the Connections page (after `unauthorized_client`, once that organization's administrator has restored the app); the sync resumes from where it stopped. For Google in Testing mode, see [GOOGLE.md](./GOOGLE.md#the-7-day-reconnect); for Microsoft, [MICROSOFT.md](./MICROSOFT.md#keeping-access-alive) |
-| A notification says **OAuth app refused by its provider**, and the provider's accounts stop with `client_rejected` | The provider refused the app itself on a renewal (`invalid_client`: an expired or wrong client secret, or a deleted app). Every account of the app would fail alike, so they wait without a reconnect and try once an hour | Create a new client secret for the app and save it with the same client ID under **Use your own OAuth app** on the Connections page; syncing resumes at once. For Microsoft, see [MICROSOFT.md](./MICROSOFT.md#renewing-the-secret) |
+| The admin Sources page answers `connectors_disabled` | Step 3 not applied, or the key failed to load | `docker exec deploy-memrain-1 bun run src/cli.ts doctor` names the reason |
+| An account shows `needs_reconnect` | The provider refused its token (expired or revoked). A reason with `unauthorized_client` (`connectors status` and `doctor` show it) means the provider would not renew this one account with the app: for a work account, its organization most likely disabled or removed the app, and only that account stops | Choose **Reconnect** on its row on the Sources page (after `unauthorized_client`, once that organization's administrator has restored the app); the sync resumes from where it stopped. For Google in Testing mode, see [GOOGLE.md](./GOOGLE.md#the-7-day-reconnect); for Microsoft, [MICROSOFT.md](./MICROSOFT.md#keeping-access-alive) |
+| A notification says **OAuth app refused by its provider**, and the provider's accounts stop with `client_rejected` | The provider refused the app itself on a renewal (`invalid_client`: an expired or wrong client secret, or a deleted app). Every account of the app would fail alike, so they wait without a reconnect and try once an hour | Create a new client secret for the app and save it with the same client ID under **Use your own OAuth app** on the Sources page; syncing resumes at once. For Microsoft, see [MICROSOFT.md](./MICROSOFT.md#renewing-the-secret) |
 | `connectors status` lists an account as `sync on` with `no run recorded yet` | `connector_sync` has not run for it since this release, or connectors are off (the first line says `connectors: off (...)`) | Fix the reason on that first line (step 3); otherwise wait for the next 15-minute window and check `daemons status` (step 6) if it stays |
 | `memrain config set MEMRAIN_CONNECTORS_ENABLED 1` prints `WARN — environment ... overrides this stored value` | The variable is also set in the container environment, which wins | Remove it from wherever it is set (a compose override or the `.env`) |
 

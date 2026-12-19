@@ -7,6 +7,8 @@ import { InfoTip } from "../components/InfoTip.tsx";
 import { fmtAgo } from "../lib/format.ts";
 import { actionPage, actionParam, kindLabel, linkedNotificationId } from "../lib/notifications.ts";
 import { buildHash } from "../lib/route.ts";
+import type { RouteName } from "../lib/route.ts";
+import { navPlace } from "../lib/nav.ts";
 import type { NotificationList } from "../admin-types.ts";
 import { ChannelsCard } from "./NotificationChannels.tsx";
 import { SettingsSection } from "../components/SettingsSection.tsx";
@@ -18,7 +20,8 @@ const WEBHOOK_COPY: Record<NotificationList["webhook"]["state"], string> = {
   on: "Each new notification is also sent to your webhook.",
 };
 
-const pageTitle = (name: string) => name.charAt(0).toUpperCase() + name.slice(1);
+// The page as the sidebar names it: "Sources", "Background tasks".
+const pageTitle = (name: RouteName) => navPlace(name)?.tab.label ?? name;
 
 export function NotificationsPage({ param, onChange }: { param: string | null; onChange: () => void }) {
   const [all, setAll] = useState(false);

@@ -14,6 +14,7 @@
  *    stored. Dropping keeps it out. Each hold is decided once.
  */
 import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { createHash } from "node:crypto";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { addFact } from "../src/core/facts.ts";
@@ -129,6 +130,22 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const r = await addFact(s, { entity_slug: "people/bob", fact: HOSTILE, source_id: "mail" });
       expect(r.held).toBeDefined();
       expect((await listRowHolds(s.engine()))[0]).toMatchObject({ origin: "external", source_id: "mail" });
+    });
+  });
+
+  it("a released extraction fact lands only while its page still holds the body the run read", async () => {
+    await withDb(async (s) => {
+      const sha = (b: string) => createHash("sha256").update(b, "utf8").digest("hex");
+      const body = "Notes from the call.";
+      await putPage(s, { slug: "notes/call", type: "note", markdown_body: body });
+      const at = { slug: "notes/call", source_id: "default", content_hash: sha(body) };
+      const held = async (who: string) => (await addFact(s, { entity_slug: `people/${who}`, fact: HOSTILE, written_by_principal: AGENT, source_slug: "notes/call", publish_if: at })).held!.hold_id;
+      const current = await held("dora");
+      expect((await releaseRowHold(s, current, "operator")).target_id).not.toBeNull();
+      const stale = await held("erin");
+      await putPage(s, { slug: "notes/call", type: "note", markdown_body: "The call was moved; nothing was said." });
+      expect(await releaseRowHold(s, stale, "operator")).toEqual({ status: "released", target_id: null });
+      expect(await count(s, `SELECT count(*)::int AS n FROM entity_facts WHERE entity_slug = 'people/erin'`)).toBe(0);
     });
   });
 

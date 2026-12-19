@@ -146,7 +146,7 @@ import { runAdvisor } from "../core/advisor/run.ts";
 import { getSkillDetail, listSkillCatalog } from "../core/skillpack/brain-resident.ts";
 import { pageEditResponse, parsePageEdits } from "../core/page-edit.ts";
 import { isPublicMcpToolForbidden } from "../http/public_guard.ts";
-import { describeCaller } from "./caller-capabilities.ts";
+import { describeCaller, explainTools } from "./caller-capabilities.ts";
 import { packsNeeded, requestTools, toolPacksReport, type RequestToolsContext } from "./request-tools.ts";
 import {
   listConcepts,
@@ -307,10 +307,15 @@ import { extractionReview } from "../core/extraction-review.ts";
 import { findTypedConflicts } from "../core/typed-conflicts.ts";
 import { markGeneratedChunks } from "../core/search/generated-provenance.ts";
 import { OPERATOR_ACCESS, readBrainAccess, resolveCallerAccess, type CallerAccess } from "../core/caller-access.ts";
+import { decideRule, parseCorrectInput, rulesSectionFor, runCorrect, type CorrectCaller, type FactSteps } from "../core/rules/standing-rules.ts";
+import { decideLearned, deriveLearned, LEARNED_DEFAULT_LIMIT, LEARNED_KINDS, parseSince, readLearned, type LearnedKind, type LearnedSteps } from "../core/learning/learned.ts";
+import { entityPageOf, recordRejection, scanEntityPages } from "../core/entity-duplicates.ts";
+import { applyProfileFacet, readProfile } from "../core/profile/profile.ts";
+import { checkClaims } from "../core/claims/allowed.ts";
 import { assertRequesterScope, READING_WRITES, requesterScopeState } from "../core/requester-scope.ts";
 import { assertCallerMemberEnabled, runAsMember } from "../core/member-write-guard.ts";
-import { closedPageSlugs, fenceOwnerOnlyHits, narrowOwnerOnlyScope } from "../core/owner-only.ts";
-import { folderRestricted, resolveFolderAccess } from "../core/folder-access.ts";
+import { closedPageSlugs, fenceOwnerOnlyHits, narrowOwnerOnlyScope, ownerOnlyLineageSql } from "../core/owner-only.ts";
+import { andFolderRow, folderRestricted, resolveFolderAccess } from "../core/folder-access.ts";
 import {
   isolationFor,
   lineageClosedPageSlugs,
@@ -586,7 +591,7 @@ function boundedResult(tool: string, result: ToolCallResult, isPublic: boolean):
 }
 
 /** Tools whose `id` is an entity_facts id a client may hold as a string. */
-const FACT_ID_TOOLS = new Set(["recall", "forget_fact"]);
+const FACT_ID_TOOLS = new Set(["recall", "forget_fact", "correct"]);
 // Anchored with a bounded repeat, so matching is linear in the input; 16
 // digits covers every safe integer and the isSafeInteger check below drops
 // the few 16-digit values above 2^53.
@@ -605,7 +610,7 @@ export function coerceFactIdArg(
   if (!FACT_ID_TOOLS.has(name)) return args;
   let out = args;
   // forget_fact also takes `fact_id`, the name other tools hand the id out under.
-  for (const key of name === "forget_fact" ? ["id", "fact_id"] : ["id"]) {
+  for (const key of name === "forget_fact" ? ["id", "fact_id"] : name === "correct" ? ["fact_id"] : ["id"]) {
     const id = args[key];
     if (typeof id !== "string" || !CANONICAL_FACT_ID.test(id)) continue;
     const n = Number(id);
@@ -1004,11 +1009,18 @@ async function dispatchToolInner(
           opts.authInfo,
           remote,
         );
-      case "add_fact":
+      case "add_fact": {
+        // A profile facet routes the fact to the caller's own profile (core/profile/profile.ts).
+        const factArgs = (opts.isPublic ?? false) && args["facet"] !== undefined
+          ? (() => { throw new OperationError("permission_denied", "add_fact: `facet` is not available on the public ingress", "Save profile facts from an authenticated client."); })()
+          : await applyProfileFacet(storage.engine(), args, { owner: isOperator || access.owner, member: opts.authInfo?.memberId ?? null });
+        // The fence judged the slug the call named; a facet may have supplied it since.
+        const factBound = opts.authInfo?.boundSlugPrefixes;
+        if (factArgs !== args && factBound && factBound.length > 0) enforceSlugPrefixFence("add_fact", factArgs, factBound);
         return await withWriteRequest(storage, req.name, args, writeRequestPrincipal(opts, writeSource), () =>
           callAddFact(
             storage,
-            args,
+            factArgs,
             writeSource,
             opts.isPublic ?? false,
             writerIdentity(opts),
@@ -1017,6 +1029,7 @@ async function dispatchToolInner(
             writerPrincipal(opts),
           ),
         );
+      }
       case "add_timeline_event":
         return await withWriteRequest(storage, req.name, args, writeRequestPrincipal(opts, writeSource), () =>
           callAddTimelineEvent(storage, args, writeSource, writerPrincipal(opts), redact, remote),
@@ -1075,10 +1088,30 @@ async function dispatchToolInner(
         return await callRecall(storage, args, readSources, remote);
       case "forget_fact":
         return await callForgetFact(storage, args, writeSource, remote, writerPrincipal(opts));
+      case "check_claims":
+        return jsonResult({ ok: true, ...await checkClaims(storage.engine(), args["text"], { sourceIds: readSources, remote }) });
+      case "learned":
+        if (!(isOperator || access.owner)) {
+          throw new OperationError("permission_denied", "learned: the note of what the background runs learned is for the brain owner only", "Ask the brain owner; their own agent or the brain host reads it.");
+        }
+        // Its reads span facts, takes, conflicts and page history without folder terms, so under folder rules it
+        // runs from the brain host CLI only (as whole-brain counts do).
+        if (folderRestricted()) {
+          throw new OperationError("permission_denied", "learned: folder rules are on, so the learned note is read from the brain host CLI only", "Run it from the brain host (memrain CLI over the internal token).");
+        }
+        return await callLearned(storage, args, readSources, writerPrincipal(opts));
+      case "correct":
+        return await callCorrect(storage, args, opts, {
+          principal: writerPrincipal(opts),
+          member: (opts.isPublic ?? false) ? null : opts.authInfo?.memberId ?? null,
+          owner: isOperator || access.owner,
+          remote,
+          writeSource,
+        });
       case "get_brain_identity":
         return await callGetBrainIdentity(storage, readSources);
       case "whoami":
-        return await callWhoami(storage, opts.authInfo, readSources, opts.isPublic ?? false, access, memberSources, toolPacksReport(packContext(opts)));
+        return await callWhoami(storage, opts.authInfo, readSources, opts.isPublic ?? false, access, memberSources, toolPacksReport(packContext(opts)), args["explain"], isOperator || access.owner);
       case "purge_deleted_pages":
         requireOwnWriteSource(req.name, opts.authInfo, writeSource);
         return await callPurgeDeletedPages(storage, args, writeSource);
@@ -1099,7 +1132,7 @@ async function dispatchToolInner(
       case "volunteer_context":
         return await callVolunteerContext(storage, args, readSources, remote);
       case "context_pack":
-        return await callContextPack(storage, args, redact, readSources, remote);
+        return await callContextPack(storage, args, redact, readSources, remote, (opts.isPublic ?? false) ? null : { owner: isOperator || access.owner, principal: writerPrincipal(opts), member: opts.authInfo?.memberId ?? null });
       case "advisor":
         return await callAdvisor(storage, readSources);
       case "list_brain_skillpack":
@@ -1561,7 +1594,7 @@ async function callSearch(
   // bodies are opted in.
   const metaOut = responseSearchMeta(meta, out as ReadonlyArray<{ evidence?: Evidence }>, isOperator);
   const metaField = { ...(metaOut ? { meta: metaOut } : {}), ...typeNotice,
-    ...await termSignals(storage, searchQ, withShownText(out, kept), readSources, isOperator, searchOpts) };
+    ...await termSignals(storage, searchQ, withShownText(out, kept), readSources, isOperator, searchOpts, out) };
   if (out.length === 0) {
     return jsonResult({ ok: true, hits: out, ...emptyRetrievalHint(readSources, metaOut), ...metaField });
   }
@@ -1635,11 +1668,12 @@ function widenForExclusions(opts: SearchOptions): void {
 async function termSignals(
   storage: Storage, q: string, rows: ReadonlyArray<{ content?: string | null; title?: string | null }>,
   readSources: string[] | undefined, isOperator: boolean, bounds: { since?: string | undefined; until?: string | undefined },
+  response: unknown,
 ): Promise<Record<string, unknown>> {
   const out: Record<string, unknown> = {};
   // Judge the text the caller receives: a non-operator's results are scanned for
   // credentials on the way out, so a word only a redacted secret holds is missing.
-  const shown = !isOperator && outputRedactionEnabled() ? redactedRows(rows) : rows;
+  const shown = !isOperator && outputRedactionEnabled() ? redactedRows(rows, response) : rows;
   const missing = missingFromResults(q, shown);
   if (missing.length > 0) {
     out["missing_from_results"] = missing;
@@ -1661,12 +1695,17 @@ async function termSignals(
   return out;
 }
 
-/** The rows as the output redaction would return them (dispatchTool's non-operator scan). */
+/**
+ * The rows as the output redaction would return them (dispatchTool's non-operator
+ * scan). The scan shares one echo dictionary across the whole response, so the
+ * rest of the response (hits as returned, facts) is scanned with them: a value a
+ * fact names as a credential is redacted in a row too.
+ */
 function redactedRows(
-  rows: ReadonlyArray<{ content?: string | null; title?: string | null }>,
+  rows: ReadonlyArray<{ content?: string | null; title?: string | null }>, response: unknown,
 ): Array<{ content?: string | null; title?: string | null }> {
-  const scanned = redactToolResult({ content: [{ type: "text", text: JSON.stringify(rows) }] }, allowedFingerprints());
-  return JSON.parse(scanned.content[0]!.text) as Array<{ content?: string | null; title?: string | null }>;
+  const scanned = redactToolResult({ content: [{ type: "text", text: JSON.stringify({ rows, response }) }] }, allowedFingerprints());
+  return (JSON.parse(scanned.content[0]!.text) as { rows: Array<{ content?: string | null; title?: string | null }> }).rows;
 }
 
 /**
@@ -4141,6 +4180,137 @@ async function callForgetFact(
   return jsonResult({ ok: true, ...r, ...(similar ? { similar_active: similar } : {}) });
 }
 
+/**
+ * `correct`: a standing rule plus the fact it corrects (core/rules/standing-rules.ts).
+ * The fact steps reuse add_fact's replace and forget_fact's withdrawal, always
+ * with the owner's authority in the rule's own source: the owner's own call, or
+ * the owner's approval of someone else's proposed rule.
+ */
+async function callCorrect(
+  storage: Storage,
+  args: Record<string, unknown>,
+  opts: DispatchOptions,
+  caller: CorrectCaller,
+): Promise<ToolCallResult> {
+  const steps: FactSteps = {
+    read: async (id, sourceIds, remoteRead) => {
+      const params: unknown[] = [id];
+      const scoped = andSourceScope("source_id", sourceIds, params);
+      const world = remoteRead ? ` AND visibility = 'world' AND ${ownerOnlyLineageSql("fact", "entity_facts.id")}` : "";
+      const r = await storage.engine().query<{ id: number; entity_slug: string; source_id: string; visibility: string }>(
+        // scope: the caller's write source via andSourceScope; world-only for a remote caller
+        `SELECT id::int AS id, entity_slug, source_id, visibility FROM entity_facts WHERE id = $1 AND forgotten_at IS NULL${scoped}${world}${andFolderRow("fact", "entity_facts.id")}`,
+        params,
+      );
+      return r.rows[0] ?? null;
+    },
+    replace: async ({ factId, text, entity, sourceId, visibility }) => {
+      // The replacement keeps the replaced fact's visibility, so whoever read the wrong fact reads the right one.
+      const r = await addOneFact(storage, { entity_slug: entity, fact: text, replaces: factId, visibility }, sourceId, false, writerIdentity(opts), undefined, false, caller.principal);
+      if (r.id === null || r.id === undefined) return { newFactId: null, error: "that wording was forgotten earlier and stays forgotten; reword the corrected fact" };
+      if (r.replaced === false) return { newFactId: r.id, error: `the new fact was saved but the old one was not replaced (${r.replace_reason ?? "unknown"})` };
+      invalidateHotMemoryMeta();
+      return { newFactId: r.id, error: null };
+    },
+    replacedBy: async (factId, sourceId, text) => {
+      const r = await storage.engine().query<{ id: number }>(
+        // scope: the rule's own source
+        `SELECT n.id::int AS id FROM entity_facts o JOIN entity_facts n ON n.id = o.superseded_by
+          WHERE o.id = $1 AND o.source_id = $2 AND n.source_id = $2 AND n.forgotten_at IS NULL AND n.fact = $3${andFolderRow("fact", "n.id")}`,
+        [factId, sourceId, text],
+      );
+      return r.rows[0]?.id ?? null;
+    },
+    withdraw: async ({ factId, reason, sourceId }) => {
+      const r = await forgetFact(storage, factId, { reason }, [sourceId]);
+      if (r.contested) return { error: `a more trusted copy of the claim needs the owner's trust decision (proposal ${r.contested.proposal_id})` };
+      if (!r.found) return { error: "the fact was not found in the rule's source" };
+      invalidateHotMemoryMeta();
+      return { error: null };
+    },
+  };
+  if (args["rule_id"] !== undefined) {
+    if (args["rule"] !== undefined || args["fact_id"] !== undefined || args["corrected_fact"] !== undefined) {
+      throw new OperationError("invalid_params", "correct: `rule_id` reads or decides a saved rule; pass it without rule, fact_id or corrected_fact", "Send a new correction without rule_id.");
+    }
+    return jsonResult(await decideRule(storage.engine(), caller, args["rule_id"], args["decision"], steps));
+  }
+  if (args["decision"] !== undefined) {
+    throw new OperationError("invalid_params", "correct: `decision` needs `rule_id`", "Pass the rule_id correct returned.");
+  }
+  return jsonResult(await runCorrect(storage.engine(), caller, parseCorrectInput(args), steps));
+}
+
+/**
+ * `learned` (core/learning/learned.ts): list, keep or undo. Undo runs each
+ * owning path with the owner's authority in the item's own source.
+ */
+async function callLearned(
+  storage: Storage,
+  args: Record<string, unknown>,
+  readSources: string[] | undefined,
+  principal: string,
+): Promise<ToolCallResult> {
+  const engine = storage.engine();
+  const action = (args["action"] ?? "list") as string;
+  if (action === "list") {
+    if (args["ids"] !== undefined || args["dry_run"] !== undefined) {
+      throw new OperationError("invalid_params", "learned: `ids` and `dry_run` go with action keep or undo", "Pass action: \"keep\" or \"undo\" with the item ids.");
+    }
+    const kinds = Array.isArray(args["kinds"]) ? args["kinds"] : undefined;
+    if (kinds?.some((k) => !(LEARNED_KINDS as readonly unknown[]).includes(k))) {
+      throw new OperationError("invalid_params", `learned: \`kinds\` takes ${LEARNED_KINDS.join(", ")}`, "Drop the unknown kind.");
+    }
+    const since = parseSince(args["since"]);
+    await deriveLearned(engine, since, readSources, kinds as LearnedKind[] | undefined);
+    const limit = typeof args["limit"] === "number" ? args["limit"] : LEARNED_DEFAULT_LIMIT;
+    return jsonResult({ ok: true, ...await readLearned(engine, { since, sourceIds: readSources, limit, ...(kinds ? { kinds: kinds as LearnedKind[] } : {}) }) });
+  }
+  const ids = args["ids"];
+  if (!Array.isArray(ids) || ids.length === 0 || ids.length > 100 || ids.some((i) => !Number.isSafeInteger(i) || (i as number) < 1)) {
+    throw new OperationError("invalid_params", "learned: `ids` must be 1 to 100 item ids from the list", "Pass the ids learned listed.");
+  }
+  if (args["dry_run"] === true && action !== "undo") {
+    throw new OperationError("invalid_params", "learned: `dry_run` previews undo only", "Drop dry_run, or pass action undo.");
+  }
+  const steps: LearnedSteps = {
+    withdrawFact: async (factId, sourceId, reason) => {
+      const r = await forgetFact(storage, factId, { reason }, [sourceId]);
+      if (r.contested) return `a more trusted copy of the claim needs the owner's trust decision (proposal ${r.contested.proposal_id})`;
+      if (!r.found) return "the fact is gone from that source";
+      if (r.forgotten) invalidateHotMemoryMeta();
+      return null;
+    },
+    setTake: async (takeKey, status, sourceId) =>
+      (await setTakeStatus(engine, takeKey, status, [sourceId])).updated ? null : "the take is no longer in that source",
+    revertFilledPage: async (slug, sourceId, filled, reason, dryRun) => {
+      const head = await engine.query<{ v: number | null }>(
+        // scope: one page's history in the item's own source
+        `SELECT max(version_n)::int AS v FROM page_versions WHERE slug = $1 AND source_id = $2`, [slug, sourceId]);
+      const current = head.rows[0]?.v ?? null;
+      if (current === null) return "the page has no history in that source";
+      if (current !== filled) return `the page was edited since it was filled (now version ${current}, filled at ${filled}); choose a version with page_versions and page_revert`;
+      if (filled < 2) return "the enrichment pass created this page; delete it with page_delete if it is wrong";
+      if (dryRun) return null;
+      const r = await callPageRevert(storage, { slug, version: filled - 1, expected_version: filled, reason }, sourceId, false, principal);
+      if (r.isError) return r.content[0]!.text.slice(0, 300);
+      return (JSON.parse(r.content[0]!.text) as { reverted?: boolean }).reverted === true ? null : "the page could not be reverted to the version before it was filled; choose a version with page_versions and page_revert";
+    },
+    rejectDuplicate: async (sourceId, members) => {
+      const scan = await scanEntityPages(engine, { sourceIds: [sourceId] });
+      const pages = members.map((m) => entityPageOf(scan, sourceId, m)).filter((p) => p !== undefined);
+      if (pages.length < 2) return "those pages are no longer all there";
+      for (let i = 0; i < pages.length; i++) for (let j = i + 1; j < pages.length; j++) await recordRejection(engine, pages[i]!, pages[j]!, principal);
+      return null;
+    },
+  };
+  const results = await decideLearned(engine, {
+    ids: ids as number[], action: action as "keep" | "undo", sourceIds: readSources, decidedBy: principal,
+    reason: typeof args["reason"] === "string" && args["reason"].trim() ? args["reason"].trim() : null, dryRun: args["dry_run"] === true,
+  }, steps);
+  return jsonResult({ ok: true, action, ...(args["dry_run"] === true ? { dry_run: true } : {}), results });
+}
+
 async function callGetBrainIdentity(
   storage: Storage,
   readSources?: string[],
@@ -4159,7 +4329,11 @@ async function callWhoami(
   access: CallerAccess,
   memberSources: MemberSources | null = null,
   toolPacks: ReturnType<typeof toolPacksReport> = null,
+  explain: unknown = undefined,
+  owner = false,
 ): Promise<ToolCallResult> {
+  const explained = explain === undefined ? undefined
+    : explainTools(explain, { authInfo, isPublic, forbidPublic: isPublicMcpToolForbidden, owner, loadedPacks: toolPacks?.loaded ?? [] });
   const capabilities = await describeCaller(storage.engine(), {
     authInfo,
     isPublic,
@@ -4179,6 +4353,7 @@ async function callWhoami(
     ...(authInfo?.memberId !== undefined && !access.owner ? ownerReadsMembersNotice(memberSources) : {}),
     ...capabilities,
     tool_packs: toolPacks,
+    ...(explained ? { explain: explained } : {}),
   });
 }
 
@@ -4292,7 +4467,8 @@ async function callQuery(
     const ledger = await queryFactsForResult(storage, searchQ, visible, readSources, remote,
       typeof args["token_budget"] === "number" ? args["token_budget"] : undefined, minTrust, dateBounds, exclude);
     diagnostic?.mark("projection");
-    const refineSignals = await termSignals(storage, searchQ, withShownText(ledger.hits, uncut), readSources, isOperator, dateBounds);
+    const refineSignals = await termSignals(storage, searchQ, withShownText(ledger.hits, uncut), readSources, isOperator, dateBounds,
+      { hits: ledger.hits, facts: ledger.facts });
     return jsonResult({
       ok: true,
       ...typeNotice,
@@ -4372,7 +4548,8 @@ async function callQuery(
         ...(windowBudget !== undefined ? { tokenRoom: windowBudget - ledger.used } : {}),
       })
     : ledger.hits;
-  const signals = await termSignals(storage, searchQ, withShownText(ledger.hits, uncut), readSources, isOperator, searchOpts);
+  const signals = await termSignals(storage, searchQ, withShownText(ledger.hits, uncut), readSources, isOperator, searchOpts,
+    { hits: outHits, facts: ledger.facts });
   return jsonResult({ ok: true, hits: outHits, facts: ledger.facts, ...typeNotice, ...(metaOut ? { meta: metaOut } : {}), ...signals,
     ...(ledger.truncated ? { facts_truncated: true } : {}),
     ...(ledger.hits.length === 0 && ledger.facts.length === 0 ? emptyRetrievalHint(readSources, metaOut) : {}),
@@ -4595,6 +4772,8 @@ async function callContextPack(
   redact = false,
   readSources?: string[],
   remote = false,
+  /** Who loads standing rules and a profile; null on the public ingress, which never does. */
+  rulesReader: { owner: boolean; principal: string; member: string | null } | null = null,
 ): Promise<ToolCallResult> {
   if (args["slugs"] !== undefined && !Array.isArray(args["slugs"])) {
     return errResult("context_pack: `slugs` must be an array of strings");
@@ -4621,7 +4800,22 @@ async function callContextPack(
     opts.redact = true;
   }
   const pack = await buildContextPack(storage, opts);
-  return jsonResult({ ok: true, ...pack });
+  const rules = args["include_rules"] === true && rulesReader !== null
+    ? await rulesSectionFor(storage.engine(), { ...rulesReader, readSources })
+    : null;
+  const profile = args["profile"] === true && rulesReader !== null
+    ? await readProfile(storage.engine(), rulesReader, { sourceIds: readSources, remote })
+    : null;
+  if (profile && minTrust) {
+    // The credential's trust floor holds for the profile block as for the rest of the pack.
+    const all = [...profile.facets, ...profile.constraints, ...profile.preferences];
+    const tiers = (await readTrustTiers(storage.engine(), { facts: all.map((f) => f.fact_id) }, readSources)).facts;
+    const keep = (f: { fact_id: number }) => meetsMinTrust(tiers.get(f.fact_id) ?? "external", minTrust);
+    profile.facets = profile.facets.filter(keep);
+    profile.constraints = profile.constraints.filter(keep);
+    profile.preferences = profile.preferences.filter(keep);
+  }
+  return jsonResult({ ok: true, ...pack, ...(rules ? { rules } : {}), ...(profile ? { profile } : {}) });
 }
 
 async function callAdvisor(

@@ -37,10 +37,13 @@ export function RequestLogPage() {
 
   return (
     <>
-      <h1 className="page-title">Request Log</h1>
+      <h1 className="page-title">Request log</h1>
       <PageIntro>
-        Every tool call an agent made: who called, which tool, how long it took and whether it worked. Your own clicks in
-        this panel are not counted.
+        Every call an app made to the brain, and whether it worked.{" "}
+        <InfoTip label="Request log">
+          Each row is one tool call: who called, which tool, how long it took and whether it worked. Your own clicks in
+          this panel are not counted.
+        </InfoTip>
         {data?.db_enabled === false && (
           <> Some calls are not logged on this server. <InfoTip label="Which calls are logged">Calls from an app with its own key (an OAuth client or a personal access token) are always logged. Calls with the server's shared key, or from inside the server, are logged only when <code>MEMRAIN_REQUEST_LOG_DB</code> is on.</InfoTip></>
         )}
@@ -69,7 +72,7 @@ export function RequestLogPage() {
       {data === null ? (
         loading ? <div className="skeleton" aria-busy="true" aria-label="Loading"><span /><span /><span /></div> : null
       ) : data.rows.length === 0 ? (
-        <div className="feed-empty">{agentFilter ? `No requests from “${agentFilter}”.` : "No request log entries yet."}</div>
+        <div className="feed-empty">{agentFilter ? `No requests from “${agentFilter}”.` : <>No calls yet. They appear once an app connects. <a href="#agents">Connect an app</a></>}</div>
       ) : (
         <div className={loading ? "is-loading" : undefined}>
           <div className="table-wrap">
@@ -80,7 +83,7 @@ export function RequestLogPage() {
               <tbody>
                 {data.rows.map((r) => (
                   <tr key={r.id} title={r.error_message ?? undefined}>
-                    <td style={{ color: "var(--text-secondary)" }}>{new Date(r.created_at).toLocaleString()}</td>
+                    <td className="text-secondary">{new Date(r.created_at).toLocaleString()}</td>
                     <td className="mono">{r.agent_name ?? "—"}</td>
                     <td className="mono">{r.operation}</td>
                     <td className="mono num">{r.latency_ms == null ? "—" : `${r.latency_ms} ms`}</td>

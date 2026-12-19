@@ -6,7 +6,7 @@ meeting lands in the brain as a meeting page with its transcript and summary. Fi
 ## Prerequisites
 
 - Connectors are on: [ENABLE.md](./ENABLE.md) steps 1 to 3.
-- A source of kind `meeting` to hold the meetings. The Connections page offers
+- A source of kind `meeting` to hold the meetings. The Sources page offers
   only sources of that kind, so its list is empty until you register one
   ([ENABLE.md](./ENABLE.md) step 5).
 - A Fireflies account whose meetings you want in the brain.
@@ -55,7 +55,7 @@ POST /admin/api/connectors/fireflies/key
 
 Memrain asks Fireflies who owns the key (the `user` query), seals the key, and
 answers with the account; the key is never echoed back. A new account starts
-with its sync off: switch it on from the Connections page. Saving a working
+with its sync off: switch it on from the Sources page. Saving a working
 key again for the same Fireflies user replaces the sealed key and resumes an
 account paused as `needs_reconnect` from where it stopped.
 
@@ -145,7 +145,7 @@ its last run. Search the brain for the title of a recent meeting.
 | Runs stop `partial` every day | The daily quota of your plan is used up | Wait for midnight UTC; the backlog drains over the next days |
 | A recent meeting is missing | Fireflies has not produced its summary yet | It is stored once the summary exists, or 48 hours after the meeting began |
 | A meeting has no summary | Fireflies produced none within 48 hours of the meeting | Nothing to fix; the transcript is stored without one |
-| The Connections page answers `connectors_disabled` | Connectors are off or the connector key did not load | [ENABLE.md](./ENABLE.md) step 3 |
+| The Sources page answers `connectors_disabled` | Connectors are off or the connector key did not load | [ENABLE.md](./ENABLE.md) step 3 |
 
 ## Disconnecting
 
@@ -155,7 +155,7 @@ user id). A new key for the same address but another Fireflies user is refused
 meetings into this source. An account connected before this pin is pinned by
 the next key saved for it.
 
-Disconnect the account on the Connections page. Memrain deletes the stored key.
+Disconnect the account on the Sources page. Memrain deletes the stored key.
 The key itself stays valid in Fireflies: regenerate it there if you want it
 dead. Pages already synced stay in the brain unless you also remove the
 account's data.

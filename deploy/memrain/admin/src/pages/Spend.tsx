@@ -4,8 +4,9 @@ import { useAsync } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
 import { fmtInt, fmtUsd } from "../lib/format.ts";
 import type { AgentSpendRow, SpendReport } from "../admin-types.ts";
-import { CapTable, SpendTable } from "./Overview.tsx";
+import { CapTable, SpendTable } from "./Status.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
+import { InfoTip } from "../components/InfoTip.tsx";
 
 const WINDOWS = [1, 7, 30] as const;
 
@@ -19,12 +20,15 @@ export function SpendPage() {
     <>
       <div className="page-head">
         <div className="page-head-text">
-          <h1 className="page-title">Spend</h1>
-          <PageIntro>
-            Estimated cost of AI model calls, from the spend ledger. Costs are booked from configured prices, so they can
-            differ slightly from the provider's invoice; calls with no known price are counted separately. Each row says
-            which feature made the call, and daily caps refuse paid calls once they are reached.
-          </PageIntro>
+          <h1 className="page-title">
+            Spend{" "}
+            <InfoTip label="Spend">
+              Estimated cost of AI model calls, from the spend ledger. Costs are booked from configured prices, so they can
+              differ slightly from the provider's invoice; calls with no known price are counted separately. Each row says
+              which feature made the call, and daily caps refuse paid calls once they are reached.
+            </InfoTip>
+          </h1>
+          <PageIntro>What AI calls cost, by model, feature and app.</PageIntro>
         </div>
         <div className="segmented" role="group" aria-label="Window">
           {WINDOWS.map((d) => (

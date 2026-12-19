@@ -392,12 +392,12 @@ function NewCollection({ onClose, onDone }: { onClose: () => void; onDone: (m: s
   return (
     <Dialog title="New collection" onClose={onClose}>
       <form onSubmit={(e) => void submit(e)}>
-        <div className="field" style={{ maxWidth: "none" }}>
+        <div className="field field-wide">
           <label htmlFor={idField}>Short name for links and commands</label>
           <input id={idField} name="id" required pattern="[a-z0-9][a-z0-9\-]{0,62}" placeholder="work" autoComplete="off" spellCheck={false} aria-describedby={`${idField}-hint`} />
           <p className="hint" id={`${idField}-hint`}>Lowercase letters, digits and dashes, for example <span className="mono">work</span>.</p>
         </div>
-        <div className="field" style={{ maxWidth: "none", marginTop: 8 }}>
+        <div className="field field-wide mt-2">
           <label htmlFor={nameField}>Name</label>
           <input id={nameField} name="name" required maxLength={80} placeholder="Work" autoComplete="off" />
         </div>
@@ -407,7 +407,7 @@ function NewCollection({ onClose, onDone }: { onClose: () => void; onDone: (m: s
           <label className="checkbox-label"><input type="radio" name="visibility" value="open" /> {AUTOMATIC}: every chat set to “Every Automatic collection” sees it without ticking, including chats you add later</label>
         </fieldset>
         {error && <p className="error-text" role="alert">{error}</p>}
-        <div className="page-actions" style={{ marginTop: 12 }}>
+        <div className="page-actions mt-3">
           <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>Create</button>
           <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>Cancel</button>
         </div>

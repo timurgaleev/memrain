@@ -12,7 +12,7 @@ a channel by itself.
   step 6 (connector key, connectors on, a brain-wide daily budget, and the
   scheduler with `connector_sync` enabled). Without step 4 and step 6 no sync
   ever runs; `daemons status` must list `connector_sync` as enabled.
-- A source of kind `chat` to hold the channels. The Connections page offers
+- A source of kind `chat` to hold the channels. The Sources page offers
   only sources of that kind, so register one first:
 
   ```bash
@@ -96,7 +96,7 @@ step 3.
 1. In the app's left menu, open **OAuth & Permissions**.
 2. Under **Redirect URLs**, choose **Add New Redirect URL**, enter
    `https://<host>/admin/connectors/callback/slack` (your brain's address in
-   place of `<host>`; the Connections page shows the exact URL with a copy
+   place of `<host>`; the Sources page shows the exact URL with a copy
    button under **Use your own OAuth app**), choose **Add**, then **Save URLs**.
 3. Under **Scopes**, in **Bot Token Scopes** (not User Token Scopes), choose
    **Add an OAuth Scope** and add `channels:history`, `channels:read` and
@@ -110,7 +110,7 @@ step 3.
 ## Step 3. Connect Memrain
 
 Pick one of the two ways. Both end the same: one sealed bot token for the
-workspace and a Slack account on the Connections page, with its sync off.
+workspace and a Slack account on the Sources page, with its sync off.
 
 ### Option A: the Connect button (your app's client ID and secret)
 

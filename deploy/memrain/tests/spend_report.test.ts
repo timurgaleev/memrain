@@ -109,6 +109,22 @@ describe("spendReport", () => {
     }
   });
 
+  it("reads the UTC month so far, from its first instant", async () => {
+    const now = new Date("2026-12-03T10:00:00Z");
+    const at = async (iso: string, cents: number) => storage.engine().query(
+      `INSERT INTO mcp_spend_log (client_id, operation, spend_cents, model, input_tokens, output_tokens, created_at)
+       VALUES (NULL, 'think', $1, 'sonnet', 10, 0, $2::timestamptz)`, [cents, iso]);
+    await at("2026-11-30T23:59:59Z", 500); // last month, inside "the last 3 days"
+    await at("2026-12-01T00:00:00Z", 100);
+    await at("2026-12-03T09:00:00Z", 20);
+    const r = await spendReport(storage.engine(), { month: true, now });
+    expect(r.since).toBe("2026-12-01T00:00:00.000Z");
+    expect(r.days).toBe(3);
+    expect(r.calls).toBe(2);
+    expect(r.total_usd).toBeCloseTo(1.2, 9);
+    expect((await spendReport(storage.engine(), { days: 3, now })).calls).toBe(3);
+  });
+
   it("refuses a window it cannot mean", async () => {
     await expect(spendReport(storage.engine(), { days: 0 })).rejects.toThrow("days");
     await expect(spendReport(storage.engine(), { days: 1.5 })).rejects.toThrow("days");

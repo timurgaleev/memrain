@@ -25,7 +25,7 @@ async function loadOnboarding(signal: AbortSignal): Promise<OnboardingStatus> {
   }
 }
 
-function readDismissed(): boolean {
+export function readDismissed(): boolean {
   try {
     return browserStorage()?.getItem(DISMISS_KEY) === "1";
   } catch {
@@ -114,7 +114,7 @@ function Step({ done, title, meta, open, children }: StepProps) {
 }
 
 // The owner's six first-run steps, each ticked from the brain's own state. On
-// the Overview it shows until every step is done or it is dismissed; `force`
+// Home it shows until every step is done or it is dismissed; `force`
 // (the #setup page) always shows it in full.
 export function SetupChecklist({ force = false }: { force?: boolean }) {
   const now = useNow(15_000);
@@ -193,7 +193,7 @@ export function SetupChecklist({ force = false }: { force?: boolean }) {
           open={isOpen(1)}
         >
           <p>Connect your mail, calendar or drive so Memrain has something to remember. It only reads them.</p>
-          <a className="btn btn-secondary btn-sm" href="#connections">Open Connections</a>
+          <a className="btn btn-secondary btn-sm" href="#connections">Open Sources</a>
         </Step>
         <Step done={st.ask.done} title="Turn on Ask" open={isOpen(2)}>
           <p>Ask questions about everything Memrain holds and get answers with their sources.</p>

@@ -130,7 +130,9 @@ async function rowsCommand(storage: Storage, opts: WriteGateCmdOptions): Promise
   const id = opts.id as number;
   const r = opts.sub === "release" ? await releaseRowHold(storage, id, "operator") : await dropRowHold(engine, id, "operator");
   const notes: Record<RowHoldDecisionStatus, string> = {
-    released: `Held row #${id} released: it is stored as written, still flagged as instruction-like.`,
+    released: "target_id" in r && r.target_id === null
+      ? `Held row #${id} released, but nothing was stored now: its page changed since, or an equal row was already there.`
+      : `Held row #${id} released: it is stored as written, still flagged as instruction-like.`,
     dropped: `Held row #${id} dropped: it stays out.`,
     already_decided: `Held row #${id} was already decided.`,
     not_found: `No held row #${id}.`,

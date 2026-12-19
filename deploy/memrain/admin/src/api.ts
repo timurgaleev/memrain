@@ -90,6 +90,8 @@ export const api = {
   stats: () => apiFetch("/admin/api/stats"),
   healthIndicators: () => apiFetch("/admin/api/health-indicators"),
   spendReport: (days: number) => apiFetch(`/admin/api/spend/report?days=${days}`),
+  /** The current UTC month so far. */
+  spendMonth: () => apiFetch("/admin/api/spend/report?month=1"),
   agentsSpend: () => apiFetch("/admin/api/agents/spend"),
   jobsWatch: (signal?: AbortSignal, kind?: string | null) =>
     apiFetch(kind ? `/admin/api/jobs/watch?kind=${encodeURIComponent(kind)}` : "/admin/api/jobs/watch", signal ? { signal } : undefined),

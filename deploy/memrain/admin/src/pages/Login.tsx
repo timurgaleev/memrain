@@ -96,33 +96,33 @@ export function LoginPage({ onLogin }: { onLogin: () => void }) {
         <div className="login-logo">memrain</div>
 
         {passkey === "ready" && (
-          <div style={{ marginBottom: 20 }}>
-            <button className="btn btn-primary" style={{ width: "100%" }} onClick={signInWithPasskey} disabled={signingIn}>
+          <div className="mb-5">
+            <button className="btn btn-primary w-full" onClick={signInWithPasskey} disabled={signingIn}>
               {signingIn ? "Waiting for your passkey..." : "Sign in with passkey"}
             </button>
             {passkeyError && <div className="login-error" role="alert">{passkeyError}</div>}
             <div className="login-hint">Uses your device's fingerprint, face or screen lock. Nothing to type.</div>
-            <div className="login-hint" style={{ marginTop: 4 }}>First time here? Open the setup link your operator sent you.</div>
+            <div className="login-hint mt-1">First time here? Open the setup link your operator sent you.</div>
           </div>
         )}
         {passkey === "unconfigured" && (
-          <div className="notice" style={{ marginBottom: 20 }}>
+          <div className="notice mb-5">
             Passkey sign-in is not set up on this server yet. The operator needs to set MEMRAIN_PUBLIC_URL.
           </div>
         )}
         {passkey === "unsupported" && (
-          <div className="notice" style={{ marginBottom: 20 }}>
+          <div className="notice mb-5">
             This browser cannot use passkeys here. Open this page in Safari or Chrome over https, or use the options below.
           </div>
         )}
 
         {passkey !== "unconfigured" && (
-          <details style={{ marginBottom: 16 }}>
-            <summary style={{ cursor: "pointer", fontSize: 13, color: "var(--text-muted)" }}>
+          <details className="mb-4">
+            <summary className="summary-muted">
               Use a recovery code
             </summary>
-            <form onSubmit={useRecoveryCode} style={{ marginTop: 12 }}>
-              <div style={{ marginBottom: 12 }}>
+            <form onSubmit={useRecoveryCode} className="mt-3">
+              <div className="mb-3">
                 <input
                   className="mono"
                   aria-label="Recovery code"
@@ -135,7 +135,7 @@ export function LoginPage({ onLogin }: { onLogin: () => void }) {
                   onChange={(e) => setCode(e.target.value)}
                 />
               </div>
-              <button className="btn btn-secondary" style={{ width: "100%", justifyContent: "center" }} disabled={codeBusy || code.trim() === ""}>
+              <button className="btn btn-secondary w-full" disabled={codeBusy || code.trim() === ""}>
                 {codeBusy ? "Checking..." : "Continue"}
               </button>
               {codeError && <div className="login-error" role="alert">{codeError}</div>}
@@ -144,48 +144,28 @@ export function LoginPage({ onLogin }: { onLogin: () => void }) {
           </details>
         )}
 
-        <details style={{ marginBottom: 16 }} open={passkey === "unconfigured" || undefined}>
-          <summary style={{ cursor: "pointer", fontSize: 13, color: "var(--text-muted)" }}>
+        <details className="mb-4" open={passkey === "unconfigured" || undefined}>
+          <summary className="summary-muted">
             Operator access
           </summary>
-          <div style={{ marginTop: 12 }}>
-            <div style={{
-              background: "rgba(136, 170, 255, 0.08)",
-              border: "1px solid rgba(136, 170, 255, 0.2)",
-              borderRadius: 8,
-              padding: "14px 16px",
-              marginBottom: 20,
-              fontSize: 13,
-              lineHeight: 1.5,
-              color: "var(--text-secondary)",
-            }}>
-              <div style={{ fontWeight: 600, color: "var(--text-primary)", marginBottom: 6 }}>
-                🔒 This is a protected dashboard
-              </div>
+          <div className="mt-3">
+            <div className="consent-panel text-sm text-secondary">
+              <div className="strong mb-2 operator-title">This is a protected dashboard</div>
               Ask your AI agent for the admin login link:
-              <div style={{
-                background: "rgba(0,0,0,0.3)",
-                borderRadius: 6,
-                padding: "8px 12px",
-                marginTop: 8,
-                fontFamily: "var(--font-mono)",
-                fontSize: 12,
-                color: "#88aaff",
-                wordBreak: "break-all",
-              }}>
+              <div className="operator-ask">
                 "Give me the memrain admin login link"
               </div>
-              <div style={{ marginTop: 8, fontSize: 12, color: "var(--text-muted)" }}>
+              <div className="mt-2 text-xs text-muted">
                 Each link is single-use. Your agent generates a fresh one each time.
               </div>
             </div>
 
-            <details style={{ marginBottom: 16 }}>
-              <summary style={{ cursor: "pointer", fontSize: 13, color: "var(--text-muted)" }}>
+            <details className="mb-4">
+              <summary className="summary-muted">
                 Or paste bootstrap token manually
               </summary>
-              <form onSubmit={handleSubmit} style={{ marginTop: 12 }}>
-                <div style={{ marginBottom: 12 }}>
+              <form onSubmit={handleSubmit} className="mt-3">
+                <div className="mb-3">
                   <input
                     type="password"
                     placeholder="Admin Token"
@@ -193,7 +173,7 @@ export function LoginPage({ onLogin }: { onLogin: () => void }) {
                     onChange={(e) => setToken(e.target.value)}
                   />
                 </div>
-                <button className="btn btn-primary" style={{ width: "100%" }} disabled={loading}>
+                <button className="btn btn-primary w-full" disabled={loading}>
                   {loading ? "Authenticating..." : "Submit"}
                 </button>
                 {error && <div className="login-error">{error}</div>}

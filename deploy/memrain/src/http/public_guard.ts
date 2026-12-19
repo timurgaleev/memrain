@@ -229,6 +229,12 @@ const FORBIDDEN_MCP_TOOLS_FROM_PUBLIC: ReadonlySet<string> = new Set([
   // bearer would read (and close or mute) every source's.
   "loops_list",
   "loops_update",
+  "learned",
+  // Cited claim lines are page text the public ingress would otherwise read redacted.
+  "check_claims",
+  // Standing rules are the owner's preferences and fix facts; the unscoped
+  // public bearer would read and decide every source's.
+  "correct",
   "stats",
   "sources_list",
   "sources_status",

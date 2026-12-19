@@ -103,19 +103,19 @@ export function ClientMembers({
 
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal" style={{ maxWidth: 820 }} onClick={(e) => e.stopPropagation()}>
+      <div className="modal modal-lg" onClick={(e) => e.stopPropagation()}>
         <div className="modal-title">Members — {clientName}</div>
 
         {issued && (
-          <div style={{ marginBottom: 16 }}>
-            <div style={{ fontSize: 13, marginBottom: 4 }}>
+          <div className="mb-4">
+            <div className="text-sm mb-1">
               Give this code to the person — it works once and is not shown again
               {issued.replaces ? `; redeeming it revokes ${issued.replaces}` : ""}.
             </div>
-            <pre className="mono code-block" style={{ margin: 0, padding: 8, whiteSpace: "pre-wrap", wordBreak: "break-all" }}>
+            <pre className="mono code-block code-out">
               {issued.code}
             </pre>
-            <div style={{ fontSize: 12, marginTop: 4 }}>
+            <div className="text-xs mt-1">
               source {issued.source_id} · expires {ts(issued.expires_at)}
             </div>
           </div>
@@ -140,14 +140,14 @@ export function ClientMembers({
                   <td>{state(m)}</td>
                   <td>{ts(m.used_at)}</td>
                   <td>{ts(m.last_token_at)}</td>
-                  <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>
+                  <td className="text-end nowrap">
                     {m.used_at && (
-                      <button className="btn btn-secondary" style={{ fontSize: 12, marginRight: 6 }} disabled={busy} onClick={() => replace(m)}>
+                      <button className="btn btn-secondary text-xs mr-2" disabled={busy} onClick={() => replace(m)}>
                         New code
                       </button>
                     )}
                     {!m.revoked_at && (
-                      <button className="btn btn-danger" style={{ fontSize: 12 }} onClick={() => revoke(m)}>
+                      <button className="btn btn-danger text-xs" onClick={() => revoke(m)}>
                         {m.used_at ? "Revoke grant" : "Revoke code"}
                       </button>
                     )}
@@ -159,12 +159,12 @@ export function ClientMembers({
         )}
 
         {tenantMode === "enrollment" && (
-        <div style={{ display: "flex", gap: 8, alignItems: "flex-end", marginTop: 16 }}>
-          <div style={{ flex: 1 }}>
+        <div className="row row-bottom mt-4">
+          <div className="grow">
             <label>Source id</label>
             <input value={source} onChange={(e) => setSource(e.target.value)} placeholder="tina" />
           </div>
-          <div style={{ flex: 1 }}>
+          <div className="grow">
             <label>Label (optional)</label>
             <input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Tina" />
           </div>
@@ -180,7 +180,7 @@ export function ClientMembers({
         </div>
         )}
 
-        <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 16 }}>
+        <div className="row-end mt-4">
           <button className="btn btn-secondary" onClick={onClose}>Close</button>
         </div>
       </div>

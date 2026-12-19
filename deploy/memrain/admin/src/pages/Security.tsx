@@ -118,7 +118,7 @@ export function SecurityPage() {
     return (
       <>
         <h1 className="page-title">Security</h1>
-        <div className="security-card" style={{ maxWidth: 460 }}>
+        <div className="security-card measure-md">
           <RecoveryCodes codes={codes} onContinue={() => setCodes(null)} continueLabel="Done" />
         </div>
       </>
@@ -180,12 +180,12 @@ export function SecurityPage() {
                         {p.label}
                       </button>
                     )}
-                    {p.in_cooldown && <span className="badge badge-write" style={{ marginLeft: 8 }}>new</span>}
+                    {p.in_cooldown && <span className="badge badge-write ml-2">new</span>}
                   </td>
                   <td>{p.device_type === "multiDevice" ? "synced" : "this device only"}</td>
                   <td title={p.created_via}>{fmtWhen(p.created_at)}</td>
                   <td>{fmtWhen(p.last_used_at)}</td>
-                  <td style={{ textAlign: "right" }}>
+                  <td className="text-end">
                     <button className="btn btn-danger btn-sm" onClick={() => revoke(p)} disabled={busy !== ""}>Remove</button>
                   </td>
                 </tr>
@@ -194,7 +194,7 @@ export function SecurityPage() {
           </table>
         </div>
       )}
-      <div className="filter-bar" style={{ marginTop: 12 }}>
+      <div className="filter-bar mt-3">
         <button className="btn btn-primary" onClick={addPasskey} disabled={busy !== "" || inCooldown}>
           {busy === "add" ? "Waiting for your device..." : "Add another passkey"}
         </button>
@@ -213,7 +213,7 @@ export function SecurityPage() {
         cancels the previous unused one.
       </p>
       {link ? (
-        <div style={{ maxWidth: 640 }}>
+        <div className="measure-lg">
           <CopyField value={link.url} label="setup link" />
           <div className="hint">Expires {fmtWhen(link.expires_at)}. Send it over a private channel.</div>
         </div>

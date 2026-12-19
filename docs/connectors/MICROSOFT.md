@@ -112,7 +112,7 @@ Print yours on the host:
 docker exec deploy-memrain-1 sh -c 'echo "${MEMRAIN_PUBLIC_URL%/}/admin/connectors/callback/microsoft"'
 ```
 
-The Connections page shows the same line with a **Copy** button, under
+The Sources page shows the same line with a **Copy** button, under
 **Use your own OAuth app** in the **Microsoft** panel. Microsoft compares it
 letter for letter, so copy it rather than typing it.
 
@@ -250,7 +250,7 @@ docker exec deploy-memrain-1 bun run src/cli.ts sources register work-mail --kin
 docker exec deploy-memrain-1 bun run src/cli.ts sources register work-calendar --kind calendar --path-prefix work-calendar/
 ```
 
-Reload the Connections page afterwards so it lists them.
+Reload the Sources page afterwards so it lists them.
 
 ### 9. Decide which agents may read them
 
@@ -560,7 +560,7 @@ personal accounts have no administrator.
    registered.
 3. Sign in with a Microsoft 365 (Entra) administrator account of the
    organization, review the permissions and choose **Accept**.
-4. Back on the Connections page, the panel reads **Approved for organization
+4. Back on the Sources page, the panel reads **Approved for organization
    _tenant_ on _date_**.
 
 If you choose **Cancel** or refuse, Memrain shows `consent_declined` and
@@ -826,7 +826,7 @@ Memrain renews it whenever a sync runs, about once an hour. So:
 
 1. **Disconnect** the account in Memrain (type its name to confirm). Memrain
    deletes the access it stored and stops syncing. Pages already synced stay
-   until you also delete the account's data on the Connections page.
+   until you also delete the account's data on the Sources page.
 2. Remove the consent at Microsoft, since Microsoft gives an app no way to
    withdraw it for you:
    - **Personal account:** open
@@ -844,7 +844,7 @@ at once.
 
 ## Verification
 
-On the Connections page each of the four accounts reads **Syncing** and,
+On the Sources page each of the four accounts reads **Syncing** and,
 after the first clean run, **Last sync** shows when. From the host:
 
 ```bash
@@ -884,8 +884,8 @@ message.
 | The work account connects, then turns `needs_reconnect` within hours | A Conditional Access policy blocks the server's renewals | Ask IT about [Conditional Access](#for-your-it-administrator) |
 | The account turns `needs_reconnect` after weeks | 90 days without use, or sessions revoked | **Reconnect** on its row; see [Keeping access alive](#keeping-access-alive) |
 | **Into source** says "No source fits" | No source of the chosen kind | [Step 8](#8-register-the-four-sources), then reload the page |
-| The Connections page answers `no_client` | No app is saved for Microsoft | [Step 6](#6-save-the-app-in-memrain) |
-| The Connections page answers `redirect_uri` | `MEMRAIN_PUBLIC_URL` is unset or not `https` | Fix the domain in your stack settings and redeploy |
+| The Sources page answers `no_client` | No app is saved for Microsoft | [Step 6](#6-save-the-app-in-memrain) |
+| The Sources page answers `redirect_uri` | `MEMRAIN_PUBLIC_URL` is unset or not `https` | Fix the domain in your stack settings and redeploy |
 | You lost the client secret | Microsoft shows the value only when it is created | [Renewing the secret](#renewing-the-secret) |
 | A Teams chats account stops as `forbidden` and names `Chat.Read` | The app lacks `Chat.Read`, or the account's grant does not hold it | [Step 14](#14-add-three-permissions-to-the-app), then **Reconnect** the account |
 | A Teams transcripts account stops as `forbidden` and names `GraphAccessToTranscriptsDisabled` | Your organization turned Graph access to transcripts off | [Step 15](#15-grant-admin-consent): a Teams administrator turns it back on. The account is asked again at each scheduled sync, once, and needs no reconnect |

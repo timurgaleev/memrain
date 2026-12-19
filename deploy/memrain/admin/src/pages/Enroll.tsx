@@ -132,9 +132,9 @@ export function EnrollPage({ onDone }: { onDone: () => void }) {
               maxLength={64}
               value={label}
               onChange={(e) => setLabel(e.target.value)}
-              style={{ marginBottom: 12 }}
+              className="mb-3"
             />
-            <button className="btn btn-primary" style={{ width: "100%" }} onClick={create} disabled={busy}>
+            <button className="btn btn-primary w-full" onClick={create} disabled={busy}>
               {busy ? "Waiting for your device..." : "Create passkey"}
             </button>
             {error && <div className="login-error" role="alert">{error}</div>}

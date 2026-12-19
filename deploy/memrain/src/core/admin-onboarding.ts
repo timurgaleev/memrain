@@ -43,6 +43,67 @@ export interface OnboardingStatus {
   /** Whether MEMRAIN_PUBLIC_URL declares the public address. */
   public_url_set: boolean;
   steps: OnboardingSteps;
+  timing: OnboardingTiming;
+}
+
+/** The owner's six checklist steps, in the order the admin shows them. */
+export const OWNER_STEPS = ["spend_limit", "source", "ask", "alerts", "passkeys", "agent_connected"] as const;
+export type OwnerStep = (typeof OWNER_STEPS)[number];
+
+export interface OnboardingTiming {
+  /** When the checklist was first read on this brain. */
+  started_at: string | null;
+  /** When each owner step was first seen done; it stays set if the step is undone later. */
+  first_done: Partial<Record<OwnerStep, string>>;
+  /** Whole minutes from the first read to the last step's first done, once all six were done; null before, and null when any step was already done at the first read (part of setup happened before this was recorded). */
+  setup_minutes: number | null;
+}
+
+const STARTED_KEY = "onboarding.started_at";
+const DONE_KEY = "onboarding.first_done.";
+
+/**
+ * Records, in the config table, when the checklist was first read and when
+ * each owner step was first seen done, and returns those times. Only step
+ * names and timestamps are stored. A step already done at the first read
+ * gets that same time, so a brain set up before this existed reports no
+ * setup time rather than a made-up one.
+ */
+/** Setup times when they cannot be read or written: the checklist still answers. */
+export const NO_TIMING: OnboardingTiming = { started_at: null, first_done: {}, setup_minutes: null };
+
+export async function recordOnboardingTiming(engine: Engine, steps: OnboardingSteps, now: Date = new Date()): Promise<OnboardingTiming> {
+  const keys = [STARTED_KEY, ...OWNER_STEPS.map((s) => DONE_KEY + s)];
+  const read = async () => new Map((await engine.query<{ key: string; value: string }>(
+    `SELECT key, value FROM config WHERE key = ANY($1::text[])`, [keys])).rows.map((r) => [r.key, r.value]));
+  const known = await read();
+  const add = [
+    ...(known.has(STARTED_KEY) ? [] : [STARTED_KEY]),
+    ...OWNER_STEPS.filter((s) => steps[s].done && !known.has(DONE_KEY + s)).map((s) => DONE_KEY + s),
+  ];
+  if (add.length > 0) {
+    // First writer wins: two tabs polling at once keep the earlier time.
+    await engine.query(
+      `INSERT INTO config (key, value, updated_at) SELECT k, $2, now() FROM unnest($1::text[]) AS k ON CONFLICT (key) DO NOTHING`,
+      [add, now.toISOString()],
+    );
+  }
+  const rows = add.length > 0 ? await read() : known;
+  const started = rows.get(STARTED_KEY) ?? null;
+  const first_done: OnboardingTiming["first_done"] = {};
+  for (const s of OWNER_STEPS) {
+    const v = rows.get(DONE_KEY + s);
+    if (v !== undefined) first_done[s] = v;
+  }
+  const times = OWNER_STEPS.map((s) => first_done[s]);
+  let setup_minutes: number | null = null;
+  const start = started === null ? Number.NaN : Date.parse(started);
+  // Only a setup watched from its start has a duration: a step already done at the first read shares that time.
+  if (times.every((t) => t !== undefined && Date.parse(t) > start)) {
+    const span = Math.max(...times.map((t) => Date.parse(t!))) - start;
+    if (Number.isFinite(span)) setup_minutes = Math.max(1, Math.round(span / 60_000));
+  }
+  return { started_at: started, first_done, setup_minutes };
 }
 
 export async function onboardingSteps(engine: Engine, env: NodeJS.ProcessEnv = process.env): Promise<OnboardingSteps> {

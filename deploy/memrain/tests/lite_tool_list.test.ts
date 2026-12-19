@@ -1,7 +1,7 @@
 /**
  * The tool surface this build serves is Pro v0.61.0's, all 108 operations,
- * plus request_tools (tool packs): none of them is team-only. The contract
- * names all 109; the operator's tools/list over the HTTP transport lists the
+ * plus request_tools (tool packs) and correct, learned and check_claims (0.34.0):
+ * none of them is team-only. The contract names all 112; the operator's tools/list over the HTTP transport lists the
  * core tools (mcp/packs.ts), and with MEMRAIN_MCP_TOOL_PACKS=off every tool
  * but reveal_secret (reached from the admin panel only) and request_tools; a
  * starter-surface credential sees the starter set minus the operator-only tools.
@@ -20,15 +20,15 @@ import { ADMIN_PANEL_ONLY_TOOLS, OPERATOR_ONLY_TOOLS, visibleToolDefs } from "..
 import { CORE_TOOLS } from "../src/mcp/packs.ts";
 
 const TOOLS = [
-  "add_fact", "add_tag", "add_timeline_event", "advisor", "backlinks", "chronicle_backfill", "chronicle_day",
+  "add_fact", "add_tag", "add_timeline_event", "advisor", "backlinks", "check_claims", "chronicle_backfill", "chronicle_day",
   "chronicle_last_seen", "chronicle_on_this_day", "chronicle_since", "code_blast", "code_callees", "code_callers",
-  "code_def", "code_flow", "code_refs", "context_delta", "context_pack", "daemons_status", "entity_facts",
+  "code_def", "code_flow", "code_refs", "context_delta", "context_pack", "correct", "daemons_status", "entity_facts",
   "entity_recall", "entity_timeline", "extract_facts", "extraction_review", "fact_supersessions", "find_anomalies",
   "find_contradictions", "find_experts", "find_orphans", "find_trajectory", "forget_fact", "get_agent_job",
   "get_brain_identity", "get_calibration_profile", "get_chunks", "get_ingest_log", "get_job_progress", "get_links",
   "get_raw_data", "get_recent_salience", "get_recent_transcripts", "get_skill", "get_status_snapshot", "get_tags",
   "graph_neighbors", "graph_query", "index", "jobs_cancel", "jobs_get", "jobs_list", "jobs_logs", "jobs_submit",
-  "link", "list_brain_skillpack", "list_concepts", "list_link_sources", "list_skills", "list_takes", "log_friction",
+  "learned", "link", "list_brain_skillpack", "list_concepts", "list_link_sources", "list_skills", "list_takes", "log_friction",
   "log_ingest", "loops_list", "loops_update", "ontology_conflicts", "ontology_dimensions", "ontology_get",
   "ontology_propose", "page_append", "page_delete", "page_edit", "page_get", "page_list", "page_put", "page_rename",
   "page_restore", "page_revert", "page_versions", "purge_deleted_pages", "put_raw_data", "quarantine_list", "query",
@@ -59,8 +59,8 @@ describe("the tool surface", () => {
   // Value: protects=Lite serves every Pro operation and nothing else; fails_when=a tool is added or dropped
   // without updating this snapshot; why_new=Lite is cut from Pro v0.61.0 minus team and hosting, and no
   // operation is team-only; seam=none
-  it("TOOL_DEFS names are exactly the v0.61.0 snapshot plus request_tools", () => {
-    expect(TOOLS.length).toBe(109);
+  it("TOOL_DEFS names are exactly the v0.61.0 snapshot plus request_tools and the 0.34.0 tools", () => {
+    expect(TOOLS.length).toBe(112);
     expect(TOOL_DEFS.map((t) => t.name).sort()).toEqual(TOOLS);
   });
 
@@ -83,7 +83,7 @@ describe("the tool surface", () => {
     try {
       const listed = await listTools();
       expect(listed).toEqual(TOOLS.filter((n) => !ADMIN_PANEL_ONLY_TOOLS.has(n) && n !== "request_tools"));
-      expect(listed.length).toBe(107);
+      expect(listed.length).toBe(110);
     } finally {
       if (prev === undefined) delete process.env.MEMRAIN_MCP_TOOL_PACKS;
       else process.env.MEMRAIN_MCP_TOOL_PACKS = prev;

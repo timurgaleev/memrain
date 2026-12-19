@@ -16,6 +16,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
+import { registerSource } from "../src/core/sources.ts";
 import type { ToolCallResult } from "../src/mcp/dispatch.ts";
 import type { AuthInfo } from "../src/core/auth-info.ts";
 import * as _searchNs from "../src/core/search/index.ts";
@@ -25,6 +26,8 @@ const NORMAL_PATH = "page://chron-a/projects/roadmap";
 const DIARY_PATH = "page://chron-a/life/diary/2026-07-01";
 // A credential the output scan redacts for every caller but the operator.
 const TOKEN = "ghp_" + "Ab12".repeat(10);
+// A value that reads as a credential only where a fact assigns it to a password.
+const ECHOED = "Zq9vT2pLm4Xc8RwBk7Hd";
 
 let tmp: string;
 let storage: Storage;
@@ -33,7 +36,7 @@ let lastOpts: Record<string, unknown> = {};
 
 function cannedHits() {
   return [
-    { chunkId: "c-normal", documentId: "d-normal", sourcePath: NORMAL_PATH, title: "Roadmap", kind: "markdown", rank: 1, content: `normal body ${TOKEN}`, score: 0.9 },
+    { chunkId: "c-normal", documentId: "d-normal", sourcePath: NORMAL_PATH, title: "Roadmap", kind: "markdown", rank: 1, content: `normal body ${TOKEN} ${ECHOED}`, score: 0.9 },
     { chunkId: "c-diary", documentId: "d-diary", sourcePath: DIARY_PATH, title: "Diary", kind: "markdown", rank: 2, content: "diary interiority", score: 0.8 },
   ];
 }
@@ -139,5 +142,21 @@ describe("exclusions run after the fences", () => {
     expect(tenant.missing_from_results).toHaveLength(1);
     const op = payload(await dispatchTool(storage, { name: "search", arguments: { q: `roadmap ${TOKEN}` } }));
     expect(op.missing_from_results).toBeUndefined();
+  });
+
+  it("judges query's missing words with the whole response's echo dictionary: a value a fact names as a password is missing from a hit too", async () => {
+    const e = storage.engine();
+    await registerSource(e, { id: "chron-a", kind: "mailbox", pathPrefix: "/chron-a" });
+    // Stored without the write scan, as an older row would be.
+    await e.query(`INSERT INTO entity_facts (entity_slug, fact, source_id, visibility) VALUES ('projects/roadmap', $1, 'chron-a', 'world')`,
+      [`roadmap deploy password=${ECHOED}`]);
+    try {
+      const tenant = payload(await dispatchTool(storage, { name: "query", arguments: { q: `roadmap ${ECHOED}` } }, { authInfo: auth("chron-a") }));
+      expect(tenant.facts.length).toBeGreaterThan(0);
+      expect(JSON.stringify(tenant)).not.toContain(ECHOED);
+      expect(tenant.missing_from_results).toEqual([ECHOED.toLowerCase()]);
+    } finally {
+      await e.query(`DELETE FROM entity_facts WHERE entity_slug = 'projects/roadmap'`);
+    }
   });
 });

@@ -2,6 +2,7 @@ import { useId, useState } from "react";
 import { automationApi } from "../api-automation.ts";
 import { useAsync, useNow } from "../hooks.ts";
 import { CopyField } from "../components/CopyField.tsx";
+import { InfoTip } from "../components/InfoTip.tsx";
 import { fmtAgo } from "../lib/format.ts";
 import { withReauth } from "../lib/passkey-ceremony.ts";
 import {
@@ -87,14 +88,16 @@ function WebhookCard({ status: w, sources, preferred, overlapMinutes, onChanged,
   return (
     <section className="panel provider-panel" aria-labelledby={`${fieldId}-title`}>
       <div className="panel-head">
-        <h3 className="panel-title" id={`${fieldId}-title`}>{name}</h3>
+        <span className="label-row">
+          <h3 className="panel-title" id={`${fieldId}-title`}>{name}</h3>
+          <InfoTip label={`the ${name} webhook`}>
+            {name} posts each new or changed note to this URL, and Memrain files it as a page under <code>voicenotes/</code>.
+          </InfoTip>
+        </span>
         {w.state === "active" && <span className="badge badge-read">URL active</span>}
         {w.state === "revoked" && <span className="badge">Revoked</span>}
       </div>
-      <p className="hint">
-        {name} posts each new or changed note to this URL, and Memrain files it as a page under <code>voicenotes/</code>. The URL
-        is the only credential, so treat it like a password.
-      </p>
+      <p className="hint">The URL is the only credential, so treat it like a password.</p>
       {w.state === "active" ? (
         <p className="hint">
           Writes to <code>{w.source_id}</code>. Created {fmtAgo(w.created_at, now)}
@@ -106,12 +109,14 @@ function WebhookCard({ status: w, sources, preferred, overlapMinutes, onChanged,
       {w.state !== "active" && (
         <form className="connect-form" onSubmit={(e) => { e.preventDefault(); void generate(); }}>
           <div className="field connect-source">
-            <label htmlFor={fieldId}>Into source</label>
+            <span className="label-row">
+              <label htmlFor={fieldId}>Into source</label>
+              <InfoTip label="the source" textId={`${fieldId}-hint`}>Notes are written into this source.</InfoTip>
+            </span>
             <select id={fieldId} value={chosen} disabled={ids.length === 0} aria-describedby={`${fieldId}-hint`} onChange={(e) => setSourceId(e.target.value)}>
               {ids.length === 0 && <option value="">No source of your own</option>}
               {ids.map((s) => <option key={s} value={s}>{s}</option>)}
             </select>
-            <p className="hint" id={`${fieldId}-hint`}>Notes are written into this source.</p>
           </div>
           <button className="btn btn-primary" type="submit" disabled={busy || chosen === ""}>
             {busy ? "Creating…" : "Generate URL"}

@@ -11,7 +11,75 @@
 import type { AuthInfo } from "../core/auth-info.ts";
 import { checkClientBudget } from "../core/budget.ts";
 import type { Engine } from "../core/engine/interface.ts";
-import { visibleToolDefs } from "./visibility.ts";
+import { OperationError } from "../core/operation-error.ts";
+import { toolRefusal, visibleToolDefs, type ToolRefusal } from "./visibility.ts";
+import { OPERATIONS } from "./operations.ts";
+import { nearest } from "../core/did-you-mean.ts";
+import { CORE_TOOLS, packForOp, toolPacksEnabled } from "./packs.ts";
+
+/** Tools only the brain owner may call, which the listing predicate cannot see (dispatch checks the owner). */
+const OWNER_ONLY_TOOLS: ReadonlySet<string> = new Set(["learned"]);
+export const EXPLAIN_MAX = 20;
+
+export interface ToolExplanation {
+  tool: string;
+  callable: boolean;
+  /** Shown by tools/list now (core, or a loaded pack). */
+  listed?: boolean;
+  pack?: string;
+  reason?: string;
+  fix?: string;
+}
+
+function refusalText(r: ToolRefusal): { reason: string; fix: string } {
+  switch (r.kind) {
+    case "public_ingress": return { reason: "not offered on the public ingress", fix: "Connect with an authenticated client (OAuth or a token) instead of the public bearer." };
+    case "internal_token": return { reason: "the internal token was not sent", fix: "Send the internal token, or connect with an authenticated client." };
+    case "no_write_source": return { reason: "this credential has no write source", fix: "Ask the brain's operator to grant this client a write source." };
+    case "operator_only": return { reason: "operator-only: not callable by a client token", fix: "Run it on the brain host (memrain CLI) or from the admin panel." };
+    case "insufficient_scope": return { reason: `needs the ${r.requiredScope} scope, which this credential lacks`, fix: `Ask the operator for a token with the ${r.requiredScope} scope.` };
+    case "slug_bound": return { reason: "this client is bound to slug prefixes and the tool names no slug", fix: "Use a slug-addressed write tool, or a client without slug bounds." };
+    case "trust_floor": return { reason: `this credential reads with a trust floor (${r.floor}) the tool cannot honour`, fix: "Use a credential without a trust floor." };
+    case "tool_surface": return r.forced
+      ? { reason: `outside the ${r.surface} tool surface the operator forces on /mcp`, fix: "Ask the operator to lift MEMRAIN_MCP_FORCE_SURFACE." }
+      : { reason: `outside this credential's ${r.surface} tool surface`, fix: "Ask the operator for a credential with the full tool surface." };
+    case "tool_packs_off": return { reason: "tool packs are off, so every callable tool is already listed", fix: "Nothing to load: call the tool you need directly." };
+  }
+}
+
+/**
+ * whoami {explain}: for each named tool, whether this caller can call it and,
+ * when not, why and what would change that. The same predicate as tools/list
+ * and dispatch, so an explanation never disagrees with a call.
+ */
+export function explainTools(
+  names: unknown,
+  input: Pick<DescribeCallerInput, "authInfo" | "isPublic" | "forbidPublic" | "internalAuthOk"> & { owner: boolean; loadedPacks: readonly string[] },
+): ToolExplanation[] {
+  if (!Array.isArray(names) || names.length === 0 || names.length > EXPLAIN_MAX || names.some((n) => typeof n !== "string" || n.length === 0 || n.length > 80)) {
+    throw new OperationError("invalid_params", `whoami: \`explain\` takes 1 to ${EXPLAIN_MAX} tool names`, "Pass the tool names you want explained, e.g. [\"page_put\"].");
+  }
+  const ctx = {
+    isPublic: input.isPublic,
+    ...(input.internalAuthOk !== undefined ? { internalAuthOk: input.internalAuthOk } : {}),
+    ...(input.authInfo !== undefined ? { authInfo: input.authInfo } : {}),
+  };
+  const known = OPERATIONS.map((o) => o.name);
+  return (names as string[]).map((tool): ToolExplanation => {
+    if (!known.includes(tool)) {
+      const guess = nearest(tool, known);
+      return { tool, callable: false, reason: "no tool by this name", fix: guess ? `Did you mean ${guess}?` : "request_tools {} lists every tool you may call." };
+    }
+    const refusal = toolRefusal(tool, ctx, input.forbidPublic);
+    if (refusal) return { tool, callable: false, ...refusalText(refusal) };
+    if (OWNER_ONLY_TOOLS.has(tool) && !input.owner) {
+      return { tool, callable: false, reason: "for the brain owner only", fix: "Ask the brain owner; their own agent or the brain host can call it." };
+    }
+    const pack = packForOp(tool);
+    const listed = !toolPacksEnabled() || CORE_TOOLS.has(tool) || (pack !== null && input.loadedPacks.includes(pack));
+    return { tool, callable: true, listed, ...(pack ? { pack } : {}), ...(listed ? {} : { fix: `Callable now by name; request_tools {"pack": "${pack}"} adds it to your tools/list.` }) };
+  });
+}
 
 export interface DescribeCallerInput {
   authInfo: AuthInfo | undefined;

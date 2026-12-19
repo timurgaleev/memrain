@@ -262,6 +262,15 @@ async function insertReleased(engine: Engine, hold: RowHold): Promise<string | n
 
 const str = (v: unknown): string | null => (typeof v === "string" && v.length > 0 ? v : null);
 
+/** The page body a held fact was read from (addFact `publish_if`), when its writer named one. */
+function publishIfOf(payload: Record<string, unknown> | undefined): { slug: string; source_id: string; content_hash: string } | undefined {
+  const p = payload?.["publish_if"] as Record<string, unknown> | undefined;
+  const slug = str(p?.["slug"]);
+  const sourceId = str(p?.["source_id"]);
+  const hash = str(p?.["content_hash"]);
+  return slug !== null && sourceId !== null && hash !== null ? { slug, source_id: sourceId, content_hash: hash } : undefined;
+}
+
 /**
  * Store a released row. A fence row is re-projected from its page as the page
  * reads now, so a page edited since the hold is never overwritten with the
@@ -366,20 +375,41 @@ export async function releaseRowHold(
 ): Promise<{ status: RowHoldDecisionStatus; target_id?: string | null }> {
   const by = decidedBy.trim().slice(0, 200) || "operator";
   const engine = storage.engine();
-  const decided = await engine.transaction(async (tx): Promise<RowHold | "already_decided" | "not_found" | { direct: string | null }> => {
-    const hold = await lockHeld(tx, id);
-    if (typeof hold === "string") return hold;
-    if (writerPath(hold) !== null) {
-      await tx.query(`UPDATE write_gate_row_holds SET status = 'released', decided_at = NOW(), decided_by = $2 WHERE id = $1`, [id, by]);
-      return hold;
-    }
-    const targetId = await insertReleased(tx, hold);
-    await tx.query(
-      `UPDATE write_gate_row_holds SET status = 'released', decided_at = NOW(), decided_by = $2, released_target_id = $3 WHERE id = $1`,
-      [id, by, targetId]);
-    await logRelease(tx, hold, by, targetId);
-    return { direct: targetId };
-  });
+  // A fact an extraction run held is stored only while its page still holds the
+  // body the run read. The page lock is taken before the hold's row lock: a page
+  // write that sees the same fact again re-records the hold under the page lock.
+  // scope: operator-only a decision names one hold by id from the operator's queue
+  const before = await engine.query<{ payload: Record<string, unknown> }>(
+    `SELECT payload FROM write_gate_row_holds WHERE id = $1 AND kind = 'fact'`, [id]);
+  let guardSlug = publishIfOf(before.rows[0]?.payload)?.slug;
+  type Decided = RowHold | "already_decided" | "not_found" | { direct: string | null } | { retry: string };
+  let decided: Decided;
+  for (let attempt = 1; ; attempt++) {
+    decided = await engine.transaction(async (tx): Promise<Decided> => {
+      const { lockPageSlugs } = await import("./pages.ts");
+      if (guardSlug !== undefined) await lockPageSlugs(tx, guardSlug);
+      const hold = await lockHeld(tx, id);
+      if (typeof hold === "string") return hold;
+      if (writerPath(hold) !== null) {
+        await tx.query(`UPDATE write_gate_row_holds SET status = 'released', decided_at = NOW(), decided_by = $2 WHERE id = $1`, [id, by]);
+        return hold;
+      }
+      const guard = hold.kind === "fact" ? publishIfOf(hold.payload) : undefined;
+      // The same fact was held again from another page since the read above: start
+      // over with that page locked first, never after the row lock.
+      if (guard !== undefined && guard.slug !== guardSlug) return { retry: guard.slug };
+      const { pageStillAt } = await import("./facts.ts");
+      const targetId = guard !== undefined && !(await pageStillAt(tx, guard)) ? null : await insertReleased(tx, hold);
+      await tx.query(
+        `UPDATE write_gate_row_holds SET status = 'released', decided_at = NOW(), decided_by = $2, released_target_id = $3 WHERE id = $1`,
+        [id, by, targetId]);
+      await logRelease(tx, hold, by, targetId);
+      return { direct: targetId };
+    });
+    if (typeof decided === "string" || !("retry" in decided)) break;
+    if (attempt >= 3) throw new Error(`held row h${id} keeps changing while it is released; try again`);
+    guardSlug = decided.retry;
+  }
   if (typeof decided === "string") return { status: decided };
   if ("direct" in decided) return { status: "released", target_id: decided.direct };
   let targetId: string | null;

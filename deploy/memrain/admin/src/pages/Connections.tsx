@@ -133,8 +133,8 @@ export function ConnectionsPage() {
       <div className="page-head">
         <div className="page-head-text">
           <h1 className="page-title">
-            Connections{" "}
-            <InfoTip label="Connections">
+            Sources{" "}
+            <InfoTip label="Sources">
               Memrain only reads them, never changes
               them. A new account stays idle until you turn its sync on. Disconnecting stops access but keeps what was already
               copied; deleting that is a separate step.
@@ -152,7 +152,7 @@ export function ConnectionsPage() {
         </div>
       )}
 
-      <Tabs label="Connections" titles={TABS} selected={tab} onSelect={setTab}>
+      <Tabs label="Sources" titles={TABS} selected={tab} onSelect={setTab}>
         {tab <= 1 && (
           <Section state={report}>
             {(r) => (

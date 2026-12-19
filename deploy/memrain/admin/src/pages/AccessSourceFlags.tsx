@@ -138,7 +138,7 @@ function FlagDialog({ pending: { source, flag, on }, busy, run, onClose }: { pen
         Commands on the server and this panel see every source either way.{meta.widens(on) ? " Saving asks for your passkey." : ""}
       </p>
       {blind && <p className="error-text" role="status">This gives more access and who would gain it is unknown, so it can't be saved here.</p>}
-      <div className="page-actions" style={{ marginTop: 12 }}>
+      <div className="page-actions mt-3">
         <button className="btn btn-primary btn-sm" disabled={busy || change === null || change.unchanged || blind} onClick={() => void save()}>
           Turn {on ? "on" : "off"}
         </button>

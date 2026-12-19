@@ -784,6 +784,7 @@ export const OPERATIONS: readonly Operation[] = [
           "Who may read it back: private (default) is operator-only; world also tenant-scoped and public callers. Public ingress always writes private.",
       }),
       request_id: requestIdParam,
+      facet: str({ description: "Save a profile fact about yourself: size.<item>, brand, diet, allergy, style, constraint, schedule, household, instruction or other. Sets claim_metric; entity_slug defaults to your profile." }),
       replaces: int({
         minimum: 1,
         description:
@@ -1193,6 +1194,49 @@ export const OPERATIONS: readonly Operation[] = [
     },
   },
   {
+    name: "correct",
+    callShape: "{rule, fact_id?, corrected_fact?, entity?} or {rule_id, decision?}",
+    scope: "write",
+    description:
+      "Only when the user states a standing rule (rule, their words): saves rules/me/<name> and replaces (corrected_fact) or withdraws fact_id in one call. The brain owner's rule is active at once; anyone else's stays proposed, fact unchanged, until the owner approves (next says so). A fact fix with no rule: add_fact with replaces. {rule_id} reads a rule; the owner passes decision approve/reject/retire. dry_run previews. No LLM.",
+    params: {
+      rule: str({ description: "The standing rule in the user's words, at most 300 characters." }),
+      fact_id: int({ minimum: 1, description: "The wrong fact (entity_facts id)." }),
+      corrected_fact: str({ description: "The right fact; omit to withdraw fact_id." }),
+      entity: str({ description: "The page the fact is about; defaults to the fact's own." }),
+      rule_id: str({ description: "rules/me/<name>: read that rule, or decide it." }),
+      decision: str({ enum: ["approve", "reject", "retire"], description: "With rule_id, owner only." }),
+      dry_run: bool({ description: "Preview the rule and the fact change; writes nothing." }),
+    },
+  },
+  {
+    name: "learned",
+    outputRedaction: "retrieval",
+    callShape: "{} or {action: keep|undo, ids: [..]}",
+    scope: "write",
+    description:
+      "Brain owner only: what the background runs learned since `since` (default the last 24 h): facts extractors saved, conflicting claims, proposed takes, pages the enrichment pass filled, possible duplicate people. Each item has a stable id; questions first. keep marks items (a take is accepted); undo goes through the owning path: fact withdrawn, take rejected, page reverted (refused if edited since), newer conflicting fact withdrawn, duplicate pair recorded as different. dry_run previews undo. No LLM.",
+    params: {
+      action: str({ enum: ["list", "keep", "undo"], description: "list (default), keep or undo." }),
+      ids: arr({ items: { type: "integer" }, description: "Item ids from list, at most 100 (keep/undo)." }),
+      since: str({ description: "ISO date or timestamp, within 30 days; default 24 hours ago." }),
+      limit: int({ minimum: 1, maximum: 100, description: "Most items listed (default 15)." }),
+      kinds: arr({ items: { type: "string", enum: ["fact_added", "conflict_found", "take_proposed", "page_filled", "duplicate_to_confirm"] }, description: "Only these kinds." }),
+      reason: str({ description: "Why it was wrong; recorded on the undo." }),
+      dry_run: bool({ description: "With undo: what each undo would do; changes nothing." }),
+    },
+  },
+  {
+    name: "check_claims",
+    outputRedaction: "retrieval",
+    callShape: "{text}",
+    description:
+      "Check the numbers in a draft before stating them, against allowed-claims pages you can read (frontmatter claims: allowed; dated lines like `- 2026-03-01: ARR is $2.1M`). Per sentence: supported (with the cited line), conflicts (lines with another number) or not_found, which means no allowed claim covers it, not that it is false. Pages written by an agent or from outside text are skipped. No LLM.",
+    params: {
+      text: str({ ...req, description: "The draft, at most 20,000 characters." }),
+    },
+  },
+  {
     name: "get_brain_identity",
     description:
       "Brain identity + counters for a thin-client banner. Returns the running version, the storage engine kind, and corpus counts (documents / chunks / embeddings / pages / sources) plus the brain's earliest created_at. Counts only — no slugs, titles, or bodies. Cheap; no Bedrock.",
@@ -1201,8 +1245,10 @@ export const OPERATIONS: readonly Operation[] = [
   {
     name: "whoami",
     description:
-      "Show the calling identity and grant: client_id, scopes, write_source, read_sources, is_public, operator, bound_slug_prefixes, takes_holders, budget_usd_per_day, spent_today_usd, spend_id, callable_tools and tool_packs. Unscoped read_sources is null; absent grant fields are null. callable_tools is every tool you may call, listed or in an unloaded pack. Reveals only the caller's auth context, no corpus or Bedrock call.",
-    params: {},
+      "Show the calling identity and grant: client_id, scopes, write_source, read_sources, is_public, operator, bound_slug_prefixes, takes_holders, budget_usd_per_day, spent_today_usd, spend_id, callable_tools and tool_packs. Unscoped read_sources is null; absent grant fields are null. callable_tools is every tool you may call, listed or in an unloaded pack. explain names tools: each comes back callable or not, with reason and fix. Reveals only the caller's auth context, no corpus or Bedrock call.",
+    params: {
+      explain: arr({ items: { type: "string" }, description: "Tool names (at most 20) to explain: callable, reason, fix." }),
+    },
   },
   {
     name: "request_tools",
@@ -1210,7 +1256,7 @@ export const OPERATIONS: readonly Operation[] = [
       "Load more tools. tools/list shows the core tools; the rest are in packs. {} lists each pack and the tools in it you may call; {pack} adds a pack to your tools/list and returns its schemas; {tools} returns schemas by name. Never adds a tool your grant refuses, and a granted tool is callable whether listed or not. A host that does not reload tools/list mid-session lists the pack from its next session. Read-only; no LLM.",
     params: {
       // Kept equal to TOOL_PACK_NAMES in mcp/packs.ts (tests/tool_packs.test.ts); packs.ts cannot be imported here.
-      pack: str({ enum: ["code", "takes", "graph", "chronicle", "ontology", "ops"], description: "Pack to add." }),
+      pack: str({ enum: ["code", "takes", "graph", "chronicle", "ontology", "ops", "review"], description: "Pack to add." }),
       tools: arr({ items: { type: "string" }, description: "Tool names, at most 20." }),
     },
   },
@@ -1433,6 +1479,8 @@ export const OPERATIONS: readonly Operation[] = [
       facts_limit: int({ minimum: 1, maximum: 25, description: "Max brain facts after the cards (default 10)." }),
       token_budget: int({ minimum: 200, maximum: 8000, description: "Token budget for cards + facts (default 1500)." }),
       min_trust: str({ enum: [...TRUST_TIERS], description: "Lowest tier kept for cards, facts, core." }),
+      include_rules: bool({ description: "Add your active standing rules (saved with correct) as a labelled rules section." }),
+      profile: bool({ description: "Add your own profile (facts saved with add_fact facet) as a labelled profile block." }),
     },
   },
   {
@@ -1859,6 +1907,8 @@ const DESTRUCTIVE_TOOLS: ReadonlySet<string> = new Set([
   "unlink",
   "remove_tag",
   "forget_fact",
+  "correct",
+  "learned",
   "purge_deleted_pages",
   "jobs_cancel",
   "put_raw_data",
@@ -1877,6 +1927,7 @@ const IDEMPOTENT_TOOLS: ReadonlySet<string> = new Set([
   "set_take_status",
   "put_raw_data",
   "loops_update",
+  "correct",
 ]);
 
 export interface ToolAnnotations {

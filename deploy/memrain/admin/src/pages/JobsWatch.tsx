@@ -2,6 +2,7 @@ import { api } from "../api";
 import { buildHash } from "../lib/route.ts";
 import { describeError, useAsync } from "../hooks.ts";
 import { PageIntro } from "../components/PageIntro.tsx";
+import { InfoTip } from "../components/InfoTip.tsx";
 
 interface Job {
   id: string;
@@ -29,11 +30,14 @@ export function JobsWatchPage({ kind = null }: { kind?: string | null }) {
 
   return (
     <>
-      <h1 className="page-title">Jobs Watch</h1>
-      <PageIntro>
-        Background work the server runs on its own, such as indexing new text and nightly maintenance. Failed jobs are
-        listed with their error so you can see what needs attention.
-      </PageIntro>
+      <h1 className="page-title">
+        Jobs{" "}
+        <InfoTip label="Jobs">
+          Background work the server runs on its own, such as indexing new text and nightly maintenance. Failed jobs are
+          listed with their error so you can see what needs attention.
+        </InfoTip>
+      </h1>
+      <PageIntro>Work the server runs in the background, and what failed.</PageIntro>
       {error && <div className="warning-bar">{error}</div>}
 
       <div className="field">
@@ -60,8 +64,11 @@ export function JobsWatchPage({ kind = null }: { kind?: string | null }) {
       </div>
 
       <h2 className="section-title">Recent jobs</h2>
-      {recent.length === 0 ? (
-        <div className="feed-empty">No jobs yet.</div>
+      {state.data === null ? null : recent.length === 0 ? (
+        <div className="feed-empty">
+          {kind ? `No ${kind} jobs yet.` : "No jobs yet. They start when an app saves text or a source syncs."}{" "}
+          {!kind && <a href="#connections">Connect a source</a>}
+        </div>
       ) : (
         <table>
           <thead>
@@ -73,8 +80,8 @@ export function JobsWatchPage({ kind = null }: { kind?: string | null }) {
                 <td className="mono">{j.kind}</td>
                 <td><span className={`badge badge-${statusBadge(j.status)}`}>{j.status}</span></td>
                 <td className="mono">{j.retry_count}</td>
-                <td style={{ color: "var(--text-secondary)" }}>{new Date(j.created_at).toLocaleString()}</td>
-                <td style={{ color: "var(--text-secondary)" }}>{j.finished_at ? new Date(j.finished_at).toLocaleString() : "—"}</td>
+                <td className="text-secondary">{new Date(j.created_at).toLocaleString()}</td>
+                <td className="text-secondary">{j.finished_at ? new Date(j.finished_at).toLocaleString() : "—"}</td>
                 <td className={j.error_code ? "mono error-text" : "mono"}>{j.error_code ?? "—"}</td>
               </tr>
             ))}

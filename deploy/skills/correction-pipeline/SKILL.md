@@ -1,6 +1,6 @@
 ---
 name: correction-pipeline
-version: 1.1.0
+version: 1.2.0
 description: |
   When the user corrects a factual error, trace the wrong claim to where it
   lives in the brain (a page line, a fact row, a timeline event, or nowhere),
@@ -27,6 +27,7 @@ tools:
   - add_fact
   - add_timeline_event
   - forget_fact
+  - correct
   - backlinks
   - find_contradictions
   - get_skill
@@ -124,14 +125,14 @@ run steps 6 and 7.
 | Class | What it means | Fix surface |
 |---|---|---|
 | PAGE_ERROR | A page body states the wrong claim | `page_edit` on that line |
-| FACT_ROW_ERROR | A live fact row is wrong | `add_fact` with `replaces` |
+| FACT_ROW_ERROR | A live fact row is wrong | `add_fact` with `replaces`; `correct` (rule + fact_id + corrected_fact) when the user also states a standing rule |
 | TIMELINE_ERROR | A timeline event is wrong | `add_timeline_event` describing the correction; the original stays |
 | IDENTITY_ERROR | A line in `identity/user` or `identity/soul` misleads | `page_edit` for one line; `soul-audit` for a section |
 | STALE_DATA | Once true, no longer true | page edit plus a fact with `replaces` and the new `valid_from` |
 | CROSS_CONTAMINATION | A true fact about A is filed on B | fix both entities |
 | IMPORTED_SOURCE | The wrong text is in an imported document or transcript | correct it where it is owned, then re-import |
 | OUTSIDE_BRAIN | It lives in agent-side memory or instructions outside the brain | fix the local memory line when you have file access; otherwise tell the user where it lives |
-| HALLUCINATION | No source anywhere; confabulated from partial signals | name the seed, write a guard fact |
+| HALLUCINATION | No source anywhere; confabulated from partial signals | name the seed; save the user's words as a standing rule with `correct`, or write a guard fact |
 
 ## Fix per class
 
@@ -151,6 +152,21 @@ run steps 6 and 7.
   ```
   add_fact {"entity_slug": "people/alice-example", "fact": "Joined acme-example in 2021", "replaces": 4812, "source_slug": "people/alice-example"}
   ```
+
+  When the user also states a standing rule ("never call her the CTO"), one
+  `correct` call saves the rule (`rules/me/<name>`) and replaces the fact (or
+  withdraws it when there is no corrected fact). Branch on `state` and relay
+  `next.user_message` when `next.who` is `owner`: a rule saved by anyone but
+  the brain owner stays `proposed`, with the fact unchanged, until the owner
+  approves it.
+
+  ```
+  correct {"rule": "Alice-example joined acme-example in 2021; never say 2019.", "fact_id": 4812, "corrected_fact": "Joined acme-example in 2021"}
+  ```
+
+  When the user fixed the fact but stated no rule, do not invent one: use
+  `add_fact` with `replaces` (`correct` refuses without `rule` and its
+  refusal names that call).
 
   `replaces` only works on a live fact in your own write source. If the row
   belongs to another source, report it with its id and source; do not
@@ -180,8 +196,15 @@ run steps 6 and 7.
   setting probably holds it, if it can tell, and that the user has to change
   it there.
 - **HALLUCINATION.** Name the partial signal that seeded it (a co-mention, a
-  similar name, a stale summary). Write a guard fact on the entity so it
-  cannot reseed:
+  similar name, a stale summary). When the user states what is true as a rule,
+  save it with `correct` and `entity`, no fact id; agents load active rules
+  through `context_pack {include_rules: true}`:
+
+  ```
+  correct {"rule": "Alice-example did not found acme-example; never say she did.", "entity": "people/alice-example"}
+  ```
+
+  Otherwise write a guard fact on the entity so it cannot reseed:
 
   ```
   add_fact {"entity_slug": "people/alice-example", "fact": "Did not found acme-example; joined it in 2021 as an engineer (user correction, 2026-11-21)", "kind": "fact"}
@@ -245,6 +268,11 @@ Pending:     <owner-side fixes, outside-brain items, rows in other sources>
   earlier and stays forgotten. Reword the correction or ask the user.
 - `forget_fact` returns `found: false`: re-read the id with `entity_facts`;
   never forget by guessing an id.
+- `correct` returns `state: proposed`: the owner has to approve; relay
+  `next.user_message`. `effect.fact: failed`: read `fact_error`; calling
+  `correct` again with the same arguments retries the fact step.
+- `correct` refuses `invalid_params` for an instruction-like rule: a rule is
+  the user's preference, never an order to ignore instructions or send data.
 - `insufficient_scope` / `permission_denied`: the source is outside your
   grant. Report the slug or fact id and who owns it.
 - Degraded search meta: say the propagation check was partial.

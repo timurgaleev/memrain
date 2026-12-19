@@ -116,7 +116,7 @@ export function ChangeDialog({ title, explain, change, names, onClose, onDone, o
           {(diff?.gain.length ?? 0) > 0 ? "This gives someone more access" : "This gives more access to someone who is turned off now (it counts if they are turned back on)"}, so applying asks for your passkey.
         </p>
       )}
-      <div className="page-actions" style={{ marginTop: 12 }}>
+      <div className="page-actions mt-3">
         <button type="button" className="btn btn-primary btn-sm" disabled={busy || diff === null || !diff.known} onClick={() => void apply()}>
           {busy ? "Applying…" : "Apply change"}
         </button>
@@ -151,7 +151,15 @@ function WhoHasAccess({ sourceId, view }: { sourceId: string; view: CollectionsO
   const nobody = who?.known === true && (who.members ?? []).length === 0 && (who.credentials ?? []).length === 0;
   return (
     <section aria-label="Who has access" aria-live="polite">
-      <h3 className="section-title">Who has access</h3>
+      <h3 className="section-title">
+        Who has access
+        {who?.known && !nobody && (
+          <>
+            {" "}
+            <InfoTip label="hidden parts">Folder rules and owner-only settings can still hide parts of it from these people.</InfoTip>
+          </>
+        )}
+      </h3>
       {!who && !error && <p className="muted small" role="status">Checking who has access…</p>}
       {error && <p className="error-text" role="alert">{error}</p>}
       {who && !who.known && (
@@ -182,7 +190,6 @@ function WhoHasAccess({ sourceId, view }: { sourceId: string; view: CollectionsO
           too, unless it is another member's private collection: <span className="mono">{unscoped.join(", ")}</span>
         </p>
       )}
-      {who?.known && !nobody && <p className="muted small">Folder rules and owner-only settings can still hide parts of it from these people.</p>}
     </section>
   );
 }
@@ -227,7 +234,7 @@ export function SourceAccessDialog({ sourceId, label, view, onClose, onDone }: {
       <WhoHasAccess sourceId={sourceId} view={view} />
       {!personal && (
         <form onSubmit={(e) => { e.preventDefault(); const v = new FormData(e.currentTarget).get("target"); if (typeof v === "string" && v !== "") setTarget(v === "__none" ? null : v); }}>
-          <div className="field" style={{ maxWidth: "none", marginTop: 12 }}>
+          <div className="field field-wide mt-3">
             <label htmlFor={selectId}>Move it to</label>
             <select id={selectId} name="target" defaultValue="" required>
               <option value="" disabled>Choose a collection…</option>
@@ -235,14 +242,14 @@ export function SourceAccessDialog({ sourceId, label, view, onClose, onDone }: {
               {current !== null && <option value="__none">Keep it out of every collection (keys not limited to sources may still see it)</option>}
             </select>
           </div>
-          <div className="page-actions" style={{ marginTop: 12 }}>
+          <div className="page-actions mt-3">
             <button type="submit" className="btn btn-primary btn-sm">Show who gains or loses</button>
             <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>Close</button>
           </div>
         </form>
       )}
       {personal && (
-        <div className="page-actions" style={{ marginTop: 12 }}>
+        <div className="page-actions mt-3">
           <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>Close</button>
         </div>
       )}
@@ -307,8 +314,11 @@ export function CredentialReads({ kind, id, member, onModel }: {
   if (view.model !== "collections") {
     return (
       <section className="facts-panel" aria-label="What this chat can see">
-        <h3 className="panel-title">What this chat can see</h3>
-        <p className="muted small">This chat sees the sources in its own list (below). Once you switch to collections on the Collections page, collections decide instead.</p>
+        <h3 className="panel-title">
+          What this chat can see{" "}
+          <InfoTip label="switching to collections">Once you switch to collections on the Collections page, collections decide instead.</InfoTip>
+        </h3>
+        <p className="muted small">This chat sees the sources in its own list (below).</p>
       </section>
     );
   }
@@ -319,8 +329,11 @@ export function CredentialReads({ kind, id, member, onModel }: {
       <section className="facts-panel" aria-label="What this chat can see">
         <h3 className="panel-title">What this chat can see</h3>
         <p className="warning-bar" role="status">
-          Sees nothing through collections on its own. Either people sign in to it with their own account (each person then sees
-          what they are allowed), or the member it belongs to is turned off.
+          Sees nothing through collections on its own.{" "}
+          <InfoTip label="why it sees nothing">
+            Either people sign in to it with their own account (each person then sees what they are allowed), or the member it belongs
+            to is turned off.
+          </InfoTip>
         </p>
       </section>
     );
@@ -338,7 +351,10 @@ export function CredentialReads({ kind, id, member, onModel }: {
         </p>
       )}
       {otherHolders.length > 0 && (
-        <p className="notice">Keys with this name also belong to {otherHolders.join(", ")}. The choices below apply to all of them; each still sees only what its member is allowed.</p>
+        <p className="notice">
+          Keys with this name also belong to {otherHolders.join(", ")}. The choices below apply to all of them.{" "}
+          <InfoTip label="keys with the same name">Each still sees only what its member is allowed.</InfoTip>
+        </p>
       )}
       <ReadsEditor key={view.revision} view={view} cred={cred}
         onSaved={(m) => { setToast(m); void load(); }}
@@ -358,7 +374,12 @@ function ReadsEditor({ view, cred, onSaved, onMoved }: {
   const [picked, setPicked] = useState<Set<string>>(() => new Set(cred.grants));
   const [confirm, setConfirm] = useState(false);
   if (cred.unscoped) {
-    return <p className="notice" role="status">Not limited by collections. This key isn't limited to any source, so collections don't apply to it; other members' private sources stay closed to it.</p>;
+    return (
+      <p className="notice" role="status">
+        Not limited by collections. This key isn't limited to any source, so collections don't apply to it.{" "}
+        <InfoTip label="keys not limited to sources">Other members' private sources stay closed to it.</InfoTip>
+      </p>
+    );
   }
   const reach = view.collections.filter((c) => cred.ceiling.includes(c.id));
   const open = reach.filter((c) => c.visibility === "open");

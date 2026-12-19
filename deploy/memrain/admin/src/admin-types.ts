@@ -178,6 +178,12 @@ export interface OnboardingStatus {
     alerts: { done: boolean };
     passkeys: { done: boolean; count: number };
   };
+  /** When the checklist was first read and each owner step first done; `setup_minutes` once all six are. */
+  timing: {
+    started_at: string | null;
+    first_done: Partial<Record<"spend_limit" | "source" | "ask" | "alerts" | "passkeys" | "agent_connected", string>>;
+    setup_minutes: number | null;
+  };
 }
 
 // GET /admin/api/notifications/summary — the sidebar badge.

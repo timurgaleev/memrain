@@ -24,7 +24,7 @@ Fireflies meeting notes carry no reply state and add nothing here.
 - Connectors are on and at least one account syncs: [ENABLE.md](./ENABLE.md)
   steps 1 to 6.
 - That account writes into a source of kind `mailbox`, `calendar` or `chat`.
-  The Connections page only offers sources of the connector's kind, so register
+  The Sources page only offers sources of the connector's kind, so register
   one first, for example
   `memrain sources register me-calendar --kind calendar --path-prefix calendar/`.
   A `meeting` source (Fireflies) has no reply state and is ignored.

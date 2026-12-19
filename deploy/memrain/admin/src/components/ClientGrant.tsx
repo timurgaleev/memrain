@@ -229,12 +229,11 @@ export function ClientGrantEditor({ clientId, onClose, onSaved }: { clientId: st
   };
 
   const available = new Set(sources.map((s) => s.id));
-  const field = { marginBottom: 12 };
   const locked = busy || needsReload || !draft;
   return (
     <Dialog title={`Permissions: ${grant?.client_name ?? clientId}`} onClose={onClose} wide>
       {grant && (
-        <p style={{ fontSize: 12, marginTop: 0 }}>
+        <p className="text-xs mt-0">
           What this app may see and do.{" "}
           <InfoTip label="these permissions">Most people only need “What this chat can see”; the fields below are for advanced setups.</InfoTip>
         </p>
@@ -244,7 +243,7 @@ export function ClientGrantEditor({ clientId, onClose, onSaved }: { clientId: st
       <div>
         {draft && (
           <>
-            <div style={field}>
+            <div className="mb-3">
               <span className="label-row">
                 <label htmlFor="grant-source">Saves new notes into</label>
                 <InfoTip label="Saves new notes into">The source where new pages this app writes are saved.</InfoTip>
@@ -255,7 +254,7 @@ export function ClientGrantEditor({ clientId, onClose, onSaved }: { clientId: st
               </select>
             </div>
             {/* Once collections decide what it reads, its own list changes nothing, so it is not shown. */}
-            {!collectionsMode && <fieldset style={{ border: 0, padding: 0, margin: "0 0 12px" }} disabled={locked}>
+            {!collectionsMode && <fieldset className="plain-fieldset" disabled={locked}>
               <legend>Sources it reads</legend>
               {[...sources, ...draft.reads.filter((id) => !available.has(id)).map((id) => ({ id, name: `${id} (unavailable)`, federated: false }))].map((s) => (
                 <label className="checkbox-label" key={s.id}>
@@ -268,16 +267,16 @@ export function ClientGrantEditor({ clientId, onClose, onSaved }: { clientId: st
                 </label>
               ))}
             </fieldset>}
-            <div style={field}>
+            <div className="mb-3">
               <span className="label-row">
                 <label htmlFor="grant-fence">Only under these folders</label>
                 <InfoTip label="Only under these folders">Page address prefixes it may write under, one per line (empty = anywhere in the source it saves into).</InfoTip>
               </span>
               <textarea id="grant-fence" rows={2} disabled={locked} value={draft.prefixes} onChange={(e) => edit({ ...draft, prefixes: e.target.value })} placeholder="projects/acme" />
-              <p style={{ fontSize: 12, margin: "4px 0 0" }}>Empty: it may write anywhere in the source it saves into.</p>
+              <p className="text-xs mt-1 mb-0">Empty: it may write anywhere in the source it saves into.</p>
             </div>
             {/* The (i) sits in the first legend, which a disabled fieldset leaves enabled. */}
-            <fieldset style={{ border: 0, padding: 0, margin: "0 0 12px" }} disabled={locked}>
+            <fieldset className="plain-fieldset" disabled={locked}>
               <legend>It may <InfoTip label="It may">read: look things up; write: save pages; admin: change settings.</InfoTip></legend>
               {SCOPES.map((s) => (
                 <label className="checkbox-label" key={s}>
@@ -289,9 +288,9 @@ export function ClientGrantEditor({ clientId, onClose, onSaved }: { clientId: st
                   {s}<span className="muted small"> ({SCOPE_WORDS[s]})</span>
                 </label>
               ))}
-              <p style={{ fontSize: 12, margin: "4px 0 0" }}>admin lets it change settings.</p>
+              <p className="text-xs mt-1 mb-0">admin lets it change settings.</p>
             </fieldset>
-            <div style={field}>
+            <div className="mb-3">
               <span className="label-row">
                 <label htmlFor="grant-surface">Tool set</label>
                 <InfoTip label="which tools it is shown">Which tools the agent is shown. A narrower surface hides tools; full grants no authority beyond the scopes.</InfoTip>
@@ -300,14 +299,14 @@ export function ClientGrantEditor({ clientId, onClose, onSaved }: { clientId: st
                 {SURFACES.map((s) => <option key={s} value={s}>{s}</option>)}
               </select>
             </div>
-            <div style={field}>
+            <div className="mb-3">
               <span className="label-row">
                 <label htmlFor="grant-budget">Daily budget (USD)</label>
                 <InfoTip label="the budget">Most it may spend on AI calls per day, or unlimited.</InfoTip>
               </span>
               <input id="grant-budget" disabled={locked} value={draft.budget} onChange={(e) => edit({ ...draft, budget: e.target.value })} placeholder="unlimited" />
             </div>
-            <div style={field}>
+            <div className="mb-3">
               <span className="label-row">
                 <label htmlFor="grant-floor">Lowest trust it reads</label>
                 <InfoTip label="Lowest trust it reads">The least trusted content it may read (owner is the strictest).</InfoTip>
@@ -321,7 +320,7 @@ export function ClientGrantEditor({ clientId, onClose, onSaved }: { clientId: st
       </div>
 
       {error && (
-        <p role="alert" style={{ color: "var(--error-text)", fontSize: 13 }}>
+        <p role="alert" className="error-text text-sm">
           {error}{" "}
           {stale && <button type="button" className="btn btn-secondary" onClick={keepEdits}>Refresh and keep my edits</button>}
           {needsReload && <button type="button" className="btn btn-secondary" disabled={busy} onClick={() => void reload()}>Reload permissions</button>}
@@ -330,9 +329,9 @@ export function ClientGrantEditor({ clientId, onClose, onSaved }: { clientId: st
 
       {preview && (
         <div aria-live="polite">
-          <h3 style={{ fontSize: 14 }}>Review changes</h3>
+          <h3 className="text-sm">Review changes</h3>
           {preview.changed.length === 0 ? (
-            <p style={{ fontSize: 13 }}>Nothing changes. Applying still records that you tried.</p>
+            <p className="text-sm">Nothing changes. Applying still records that you tried.</p>
           ) : (
             <table>
               <thead><tr><th>Permission</th><th>Current</th><th>Proposed</th></tr></thead>
@@ -340,24 +339,24 @@ export function ClientGrantEditor({ clientId, onClose, onSaved }: { clientId: st
                 {LABELS.filter(([key]) => preview.changed.includes(key)).map(([key, label]) => (
                   <tr key={key}>
                     <th>{label}</th>
-                    <td className="mono" style={{ overflowWrap: "anywhere" }}>{show(key, preview.before[key])}</td>
-                    <td className="mono" style={{ overflowWrap: "anywhere" }}>{show(key, preview.after[key])}</td>
+                    <td className="mono wrap-anywhere">{show(key, preview.before[key])}</td>
+                    <td className="mono wrap-anywhere">{show(key, preview.after[key])}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
           )}
-          {implications(preview).map((line) => <p key={line} style={{ fontSize: 12 }}>{line}</p>)}
+          {implications(preview).map((line) => <p key={line} className="text-xs">{line}</p>)}
           {preview.widens.length > 0 && (
-            <p style={{ fontSize: 12, color: "var(--warning)" }}>
+            <p className="text-xs text-warning">
               Gives more access ({preview.widens.map((f) => LABELS.find(([k]) => k === f)?.[1] ?? f).join(", ")}), so applying asks for your passkey.
             </p>
           )}
         </div>
       )}
 
-      {saved && <p role="status" style={{ fontSize: 13 }}>Permissions saved.</p>}
-      <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 12 }}>
+      {saved && <p role="status" className="text-sm">Permissions saved.</p>}
+      <div className="row-end mt-3">
         <button type="button" className="btn btn-secondary" onClick={onClose}>Close</button>
         <button
           type="button"

@@ -53,8 +53,8 @@ export function AutonomyPage() {
       <div className="page-head">
         <div className="page-head-text">
           <h1 className="page-title">
-            Autonomy{" "}
-            <InfoTip label="Autonomy">
+            Background tasks{" "}
+            <InfoTip label="Background tasks">
               The tasks Memrain runs on its own in the background (daemons), such as syncing accounts or writing briefings, and
               what they may spend on AI. Pause one or all of them here; a paused task skips its scheduled runs until you resume
               it. A task that spent more than its budget stays paused until you resume it.
