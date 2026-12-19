@@ -48,6 +48,8 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.37.0] — 2026-12-19
+
 ### Added
 
 - Bedrock batch inference for the facts backfill (`MEMRAIN_BEDROCK_BATCH`, off by default, migration 244): the backfill collects its model requests, sends them to Bedrock as one batch job at half the normal price, and applies the answers on its next run (they arrive within 24 hours). A batch goes out only with at least 100 requests and only when its most possible cost, at the batch rate, fits every daily cap; it is booked once in the spend ledger at what it cost. Fewer requests go the normal way. It needs a role and a bucket (`MEMRAIN_BEDROCK_BATCH_ROLE_ARN`, `MEMRAIN_BEDROCK_BATCH_BUCKET`, from the new `bedrock_batch_enabled` terraform option); without them the backfill sends nothing and says what is missing. Page text waits in your own encrypted S3 bucket between the two runs and is deleted when the answers are read.
