@@ -134,14 +134,20 @@ for this repo:
      (needs docker; runs the Postgres-only tests and applies migrations twice)
    - `terraform -chdir=terraform fmt -check && terraform -chdir=terraform validate` — when `terraform/` changed
    - `docker compose --env-file .env -f deploy/docker-compose.yml config` — when compose changed (an explicit `-f` is right HERE: this validates the file in the checkout, not the host's resolved set)
-   - When Memrain source changed, run the **full Bun suite locally**
-     (`env -C deploy/memrain bun run test:sharded`) — not just the touched
-     file. The local suite is the authoritative gate (operator decision:
-     local is faster and is what we trust; see below). It MUST go through
-     `test:sharded`: a bare `bun test` over all test files exhausts the
-     PGLite WASM heaps mid-run and reports hundreds of phantom failures.
-     `test:changed` (files affected since `origin/main`) is for the edit
-     loop only; it does not replace this run.
+   - Bun tests, by the size of the change (operator decision 2026-12-19:
+     the full suite on every change cost about an hour each time):
+     - **Every change to Memrain source:** `env -C deploy/memrain bun run
+       test:changed` (the test files affected since `origin/main`) plus the
+       checks above. Run it before the push, while `origin/main` still marks
+       what changed.
+     - **A wave release** (several features, new migrations, or changes to
+       auth, access or folder rules): the **full suite once per release**,
+       `env -C deploy/memrain bun run test:sharded`, not once per commit.
+     - **A change that brings over code already tested before a release:** `test:changed` is enough.
+     - Never run a bare full `bun test`: over all files it exhausts the PGLite
+       WASM heaps mid-run and reports hundreds of phantom failures.
+     - The search eval before and after a deploy runs only when search or
+       ranking code changed.
 2. **Push** to the `origin` remote on `main`. **Local tests are the
    gate — do NOT block deploy on GitHub CI.** Push so CI runs for the
    record, but proceed to deploy as soon as the local gates in step 1
