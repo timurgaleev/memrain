@@ -79,6 +79,9 @@ describe("plugin session-start hook", () => {
       { ...base(), CLAUDE_PLUGIN_OPTION_MCP_URL: "http://brain.example.com/mcp" },
       { ...base(), CLAUDE_PLUGIN_OPTION_MCP_URL: "http://127.0.0.1.evil.example/mcp" },
       { ...base(), CLAUDE_PLUGIN_OPTION_MCP_URL: "http://localhost.evil.example/mcp" },
+      // Userinfo hides the real host: a loopback-looking prefix must not pass as this machine.
+      { ...base(), CLAUDE_PLUGIN_OPTION_MCP_URL: `http://localhost:1@127.0.0.1:${server.port}/mcp` },
+      { ...base(), CLAUDE_PLUGIN_OPTION_MCP_URL: `http://127.0.0.1:${server.port}x/mcp` },
       { ...base(), CLAUDE_PLUGIN_OPTION_TOKEN: "bad\"\nurl = \"http://evil.example\"" },
     ]) {
       const r = await run(env);

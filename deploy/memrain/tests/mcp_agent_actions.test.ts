@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
 import { dispatchTool } from "../src/mcp/dispatch.ts";
 import { addRule } from "../src/core/actions/policy.ts";
+import { putPage } from "../src/core/pages.ts";
 import { PUBLIC_GUARD_INTERNALS } from "../src/http/public_guard.ts";
 import type { AuthInfo } from "../src/core/auth-info.ts";
 
@@ -66,6 +67,17 @@ describe("MCP agent actions", () => {
     expect((await call("log_action", { verb: "spend", action_id: id, spent: 1, currency: "USD", estimated: true }, bob)).r.isError).toBe(true);
     expect((await call("ledger", {}, ann)).body.actions).toBe(1);
     expect((await call("ledger", {}, bob)).body.actions).toBe(0);
+  });
+
+  it("calls a quarantined page unreadable evidence, so the flag tells nothing about it", async () => {
+    for (const slug of ["receipts/open", "receipts/held"]) {
+      await putPage(storage, { slug, type: "note", title: slug, markdown_body: "Receipt.", source_id: "default" });
+    }
+    await storage.engine().query(
+      `INSERT INTO documents (id, source_path, title, frontmatter) VALUES ('held-mirror', 'page://receipts/held', 't', '{"quarantine": {"reason": "test"}}'::jsonb)`,
+    );
+    const r = await call("log_action", { verb: "send", summary: "sent the receipt", minutes_saved: 5, evidence: ["receipts/open", "receipts/held"] }, ann);
+    expect(r.body.evidence).toEqual([{ ref: "receipts/open", readable: true }, { ref: "receipts/held", readable: false }]);
   });
 
   it("is off the public ingress", () => {

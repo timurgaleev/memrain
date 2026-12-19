@@ -18,8 +18,26 @@ case "${CLAUDE_PLUGIN_OPTION_SESSION_CONTEXT:-true}" in false|0|no|off) exit 0 ;
 url="${CLAUDE_PLUGIN_OPTION_MCP_URL:-}"
 token="${CLAUDE_PLUGIN_OPTION_TOKEN:-}"
 [ -n "$url" ] && [ -n "$token" ] || exit 0
-# Plain http only to this machine: the host must end at a port or a path.
-case "$url" in https://*|http://127.0.0.1:*|http://127.0.0.1/*|http://localhost:*|http://localhost/*|http://\[::1\]:*) ;; *) exit 0 ;; esac
+# Plain http only to this machine. A URL with userinfo (user@host) or a
+# backslash is refused, so http://localhost:1@elsewhere/ never passes as this
+# machine; the host is everything up to the first / ? or #.
+case "$url" in *@*|*'\'*) exit 0 ;; esac
+rest="${url#*://}"
+host="${rest%%[/?#]*}"
+[ -n "$host" ] || exit 0
+port_ok() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; }
+case "$url" in
+  https://*) ;;
+  http://*)
+    case "$host" in
+      127.0.0.1|localhost|'[::1]') ;;
+      127.0.0.1:*) port_ok "${host#127.0.0.1:}" || exit 0 ;;
+      localhost:*) port_ok "${host#localhost:}" || exit 0 ;;
+      '[::1]:'*) port_ok "${host#\[::1\]:}" || exit 0 ;;
+      *) exit 0 ;;
+    esac ;;
+  *) exit 0 ;;
+esac
 command -v curl >/dev/null 2>&1 || exit 0
 case "$token" in *'"'*|*'\'*|*"
 "*) exit 0 ;; esac

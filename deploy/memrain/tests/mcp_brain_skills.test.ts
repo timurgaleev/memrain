@@ -80,6 +80,23 @@ describe("MCP agent-written skills", () => {
     expect((await call("skills_manage", { action: "retire", name: "invoice-routine" }, { authInfo: bob })).r.isError).toBe(true);
   });
 
+  it("a credential bound to no member is not the owner, also on a brain with no enabled members", async () => {
+    const host = { principal: "host-cli", member: null, owner: true, knownNames: async () => [] };
+    const body = BODY.replaceAll("invoice-routine", "owner-routine");
+    await manageSkill(storage.engine(), host, { action: "draft", name: "owner-routine", body });
+    await manageSkill(storage.engine(), host, { action: "check", name: "owner-routine" });
+    await manageSkill(storage.engine(), host, { action: "enable", name: "owner-routine", humanApproved: true });
+    const scoped: AuthInfo = { token: "t-scoped", clientId: "scoped-pat", scopes: ["read", "write"], sourceId: "default", allowedSources: ["default"], isPublic: false };
+    await storage.engine().query(`UPDATE members SET status = 'disabled'`);
+    try {
+      expect(slugs((await call("list_skills", {}, { authInfo: scoped })).body)).not.toContain("owner-routine");
+      expect((await call("get_skill", { name: "owner-routine" }, { authInfo: scoped })).r.isError).toBe(true);
+      expect((await call("skills_manage", { action: "retire", name: "owner-routine" }, { authInfo: scoped })).r.isError).toBe(true);
+    } finally {
+      await storage.engine().query(`UPDATE members SET status = 'enabled'`);
+    }
+  });
+
   it("never serves brain skills on the public ingress", async () => {
     const pub = await call("list_skills", {}, { isPublic: true });
     expect(JSON.stringify(pub.body)).not.toContain("invoice-routine");

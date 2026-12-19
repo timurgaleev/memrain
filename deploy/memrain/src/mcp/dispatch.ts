@@ -1264,14 +1264,14 @@ async function dispatchToolInner(
       case "run_doctor":
         return await callRunDoctor(storage);
       case "list_skills":
-        return await callListSkills(storage, args, callerCanCall(opts), brainSkillReader(opts, await skillOwner(storage, opts, isOperator || access.owner)));
+        return await callListSkills(storage, args, callerCanCall(opts), brainSkillReader(opts, isOperator || access.owner));
       case "get_skill":
-        return await callGetSkill(storage, args, callerCanCall(opts), packContext(opts), brainSkillReader(opts, await skillOwner(storage, opts, isOperator || access.owner)));
+        return await callGetSkill(storage, args, callerCanCall(opts), packContext(opts), brainSkillReader(opts, isOperator || access.owner));
       case "skills_manage":
         return await callSkillsManage(storage, args, {
           principal: writerPrincipal(opts),
           member: opts.authInfo?.memberId ?? null,
-          owner: await skillOwner(storage, opts, isOperator || access.owner),
+          owner: isOperator || access.owner,
           knownNames: () => knownEntityNames(storage, readSources),
         });
       case "request_tools":
@@ -5332,17 +5332,9 @@ async function callExtractFacts(
 }
 
 /**
- * Whether the caller speaks for the brain owner about agent-written skills: the operator, a credential bound to the
- * owner member, or, on a brain with no enabled members, any credential bound to no member (there is nobody else).
+ * Who reads agent-written skills: null on the public ingress, which never does. The owner is the operator or a
+ * credential bound to the owner member; one bound to no member is not, since no source narrows a skill.
  */
-async function skillOwner(storage: Storage, opts: DispatchOptions, owner: boolean): Promise<boolean> {
-  if (owner) return true;
-  if (opts.isPublic || opts.authInfo?.memberId) return false;
-  const r = await storage.engine().query<{ n: number }>(`SELECT count(*)::int AS n FROM members WHERE status = 'enabled'`).catch(() => null);
-  return r !== null && r.rows[0]!.n === 0;
-}
-
-/** Who reads agent-written skills: null on the public ingress, which never does. */
 function brainSkillReader(opts: DispatchOptions, owner: boolean): { member: string | null; owner: boolean } | null {
   return (opts.isPublic ?? false) ? null : { member: opts.authInfo?.memberId ?? null, owner };
 }

@@ -23,7 +23,8 @@ import { randomBytes } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
 import { OperationError } from "../operation-error.ts";
 import { andSourceScope } from "../source-scope.ts";
-import { andFolderSlug } from "../folder-access.ts";
+import { andFolderPage } from "../folder-access.ts";
+import { liveEndpointSql } from "../links.ts";
 import { decide, readRules, type AgentVerb, type BudgetWindow, type PolicyAnswer, type RecipientClass } from "./policy.ts";
 
 export const ACTION_STATUSES = ["proposed", "done", "failed", "cancelled"] as const;
@@ -193,14 +194,18 @@ const money = (tool: string, field: string, v: number | undefined) => {
   return Math.round(v * 100) / 100;
 };
 
-/** Evidence refs that are page slugs the caller can read. */
+/**
+ * Evidence refs that are page slugs the caller can read: in its sources, passing every folder rule by the page's
+ * place and everything it was built from, and not archived or quarantined, so the flag tells nothing about a page
+ * the caller could not open.
+ */
 async function readableEvidence(engine: Engine, refs: string[], readSources: string[] | undefined): Promise<string[]> {
   if (refs.length === 0) return [];
   const params: unknown[] = [refs];
-  const scope = andSourceScope("source_id", readSources, params);
+  const scope = andSourceScope("p.source_id", readSources, params);
   const r = await engine.query<{ slug: string }>(
     // scope: upstream andSourceScope over the caller's read sources; slugs only
-    `SELECT DISTINCT slug FROM pages WHERE slug = ANY($1::text[]) AND deleted_at IS NULL${scope}${andFolderSlug("source_id", "slug")}`, params);
+    `SELECT DISTINCT p.slug FROM pages p WHERE p.slug = ANY($1::text[]) AND p.deleted_at IS NULL${scope}${andFolderPage("p.slug")} AND ${liveEndpointSql("p.slug")}`, params);
   return r.rows.map((x) => x.slug);
 }
 
