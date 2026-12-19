@@ -97,6 +97,9 @@ import { runFolder, runSourcesAdd } from "./commands/folder.ts";
 import { runConnectors } from "./commands/connectors.ts";
 import { runDaemons } from "./commands/daemons.ts";
 import { runWaiting } from "./commands/waiting.ts";
+import { runConnect } from "./commands/connect.ts";
+import { runAgentActions } from "./commands/agent-actions.ts";
+import { runSkills } from "./commands/skills.ts";
 import { runQuarantine, type QuarantineSub } from "./commands/quarantine.ts";
 import { runWriteGate } from "./commands/write-gate.ts";
 import { runTrust } from "./commands/trust.ts";
@@ -380,12 +383,26 @@ function printUsage(): void {
   console.log("  auth create <name> [--member M] [--takes-holders a,b] [--source SRC] [--federated-read a,b]");
   console.log("                    [--scopes read,write] [--min-trust TIER]");
   console.log("                               mint a long-lived personal access token (prints once)");
+  console.log("  auth worker <name> --source SRC [--federated-read a,b] [--ttl 1h]");
+  console.log("                               scoped worker token: read-only, its sources only, search/query/page_get/get_chunks,");
+  console.log("                               expires (default 1h, max 7d); every lookup leaves a receipt (prints once)");
+  console.log("  auth receipts [<name>] [--since 7d] [--limit N]   what worker tokens looked up: tool and page slugs, no query text");
   console.log("  auth list                    JSON list of personal access tokens (no hashes)");
   console.log("  auth revoke <name>           soft-revoke a personal access token");
   console.log("  auth permissions <name> set-takes-holders a,b");
   console.log("                               replace the token's takes-visibility allow-list");
   console.log("  auth test <url> --token <token>");
   console.log("                               live MCP smoke: initialize + tools/list + a real stats call");
+  console.log("  policy list | add <verb|any> allow|ask|deny [--merchant M] [--to CLASS] [--cap \"N CUR\"] [--budget \"N CUR/day|week|month\"]");
+  console.log("         [--enforce] [--note T] | retire <id> [--json]");
+  console.log("                               the owner's agent action policy: what agents may do outside the brain");
+  console.log("  ledger [--since 30d] [--entries] [--limit N] [--json] | confirm <action-id>");
+  console.log("                               outside actions agents recorded: totals by claim basis, or the entries");
+  console.log("  value [--json]               what this brain holds and did in 30 days, measured counts only");
+  console.log("  skills list | show <name> [--skill-version N] | enable <name> --skill-version N | rollback|retire <name> [--json]");
+  console.log("                               agent-written skills: read the check report, then put a version live");
+  console.log("  connect claude-code|codex --issuer URL [--token-file F] [--json]");
+  console.log("                               print the commands that connect an agent; the token stays in the file");
   console.log("  auth doctor <base-url> [--client-file F | --token-file F] [--expect-source ID | --expect-operator]");
   console.log("              [--expect-version STAMP] [--json]");
   console.log("                               remote doctor: /health stamp, OAuth discovery, mint, MCP, scope probe");
@@ -2186,6 +2203,40 @@ async function dispatch(parsed: ParsedArgs, argv: readonly string[]): Promise<nu
       if (flags.has("--json")) opts.json = true;
       return await runDaemons(opts);
     }
+    case "policy": {
+      const v = new Map<string, string>();
+      const read: Array<[string, string | undefined]> = [
+        ["--merchant", values.get("--merchant")], ["--to", values.get("--to")], ["--cap", values.get("--cap")],
+        ["--usd", values.get("--usd")], ["--budget", values.get("--budget")],
+        ["--note", values.get("--note")],
+      ];
+      for (const [k, val] of read) if (val !== undefined) v.set(k, val);
+      const f = new Set<string>();
+      if (flags.has("--enforce")) f.add("--enforce");
+      if (flags.has("--json")) f.add("--json");
+      return await runAgentActions({ cmd: "policy", positional, values: v, flags: f });
+    }
+    case "ledger": {
+      const v = new Map<string, string>();
+      const since = values.get("--since");
+      if (since !== undefined) v.set("--since", since);
+      const limit = values.get("--limit");
+      if (limit !== undefined) v.set("--limit", limit);
+      const f = new Set<string>();
+      if (flags.has("--entries")) f.add("--entries");
+      if (flags.has("--json")) f.add("--json");
+      return await runAgentActions({ cmd: "ledger", positional, values: v, flags: f });
+    }
+    case "skills":
+      return await runSkills(positional, { version: values.get("--skill-version"), json: flags.has("--json") });
+    case "value":
+      return await runAgentActions({ cmd: "value", positional, values: new Map(), flags: new Set(flags.has("--json") ? ["--json"] : []) });
+    case "connect":
+      return runConnect(positional, {
+        issuer: values.get("--issuer"),
+        tokenFile: values.get("--token-file"),
+        json: flags.has("--json"),
+      });
     case "waiting": {
       const sub = positional[0];
       const opts: Parameters<typeof runWaiting>[0] = { sub };

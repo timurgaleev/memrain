@@ -64,7 +64,13 @@ its human view is the admin panel:
    panel for people who can sign in to it.
 4. **A shared copy** for anyone outside the brain: hand off to `publish`, which
    produces an encrypted HTML file. Offer it as a file; never present it as a
-   URL.
+   URL. Making and handing over that copy sends brain content outside the
+   brain, so ask the user first and keep the encrypted default unless they ask
+   for an open copy (`conventions/ask-before-acting.md`).
+
+Never put a token, session or other credential into a link, and never send one
+to a host the deployment did not give you: an admin link is the bare
+`admin_url`, and the panel's own sign-in protects it.
 
 ## Sequence (write, then link)
 
@@ -132,6 +138,7 @@ for the owner's own chat; for an outside audience use `publish`.
 - No link goes out for a page that `page_get` cannot read.
 - Subagent relays are rewritten before delivery.
 - Page-to-page references inside bodies stay `[[slug]]` links.
+- Examples use placeholder names and slugs.
 
 ## Output Format
 
@@ -151,6 +158,9 @@ Without one:
 
 - `not_found` on the slug you meant to link: resolve the real slug before
   linking; never ship a guessed one.
+- The write has not landed yet (refused, pending, or not readable by
+  `page_get`): say the link is not live yet and give the slug; do not build a
+  URL for it.
 - The write returned `version_conflict` or another error: there is no new
   page to link; report the error instead.
 - `publish` fails: give the slug with the scope note.
@@ -166,6 +176,7 @@ Without one:
 - Guessing a URL or slug.
 - A link in backticks where a clickable one was possible.
 - Linking before the write result came back.
+- A credential inside a link, or a shared copy sent out without the user's yes.
 
 ## Dedup (sharp boundaries)
 

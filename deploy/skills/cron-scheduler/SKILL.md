@@ -191,6 +191,8 @@ pending jobs, host timers, each on one line.
 - `version_conflict` writing a report or checkpoint: re-read with `page_get`
   and retry with the current version.
 
+Ask the user before any step that spends money, sends data outside the brain or schedules recurring work, and stop a step when a model refuses: see `conventions/ask-before-acting.md`.
+
 ## Anti-Patterns
 
 - Everything at the same minute.

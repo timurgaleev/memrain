@@ -120,6 +120,15 @@ decides which skills ship. Host-side skills never ship.
 Use the plugin or a hand-added server, not both: two entries named `memrain`
 mean every tool appears twice.
 
+
+The plugin also starts each new session with what your brain holds about the
+people and projects in play: a session-start hook asks the server's
+`context_pack` (with `session_start`) and prints its labelled text. It takes
+at most 3 seconds, sends nothing from the session, reads the token from the
+plugin's secret setting (never a command line), needs `curl` plus `jq`,
+`node` or macOS `plutil`, and prints nothing when anything fails. Turn it off
+with the plugin's "Session context" option or `MEMRAIN_HOOKS=0`.
+
 ## Verify
 
 Ask Claude Code to call the `whoami` tool. It returns `write_source` and

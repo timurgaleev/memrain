@@ -252,6 +252,8 @@ and the manifest's summary.
 - The import preview reports existing slugs: dedup those items, regenerate the
   export, preview again. Never apply a plan you did not preview.
 
+Ask the user before any step that spends money, sends data outside the brain or schedules recurring work, and stop a step when a model refuses: see `conventions/ask-before-acting.md`.
+
 ## Anti-Patterns
 
 - Jumping straight to bulk without a trial.

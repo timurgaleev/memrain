@@ -138,6 +138,8 @@ Compare the ledger's edge count with what `graph_query` returns per type. To
 undo a run, `unlink` each ledger row with its exact type, skipping the rows
 marked `preexisting: true`.
 
+Edge cases, failure handling and verification: `get_skill citation-graph-ingest/hardening` ([hardening.md](hardening.md)).
+
 ## Worked example (synthetic)
 
 Four documents, `doc-a-foundation`, `doc-b-extension`, `doc-c-overrule` and

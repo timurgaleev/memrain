@@ -13,7 +13,7 @@
  */
 import { TOOL_DEFS } from "./tool_defs.ts";
 
-export const TOOL_PACK_NAMES = ["code", "takes", "graph", "chronicle", "ontology", "ops", "review"] as const;
+export const TOOL_PACK_NAMES = ["code", "takes", "graph", "chronicle", "ontology", "ops", "review", "agent"] as const;
 export type ToolPackName = typeof TOOL_PACK_NAMES[number];
 
 export interface ToolPackSpec {
@@ -87,8 +87,13 @@ export const TOOL_PACKS: Readonly<Record<ToolPackName, ToolPackSpec>> = {
   },
   review: {
     name: "review",
-    summary: "What the background runs learned (keep and undo by id), and number checks of a draft against allowed claims.",
-    ops: new Set(["learned", "check_claims"]),
+    summary: "What the background runs learned (keep and undo by id), number checks of a draft against allowed claims, jobs to propose and the first-session suggestion.",
+    ops: new Set(["learned", "check_claims", "propose_jobs", "first_session"]),
+  },
+  agent: {
+    name: "agent",
+    summary: "The owner's agent action policy, budget holds before a spend, the ledger of outside actions, and skills agents write.",
+    ops: new Set(["policy_check", "policy_reserve", "log_action", "ledger", "skills_manage"]),
   },
 };
 

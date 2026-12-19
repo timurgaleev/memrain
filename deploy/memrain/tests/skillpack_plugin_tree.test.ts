@@ -208,6 +208,24 @@ See \`get_skill conventions/no-such-rule\`, \`get_skill no-such-skill\`,
     }
   });
 
+  it("accepts a companion doc read through get_skill when the plugin ships it, and flags one it does not", () => {
+    const s = scratchCopy();
+    try {
+      writeFileSync(join(s.pack, "ask-user", "notes.md"), "# Notes\n");
+      const file = join(s.pack, "ask-user", "SKILL.md");
+      writeFileSync(file, `${readFileSync(file, "utf8")}
+Read \`get_skill ask-user/notes\` and \`get_skill ask-user/missing\`; \`get_skill db-repair/SKILL\` is not shipped.
+`);
+      const errors = pluginClosureErrors(readPluginLanes(s.pack), s.pack);
+      expect(errors).toEqual([
+        "plugin: ask-user reads ask-user/missing, which the plugin does not ship",
+        "plugin: ask-user reads db-repair/SKILL, which the plugin does not ship",
+      ]);
+    } finally {
+      s.done();
+    }
+  });
+
   it("flags a lane entry for a skill that does not exist and an operator skill in the plugin", () => {
     const bad = {
       ...lanes,
@@ -232,6 +250,31 @@ describe("the committed plugin tree", () => {
       expect(diffPluginTree(s.pack, s.plugin)).toContain("query/SKILL.md");
     } finally {
       s.done();
+    }
+  });
+
+  it("ships a plugin skill's companion docs with it, and drops them when they go", () => {
+    const s = scratchCopy();
+    try {
+      writeFileSync(join(s.pack, "query", "hardening.md"), "# Hardening\n");
+      expect(diffPluginTree(s.pack, s.plugin)).toContain("query/hardening.md");
+      writePluginTree(s.pack, s.plugin);
+      expect(readFileSync(join(s.plugin, "query", "hardening.md"), "utf8")).toBe("# Hardening\n");
+      rmSync(join(s.pack, "query", "hardening.md"));
+      writePluginTree(s.pack, s.plugin);
+      expect(existsSync(join(s.plugin, "query", "hardening.md"))).toBe(false);
+    } finally {
+      s.done();
+    }
+  });
+
+  it("every companion doc of a plugin skill is in the committed plugin tree", () => {
+    const lanes = readPluginLanes(PACK_DIR);
+    for (const slug of Object.keys(lanes.plugin)) {
+      for (const name of readdirSync(join(PACK_DIR, slug))) {
+        if (!name.endsWith(".md") || name === "SKILL.md") continue;
+        expect(existsSync(join(PLUGIN_SKILLS, slug, name)), `${slug}/${name}`).toBe(true);
+      }
     }
   });
 

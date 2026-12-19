@@ -146,6 +146,10 @@ writing the conversation some other way.
 | `push_in_flight` | Another push from the same client is still being read. | Retry after the `Retry-After` delay. |
 | `permission_denied` | No write source, or the session is outside the token's prefixes. | Grant question for the operator. |
 
+Ask the user before any step that spends money, sends data outside the brain or schedules recurring work, and stop a step when a model refuses: see `conventions/ask-before-acting.md`.
+
+Edge cases, failure handling and verification: `get_skill conversation-archive/hardening` ([hardening.md](hardening.md)).
+
 ## Searching the archive
 
 Archive questions hit the archive first. Never answer "you never discussed

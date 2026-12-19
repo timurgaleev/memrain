@@ -11,6 +11,7 @@
  * EVERY route gates on `requireAdmin` itself — the public bearer guard exempts
  * `/admin*`, so there is no ambient protection here.
  */
+import { buildValueCard } from "../core/actions/value-card.ts";
 import { callerIsOwner, readBrainAccess, type BrainAccess } from "../core/caller-access.ts";
 import { effectiveReadSourceIds, effectiveTakesHolders } from "../core/auth-info.ts";
 import { chatOwnerAccess } from "../core/chat/chat-access.ts";
@@ -510,6 +511,15 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
   if (p.startsWith("/admin/api/eval/")) {
     const r = await handleAdminEval(req, url, { storage: deps.storage, ...(deps.embedQuery ? { embedQuery: deps.embedQuery } : {}) });
     if (r) return r;
+  }
+
+  // GET /admin/api/value — the value card (Home): measured counts for 30 days, agent-reported amounts by claim basis.
+  if (p === "/admin/api/value" && req.method === "GET") {
+    try {
+      return Response.json(await buildValueCard(engine));
+    } catch (e) {
+      return serverError("value", e);
+    }
   }
 
   // GET /admin/api/full-stats — brain health + corpus counts (Overview).

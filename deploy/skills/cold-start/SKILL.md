@@ -423,6 +423,12 @@ After completing available phases:
    > - The **executive-assistant** pattern handles email triage
    > - Say 'enrich [person]' to deep-dive any contact"
 
+## Safety and edge cases
+
+Ask the user before any step that spends money, sends data outside the brain or schedules recurring work, and stop a step when a model refuses: see `conventions/ask-before-acting.md`.
+
+Edge cases, failure handling and verification: `get_skill cold-start/hardening` ([hardening.md](hardening.md)).
+
 ## Anti-Patterns
 
 - **Giving the agent raw OAuth tokens.** This is the #1 anti-pattern. An agent with
@@ -468,14 +474,3 @@ Sample pages:
 
 Next: Phase N+1 — [description]. Ready to proceed?
 ```
-
-## Tools Used
-
-- `search` — check for existing pages before creating
-- `query` — hybrid search for entity deduplication
-- `page_get` — read existing pages for merge decisions
-- `page_put` — create and update brain pages
-- `link` — cross-reference entities
-- `add_timeline_event` — record events on entity timelines
-- `index` (or `memrain index`) — pull file-based sources into the brain; the
-  background cycle handles derivation after each phase

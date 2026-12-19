@@ -245,6 +245,10 @@ Gates: cold read passed · claims gate passed · review min 7/10
 In progress: counter-canon for pillar 3
 ```
 
+Ask the user before any step that spends money, sends data outside the brain or schedules recurring work, and stop a step when a model refuses: see `conventions/ask-before-acting.md`.
+
+Edge cases, failure handling and verification: `get_skill research-compendium/hardening` ([hardening.md](hardening.md)).
+
 ## When it fails
 
 - `think` returns `ran: false` or `budget_exhausted`: report what finished and

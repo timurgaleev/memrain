@@ -236,6 +236,7 @@ describe("admin auth — an OAuth connect parked for sign-in", () => {
       redirect_uri: "https://client.example/cb",
       resource: null,
       scope: "read",
+      source_choice: null,
     });
   });
 
@@ -356,6 +357,57 @@ describe("admin auth — the approval is the consent, not the session", () => {
     expect(authorizeAllowed(a, moved, session)).toBe(false);
     // And it is burnt, so the original cannot be completed with it either.
     expect(authorizeAllowed(a, redirect_to, session)).toBe(false);
+  });
+
+  it("applies the owner's write-source pick before the approval, and refuses a pick it could not offer", async () => {
+    const picks: Array<[string, string]> = [];
+    const a = createAdminAuth({
+      bootstrapToken: BOOT,
+      consentSourceChoice: async (id) => (id === "cid" ? { editable: true, current: "default", options: ["default", "agents"] } : null),
+      recordConsentSource: async (id, source) => { picks.push([id, source]); },
+    });
+    const { cookie, session } = await parkedSession(a);
+    const shown = await a.handleAuthRoute(
+      req("/admin/api/pending-resume", { headers: { cookie } }),
+      new URL("http://localhost:8080/admin/api/pending-resume"),
+    );
+    const body = (await shown!.json()) as { handle: string; source_choice: unknown };
+    expect(body.source_choice).toEqual({ current: "default", options: ["default", "agents"] });
+    const post = (source: unknown) => a.handleAuthRoute(
+      req("/admin/api/approve-resume", { method: "POST", headers: { cookie }, body: JSON.stringify({ handle: body.handle, source_id: source }) }),
+      new URL("http://localhost:8080/admin/api/approve-resume"),
+    );
+
+    // Not an option, or not a string: refused, nothing applied, no approval.
+    expect((await post("inbox"))?.status).toBe(409);
+    expect((await post(7))?.status).toBe(409);
+    expect(picks).toEqual([]);
+
+    const ok = await post("agents");
+    const { redirect_to } = (await ok!.json()) as { redirect_to: string };
+    expect(picks).toEqual([["cid", "agents"]]);
+    expect(authorizeAllowed(a, redirect_to, session)).toBe(true);
+  });
+
+  it("refuses a pick when the client can no longer be configured", async () => {
+    const a = createAdminAuth({
+      bootstrapToken: BOOT,
+      consentSourceChoice: async () => ({ editable: true, current: "default", options: ["default", "agents"] }),
+      recordConsentSource: async () => { throw new Error("grant_conflict"); },
+    });
+    const { cookie } = await parkedSession(a);
+    const handle = await handleFor(a, cookie);
+    const res = await a.handleAuthRoute(
+      req("/admin/api/approve-resume", { method: "POST", headers: { cookie }, body: JSON.stringify({ handle, source_id: "agents" }) }),
+      new URL("http://localhost:8080/admin/api/approve-resume"),
+    );
+    expect(res?.status).toBe(409);
+    // The current source needs no write and approves as before.
+    const same = await a.handleAuthRoute(
+      req("/admin/api/approve-resume", { method: "POST", headers: { cookie }, body: JSON.stringify({ handle, source_id: "default" }) }),
+      new URL("http://localhost:8080/admin/api/approve-resume"),
+    );
+    expect(same?.status).toBe(200);
   });
 
   it("dismissing drops the parked request, and approving needs one", async () => {

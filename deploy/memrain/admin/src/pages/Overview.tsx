@@ -4,7 +4,7 @@ import { describeError, useAsync, useNow } from "../hooks.ts";
 import type { AsyncState } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { readDismissed, SetupChecklist } from "../components/SetupChecklist.tsx";
 import { browserStorage } from "../lib/range.ts";
 import { fmtAgo, fmtInt, fmtUsd } from "../lib/format.ts";
@@ -160,7 +160,59 @@ export function OverviewPage() {
         <ChangedToday now={now} />
         <MonthSpend now={now} />
       </div>
+
+      <ValueCard />
     </>
+  );
+}
+
+interface ValueRow { id: string; label: string; status: "measured" | "unavailable"; value?: Record<string, unknown>; cause?: string }
+interface ValueCardData { window_days: number; state: "complete" | "degraded"; rows: ValueRow[] }
+
+/** One line per measured row; a row that could not be read says so instead of showing 0. */
+function valueLine(r: ValueRow): string {
+  if (r.status !== "measured" || !r.value) return "could not be read";
+  const v = r.value as Record<string, any>;
+  switch (r.id) {
+    case "pages": return `${fmtInt(v.total)} (${fmtInt(v.new_in_window)} new)`;
+    case "facts": return `${fmtInt(v.active)} active (${fmtInt(v.new_in_window)} new)`;
+    case "lookups_served": return fmtInt(v.searches);
+    case "loops_closed": return `${fmtInt(v.closed_in_window)} (${fmtInt(v.open_now)} open now)`;
+    case "learned_items": return `${fmtInt(v.kept)} kept, ${fmtInt(v.undone)} undone, ${fmtInt(v.pending)} waiting`;
+    case "agent_actions": {
+      const money = ((v.money ?? []) as Array<{ currency: string; spent: Record<string, number>; saved: Record<string, Record<string, number>> }>)
+        .map((m) => {
+          const spent = Object.entries(m.spent).map(([basis, n]) => `${n} ${basis}`).join(", ");
+          const saved = Object.entries(m.saved).flatMap(([period, by]) => Object.entries(by).map(([basis, n]) => `${n}/${period} ${basis}`)).join(", ");
+          return `${m.currency}: spent ${spent || "0"}, saved ${saved || "0"}`;
+        });
+      return [`${fmtInt(v.done)}; minutes saved ${fmtInt(v.minutes_saved?.confirmed ?? 0)} confirmed, ${fmtInt(v.minutes_saved?.estimated ?? 0)} estimated`, ...money].join("; ");
+    }
+    case "model_spend": return `${fmtUsd(v.usd)} over ${plural(v.calls, "call", "calls")}`;
+    default: return "";
+  }
+}
+
+function ValueCard() {
+  const card = useAsync<ValueCardData>(() => api.valueCard(), [], { intervalMs: SPEND_MS });
+  return (
+    <section className="panel" aria-labelledby="value-title">
+      <header className="panel-head">
+        <h2 id="value-title" className="panel-title">What your brain did in 30 days</h2>
+      </header>
+      <Section state={card}>
+        {(c) => (
+          <dl className="kv">
+            {c.rows.map((r) => (
+              <Fragment key={r.id}>
+                <dt>{r.label}</dt>
+                <dd className={r.status === "measured" ? undefined : "muted"}>{valueLine(r)}</dd>
+              </Fragment>
+            ))}
+          </dl>
+        )}
+      </Section>
+    </section>
   );
 }
 

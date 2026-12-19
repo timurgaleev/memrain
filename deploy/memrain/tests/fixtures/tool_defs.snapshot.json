@@ -2245,6 +2245,399 @@
     }
   },
   {
+    "name": "propose_jobs",
+    "description": "Brain owner only: up to three jobs your agent could take on, from open loops already in the brain (no LLM): things waiting on the owner, replies owed, replies to chase. Each has a rank, count, page slugs, a sentence (counts only), an estimate with its arithmetic (an assumption; never add across jobs), the skill that does it and an offer id. Offer one job at a time and ask before acting; accept or decline records the user's answer (accept needs the offer id and refuses a job that changed since). Declined jobs are not offered again.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "list",
+            "accept",
+            "decline"
+          ],
+          "description": "list (default), accept or decline."
+        },
+        "signal": {
+          "type": "string",
+          "enum": [
+            "waiting_on_you",
+            "owe_reply",
+            "chase_replies"
+          ],
+          "description": "The job's signal (accept/decline)."
+        },
+        "offer": {
+          "type": "string",
+          "description": "The job's offer id from list (accept)."
+        },
+        "days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 90,
+          "description": "How many days back to look (default 7)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "first_session",
+    "description": "Brain owner only: whether the first-session suggestion is armed (it rides context_pack session_start for the first 3 sessions of a brain younger than 14 days), and why not; action off stops it for good and reads the stored state back (say stopped only when verified is true).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "status",
+            "off"
+          ],
+          "description": "status (default) or off."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "policy_check",
+    "description": "Before an outside action for the user (send, spend, publish, delete, sign up, book...), ask whether the owner's agent policy allows it: allow, ask, deny or none (no rule: ask). Ask the user first whenever requires_approval is true. Without verb: the rules that apply to you. To hold money before a spend, call policy_reserve. No LLM.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "verb": {
+          "type": "string",
+          "enum": [
+            "send",
+            "publish",
+            "spend",
+            "delete",
+            "sign_up",
+            "call",
+            "book",
+            "cancel",
+            "submit",
+            "renew",
+            "other"
+          ],
+          "description": "The outside action; omit to list the rules."
+        },
+        "amount": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Money involved."
+        },
+        "currency": {
+          "type": "string",
+          "description": "Three-letter code for amount, e.g. USD."
+        },
+        "merchant": {
+          "type": "string",
+          "description": "Merchant or service, when a rule may name it."
+        },
+        "to": {
+          "type": "string",
+          "enum": [
+            "self",
+            "household",
+            "known",
+            "new"
+          ],
+          "description": "Who it reaches."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "policy_reserve",
+    "description": "Before a spend: check the policy and its day/week/month budgets and hold the amount for 24 h in one locked step, so two agents never both take the last of a budget. Returns the policy answer, the budgets left and the hold; deny holds nothing; a spent budget turns the answer into ask, or refuses when the owner enforces it. Settle with log_action {action_id, status: done, spent}. Reuse request_id only to replay.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "verb": {
+          "type": "string",
+          "enum": [
+            "send",
+            "publish",
+            "spend",
+            "delete",
+            "sign_up",
+            "call",
+            "book",
+            "cancel",
+            "submit",
+            "renew",
+            "other"
+          ],
+          "description": "The outside action."
+        },
+        "amount": {
+          "type": "number",
+          "minimum": 0,
+          "description": "The amount to hold."
+        },
+        "currency": {
+          "type": "string",
+          "description": "Three-letter code, e.g. USD."
+        },
+        "summary": {
+          "type": "string",
+          "description": "What you are about to do, at most 200 characters."
+        },
+        "merchant": {
+          "type": "string",
+          "description": "Merchant or service."
+        },
+        "to": {
+          "type": "string",
+          "enum": [
+            "self",
+            "household",
+            "known",
+            "new"
+          ],
+          "description": "Who it reaches."
+        },
+        "harness": {
+          "type": "string",
+          "description": "The agent or harness that will act."
+        },
+        "request_id": {
+          "type": "string",
+          "description": "A UUID; reuse it only to replay the same call."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "log_action",
+    "description": "Record an outside action you took for the user, or settle a policy_reserve hold (action_id). An amount needs evidence (a page slug you can read) or estimated: true; saved goes with saved_period, never annualized. minutes_saved is an estimate until the owner confirms it. Reuse request_id only to replay.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "verb": {
+          "type": "string",
+          "enum": [
+            "send",
+            "publish",
+            "spend",
+            "delete",
+            "sign_up",
+            "call",
+            "book",
+            "cancel",
+            "submit",
+            "renew",
+            "other"
+          ],
+          "description": "The outside action."
+        },
+        "summary": {
+          "type": "string",
+          "description": "What was done, at most 200 characters (required when new)."
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "proposed",
+            "done",
+            "failed",
+            "cancelled"
+          ],
+          "description": "Default done."
+        },
+        "counterparty": {
+          "type": "string",
+          "description": "Merchant, service or person."
+        },
+        "harness": {
+          "type": "string",
+          "description": "The agent or harness that acted."
+        },
+        "currency": {
+          "type": "string",
+          "description": "Three-letter code for spent/saved."
+        },
+        "spent": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Money spent."
+        },
+        "saved": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Money saved, with saved_period."
+        },
+        "saved_period": {
+          "type": "string",
+          "enum": [
+            "once",
+            "monthly",
+            "yearly"
+          ],
+          "description": "Period of saved."
+        },
+        "estimated": {
+          "type": "boolean",
+          "description": "The amount is an estimate."
+        },
+        "minutes_saved": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000,
+          "description": "Minutes saved."
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Page slugs backing the amount, at most 10."
+        },
+        "action_id": {
+          "type": "string",
+          "description": "The hold or proposed action to settle."
+        },
+        "request_id": {
+          "type": "string",
+          "description": "A UUID; reuse it only to replay."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "ledger",
+    "description": "The outside actions you can read: totals for a window (minutes saved confirmed vs estimated; spent and saved per currency split by claim basis; live holds; never added into one figure), or with entries: true the actions newest first, or one action by action_id or request_id (after a lost response, read it instead of acting again). No LLM.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "since": {
+          "type": "string",
+          "description": "<n>d (default 30d) or an ISO date."
+        },
+        "entries": {
+          "type": "boolean",
+          "description": "List the actions instead of totals."
+        },
+        "verb": {
+          "type": "string",
+          "enum": [
+            "send",
+            "publish",
+            "spend",
+            "delete",
+            "sign_up",
+            "call",
+            "book",
+            "cancel",
+            "submit",
+            "renew",
+            "other"
+          ],
+          "description": "Only this verb (entries)."
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "reserved",
+            "proposed",
+            "done",
+            "failed",
+            "cancelled"
+          ],
+          "description": "Only this status (entries)."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 200,
+          "description": "Most entries (default 50)."
+        },
+        "action_id": {
+          "type": "string",
+          "description": "Read one action."
+        },
+        "request_id": {
+          "type": "string",
+          "description": "Read the action you sent with this request_id."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "skills_manage",
+    "description": "Skills you write for recurring work, kept in the brain: draft (SKILL.md text with frontmatter) -> check (pack lint: tools and commands exist; no shadowing a shipped skill or trigger; no secrets; no text steering the agent past its user; private names listed). Show the user the report: the owner puts a checked, unchanged version live on the brain host with memrain skills enable; you cannot. Then it is served by list_skills/get_skill, labelled agent-written. rollback (to a version that was live before), retire, diff, list. Yours or the owner's only. No LLM.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "list",
+            "draft",
+            "check",
+            "rollback",
+            "retire",
+            "diff"
+          ],
+          "description": "What to do."
+        },
+        "name": {
+          "type": "string",
+          "description": "Skill name: 2-63 of a-z, 0-9, -."
+        },
+        "body": {
+          "type": "string",
+          "description": "Full SKILL.md text (draft), at most 16 KB once checked."
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Version to check or diff against (default the latest)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "get_brain_identity",
     "description": "Brain identity + counters for a thin-client banner. Returns the running version, the storage engine kind, and corpus counts (documents / chunks / embeddings / pages / sources) plus the brain's earliest created_at. Counts only — no slugs, titles, or bodies. Cheap; no Bedrock.",
     "inputSchema": {
@@ -2293,7 +2686,8 @@
             "chronicle",
             "ontology",
             "ops",
-            "review"
+            "review",
+            "agent"
           ],
           "description": "Pack to add."
         },
@@ -2925,6 +3319,10 @@
         "profile": {
           "type": "boolean",
           "description": "Add your own profile (facts saved with add_fact facet) as a labelled profile block."
+        },
+        "session_start": {
+          "type": "boolean",
+          "description": "Session start (the plugin hook): adds rules and profile, the first-session suggestion for the owner, and `text`, the whole pack as labelled plain text (at most 6000 chars)."
         }
       },
       "additionalProperties": false

@@ -166,6 +166,8 @@ Next: <install the hook | add the timer | export from the provider>
 - An import "did nothing": check `memrain transcripts status`; an unchanged
   session writes nothing by design.
 
+Ask the user before any step that spends money, sends data outside the brain or schedules recurring work, and stop a step when a model refuses: see `conventions/ask-before-acting.md`.
+
 ## Anti-Patterns
 
 - Asking for or using a browser session cookie.

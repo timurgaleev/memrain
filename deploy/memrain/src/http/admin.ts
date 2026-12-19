@@ -240,6 +240,13 @@ export interface AdminAuthOptions {
    * client_id and redirect_uri alone.
    */
   describeClient?: (clientId: string) => Promise<{ client_name?: string; scope?: string } | null>;
+  /**
+   * The write-source pick the consent panel may offer for a client (only a
+   * client nobody has configured yet is editable). Unset → no pick.
+   */
+  consentSourceChoice?: (clientId: string) => Promise<{ editable: boolean; current: string | null; options: string[] } | null>;
+  /** Applies the owner's pick before the approval is minted. Throws when the client is no longer eligible. */
+  recordConsentSource?: (clientId: string, sourceId: string) => Promise<void>;
   /** Mounts passkey sign-in (http/admin-passkey.ts). Unset → bootstrap and magic link only. */
   storage?: Storage;
 }
@@ -505,6 +512,10 @@ export function createAdminAuth(opts: AdminAuthOptions): AdminAuth {
       if (clientId && opts.describeClient) {
         described = await opts.describeClient(clientId).catch(() => null);
       }
+      // A failed lookup offers no pick: the client keeps the grant it has.
+      const choice = clientId && opts.consentSourceChoice && opts.recordConsentSource
+        ? await opts.consentSourceChoice(clientId).catch(() => null)
+        : null;
       return Response.json({
         // What the operator is looking at. Approval quotes it back, so a
         // request swapped into the cookie after the panel rendered cannot be
@@ -519,6 +530,8 @@ export function createAdminAuth(opts: AdminAuthOptions): AdminAuth {
         // client's whole registered scope. Show what would actually be handed
         // over, not what the query happens to say.
         scope: q.get("scope") ?? described?.scope ?? null,
+        // The write source this client gets; `options` non-empty = the owner may pick another.
+        source_choice: choice ? { current: choice.current, options: choice.editable ? choice.options : [] } : null,
       });
     }
 
@@ -531,7 +544,7 @@ export function createAdminAuth(opts: AdminAuthOptions): AdminAuth {
       // An approval hands an OAuth client a code it trades for lasting tokens.
       const cooldown = sessionCooldown(req);
       if (cooldown !== null) return cooldownRefusal(cooldown);
-      const claimed = await req.json().catch(() => null) as { handle?: unknown } | null;
+      const claimed = await req.json().catch(() => null) as { handle?: unknown; source_id?: unknown } | null;
       const resume = readReturnTo(req);
       const clear = new Headers();
       appendReturnToClears(req, clear);
@@ -546,6 +559,27 @@ export function createAdminAuth(opts: AdminAuthOptions): AdminAuth {
           { error: "The pending request changed — review it again" },
           { status: 409 },
         );
+      }
+      // The owner's write-source pick is applied before the approval exists, so
+      // the code /authorize mints carries the chosen source. A pick the panel
+      // could not have offered (client configured since, unknown source) is
+      // refused and the request stays parked for another look.
+      if (claimed?.source_id !== undefined) {
+        const clientId = target.searchParams.get("client_id");
+        const pick = claimed?.source_id;
+        const choice = clientId && opts.consentSourceChoice && opts.recordConsentSource
+          ? await opts.consentSourceChoice(clientId).catch(() => null)
+          : null;
+        if (typeof pick !== "string" || !clientId || !choice || (pick !== choice.current && !(choice.editable && choice.options.includes(pick)))) {
+          return Response.json({ error: "The write source can no longer be chosen for this client — review it again" }, { status: 409 });
+        }
+        if (pick !== choice.current) {
+          try {
+            await opts.recordConsentSource!(clientId, pick);
+          } catch {
+            return Response.json({ error: "The write source can no longer be chosen for this client — review it again" }, { status: 409 });
+          }
+        }
       }
       const nonce = randomBytes(32).toString("hex");
       const now = Date.now();

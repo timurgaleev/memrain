@@ -175,6 +175,7 @@ verification checklist passes, save it once more without that line (the
 final step of the checklist). Everything left on the verified page is
 extraction input, so an uncertain note there becomes a lower-confidence fact.
 Do not call `extract_facts` for the meeting.
+Ask the user before any step that spends money, sends data outside the brain or schedules recurring work, and stop a step when a model refuses: see `conventions/ask-before-acting.md`.
 
 ```markdown
 ---
@@ -306,6 +307,8 @@ fails, report the meeting as not ingested and name the item.
 - `insufficient_scope` / `permission_denied`: the grant does not cover
   `meetings/` or `people/`; stop and tell the user which prefix.
 - `rate_limited`: wait and resume from the last phase logged.
+
+Edge cases, failure handling and verification: `get_skill meeting-ingestion/hardening` ([hardening.md](hardening.md)).
 
 ## Anti-Patterns
 

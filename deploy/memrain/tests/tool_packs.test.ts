@@ -175,7 +175,7 @@ describe("pack state per credential", () => {
     const ctx = ctxOf(pat("3", ["read", "write", "admin", "agent"]));
     const evicted: string[] = [];
     for (const pack of TOOL_PACK_NAMES) evicted.push(...(await call(ctx, "request_tools", { pack })).evicted);
-    expect(evicted).toEqual(["code", "takes"]);
+    expect(evicted).toEqual(["code", "takes", "graph"]);
     const names = await listed(ctx);
     expect(names).not.toContain("code_def");
     expect(names).toContain("ontology_get");

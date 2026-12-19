@@ -65,6 +65,8 @@ describe("directory layout + shared docs", () => {
     writeFileSync(join(dir2, "_output-rules.md"), "---\ndescription: Shared rules.\n---\nrules\n");
     mkdirSync(join(dir2, "conventions"));
     writeFileSync(join(dir2, "conventions", "brain-first.md"), "convention body\n");
+    writeFileSync(join(dir2, "brain-ops", "hardening.md"), "# Hardening\nedge cases\n");
+    writeFileSync(join(dir2, "brain-ops", "routing-eval.jsonl"), "{}\n");
     // A directory without SKILL.md is not a skill.
     mkdirSync(join(dir2, "empty-dir"));
   });
@@ -85,7 +87,22 @@ describe("directory layout + shared docs", () => {
     );
   });
 
+  it("get_skill serves a skill's companion doc as <skill>/<name>, never its SKILL.md or a non-md file", () => {
+    expect(getBrainSkill("brain-ops/hardening", { skillsDir: dir2 })!.body).toContain("edge cases");
+    expect(getBrainSkill("brain-ops/hardening.md", { skillsDir: dir2 })!.body).toContain("edge cases");
+    expect(getBrainSkill("brain-ops/SKILL", { skillsDir: dir2 })).toBeNull();
+    expect(getBrainSkill("brain-ops/skill.md", { skillsDir: dir2 })).toBeNull();
+    expect(getBrainSkill("brain-ops/routing-eval.jsonl", { skillsDir: dir2 })).toBeNull();
+    expect(getBrainSkill("brain-ops/missing", { skillsDir: dir2 })).toBeNull();
+    expect(listBrainSkillpacks({ skillsDir: dir2 }).skills.map((s) => s.slug)).not.toContain("brain-ops/hardening");
+  });
+
   it("rejects traversal shapes", () => {
+    expect(getBrainSkill("brain-ops/..", { skillsDir: dir2 })).toBeNull();
+    expect(getBrainSkill("brain-ops/../_output-rules", { skillsDir: dir2 })).toBeNull();
+    expect(getBrainSkill("../brain-ops/hardening", { skillsDir: dir2 })).toBeNull();
+    expect(getBrainSkill("brain-ops/.hidden", { skillsDir: dir2 })).toBeNull();
+    expect(getBrainSkill("brain-ops/sub/hardening", { skillsDir: dir2 })).toBeNull();
     expect(getBrainSkill("../secrets", { skillsDir: dir2 })).toBeNull();
     expect(getBrainSkill("conventions/../../etc/passwd", { skillsDir: dir2 })).toBeNull();
     expect(getBrainSkill("conventions/..", { skillsDir: dir2 })).toBeNull();

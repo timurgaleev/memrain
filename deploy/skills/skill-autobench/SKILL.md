@@ -175,6 +175,8 @@ Catches: <failure mode>
 - The paid check is refused (not enabled, or over the cap): report the
   refusal; the benchmark stands without it.
 
+Ask the user before any step that spends money, sends data outside the brain or schedules recurring work, and stop a step when a model refuses: see `conventions/ask-before-acting.md`.
+
 ## Anti-Patterns
 
 - Inventing "typical" usage when history is empty.

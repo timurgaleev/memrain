@@ -60,6 +60,8 @@ Prep: {what to know before this meeting}
 - {task with priority}
 ```
 
+Edge cases, failure handling and verification: `get_skill daily-task-prep/hardening` ([hardening.md](hardening.md)).
+
 ## Anti-Patterns
 
 - Listing meetings without loading attendee context from the brain

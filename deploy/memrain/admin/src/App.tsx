@@ -47,6 +47,8 @@ interface PendingResume {
   client_name?: string | null;
   redirect_uri?: string | null;
   scope?: string | null;
+  /** The client's write source; non-empty options = the owner may pick another (a client nobody configured yet). */
+  source_choice?: { current: string | null; options: string[] } | null;
 }
 
 function isTypingTarget(el: Element | null): boolean {
@@ -109,6 +111,7 @@ export function App() {
   const [route, setRoute] = useState<Route>(currentRoute);
   const page = route.name;
   const [pending, setPending] = useState<PendingResume | null>(null);
+  const [pendingSource, setPendingSource] = useState("");
   const [pendingError, setPendingError] = useState("");
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -161,7 +164,9 @@ export function App() {
   useEffect(() => {
     if (isPreAuthRoute(page)) return;
     api.pendingResume()
-      .then((r: PendingResume) => { if (r?.redirect_to) setPending(r); })
+      .then((r: PendingResume) => {
+        if (r?.redirect_to) { setPending(r); setPendingSource(r.source_choice?.current ?? ""); }
+      })
       .catch(() => { /* not signed in — the panel appears after login */ });
   }, [page]);
 
@@ -207,7 +212,9 @@ export function App() {
     try {
       // The handle names the request on screen: if the parked one changed since
       // it was rendered, the server refuses rather than approving the new one.
-      const { redirect_to } = await api.approveResume(pending.handle) as { redirect_to?: string };
+      const picks = pending.source_choice?.options ?? [];
+      const chosen = picks.length > 0 && pendingSource !== (pending.source_choice?.current ?? "") ? pendingSource : undefined;
+      const { redirect_to } = await api.approveResume(pending.handle, chosen) as { redirect_to?: string };
       if (redirect_to?.startsWith("/") && !redirect_to.startsWith("//")) window.location.assign(redirect_to);
       else setPendingError("The server returned no destination — start the connection again.");
     } catch (e) {
@@ -215,7 +222,10 @@ export function App() {
       // pending, so re-read it rather than leaving a stale panel on screen.
       setPendingError(e instanceof Error ? e.message : "Approval failed.");
       api.pendingResume()
-        .then((r: PendingResume) => setPending(r?.redirect_to ? r : null))
+        .then((r: PendingResume) => {
+          setPending(r?.redirect_to ? r : null);
+          setPendingSource(r?.source_choice?.current ?? "");
+        })
         .catch(() => setPending(null));
     }
   };
@@ -303,6 +313,21 @@ export function App() {
                 {pending.redirect_uri}
               </span>. Continue only if you started this.
             </div>
+            {pending.source_choice && (pending.source_choice.options.length > 0 ? (
+              <div className="mt-3">
+                <label htmlFor="consent-source" className="strong">Write source</label>{" "}
+                <select id="consent-source" value={pendingSource} onChange={(e) => setPendingSource(e.target.value)}>
+                  {pending.source_choice.options.map((id) => <option key={id} value={id}>{id}</option>)}
+                </select>
+                <div className="text-secondary">
+                  This app writes to this source and reads it. You can change it later under Connect an app.
+                </div>
+              </div>
+            ) : (
+              <div className="mt-3 text-secondary">
+                Write source: <span className="mono-inherit">{pending.source_choice.current ?? "not set"}</span>
+              </div>
+            ))}
             {pendingError && (
               <div className="mt-3 error-text">{pendingError}</div>
             )}

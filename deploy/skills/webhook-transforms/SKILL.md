@@ -88,3 +88,5 @@ Event transformed and written to brain. Report: "Webhook: {event_type} from {sou
 - Silently dropping events when transform fails (use dead-letter queue)
 - Processing webhooks without entity extraction
 - Not sanitizing external input before brain writes
+
+Edge cases, failure handling and verification: `get_skill webhook-transforms/hardening` ([hardening.md](hardening.md)).

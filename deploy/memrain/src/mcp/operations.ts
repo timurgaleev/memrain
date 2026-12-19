@@ -1241,6 +1241,109 @@ export const OPERATIONS: readonly Operation[] = [
     },
   },
   {
+    name: "propose_jobs",
+    callShape: "{} or {action: accept|decline, signal, offer}",
+    scope: "write",
+    description:
+      "Brain owner only: up to three jobs your agent could take on, from open loops already in the brain (no LLM): things waiting on the owner, replies owed, replies to chase. Each has a rank, count, page slugs, a sentence (counts only), an estimate with its arithmetic (an assumption; never add across jobs), the skill that does it and an offer id. Offer one job at a time and ask before acting; accept or decline records the user's answer (accept needs the offer id and refuses a job that changed since). Declined jobs are not offered again.",
+    params: {
+      action: str({ enum: ["list", "accept", "decline"], description: "list (default), accept or decline." }),
+      signal: str({ enum: ["waiting_on_you", "owe_reply", "chase_replies"], description: "The job's signal (accept/decline)." }),
+      offer: str({ description: "The job's offer id from list (accept)." }),
+      days: int({ minimum: 1, maximum: 90, description: "How many days back to look (default 7)." }),
+    },
+  },
+  {
+    name: "first_session",
+    scope: "write",
+    description:
+      "Brain owner only: whether the first-session suggestion is armed (it rides context_pack session_start for the first 3 sessions of a brain younger than 14 days), and why not; action off stops it for good and reads the stored state back (say stopped only when verified is true).",
+    params: {
+      action: str({ enum: ["status", "off"], description: "status (default) or off." }),
+    },
+  },
+  {
+    name: "policy_check",
+    outputRedaction: "retrieval",
+    description:
+      "Before an outside action for the user (send, spend, publish, delete, sign up, book...), ask whether the owner's agent policy allows it: allow, ask, deny or none (no rule: ask). Ask the user first whenever requires_approval is true. Without verb: the rules that apply to you. To hold money before a spend, call policy_reserve. No LLM.",
+    params: {
+      verb: str({ enum: ["send", "publish", "spend", "delete", "sign_up", "call", "book", "cancel", "submit", "renew", "other"], description: "The outside action; omit to list the rules." }),
+      amount: num({ minimum: 0, description: "Money involved." }),
+      currency: str({ description: "Three-letter code for amount, e.g. USD." }),
+      merchant: str({ description: "Merchant or service, when a rule may name it." }),
+      to: str({ enum: ["self", "household", "known", "new"], description: "Who it reaches." }),
+    },
+  },
+  {
+    name: "policy_reserve",
+    callShape: "{verb: \"spend\", amount: 40, currency: \"USD\", summary: \"...\", request_id: \"<uuid>\"}",
+    scope: "write",
+    description:
+      "Before a spend: check the policy and its day/week/month budgets and hold the amount for 24 h in one locked step, so two agents never both take the last of a budget. Returns the policy answer, the budgets left and the hold; deny holds nothing; a spent budget turns the answer into ask, or refuses when the owner enforces it. Settle with log_action {action_id, status: done, spent}. Reuse request_id only to replay.",
+    params: {
+      verb: str({ enum: ["send", "publish", "spend", "delete", "sign_up", "call", "book", "cancel", "submit", "renew", "other"], description: "The outside action." }),
+      amount: num({ minimum: 0, description: "The amount to hold." }),
+      currency: str({ description: "Three-letter code, e.g. USD." }),
+      summary: str({ description: "What you are about to do, at most 200 characters." }),
+      merchant: str({ description: "Merchant or service." }),
+      to: str({ enum: ["self", "household", "known", "new"], description: "Who it reaches." }),
+      harness: str({ description: "The agent or harness that will act." }),
+      request_id: str({ description: "A UUID; reuse it only to replay the same call." }),
+    },
+  },
+  {
+    name: "log_action",
+    callShape: "{verb: \"cancel\", summary: \"...\", saved: 12, currency: \"USD\", saved_period: \"monthly\", evidence: [\"inbox/x\"]}",
+    scope: "write",
+    description:
+      "Record an outside action you took for the user, or settle a policy_reserve hold (action_id). An amount needs evidence (a page slug you can read) or estimated: true; saved goes with saved_period, never annualized. minutes_saved is an estimate until the owner confirms it. Reuse request_id only to replay.",
+    params: {
+      verb: str({ enum: ["send", "publish", "spend", "delete", "sign_up", "call", "book", "cancel", "submit", "renew", "other"], description: "The outside action." }),
+      summary: str({ description: "What was done, at most 200 characters (required when new)." }),
+      status: str({ enum: ["proposed", "done", "failed", "cancelled"], description: "Default done." }),
+      counterparty: str({ description: "Merchant, service or person." }),
+      harness: str({ description: "The agent or harness that acted." }),
+      currency: str({ description: "Three-letter code for spent/saved." }),
+      spent: num({ minimum: 0, description: "Money spent." }),
+      saved: num({ minimum: 0, description: "Money saved, with saved_period." }),
+      saved_period: str({ enum: ["once", "monthly", "yearly"], description: "Period of saved." }),
+      estimated: bool({ description: "The amount is an estimate." }),
+      minutes_saved: int({ minimum: 0, maximum: 100000, description: "Minutes saved." }),
+      evidence: arr({ items: { type: "string" }, description: "Page slugs backing the amount, at most 10." }),
+      action_id: str({ description: "The hold or proposed action to settle." }),
+      request_id: str({ description: "A UUID; reuse it only to replay." }),
+    },
+  },
+  {
+    name: "ledger",
+    outputRedaction: "retrieval",
+    description:
+      "The outside actions you can read: totals for a window (minutes saved confirmed vs estimated; spent and saved per currency split by claim basis; live holds; never added into one figure), or with entries: true the actions newest first, or one action by action_id or request_id (after a lost response, read it instead of acting again). No LLM.",
+    params: {
+      since: str({ description: "<n>d (default 30d) or an ISO date." }),
+      entries: bool({ description: "List the actions instead of totals." }),
+      verb: str({ enum: ["send", "publish", "spend", "delete", "sign_up", "call", "book", "cancel", "submit", "renew", "other"], description: "Only this verb (entries)." }),
+      status: str({ enum: ["reserved", "proposed", "done", "failed", "cancelled"], description: "Only this status (entries)." }),
+      limit: int({ minimum: 1, maximum: 200, description: "Most entries (default 50)." }),
+      action_id: str({ description: "Read one action." }),
+      request_id: str({ description: "Read the action you sent with this request_id." }),
+    },
+  },
+  {
+    name: "skills_manage",
+    callShape: "{action: draft|check|rollback|retire|diff|list, name, body?, version?}",
+    scope: "write",
+    description:
+      "Skills you write for recurring work, kept in the brain: draft (SKILL.md text with frontmatter) -> check (pack lint: tools and commands exist; no shadowing a shipped skill or trigger; no secrets; no text steering the agent past its user; private names listed). Show the user the report: the owner puts a checked, unchanged version live on the brain host with memrain skills enable; you cannot. Then it is served by list_skills/get_skill, labelled agent-written. rollback (to a version that was live before), retire, diff, list. Yours or the owner's only. No LLM.",
+    params: {
+      action: str({ enum: ["list", "draft", "check", "rollback", "retire", "diff"], description: "What to do." }),
+      name: str({ description: "Skill name: 2-63 of a-z, 0-9, -." }),
+      body: str({ description: "Full SKILL.md text (draft), at most 16 KB once checked." }),
+      version: int({ minimum: 1, description: "Version to check or diff against (default the latest)." }),
+    },
+  },
+  {
     name: "get_brain_identity",
     description:
       "Brain identity + counters for a thin-client banner. Returns the running version, the storage engine kind, and corpus counts (documents / chunks / embeddings / pages / sources) plus the brain's earliest created_at. Counts only — no slugs, titles, or bodies. Cheap; no Bedrock.",
@@ -1260,7 +1363,7 @@ export const OPERATIONS: readonly Operation[] = [
       "Load more tools. tools/list shows the core tools; the rest are in packs. {} lists each pack and the tools in it you may call; {pack} adds a pack to your tools/list and returns its schemas; {tools} returns schemas by name. Never adds a tool your grant refuses, and a granted tool is callable whether listed or not. A host that does not reload tools/list mid-session lists the pack from its next session. Read-only; no LLM.",
     params: {
       // Kept equal to TOOL_PACK_NAMES in mcp/packs.ts (tests/tool_packs.test.ts); packs.ts cannot be imported here.
-      pack: str({ enum: ["code", "takes", "graph", "chronicle", "ontology", "ops", "review"], description: "Pack to add." }),
+      pack: str({ enum: ["code", "takes", "graph", "chronicle", "ontology", "ops", "review", "agent"], description: "Pack to add." }),
       tools: arr({ items: { type: "string" }, description: "Tool names, at most 20." }),
     },
   },
@@ -1485,6 +1588,7 @@ export const OPERATIONS: readonly Operation[] = [
       min_trust: str({ enum: [...TRUST_TIERS], description: "Lowest tier kept for cards, facts, core." }),
       include_rules: bool({ description: "Add your active standing rules (saved with correct) as a labelled rules section." }),
       profile: bool({ description: "Add your own profile (facts saved with add_fact facet) as a labelled profile block." }),
+      session_start: bool({ description: "Session start (the plugin hook): adds rules and profile, the first-session suggestion for the owner, and `text`, the whole pack as labelled plain text (at most 6000 chars)." }),
     },
   },
   {
@@ -1913,6 +2017,8 @@ const DESTRUCTIVE_TOOLS: ReadonlySet<string> = new Set([
   "forget_fact",
   "correct",
   "learned",
+  "log_action",
+  "skills_manage",
   "purge_deleted_pages",
   "jobs_cancel",
   "put_raw_data",

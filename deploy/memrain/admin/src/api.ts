@@ -52,8 +52,8 @@ export const api = {
   signOut: () => apiFetch("/admin/api/sign-out", { method: "POST" }),
   signOutEverywhere: () => apiFetch("/admin/api/sign-out-everywhere", { method: "POST" }),
   pendingResume: () => apiFetch("/admin/api/pending-resume"),
-  approveResume: (handle: string) =>
-    apiFetch("/admin/api/approve-resume", { method: "POST", body: JSON.stringify({ handle }) }),
+  approveResume: (handle: string, sourceId?: string) =>
+    apiFetch("/admin/api/approve-resume", { method: "POST", body: JSON.stringify(sourceId === undefined ? { handle } : { handle, source_id: sourceId }) }),
   dismissResume: () => apiFetch("/admin/api/dismiss-resume", { method: "POST" }),
   // The corpus counts scan whole tables; the 30 s health poll leaves them out.
   fullStats: (counts = true) => apiFetch(counts ? "/admin/api/full-stats" : "/admin/api/full-stats?counts=0"),
@@ -89,6 +89,7 @@ export const api = {
     }),
   stats: () => apiFetch("/admin/api/stats"),
   healthIndicators: () => apiFetch("/admin/api/health-indicators"),
+  valueCard: () => apiFetch("/admin/api/value"),
   spendReport: (days: number) => apiFetch(`/admin/api/spend/report?days=${days}`),
   /** The current UTC month so far. */
   spendMonth: () => apiFetch("/admin/api/spend/report?month=1"),

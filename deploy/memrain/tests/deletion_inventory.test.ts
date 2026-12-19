@@ -121,6 +121,7 @@ const SOURCE_TABLES: Record<string, Disposition> = {
   "entity_merges": { kind: "cascade" },
   "standing_rules": { kind: "cascade" },
   "learned_items": { kind: "cascade" },
+  "agent_actions": { kind: "cascade" },
   "contact_identity_reviews": { kind: "cascade" },
   "member_sources": { kind: "cascade" },
   "access_rules": { kind: "cascade" },

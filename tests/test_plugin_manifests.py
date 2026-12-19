@@ -91,7 +91,7 @@ def test_marketplaces_install_only_the_plugin_folder():
 
 def test_plugin_folder_holds_only_the_plugin():
     top = {p.name for p in PLUGIN.iterdir()}
-    assert top == {".claude-plugin", ".codex-plugin", "skills"}, sorted(top)
+    assert top == {".claude-plugin", ".codex-plugin", "hooks", "skills"}, sorted(top)
     stray = [p for p in PLUGIN.rglob("*") if p.name.endswith((".local.md", ".env")) or p.is_symlink()]
     assert not stray, stray
 
@@ -161,3 +161,34 @@ def test_codex_docs_say_how_to_point_the_plugin_at_a_server():
     plugin_section = doc[doc.index("## Option C"):doc.index("## Verify")]
     assert "[mcp_servers.memrain]" in plugin_section
     assert "url = " in plugin_section
+
+
+HOOK = PLUGIN / "hooks" / "session-start.sh"
+
+
+def test_session_start_hook_is_wired_bounded_and_switchable():
+    m = load(CLAUDE_PLUGIN)
+    [entry] = m["hooks"]["SessionStart"]
+    assert entry["matcher"] == "startup"
+    [hook] = entry["hooks"]
+    assert hook["type"] == "command"
+    assert hook["command"] == '"${CLAUDE_PLUGIN_ROOT}/hooks/session-start.sh"'
+    # A shell-form hook must never splice a setting into its command line.
+    assert "user_config" not in hook["command"]
+    assert hook["timeout"] <= 5
+    assert m["userConfig"]["session_context"]["type"] == "boolean"
+    assert HOOK.stat().st_mode & 0o111, "session-start.sh must be executable"
+
+
+def test_session_start_hook_keeps_the_token_off_command_lines():
+    text = HOOK.read_text(encoding="utf-8")
+    assert "CLAUDE_PLUGIN_OPTION_TOKEN" in text
+    # The token reaches curl only as a config line on stdin (printf is a shell builtin).
+    assert "-K -" in text
+    assert "--max-time 3" in text
+    assert 'MEMRAIN_HOOKS:-1}" = "0" ] && exit 0' in text
+    for line in text.splitlines():
+        if "curl" in line and not line.lstrip().startswith("#"):
+            assert "$token" not in line and "Bearer" not in line, line
+    # Fail-open: the script always ends with exit 0.
+    assert text.rstrip().endswith("exit 0")

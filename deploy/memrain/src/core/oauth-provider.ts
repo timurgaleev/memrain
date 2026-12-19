@@ -433,7 +433,7 @@ export interface AuthInfo {
   /** The credential, by a non-bearer reference a queued job can re-check. */
   principal?: PrincipalRef;
   /** A narrowed tool menu from the row's tool_surface; absent = full. */
-  toolSurface?: "starter" | "verbs";
+  toolSurface?: "starter" | "verbs" | "lookup";
   /** The least trusted tier the credential may read (min_trust); absent = no floor. */
   minTrust?: TrustTier;
   /** The enabled member the credential is bound to. */
@@ -477,9 +477,9 @@ function readFloor(raw: unknown): { minTrust?: TrustTier } {
 
 /** A row's tool_surface as AuthInfo carries it: absent for full. An
  *  unreadable value fails the token rather than widening it to every tool. */
-function narrowedSurface(raw: unknown): { toolSurface?: "starter" | "verbs" } {
+function narrowedSurface(raw: unknown): { toolSurface?: "starter" | "verbs" | "lookup" } {
   if (raw === undefined || raw === null || raw === "full") return {};
-  if (raw === "starter" || raw === "verbs") return { toolSurface: raw };
+  if (raw === "starter" || raw === "verbs" || raw === "lookup") return { toolSurface: raw };
   throw new InvalidTokenError("Corrupt tool_surface on credential row");
 }
 
@@ -719,6 +719,14 @@ export class GrantNotFoundError extends Error {
   }
 }
 
+/** What the consent screen may offer for a client's write source. */
+export interface ConsentSourceChoice {
+  /** True only for a client nobody has configured yet, with at least one option. */
+  editable: boolean;
+  current: string | null;
+  options: string[];
+}
+
 export class GrantConflictError extends Error {
   readonly code = "grant_conflict";
   constructor(
@@ -826,7 +834,7 @@ export function grantDiff(
   return GRANT_FIELDS.filter((f) => JSON.stringify(b[f]) !== JSON.stringify(a[f]));
 }
 
-const SURFACE_RANK: Readonly<Record<ToolSurface, number>> = { verbs: 0, starter: 1, full: 2 };
+const SURFACE_RANK: Readonly<Record<ToolSurface, number>> = { lookup: -1, verbs: 0, starter: 1, full: 2 };
 
 /**
  * The fields a change from `before` to `after` widens: what the client could
@@ -1183,9 +1191,11 @@ export interface VerifierColumns {
   floor: boolean;
   /** access_state (migration 218): which access model the brain reads through, and its revision. */
   access: boolean;
+  /** access_tokens.expires_at (migration 242): a worker token's expiry. */
+  expiry: boolean;
 }
 
-const ALL_VERIFIER_COLUMNS: VerifierColumns = { members: true, surface: true, floor: true, access: true };
+const ALL_VERIFIER_COLUMNS: VerifierColumns = { members: true, surface: true, floor: true, access: true, expiry: true };
 
 /** The PAT columns the verifier reads. */
 export function patSelect(cols: VerifierColumns): string {
@@ -1193,7 +1203,8 @@ export function patSelect(cols: VerifierColumns): string {
     (cols.members ? ", member_id" : "") +
     (cols.surface ? ", tool_surface" : "") +
     (cols.floor ? ", min_trust" : "") +
-    (cols.access ? `, ${ACCESS_STATE_COLUMN}` : "");
+    (cols.access ? `, ${ACCESS_STATE_COLUMN}` : "") +
+    (cols.expiry ? ", expires_at" : "");
 }
 
 export function oauthGrantSelect(cols: VerifierColumns = ALL_VERIFIER_COLUMNS): string {
@@ -1855,6 +1866,79 @@ export class OAuthProvider {
     const revokedUnbound = movesTenant ? await deleteUnbound(tx, clientId) : NO_UNBOUND_REVOKED;
     if (scope !== undefined) await narrowIssuedTokens(tx, clientId, after.scopes);
     return { clientId, revision: Number(revision), ...plan, dryRun: false, revokedUnbound, ttls };
+  }
+
+  /**
+   * Whether the owner may pick this client's write source on the consent
+   * screen, and from which sources. Only a client nobody has configured yet
+   * qualifies: an owner's own (no member) authorization-code client in client
+   * mode, never rescoped (revision 0), that has never held a code or token.
+   * Anything else keeps the grant it has; the screen shows it read-only.
+   * Options are the brain's own writable sources: no member's mailbox, no
+   * owner-only or connector source.
+   */
+  async consentSourceChoice(clientId: string, tx: Engine = this.engine): Promise<ConsentSourceChoice | null> {
+    const row = (
+      await tx.query<{ source_id: string | null; federated_read: string[] | null; bound_slug_prefixes: string[] | null; grant_revision: number; tenant_mode: string | null; grant_types: string[] | null; member_id: string | null; held: boolean }>(
+        // scope: operator-only one client's own grant row, read for the owner's consent screen
+        `SELECT c.source_id, c.federated_read, c.bound_slug_prefixes, c.grant_revision, c.tenant_mode, c.grant_types, c.member_id,
+                (EXISTS (SELECT 1 FROM oauth_tokens t WHERE t.client_id = c.client_id)
+                  OR EXISTS (SELECT 1 FROM oauth_codes k WHERE k.client_id = c.client_id)) AS held
+           FROM oauth_clients c
+          WHERE c.client_id = $1 AND c.deleted_at IS NULL`,
+        [clientId],
+      )
+    ).rows[0];
+    if (!row) return null;
+    const grants = row.grant_types ?? [];
+    const editable =
+      Number(row.grant_revision) === 0 &&
+      // Untouched: the self-registration default (write and read `default`, no slug fence). A client the operator
+      // registered with its own source, read set or fence keeps that grant even at revision 0.
+      row.source_id === "default" &&
+      (row.federated_read ?? []).length === 1 && row.federated_read![0] === "default" &&
+      (row.bound_slug_prefixes ?? []).length === 0 &&
+      parseTenantMode(row.tenant_mode) === "client" &&
+      row.member_id === null &&
+      grants.includes("authorization_code") &&
+      !grants.includes("client_credentials") &&
+      row.held !== true;
+    const options = editable
+      ? (
+          await tx.query<{ id: string }>(
+            `SELECT s.id FROM sources s
+              WHERE s.kind IN ('vault', 'memory', 'other', 'webhook')
+                AND NOT s.owner_only
+                AND NOT EXISTS (SELECT 1 FROM member_sources m WHERE m.source_id = s.id)
+                AND NOT EXISTS (SELECT 1 FROM members p WHERE p.personal_source_id = s.id)
+              ORDER BY s.id`,
+          )
+        ).rows.map((r) => r.id)
+      : [];
+    return { editable: editable && options.length > 0, current: row.source_id, options };
+  }
+
+  /**
+   * The owner's pick on the consent screen: moves a not-yet-configured client
+   * (see consentSourceChoice) to `sourceId` as its write and read source,
+   * through the one grant write path, audited. The write applies only at
+   * revision 0 (checked under the row lock), and a source move deletes any
+   * unbound code minted in between, so a client someone already uses is never
+   * moved. The read set follows the write source unless collections decide
+   * reads, as for any rescope.
+   */
+  async recordConsentSource(clientId: string, sourceId: string): Promise<GrantMutationResult> {
+    return this.engine.transaction(async (tx) => {
+      // Lock the client before the eligibility read, so an /authorize that would mint a code waits (its insert
+      // takes FOR SHARE on this row) and then sees the new grant, and a code minted first makes this refuse. A
+      // concurrent legacy-list switch that takes its locks the other way round is a deadlock Postgres breaks by
+      // failing one side, never a silent move.
+      // scope: operator-only locks the one client row the owner's consent pick changes
+      await tx.query(`SELECT 1 FROM oauth_clients WHERE client_id = $1 AND deleted_at IS NULL FOR UPDATE`, [clientId]);
+      const choice = await this.consentSourceChoice(clientId, tx);
+      if (!choice?.editable || !choice.options.includes(sourceId)) throw new GrantConflictError(0, -1);
+      return this.rescopeClientIn(tx, clientId, { sourceId }, { actor: "admin", via: "admin_api", expectedRevision: 0 });
+    });
   }
 
   /**
@@ -3450,6 +3534,9 @@ export class OAuthProvider {
 
     if (legacyRows.length > 0) {
       const row = legacyRows[0]!;
+      // A worker token (`memrain auth worker`) expires; every other PAT has no expiry.
+      const expiresMs = row.expires_at == null ? null : new Date(row.expires_at as string).getTime();
+      if (expiresMs !== null && !(expiresMs > Date.now())) throw new InvalidTokenError("Token expired");
       const grant = await this.withMembers(legacyGrantFromRow(row), [row.member_id], patCollectionRef(row));
       if (recordUse) await this.engine.query(
         // Once a minute is enough for "last used"; writing on every request
@@ -3462,7 +3549,7 @@ export class OAuthProvider {
         token,
         ...grant,
         // Legacy tokens never expire — set a year out so the number check passes.
-        expiresAt: Math.floor(Date.now() / 1000) + 365 * 24 * 3600,
+        expiresAt: expiresMs !== null ? Math.floor(expiresMs / 1000) : Math.floor(Date.now() / 1000) + 365 * 24 * 3600,
         principal: { kind: "pat", id: String(row.id) },
       };
     }
@@ -3523,6 +3610,7 @@ export class OAuthProvider {
         else if (cols.surface && isUndefinedColumnError(err, "tool_surface")) cols = { ...cols, surface: false };
         else if (cols.floor && isUndefinedColumnError(err, "min_trust")) cols = { ...cols, floor: false };
         else if (cols.access && isUndefinedRelation(err, "access_state")) cols = { ...cols, access: false };
+        else if (cols.expiry && isUndefinedColumnError(err, "expires_at")) cols = { ...cols, expiry: false };
         else throw err;
       }
     }
@@ -3543,8 +3631,12 @@ export class OAuthProvider {
     if (state?.model !== "collections") {
       throw new InvalidTokenError("access_unresolved: the brain's access model could not be read, so the request is refused");
     }
-    if (effectiveReadSourceIds(grant) === undefined) return step.grant;
-    return this.throughCollections({ ...grant, ...(access ? { memberId: access.memberId } : {}) }, collections, access?.memberId ?? null, state.revision);
+    const named = effectiveReadSourceIds(grant);
+    if (named === undefined) return step.grant;
+    const through = await this.throughCollections({ ...grant, ...(access ? { memberId: access.memberId } : {}) }, collections, access?.memberId ?? null, state.revision);
+    // A worker token (lookup surface) reads only the sources it was minted for, even where its collections open more.
+    if (grant.toolSurface === "lookup") return withCollectionReads(through, (effectiveReadSourceIds(through) ?? []).filter((s) => named.includes(s)));
+    return through;
   }
 
   private async throughCollections<G extends PrincipalGrant>(grant: G, ref: CollectionRef, member: string | null, revision: number): Promise<G> {

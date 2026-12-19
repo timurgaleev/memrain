@@ -252,6 +252,8 @@ Server jobs alongside: <id> (remediation) — running
 - A job sits in `pending`: check `memrain jobs stats` for wedged kinds and
   `memrain status` for a live worker before resubmitting.
 
+Ask the user before any step that spends money, sends data outside the brain or schedules recurring work, and stop a step when a model refuses: see `conventions/ask-before-acting.md`.
+
 ## Anti-Patterns
 
 - A job for a single search; call `search`.

@@ -21,6 +21,7 @@ tools:
   - search
   - get_recent_transcripts
   - page_get
+  - skills_manage
 mutating: true
 ---
 
@@ -258,6 +259,10 @@ Next:     review the diff and commit
 - A flag in the skill text nobody confirmed in the source.
 - Logic described in prose that should be a tested command.
 - Hard-coding one install's people, sources or channels into a skill body.
+- Without a repository checkout, writing the skill anywhere but
+  `skills_manage` (draft, check), with the owner putting it live
+  (`memrain skills enable`): a brain skill goes live only after its exact
+  text passed the check, and a later fix is a new version.
 
 ## Dedup (sharp boundaries)
 

@@ -260,6 +260,8 @@ Next: share-audit on the proposed grant, then the operator grants the readers' c
 - Verification finds a hit: back to phase 3 for that page; never grant with an
   open finding.
 
+Ask the user before any step that spends money, sends data outside the brain or schedules recurring work, and stop a step when a model refuses: see `conventions/ask-before-acting.md`.
+
 ## Anti-Patterns
 
 - Scrubbing pages in place in a shared source and calling it clean (versions

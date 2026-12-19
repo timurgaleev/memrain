@@ -113,7 +113,7 @@ export interface AuthInfo {
    * A narrowed tool menu (`tool_surface` on the token or client row); absent
    * means the full surface. It only ever hides tools (mcp/surface.ts).
    */
-  toolSurface?: "starter" | "verbs";
+  toolSurface?: "starter" | "verbs" | "lookup";
   /**
    * The least trusted tier this credential may read (`min_trust` on the token
    * or client row, migration 186); absent means no floor (mcp/read-floor.ts).

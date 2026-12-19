@@ -18,9 +18,13 @@
  * served the skill but refused the tool.
  * A skill loads whole on every task that uses it, so a routable skill file
  * over 16 KB needs a ceiling row in `skill-budgets.tsv`, and stays under it.
+ * Companion docs (any other `*.md` in a skill folder, such as hardening.md)
+ * get the same command and tool-call checks, and a relative link from a
+ * skill file to a companion that is not there is an error. A skill that
+ * spends money or sends data out must carry the ask-before rule.
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { readSkillText } from "./read-text.ts";
 import { CLI_COMMANDS, type CliCommandSpec } from "../../cli-commands.ts";
 import { COMMAND_FLAGS, SUBCOMMAND_FLAGS, commandAcceptsFlag } from "../../cli-args.ts";
@@ -46,10 +50,12 @@ export type SkillLintRule =
   | "skill-description-too-large"
   | "skill-budget-invalid"
   | "skill-budget-stale"
+  | "companion-missing"
+  | "ask-before-missing"
   | "unreadable";
 
 export interface SkillLintIssue {
-  /** Skill slug, or the pack-relative path for `_*.md` / conventions docs. */
+  /** Skill slug, `<skill>/<file>` for a companion doc, or the pack-relative path for `_*.md` / conventions docs. */
   slug: string;
   rule: SkillLintRule;
   detail: string;
@@ -520,6 +526,109 @@ interface SkillTriggerLines {
   line: number;
 }
 
+/**
+ * Tools whose call costs money: think and extract_facts are paid model calls,
+ * submit_agent runs a paid research agent, chronicle_backfill enqueues one
+ * paid extraction per page, and jobs_submit can queue any handler kind,
+ * paid ones included. Kept small on purpose: find_contradictions and
+ * advisor read without a model, and query's paid expansion is the
+ * budget-guarded default of every search, not a step worth a question.
+ * No MCP tool sends data outside the brain; a skill that does so through
+ * the client's own tools says so with `sends: true` in its frontmatter.
+ */
+export const SPEND_OR_SEND_TOOLS: ReadonlySet<string> = new Set([
+  "think",
+  "extract_facts",
+  "submit_agent",
+  "jobs_submit",
+  "chronicle_backfill",
+]);
+
+export const ASK_BEFORE_DOC = "conventions/ask-before-acting.md";
+
+/** A pointer to the shared rule, or the rule said in place. */
+const ASK_BEFORE_RE = /conventions\/ask-before-acting|\bask\b[^.\n]{0,40}\bbefore\b/i;
+/** "do not ask before sending" says the opposite of the rule, so it does not count. */
+const ASK_BEFORE_NEGATED_RE = /\b(?:do not|don't|never|no need to|without)\s+(?:\w+\s+){0,2}ask/i;
+
+/** True when some line points at the shared rule, or states it without negating it. */
+function statesAskBefore(text: string): boolean {
+  return text.split("\n").some((line) => ASK_BEFORE_RE.test(line) && (line.includes("conventions/ask-before-acting") || !ASK_BEFORE_NEGATED_RE.test(line)));
+}
+
+function declaresSends(fm: NonNullable<ReturnType<typeof parseSkillFrontmatter>>): boolean {
+  const scalar = fm.scalars["sends"];
+  if (scalar !== undefined) return scalar !== "" && scalar !== "false";
+  return (fm.lists["sends"] ?? []).length > 0;
+}
+
+/**
+ * A skill whose steps spend or send must tell the agent to ask first: by
+ * pointing at the shared rule or by saying it.
+ */
+function checkAskBefore(
+  slug: string,
+  fm: NonNullable<ReturnType<typeof parseSkillFrontmatter>>,
+  text: string,
+  issues: SkillLintIssue[],
+): void {
+  const spends = fm.tools.filter((t) => SPEND_OR_SEND_TOOLS.has(t));
+  const sends = declaresSends(fm);
+  if ((spends.length === 0 && !sends) || statesAskBefore(text)) return;
+  const why = [...spends, ...(sends ? ["sends: true"] : [])].join(", ");
+  issues.push({
+    slug,
+    rule: "ask-before-missing",
+    detail: `${why}: point to ${ASK_BEFORE_DOC} or say when to ask the user first`,
+    line: spends.length > 0 ? fm.keyLines["tools"] ?? 1 : fm.keyLines["sends"] ?? 1,
+  });
+}
+
+/**
+ * Relative `.md` links that point inside the skill folder at a file that is
+ * not there: an agent told to read it finds nothing. `rel` is the linking
+ * file's path inside the folder; fenced lines and code spans are code, not
+ * links.
+ */
+function checkCompanionLinks(
+  skillDir: string,
+  slug: string,
+  rel: string,
+  text: string,
+  issues: SkillLintIssue[],
+): void {
+  const lines = text.split("\n");
+  let fence: string | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    const t = (lines[i] ?? "").trimStart();
+    const marker = t.startsWith("```") ? "```" : t.startsWith("~~~") ? "~~~" : null;
+    if (marker !== null) {
+      if (fence === null) fence = marker;
+      else if (marker === fence) fence = null;
+      continue;
+    }
+    if (fence !== null) continue;
+    // A link inside an inline code span is an example, not a link.
+    const prose = (lines[i] ?? "").replace(/`[^`]*`/g, "");
+    for (const m of prose.matchAll(/\]\(([^)\s]+)\)/g)) {
+      const link = m[1]!.split("#")[0]!;
+      if (!link.endsWith(".md") || /^[a-z][a-z0-9+.-]*:/i.test(link) || link.startsWith("/") || /[<{$]/.test(link)) continue;
+      const target = posix.normalize(posix.join(posix.dirname(rel), link));
+      if (target.startsWith("../") || target === "..") continue; // outside the folder: not a companion
+      if (existsSync(join(skillDir, target))) continue;
+      issues.push({ slug, rule: "companion-missing", detail: `${m[1]} (no ${target} in the skill folder)`, line: i + 1 });
+    }
+  }
+}
+
+/** Every `*.md` in a skill folder but its SKILL.md, as folder-relative paths, sorted. */
+function companionDocs(skillDir: string): string[] {
+  return (readdirSync(skillDir, { recursive: true }) as string[])
+    .map((p) => p.split("\\").join("/"))
+    .filter((p) => p.endsWith(".md") && p !== "SKILL.md" && !p.split("/").some((part) => part.startsWith(".")))
+    .sort();
+}
+
 /** Lint one routable skill; returns its triggers for the cross-skill check. */
 function lintSkillFile(
   slug: string,
@@ -567,6 +676,7 @@ function lintSkillFile(
   // Descriptions and triggers are served too, so the frontmatter is scanned
   // for command references along with the body.
   checkBody(slug, text, surfaces, issues);
+  checkAskBefore(slug, fm, text, issues);
   return { slug, triggers: fm.triggers, line: fm.keyLines["triggers"] ?? 1 };
 }
 
@@ -731,6 +841,28 @@ function declaredParams(): Map<string, ReadonlySet<string>> {
   return new Map(OPERATIONS.map((o) => [o.name, new Set(Object.keys(o.params))]));
 }
 
+function packSurfaces(opts: SkillLintOptions): PackSurfaces {
+  return {
+    opNames: opts.opNames ?? new Set(OPERATIONS.map((o) => o.name)),
+    operatorOnly: opts.operatorOnlyTools ?? OPERATOR_ONLY_TOOLS,
+    opParams: opts.opParams ?? declaredParams(),
+    table: opts.cliCommands ?? CLI_COMMANDS,
+  };
+}
+
+/**
+ * The checks one routable skill gets on its own: frontmatter contract, tools,
+ * commands, flags, tool-call arguments, description size and the ask-before
+ * rule. Pack-level checks (size budgets, trigger overlap, companion links)
+ * need the pack and are left to `lintSkillpack`.
+ */
+export function lintSkillText(slug: string, text: string, opts: SkillLintOptions = {}): SkillLintIssue[] {
+  const issues: SkillLintIssue[] = [];
+  lintSkillFile(slug, text, packSurfaces(opts), issues);
+  checkDescriptionSize(slug, text, issues);
+  return issues;
+}
+
 /**
  * Lint a skill pack directory. Routable skills (`<slug>.md` or
  * `<slug>/SKILL.md`, the layouts listBrainSkillpacks serves) get the full
@@ -738,12 +870,7 @@ function declaredParams(): Map<string, ReadonlySet<string>> {
  * through get_skill as well, so they get the command and tool-call checks.
  */
 export function lintSkillpack(skillsDir: string, opts: SkillLintOptions = {}): SkillLintResult {
-  const surfaces: PackSurfaces = {
-    opNames: opts.opNames ?? new Set(OPERATIONS.map((o) => o.name)),
-    operatorOnly: opts.operatorOnlyTools ?? OPERATOR_ONLY_TOOLS,
-    opParams: opts.opParams ?? declaredParams(),
-    table: opts.cliCommands ?? CLI_COMMANDS,
-  };
+  const surfaces = packSurfaces(opts);
   if (!existsSync(skillsDir)) {
     throw new Error(`skillpack lint: skills directory not found at ${skillsDir}`);
   }
@@ -790,6 +917,17 @@ export function lintSkillpack(skillsDir: string, opts: SkillLintOptions = {}): S
     if (triggers !== null) triggerLines.push(triggers);
     checkSize(slug, bytes, budgets, issues);
     checkDescriptionSize(slug, text, issues);
+    if (file === full) continue; // flat layout: no folder, no companions
+    checkCompanionLinks(full, slug, "SKILL.md", text, issues);
+    // Companions are read on demand, not routed and not loaded whole, so
+    // they get the body checks but no frontmatter contract or size budget.
+    for (const rel of companionDocs(full)) {
+      const docSlug = `${slug}/${rel}`;
+      const doc = readText(join(full, rel), docSlug, issues, skillsDir);
+      if (doc === null) continue;
+      checkBody(docSlug, doc, surfaces, issues);
+      checkCompanionLinks(full, docSlug, rel, doc, issues);
+    }
   }
   checkTriggerOverlap(triggerLines, issues);
   checkStaleBudgets(budgets, sizes, issues);

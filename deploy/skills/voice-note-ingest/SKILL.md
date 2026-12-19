@@ -179,6 +179,10 @@ Include timestamps when available:
 This skill handles ONE voice note at a time. Each is its own ingest cycle.
 No batching.
 
+Ask the user before any step that spends money, sends data outside the brain or schedules recurring work, and stop a step when a model refuses: see `conventions/ask-before-acting.md`.
+
+Edge cases, failure handling and verification: `get_skill voice-note-ingest/hardening` ([hardening.md](hardening.md)).
+
 ## Anti-Patterns
 
 - ❌ **Paraphrasing the transcript.** The exact words are the signal.

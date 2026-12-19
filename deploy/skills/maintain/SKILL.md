@@ -280,14 +280,10 @@ queries across difficulty tiers:
 - **Tier 4 (cross-domain):** relational/connection queries -- only semantic handles
 
 Compare `memrain search` results across modes (keyword vs hybrid), and run
-`memrain eval` for the scored retrieval-quality battery. Quality matters more
-than speed (2.5s right > 200ms wrong).
+`memrain eval` for the scored retrieval-quality battery.
 
-When to run benchmarks:
-- After major brain imports or re-imports
-- After server version upgrades
-- After embedding regeneration
-- Monthly to track quality drift
+Run them after big imports, server upgrades or embedding regeneration, and
+monthly to track drift.
 
 ## Heartbeat Integration
 
@@ -332,17 +328,17 @@ After maintenance runs, save a report as a brain page (`page_put` under
 - Benchmark results (if run)
 - Outstanding issues requiring user attention
 
-This creates an audit trail for brain health over time.
-
 ## Quality Rules
 
 - Never delete pages without confirmation
 - Log all changes via timeline entries
 - Run `run_doctor` before and after to show improvement
 
+Ask the user before any step that spends money, sends data outside the brain or schedules recurring work, and stop a step when a model refuses: see `conventions/ask-before-acting.md`.
+
 ## Anti-Patterns
 
-- Fixing pages without reading them first -- you must understand context before editing
+- Fixing pages without reading them first
 - Silently skipping dimensions -- every dimension must be checked and reported, even if clean
 - Deleting orphan pages without checking if they should be linked instead
 - Running embedding refresh during peak usage hours

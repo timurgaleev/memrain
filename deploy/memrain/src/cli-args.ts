@@ -33,6 +33,7 @@ import { nearest } from "./core/did-you-mean.ts";
  * `--limit` is a missing value, which `validateFlags` refuses.
  */
 export const VALUELESS_FLAGS: ReadonlySet<string> = new Set([
+  "--enforce", "--entries",
   "--all",
   "--allow-dropped-columns",
   "--allow-mass-delete",
@@ -139,7 +140,7 @@ export const VALUE_FLAGS: ReadonlySet<string> = new Set([
   "--expected-doc", "--expected-revision", "--expected-top1", "--expected-version", "--family",
   "--federated-read", "--file", "--format", "--group", "--id-field",
   "--filter", "--from", "--grant", "--grant-types", "--host", "--id", "--indexed-policy",
-  "--input", "--judge-model", "--k", "--keep-days", "--kind", "--kinds", "--label", "--limit", "--max-drop",
+  "--input", "--issuer", "--judge-model", "--merchant", "--note", "--skill-version", "--k", "--keep-days", "--kind", "--kinds", "--label", "--limit", "--max-drop",
   "--new-file", "--old-file",
   "--max-cost-usd", "--max-jobs", "--max-latency-x", "--max-pages", "--max-retries", "--max-usd",
   "--member", "--min-confidence", "--min-recall", "--min-trust", "--model", "--modes", "--name", "--notes",
@@ -193,6 +194,11 @@ const UNIVERSAL_FLAGS: ReadonlySet<string> = new Set(["--help"]);
  */
 export const COMMAND_FLAGS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["aliases", new Set(["--source", "--limit", "--json"])],
+  ["connect", new Set(["--issuer", "--token-file", "--json"])],
+  ["policy", new Set(["--merchant", "--to", "--cap", "--usd", "--budget", "--note", "--enforce", "--json"])],
+  ["ledger", new Set(["--since", "--limit", "--entries", "--json"])],
+  ["value", new Set(["--json"])],
+  ["skills", new Set(["--skill-version", "--json"])],
   ["models", new Set(["--probe", "--json", "--max-cost-usd"])],
   ["engine", new Set(["--probe", "--json"])],
   ["backup", new Set(["--rds-instance", "--efs-id", "--copy-report"])],
@@ -348,7 +354,7 @@ export const COMMAND_FLAGS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
       "--access-ttl", "--bound-slug-prefixes", "--client", "--client-file", "--dry-run",
       "--expect-operator", "--expect-source", "--expect-version",
       "--expected-revision", "--federated-read", "--grant", "--grant-types", "--json",
-      "--label", "--limit", "--member", "--min-trust", "--profile", "--purge", "--reads", "--redirect-uris", "--refresh-ttl", "--replaces", "--scopes", "--source",
+      "--label", "--limit", "--member", "--min-trust", "--profile", "--purge", "--reads", "--redirect-uris", "--refresh-ttl", "--replaces", "--scopes", "--since", "--source",
       "--takes-holders", "--tenant-mode", "--token",
       "--token-endpoint-auth-method", "--token-file", "--ttl",
     ]),

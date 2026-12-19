@@ -230,6 +230,16 @@ const FORBIDDEN_MCP_TOOLS_FROM_PUBLIC: ReadonlySet<string> = new Set([
   "loops_list",
   "loops_update",
   "learned",
+  // Job proposals and the first-session record are the owner's.
+  "propose_jobs",
+  "first_session",
+  // The owner's agent policy and the action ledger: the unscoped public bearer would read every member's.
+  "policy_check",
+  "policy_reserve",
+  "log_action",
+  "ledger",
+  // Agent-written skills are the owner's and members' own instructions.
+  "skills_manage",
   // Cited claim lines are page text the public ingress would otherwise read redacted.
   "check_claims",
   // Standing rules are the owner's preferences and fix facts; the unscoped

@@ -114,6 +114,13 @@
     "migrations-down/233_learned_items.down.sql": "a7432623c5e3331275a16c0ae5c778d5011ba245982d62754d5af17791be7a72",
     "migrations-down/234_contacts_source.down.sql": "9d399e48758e987d2e0d921d5b873cfc65d6363813369a2ee5980cd2bdb2aa2d",
     "migrations-down/235_loop_extract_scans.down.sql": "2153ee32190e0e872ccec3a3d4cd4e827a9d5fbb654c1c4f14c0e99c4a2d6bc9",
+    "migrations-down/236_entity_merges.down.sql": "e4845c9f74a082a837acd8286ade8792ee6d6e289dbe69ba213658a138e03157",
+    "migrations-down/237_synthesis_review_queues.down.sql": "85be5b7714360b95c86d6d98932969fcac29ad1de10495b3fd2ddd467343cbd8",
+    "migrations-down/238_page_version_prunes.down.sql": "b5723804a56a669f5d4da37f12b2e44cd868b9bb74b75561a5fd660dc07e765c",
+    "migrations-down/239_agent_onboarding.down.sql": "970b969ec020c9d6f506f615ccb8d8baebb0a35ec512b14270947021c21ecff2",
+    "migrations-down/240_agent_policy_ledger.down.sql": "0b454399885e4de0a042a977b2ef54467724bd0804c11cecdc01b9943fd90605",
+    "migrations-down/241_brain_skills.down.sql": "b401918addb34c8cfbb9bdc4a7792931fd352ad33fba288b753cf4213c5d4f20",
+    "migrations-down/242_worker_tokens_receipts.down.sql": "6b944435ccd941170e3b23656d77ebaaa2c3d0d89d5d95f07c7b568c5653efb7",
     "migrations/001_initial.sql": "610bb290437c2d8b97087bdebe4b64671366fa156f4cdc1ec5f990ec6b0adda0",
     "migrations/002_entities.sql": "edf63a3cdaae551203ae0dd80112be404eb629e0c67a12c2f48f5c1a082aaab5",
     "migrations/003_cycle_snapshots.sql": "6705ff58a7a2bcc28f39ff20608cb2bad5a92ef20e69d205f395da4b34c67e98",
@@ -345,6 +352,13 @@
     "migrations/232_standing_rules.sql": "9b3508bf72fc23ca1fed602aeeff6e3d65fa14b0cccdfb894cd536d34c2ec400",
     "migrations/233_learned_items.sql": "a8b7409ba3e05522060966dfd7e6ea07bf7b058c2cee778b07400ad76c99be75",
     "migrations/234_contacts_source.sql": "52bf38ce61b9234f081aa3833772b2ea5fc2938101c8d63748dea03d7a37feeb",
-    "migrations/235_loop_extract_scans.sql": "ca2dce8f0b08b40daaf8b9cf3dc7a20e5e6996c0217f6db1c5f0d171aa5a9675"
+    "migrations/235_loop_extract_scans.sql": "ca2dce8f0b08b40daaf8b9cf3dc7a20e5e6996c0217f6db1c5f0d171aa5a9675",
+    "migrations/236_entity_merges.sql": "737161b88c0120651313e89ccc02276afd3fd8514f979767e29c7a3bf167f25d",
+    "migrations/237_synthesis_review_queues.sql": "8a87826a8f82c76149bc014086f8686534109a4873889149941de359063a6482",
+    "migrations/238_page_version_prunes.sql": "f276fb2bd8bcfa8aab3f4520c0f15a32b9a613c568d04e96eabc6be3c6303d95",
+    "migrations/239_agent_onboarding.sql": "8ce300b498a3f89a597d72d87dbc0199b99cdb9ef04066df34544c080f261f0e",
+    "migrations/240_agent_policy_ledger.sql": "db602b3b30049f11819755961aa368919727c737b662276925abcd4ce1ba5f0b",
+    "migrations/241_brain_skills.sql": "549a74b7827ee643c1355151d94f6d63b0c26570b7ffa75d281573312b7b81ae",
+    "migrations/242_worker_tokens_receipts.sql": "85fda8238a9a76753b91019b4538d33e14e4fd8621e62fcfa94ca122d9cbbda6"
   }
 }

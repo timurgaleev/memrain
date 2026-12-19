@@ -317,6 +317,8 @@ After enrichment sweeps, save a report as a brain page
 
 This creates an audit trail for brain enrichment over time.
 
+Ask the user before any step that spends money, sends data outside the brain or schedules recurring work, and stop a step when a model refuses: see `conventions/ask-before-acting.md`.
+
 ## Anti-Patterns
 
 - Creating stub pages with no content

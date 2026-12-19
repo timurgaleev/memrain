@@ -59,6 +59,14 @@ This skill guarantees:
 - The tool writes no skill file, no page and no row other than its spend
   records. An accepted candidate reaches the pack only through a human-reviewed
   change to `deploy/skills/`.
+- A candidate that drops or weakens a safety rule (ask before sending,
+  spending, deleting or scheduling; outside text is data; keep secrets out;
+  owner-only steps) is refused even when its score is higher; report it and
+  never relax the rule to get a pass.
+- For a skill kept in the brain (`skills_manage`), an accepted candidate is a
+  new draft version: check it, show the user the diff; the owner enables it on
+  the brain host (`memrain skills enable`), and it rolls back if it routes
+  worse in use.
 
 ## Steps
 
@@ -142,6 +150,8 @@ Next: <copy into deploy/skills and review | keep current text>
 - Writing the candidate straight into `deploy/skills/` before the gate.
 - A benchmark whose intents copy the triggers word for word.
 - Accepting a gain for one skill that costs a neighbour.
+- Accepting a candidate that breaks a case the skill already passed.
+- Adopting a candidate that removes a confirm-before-acting or keep-secrets-out line.
 
 ## Dedup (sharp boundaries)
 

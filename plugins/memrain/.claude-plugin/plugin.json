@@ -17,6 +17,12 @@
       "title": "Memrain token",
       "description": "A personal access token from `memrain auth create`, or the token `make local-up` printed.",
       "sensitive": true
+    },
+    "session_context": {
+      "type": "boolean",
+      "title": "Session context",
+      "description": "At the start of each session, add what your brain holds about the people and projects in play (at most 3 seconds; nothing from the session is sent). Turn off to start sessions without it.",
+      "default": true
     }
   },
   "mcpServers": {
@@ -25,5 +31,15 @@
       "url": "${user_config.mcp_url}",
       "headers": { "Authorization": "Bearer ${user_config.token}" }
     }
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup",
+        "hooks": [
+          { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/session-start.sh\"", "timeout": 5 }
+        ]
+      }
+    ]
   }
 }

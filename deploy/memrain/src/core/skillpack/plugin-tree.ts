@@ -90,7 +90,8 @@ const DECISION_LANES = ["plugin", "operator_only", "excluded"] as const;
  * What keeps a plugin skill usable on a client install, for each skill in
  * the plugin lane: it names no operator-only tool, every skill it hands off
  * to (a `skills/<slug>` path or a `get_skill <slug>` call) ships in the
- * plugin too, every shared rule it defers to (`_<name>`,
+ * plugin too, every companion doc it reads (`get_skill <skill>/<name>`)
+ * ships, every shared rule it defers to (`_<name>`,
  * `conventions/<name>`, which the brain serves to any client) exists, and
  * every relative link lands on a file the plugin ships.
  */
@@ -116,6 +117,15 @@ export function pluginClosureErrors(
     return /^_[a-z0-9][\w-]*$/i.test(target) && existsSync(join(skillsDir, `${target}.md`));
   };
   const checkTarget = (slug: string, target: string): void => {
+    const companion = /^([a-z0-9][\w-]*)\/([a-z0-9][\w.-]*)$/i.exec(target);
+    if (companion !== null && companion[1] !== "conventions") {
+      // `get_skill <skill>/<name>`: a companion doc, served from the skill's folder.
+      const name = companion[2]!.toLowerCase().endsWith(".md") ? companion[2]! : `${companion[2]}.md`;
+      if (!shippedFiles.has(`${companion[1]}/${name}`)) {
+        errors.add(`plugin: ${slug} reads ${target}, which the plugin does not ship`);
+      }
+      return;
+    }
     if (target.startsWith("_") || target.startsWith("conventions/")) {
       if (!sharedRuleExists(target)) errors.add(`plugin: ${slug} defers to ${target}, which is not a shared rule in the pack`);
     } else if (!skills.has(target)) {

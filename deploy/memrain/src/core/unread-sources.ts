@@ -86,6 +86,8 @@ async function readershipSchema(engine: Pick<Engine, "query">): Promise<Readersh
       members: has.has("access_tokens.member_id"),
       surface: has.has("access_tokens.tool_surface"),
       floor: has.has("access_tokens.min_trust"),
+      // Expiry is the verifier's own check; the readership counts every live row as it did.
+      expiry: false,
       access: false,
     },
     permissions: has.has("access_tokens.permissions"),

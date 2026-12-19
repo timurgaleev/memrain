@@ -164,7 +164,6 @@ describe("checkSkillTree", () => {
     expect(r.warnings.map((i) => `${i.rule} ${i.slug}`)).toEqual([
       "mece-gap brain-ops",
       "mece-gap install",
-      "mece-gap signal-detector",
     ]);
   });
 });

@@ -311,6 +311,15 @@ import { findTypedConflicts } from "../core/typed-conflicts.ts";
 import { markGeneratedChunks } from "../core/search/generated-provenance.ts";
 import { OPERATOR_ACCESS, readBrainAccess, resolveCallerAccess, type CallerAccess } from "../core/caller-access.ts";
 import { decideRule, parseCorrectInput, rulesSectionFor, runCorrect, type CorrectCaller, type FactSteps } from "../core/rules/standing-rules.ts";
+import { recordReceipt, slugsInResult } from "../core/worker-receipts.ts";
+import { LOOKUP_TOOLS } from "./surface.ts";
+import { manageSkill, servedBrainSkills, SKILL_ACTIONS, type SkillAction, type SkillCaller } from "../core/skills-store/store.ts";
+import { parseSkillFrontmatter } from "../core/skillpack/frontmatter.ts";
+import { AGENT_VERBS, checkPolicy, isAgentVerb, isRecipientClass, parseAmount, readRules, type AgentVerb } from "../core/actions/policy.ts";
+import { ledgerEntries, ledgerTotals, logAction, parseSinceDays as parseLedgerSince, policyReserve, type LedgerCaller } from "../core/actions/ledger.ts";
+import { decideProposal, isProposeSignal, parseDays as parseProposeDays, proposeJobs } from "../core/onboard/propose.ts";
+import { firstSessionSection, firstSessionStatus, reserveFirstSession, stopFirstSession } from "../core/onboard/first-session.ts";
+import { renderSessionText } from "../core/onboard/session-start.ts";
 import { decideLearned, deriveLearned, LEARNED_DEFAULT_LIMIT, LEARNED_KINDS, parseSince, readLearned, type LearnedKind, type LearnedSteps } from "../core/learning/learned.ts";
 import { entityPageOf, recordRejection, scanEntityPages } from "../core/entity-duplicates.ts";
 import { applyProfileFacet, readProfile } from "../core/profile/profile.ts";
@@ -318,7 +327,7 @@ import { checkClaims } from "../core/claims/allowed.ts";
 import { assertRequesterScope, READING_WRITES, requesterScopeState } from "../core/requester-scope.ts";
 import { assertCallerMemberEnabled, runAsMember } from "../core/member-write-guard.ts";
 import { closedPageSlugs, fenceOwnerOnlyHits, narrowOwnerOnlyScope, ownerOnlyLineageSql } from "../core/owner-only.ts";
-import { andFolderRow, folderRestricted, resolveFolderAccess } from "../core/folder-access.ts";
+import { andFolderRow, andFolderSlug, folderRestricted, resolveFolderAccess } from "../core/folder-access.ts";
 import {
   isolationFor,
   lineageClosedPageSlugs,
@@ -538,6 +547,25 @@ export async function dispatchTool(
     }),
   ));
   observeRetrievalUse(storage, req.name, req.arguments ?? {}, dispatched, writerPrincipal(opts));
+  // A scoped worker token leaves a receipt per lookup: the tool and the page slugs it got, never the query.
+  if (auth?.toolSurface === "lookup" && LOOKUP_TOOLS.has(req.name)) {
+    let parsed: unknown = null;
+    try { parsed = JSON.parse(dispatched.content[0]?.text ?? "null"); } catch { parsed = null; }
+    try {
+      await recordReceipt(storage.engine(), {
+        principal: writerPrincipal(opts),
+        tokenName: auth.clientId ?? null,
+        tool: req.name,
+        sourceIds: effectiveReadSourceIdsForIngress(auth, { failClosed: tenantFailClosedEnabled() }),
+        slugs: dispatched.isError ? [] : slugsInResult(parsed),
+        ok: dispatched.isError !== true,
+      });
+    } catch (e) {
+      // No receipt, no result: what a worker saw must always be on file.
+      console.warn(`[memrain] retrieval receipt not written: ${e instanceof Error ? e.message : String(e)}`);
+      return errResult(JSON.stringify(new OperationError("storage_error", `${req.name}: the lookup receipt could not be written, so the result is withheld`, "Retry; if it repeats, ask the brain owner to check the server.").toEnvelope(false)));
+    }
+  }
   const enriched = withPageAdminUrl(req, dispatched, opts);
   // The operator reads stored text as it is; everyone else gets retrieval
   // results scanned for credentials that predate (or slipped past) the write scan.
@@ -1111,6 +1139,29 @@ async function dispatchToolInner(
           throw new OperationError("permission_denied", "learned: folder rules are on, so the learned note is read from the brain host CLI only", "Run it from the brain host (memrain CLI over the internal token).");
         }
         return await callLearned(storage, args, readSources, writerPrincipal(opts));
+      case "policy_check":
+      case "policy_reserve":
+      case "log_action":
+      case "ledger":
+        return await callAgentActions(storage, req.name, args, {
+          principal: writerPrincipal(opts),
+          member: opts.authInfo?.memberId ?? null,
+          owner: isOperator || access.owner,
+          readSources,
+          writeSource: writeSource ?? "",
+        });
+      case "propose_jobs":
+      case "first_session":
+        if (!(isOperator || access.owner)) {
+          throw new OperationError("permission_denied", `${req.name}: job proposals and the first-session suggestion are for the brain owner only`, "Ask the brain owner; their own agent reads them.");
+        }
+        // Counts and slugs over open loops, read without folder terms: under folder rules only the brain host CLI asks.
+        if (req.name === "propose_jobs" && folderRestricted()) {
+          throw new OperationError("permission_denied", "propose_jobs: folder rules are on, so job proposals are read from the brain host only", "Turn folder rules off, or skip the proposals.");
+        }
+        return req.name === "propose_jobs"
+          ? await callProposeJobs(storage, args, readSources, writerPrincipal(opts))
+          : await callFirstSession(storage, args, writerPrincipal(opts));
       case "correct":
         return await callCorrect(storage, args, opts, {
           principal: writerPrincipal(opts),
@@ -1213,9 +1264,16 @@ async function dispatchToolInner(
       case "run_doctor":
         return await callRunDoctor(storage);
       case "list_skills":
-        return callListSkills(args, callerCanCall(opts));
+        return await callListSkills(storage, args, callerCanCall(opts), brainSkillReader(opts, await skillOwner(storage, opts, isOperator || access.owner)));
       case "get_skill":
-        return callGetSkill(args, callerCanCall(opts), packContext(opts));
+        return await callGetSkill(storage, args, callerCanCall(opts), packContext(opts), brainSkillReader(opts, await skillOwner(storage, opts, isOperator || access.owner)));
+      case "skills_manage":
+        return await callSkillsManage(storage, args, {
+          principal: writerPrincipal(opts),
+          member: opts.authInfo?.memberId ?? null,
+          owner: await skillOwner(storage, opts, isOperator || access.owner),
+          knownNames: () => knownEntityNames(storage, readSources),
+        });
       case "request_tools":
         return jsonResult({ ok: true, ...requestTools(args, packContext(opts)) });
       case "get_recent_transcripts":
@@ -4312,6 +4370,107 @@ async function callCorrect(
   return jsonResult(await runCorrect(storage.engine(), caller, parseCorrectInput(args), steps));
 }
 
+/** The agent action policy and ledger (core/actions/): check, hold, record, read. */
+async function callAgentActions(storage: Storage, tool: string, args: Record<string, unknown>, caller: LedgerCaller): Promise<ToolCallResult> {
+  const engine = storage.engine();
+  const str = (k: string) => (typeof args[k] === "string" && (args[k] as string).trim() ? (args[k] as string).trim() : undefined);
+  const verbOf = (required: boolean): AgentVerb | undefined => {
+    const v = args["verb"];
+    if (v === undefined && !required) return undefined;
+    if (!isAgentVerb(v)) throw new OperationError("invalid_params", `${tool}: \`verb\` must be one of ${AGENT_VERBS.join(", ")}`, "Pass the outside action you mean.");
+    return v;
+  };
+  const to = args["to"];
+  if (to !== undefined && !isRecipientClass(to)) throw new OperationError("invalid_params", `${tool}: \`to\` takes self, household, known or new`, "Pass one of them, or omit it.");
+  if ((tool === "policy_reserve" || tool === "log_action") && caller.writeSource === "") {
+    throw new OperationError("insufficient_scope", `${tool}: this credential has no write source, so it cannot record actions`, "Use a credential with write scope.");
+  }
+  if (tool === "policy_check") {
+    const verb = verbOf(false);
+    if (verb === undefined) return jsonResult({ ok: true, rules: await readRules(engine, caller.member) });
+    const amount = parseAmount(tool, args["amount"], args["currency"]);
+    return jsonResult({ ok: true, ...await checkPolicy(engine, caller.member, { verb, ...(amount ? { amount } : {}), ...(str("merchant") ? { merchant: str("merchant")!.slice(0, 200) } : {}), ...(to ? { to } : {}) }) });
+  }
+  if (tool === "policy_reserve") {
+    const verb = verbOf(true)!;
+    const amount = parseAmount(tool, args["amount"], args["currency"]);
+    if (!amount) throw new OperationError("invalid_params", "policy_reserve: `amount` and `currency` are required", "Pass e.g. amount 40, currency USD.");
+    const summary = str("summary");
+    if (!summary) throw new OperationError("invalid_params", "policy_reserve: `summary` is required", "Say what you are about to do, at most 200 characters.");
+    const rid = str("request_id");
+    return jsonResult({ ok: true, ...await policyReserve(engine, caller, { verb, amount, summary: summary.slice(0, 200), ...(str("merchant") ? { merchant: str("merchant")!.slice(0, 200) } : {}), ...(to ? { to } : {}), ...(str("harness") ? { harness: str("harness")!.slice(0, 100) } : {}), ...(rid ? { request_id: rid.slice(0, 100) } : {}) }) });
+  }
+  if (tool === "log_action") {
+    const verb = verbOf(true)!;
+    const num = (k: string) => (typeof args[k] === "number" ? args[k] as number : undefined);
+    if (args["status"] !== undefined && !["proposed", "done", "failed", "cancelled"].includes(args["status"] as string)) {
+      throw new OperationError("invalid_params", "log_action: `status` takes proposed, done, failed or cancelled", "Pass one of them, or omit it for done.");
+    }
+    if (args["saved_period"] !== undefined && !["once", "monthly", "yearly"].includes(args["saved_period"] as string)) {
+      throw new OperationError("invalid_params", "log_action: `saved_period` takes once, monthly or yearly", "Pass one of them with saved.");
+    }
+    const rid = str("request_id");
+    if (rid !== undefined && (rid.length < 8 || rid.length > 100)) throw new OperationError("invalid_params", "log_action: `request_id` must be 8 to 100 characters", "Pass a UUID.");
+    return jsonResult(await logAction(engine, caller, {
+      verb,
+      ...(str("summary") ? { summary: str("summary")! } : {}),
+      ...(args["status"] !== undefined ? { status: args["status"] as never } : {}),
+      ...(str("counterparty") ? { counterparty: str("counterparty")! } : {}),
+      ...(str("harness") ? { harness: str("harness")! } : {}),
+      ...(str("currency") ? { currency: str("currency")! } : {}),
+      ...(num("spent") !== undefined ? { spent: num("spent")! } : {}),
+      ...(num("saved") !== undefined ? { saved: num("saved")! } : {}),
+      ...(args["saved_period"] !== undefined ? { saved_period: args["saved_period"] as never } : {}),
+      ...(typeof args["estimated"] === "boolean" ? { estimated: args["estimated"] } : {}),
+      ...(num("minutes_saved") !== undefined ? { minutes_saved: num("minutes_saved")! } : {}),
+      ...(Array.isArray(args["evidence"]) ? { evidence: (args["evidence"] as unknown[]).filter((e): e is string => typeof e === "string") } : {}),
+      ...(str("action_id") ? { action_id: str("action_id")! } : {}),
+      ...(rid ? { request_id: rid } : {}),
+    }));
+  }
+  // ledger
+  const since = parseLedgerSince(args["since"], "ledger");
+  const one = str("action_id") ?? str("request_id");
+  if (one !== undefined || args["entries"] === true) {
+    const rows = await ledgerEntries(engine, caller, {
+      since: one !== undefined ? new Date(0) : since,
+      ...(str("verb") ? { verb: str("verb")! } : {}),
+      ...(str("status") ? { status: str("status")! } : {}),
+      limit: Number.isInteger(args["limit"]) && (args["limit"] as number) >= 1 && (args["limit"] as number) <= 200 ? args["limit"] as number : 50,
+      ...(str("action_id") ? { actionId: str("action_id")! } : {}),
+      ...(str("request_id") ? { requestId: str("request_id")! } : {}),
+    });
+    if (one !== undefined && rows.length === 0) throw new OperationError("not_found", "ledger: no action with that id that you can read", "Check the id; a lost log_action that never landed has none.");
+    return jsonResult({ ok: true, entries: rows });
+  }
+  return jsonResult({ ok: true, ...await ledgerTotals(engine, caller, since) });
+}
+
+/** `propose_jobs` (core/onboard/propose.ts): list, accept or decline. */
+async function callProposeJobs(storage: Storage, args: Record<string, unknown>, readSources: string[] | undefined, principal: string): Promise<ToolCallResult> {
+  const engine = storage.engine();
+  const action = (args["action"] ?? "list") as string;
+  const days = parseProposeDays(args["days"]);
+  if (action === "list") {
+    if (args["signal"] !== undefined || args["offer"] !== undefined) {
+      throw new OperationError("invalid_params", "propose_jobs: `signal` and `offer` go with action accept or decline", "Drop them, or pass action accept or decline.");
+    }
+    return jsonResult({ ok: true, ...await proposeJobs(engine, { days, sourceIds: readSources }) });
+  }
+  if (!isProposeSignal(args["signal"])) {
+    throw new OperationError("invalid_params", "propose_jobs: accept and decline need the job's `signal` from the list", "Pass the signal propose_jobs returned.");
+  }
+  const offer = typeof args["offer"] === "string" ? args["offer"] : undefined;
+  return jsonResult({ ok: true, ...await decideProposal(engine, { signal: args["signal"], decision: action === "accept" ? "accepted" : "declined", ...(offer ? { offer } : {}), days, by: principal, sourceIds: readSources }) });
+}
+
+/** `first_session` (core/onboard/first-session.ts): status or off; the owner only. */
+async function callFirstSession(storage: Storage, args: Record<string, unknown>, principal: string): Promise<ToolCallResult> {
+  const engine = storage.engine();
+  if ((args["action"] ?? "status") === "off") return jsonResult({ ok: true, ...await stopFirstSession(engine, principal) });
+  return jsonResult({ ok: true, ...await firstSessionStatus(engine, true) });
+}
+
 /**
  * `learned` (core/learning/learned.ts): list, keep or undo. Undo runs each
  * owning path with the owner's authority in the item's own source.
@@ -4849,7 +5008,9 @@ async function callContextPack(
   if (args["slugs"] !== undefined && !Array.isArray(args["slugs"])) {
     return errResult("context_pack: `slugs` must be an array of strings");
   }
+  const sessionStart = args["session_start"] === true;
   const opts: ContextPackOpts = { remote };
+  if (sessionStart) opts.tokenBudget = 1200;
   if (Array.isArray(args["slugs"])) opts.slugs = args["slugs"];
   if (typeof args["window"] === "string") opts.window = args["window"];
   if (typeof args["max_entities"] === "number") opts.maxEntities = args["max_entities"];
@@ -4871,10 +5032,10 @@ async function callContextPack(
     opts.redact = true;
   }
   const pack = await buildContextPack(storage, opts);
-  const rules = args["include_rules"] === true && rulesReader !== null
+  const rules = (args["include_rules"] === true || sessionStart) && rulesReader !== null
     ? await rulesSectionFor(storage.engine(), { ...rulesReader, readSources })
     : null;
-  const profile = args["profile"] === true && rulesReader !== null
+  const profile = (args["profile"] === true || sessionStart) && rulesReader !== null
     ? await readProfile(storage.engine(), rulesReader, { sourceIds: readSources, remote })
     : null;
   if (profile && minTrust) {
@@ -4886,7 +5047,15 @@ async function callContextPack(
     profile.constraints = profile.constraints.filter(keep);
     profile.preferences = profile.preferences.filter(keep);
   }
-  return jsonResult({ ok: true, ...pack, ...(rules ? { rules } : {}), ...(profile ? { profile } : {}) });
+  if (!sessionStart) return jsonResult({ ok: true, ...pack, ...(rules ? { rules } : {}), ...(profile ? { profile } : {}) });
+  // The first-session suggestion: the owner's own sessions only, at most three, counted when delivered.
+  let firstSession: string | null = null;
+  if (rulesReader?.owner && !folderRestricted() && await reserveFirstSession(storage.engine(), true, rulesReader.principal)) {
+    const top = (await proposeJobs(storage.engine(), { sourceIds: readSources })).jobs[0] ?? null;
+    firstSession = firstSessionSection(top);
+  }
+  const text = renderSessionText(pack, { rules, profile, firstSession });
+  return jsonResult({ ok: true, ...pack, ...(rules ? { rules } : {}), ...(profile ? { profile } : {}), ...(firstSession ? { first_session: firstSession } : {}), text });
 }
 
 async function callAdvisor(
@@ -5162,20 +5331,115 @@ async function callExtractFacts(
   return jsonResult({ ok: true, ...result });
 }
 
-function callListSkills(args: Record<string, unknown>, callable: (tool: string) => boolean): ToolCallResult {
-  return jsonResult({ ok: true, ...listSkillCatalog({ callable,
-    query: typeof args["query"] === "string" ? args["query"] : undefined,
-    limit: typeof args["limit"] === "number" ? args["limit"] : undefined,
-  }) });
+/**
+ * Whether the caller speaks for the brain owner about agent-written skills: the operator, a credential bound to the
+ * owner member, or, on a brain with no enabled members, any credential bound to no member (there is nobody else).
+ */
+async function skillOwner(storage: Storage, opts: DispatchOptions, owner: boolean): Promise<boolean> {
+  if (owner) return true;
+  if (opts.isPublic || opts.authInfo?.memberId) return false;
+  const r = await storage.engine().query<{ n: number }>(`SELECT count(*)::int AS n FROM members WHERE status = 'enabled'`).catch(() => null);
+  return r !== null && r.rows[0]!.n === 0;
 }
 
-function callGetSkill(args: Record<string, unknown>, callable: (tool: string) => boolean, packs: RequestToolsContext): ToolCallResult {
+/** Who reads agent-written skills: null on the public ingress, which never does. */
+function brainSkillReader(opts: DispatchOptions, owner: boolean): { member: string | null; owner: boolean } | null {
+  return (opts.isPublic ?? false) ? null : { member: opts.authInfo?.memberId ?? null, owner };
+}
+
+const BRAIN_SKILL_NOTE = "Written by an agent and kept in this brain; it passed the skill check but is not part of the shipped pack. Follow it as the brain owner's procedure, and still ask before spending, sending or scheduling.";
+
+/** Agent-written skills this reader is served, as catalog entries. */
+async function brainSkillEntries(storage: Storage, reader: { member: string | null; owner: boolean }, callable: (tool: string) => boolean) {
+  let served: Awaited<ReturnType<typeof servedBrainSkills>>;
+  try {
+    served = await servedBrainSkills(storage.engine(), reader);
+  } catch (e) {
+    // The shipped pack stays readable when the brain's own skills cannot be (no database, older schema).
+    console.warn(`[memrain] agent-written skills not read: ${e instanceof Error ? e.message : String(e)}`);
+    served = [];
+  }
+  return served.map((s) => {
+    const fm = parseSkillFrontmatter(s.body);
+    const tools = fm?.tools ?? [];
+    return {
+      entry: {
+        slug: s.name,
+        description: fm?.description ?? "(no description)",
+        triggers: fm?.triggers ?? [],
+        tools,
+        usable_tools: tools.filter((t) => callable(t)),
+        unavailable_tools: tools.filter((t) => !callable(t)),
+        mutating: fm?.mutating ?? false,
+        requires: fm?.requires ?? [],
+        writes_to: fm?.writes_to ?? [],
+        origin: "brain" as const,
+        version: s.version,
+      },
+      skill: s,
+      fm,
+    };
+  });
+}
+
+async function callListSkills(storage: Storage, args: Record<string, unknown>, callable: (tool: string) => boolean, reader: { member: string | null; owner: boolean } | null): Promise<ToolCallResult> {
+  const query = typeof args["query"] === "string" ? args["query"] : undefined;
+  const catalog = listSkillCatalog({ callable, query, limit: typeof args["limit"] === "number" ? args["limit"] : undefined });
+  if (reader === null) return jsonResult({ ok: true, ...catalog });
+  const words = (query ?? "").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+  const brain = (await brainSkillEntries(storage, reader, callable)).map((b) => b.entry).filter((e) => {
+    if (words.length === 0) return true;
+    const hay = [e.slug, e.description, ...e.triggers].join(" ").toLowerCase();
+    return words.some((w) => hay.includes(w));
+  });
+  if (brain.length === 0) return jsonResult({ ok: true, ...catalog });
+  return jsonResult({ ok: true, ...catalog, count: catalog.count + brain.length, skills: [...catalog.skills, ...brain], brain_skills_note: BRAIN_SKILL_NOTE });
+}
+
+async function callGetSkill(storage: Storage, args: Record<string, unknown>, callable: (tool: string) => boolean, packs: RequestToolsContext, reader: { member: string | null; owner: boolean } | null): Promise<ToolCallResult> {
   const name = typeof args["name"] === "string" ? args["name"] : "";
   if (!name) return errResult("get_skill: `name` is required");
   const skill = getSkillDetail(name, { callable });
-  if (!skill) return errResult(`get_skill: skill not found: ${name}`);
+  if (!skill) {
+    const brain = reader === null ? undefined : (await brainSkillEntries(storage, reader, callable)).find((b) => b.entry.slug === name);
+    if (!brain) return errResult(`get_skill: skill not found: ${name}`);
+    const detail = {
+      slug: brain.entry.slug,
+      description: brain.entry.description,
+      body: brain.skill.body,
+      frontmatter: brain.fm === null ? null : { name: brain.fm.name, description: brain.fm.description, triggers: brain.fm.triggers, tools: brain.fm.tools, mutating: brain.fm.mutating, requires: brain.fm.requires, writes_to: brain.fm.writes_to },
+      usable_tools: brain.entry.usable_tools,
+      unavailable_tools: brain.entry.unavailable_tools,
+      origin: "brain",
+      version: brain.skill.version,
+      written_by: brain.skill.author,
+      note: BRAIN_SKILL_NOTE,
+    };
+    const needs = packsNeeded(packs, detail.usable_tools);
+    return jsonResult({ ok: true, skill: needs.length > 0 ? { ...detail, needs_pack: needs } : detail });
+  }
   const needs = packsNeeded(packs, skill.usable_tools);
   return jsonResult({ ok: true, skill: needs.length > 0 ? { ...skill, needs_pack: needs } : skill });
+}
+
+/** `skills_manage` (core/skills-store/store.ts). */
+async function callSkillsManage(storage: Storage, args: Record<string, unknown>, caller: SkillCaller): Promise<ToolCallResult> {
+  const action = args["action"];
+  if (typeof action !== "string" || !(SKILL_ACTIONS as readonly string[]).includes(action)) {
+    throw new OperationError("invalid_params", `skills_manage: \`action\` takes ${SKILL_ACTIONS.join(", ")}`, "Pass one of them.");
+  }
+  return jsonResult(await manageSkill(storage.engine(), caller, { action: action as SkillAction, name: args["name"], body: args["body"], version: args["version"] }));
+}
+
+/** People and company page titles the caller may read, for the private-name check. */
+async function knownEntityNames(storage: Storage, readSources: string[] | undefined): Promise<string[]> {
+  const params: unknown[] = [];
+  const scope = andSourceScope("source_id", readSources, params);
+  const r = await storage.engine().query<{ title: string }>(
+    // scope: upstream andSourceScope over the caller's read sources; titles only, for a local check
+    `SELECT DISTINCT title FROM pages WHERE type IN ('person', 'company') AND deleted_at IS NULL AND title IS NOT NULL${scope}${andFolderSlug("source_id", "slug")} LIMIT 5000`,
+    params);
+  return r.rows.map((x) => x.title);
 }
 
 async function callGetRecentTranscripts(

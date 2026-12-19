@@ -14,6 +14,7 @@ mutating: true
 writes_pages: true
 writes_to:
   - research/
+sends: true
 ---
 
 # perplexity-research — Brain-Augmented Perplexity Research
@@ -89,18 +90,25 @@ Each item: which page, what to add or change, source URL.
 ## Invocation
 
 The skill is markdown agent instructions; the agent uses its own
-web-search and page-fetch tooling for the web leg:
+web-search and page-fetch tooling for the web leg.
+
+**What leaves the brain.** Everything in a Perplexity or web query goes to
+that service. By default send only the topic and a few lines of public facts
+the brain already holds (public companies, dates, published events). Before
+sending page content, private notes or anything about a private person, tell
+the user what would be sent and wait for their agreement.
 
 ```
 # 1. Pull brain context
 page_get <slug>                      # or
 search "<topic keywords>"            # plus entity_facts / entity_timeline for entities
 
-# 2. Frame the web pass with brain context inline:
+# 2. Frame the web pass (topic plus a short public summary; page
+#    content only after the user agreed to send it):
 #    """
 #    Topic: <topic>
-#    What we already know: <embedded brain content>
-#    Find: what's NEW since 2026-MM-DD that the brain doesn't reflect.
+#    Already known: <a few lines of public facts>
+#    Find: what's NEW since 2026-MM-DD.
 #    Cite every claim.
 #    """
 #    Run the agent's web-search tool with queries derived from this frame;
@@ -134,9 +142,10 @@ needs current web context:
 
 ```
 page_get people/<slug>
-# Use the page content as the "what we already know" frame, run the web
-# pass for current news / role / context, then update the brain page
-# with what's new (page_append or page_put).
+# Use a few public facts from the page as the "already known" frame
+# (the page itself only after the user agrees), run the web pass for
+# current news / role / context, then update the brain page with what's
+# new (page_append or page_put).
 ```
 
 ### Deal / company monitoring (scheduled)
@@ -144,8 +153,9 @@ page_get people/<slug>
 For each active item under `deals/` or `companies/`:
 
 ```
-# Weekly (systemd timer or the agent harness's scheduler): pull recent
-# news per company; flag changes for review as research/ pages.
+# Weekly, on the agent harness's scheduler and only after the user agreed
+# to the schedule and its cost: pull recent news per company; flag changes
+# for review as research/ pages.
 ```
 
 ### Morning briefing
@@ -159,12 +169,16 @@ Constrain the web pass by recency when the tooling supports it:
 `hour | day | week | month`. Useful for news-cycle topics; omit for
 evergreen research. Record the filter used in the page frontmatter.
 
+Ask the user before any step that spends money, sends data outside the brain or schedules recurring work, and stop a step when a model refuses: see `conventions/ask-before-acting.md`.
+
+Edge cases, failure handling and verification: `get_skill perplexity-research/hardening` ([hardening.md](hardening.md)).
+
 ## Anti-Patterns
 
-- ❌ Sending NO brain context. Then it's just a search — use a plain
-  fetch instead.
-- ❌ Truncating the brain context. The whole point is "knows what you
-  know." Load dense context.
+- ❌ Skipping the brain read. Without it the result can't say what's new
+  — use a plain fetch instead.
+- ❌ Sending page content, private notes or details about a private person
+  without the user's agreement.
 - ❌ Discarding citations. Every claim in the output must have a URL.
 - ❌ Skipping the cross-link step when entities are mentioned. Iron Law.
 

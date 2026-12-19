@@ -250,6 +250,8 @@ ships at MEDIUM or above with zero data-derived hard fails.
 - Search results flagged as degraded: say the check was partial; do not pass a
   claim on an empty degraded search.
 
+Edge cases, failure handling and verification: `get_skill fact-check/hardening` ([hardening.md](hardening.md)).
+
 ## Anti-Patterns
 
 - Checking from model memory.

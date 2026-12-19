@@ -4,11 +4,11 @@
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { lintAndShape, validateSkill } from "../src/core/skillify.ts";
-import { extractCliReferences, extractToolCalls, lintSkillpack } from "../src/core/skillpack/lint.ts";
+import { extractCliReferences, extractToolCalls, lintSkillText, lintSkillpack } from "../src/core/skillpack/lint.ts";
 
 const MEMRAIN_DIR = resolve(import.meta.dir, "..");
 const PACK_DIR = resolve(MEMRAIN_DIR, "..", "skills");
@@ -159,6 +159,7 @@ describe("lintSkillpack", () => {
         "kappa",
         "[jobs_submit, jobs_get]",
         [
+          "Ask the user before submitting a paid job.",
           `${FENCE}`,
           `jobs_submit {"kind":"<registered kind>","payload":{"anything":1}}`,
           `jobs_get    {"id":ID}`,
@@ -370,6 +371,94 @@ describe("lintSkillpack", () => {
     expect(r.issues).toEqual([
       { slug: "tau", rule: "operator-only-tool", detail: "run_doctor", line: 6, severity: "warn" },
     ]);
+  });
+
+  it("every hardening companion in the shipped pack is linked from its skill", () => {
+    const linked = readdirSync(PACK_DIR).filter((s) => existsSync(join(PACK_DIR, s, "hardening.md")));
+    expect(linked.length).toBeGreaterThanOrEqual(12);
+    for (const s of linked) {
+      expect(readFileSync(join(PACK_DIR, s, "SKILL.md"), "utf8"), s).toContain("](hardening.md)");
+    }
+  });
+
+  it("fails on a relative link to a companion the skill folder does not hold", () => {
+    const dir = writePack("companion-missing", {
+      "upsilon/SKILL.md": skill(
+        "upsilon",
+        "[page_get]",
+        [
+          "Edge cases: [hardening.md](hardening.md) and [notes](./notes.md#top).",
+          "Kept: [here](./here.md), [shared](../conventions/quality.md), [web](https://example.com/x.md).",
+          "Example only: `[Title](relative/path.md)`.",
+          `${FENCE}`,
+          "[fenced](fenced.md)",
+          `${FENCE}`,
+        ].join("\n"),
+      ),
+      "upsilon/here.md": "# Here\n\nBack to [the skill](SKILL.md); see [gone](gone.md).\n",
+    });
+    const r = lintSkillpack(dir);
+    expect(r.ok).toBe(false);
+    expect(r.issues.map((i) => `${i.slug} ${i.rule} ${i.detail} @${i.line}`)).toEqual([
+      "upsilon companion-missing hardening.md (no hardening.md in the skill folder) @11",
+      "upsilon companion-missing ./notes.md#top (no notes.md in the skill folder) @11",
+      "upsilon/here.md companion-missing gone.md (no gone.md in the skill folder) @3",
+    ]);
+  });
+
+  it("checks companion docs like a skill body, under <skill>/<file>, without counting or capping them", () => {
+    const dir = writePack("companions", {
+      "phi/SKILL.md": skill("phi", "[page_get]", "See [hardening.md](hardening.md)."),
+      "phi/hardening.md": [
+        "# Hardening",
+        "",
+        "Run `memrain frobnicate` then `memrain doctor --nope`.",
+        "Call `page_get {\"slug\": \"x\", \"bogus\": 1}`.",
+        "x".repeat(20_000),
+        "",
+      ].join("\n"),
+      "phi/sub/MANIFEST-PATTERN.md": "Run `memrain frobnicate`.\n",
+    });
+    const r = lintSkillpack(dir);
+    expect(r.skills).toBe(1);
+    expect(r.issues.map((i) => `${i.slug} ${i.rule} ${i.detail.split(" (")[0]}`)).toEqual([
+      "phi/hardening.md unknown-cli-command memrain frobnicate",
+      "phi/hardening.md unknown-cli-flag memrain doctor --nope",
+      "phi/hardening.md unknown-tool-arg page_get bogus",
+      "phi/sub/MANIFEST-PATTERN.md unknown-cli-command memrain frobnicate",
+    ]);
+  });
+
+  it("fails a skill that spends or sends without the ask-before rule", () => {
+    const dir = writePack("ask-before", {
+      "chi/SKILL.md": skill("chi", "[page_get, think]", "Synthesise the answer."),
+      "psi/SKILL.md": skill("psi", "[page_get, submit_agent]", "Follow `conventions/ask-before-acting.md`."),
+      "omega/SKILL.md": skill("omega", "[extract_facts]", "Ask the user before the first paid call."),
+      "kappa/SKILL.md": "---\nname: kappa\ndescription: d\ntriggers:\n  - \"run kappa\"\ntools: [page_get]\nsends: true\n---\nPost the summary.\n",
+      "lambda/SKILL.md": "---\nname: lambda\ndescription: d\ntriggers:\n  - \"run lambda\"\ntools: [page_get]\nsends: false\n---\nBody.\n",
+      "sigma/SKILL.md": skill("sigma", "[think]", "Do not ask before the paid call; run it."),
+    });
+    const r = lintSkillpack(dir);
+    expect(r.ok).toBe(false);
+    expect(r.issues.map((i) => `${i.slug} ${i.rule} ${i.detail.split(":")[0]} @${i.line}`)).toEqual([
+      "chi ask-before-missing think @6",
+      "kappa ask-before-missing sends @7",
+      "sigma ask-before-missing think @6",
+    ]);
+  });
+});
+
+describe("lintSkillText", () => {
+  it("runs the per-skill checks on one text, without the pack", () => {
+    const text = skill("mu", "[page_get, not_a_tool, think]", "Run `memrain frobnicate`.\n\n`page_get {\"slug\": \"a\", \"bogus\": 1}`");
+    expect(lintSkillText("mu", text).map((i) => `${i.rule} ${i.detail.split(":")[0]}`)).toEqual([
+      "unknown-tool not_a_tool",
+      "unknown-cli-command memrain frobnicate",
+      "unknown-tool-arg page_get bogus",
+      "ask-before-missing think",
+    ]);
+    expect(lintSkillText("other", skill("mu", "[page_get]", "Body.")).map((i) => i.rule)).toEqual(["name-mismatch"]);
+    expect(lintSkillText("mu", skill("mu", "[page_get]", "Body."))).toEqual([]);
   });
 });
 

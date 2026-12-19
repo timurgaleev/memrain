@@ -97,6 +97,8 @@ page_edit {"slug": "tasks/tasks", "expected_version": 12, "reason": "add t-20260
 Dates are ISO (`YYYY-MM-DD`), computed from the clock, never guessed. Run task
 changes one at a time; never let two subagents edit the list in parallel.
 
+Edge cases, failure handling and verification: `get_skill daily-task-manager/hardening` ([hardening.md](hardening.md)).
+
 ## Output Format
 
 The page:

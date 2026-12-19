@@ -210,6 +210,10 @@ Items: N   Walled: N (personal stubs N, human review N)   Skipped: N
 Default deep reads: N   Escalated: N   Pages written: N   Checkpoint: <item id>
 ```
 
+Ask the user before any step that spends money, sends data outside the brain or schedules recurring work, and stop a step when a model refuses: see `conventions/ask-before-acting.md`.
+
+Edge cases, failure handling and verification: `get_skill two-tier-extraction/hardening` ([hardening.md](hardening.md)).
+
 ## When it fails
 
 - `budget_exhausted` from `extract_facts`: stop server-side extraction, keep

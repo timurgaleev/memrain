@@ -139,7 +139,7 @@ export type ToolRefusal =
   | { kind: "insufficient_scope"; requiredScope: string }
   | { kind: "slug_bound" }
   | { kind: "trust_floor"; floor: string }
-  | { kind: "tool_surface"; surface: "starter" | "verbs"; forced?: true }
+  | { kind: "tool_surface"; surface: "starter" | "verbs" | "lookup"; forced?: true }
   | { kind: "tool_packs_off" };
 
 /** What the transport knows about the caller of one request. */

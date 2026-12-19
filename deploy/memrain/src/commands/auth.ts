@@ -93,6 +93,7 @@
  *              Client-side end-to-end check of a deployed brain (see
  *              remote-doctor.ts). Credentials come from a 0600 file only.
  */
+import { readReceipts } from "../core/worker-receipts.ts";
 import { inspectPageReaders } from "../core/reader-audit.ts";
 import { createHash, randomBytes } from "node:crypto";
 import { Storage } from "../core/storage.ts";
@@ -154,6 +155,8 @@ export type AuthSub =
   | "invalidate-tokens"
   | "grant-token"
   | "create"
+  | "worker"
+  | "receipts"
   | "list"
   | "revoke"
   | "permissions"
@@ -838,6 +841,75 @@ async function createToken(name: string, rest: string[]): Promise<void> {
   );
 }
 
+/**
+ * `auth worker <name> --source SRC [--federated-read a,b] [--ttl 1h]`: a scoped
+ * worker token for a short job. Read-only, bound to its sources, on the
+ * `lookup` tool surface (search, query, page_get, get_chunks), expiring after
+ * --ttl (default 1h, at most 7d). Every lookup it makes leaves a receipt
+ * (`auth receipts <name>`). Printed once.
+ */
+async function createWorkerToken(name: string, rest: string[]): Promise<void> {
+  if (!name) throw new Error("Usage: auth worker <name> --source SRC [--federated-read a,b] [--ttl 1h]");
+  const nameConflict = patNameSpendConflict(name);
+  if (nameConflict !== null) throw new Error(nameConflict);
+  const { flags } = parseFlags(rest);
+  if (flags["source"] === undefined) throw new Error("auth worker: --source is required; a worker token reads only the sources it names");
+  const ttl = parseTtl(flags["ttl"], 3600);
+  if (ttl < 60 || ttl > 7 * 86400) throw new Error("auth worker: --ttl must be between 1m and 7d");
+  warnIfSelfIssuedOff();
+  const token = "memrain_" + randomBytes(32).toString("hex");
+  const tokenHash = createHash("sha256").update(token, "utf8").digest("hex");
+  const expiresAt = new Date(Date.now() + ttl * 1000);
+  const minted = await withProvider(async (_p, storage) => {
+    const grant = await resolvePatGrant(storage.raw(), {
+      sourceId: flags["source"]!,
+      scopes: ["read"],
+      ...(flags["federated-read"] !== undefined ? { federatedRead: listFlag(flags["federated-read"])! } : {}),
+    });
+    await assertCredentialScoped(storage.raw(), { memberId: null, sourceId: grant.sourceGrant ?? null }, "token", name);
+    const existing = await storage.raw().query<{ id: number }>("SELECT id FROM access_tokens WHERE name = $1 AND revoked_at IS NULL", [name]);
+    if (existing.rows.length > 0) throw new Error(`A token named "${name}" already exists. Revoke it first or use a different name.`);
+    await storage.raw().query(
+      `INSERT INTO access_tokens (name, token_hash, scopes, permissions, tool_surface, expires_at)
+       VALUES ($1, $2, $3::text[], $4::jsonb, 'lookup', $5)`,
+      [name, tokenHash, grant.scopes, { takes_holders: ["world"], ...(grant.sourceGrant !== undefined ? { source_id: grant.sourceGrant } : {}) }, expiresAt.toISOString()],
+    );
+    // Reads go through collections like any source-scoped token: the owner's default, all open collections.
+    await storage.engine().transaction((tx) => applyCreationScope(tx, { kind: "token", id: name }, undefined, { actor: cliActor(), via: "cli" }));
+    return grant;
+  });
+  console.log(JSON.stringify({
+    name,
+    token,
+    scopes: minted.scopes,
+    ...(minted.sourceGrant !== undefined ? { source_id: minted.sourceGrant } : {}),
+    tool_surface: "lookup",
+    tools: ["search", "query", "page_get", "get_chunks"],
+    expires_at: expiresAt.toISOString(),
+    receipts: `memrain auth receipts ${name}`,
+  }, null, 2));
+}
+
+/** `auth receipts [<name>] [--since 7d] [--limit N]`: what worker tokens looked up (tools and page slugs, no query text). */
+async function listReceipts(rest: string[]): Promise<void> {
+  const { positional, flags } = parseFlags(rest);
+  const name = positional[0];
+  const since = new Date(Date.now() - parseTtl(flags["since"], 7 * 86400) * 1000);
+  const limit = flags["limit"] === undefined ? 100 : Number(flags["limit"]);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 1000) throw new Error("auth receipts: --limit must be 1-1000");
+  const rows = await withProvider(async (_p, storage) => {
+    let principal: string | undefined;
+    if (name !== undefined) {
+      const tok = await storage.raw().query<{ id: string }>("SELECT id::text AS id FROM access_tokens WHERE name = $1 ORDER BY id DESC LIMIT 1", [name]);
+      if (tok.rows.length === 0) throw new Error(`no token named "${name}"`);
+      // The principal a token's calls are recorded under (dispatch writerIdentity): its name.
+      principal = `client:${name}`;
+    }
+    return readReceipts(storage.raw(), { ...(principal ? { principal } : {}), since, limit });
+  });
+  console.log(JSON.stringify({ since: since.toISOString(), receipts: rows }, null, 2));
+}
+
 async function listTokens(): Promise<void> {
   const rows = await withProvider((_p, storage) =>
     storage
@@ -853,7 +925,7 @@ async function listTokens(): Promise<void> {
         tool_surface: string;
         min_trust: string | null;
       }>(
-        `SELECT name, created_at, last_used_at, revoked_at, permissions, member_id, profile, tool_surface, min_trust
+        `SELECT name, created_at, last_used_at, revoked_at, permissions, member_id, profile, tool_surface, min_trust, expires_at
            FROM access_tokens ORDER BY created_at DESC`,
       )
       .then((r) => r.rows),
@@ -1248,6 +1320,10 @@ export async function runAuth(args: string[]): Promise<void> {
       return grantToken(rest[0]!, rest[1]!, rest.slice(2));
     case "create":
       return createToken(rest[0]!, rest.slice(1));
+    case "worker":
+      return createWorkerToken(rest[0]!, rest.slice(1));
+    case "receipts":
+      return listReceipts(rest);
     case "list":
       return listTokens();
     case "revoke":
@@ -1262,7 +1338,7 @@ export async function runAuth(args: string[]): Promise<void> {
       return doctorCommand(rest);
     default:
       console.error(
-        "Usage: memrain auth <register-client|list-clients|who-can-read|revoke-client|set-redirect-uris|rescope-client|grant-history|set-budget|min-trust|enroll|enrollments|revoke-enrollment|revoke-grant|invalidate-tokens|grant-token|create|list|revoke|permissions|test|doctor>",
+        "Usage: memrain auth <register-client|list-clients|who-can-read|revoke-client|set-redirect-uris|rescope-client|grant-history|set-budget|min-trust|enroll|enrollments|revoke-enrollment|revoke-grant|invalidate-tokens|grant-token|create|worker|receipts|list|revoke|permissions|test|doctor>",
       );
       process.exitCode = 1;
   }

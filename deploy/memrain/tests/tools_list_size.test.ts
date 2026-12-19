@@ -48,7 +48,8 @@ it("keeps core plus every pack combination the budget allows under 94,000 B, in 
       expect(listingBytes(listedNames(packs))).toBeLessThanOrEqual(LISTING_BUDGET_BYTES);
     }
   }
-});
+  // Eight packs are 40,320 load orders: several seconds on a loaded machine.
+}, 60_000);
 
 it("reports the kill-switch listing (every tool), which may pass the budget as the rollback state", () => {
   const bytes = Buffer.byteLength(JSON.stringify({ tools: TOOL_DEFS }));

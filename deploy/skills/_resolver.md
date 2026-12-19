@@ -82,9 +82,9 @@ prompts.
 | `schema-unify` | Collapse a brain's sprawl of page types (tweet, tweet-thread, tweet-single, x-post…) into a small canonical set, with the long tail kept recoverable. | "unify my types", "consolidate page types", "too many page types", "shrink type proliferation", "apply a canonical taxonomy", "clean up my page types", "retype pages to canonical" | yes | operator only |
 | `setup` | Set up Memrain with provisioned Postgres (RDS + pgvector), AGENTS.md injection, first import | "set up memrain", "initialize brain", "memrain setup", "set up memex" | yes | operator only |
 | `share-audit` | Operator review of the pages a proposed grant to another credential would expose, without quoting sensitive material. | "audit a proposed share", "review team exposure", "what would this grant expose" | no | operator only |
-| `signal-detector` | Always-on ambient signal capture. | "every inbound message (always-on)" | yes | brain |
+| `signal-detector` | Opt-in ambient signal capture. | "every substantive inbound message after automatic-capture opt-in", "turn on automatic capture", "stop capturing my messages" | yes | brain |
 | `skill-autobench` | Write a skill's routing benchmark from how it was really used, not from its spec. | "skill autobench", "autobench", "write the eval from usage history", "synthesize an eval for this skill", "mine how this skill is actually used", "build a benchmark from my corrections" | no | operator only |
-| `skill-creator` | Create new skills following the Memrain conformance standard. | "create a skill", "new skill", "improve this skill" | yes | operator only |
+| `skill-creator` | Create or improve a skill: draft, check (lint, secrets, steering, shadowing, private names), enable; improve with a new version, diff and rollback. | "create a skill", "new skill", "improve this skill" | yes | operator only |
 | `skill-optimizer` | Improve how reliably a skill gets picked, against its routing benchmark, with a paid but hard-capped evaluation. | "optimize this skill", "tune the skill against the benchmark", "make the skill route better", "run skillopt", "skillopt for" | no | operator only |
 | `skillify` | Take a raw workflow, or an existing skill that needs a fix or a quality pass, through Memrain's skill checklist until it is a served, linted, routed, tested unit in deploy/skills. | "skillify this", "skillify", "is this a skill?", "make this proper", "add tests and evals for this", "check skill completeness", "take this skill through the checklist" | yes | operator only |
 | `skillpack-check` | Produce an agent-readable health verdict for the brain install from the doctor report (run_doctor over MCP, memrain doctor on the host), plus the status and per-source rollups, so a host agent (a morning-briefing run,... | "is the brain healthy", "brain health", "check the brain", "is the brain working", "health check" | no | operator only |
@@ -105,6 +105,7 @@ Shared rules the skills defer to, each read with `get_skill <slug>`:
 | `_brain-filing-rules` | Brain Filing Rules -- MANDATORY for all skills that write to the brain |
 | `_friction-protocol` | Friction protocol — convention |
 | `_output-rules` | Output Rules |
+| `conventions/ask-before-acting` | Convention: ask before you spend, send or schedule |
 | `conventions/brain-first` | Brain-First Lookup Convention |
 | `conventions/brain-routing` | Brain Routing Convention |
 | `conventions/calibration` | Convention: calibration loop |

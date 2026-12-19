@@ -277,6 +277,8 @@ export interface BrainSkillDetail {
  *   <slug>             — a skill (flat <slug>.md or <slug>/SKILL.md)
  *   _<name>            — a shared rules doc (underscore layer)
  *   conventions/<name> — a cross-cutting convention doc
+ *   <skill>/<name>     — a skill's companion doc (<skill>/<name>.md, never
+ *                        its SKILL.md), such as `cold-start/hardening`
  */
 function resolveSkillText(slug: unknown, skillsDir: string): { file: string; text: string } | null {
   if (typeof slug !== "string") return null;
@@ -289,6 +291,12 @@ function resolveSkillText(slug: unknown, skillsDir: string): { file: string; tex
   } else if (/^conventions\/[a-z0-9][\w.-]*$/i.test(slug) && !slug.includes("..")) {
     const name = slug.slice("conventions/".length);
     candidates.push(join(skillsDir, "conventions", name.includes(".") ? name : `${name}.md`));
+  } else if (/^[a-z0-9][\w-]*\/[a-z0-9][\w.-]*$/i.test(slug) && !slug.includes("..")) {
+    // An agent over MCP cannot open a skill's relative link, so companions are served here.
+    const [skill = "", name = ""] = slug.split("/");
+    const file = name.toLowerCase().endsWith(".md") ? name : `${name}.md`;
+    if (file.toLowerCase() === "skill.md") return null;
+    candidates.push(join(skillsDir, skill, file));
   } else {
     return null;
   }

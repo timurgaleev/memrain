@@ -344,6 +344,10 @@ export function startServer(opts: ServerOptions): ServerHandle {
               // `scope` actually grants — the panel must show that, not "".
               return c ? { client_name: c.client_name, scope: c.scope } : null;
             },
+            consentSourceChoice: (clientId: string) => opts.oauthProvider!.consentSourceChoice(clientId),
+            recordConsentSource: async (clientId: string, sourceId: string) => {
+              await opts.oauthProvider!.recordConsentSource(clientId, sourceId);
+            },
           }
         : {}),
     });

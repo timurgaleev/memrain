@@ -178,6 +178,8 @@ This applies even when the reviewer is correct. Cross-model consensus
 is a strong signal — present it as such — but the user makes the
 decision.
 
+Ask the user before any step that spends money, sends data outside the brain or schedules recurring work, and stop a step when a model refuses: see `conventions/ask-before-acting.md`.
+
 ## Anti-Patterns
 
 - ❌ Auto-applying reviewer suggestions without user approval

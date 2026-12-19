@@ -3,7 +3,7 @@
 <!-- Generated from deploy/memrain/src/mcp/operations.ts.
      Do not edit by hand: run `bun scripts/gen-catalogs.ts` in deploy/memrain. -->
 
-Memrain serves 112 tools over MCP. This page lists each one with the
+Memrain serves 119 tools over MCP. This page lists each one with the
 parameters it accepts — the same definitions clients receive from `tools/list`.
 A client only sees the tools its credential may call, so a token may list
 fewer. From a shell, `memrain call <tool> --args '<json>'` runs any of them
@@ -57,7 +57,8 @@ the answer carries the pack's schemas, the pack joins that credential's
 | `chronicle` | Dated events: day views, since a date, on this day, last seen, and backfill. | `chronicle_day`, `chronicle_since`, `chronicle_on_this_day`, `chronicle_last_seen`, `volunteer_chronicle`, `chronicle_backfill` |
 | `ontology` | Ontology dimensions, entries, proposals and conflicts. | `ontology_get`, `ontology_propose`, `ontology_dimensions`, `ontology_conflicts` |
 | `ops` | Brain health, jobs, ingest logs, raw data, source status and maintenance. | `stats`, `advisor`, `list_concepts`, `jobs_submit`, `jobs_cancel`, `jobs_list`, `jobs_get`, `jobs_logs`, `retry_job`, `get_job_progress`, `daemons_status`, `get_status_snapshot`, `run_doctor`, `quarantine_list`, `extraction_review`, `purge_deleted_pages`, `index`, `log_ingest`, `get_ingest_log`, `put_raw_data`, `get_raw_data`, `submit_agent`, `get_agent_job`, `source_health`, `sources_status` |
-| `review` | What the background runs learned (keep and undo by id), and number checks of a draft against allowed claims. | `learned`, `check_claims` |
+| `review` | What the background runs learned (keep and undo by id), number checks of a draft against allowed claims, jobs to propose and the first-session suggestion. | `learned`, `check_claims`, `propose_jobs`, `first_session` |
+| `agent` | The owner's agent action policy, budget holds before a spend, the ledger of outside actions, and skills agents write. | `policy_check`, `policy_reserve`, `log_action`, `ledger`, `skills_manage` |
 
 ## All tools
 
@@ -121,6 +122,13 @@ the answer carries the pack's schemas, the pack joins that credential's
 | [`correct`](#correct) | write | writes, destructive, idempotent | no | core |
 | [`learned`](#learned) | write | writes, destructive | no | review |
 | [`check_claims`](#check_claims) | read | read-only | no | review |
+| [`propose_jobs`](#propose_jobs) | write | writes | no | review |
+| [`first_session`](#first_session) | write | writes | no | review |
+| [`policy_check`](#policy_check) | read | read-only | no | agent |
+| [`policy_reserve`](#policy_reserve) | write | writes | no | agent |
+| [`log_action`](#log_action) | write | writes, destructive | no | agent |
+| [`ledger`](#ledger) | read | read-only | no | agent |
+| [`skills_manage`](#skills_manage) | write | writes, destructive | no | agent |
 | [`get_brain_identity`](#get_brain_identity) | read | read-only | no | core |
 | [`whoami`](#whoami) | read | read-only | no | core |
 | [`request_tools`](#request_tools) | read | read-only | no | core |
@@ -669,6 +677,36 @@ Call shape: `{text}`
 |---|---|---|---|
 | `text` | string | yes | The draft, at most 20,000 characters. |
 
+### policy_check
+
+Scope: read. Effect: read-only. Pack: agent.
+
+Before an outside action for the user (send, spend, publish, delete, sign up, book...), ask whether the owner's agent policy allows it: allow, ask, deny or none (no rule: ask). Ask the user first whenever requires_approval is true. Without verb: the rules that apply to you. To hold money before a spend, call policy_reserve. No LLM.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `verb` | string (one of `send`, `publish`, `spend`, `delete`, `sign_up`, `call`, `book`, `cancel`, `submit`, `renew`, `other`) | no | The outside action; omit to list the rules. |
+| `amount` | number (≥ 0) | no | Money involved. |
+| `currency` | string | no | Three-letter code for amount, e.g. USD. |
+| `merchant` | string | no | Merchant or service, when a rule may name it. |
+| `to` | string (one of `self`, `household`, `known`, `new`) | no | Who it reaches. |
+
+### ledger
+
+Scope: read. Effect: read-only. Pack: agent.
+
+The outside actions you can read: totals for a window (minutes saved confirmed vs estimated; spent and saved per currency split by claim basis; live holds; never added into one figure), or with entries: true the actions newest first, or one action by action_id or request_id (after a lost response, read it instead of acting again). No LLM.
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `since` | string | no | <n>d (default 30d) or an ISO date. |
+| `entries` | boolean | no | List the actions instead of totals. |
+| `verb` | string (one of `send`, `publish`, `spend`, `delete`, `sign_up`, `call`, `book`, `cancel`, `submit`, `renew`, `other`) | no | Only this verb (entries). |
+| `status` | string (one of `reserved`, `proposed`, `done`, `failed`, `cancelled`) | no | Only this status (entries). |
+| `limit` | integer (1–200) | no | Most entries (default 50). |
+| `action_id` | string | no | Read one action. |
+| `request_id` | string | no | Read the action you sent with this request_id. |
+
 ### get_brain_identity
 
 Scope: read. Effect: read-only. Pack: core.
@@ -695,7 +733,7 @@ Load more tools. tools/list shows the core tools; the rest are in packs. {} list
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
-| `pack` | string (one of `code`, `takes`, `graph`, `chronicle`, `ontology`, `ops`, `review`) | no | Pack to add. |
+| `pack` | string (one of `code`, `takes`, `graph`, `chronicle`, `ontology`, `ops`, `review`, `agent`) | no | Pack to add. |
 | `tools` | string[] | no | Tool names, at most 20. |
 
 ### query
@@ -853,6 +891,7 @@ Budgeted entity cards (title,type,facts,events; no body), up to 8: explicit slug
 | `min_trust` | string (one of `owner`, `member`, `agent`, `external`) | no | Lowest tier kept for cards, facts, core. |
 | `include_rules` | boolean | no | Add your active standing rules (saved with correct) as a labelled rules section. |
 | `profile` | boolean | no | Add your own profile (facts saved with add_fact facet) as a labelled profile block. |
+| `session_start` | boolean | no | Session start (the plugin hook): adds rules and profile, the first-session suggestion for the owner, and `text`, the whole pack as labelled plain text (at most 6000 chars). |
 
 ### advisor
 
@@ -1427,6 +1466,90 @@ Call shape: `{} or {action: keep|undo, ids: [..]}`
 | `kinds` | string[] | no | Only these kinds. |
 | `reason` | string | no | Why it was wrong; recorded on the undo. |
 | `dry_run` | boolean | no | With undo: what each undo would do; changes nothing. |
+
+### propose_jobs
+
+Scope: write. Effect: writes. Pack: review.
+
+Brain owner only: up to three jobs your agent could take on, from open loops already in the brain (no LLM): things waiting on the owner, replies owed, replies to chase. Each has a rank, count, page slugs, a sentence (counts only), an estimate with its arithmetic (an assumption; never add across jobs), the skill that does it and an offer id. Offer one job at a time and ask before acting; accept or decline records the user's answer (accept needs the offer id and refuses a job that changed since). Declined jobs are not offered again.
+
+Call shape: `{} or {action: accept|decline, signal, offer}`
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `action` | string (one of `list`, `accept`, `decline`) | no | list (default), accept or decline. |
+| `signal` | string (one of `waiting_on_you`, `owe_reply`, `chase_replies`) | no | The job's signal (accept/decline). |
+| `offer` | string | no | The job's offer id from list (accept). |
+| `days` | integer (1–90) | no | How many days back to look (default 7). |
+
+### first_session
+
+Scope: write. Effect: writes. Pack: review.
+
+Brain owner only: whether the first-session suggestion is armed (it rides context_pack session_start for the first 3 sessions of a brain younger than 14 days), and why not; action off stops it for good and reads the stored state back (say stopped only when verified is true).
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `action` | string (one of `status`, `off`) | no | status (default) or off. |
+
+### policy_reserve
+
+Scope: write. Effect: writes. Pack: agent.
+
+Before a spend: check the policy and its day/week/month budgets and hold the amount for 24 h in one locked step, so two agents never both take the last of a budget. Returns the policy answer, the budgets left and the hold; deny holds nothing; a spent budget turns the answer into ask, or refuses when the owner enforces it. Settle with log_action {action_id, status: done, spent}. Reuse request_id only to replay.
+
+Call shape: `{verb: "spend", amount: 40, currency: "USD", summary: "...", request_id: "<uuid>"}`
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `verb` | string (one of `send`, `publish`, `spend`, `delete`, `sign_up`, `call`, `book`, `cancel`, `submit`, `renew`, `other`) | no | The outside action. |
+| `amount` | number (≥ 0) | no | The amount to hold. |
+| `currency` | string | no | Three-letter code, e.g. USD. |
+| `summary` | string | no | What you are about to do, at most 200 characters. |
+| `merchant` | string | no | Merchant or service. |
+| `to` | string (one of `self`, `household`, `known`, `new`) | no | Who it reaches. |
+| `harness` | string | no | The agent or harness that will act. |
+| `request_id` | string | no | A UUID; reuse it only to replay the same call. |
+
+### log_action
+
+Scope: write. Effect: writes, destructive. Pack: agent.
+
+Record an outside action you took for the user, or settle a policy_reserve hold (action_id). An amount needs evidence (a page slug you can read) or estimated: true; saved goes with saved_period, never annualized. minutes_saved is an estimate until the owner confirms it. Reuse request_id only to replay.
+
+Call shape: `{verb: "cancel", summary: "...", saved: 12, currency: "USD", saved_period: "monthly", evidence: ["inbox/x"]}`
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `verb` | string (one of `send`, `publish`, `spend`, `delete`, `sign_up`, `call`, `book`, `cancel`, `submit`, `renew`, `other`) | no | The outside action. |
+| `summary` | string | no | What was done, at most 200 characters (required when new). |
+| `status` | string (one of `proposed`, `done`, `failed`, `cancelled`) | no | Default done. |
+| `counterparty` | string | no | Merchant, service or person. |
+| `harness` | string | no | The agent or harness that acted. |
+| `currency` | string | no | Three-letter code for spent/saved. |
+| `spent` | number (≥ 0) | no | Money spent. |
+| `saved` | number (≥ 0) | no | Money saved, with saved_period. |
+| `saved_period` | string (one of `once`, `monthly`, `yearly`) | no | Period of saved. |
+| `estimated` | boolean | no | The amount is an estimate. |
+| `minutes_saved` | integer (0–100000) | no | Minutes saved. |
+| `evidence` | string[] | no | Page slugs backing the amount, at most 10. |
+| `action_id` | string | no | The hold or proposed action to settle. |
+| `request_id` | string | no | A UUID; reuse it only to replay. |
+
+### skills_manage
+
+Scope: write. Effect: writes, destructive. Pack: agent.
+
+Skills you write for recurring work, kept in the brain: draft (SKILL.md text with frontmatter) -> check (pack lint: tools and commands exist; no shadowing a shipped skill or trigger; no secrets; no text steering the agent past its user; private names listed). Show the user the report: the owner puts a checked, unchanged version live on the brain host with memrain skills enable; you cannot. Then it is served by list_skills/get_skill, labelled agent-written. rollback (to a version that was live before), retire, diff, list. Yours or the owner's only. No LLM.
+
+Call shape: `{action: draft|check|rollback|retire|diff|list, name, body?, version?}`
+
+| Parameter | Type | Required | Description |
+|---|---|---|---|
+| `action` | string (one of `list`, `draft`, `check`, `rollback`, `retire`, `diff`) | no | What to do. |
+| `name` | string | no | Skill name: 2-63 of a-z, 0-9, -. |
+| `body` | string | no | Full SKILL.md text (draft), at most 16 KB once checked. |
+| `version` | integer (≥ 1) | no | Version to check or diff against (default the latest). |
 
 ### set_take_status
 

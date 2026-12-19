@@ -9,6 +9,7 @@ tools:
   - page_get
   - search
   - put_raw_data
+sends: true
 mutating: false
 ---
 
@@ -127,6 +128,8 @@ Same file, same URL (if hosted), updated content.
 Delete the file. If using static hosting, remove the file from the host.
 If a copy lives in the brain under `shares/`, it is private there — only
 the exported file needs revoking.
+
+Ask the user before any step that spends money, sends data outside the brain or schedules recurring work, and stop a step when a model refuses: see `conventions/ask-before-acting.md`.
 
 ## Anti-Patterns
 
