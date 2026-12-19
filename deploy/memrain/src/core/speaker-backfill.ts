@@ -193,7 +193,7 @@ async function proveMail(engine: Engine, page: StoredPage, truth: Record<string,
 async function proveTranscript(engine: Engine, page: StoredPage, truth: Record<string, unknown>): Promise<Proof> {
   const kind = "transcript" as const;
   const format = typeof truth["format"] === "string" ? truth["format"] : "";
-  if (format === "claude-code" || format === "codex") return { kind, reason: "session_unproven" };
+  if (format === "claude-code" || format === "codex" || format === "gemini-cli") return { kind, reason: "session_unproven" };
   if (TRANSCRIPT_ASSISTANT[format] === undefined || !page.slug.startsWith(`transcripts/${format}/`)) return { kind, reason: "unsupported_page" };
   if (truth["transcript_origin"] === "agent") return { kind, reason: "agent_session" };
   const owner = await transcriptImportOwner(engine, page.source_id);

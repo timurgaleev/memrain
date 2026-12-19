@@ -1,0 +1,10 @@
+{
+  "sessionId": "gem-legacy-1",
+  "projectHash": "def456",
+  "startTime": "2026-10-01T08:00:00.000Z",
+  "lastUpdated": "2026-10-01T08:10:00.000Z",
+  "messages": [
+    { "id": "l1", "timestamp": "2026-10-01T08:00:02.000Z", "type": "user", "content": "What is the launch date?" },
+    { "id": "l2", "timestamp": "2026-10-01T08:00:05.000Z", "type": "gemini", "content": "The launch is set for March 3." }
+  ]
+}

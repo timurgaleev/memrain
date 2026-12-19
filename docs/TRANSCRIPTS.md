@@ -27,13 +27,25 @@ There are two ways in:
 ## Ingest
 
 ```bash
-memrain transcripts ingest <path> [--format auto|chatgpt|claude-ai|codex|claude-code]
+memrain transcripts ingest <path> [--format auto|chatgpt|claude-ai|codex|claude-code|gemini-cli]
                                   [--source ID] [--since ISO|auto] [--no-embed]
                                   [--facts --max-cost-usd N] [--dry-run] [--json]
 ```
 
 `<path>` is a ChatGPT or Claude.ai export, a Codex rollout, a Claude Code
-session log, or a directory of session logs.
+session log, a Gemini CLI session (`~/.gemini/tmp/<project>/chats/session-*.jsonl`,
+or the older `session-*.json`), or a directory of session logs. A directory
+of Gemini CLI sessions needs `--format gemini-cli` to pick up the legacy
+`.json` files.
+
+Gemini CLI sessions keep the user and Gemini text turns after the log's own
+edits are applied (`$set`, `$patch`, and `$rewindTo`, which drops the rewound
+turn and everything after it); thinking parts, tool calls and info/error rows
+are left out. A sub-agent session (`kind: "subagent"`, or a file in a folder
+below `chats/`) is imported but never marked as your own words. A session
+file that is a symlink, or that sits under a symlinked folder of the
+`tmp/<project>/chats` tree, is refused. `transcripts push` does not take
+Gemini CLI sessions.
 
 - `--dry-run` parses, redacts and splits without writing, and prints what the
   run would cost (sessions, parts, bytes to embed).

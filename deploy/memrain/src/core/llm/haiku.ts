@@ -68,7 +68,17 @@ export interface LlmCallInput {
    * is retried once as a single uncached block, so the call still succeeds.
    */
   cachePrefix?: string;
+  /** Optional image sent before the user text (image OCR, image-ocr.ts). */
+  image?: { format: "png" | "jpeg" | "gif" | "webp"; bytes: Uint8Array };
 }
+
+/**
+ * Input tokens one image is held for before the call. The model provider
+ * scales an image whose long edge passes 1,568 px (or that would cost more
+ * than about 1,600 tokens) down before reading it, so ~1,600 is the most one
+ * image costs (docs.anthropic.com, "Vision", image costs).
+ */
+const IMAGE_WORST_CASE_TOKENS = 1_600;
 
 export interface LlmCallResult {
   /** The model's text output (already trimmed of the envelope, not of content). */
@@ -138,6 +148,9 @@ export const DEFAULT_UTILITY_SPEND_OP = "utility-llm";
  * without a live Bedrock client.
  */
 export function buildUserContent(input: LlmCallInput, withCache: boolean): ContentBlock[] {
+  if (input.image) {
+    return [{ image: { format: input.image.format, source: { bytes: input.image.bytes } } }, { text: input.user }];
+  }
   if (withCache && input.cachePrefix) {
     // The separator lives on the UNCACHED tail block so the on-the-wire form
     // (prefix + "\n\n" + user) is byte-identical to the collapsed single-block
@@ -190,7 +203,8 @@ export async function callHaiku(
       operation: opts.operation ?? DEFAULT_UTILITY_SPEND_OP,
       model: modelId,
       worstCase: {
-        input: input.system + input.user,
+        // The image is counted as a fixed token allowance (one byte stands for one token here).
+        input: input.system + input.user + (input.image ? " ".repeat(IMAGE_WORST_CASE_TOKENS) : ""),
         ...(input.cachePrefix ? { cachedInput: input.cachePrefix } : {}),
         maxOutputTokens: input.maxTokens,
       },

@@ -33,7 +33,7 @@ const EMAIL_URL = "https://www.googleapis.com/auth/userinfo.email";
 describe("google provider: gmail service", () => {
   it("adds gmail with gmail.readonly only, into a mailbox source, read from the Gmail API origin", () => {
     const google = builtinProviders().get("google")!;
-    expect(Object.keys(google.services)).toEqual(["calendar", "gmail", "drive"]);
+    expect(Object.keys(google.services)).toEqual(["calendar", "gmail", "drive", "contacts"]);
     expect(google.services.gmail!.scopes).toEqual([GOOGLE_GMAIL_READONLY]);
     expect(GOOGLE_GMAIL_READONLY).toBe("https://www.googleapis.com/auth/gmail.readonly");
     expect(google.services.gmail!.sourceKinds).toEqual(["mailbox"]);

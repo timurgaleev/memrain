@@ -10,6 +10,7 @@ import { chatGptAdapter } from "./chatgpt.ts";
 import { claudeAiAdapter } from "./claude-ai.ts";
 import { claudeCodeAdapter } from "./claude-code.ts";
 import { codexAdapter } from "./codex.ts";
+import { geminiCliAdapter, isLegacyGeminiSession } from "./gemini-cli.ts";
 import { parseJsonlRecords } from "./jsonl.ts";
 import { isPasteOnly } from "./pasted-content.ts";
 import {
@@ -27,6 +28,7 @@ export const TRANSCRIPT_ADAPTERS: readonly TranscriptAdapter[] = [
   claudeAiAdapter,
   codexAdapter,
   claudeCodeAdapter,
+  geminiCliAdapter,
 ];
 
 export const DEFAULT_TRANSCRIPT_MAX_FILE_BYTES = 100 * 1024 * 1024;
@@ -53,6 +55,8 @@ export function conversationItems(data: unknown): unknown[] | null {
   if (Array.isArray(data)) return data;
   const rec = asRecord(data);
   if (!rec) return null;
+  // A legacy Gemini CLI session file is one session object, not a list.
+  if (isLegacyGeminiSession(rec)) return [rec];
   for (const k of ["conversations", "chats"]) {
     if (Array.isArray(rec[k])) return rec[k];
   }
@@ -99,7 +103,7 @@ export function parseTranscriptExport(
   const userTurnsMissing = result.skipped.filter((s) => s.reason === USER_TURNS_MISSING).length;
   const emptySessions = result.skipped.filter((s) => s.reason === EMPTY_SESSION).length;
   const onlyEmpty = result.skipped.length > 0 && result.skipped.every(s =>
-    s.reason === EMPTY_SESSION || s.reason === "exec rollout" || s.reason === "subagent rollout");
+    s.reason === EMPTY_SESSION || s.reason === "exec rollout" || s.reason === "subagent rollout" || s.reason === "subagent session");
   return {
     sessions: result.sessions,
     diagnostics: {

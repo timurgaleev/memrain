@@ -1,6 +1,6 @@
 import { resolveDateBoundary } from "../core/search/filters.ts";
 /**
- * `memrain transcripts ingest <path> [--format auto|chatgpt|claude-ai|codex|claude-code]
+ * `memrain transcripts ingest <path> [--format auto|chatgpt|claude-ai|codex|claude-code|gemini-cli]
  *                           [--source ID] [--since ISO|7d|auto] [--no-embed]
  *                           [--facts --max-cost-usd N] [--dry-run] [--json]`
  * `memrain transcripts status [--source ID] [--json]`
@@ -33,7 +33,7 @@ import { resolveDateBoundary } from "../core/search/filters.ts";
  * a hosted brain's POST /ingest (see docs/TRANSCRIPTS.md).
  */
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
 import { looksBinary } from "../core/binary-guard.ts";
 import { loadConfig } from "../core/config.ts";
@@ -49,6 +49,7 @@ import {
   countUserTurns,
   parseTranscriptExport,
   parseTranscriptJsonl,
+  transcriptMaxFileBytes,
   type ParsedExport,
 } from "../core/transcripts/detect.ts";
 import {
@@ -68,12 +69,14 @@ import {
 import {
   isTranscriptFormat,
   JSONL_TRANSCRIPT_FORMATS,
+  PUSH_TRANSCRIPT_FORMATS,
   TRANSCRIPT_FORMATS,
   type TranscriptDiagnostics,
   type TranscriptFormat,
   type TranscriptSession,
 } from "../core/transcripts/types.ts";
 import { repairTranscriptOrigin, type AgentSessionOrigin } from "../core/transcripts/origin-repair.ts";
+import { geminiSessionRefusal, isGeminiChatPath, isGeminiSubagentPath } from "../core/transcripts/gemini-cli.ts";
 import { withStorage } from "./with-storage.ts";
 
 export interface TranscriptsCmdOptions {
@@ -137,19 +140,74 @@ function fail(msg: string, json: boolean | undefined): number {
 }
 
 /** Read and parse one file; a string is the refusal message. */
-function readTranscriptFile(path: string, override: TranscriptFormat | undefined): ParsedExport | string {
+export function readTranscriptFile(path: string, override: TranscriptFormat | undefined): ParsedExport | string {
+  let link: boolean;
   let size: number;
   try {
+    link = lstatSync(path).isSymbolicLink();
     size = statSync(path).size;
   } catch (e) {
     return `cannot read ${path}: ${e instanceof Error ? e.message : String(e)}`;
   }
+  // A Gemini CLI session (by --format or by its tmp/<project>/chats path) is
+  // checked for links before the read, and read through a descriptor that
+  // must be the very file the check saw; one detected only from its content
+  // is refused below when it came through a link. Nothing is written either way.
+  let expected: { dev: number; ino: number } | undefined;
+  if (override === "gemini-cli" || isGeminiChatPath(path)) {
+    const checked = geminiSessionRefusal(path);
+    if (typeof checked === "string") return checked;
+    expected = checked;
+  }
   const tooBig = checkTranscriptFileSize(size);
   if (tooBig) return `${path}: ${tooBig}`;
-  const raw = readFileSync(path);
+  let raw: Buffer;
+  if (link) {
+    try {
+      raw = readFileSync(path);
+    } catch (e) {
+      return `cannot read ${path}: ${e instanceof Error ? e.message : String(e)}`;
+    }
+  } else {
+    const read = readPushFile(path, transcriptMaxFileBytes(), expected);
+    if ("error" in read) return read.error;
+    raw = read.buf;
+  }
+  const parsed = parseTranscriptBytes(path, raw, override);
+  if (typeof parsed === "string" || parsed.diagnostics.format !== "gemini-cli") return parsed;
+  if (link) return `${path} is a symlink; a Gemini CLI session is read only from a regular file`;
+  // The folders are checked again after the read, so a link swapped in for
+  // the duration of the open is caught too.
+  if (expected !== undefined) {
+    const again = geminiSessionRefusal(path);
+    if (typeof again === "string") return again;
+  }
+  // A Gemini log edits itself ($rewindTo, $patch): with a line unread, the
+  // turns it removed or changed would be imported as they first stood.
+  if ((parsed.diagnostics.malformed_lines ?? 0) > 0) {
+    const id = parsed.sessions[0]?.id;
+    return {
+      sessions: [],
+      diagnostics: {
+        ...parsed.diagnostics,
+        sessions: 0,
+        user_turns: 0,
+        format_drift: true,
+        skipped: [{ index: 0, ...(id ? { id } : {}), reason: "malformed lines" }],
+      },
+    };
+  }
+  // A sub-agent's log sits in a folder below chats/: its user turns are
+  // another agent's prompt, never the person's own words.
+  if (!isGeminiSubagentPath(path)) return parsed;
+  return { ...parsed, sessions: parsed.sessions.map(({ ownerBasis: _drop, ...s }) => s) };
+}
+
+function parseTranscriptBytes(path: string, raw: Buffer, override: TranscriptFormat | undefined): ParsedExport | string {
   if (looksBinary(raw)) return `${path} is a binary file, not a transcript; nothing was imported`;
   const text = raw.toString("utf-8");
-  if (path.endsWith(".jsonl") || (override !== undefined && JSONL_TRANSCRIPT_FORMATS.has(override))) {
+  const legacyGemini = override === "gemini-cli" && path.endsWith(".json");
+  if (path.endsWith(".jsonl") || (override !== undefined && JSONL_TRANSCRIPT_FORMATS.has(override) && !legacyGemini)) {
     return parseTranscriptJsonl(text, raw.length, override);
   }
   let data: unknown;
@@ -163,7 +221,11 @@ function readTranscriptFile(path: string, override: TranscriptFormat | undefined
 
 /** Session logs under a directory, in a stable order; symlinks are not followed. */
 function sessionLogFiles(dir: string, override: TranscriptFormat | undefined): string[] {
-  const match = override === "codex" ? (n: string) => n.startsWith("rollout-") && n.endsWith(".jsonl") : (n: string) => n.endsWith(".jsonl");
+  const match = override === "codex"
+    ? (n: string) => n.startsWith("rollout-") && n.endsWith(".jsonl")
+    : override === "gemini-cli"
+      ? (n: string) => n.endsWith(".jsonl") || n.endsWith(".json")
+      : (n: string) => n.endsWith(".jsonl");
   const out: string[] = [];
   const walk = (d: string) => {
     for (const ent of readdirSync(d, { withFileTypes: true })) {
@@ -233,7 +295,7 @@ function readTranscriptDir(dir: string, override: TranscriptFormat | undefined):
   // A directory of nothing but empty logs is empty; any other file that
   // yielded nothing makes it drift.
   diag.format_drift = sessions.length === 0 && diag.bytes > 0 && diag.skipped.some(s =>
-    !["empty_session", "exec rollout", "subagent rollout"].includes(s.reason));
+    !["empty_session", "exec rollout", "subagent rollout", "subagent session"].includes(s.reason));
   return { sessions, diagnostics: diag };
 }
 
@@ -668,6 +730,9 @@ async function runPush(opts: TranscriptsCmdOptions): Promise<number> {
   if (looksBinary(read.buf)) return refuse(`${resolved.path} is a binary file, not a session log`);
   const parsed = parseTranscriptJsonl(read.buf.toString("utf-8"), read.buf.length);
   const d = parsed.diagnostics;
+  if (d.format !== null && !PUSH_TRANSCRIPT_FORMATS.has(d.format)) {
+    return refuse(`${resolved.path}: a ${d.format} log is imported with \`transcripts ingest\`, not pushed; nothing was sent`);
+  }
   if (d.user_turns_missing > 0) {
     return refuse(`${resolved.path}: assistant turns but no user turn (user_turns_missing); nothing was sent`, { diagnostics: d });
   }

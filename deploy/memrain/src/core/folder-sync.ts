@@ -37,6 +37,8 @@ import type { EmbedFn } from "./indexer.ts";
 import { deletePage, putPage, renamePage } from "./pages.ts";
 import { mirrorPage, removePageFromSearch } from "./page-index.ts";
 import { syncWikilinksForPage } from "./links.ts";
+import { imageFormat, imageOcrEnabled, imagePageText, isImageName, ocrImage } from "./image-ocr.ts";
+import type { LlmFn } from "./llm/haiku.ts";
 import { purgeFenceFactsForPage } from "./facts-reconcile.ts";
 import { logIngest } from "./ingest-log.ts";
 import { OperationError } from "./operation-error.ts";
@@ -69,12 +71,17 @@ const HEARTBEAT_MS = 60_000;
 const MASS_DELETE_COUNT = 50;
 const MASS_DELETE_SHARE = 0.25;
 const FAILURE_SAMPLE = 20;
+/** Marks an unsupported refusal made while image OCR was on: such a file is not an image, and is not read again for OCR. */
+const OCR_CHECKED = "image OCR checked: ";
 
 export interface FolderSyncOptions {
   /** Retire more than 50 pages, or more than 25% of the source's pages, in one run. */
   allowMassDelete?: boolean;
   /** Test seam for the search mirror's embeddings. */
   embedFn?: EmbedFn;
+  /** Test seams for image OCR (image-ocr.ts): the model call and the environment it reads its switch and cap from. */
+  ocrFn?: LlmFn;
+  env?: NodeJS.ProcessEnv;
 }
 
 export type FolderSyncStatus = "ok" | "partial" | "offline" | "locked";
@@ -237,11 +244,16 @@ class FolderRun {
 
   private async syncEntry(entry: FolderEntry, row: FolderFileRow | undefined): Promise<void> {
     const sameStat = row !== undefined && row.size === entry.size && row.mtime_ms === entry.mtimeMs;
-    if (sameStat && row.status === "synced") {
+    // An SVG synced before SVGs were read as such holds its raw markup: it is read once more.
+    const svgReread = row?.status === "synced" && /\.svg$/i.test(entry.rel) && await this.pageFormat(row.slug) !== "svg";
+    if (sameStat && row.status === "synced" && !svgReread) {
       this.result.unchanged++;
       return;
     }
-    if (sameStat && row.status === "failed" && !row.retryable && !unsupportedRefusalIsStale(row.reason_code, row.reason)) {
+    // An image refused as unsupported before OCR was switched on is read again now.
+    // Checked once by content (an image may carry any name): a file refused while OCR was on is marked so.
+    const imageNowRead = row?.reason_code === "unsupported" && imageOcrEnabled(this.opts.env) && !(row.reason ?? "").includes(OCR_CHECKED);
+    if (sameStat && row.status === "failed" && !row.retryable && !unsupportedRefusalIsStale(row.reason_code, row.reason) && !imageNowRead) {
       this.result.failed_unchanged++;
       return;
     }
@@ -260,14 +272,28 @@ class FolderRun {
       return;
     }
     const sha256 = sha256Hex(bytes);
-    if (row?.status === "synced" && row.sha256 === sha256) {
+    if (row?.status === "synced" && row.sha256 === sha256 && !svgReread) {
       await upsertFolderFile(this.storage.engine(), this.id, { ...row, size: entry.size, mtime_ms: entry.mtimeMs });
       this.result.unchanged++;
       return;
     }
-    const text = await fileText(bytes, basename(entry.rel));
+    const ocr = imageOcrEnabled(this.opts.env) && (isImageName(entry.rel) || imageFormat(bytes) !== null)
+      ? await ocrImage(this.storage.engine(), bytes, { ...(this.opts.ocrFn ? { llmFn: this.opts.ocrFn } : {}), ...(this.opts.env ? { env: this.opts.env } : {}) })
+      : null;
+    if (ocr?.status === "refused_empty") {
+      await this.fail(entry, slug, pageSha, "empty", "the image file is empty", false);
+      return;
+    }
+    if (ocr?.status === "failed") {
+      await this.fail(entry, slug, pageSha, "ocr_failed", "the image could not be read by the model; it is tried again", true);
+      return;
+    }
+    const text = ocr !== null && ocr.status !== "unsupported"
+      ? { ok: true as const, text: imagePageText(basename(entry.rel), ocr), format: "image" }
+      : await fileText(bytes, basename(entry.rel));
     if (!text.ok) {
-      await this.fail(entry, slug, pageSha, text.code, text.reason, !extractFailureIsFinal(text.code));
+      const checked = text.code === "unsupported" && imageOcrEnabled(this.opts.env) ? `${OCR_CHECKED}${text.reason}` : text.reason;
+      await this.fail(entry, slug, pageSha, text.code, checked, !extractFailureIsFinal(text.code));
       return;
     }
     const move = row === undefined ? await this.moveFrom(sha256, slug) : false;
@@ -288,10 +314,27 @@ class FolderRun {
     else if (outcome === "created") this.result.created++;
     else if (outcome === "updated") this.result.updated++;
     else this.result.unchanged++;
+    if (ocr?.status === "capped") {
+      // The page holds the file name only; the file is read again once the day's OCR budget allows.
+      await upsertFolderFile(this.storage.engine(), this.id, {
+        rel_path: entry.rel, slug, size: entry.size, mtime_ms: entry.mtimeMs, sha256,
+        status: "failed", reason_code: "ocr_capped", reason: "today's image OCR budget is spent; the page holds the file name until it is read", retryable: true,
+      });
+      return;
+    }
     await upsertFolderFile(this.storage.engine(), this.id, {
       rel_path: entry.rel, slug, size: entry.size, mtime_ms: entry.mtimeMs, sha256,
       status: "synced", reason_code: null, reason: null, retryable: false,
     });
+  }
+
+  /** The extraction format the file's page was written with, or null. */
+  private async pageFormat(slug: string): Promise<string | null> {
+    const r = await this.storage.engine().query<{ format: string | null }>(
+      `SELECT compiled_truth->'source_file'->>'format' AS format FROM pages WHERE slug = $1 AND source_id = $2 AND deleted_at IS NULL`,
+      [slug, this.id],
+    );
+    return r.rows[0]?.format ?? null;
   }
 
   private newSlug(rel: string): string {

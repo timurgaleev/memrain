@@ -84,6 +84,8 @@ as `application/pdf`) read:
 | PowerPoint (`.pptx`, `.ppt`), OpenDocument slides (`.odp`) | each slide headed `## Slide <n>`; no speaker notes |
 | Outlook messages (`.msg`) | `Subject`, `From`, `To`, `Cc`, `Date` and `Attachments` lines, then the plain-text body (or the HTML body read as HTML when there is no plain one); attachments are listed by name and never opened |
 | HTML, CSV, plain text and markdown | as text (HTML tags, scripts and styles dropped) |
+| SVG | the text it shows: `<title>`, `<desc>` and `<text>`, one line each; scripts, styles, embedded HTML, metadata and attributes dropped |
+| Images (PNG, JPEG, GIF, WebP), folder sources only | with `MEMRAIN_IMAGE_OCR=1`, the text a vision model reads from the image (about $0.003 each, under `MEMRAIN_IMAGE_OCR_DAILY_USD`); past that cap the page holds the file name until a later sync. Off by default |
 
 The format is taken from the bytes, not the file name. Each file is capped
 (`MEMRAIN_FILE_EXTRACT_MAX_BYTES`, 20 MiB in; `MEMRAIN_FILE_EXTRACT_MAX_CHARS`,
@@ -384,6 +386,18 @@ What happens on each run:
 
 Embedding the new pages costs a little, so syncing needs a daily budget. The
 whole switch-on order is in [connectors/ENABLE.md](./connectors/ENABLE.md).
+
+Meeting pages no connector wrote (a note you saved, a call you imported with
+`memrain import --calls`) get the same "who attended" links from their own
+attendee lines: the `attendees` / `participants` fields, an `Attendees:` or
+`Participants:` line, or the list under an `## Attendees` heading. Only an
+exact match links a person: an email one person page declares, or a full name
+that exactly one person page carries as its title or alias. A first name
+alone, a name two pages share, and a declined or optional attendee link
+nobody. Every write of such a page re-derives its links; for the pages already
+stored, `memrain attendance backfill` previews how many pages and links would
+change, and `--apply --expect <hash>` applies exactly that plan. No model is
+called.
 
 ## 9. Who wrote it: trust tiers and the write gate
 

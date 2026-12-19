@@ -36,6 +36,7 @@ export type SourceKind =
   | "meeting"
   | "folder"
   | "drive"
+  | "contacts"
   | "other";
 
 export const SOURCE_KINDS: readonly SourceKind[] = [
@@ -51,11 +52,12 @@ export const SOURCE_KINDS: readonly SourceKind[] = [
   "meeting",
   "folder",
   "drive",
+  "contacts",
   "other",
 ];
 
 /** Kinds whose text someone outside the brain wrote: senders, attendees, issue authors. */
-export const EXTERNAL_SOURCE_KINDS: readonly SourceKind[] = ["github", "mailbox", "calendar", "webhook", "chat", "meeting", "drive"];
+export const EXTERNAL_SOURCE_KINDS: readonly SourceKind[] = ["github", "mailbox", "calendar", "webhook", "chat", "meeting", "drive", "contacts"];
 
 export type SyncPolicy = "synced" | "local-only" | "mirror";
 export type IndexedPolicy = "verbatim" | "hashed-only" | "tombstoned";

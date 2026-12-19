@@ -130,6 +130,7 @@ describe("doctor", () => {
       "facts-without-entity-pages",
       "federation-health",
       "fence-rows-without-markers",
+      "image-ocr",
       "index-spread",
       "invalid-indexes",
       "jsonb-integrity",

@@ -25,11 +25,13 @@ export type ConnectorService =
   | "teams_transcripts"
   | "google_drive"
   | "onedrive"
-  | "sharepoint";
+  | "sharepoint"
+  | "google_contacts"
+  | "outlook_contacts";
 
-export type ConnectorDataKind = "mail" | "calendar" | "chat" | "meeting" | "file";
+export type ConnectorDataKind = "mail" | "calendar" | "chat" | "meeting" | "file" | "contact";
 
-export const CONNECTOR_KINDS: readonly ConnectorDataKind[] = ["mail", "calendar", "chat", "meeting", "file"];
+export const CONNECTOR_KINDS: readonly ConnectorDataKind[] = ["mail", "calendar", "chat", "meeting", "file", "contact"];
 
 /** The `sources.kind` a connector of each data kind writes into. */
 export const SOURCE_KIND_FOR: Readonly<Record<ConnectorDataKind, string>> = {
@@ -38,6 +40,7 @@ export const SOURCE_KIND_FOR: Readonly<Record<ConnectorDataKind, string>> = {
   chat: "chat",
   meeting: "meeting",
   file: "drive",
+  contact: "contacts",
 };
 
 export interface Person {
@@ -195,6 +198,21 @@ export interface DriveFile {
   truncated: boolean;
 }
 
+/** One address-book entry, as a contacts adapter reads it (google/contacts.ts, microsoft/contacts.ts). */
+export interface Contact {
+  /** The provider's id for the contact. */
+  id: string;
+  displayName: string | null;
+  /** Lowercased addresses written on the contact itself. */
+  emails: string[];
+  /** Phone numbers as the provider gives them (canonical form when it has one). */
+  phones: string[];
+  organization: string | null;
+  title: string | null;
+  /** ISO-8601 of the contact's last change, when the provider names one. */
+  updatedAt: string | null;
+}
+
 export interface ConnectorContext {
   service: ConnectorService;
   /** The connected account's own identity (email or workspace). Hashed before it reaches a page. */
@@ -268,6 +286,8 @@ export const SERVICE_PROVIDER: Readonly<Record<ConnectorService, string>> = {
   google_drive: "google",
   onedrive: "microsoft",
   sharepoint: "microsoft",
+  google_contacts: "google",
+  outlook_contacts: "microsoft",
 };
 
 /**

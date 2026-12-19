@@ -86,6 +86,27 @@ docker exec deploy-memrain-1 bun run src/cli.ts waiting sweep
 Items stored before this version get their reply state the next time they
 change upstream.
 
+### Promises and decisions read by a model (optional)
+
+The rules above read headers only. With `MEMRAIN_LOOPS_EXTRACT=1` and the
+`loops_extract` daemon enabled, a cheap model (Haiku) also reads each mail
+thread active in the last 30 days, once per change of its page, and opens what
+it states in words: promises you made (`commitment_owed_by_me`), promises made
+to you (`commitment_owed_to_me`) and questions or choices nobody has settled
+(`decision_pending`). Each such loop (`detector: llm_extract`) carries the
+sentence that proves it; an item whose sentence is not in the thread is
+dropped. A thread the header rules already hold a loop of the same type for
+gets no second one, and a later message that settles an item closes its loop
+(`closed_by: llm_resolved`). Mail that opts out of model reads, and muted
+senders and threads, are never sent. It spends at most
+`MEMRAIN_DAEMON_LOOPS_EXTRACT_MAX_USD_PER_DAY` (default $0.50; about $0.0003
+a thread):
+
+```sh
+docker exec deploy-memrain-1 bun run src/cli.ts config set MEMRAIN_LOOPS_EXTRACT 1
+docker exec deploy-memrain-1 bun run src/cli.ts daemons enable loops_extract
+```
+
 ## Read the list
 
 ```sh

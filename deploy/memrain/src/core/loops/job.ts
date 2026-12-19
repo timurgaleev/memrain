@@ -1,5 +1,5 @@
 /**
- * The `loops_sweep` and `loops_reply_judge` job handlers behind the
+ * The `loops_sweep`, `loops_reply_judge` and `loops_extract` job handlers behind the
  * scheduler's gate (MEMRAIN_DAEMONS, pauses, the daemon's enabled switch, and
  * for the paid judge the daemon's wallet). One run works on the one source
  * the scheduler queued it for.
@@ -8,7 +8,8 @@ import type { Engine } from "../engine/interface.ts";
 import { registerDaemonHandler } from "../daemons/scheduler.ts";
 import { DEFAULT_DAEMON_SOURCE } from "../daemons/registry.ts";
 import type { LlmFn } from "../llm/haiku.ts";
-import { LOOPS_REPLY_JUDGE_DAEMON, LOOPS_SWEEP_DAEMON, replyJudgeEnabled } from "./daemon.ts";
+import { LOOPS_EXTRACT_DAEMON, LOOPS_REPLY_JUDGE_DAEMON, LOOPS_SWEEP_DAEMON, replyJudgeEnabled } from "./daemon.ts";
+import { extractLoops, loopsExtractEnabled } from "./extract.ts";
 import { judgeReplyLoops } from "./reply-judge.ts";
 import { sweepLoops } from "./store.ts";
 
@@ -26,5 +27,14 @@ export function registerLoopsReplyJudgeDaemon(engine: Engine, opts: { env?: Node
     if (!replyJudgeEnabled(opts.env ?? process.env)) return { skipped: "feature_off" };
     const sourceId = typeof payload.sourceId === "string" ? payload.sourceId : DEFAULT_DAEMON_SOURCE;
     return { ...await judgeReplyLoops(engine, sourceId, opts.llmFn ? { llmFn: opts.llmFn } : {}) };
+  }, opts.env ? { env: opts.env } : {});
+}
+
+/** Accept the `loops_extract` kind in this process; serve calls this at boot. Reads nothing while MEMRAIN_LOOPS_EXTRACT is off. */
+export function registerLoopsExtractDaemon(engine: Engine, opts: { env?: NodeJS.ProcessEnv; llmFn?: LlmFn } = {}): void {
+  registerDaemonHandler(engine, LOOPS_EXTRACT_DAEMON, async (payload) => {
+    if (!loopsExtractEnabled(opts.env ?? process.env)) return { skipped: "feature_off" };
+    const sourceId = typeof payload.sourceId === "string" ? payload.sourceId : DEFAULT_DAEMON_SOURCE;
+    return { ...await extractLoops(engine, sourceId, opts.llmFn ? { llmFn: opts.llmFn } : {}) };
   }, opts.env ? { env: opts.env } : {});
 }

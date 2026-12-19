@@ -66,6 +66,7 @@ import { microsoftDriveAdapter, ONEDRIVE_SERVICE, SHAREPOINT_SERVICE } from "./d
 import { OUTLOOK_MAIL_SERVICE, outlookMailAdapter, outlookMailService } from "./mail.ts";
 import { TEAMS_CHAT_SERVICE, teamsChatAdapter } from "./teams-chat.ts";
 import { TEAMS_TRANSCRIPTS_SERVICE, teamsTranscriptsAdapter } from "./teams-transcripts.ts";
+import { MICROSOFT_CONTACTS_READ, OUTLOOK_CONTACTS_SERVICE, outlookContactsAdapter } from "./contacts.ts";
 
 export { GRAPH_API_ORIGIN } from "./graph-client.ts";
 export { OUTLOOK_CALENDAR_SERVICE } from "./calendar.ts";
@@ -261,6 +262,8 @@ export function microsoftProvider(): ConnectorProvider {
       // Files are read only where the owner connected them: no other connect asks for these.
       [ONEDRIVE_SERVICE]: { scopes: [FILES_READ_ALL], sourceKinds: ["drive"], explicitOnly: true },
       [SHAREPOINT_SERVICE]: { scopes: [SITES_READ_ALL], sourceKinds: ["drive"], explicitOnly: true },
+      // The address book, into an owner-only contacts source (migration 234).
+      [OUTLOOK_CONTACTS_SERVICE]: { scopes: [MICROSOFT_CONTACTS_READ], sourceKinds: ["contacts"], explicitOnly: true },
     },
     authorizeParams: { response_mode: "query", prompt: "select_account" },
     optionalGrantScopes: OIDC_SCOPES,
@@ -281,6 +284,7 @@ export function microsoftProvider(): ConnectorProvider {
         if (services.includes(TEAMS_CHAT_SERVICE)) return teamsChatAdapter(account, ctx);
         if (services.includes(TEAMS_TRANSCRIPTS_SERVICE)) return teamsTranscriptsAdapter(account, ctx);
         if (services.includes(ONEDRIVE_SERVICE) || services.includes(SHAREPOINT_SERVICE)) return microsoftDriveAdapter(account, ctx);
+        if (services.includes(OUTLOOK_CONTACTS_SERVICE)) return outlookContactsAdapter(account, ctx);
         return outlookCalendarAdapter(account, ctx);
       },
       sharedBudget: (account, env) => ({ key: graphTenantKey(account), minSpacingMs: GRAPH_TENANT_SPACING_MS, requestsPerRun: requestsPerRun(env) }),

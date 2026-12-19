@@ -686,7 +686,7 @@ export const MIN_ENV_RETENTION_DAYS = 30;
 /**
  * Days per kind; null keeps pages while the item exists upstream. A file is
  * kept until it is deleted, trashed or unshared at the provider: its last
- * edit says nothing about whether it still matters.
+ * edit says nothing about whether it still matters. So is a contact.
  */
 export const DEFAULT_RETENTION_DAYS: Readonly<Record<ConnectorDataKind, number | null>> = {
   mail: 180,
@@ -694,6 +694,7 @@ export const DEFAULT_RETENTION_DAYS: Readonly<Record<ConnectorDataKind, number |
   calendar: 365,
   meeting: 365,
   file: null,
+  contact: null,
 };
 
 /**

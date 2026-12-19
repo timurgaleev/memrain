@@ -16,7 +16,7 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
-import { JSONL_TRANSCRIPT_FORMATS, type TranscriptFormat, type TranscriptSession } from "./types.ts";
+import { PUSH_TRANSCRIPT_FORMATS, type TranscriptFormat, type TranscriptSession } from "./types.ts";
 
 export const TRANSCRIPT_PUSH_CONTENT_TYPE = "application/x-memrain-transcript+jsonl";
 export const DEFAULT_TRANSCRIPT_PUSH_MAX_BYTES = 8 * 1024 * 1024;
@@ -171,7 +171,7 @@ export function sessionsFromPayload(v: unknown): TranscriptSession[] | string {
   for (const s of v) {
     if (s === null || typeof s !== "object") return "a session must be an object";
     const r = s as Record<string, unknown>;
-    if (typeof r["format"] !== "string" || !JSONL_TRANSCRIPT_FORMATS.has(r["format"] as TranscriptFormat)) {
+    if (typeof r["format"] !== "string" || !PUSH_TRANSCRIPT_FORMATS.has(r["format"] as TranscriptFormat)) {
       return "a pushed session must be a codex or claude-code log";
     }
     if (typeof r["id"] !== "string" || r["id"] === "") return "a session needs an id";

@@ -29,11 +29,12 @@ export const OWNER_SOURCE_ID = "default";
 export const UNSHARED_SOURCE_KINDS: readonly string[] = ["transcript", "meeting"];
 
 /**
- * Personal mail, calendar, drive and chat kinds: a key that names no source
- * never reads them, whether federated or not (core/read-shared.ts
- * narrowGroupOnlyScope); a collection or a grant that names them does.
+ * Personal mail, calendar, drive, chat and contacts kinds: a key that names
+ * no source never reads them, whether federated or not (core/read-shared.ts
+ * narrowGroupOnlyScope); a collection or a grant that names them does,
+ * except a contacts source, which stays owner-only (migration 234).
  */
-export const GROUP_ONLY_SOURCE_KINDS: readonly string[] = ["mailbox", "calendar", "drive", "chat"];
+export const GROUP_ONLY_SOURCE_KINDS: readonly string[] = ["mailbox", "calendar", "drive", "chat", "contacts"];
 
 export interface GroupRecord {
   id: string;

@@ -44,7 +44,7 @@ import { daemonSchedulerHealth, startDaemonScheduler, stopDaemonScheduler } from
 import { registerConnectorRuntimeIfEnabled } from "../core/connectors/runtime.ts";
 import { registerConnectorRevoke } from "../core/connectors/revocations.ts";
 import { registerNotificationsDaemon } from "../core/notifications/job.ts";
-import { registerLoopsReplyJudgeDaemon, registerLoopsSweepDaemon } from "../core/loops/job.ts";
+import { registerLoopsExtractDaemon, registerLoopsReplyJudgeDaemon, registerLoopsSweepDaemon } from "../core/loops/job.ts";
 import { registerDigestDaemon } from "../core/digest/job.ts";
 import { registerFolderSyncDaemon, stopFolderWatchers } from "../core/folder-watch.ts";
 import { recordBootState } from "../core/settings-effective.ts";
@@ -676,6 +676,7 @@ export function startBackgroundWork(
   registerLoopsSweepDaemon(storage.engine());
   // The reply judge: paid (Haiku), judges nothing without MEMRAIN_LOOPS_REPLY_JUDGE=1, and off until the operator enables it.
   registerLoopsReplyJudgeDaemon(storage.engine());
+  registerLoopsExtractDaemon(storage.engine());
   // The morning digest: free, sends nothing without MEMRAIN_DIGEST=1, and off until the operator enables it.
   registerDigestDaemon(storage.engine());
   // Folder sources: off until enabled; runs here also start the folder watches.

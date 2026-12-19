@@ -58,7 +58,7 @@ import {
   TRANSCRIPT_PUSH_CONTENT_TYPE,
   transcriptPushMaxBytes,
 } from "../core/transcripts/push.ts";
-import { JSONL_TRANSCRIPT_FORMATS } from "../core/transcripts/types.ts";
+import { PUSH_TRANSCRIPT_FORMATS } from "../core/transcripts/types.ts";
 
 export { INGEST_CAPTURE_JOB_KIND, TRANSCRIPTS_INGEST_JOB_KIND };
 
@@ -168,6 +168,7 @@ const INGEST_DOCUMENT_TYPES: ReadonlyMap<string, string> = new Map([
   ["application/vnd.ms-powerpoint", "ppt"],
   ["application/vnd.ms-outlook", "msg"],
   ["application/rtf", "rtf"],
+  ["image/svg+xml", "svg"],
 ]);
 
 /**
@@ -606,6 +607,9 @@ async function handleTranscriptPush(deps: IngestRouteDeps, auth: AuthInfo, buf: 
   const sourceId = writeSourceRaw ?? "default";
 
   const { sessions, diagnostics } = parseTranscriptJsonl(new TextDecoder().decode(buf), buf.byteLength);
+  if (diagnostics.format !== null && !PUSH_TRANSCRIPT_FORMATS.has(diagnostics.format)) {
+    return err(415, "unsupported_transcript", "a transcript push takes a Codex or Claude Code session log");
+  }
   if (diagnostics.user_turns_missing > 0) {
     return err(
       400,
@@ -625,7 +629,7 @@ async function handleTranscriptPush(deps: IngestRouteDeps, auth: AuthInfo, buf: 
         `${diagnostics.malformed_lines ?? 0} malformed lines${reasons ? `, ${reasons}` : ""}); nothing was queued`,
     );
   }
-  if (sessions.some((s) => !JSONL_TRANSCRIPT_FORMATS.has(s.format))) {
+  if (sessions.some((s) => !PUSH_TRANSCRIPT_FORMATS.has(s.format))) {
     return err(415, "unsupported_transcript", "a transcript push takes a Codex or Claude Code session log");
   }
 

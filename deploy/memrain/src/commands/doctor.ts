@@ -106,6 +106,8 @@ import {
 import { VERSION } from "../version.ts";
 import { legacyEnv, type LegacyEnvReport } from "../core/env-compat.ts";
 import { classifyLegacyRows, listRuntimeConfig } from "../core/runtime-config.ts";
+import { checkImageOcr } from "../core/image-ocr.ts";
+import type { Engine } from "../core/engine/interface.ts";
 
 /**
  * Detail line for the engine check.
@@ -493,6 +495,7 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<void> {
       ["connector-health", checkConnectorHealth],
       ["connector-accounts", checkConnectorAccounts],
       ["spend-wallet", checkSpendWallet],
+      ["image-ocr", (engine: Engine) => checkImageOcr(engine)],
       ["notifications", checkNotifications],
       ["embed-backlog", checkEmbedBacklog],
       ["contextual-coverage", checkContextualCoverage],

@@ -971,6 +971,7 @@ const DAEMON_LABELS: Record<string, string> = {
   connector_sync: "Sync connected accounts",
   loops_sweep: "Find mail waiting for your reply",
   loops_reply_judge: "Close mail that needs no reply",
+  loops_extract: "Find promises and open decisions in mail",
   notifications: "Send alerts",
   digest: "Morning digest",
   folder_sync: "Sync watched folders",

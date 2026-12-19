@@ -1,7 +1,7 @@
 /**
  * Plain text out of the document files people keep: PDF, Word, Excel and
  * PowerPoint (OOXML and the 97-2003 binary formats), Outlook messages (.msg),
- * their OpenDocument twins, RTF, HTML, CSV and plain text. Pages, sheets and
+ * their OpenDocument twins, RTF, HTML, CSV, SVG (the text it shows) and plain text. Pages, sheets and
  * slides are headed `## Page <n>`, `## Sheet: <name>` and `## Slide <n>` so a
  * reader (and the chunker) can tell where text sits.
  *
@@ -32,6 +32,7 @@ import { runIsolated } from "./file-extract/isolate.ts";
 import { extractPpt } from "./file-extract/ppt.ts";
 import { extractRtf } from "./file-extract/rtf.ts";
 import { walkXml } from "./file-extract/xml.ts";
+import { extractSvgText, xmlBodyStart } from "./file-extract/svg.ts";
 import { extractXls } from "./file-extract/xls.ts";
 import { isZip, ZipArchive } from "./file-extract/zip.ts";
 
@@ -40,7 +41,7 @@ export type { ExtractFailureCode, ExtractLimits };
 /** The Office 97-2003 binary formats and Outlook messages, all inside a compound file. */
 export type CompoundFormat = "doc" | "xls" | "ppt" | "msg";
 
-export type ExtractFormat = "pdf" | OfficeFormat | CompoundFormat | "rtf" | "html" | "csv" | "text";
+export type ExtractFormat = "pdf" | OfficeFormat | CompoundFormat | "rtf" | "html" | "csv" | "svg" | "text";
 
 export type ExtractResult =
   | { ok: true; text: string; format: ExtractFormat; parts: number; truncated: boolean }
@@ -95,7 +96,7 @@ export function unsupportedRefusalIsStale(code: string | null | undefined, reaso
 }
 
 /** Formats that need converting; text, CSV and HTML are already readable as text. */
-const DOCUMENT_FORMATS: ReadonlySet<ExtractFormat> = new Set(["pdf", "docx", "xlsx", "pptx", "odt", "ods", "odp", "doc", "xls", "ppt", "msg", "rtf"]);
+const DOCUMENT_FORMATS: ReadonlySet<ExtractFormat> = new Set(["pdf", "docx", "xlsx", "pptx", "odt", "ods", "odp", "doc", "xls", "ppt", "msg", "rtf", "svg"]);
 
 const TEXT_EXTENSIONS: Readonly<Record<string, ExtractFormat>> = {
   ".html": "html",
@@ -110,6 +111,14 @@ const OOXML_EXTENSIONS: Readonly<Record<string, OfficeFormat>> = { ".docx": "doc
 function isPdf(bytes: Uint8Array): boolean {
   const head = new TextDecoder("latin1").decode(bytes.subarray(0, 1024));
   return head.includes("%PDF-");
+}
+
+/** An SVG document: `<svg` as the first element. */
+function isSvg(bytes: Uint8Array): boolean {
+  // A prolog longer than this (comments, a doctype) is not taken for an SVG's unless the name says .svg.
+  const head = new TextDecoder("utf-8").decode(bytes.subarray(0, 65_536));
+  const at = xmlBodyStart(head);
+  return at >= 0 && /^<svg[\s>]/i.test(head.slice(at, at + 5));
 }
 
 function isRtf(bytes: Uint8Array): boolean {
@@ -147,6 +156,7 @@ function detect(bytes: Uint8Array, filename: string, budget: TextBudget): Detect
   if (isCompoundFile(bytes)) return detectCompound(bytes, ext);
   if (isRtf(bytes)) return { format: "rtf" };
   if (looksBinary(bytes)) return null;
+  if (ext === ".svg" || isSvg(bytes)) return { format: "svg" };
   return { format: TEXT_EXTENSIONS[ext] ?? "text" };
 }
 
@@ -233,6 +243,8 @@ async function run(found: Detected, bytes: Uint8Array, budget: TextBudget): Prom
       return extractHtml(bytes, budget);
     case "csv":
       return extractCsv(bytes, budget);
+    case "svg":
+      return extractSvg(bytes, budget);
     case "text":
       budget.push(decodeUtf8(bytes));
       return 1;
@@ -262,6 +274,15 @@ function extractCsv(bytes: Uint8Array, budget: TextBudget): number {
   const lines = decodeUtf8(bytes).split(/\r?\n/);
   if (lines.length > budget.limits.maxRows) budget.markTruncated();
   budget.push(lines.slice(0, budget.limits.maxRows).join("\n"));
+  return 1;
+}
+
+/** The text an SVG shows (file-extract/svg.ts); a malformed prolog is refused. */
+function extractSvg(bytes: Uint8Array, budget: TextBudget): number {
+  const xml = decodeUtf8(bytes);
+  const start = xmlBodyStart(xml);
+  if (start < 0) throw new ExtractFailure("corrupt", "the SVG's prolog is malformed");
+  extractSvgText(xml.slice(start), budget);
   return 1;
 }
 

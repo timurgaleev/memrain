@@ -1,0 +1,11 @@
+{"sessionId":"gem-sess-1","projectHash":"abc123","startTime":"2026-12-09T10:00:00.000Z","lastUpdated":"2026-12-09T10:05:00.000Z","kind":"main"}
+{"id":"m1","timestamp":"2026-12-09T10:00:05.000Z","type":"user","content":[{"text":"Which vendor did we pick for the widget-co pilot?"}]}
+{"id":"m2","timestamp":"2026-12-09T10:00:09.000Z","type":"gemini","content":[{"text":"Checking the notes.","thought":true},{"text":"You picked Acme Rentals for the pilot."}]}
+{"id":"m3","timestamp":"2026-12-09T10:00:10.000Z","type":"info","content":"Tool output truncated"}
+{"id":"m4","timestamp":"2026-12-09T10:01:00.000Z","type":"user","content":"Draft a reply to the old thread"}
+{"id":"m5","timestamp":"2026-12-09T10:01:04.000Z","type":"gemini","content":"Here is a draft that should be dropped by the rewind."}
+{"$rewindTo":"m4"}
+{"id":"m6","timestamp":"2026-12-09T10:02:00.000Z","type":"user","content":"Remind me to follow up on Thursday"}
+{"id":"m7","timestamp":"2026-12-09T10:02:03.000Z","type":"gemini","content":"Placeholder answer"}
+{"$patch":{"id":"m7","content":[{"text":"Noted: follow up with Acme on Thursday."}]}}
+{"id":"m8","timestamp":"2026-12-09T10:02:05.000Z","type":"gemini","content":[{"functionCall":{"name":"read_file","args":{}}}]}

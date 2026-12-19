@@ -371,6 +371,7 @@ export const COMMAND_FLAGS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ["member", new Set(["--all", "--clear", "--client", "--email", "--enrollment", "--name", "--token"])],
   ["identity", new Set(["--json", "--member"])],
   ["speaker", new Set(["--preview", "--apply", "--expect", "--json"])],
+  ["attendance", new Set(["--preview", "--apply", "--expect", "--json"])],
   ["facts", new Set(["--preview", "--apply", "--expect", "--undo", "--json"])],
   ["collections", new Set(["--accept-dropped", "--accept-no-open-collection", "--accept-unbound-owner-ceiling", "--apply", "--client", "--dry-run", "--enrollment", "--expected-revision", "--group", "--json", "--name", "--open", "--oracle-hash", "--restricted", "--token"])],
   ["access", new Set(["--expect", "--source", "--yes"])],
@@ -406,7 +407,7 @@ export const SAFETY_FLAG_COMMANDS: ReadonlyMap<string, ReadonlySet<string>> = ne
       "connectors", "import", "migrate-engine", "reindex", "skillify", "transcripts", "waiting", "write-gate",
     ]),
   ],
-  ["--apply", new Set(["code", "collections", "config", "embed", "import", "mirror-adopt", "erase", "atoms-retire", "purge-leftovers", "eval-prune", "page-retype", "quarantine", "search", "secrets", "transcripts", "connectors", "sources", "speaker", "facts"])],
+  ["--apply", new Set(["code", "collections", "config", "embed", "import", "mirror-adopt", "erase", "atoms-retire", "purge-leftovers", "eval-prune", "page-retype", "quarantine", "search", "secrets", "transcripts", "connectors", "sources", "speaker", "attendance", "facts"])],
   ["--fix", new Set(["lint", "skillpack"])],
 ]);
 

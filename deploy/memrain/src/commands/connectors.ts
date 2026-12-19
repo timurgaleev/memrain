@@ -55,6 +55,7 @@ import { runRotateKek } from "./connectors-vault.ts";
 import { runGmailWiden } from "./connectors-gmail-widen.ts";
 import { runConnectorFacts } from "./connectors-facts.ts";
 import { runRevocationsCmd } from "./connectors-revocations.ts";
+import { runConnectorsContacts } from "./connectors-contacts.ts";
 
 export interface ConnectorsCmdOptions {
   /** `github`, `status`, `redact-meetings` or `rotate-kek`. */
@@ -347,6 +348,18 @@ export async function runConnectors(opts: ConnectorsCmdOptions): Promise<number>
       accountId: opts.action, days: opts.days,
       ...(opts.apply ? { apply: true } : {}), ...(opts.planHash !== undefined ? { planHash: opts.planHash } : {}),
       ...(opts.json ? { json: true } : {}), ...(opts.configPath ? { configPath: opts.configPath } : {}),
+    });
+  }
+  if (opts.sub === "contacts") {
+    if (opts.yes || opts.dryRun || opts.days !== undefined || opts.expect !== undefined) {
+      console.error("memrain connectors contacts: takes <account-id>, then --apply --plan-hash <hash>, and --json");
+      return 2;
+    }
+    return runConnectorsContacts({
+      accountId: opts.action,
+      ...(opts.apply ? { apply: true } : {}), ...(opts.planHash !== undefined ? { planHash: opts.planHash } : {}),
+      ...(opts.json ? { json: true } : {}), ...(opts.configPath ? { configPath: opts.configPath } : {}),
+      ...(opts.storage ? { storage: opts.storage } : {}), ...(opts.fetch ? { fetch: opts.fetch } : {}),
     });
   }
   if (opts.sub === "tiers") {

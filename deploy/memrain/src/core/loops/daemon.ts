@@ -9,6 +9,7 @@
  */
 import type { Engine } from "../engine/interface.ts";
 import type { DaemonSpec, DaemonTarget } from "../daemons/registry.ts";
+import { loopsExtractSources } from "./extract.ts";
 
 export const LOOPS_SWEEP_JOB_KIND = "loops_sweep";
 
@@ -84,5 +85,30 @@ export const LOOPS_REPLY_JUDGE_DAEMON: DaemonSpec = {
   timeoutMs: 10 * 60_000,
   spreadMs: 10 * 60_000,
   // A failed run is redone by the next window; loops without a verdict are asked again then.
+  maxRetries: 0,
+};
+
+export const LOOPS_EXTRACT_JOB_KIND = "loops_extract";
+
+/**
+ * `loops_extract`: every 30 minutes, at :05 and :35, the utility model reads
+ * the recent mail threads it has not read at their current revision and opens
+ * the commitments and pending decisions in them (extract.ts). Paid: it waits
+ * for the brain-wide daily cap and spends at most its own day cap, $0.50 unless
+ * its MEMRAIN_DAEMON_<NAME>_MAX_USD_PER_DAY cap says otherwise. Off by default,
+ * and needs MEMRAIN_LOOPS_EXTRACT=1 as well.
+ */
+export const LOOPS_EXTRACT_DAEMON: DaemonSpec = {
+  name: "loops_extract",
+  kind: LOOPS_EXTRACT_JOB_KIND,
+  schedule: { cron: "5,35 * * * *" },
+  lane: "short",
+  paid: true,
+  defaultCapUsdPerDay: 0.5,
+  defaultEnabled: false,
+  targets: async (engine) => (await loopsExtractSources(engine)).map((sourceId) => ({ sourceId })),
+  timeoutMs: 10 * 60_000,
+  spreadMs: 10 * 60_000,
+  // A failed run is redone by the next window; unread revisions are read then.
   maxRetries: 0,
 };

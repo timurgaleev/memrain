@@ -38,6 +38,8 @@ const DEFAULT_WEIGHTS: Record<SourceKind, number> = {
   folder: 1.0,
   // Files a connector mirrors from a cloud drive: documents, but outside text.
   drive: 0.9,
+  // The owner's address book: one short person page per contact.
+  contacts: 0.6,
   other: 0.8,
 };
 

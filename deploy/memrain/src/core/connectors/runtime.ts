@@ -28,6 +28,7 @@ import {
 import { recordAccountRun } from "./account-status.ts";
 import { ConnectorClient, connectorRequestTimeoutMs, type FetchFn, type TokenSource } from "./client.ts";
 import { enrichConnectorPage } from "./enrich-deterministic.ts";
+import { onContactDeleted, resettleContactIdentities, settleContactIdentity } from "./contacts.ts";
 import { recordLoopThread } from "../loops/store.ts";
 import { limiterFor } from "./limiter.ts";
 import { accountRef, OAUTH_CLIENT_ID, ownAddresses, PASTED_TOKEN, PROVIDER_USER_ID, type ConnectorDataKind } from "./model.ts";
@@ -43,8 +44,11 @@ import { createTokenProvider, tokenEndpointRefresh, type CredentialStore, type R
 import { OAuthClientRejectedError, ProviderCannotSyncError, ReauthRequiredError } from "./types.ts";
 import { connectorsStatus, loadKek, type Kek } from "./vault.ts";
 
+/** The services of a contacts account (google/contacts.ts, microsoft/contacts.ts). */
+const CONTACT_SERVICES: ReadonlySet<string> = new Set(["contacts", "outlook_contacts"]);
+
 const MAX_REASON = 200;
-/** Every kind a connector page can be; a sweep finds nothing for kinds the account never wrote. */
+/** Every kind swept for age (contacts stay until deleted upstream); a sweep finds nothing for kinds the account never wrote. */
 const RETENTION_KINDS: readonly ConnectorDataKind[] = ["mail", "calendar", "chat", "meeting", "file"];
 const DEFAULT_REASON = "the provider will not renew the credential; reconnect the account";
 /** Longest a run of a self-metered key waits for the provider; past it the run ends and the next one goes on. */
@@ -378,11 +382,22 @@ export function connectorRuntime(storage: Storage, opts: ConnectorRuntimeOptions
         onUpstreamDelete: async (st, item) => {
           if (item.pageSlug === null) return;
           // A page that is already gone, or was never this account's, is left alone: nothing to delete.
-          await softDeleteUpstreamPage(st, scope, { slug: item.pageSlug, externalId: item.externalId });
+          const r = await softDeleteUpstreamPage(st, scope, { slug: item.pageSlug, externalId: item.externalId });
+          // A contact's identity link and waiting review go with its page.
+          if (r.deleted) await onContactDeleted(engine, account.sourceId, item.pageSlug);
         },
-        sweepRetention: async (st) =>
-          (await sweepRetention(st, scope, { accountId: account.id, kinds: RETENTION_KINDS, env, ...(opts.now ? { now: opts.now } : {}) })).deleted.length,
+        sweepRetention: async (st) => {
+          const n = (await sweepRetention(st, scope, { accountId: account.id, kinds: RETENTION_KINDS, env, ...(opts.now ? { now: opts.now } : {}) })).deleted.length;
+          // Contacts are never swept for age; their identity links are checked again instead.
+          if ((account.services ?? []).some((s) => CONTACT_SERVICES.has(s))) await resettleContactIdentities(engine, account.sourceId);
+          return n;
+        },
         onItemWritten: async (st, item) => {
+          // A contact links to a person page by exact email or phone only, never by its participants.
+          if (item.enrich.kind === "contact") {
+            await settleContactIdentity(st.engine(), { slug: item.slug, sourceId: account.sourceId, truth: item.truth ?? {} });
+            return;
+          }
           await enrichConnectorPage(st, {
             page: { slug: item.slug, title: item.title, externalId: item.externalId, truth: item.truth ?? {}, ...item.enrich },
             sourceId: account.sourceId,

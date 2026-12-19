@@ -30,7 +30,7 @@ const probe = (over: Partial<DaemonSpec> = {}): DaemonSpec => ({
 
 /** The probe's outcome; built-in daemons (connector_sync, notifications, loops_sweep, loops_reply_judge, folder_sync, digest) report alongside it. */
 const probeOutcome = (results: Array<{ daemon: string; outcome: string }>) => results.find(r => r.daemon === "probe")?.outcome;
-const BUILTIN_REPORTERS: ReadonlySet<string> = new Set(["connector_sync", "notifications", "loops_sweep", "loops_reply_judge", "folder_sync", "digest"]);
+const BUILTIN_REPORTERS: ReadonlySet<string> = new Set(["connector_sync", "notifications", "loops_sweep", "loops_reply_judge", "loops_extract", "folder_sync", "digest"]);
 
 const jobIds = async (e: Engine) =>
   (await e.query<{ id: string }>(`SELECT id FROM jobs WHERE kind = 'daemon_probe' ORDER BY id`)).rows.map(r => r.id);

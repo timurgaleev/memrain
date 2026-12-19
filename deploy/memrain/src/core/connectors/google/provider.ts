@@ -5,7 +5,8 @@
  *
  * Scopes are the minimum: `openid email` to learn which account connected,
  * plus `calendar.readonly` for a calendar source, `gmail.readonly` for a
- * mailbox source and `drive.readonly` for a drive source. Drive is asked for
+ * mailbox source, `drive.readonly` for a drive source and `contacts.readonly`
+ * for a contacts source. Drive and Contacts are asked for
  * only when the owner connects a drive source, never as a companion of a
  * calendar or mailbox connect (`explicitOnly`); a grant Google folds it into
  * anyway is accepted, since it was not requested. The connect flow refuses any grant that differs from what it
@@ -35,6 +36,7 @@ import type { ConnectorProvider, ProviderIdentity } from "../providers.ts";
 import { googleCalendarAdapter, GOOGLE_API_ORIGIN } from "./calendar.ts";
 import { googleDriveAdapter, GOOGLE_DRIVE_SERVICE } from "./drive.ts";
 import { googleGmailAdapter, GOOGLE_GMAIL_SERVICE } from "./gmail.ts";
+import { googleContactsAdapter, GOOGLE_CONTACTS_READONLY, GOOGLE_CONTACTS_SERVICE, PEOPLE_API_ORIGIN } from "./contacts.ts";
 
 export const GOOGLE_CALENDAR_READONLY = "https://www.googleapis.com/auth/calendar.readonly";
 export const GOOGLE_GMAIL_READONLY = "https://www.googleapis.com/auth/gmail.readonly";
@@ -86,6 +88,8 @@ export function googleProvider(): ConnectorProvider {
       gmail: { scopes: [GOOGLE_GMAIL_READONLY], sourceKinds: ["mailbox"], apiOrigin: GMAIL_API_ORIGIN, minSpacingMs: GMAIL_MIN_SPACING_MS },
       // Drive is read only where the owner connected it: a Gmail or Calendar connect never asks for it.
       [GOOGLE_DRIVE_SERVICE]: { scopes: [GOOGLE_DRIVE_READONLY], sourceKinds: ["drive"], explicitOnly: true },
+      // Contacts likewise, into an owner-only contacts source (migration 234).
+      [GOOGLE_CONTACTS_SERVICE]: { scopes: [GOOGLE_CONTACTS_READONLY], sourceKinds: ["contacts"], apiOrigin: PEOPLE_API_ORIGIN, explicitOnly: true },
     },
     combinedGrants: true,
     learnsUserIdOnRenewal: true,
@@ -100,6 +104,7 @@ export function googleProvider(): ConnectorProvider {
         const services = account.services ?? [];
         if (services.includes(GOOGLE_GMAIL_SERVICE)) return googleGmailAdapter(account, ctx);
         if (services.includes(GOOGLE_DRIVE_SERVICE)) return googleDriveAdapter(account, ctx);
+        if (services.includes(GOOGLE_CONTACTS_SERVICE)) return googleContactsAdapter(account, ctx);
         return googleCalendarAdapter(account, ctx);
       },
     },

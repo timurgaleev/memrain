@@ -65,6 +65,41 @@ marked; this section is the one that stands.
   Code callers without a visible starting definition retain the stricter
   identity boundary.
 
+## Follow-ups from contacts, attendance, image OCR and loops extraction (0.35.0)
+
+- Attendance: the live re-derive after `page_put` writes without a content-hash
+  check, so two concurrent writes of one meeting page can leave links planned
+  from the older body until the next write. Pass the written revision's hash,
+  as the backfill does.
+- Contacts: contact pages declare their addresses as aliases, so an address a
+  person page in `default` also declares becomes an alias collision for
+  whole-brain alias resolution. Leave contacts sources out of unscoped alias
+  lookups, or stop indexing contact addresses as aliases.
+- Contacts: the resettle mark moves whenever any `people/` page changes, which
+  mail enrichment does often; each pass re-matches up to 2000 contacts. Measure
+  on a large address book and narrow the mark to the keys contacts match on.
+- Loops extraction: `summary` and `counterparty_label` are model text stored
+  without the instruction-like check image OCR applies. Run the detector, or
+  build the summary from the verified quote.
+- Loops extraction: a renamed thread page loses its `loop_extract_scans` row
+  (cascade), so it is read and paid for once more. Move the row in the rename
+  transaction.
+- SVG: a single unclosed text run is buffered in full before the character cap
+  applies. Apply the cap while it grows.
+- SVG: a closing tag that does not match the skipped element it closes (for
+  example `</style>` inside `<script>`) ends the skip early, so text inside a
+  malformed script element can reach the page. Track the skipped tag names.
+- Image OCR: a failed call is retried on every sync with no backoff (the daily
+  cap bounds it). Back off per file.
+- Contacts: the resettle mark is the newest change of a live person page, so a
+  hard-deleted (purged) person page that did not hold it re-checks no contact.
+  Move the mark on purge too.
+- Attendance: up to two unindexed title scans per attendee run inside
+  `afterPageWrite`; cap or batch them.
+- Tests: attendance `changed_since` on a page edited between preview and apply,
+  a loop with a due date stored, a loop the owner closed staying closed, and a
+  muted thread.
+
 ## Follow-ups from correct, learned and check_claims (0.34.0)
 
 - `check_claims` re-reads the words and numbers of every allowed line for each

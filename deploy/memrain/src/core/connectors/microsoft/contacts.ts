@@ -1,0 +1,168 @@
+/**
+ * The Outlook contacts adapter: the account's default contacts folder
+ * (Graph `GET /me/contacts`, learn.microsoft.com/graph/api/user-list-contacts)
+ * as one stream, one person page per contact (render.ts renderContact), in
+ * the account's owner-only contacts source. Same rule as Google Contacts:
+ * nothing syncs before the owner confirmed the dry run (`contacts_confirmed`).
+ *
+ * An address book is small, so the adapter lists it whole, at most every six
+ * hours, paged by `@odata.nextLink`, instead of keeping a delta link whose
+ * folder-scoped form Graph documents per folder id. Each listing that gets
+ * through deletes every stored contact it did not see (a contact deleted in
+ * Outlook), under the engine's mass-delete guard; a next link Graph no longer
+ * takes (404 or 410) starts the listing over. Nothing else deletes.
+ */
+import type { ConnectorResponse } from "../client.ts";
+import { renderContact } from "../render.ts";
+import { syncItemFromPage } from "../sync-item.ts";
+import type { Contact, ConnectorContext } from "../model.ts";
+import type { ItemBudget, PageResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
+import type { AdapterContext } from "../providers.ts";
+import { CONTACTS_CONFIRMED, CONTACTS_STREAM } from "../google/contacts.ts";
+import { graphGet, graphLinkPath, preferHeader } from "./graph-client.ts";
+
+export const OUTLOOK_CONTACTS_SERVICE = "outlook_contacts";
+export const MICROSOFT_CONTACTS_READ = "Contacts.Read";
+export const OUTLOOK_CONTACT_PREFIX = "mscontact:";
+
+const PAGE_SIZE = 100;
+const LIST_EVERY_MS = 6 * 3_600_000;
+const RECONCILE_CLOCK_MARGIN_MS = 5 * 60_000;
+const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+const MAX_CURSOR_FIELD = 8192;
+const ID_RE = /^[\w+/=-]{1,400}$/;
+const SELECT = "displayName,emailAddresses,businessPhones,homePhones,mobilePhone,companyName,jobTitle,lastModifiedDateTime,changeKey";
+
+type Json = Record<string, unknown>;
+const isRecord = (v: unknown): v is Json => v !== null && typeof v === "object" && !Array.isArray(v);
+const str = (v: unknown): string | null => (typeof v === "string" && v !== "" ? v : null);
+
+/**
+ * `link` mid-listing; `since` when the listing began; `incomplete` once it met
+ * a contact it could not name (it then deletes nothing); `listedAt` when the
+ * last listing finished.
+ */
+export interface OutlookContactsCursor {
+  v: 1;
+  link: string | null;
+  since: string | null;
+  incomplete: boolean;
+  listedAt: string | null;
+}
+
+export function parseOutlookContactsCursor(cursor: string | null): OutlookContactsCursor | null {
+  if (cursor === null || cursor === "") return null;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(cursor);
+  } catch {
+    return null;
+  }
+  if (!isRecord(raw) || raw.v !== 1) return null;
+  const date = (v: unknown) => v === null || (typeof v === "string" && Number.isFinite(Date.parse(v)));
+  if (!(raw.link === null || (typeof raw.link === "string" && raw.link.length <= MAX_CURSOR_FIELD && graphLinkPath(`https://graph.microsoft.com${raw.link}`) === raw.link))) return null;
+  if (!date(raw.since) || !date(raw.listedAt) || typeof raw.incomplete !== "boolean") return null;
+  if (raw.link !== null && raw.since === null) return null;
+  return { v: 1, link: raw.link as string | null, since: raw.since as string | null, incomplete: raw.incomplete, listedAt: raw.listedAt as string | null };
+}
+
+export function contactFromGraph(c: Json): Contact | null {
+  const id = str(c.id);
+  if (id === null || !ID_RE.test(id)) return null;
+  const emails = (Array.isArray(c.emailAddresses) ? c.emailAddresses : []).filter(isRecord)
+    .map((e) => (str(e.address) ?? "").trim().toLowerCase()).filter((v) => v.includes("@"));
+  const phones = [
+    ...(Array.isArray(c.businessPhones) ? c.businessPhones : []),
+    ...(Array.isArray(c.homePhones) ? c.homePhones : []),
+    c.mobilePhone,
+  ].map((p) => (str(p) ?? "").trim()).filter((p) => p !== "");
+  return {
+    id,
+    displayName: str(c.displayName),
+    emails: [...new Set(emails)],
+    phones: [...new Set(phones)],
+    organization: str(c.companyName),
+    title: str(c.jobTitle),
+    updatedAt: str(c.lastModifiedDateTime),
+  };
+}
+
+function invalid(res: ConnectorResponse, what: string): PageResult {
+  return { ok: false, response: { ...res, class: "challenge", body: null, error: `unexpected ${what} response` } };
+}
+
+class OutlookContactsAdapter implements SyncAdapter {
+  private readonly ctx: ConnectorContext;
+
+  constructor(private readonly account: SyncAccount, private readonly now: () => number) {
+    this.ctx = { service: "outlook_contacts", accountLabel: account.accountLabel ?? "" };
+  }
+
+  streams(): string[] {
+    return this.account.config?.[CONTACTS_CONFIRMED] === true ? [CONTACTS_STREAM] : [];
+  }
+
+  firstListing(cursor: string): boolean {
+    const st = parseOutlookContactsCursor(cursor);
+    return st !== null && st.listedAt === null;
+  }
+
+  private start(listedAt: string | null): OutlookContactsCursor {
+    return { v: 1, link: null, since: new Date(this.now() - RECONCILE_CLOCK_MARGIN_MS).toISOString(), incomplete: false, listedAt };
+  }
+
+  private firstPath(budget: ItemBudget | undefined): string {
+    const top = Math.max(1, Math.min(PAGE_SIZE, budget?.perRun ?? PAGE_SIZE));
+    return `/v1.0/me/contacts?$select=${SELECT}&$top=${top}`;
+  }
+
+  async page({ client, cursor, budget }: Parameters<SyncAdapter["page"]>[0]): Promise<PageResult> {
+    const stored = parseOutlookContactsCursor(cursor);
+    let st: OutlookContactsCursor;
+    if (stored !== null && stored.link !== null) st = stored;
+    else if (stored !== null && stored.listedAt !== null && this.now() - Date.parse(stored.listedAt) < LIST_EVERY_MS) {
+      // Listed within the last six hours: nothing is asked.
+      return { ok: true, items: [], deletions: [], checkpoint: null, done: true };
+    } else st = this.start(stored?.listedAt ?? null);
+    const prefer = preferHeader({ maxPageSize: PAGE_SIZE });
+    let res = await graphGet(client, st.link ?? this.firstPath(budget), { prefer, maxBytes: MAX_RESPONSE_BYTES });
+    if (st.link !== null && (res.status === 404 || res.status === 410)) {
+      st = this.start(st.listedAt);
+      res = await graphGet(client, this.firstPath(budget), { prefer, maxBytes: MAX_RESPONSE_BYTES });
+    }
+    if (res.class !== "ok") return { ok: false, response: res };
+    if (!isRecord(res.body) || !Array.isArray(res.body.value)) return invalid(res, "contacts");
+
+    const items: SyncItem[] = [];
+    const nowIso = new Date(this.now()).toISOString();
+    let incomplete = st.incomplete;
+    for (const raw of (res.body.value as unknown[])) {
+      const c = isRecord(raw) ? contactFromGraph(raw) : null;
+      if (c === null) {
+        // A contact the adapter cannot name: this listing must not delete anything.
+        incomplete = true;
+        continue;
+      }
+      const externalId = `${OUTLOOK_CONTACT_PREFIX}${c.id}`;
+      try {
+        items.push(syncItemFromPage(renderContact(this.ctx, { ...c, id: externalId }, nowIso), str((raw as Json).changeKey), { enrich: true }));
+      } catch (e) {
+        items.push({ externalId, version: null, failure: { code: "render_failed", message: `the contact could not be rendered (${e instanceof Error ? e.name : "error"})` } });
+      }
+    }
+    const nextRaw = res.body["@odata.nextLink"];
+    if (nextRaw !== undefined) {
+      const next = graphLinkPath(nextRaw);
+      if (next === null) return invalid(res, "contacts (next link off Graph or too long)");
+      return { ok: true, items, deletions: [], checkpoint: JSON.stringify({ ...st, link: next, incomplete }), done: false };
+    }
+    const reconcile = st.since !== null && !incomplete ? { prefix: OUTLOOK_CONTACT_PREFIX, unseenSince: st.since } : null;
+    // `incomplete` stays on the rest point so a dry run can tell; the next listing starts clean.
+    const rest: OutlookContactsCursor = { v: 1, link: null, since: null, incomplete, listedAt: nowIso };
+    return { ok: true, items, deletions: [], checkpoint: JSON.stringify(rest), done: true, ...(reconcile ? { reconcile } : {}) };
+  }
+}
+
+export function outlookContactsAdapter(account: SyncAccount, opts: Partial<AdapterContext> = {}): SyncAdapter {
+  return new OutlookContactsAdapter(account, opts.now ?? Date.now);
+}

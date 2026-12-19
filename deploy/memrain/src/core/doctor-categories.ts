@@ -133,6 +133,7 @@ export const BRAIN_CHECK_NAMES: ReadonlySet<string> = new Set([
 /** Infrastructure / setup — "can the brain run here at all?" */
 export const OPS_CHECK_NAMES: ReadonlySet<string> = new Set([
   "config",
+  "image-ocr",
   "pglite",
   "vault",
   "oauth-client-health",

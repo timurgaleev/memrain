@@ -310,7 +310,7 @@ describe("connector routes behind handleAdminApi", () => {
       const status = await st?.json() as { enabled: boolean; accounts: unknown[]; providers: unknown[] };
       expect(status).toMatchObject({ enabled: false, accounts: [] });
       expect(status.providers).toContainEqual(expect.objectContaining({
-        id: "google", services: ["calendar", "gmail", "drive"], service_kinds: { calendar: ["calendar"], gmail: ["mailbox"], drive: ["drive"] }, auth: "oauth",
+        id: "google", services: ["calendar", "gmail", "drive", "contacts"], service_kinds: { calendar: ["calendar"], gmail: ["mailbox"], drive: ["drive"], contacts: ["contacts"] }, auth: "oauth",
       }));
       expect(status.providers).toContainEqual(expect.objectContaining({ id: "fireflies", services: ["fireflies"], auth: "api_key", callback_uri: null }));
     } finally {

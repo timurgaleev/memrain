@@ -105,6 +105,7 @@ import { runCollections } from "./commands/collections.ts";
 import { runAccess } from "./commands/access.ts";
 import { runIdentity } from "./commands/identity.ts";
 import { runSpeaker } from "./commands/speaker.ts";
+import { runAttendance } from "./commands/attendance.ts";
 import { runFacts } from "./commands/facts.ts";
 import { assertNotWrapped } from "./core/startup-guard.ts";
 import { runSecretsAudit, runSecretStore } from "./commands/secrets.ts";
@@ -385,7 +386,7 @@ function printUsage(): void {
   console.log("  config unset --pattern <pfx> bulk-delete keys by prefix");
   console.log("  capture [<text>] [--stdin] [--file P] [--slug S] [--type T] [--source ID] [--title T]");
   console.log("                               one-command note capture → page + search mirror");
-  console.log("  transcripts ingest <path> [--format auto|chatgpt|claude-ai|codex|claude-code] [--source ID] [--since ISO|7d|auto] [--no-embed] [--facts --max-cost-usd N] [--dry-run] [--json]");
+  console.log("  transcripts ingest <path> [--format auto|chatgpt|claude-ai|codex|claude-code|gemini-cli] [--source ID] [--since ISO|7d|auto] [--no-embed] [--facts --max-cost-usd N] [--dry-run] [--json]");
   console.log("  transcripts repair-origin <path> [--source ID] [--format auto|codex|claude-code] [--apply --plan-hash HASH] [--json]");
   console.log("  transcripts status [--source ID] [--json]");
   console.log("  transcripts push <path> --url URL --token-file F [--hook-stdin] [--dry-run] [--json]");
@@ -407,6 +408,8 @@ function printUsage(): void {
   console.log("  connectors revocations [run | clear <id>] [--json]   old OAuth app grants a reconnect left to end at providers");
   console.log("  connectors tiers [--preview | --apply --expect HASH] [--json]");
   console.log("                               pages each model-reading phase leaves out, mail tiers, and the restamp plan ($0)");
+  console.log("  connectors contacts <account-id> [--apply --plan-hash H] [--json]");
+  console.log("                               dry run of a contacts account (people pages it would create and link); --apply lets its sync start");
   console.log("  daemons status [--json]      background daemons: schedule, pauses, last run, scheduler leader");
   console.log("  daemons pause|resume <name|all> [--source ID] [--reason TEXT] [--json]");
   console.log("  daemons enable|disable <name> [--source ID] [--json]");
@@ -421,6 +424,8 @@ function printUsage(): void {
   console.log("  member disable|enable|remove <id>   disable stops every key bound to the member");
   console.log("  member owner [<id> | --clear]   name the brain owner: its keys read private facts");
   console.log("  identity [--member <id>] [--json]   who the brain takes its owner to be, and why");
+  console.log("  attendance backfill [--preview | --apply --expect HASH] [--json]");
+  console.log("                               link people to the stored meeting pages no connector wrote, exact name or email only ($0)");
   console.log("  speaker backfill [--preview | --apply --expect HASH] [--json]");
   console.log("                               stamp speaker_owner on stored mail and transcript pages that prove it ($0, no re-extraction)");
   console.log("  facts relink [--preview | --apply --expect HASH | --undo RECEIPT] [--json]");
@@ -2191,6 +2196,13 @@ async function dispatch(parsed: ParsedArgs, argv: readonly string[]): Promise<nu
       if (flags.has("--preview") && flags.has("--apply")) throw new Error("speaker: --preview and --apply are exclusive");
       const expect = values.get("--expect");
       return await runSpeaker({
+        sub: positional[0], apply: flags.has("--apply"), json: flags.has("--json"), ...(expect !== undefined ? { expect } : {}),
+      });
+    }
+    case "attendance": {
+      if (flags.has("--preview") && flags.has("--apply")) throw new Error("attendance: --preview and --apply are exclusive");
+      const expect = values.get("--expect");
+      return await runAttendance({
         sub: positional[0], apply: flags.has("--apply"), json: flags.has("--json"), ...(expect !== undefined ? { expect } : {}),
       });
     }

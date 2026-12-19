@@ -95,6 +95,7 @@ import {
 } from "../core/links.ts";
 import { syncMentionsForPage } from "../core/gazetteer.ts";
 import { syncTypedLinksForPage, typedLinksEnabled } from "../core/typed-links.ts";
+import { syncAttendanceForPage } from "../core/attendance.ts";
 import { bumpLastRetrievedAt } from "../core/last-retrieved.ts";
 import { linkVerbInferEnabled } from "../core/link-verb-infer.ts";
 import {
@@ -2172,6 +2173,10 @@ async function afterPageWrite(
     if (linkVerbInferEnabled() && page) {
       await syncVerbLinksForPage(storage, r.slug, page.type, body, derivedSource);
     }
+    // Attendance on meeting pages no connector wrote (exact identity only).
+    if (page) {
+      await syncAttendanceForPage(storage.engine(), { slug: r.slug, type: page.type, body, compiledTruth: page.compiled_truth, sourceId: page.source_id });
+    }
     // Dated body lines (`## Timeline` bullets, `### date` headers, citations)
     // become this page's own timeline rows; a keyed diff, so an unchanged
     // section keeps its row ids.
@@ -2584,6 +2589,9 @@ async function callPageAppend(
     if (linkVerbInferEnabled() && fresh) {
       await syncVerbLinksForPage(storage, r.slug, fresh.type, body, derivedSource);
     }
+    if (fresh) {
+      await syncAttendanceForPage(storage.engine(), { slug: r.slug, type: fresh.type, body, compiledTruth: fresh.compiled_truth, sourceId: derivedSource ?? fresh.source_id });
+    }
     await syncBodyTimelineForPage(storage, r.slug, derivedSource);
     await stampLinksExtracted(storage.engine(), r.slug, derivedSource); // watermark (mig 051)
     if (fresh) {
@@ -2716,6 +2724,7 @@ async function callPageRevert(
       if (linkVerbInferEnabled()) {
         await syncVerbLinksForPage(storage, r.slug, page.type, page.markdown_body, derivedSource);
       }
+      await syncAttendanceForPage(storage.engine(), { slug: r.slug, type: page.type, body: page.markdown_body, compiledTruth: page.compiled_truth, sourceId: page.source_id });
       await syncBodyTimelineForPage(storage, r.slug, derivedSource);
       await stampLinksExtracted(storage.engine(), r.slug, derivedSource); // watermark (mig 051)
       const facts = await reconcileFactsForPage(storage, r.slug, page.content_hash, derivedSource);

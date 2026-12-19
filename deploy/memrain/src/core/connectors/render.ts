@@ -27,6 +27,7 @@ import {
   type ChatDay,
   type ConnectorContext,
   type ConnectorDataKind,
+  type Contact,
   type DriveFile,
   type MailMessage,
   type MailThread,
@@ -59,6 +60,8 @@ export const CONNECTOR_PAGE_TYPES: Readonly<Record<ConnectorDataKind, string>> =
   chat: "connector-chat",
   meeting: "connector-meeting",
   file: "connector-file",
+  // A contact is a person page: people tools, dedupe and enrichment read it as one.
+  contact: "person",
 };
 
 /**
@@ -591,6 +594,59 @@ export function renderDriveFile(ctx: ConnectorContext, file: DriveFile): Rendere
   return {
     slug, type: CONNECTOR_PAGE_TYPES.file, title, body: finish(lines), truth, findings: g.findings,
     kind: "file", externalId: file.id, occurredAt: created,
+    participants: [],
+    bulk: false,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Contacts.
+
+/** Digits only, the key a phone matches on (entity-duplicates.ts reads `phones` the same way); null when too short. */
+export function phoneKey(raw: string): string | null {
+  const digits = raw.replace(/\D/g, "");
+  return digits.length < 7 || /^0+$/.test(digits) ? null : digits.slice(0, 20);
+}
+
+/**
+ * A contact's person page, keyed by the contact's id under its account:
+ * `people/contact-<hash>`, so no name or address reaches the slug. Its
+ * declared aliases are its addresses and phone keys, so the brain's alias
+ * resolution finds it by either.
+ */
+export function contactSlug(ctx: ConnectorContext, contactId: string): string {
+  return `people/contact-${shortHash(`contact:${serviceAccountRef(ctx)}:${contactId}`)}`;
+}
+
+const MAX_CONTACT_VALUES = 20;
+
+export function renderContact(ctx: ConnectorContext, contact: Contact, now: string): RenderedConnectorPage {
+  const slug = contactSlug(ctx, contact.id);
+  const g = new Guard(`connector contact '${slug}'`);
+  const emails = [...new Set(contact.emails.map((e) => g.line(e, 200).toLowerCase()).filter((e) => /^[^@\s]+@[^@\s.]+(?:\.[^@\s.]+)+$/.test(e)))].slice(0, MAX_CONTACT_VALUES);
+  const phones = contact.phones.map((p) => g.line(p, 60)).filter((p) => phoneKey(p) !== null).slice(0, MAX_CONTACT_VALUES);
+  const keys = [...new Set(phones.map((p) => phoneKey(p)!))];
+  const name = g.line(contact.displayName, 200);
+  const title = headingText(name, emails[0] ?? "(unnamed contact)");
+  const org = g.line(contact.organization, 200);
+  const role = g.line(contact.title, 200);
+  const updated = contact.updatedAt !== null && Number.isFinite(Date.parse(contact.updatedAt)) ? new Date(Date.parse(contact.updatedAt)).toISOString() : now;
+
+  const lines = [`# ${title}`, "", "Contact from the owner's address book.", ""];
+  for (const e of emails) lines.push(`- Email: ${e}`);
+  for (const p of phones) lines.push(`- Phone: ${p}`);
+  if (org || role) lines.push(`- Organization: ${[org, role].filter(Boolean).join(" · ")}`);
+  lines.push("");
+
+  const truth = baseTruth(ctx, "contact", contact.id, updated, updated);
+  truth["name"] = title;
+  truth["emails"] = emails;
+  truth["phones"] = keys;
+  truth["aliases"] = [...emails, ...keys];
+  if (org) truth["organization"] = org;
+  return {
+    slug, type: CONNECTOR_PAGE_TYPES.contact, title, body: finish(lines), truth, findings: g.findings,
+    kind: "contact", externalId: contact.id, occurredAt: updated,
     participants: [],
     bulk: false,
   };

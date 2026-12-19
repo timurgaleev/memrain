@@ -5,11 +5,18 @@
  */
 import type { SpeakerOwnerBasis } from "../speaker-owner.ts";
 
-export const TRANSCRIPT_FORMATS = ["chatgpt", "claude-ai", "codex", "claude-code"] as const;
+export const TRANSCRIPT_FORMATS = ["chatgpt", "claude-ai", "codex", "claude-code", "gemini-cli"] as const;
 export type TranscriptFormat = (typeof TRANSCRIPT_FORMATS)[number];
 
 /** Session logs written one JSON record per line, one file per session. */
-export const JSONL_TRANSCRIPT_FORMATS: ReadonlySet<TranscriptFormat> = new Set(["codex", "claude-code"]);
+export const JSONL_TRANSCRIPT_FORMATS: ReadonlySet<TranscriptFormat> = new Set(["codex", "claude-code", "gemini-cli"]);
+
+/**
+ * Session logs `transcripts push` and `POST /ingest` take. A Gemini CLI log
+ * is not one: whether it is a sub-agent's shows partly in its path, which the
+ * server never sees, so it is imported only by `transcripts ingest`.
+ */
+export const PUSH_TRANSCRIPT_FORMATS: ReadonlySet<TranscriptFormat> = new Set(["codex", "claude-code"]);
 
 export function isTranscriptFormat(v: string): v is TranscriptFormat {
   return (TRANSCRIPT_FORMATS as readonly string[]).includes(v);
