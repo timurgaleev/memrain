@@ -179,7 +179,7 @@ export async function manageSkill(
   switch (args.action) {
     case "draft": {
       if (rows.length === 0 && !caller.owner && caller.member === null) {
-        throw new OperationError("permission_denied", `${tool}: this credential is bound to no member and is not the owner's, so it has no skills of its own`, "Use the owner's credential, or one bound to a member.");
+        throw new OperationError("permission_denied", `${tool}: this credential is bound to no member and is not the owner's, so it has no skills of its own`, "Use the owner's credential: name the owner with memrain member owner <id> and bind the key with memrain member bind <id> --token <name>, or use one bound to a member.");
       }
       if (typeof args.body !== "string" || args.body.trim().length === 0) throw new OperationError("invalid_params", `${tool}: draft needs \`body\`, the SKILL.md text`, "Pass the full skill text, frontmatter included.");
       if (Buffer.byteLength(args.body) > SKILL_MAX_BYTES * 2) throw new OperationError("page_too_large", `${tool}: the draft is over ${SKILL_MAX_BYTES * 2} bytes`, "Shorten it.");
