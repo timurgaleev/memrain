@@ -322,6 +322,13 @@ class FolderRun {
       });
       return;
     }
+    if (ocr?.status === "no_brain_cap") {
+      await upsertFolderFile(this.storage.engine(), this.id, {
+        rel_path: entry.rel, slug, size: entry.size, mtime_ms: entry.mtimeMs, sha256,
+        status: "failed", reason_code: "ocr_no_brain_cap", reason: "image OCR needs MEMRAIN_DAILY_BUDGET_USD; the page holds the file name until it is set", retryable: true,
+      });
+      return;
+    }
     await upsertFolderFile(this.storage.engine(), this.id, {
       rel_path: entry.rel, slug, size: entry.size, mtime_ms: entry.mtimeMs, sha256,
       status: "synced", reason_code: null, reason: null, retryable: false,

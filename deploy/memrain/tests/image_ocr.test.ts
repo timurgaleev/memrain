@@ -102,7 +102,7 @@ describe("svg hiding places", () => {
 describe("image OCR", () => {
   let tmp: string;
   let storage: Storage;
-  const ON = { MEMRAIN_IMAGE_OCR: "1" };
+  const ON = { MEMRAIN_IMAGE_OCR: "1", MEMRAIN_DAILY_BUDGET_USD: "10" };
 
   beforeEach(async () => {
     tmp = mkdtempSync(join(tmpdir(), "memrain-ocr-"));
@@ -137,6 +137,32 @@ describe("image OCR", () => {
     expect(await readOcrCounters(e)).toMatchObject({ refused_empty: 1, skipped_cap: 2, attempted: 0 });
     expect(await checkImageOcr(e, ON)).toMatchObject({ status: "warn" });
     expect((await checkImageOcr(e, {})).detail).toContain("off");
+  });
+
+  it("refuses to call the model while the brain-wide daily cap is unset, and the doctor says so", async () => {
+    const e = storage.engine();
+    const s = stub();
+    const noBrainCap = { MEMRAIN_IMAGE_OCR: "1" };
+    expect(await ocrImage(e, PNG("invoice"), { llmFn: s.fn, env: noBrainCap })).toEqual({ status: "no_brain_cap" });
+    expect(s.calls).toHaveLength(0);
+    expect(await readOcrCounters(e)).toMatchObject({ attempted: 0 });
+    const doc = await checkImageOcr(e, noBrainCap);
+    expect(doc.status).toBe("warn");
+    expect(doc.detail).toContain("MEMRAIN_DAILY_BUDGET_USD");
+
+    // Folder sync: the page holds the file name, and the image is read once the cap is set.
+    const root = join(tmp, "nocap");
+    mkdirSync(root);
+    writeFileSync(join(root, "invoice.png"), PNG("invoice"));
+    await addFolderSource(e, { root, id: "nocap" });
+    const embedFn = async (t: string) => deterministicEmbed(t);
+    await syncFolderSource(storage, "nocap", { embedFn, ocrFn: s.fn, env: noBrainCap });
+    expect(s.calls).toHaveLength(0);
+    const row = (await e.query<{ status: string; reason_code: string; retryable: boolean }>(
+      `SELECT status, reason_code, retryable FROM folder_files WHERE source_id = 'nocap' AND rel_path = 'invoice.png'`)).rows[0]!;
+    expect(row).toEqual({ status: "failed", reason_code: "ocr_no_brain_cap", retryable: true });
+    await syncFolderSource(storage, "nocap", { embedFn, ocrFn: s.fn, env: ON });
+    expect(s.calls).toHaveLength(1);
   });
 
   it("holds instruction-like OCR text back and keeps the rest", async () => {

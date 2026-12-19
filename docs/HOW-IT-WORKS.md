@@ -85,7 +85,7 @@ as `application/pdf`) read:
 | Outlook messages (`.msg`) | `Subject`, `From`, `To`, `Cc`, `Date` and `Attachments` lines, then the plain-text body (or the HTML body read as HTML when there is no plain one); attachments are listed by name and never opened |
 | HTML, CSV, plain text and markdown | as text (HTML tags, scripts and styles dropped) |
 | SVG | the text it shows: `<title>`, `<desc>` and `<text>`, one line each; scripts, styles, embedded HTML, metadata and attributes dropped |
-| Images (PNG, JPEG, GIF, WebP), folder sources only | with `MEMRAIN_IMAGE_OCR=1`, the text a vision model reads from the image (about $0.003 each, under `MEMRAIN_IMAGE_OCR_DAILY_USD`); past that cap the page holds the file name until a later sync. Off by default |
+| Images (PNG, JPEG, GIF, WebP), folder sources only | with `MEMRAIN_IMAGE_OCR=1`, the text a vision model reads from the image (about $0.003 each, under `MEMRAIN_IMAGE_OCR_DAILY_USD` and only while `MEMRAIN_DAILY_BUDGET_USD` is set); past that cap the page holds the file name until a later sync. Off by default |
 
 The format is taken from the bytes, not the file name. Each file is capped
 (`MEMRAIN_FILE_EXTRACT_MAX_BYTES`, 20 MiB in; `MEMRAIN_FILE_EXTRACT_MAX_CHARS`,

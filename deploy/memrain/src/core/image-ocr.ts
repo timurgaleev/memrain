@@ -8,6 +8,9 @@
  * the image itself is never stored. Estimated at about $0.003 an image.
  *
  *   - A zero-byte file is refused before anything else, so it costs nothing.
+ *   - Like every paid path, it runs only under the brain-wide daily cap
+ *     (MEMRAIN_DAILY_BUDGET_USD): while that is unset no image is sent, the
+ *     page holds the file name, and the image is read once the cap is set.
  *   - The images have a daily dollar cap of their own,
  *     MEMRAIN_IMAGE_OCR_DAILY_USD (default $0.60, about 200 images), booked to
  *     the spend client `image-ocr`. Once today's spend would pass it, an image
@@ -21,7 +24,7 @@
  *   - A failed call leaves the image unread; the next sync tries again.
  */
 import type { Engine } from "./engine/interface.ts";
-import { daySpendUsd, isBudgetRefusal, runWithSpendClient } from "./budget.ts";
+import { brainDailyCapUsd, daySpendUsd, isBudgetRefusal, runWithSpendClient } from "./budget.ts";
 import { resolveLlmFn, type LlmFn } from "./llm/haiku.ts";
 import { detectInstructionLike } from "./write-gate.ts";
 
@@ -82,6 +85,7 @@ export type OcrOutcome =
   | { status: "unsupported" }
   | { status: "too_large" }
   | { status: "capped" }
+  | { status: "no_brain_cap" }
   | { status: "held"; families: string[] }
   | { status: "failed" };
 
@@ -146,6 +150,7 @@ export async function ocrImage(engine: Engine, bytes: Uint8Array, opts: OcrOptio
   if (format === null) return { status: "unsupported" };
   // The model service takes images up to 3.75 MB; a larger one keeps a file-name page rather than failing every sync.
   if (bytes.byteLength > MAX_IMAGE_BYTES) return { status: "too_large" };
+  if (brainDailyCapUsd(env) === null) return { status: "no_brain_cap" };
   const cap = imageOcrDailyCapUsd(env);
   if ((await daySpendUsd(engine, IMAGE_OCR_CLIENT, now)) + IMAGE_OCR_EST_USD > cap) {
     await bump(engine, "skipped_cap", now);
@@ -203,6 +208,7 @@ export function imagePageText(name: string, ocr: OcrOutcome): string {
 /** The doctor's view: off, or today's counts and spend against the cap. */
 export async function checkImageOcr(engine: Engine, env: NodeJS.ProcessEnv = process.env, now: Date = new Date()): Promise<{ ok: boolean; status: "ok" | "warn"; detail: string }> {
   if (!imageOcrEnabled(env)) return { ok: true, status: "ok", detail: "image OCR is off (MEMRAIN_IMAGE_OCR)" };
+  if (brainDailyCapUsd(env) === null) return { ok: true, status: "warn", detail: "image OCR is on, but MEMRAIN_DAILY_BUDGET_USD is unset, so no image is read: set it and restart" };
   const c = await readOcrCounters(engine, now);
   const spent = await daySpendUsd(engine, IMAGE_OCR_CLIENT, now);
   const cap = imageOcrDailyCapUsd(env);
