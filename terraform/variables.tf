@@ -619,3 +619,35 @@ variable "deploy_key_secret_name" {
   type        = string
   default     = null
 }
+
+variable "bedrock_batch_enabled" {
+  description = <<-EOT
+    Create the Bedrock batch inference role and the batch prefix's lifecycle
+    rule (terraform/bedrock_batch.tf). The app sends nothing to batch until
+    MEMRAIN_BEDROCK_BATCH=1 and the role and bucket settings are set.
+  EOT
+  type        = bool
+  default     = false
+}
+
+variable "bedrock_batch_prefix" {
+  description = "Key prefix in the scripts bucket that holds batch inputs and outputs (MEMRAIN_BEDROCK_BATCH_PREFIX)."
+  type        = string
+  default     = "bedrock-batch/"
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*/?$", var.bedrock_batch_prefix))
+    error_message = "bedrock_batch_prefix must be a plain relative key prefix such as bedrock-batch/."
+  }
+}
+
+variable "bedrock_batch_model" {
+  description = "Foundation model id stem the batch role may invoke, through the eu. inference profile and in the EU regions of bedrock_allowed_regions."
+  type        = string
+  default     = "anthropic.claude-sonnet-5-5"
+
+  validation {
+    condition     = can(regex("^[a-z0-9]+\\.[a-z0-9.-]+$", var.bedrock_batch_model))
+    error_message = "bedrock_batch_model must be a model id stem such as anthropic.claude-sonnet-5-5."
+  }
+}

@@ -53,6 +53,17 @@ import { quarantineFilterFragment } from "../quarantine.ts";
 import { modelReadablePageSql } from "../model-read-opt-out.ts";
 import { PAGE_MIRROR_PATH_SQL, notSynthesizedPageSql, pageSourcePath } from "../page-index.ts";
 import { recordSynthFailure, clearSynthFailure, type SynthPhase } from "../synthesis/synth-failures.ts";
+import { resolveSonnetFn } from "../llm/sonnet.ts";
+import { FACT_TYPE_SLOT_TAG_SYSTEM, SLOT_TAG_SYSTEM } from "../fact-slot-tagging.ts";
+import {
+  BATCH_MIN_RECORDS,
+  batchLaneRequested,
+  openBatchJobs,
+  openBatchLane,
+  type PickupReport,
+  type SubmitReport,
+} from "../llm/batch/lane.ts";
+import type { BatchTransport } from "../llm/batch/aws.ts";
 
 export interface ConversationFactsBackfillOptions {
   /** Cap on pages processed per run. Default 50. */
@@ -70,6 +81,13 @@ export interface ConversationFactsBackfillOptions {
   worthGate?: boolean;
   /** Haiku seam for the worth gate (tests). */
   worthLlmFn?: LlmFn;
+  /**
+   * Send the extraction calls through the Bedrock batch lane (half price,
+   * answers applied on a later run). Default MEMRAIN_BEDROCK_BATCH (off).
+   */
+  batch?: boolean;
+  /** Test seam: the batch lane's S3 and Bedrock calls. */
+  batchTransport?: BatchTransport;
 }
 
 export interface ConversationFactsBackfillResult {
@@ -85,9 +103,15 @@ export interface ConversationFactsBackfillResult {
   spentUsd: number;
   budgetExhausted: boolean;
   errors: { slug: string; message: string }[];
+  /** Pages left open because their request went to a Bedrock batch. */
+  batchQueued?: number;
+  /** What the batch lane did this run, when it is on. */
+  batch?: { pickup: PickupReport; submit: SubmitReport | null };
 }
 
 const DEFAULT_MAX_PAGES = 50;
+/** Pages one run may read on the batch lane: enough requests for a batch job. */
+const BATCH_MAX_PAGES = 500;
 
 export function backfillEnabled(
   env: string | undefined = process.env["MEMRAIN_FACTS_BACKFILL"],
@@ -139,17 +163,42 @@ async function backfillRun(
     errors: [],
   };
 
+  const useBatch = opts.batch ?? batchLaneRequested();
+  const model = resolveFactsModel(opts.modelId, "facts_extract");
+  // Batches already sent are collected even with the lane or the backfill
+  // turned off since: Bedrock billed them, so their cost must reach the ledger.
+  const inFlight = await openBatchJobs(storage.engine(), BACKFILL_SPEND_PATH);
+  const opened = useBatch || inFlight > 0
+    ? await openBatchLane(storage.engine(), {
+      phase: BACKFILL_SPEND_PATH,
+      model,
+      ...(opts.batchTransport ? { transport: opts.batchTransport } : {}),
+    })
+    : null;
+  // Asked for but unable to run: refused as a whole, so a misconfigured lane
+  // never falls back to the full rate unseen.
+  if (useBatch && opened && "unavailable" in opened) {
+    return { ...empty, reason: opened.unavailable, errors: [{ slug: "bedrock-batch", message: opened.unavailable }] };
+  }
+  const lane = opened && !("unavailable" in opened) ? opened : null;
+  const laneErrors = opened && "unavailable" in opened
+    ? [{ slug: "bedrock-batch", message: `${inFlight} batch job(s) in flight cannot be collected: ${opened.unavailable}` }]
+    : [];
+  const pickup = lane ? await lane.pickup() : null;
+  for (const message of pickup?.errors ?? []) laneErrors.push({ slug: "bedrock-batch", message });
+
   // Tests inject a sonnetFn; live runs require extraction or backfill opt-in.
   if (!opts.sonnetFn && !backfillEnabled()) {
     return {
       ...empty,
       reason: "backfill disabled: enable MEMRAIN_FACTS_EXTRACTION or set MEMRAIN_FACTS_BACKFILL=1",
+      errors: laneErrors,
+      ...(pickup ? { batch: { pickup, submit: null } } : {}),
     };
   }
 
-  const maxPages = opts.maxPages ?? DEFAULT_MAX_PAGES;
+  const maxPages = opts.maxPages ?? (useBatch ? BATCH_MAX_PAGES : DEFAULT_MAX_PAGES);
   const cap = opts.maxBudgetUsd ?? defaultBudgetUsd();
-  const model = resolveFactsModel(opts.modelId, "facts_extract");
 
   const rows = await storage.engine().query<FactsPageRow>(
     `SELECT p.slug, p.type, p.markdown_body, p.source_id, p.content_hash
@@ -227,7 +276,7 @@ async function backfillRun(
     [[...EXTRACTION_ELIGIBLE_TYPES], ON_WRITE_WRITER, maxPages, FACTS_EXTRACT_VERSION, model],
   );
 
-  const result: ConversationFactsBackfillResult = { ...empty, ran: true };
+  const result: ConversationFactsBackfillResult = { ...empty, ran: true, errors: laneErrors };
   let spent = 0;
 
   let pages = rows.rows;
@@ -251,6 +300,16 @@ async function backfillRun(
     pages = pages.filter((p) => gate.kept.has(p.slug));
   }
 
+  // On the lane, the extraction calls are captured for a batch; the slot
+  // tagger runs on the normal route, since its answer is needed at once. With
+  // fewer pages than a batch needs, or the lane only collecting, stored
+  // answers come from the lane and every other call takes the normal route.
+  const sonnetFn = lane
+    ? lane.wrap(resolveSonnetFn(opts.sonnetFn, { modelId: model, feature: "facts_extract" }),
+      (i) => i.system === SLOT_TAG_SYSTEM || i.system === FACT_TYPE_SLOT_TAG_SYSTEM,
+      { capture: useBatch && pages.length >= BATCH_MIN_RECORDS })
+    : opts.sonnetFn;
+
   for (const page of pages) {
     await phaseFenceCheck();
     result.pagesConsidered += 1;
@@ -264,7 +323,7 @@ async function backfillRun(
       const out = await extractAndRecordPage(storage, page, {
         phase: "facts-backfill",
         model,
-        ...(opts.sonnetFn ? { sonnetFn: opts.sonnetFn } : {}),
+        ...(sonnetFn ? { sonnetFn } : {}),
         ...(opts.modelId ? { modelId: opts.modelId } : {}),
         // Give each page the remaining brain-wide headroom as its per-call cap.
         maxBudgetUsd: Math.max(cap - spent, 0.000001),
@@ -274,12 +333,20 @@ async function backfillRun(
       result.pagesProcessed += 1;
       for (const message of out.errors) result.errors.push({ slug: page.slug, message });
       if (out.recorded === "zero_yield") result.zeroYieldRecorded += 1;
+      if (out.result.absorbed === "batch_queued") result.batchQueued = (result.batchQueued ?? 0) + 1;
     } catch (e) {
       result.errors.push({
         slug: page.slug,
         message: e instanceof Error ? e.message : String(e),
       });
     }
+  }
+
+  if (lane) {
+    const submit = useBatch ? await lane.submit(Math.max(cap - spent, 0)) : null;
+    if (submit?.refused) result.errors.push({ slug: "bedrock-batch", message: `batch not sent: ${submit.refused}` });
+    if (submit?.error) result.errors.push({ slug: "bedrock-batch", message: submit.error });
+    result.batch = { pickup: pickup!, submit };
   }
 
   result.spentUsd = Number(spent.toFixed(6));

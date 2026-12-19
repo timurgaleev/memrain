@@ -43,7 +43,7 @@
         ]
       },
       {
-        "text": "INSERT INTO mcp_spend_log (client_id, token_name, operation, spend_cents, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, phase, job_id, outcome, latency_ms, role, daemon, daemon_source, overrun_cents) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
+        "text": "INSERT INTO mcp_spend_log (client_id, token_name, operation, spend_cents, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, phase, job_id, outcome, latency_ms, role, daemon, daemon_source, overrun_cents, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, COALESCE($19::timestamptz, NOW()))",
         "params": [
           null,
           null,
@@ -59,6 +59,7 @@
           null,
           "error",
           0,
+          null,
           null,
           null,
           null,
@@ -223,7 +224,7 @@
         ]
       },
       {
-        "text": "INSERT INTO mcp_spend_log (client_id, token_name, operation, spend_cents, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, phase, job_id, outcome, latency_ms, role, daemon, daemon_source, overrun_cents) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
+        "text": "INSERT INTO mcp_spend_log (client_id, token_name, operation, spend_cents, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, phase, job_id, outcome, latency_ms, role, daemon, daemon_source, overrun_cents, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, COALESCE($19::timestamptz, NOW()))",
         "params": [
           null,
           null,
@@ -239,6 +240,7 @@
           null,
           "error",
           0,
+          null,
           null,
           null,
           null,
@@ -350,7 +352,7 @@
         ]
       },
       {
-        "text": "INSERT INTO mcp_spend_log (client_id, token_name, operation, spend_cents, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, phase, job_id, outcome, latency_ms, role, daemon, daemon_source, overrun_cents) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
+        "text": "INSERT INTO mcp_spend_log (client_id, token_name, operation, spend_cents, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, phase, job_id, outcome, latency_ms, role, daemon, daemon_source, overrun_cents, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, COALESCE($19::timestamptz, NOW()))",
         "params": [
           null,
           null,
@@ -366,6 +368,7 @@
           null,
           "error",
           0,
+          null,
           null,
           null,
           null,

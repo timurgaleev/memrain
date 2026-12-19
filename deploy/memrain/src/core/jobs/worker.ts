@@ -22,6 +22,7 @@ import { kindDefaultTimeoutMs } from "./kind-defaults.ts";
 import { haltOf, llmHaltEnabled, noteHalt } from "./llm-halt.ts";
 import { isProviderLeaseBusy } from "./rate-leases.ts";
 import type { Queue } from "./queue.ts";
+import { waitingTtlHours } from "./admission.ts";
 import { DeferJobError, type JobRow, UnrecoverableJobError, jobSpendClient } from "./types.ts";
 import { workerNameFor, type JobActivity } from "./activity.ts";
 import type { Engine } from "../engine/interface.ts";
@@ -74,6 +75,8 @@ export interface WorkerOptions {
   /** Seconds the running claim is valid for. Renewed every third of it while
    *  the handler runs. Default 300. */
   lockSeconds?: number;
+  /** Waiting TTL in hours (null = off); default MEMRAIN_JOB_WAITING_TTL_HOURS. Tests pass it. */
+  waitingTtlHours?: number | null;
   /** Run handleStalled() at most this often (ms). Default 30 000. */
   stallSweepIntervalMs?: number;
   /**
@@ -112,6 +115,8 @@ export interface WorkerStats {
   succeeded: number;
   failed: number;
   retried: number;
+  /** Total waiting rows the TTL cancelled. */
+  waitingTtlCancelled: number;
   /** Total rows requeued by the stall sweep. */
   stallsRequeued: number;
   /** Total rows terminal-failed by the stall sweep. */
@@ -135,6 +140,8 @@ export class Worker {
   private stopping = false;
   private stopped = true;
   private lastStallSweep = 0;
+  /** When this worker object was made: the waiting TTL counts only time it has been up. */
+  private readonly startedAtMs = Date.now();
   private holdsLock = false;
   private lockWarned = false;
   /** Running attempts, so stop() can abort the ones that outlast the drain. */
@@ -152,6 +159,7 @@ export class Worker {
     succeeded: 0,
     failed: 0,
     retried: 0,
+    waitingTtlCancelled: 0,
     stallsRequeued: 0,
     stallsTerminallyFailed: 0,
     timedOut: 0,
@@ -308,6 +316,22 @@ export class Worker {
     this.stats.stallsRequeued += r.requeued;
     this.stats.stallsTerminallyFailed += r.terminallyFailed;
     this.lastStallSweep = now.getTime();
+    await this.sweepWaitingTtl(now);
+  }
+
+  /**
+   * The waiting TTL (admission.ts). Runs only once this worker has been up
+   * for the TTL itself: a backlog that waited while no worker ran is not
+   * cancelled the moment one starts.
+   */
+  async sweepWaitingTtl(now: Date = new Date()): Promise<void> {
+    const ttl = this.opts.waitingTtlHours === undefined ? waitingTtlHours() : this.opts.waitingTtlHours;
+    if (ttl === null || now.getTime() - this.startedAtMs < ttl * 3_600_000) return;
+    const cancelled = await this.queue.expireWaiting({ ttlHours: ttl, now });
+    this.stats.waitingTtlCancelled += cancelled.length;
+    for (const c of cancelled) {
+      this.log("warn", `job ${c.id} (${c.kind}) cancelled: still waiting ${ttl} h after it was due`);
+    }
   }
 
   private scheduleNext(delayMs: number): void {

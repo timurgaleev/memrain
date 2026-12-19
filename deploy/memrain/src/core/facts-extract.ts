@@ -1547,7 +1547,9 @@ async function extractFactsForPageRun(
     } catch (e) {
       budget.release(hold);
       const reason = classifyFactsAbsorbError(e);
-      await writeFactsAbsorbLog(storage.engine(), opts.slug, reason, e instanceof Error ? e.message : String(e), sourceId);
+      if (reason !== "batch_queued") {
+        await writeFactsAbsorbLog(storage.engine(), opts.slug, reason, e instanceof Error ? e.message : String(e), sourceId);
+      }
       return { error: reason };
     }
     try {

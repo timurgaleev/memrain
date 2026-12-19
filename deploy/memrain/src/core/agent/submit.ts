@@ -253,6 +253,7 @@ export async function getAgentJobForOwner(
     final_text: withheld ? null : finalText,
     cost_usd: job.costUsd,
     turns: typeof result.turns === "number" ? result.turns : null,
-    error: tenantSafeError(job.lastError, job.status) ?? (withheld && finalText !== null ? WITHHELD : null),
+    // result.error is the run's own stop message (the loop breaker), never tool output.
+    error: tenantSafeError(job.lastError, job.status) ?? str(result.error) ?? (withheld && finalText !== null ? WITHHELD : null),
   };
 }

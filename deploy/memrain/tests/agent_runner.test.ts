@@ -16,7 +16,7 @@ import { Queue } from "../src/core/jobs/queue.ts";
 import type { JobRow } from "../src/core/jobs/types.ts";
 import type { ConverseFn, ConverseTurnInput } from "../src/core/llm/converse.ts";
 import type { ToolCallRequest, ToolCallResult } from "../src/mcp/dispatch.ts";
-import { AgentClaimLost, INTERRUPTED_TOOL_RESULT, runAgent } from "../src/core/agent/runner.ts";
+import { AgentClaimLost, INTERRUPTED_TOOL_RESULT, repeatedToolCall, runAgent } from "../src/core/agent/runner.ts";
 import { DailyCapRefusal } from "../src/core/budget.ts";
 import { listMessages, listToolExecutions } from "../src/core/subagent_ledger.ts";
 import {
@@ -327,7 +327,8 @@ describe("runAgent", () => {
   it("holds the turn cap", async () => {
     const job = await claimNew();
     const s = script(
-      Array.from({ length: 5 }, (_, i) => ({ content: [use(`t${i}`)], stopReason: "tool_use" })),
+      // Distinct inputs: an identical call repeated is the loop breaker's case.
+      Array.from({ length: 5 }, (_, i) => ({ content: [use(`t${i}`, "search", { q: `q${i}` })], stopReason: "tool_use" })),
     );
     const d = counter();
     const r = await runAgent({
@@ -338,6 +339,32 @@ describe("runAgent", () => {
     expect(r.turns).toBe(3);
     expect(s.calls).toHaveLength(3);
     expect(d.calls).toHaveLength(3);
+  });
+  it("stops a loop of the same tool call before it runs a third time, with a clear error", async () => {
+    const job = await claimNew();
+    const s = script(
+      Array.from({ length: 5 }, (_, i) => ({ content: [use(`t${i}`, "search", { q: "same", limit: 5 })], stopReason: "tool_use" })),
+    );
+    const d = counter();
+    const r = await runAgent({
+      storage, job, task: "t", maxUsd: 0.25, modelId: HAIKU,
+      converse: s.fn, dispatch: d.fn, ...ctxFor(job),
+    });
+    expect(r.stop_reason).toBe("tool_loop");
+    expect(r.error).toContain("'search' with the same input 3 turns in a row");
+    expect(s.calls).toHaveLength(3);
+    expect(d.calls).toHaveLength(2);
+    // Key order does not make a call different.
+    expect(repeatedToolCall([
+      { role: "assistant", content: [use("a", "search", { q: "x", limit: 1 })] },
+      { role: "assistant", content: [use("b", "search", { limit: 1, q: "x" })] },
+      { role: "assistant", content: [use("c", "search", { q: "x", limit: 1 })] },
+    ])).toEqual({ name: "search", times: 3 });
+    expect(repeatedToolCall([
+      { role: "assistant", content: [use("a", "search", { q: "x" })] },
+      { role: "assistant", content: [use("b", "search", { q: "y" })] },
+      { role: "assistant", content: [use("c", "search", { q: "x" })] },
+    ])).toBeNull();
   });
   it("hands a daily cap that clears at midnight to the worker, and ends on one that does not", async () => {
     const refusing = (rollover: boolean): ConverseFn => async () => {

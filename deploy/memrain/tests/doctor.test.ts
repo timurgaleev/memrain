@@ -156,6 +156,7 @@ describe("doctor", () => {
       "person-name-duplicates",
       "pglite",
       "planner-stats",
+      "postgres-tls",
       "purge-leftovers",
       "quarantined-pages",
       "queue-health",

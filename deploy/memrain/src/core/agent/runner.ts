@@ -70,6 +70,12 @@ import {
 export const AGENT_SPEND_OP = "agent";
 export const DEFAULT_AGENT_MAX_TURNS = 12;
 export const DEFAULT_AGENT_MAX_TOKENS = 2048;
+/**
+ * The loop breaker: a run whose assistant asks for the same tool with the
+ * same input in this many turns in a row is stopped before the call runs
+ * again. The answer cannot change, so every further turn only spends.
+ */
+export const AGENT_TOOL_LOOP_LIMIT = 3;
 /** Answer for a tool call an earlier attempt began and never finished. */
 export const INTERRUPTED_TOOL_RESULT = "interrupted, not re-run";
 
@@ -101,6 +107,7 @@ export type AgentStopReason =
   | "content_filtered"
   | "budget_exhausted"
   | "turn_cap"
+  | "tool_loop"
   | (string & {});
 
 /** Thrown when this attempt no longer holds the job's claim. */
@@ -116,6 +123,8 @@ export interface AgentRunResult {
   turns: number;
   cost_usd: number;
   stop_reason: AgentStopReason;
+  /** Why the run stopped early, in words (the loop breaker). */
+  error?: string;
 }
 
 export interface RunAgentOptions {
@@ -187,6 +196,27 @@ function textOf(message: Message): string {
     .map((b) => b.text ?? "")
     .filter((t) => t.length > 0)
     .join("\n");
+}
+
+/** Object keys sorted at every depth, so two equal inputs give one string. */
+function stableJson(v: unknown): string {
+  if (v === null || typeof v !== "object") return JSON.stringify(v) ?? "undefined";
+  if (Array.isArray(v)) return `[${v.map(stableJson).join(",")}]`;
+  const o = v as Record<string, unknown>;
+  return `{${Object.keys(o).sort().map((k) => `${JSON.stringify(k)}:${stableJson(o[k])}`).join(",")}}`;
+}
+
+/** The tool call of `last` repeated in AGENT_TOOL_LOOP_LIMIT assistant turns in a row, or null. */
+export function repeatedToolCall(assistantTurns: readonly Message[]): { name: string; times: number } | null {
+  const sigs = assistantTurns.map((m) => new Set(toolUses(m).map((u) => `${u.name}\u0000${stableJson(u.input)}`)));
+  const latest = sigs[sigs.length - 1];
+  if (!latest) return null;
+  for (const sig of latest) {
+    let times = 0;
+    for (let i = sigs.length - 1; i >= 0 && sigs[i]!.has(sig); i--) times++;
+    if (times >= AGENT_TOOL_LOOP_LIMIT) return { name: sig.split("\u0000")[0]!, times };
+  }
+  return null;
 }
 
 function toolUses(message: Message): Array<{ id: string; name: string; input: unknown }> {
@@ -350,7 +380,7 @@ export async function runAgent(opts: RunAgentOptions): Promise<AgentRunResult> {
     rows = await listMessages(storage, job.id);
   }
 
-  const finish = (stop: AgentStopReason): AgentRunResult => {
+  const finish = (stop: AgentStopReason, error?: string): AgentRunResult => {
     const lastAssistant = [...rows].reverse().find((r) => r.role === "assistant");
     const finalText = lastAssistant ? textOf(asMessage(lastAssistant)) : "";
     return {
@@ -358,6 +388,7 @@ export async function runAgent(opts: RunAgentOptions): Promise<AgentRunResult> {
       turns: rows.filter((r) => r.role === "assistant").length,
       cost_usd: budget.totalSpent(),
       stop_reason: stop === "end_turn" && finalText.trim() === "" ? "empty_answer" : stop,
+      ...(error ? { error } : {}),
     };
   };
 
@@ -371,6 +402,13 @@ export async function runAgent(opts: RunAgentOptions): Promise<AgentRunResult> {
       const uses = toolUses(asMessage(last));
       if (TERMINAL_STOP_REASONS.has(stop) || stop !== "tool_use" || uses.length === 0) {
         return finish(stop);
+      }
+      // Checked before the tools run, also on a resume: the ledger holds every turn.
+      const loop = repeatedToolCall(rows.filter((r) => r.role === "assistant").map(asMessage));
+      if (loop) {
+        return finish("tool_loop",
+          `agent stopped: it asked for '${loop.name}' with the same input ${loop.times} turns in a row, ` +
+            "so the answer could not change; rephrase the task or narrow it");
       }
       const results: ContentBlock[] = [];
       for (const use of uses) results.push(await runTool(opts, last.turn_num, use));

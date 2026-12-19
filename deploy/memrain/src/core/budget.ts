@@ -25,6 +25,7 @@ import { appendAudit, auditDir } from "./audit-week-file.ts";
 import { withProviderLease } from "./jobs/rate-leases.ts";
 import type { Engine } from "./engine/interface.ts";
 import type { SonnetUsage } from "./llm/sonnet.ts";
+import { pricingOverrides, ratesAt, type ModelPricing } from "./pricing-overrides.ts";
 
 /**
  * Ledger key of the brain's own held calls (cycle, jobs, CLI) when a
@@ -37,12 +38,10 @@ export const BRAIN_SPEND_ID = "memrain_brain";
 /** The advisory lock every brain-wide and cycle cap check runs under. */
 const BRAIN_SPEND_LOCK = "memrain_spend:brain";
 
-export interface ModelPricing {
-  /** USD per 1,000,000 input tokens. */
-  inputPer1M: number;
-  /** USD per 1,000,000 output tokens. */
-  outputPer1M: number;
-}
+export type { ModelPricing } from "./pricing-overrides.ts";
+
+/** Anthropic's long-prompt boundary: a prompt of MORE than 100,000 input tokens pays the long tier. */
+export const LONG_PROMPT_THRESHOLD_TOKENS = 100_000;
 
 /** Bedrock per-1M CHAT pricing by model-family substring (lowercased match). */
 export const MODEL_PRICING: { match: string; price: ModelPricing }[] = [
@@ -56,7 +55,9 @@ export const MODEL_PRICING: { match: string; price: ModelPricing }[] = [
   // are the Bedrock `eu.` regional-profile card (list price + 10%).
   { match: "sonnet-5", price: { inputPer1M: 2.2, outputPer1M: 11.0 } },
   { match: "sonnet", price: { inputPer1M: 3.0, outputPer1M: 15.0 } },
-  { match: "haiku-5", price: { inputPer1M: 0.11, outputPer1M: 0.55 } },
+  // Haiku 5.5 bills a prompt above 100,000 input tokens at 5x on every rate.
+  { match: "haiku-5", price: { inputPer1M: 0.11, outputPer1M: 0.55,
+    longPrompt: { thresholdTokens: LONG_PROMPT_THRESHOLD_TOKENS, inputPer1M: 0.55, outputPer1M: 2.75 } } },
   { match: "haiku", price: { inputPer1M: 1.0, outputPer1M: 5.0 } },
 ];
 
@@ -73,8 +74,15 @@ export const EMBEDDING_PRICING: { match: string; price: ModelPricing }[] = [
   { match: "titan-embed", price: { inputPer1M: 0.02, outputPer1M: 0 } },
 ];
 
+/**
+ * The price of a model: the operator's MEMRAIN_PRICING_OVERRIDES first
+ * (pricing-overrides.ts), then the embedding table, then the chat table.
+ */
 export function priceFor(modelId: string): ModelPricing | null {
   const id = modelId.toLowerCase();
+  for (const { match, price } of pricingOverrides()) {
+    if (id.includes(match)) return price;
+  }
   for (const { match, price } of EMBEDDING_PRICING) {
     if (id.includes(match)) return price;
   }
@@ -84,13 +92,18 @@ export function priceFor(modelId: string): ModelPricing | null {
   return null;
 }
 
-/** Cost in USD for one call's token usage on a given model. */
-export function costUsd(modelId: string, usage: SonnetUsage): number {
+/**
+ * Cost in USD for one call's token usage on a given model. `promptTokens` is
+ * the request's whole prompt (cache reads and writes included), which picks
+ * the long-prompt tier; without it the usage's input count stands in.
+ */
+export function costUsd(modelId: string, usage: SonnetUsage, promptTokens?: number): number {
   const p = priceFor(modelId);
   if (!p) return 0;
+  const r = ratesAt(p, promptTokens ?? usage.inputTokens);
   return (
-    (usage.inputTokens / 1_000_000) * p.inputPer1M +
-    (usage.outputTokens / 1_000_000) * p.outputPer1M
+    (usage.inputTokens / 1_000_000) * r.inputPer1M +
+    (usage.outputTokens / 1_000_000) * r.outputPer1M
   );
 }
 
@@ -111,6 +124,16 @@ export interface ReportedUsage extends SonnetUsage {
  * into the uncached tokens they cost the same as — otherwise a cache read is
  * either dropped (spend under-reported) or charged at 10× its real price.
  */
+/** A reported call's cost: cache tokens folded in, the tier chosen by the whole prompt. */
+export function reportedCostUsd(modelId: string, u: ReportedUsage): number {
+  return costUsd(modelId, chargeableUsage(u), promptTokensOf(u));
+}
+
+/** Every input token the request sent, cached or not: what the long-prompt tier is measured on. */
+export function promptTokensOf(u: ReportedUsage): number {
+  return u.inputTokens + (u.cacheReadInputTokens ?? 0) + (u.cacheWriteInputTokens ?? 0);
+}
+
 export function chargeableUsage(u: ReportedUsage): SonnetUsage {
   const cacheRead = u.cacheReadInputTokens ?? 0;
   const cacheWrite = u.cacheWriteInputTokens ?? 0;
@@ -376,6 +399,8 @@ export interface SpendLogInput {
   daemonSource?: string | null;
   /** Part of `costUsd` above the call's hold; left out of every cap sum. */
   overrunUsd?: number | null;
+  /** The day the row counts on; default now. A batch books on the day its hold was taken. */
+  at?: Date | null;
 }
 
 /** How a booked call ended; `refused` never reached the provider. */
@@ -389,8 +414,9 @@ export async function logSpend(engine: Engine, e: SpendLogInput): Promise<void> 
   await engine.query(
     `INSERT INTO mcp_spend_log (client_id, token_name, operation, spend_cents, provider, model,
                                 input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                                phase, job_id, outcome, latency_ms, role, daemon, daemon_source, overrun_cents)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)`,
+                                phase, job_id, outcome, latency_ms, role, daemon, daemon_source, overrun_cents, created_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
+             COALESCE($19::timestamptz, NOW()))`,
     [
       e.clientId ?? null,
       e.tokenName ?? null,
@@ -410,6 +436,7 @@ export async function logSpend(engine: Engine, e: SpendLogInput): Promise<void> 
       e.daemon ?? null,
       e.daemonSource ?? null,
       e.overrunUsd ? usdToCents(e.overrunUsd) : null,
+      e.at ? e.at.toISOString() : null,
     ],
   );
 }
@@ -809,14 +836,11 @@ export function worstCaseUsd(call: TrackedCall): number | null {
   if (priceFor(call.model) === null) return null;
   const w = call.worstCase;
   if (!Number.isFinite(w.maxOutputTokens) || w.maxOutputTokens < 0) return null;
-  return costUsd(
-    call.model,
-    chargeableUsage({
-      inputTokens: Buffer.byteLength(w.input, "utf8") + WORST_CASE_OVERHEAD_TOKENS,
-      outputTokens: w.maxOutputTokens,
-      cacheWriteInputTokens: w.cachedInput ? Buffer.byteLength(w.cachedInput, "utf8") : 0,
-    }),
-  );
+  return reportedCostUsd(call.model, {
+    inputTokens: Buffer.byteLength(w.input, "utf8") + WORST_CASE_OVERHEAD_TOKENS,
+    outputTokens: w.maxOutputTokens,
+    cacheWriteInputTokens: w.cachedInput ? Buffer.byteLength(w.cachedInput, "utf8") : 0,
+  });
 }
 
 /** A client's daily budget refused this call. Fallbacks that swallow errors
@@ -1492,7 +1516,7 @@ async function attemptTracked<T>(
     // and billed it: its hold keeps counting the worst case for the day rather
     // than settling at $0.
     const keepHold = usage === undefined && failure !== undefined && mayHaveBilled(failure);
-    const actualUsd = usage && priceFor(call.model) ? costUsd(call.model, chargeableUsage(usage)) : null;
+    const actualUsd = usage && priceFor(call.model) ? reportedCostUsd(call.model, usage) : null;
     settleRequestCost(usage ? actualUsd : failure !== undefined && !keepHold ? 0 : null);
     if (hold) settleRuns(hold.runs, hold.usd, keepHold ? hold.usd : (actualUsd ?? 0));
     if (keepHold) {
@@ -1593,7 +1617,13 @@ function walletDurableCaps(frames: readonly WalletFrame[]): DurableCap[] {
  * must never break a paid path that predates the wallet, the same contract
  * `bookSpend` keeps — except under a new paid path, which refuses instead.
  */
-async function holdDurable(call: TrackedCall, frames: readonly WalletFrame[], worst: number | null): Promise<string | null> {
+async function holdDurable(
+  call: TrackedCall,
+  frames: readonly WalletFrame[],
+  worst: number | null,
+  holdTtlMs = CALL_HOLD_TTL_MS,
+  failClosed = false,
+): Promise<string | null> {
   const engine = _ledgerEngine;
   if (!engine) return null;
   const ctx = currentSpendContext();
@@ -1667,7 +1697,7 @@ async function holdDurable(call: TrackedCall, frames: readonly WalletFrame[], wo
         // Held for the rest of the day unless settled: a hold stranded by a
         // crash over-counts until the day rolls over instead of dropping out
         // while the call it stood for may still be billing.
-        ttlMs: CALL_HOLD_TTL_MS,
+        ttlMs: holdTtlMs,
         now,
         phase,
         ...tags,
@@ -1677,7 +1707,7 @@ async function holdDurable(call: TrackedCall, frames: readonly WalletFrame[], wo
   } catch (err) {
     // A cap the operator set on a wallet path, daemon or source binds even
     // when the ledger cannot be written: the call is not sent unheld.
-    if (!walletFailsClosed(frames) && walletCaps.length === 0) return null;
+    if (!failClosed && !walletFailsClosed(frames) && walletCaps.length === 0) return null;
     await bookRefusal(call);
     throw new WalletRefusal("accounting", frames[frames.length - 1]!.path.role,
       `'${call.operation}' was not sent: its hold could not be written (${err instanceof Error ? err.message : String(err)})`,
@@ -1707,6 +1737,90 @@ async function holdDurable(call: TrackedCall, frames: readonly WalletFrame[], wo
       `; '${call.operation}' may cost up to $${worst.toFixed(4)}) — refused`,
     "Wait for the UTC day to roll over, or raise the client's budget_usd_per_day.",
   );
+}
+
+// ---------------------------------------------------------------------------
+// Batch lane (core/llm/batch/lane.ts): a batch job is held at submit and
+// settled hours later, at pickup, in whichever process picks it up.
+// ---------------------------------------------------------------------------
+
+/** Bedrock bills batch inference at half the on-demand rate. */
+export const BATCH_RATE = 0.5;
+/** A batch hold outlives the job: Bedrock ends a job within 24 hours of its start. */
+export const BATCH_HOLD_TTL_MS = 26 * 60 * 60 * 1000;
+
+/**
+ * Hold a batch job's worst case (already at the batch rate) against every cap
+ * a call in scope is held against: the wallet path's checks and run caps, and
+ * the durable client, brain, cycle, path and daemon day caps. Returns the
+ * reservation id (null when no durable cap is in scope); throws the refusal a
+ * paid call would get.
+ */
+export async function holdBatchSpend(call: TrackedCall, worstUsd: number): Promise<string | null> {
+  const frames = walletFrames();
+  let worst = worstUsd;
+  let runs: RunLedger[] = [];
+  if (frames.length > 0) {
+    worst = await walletPreflight(call, frames, worstUsd, _ledgerEngine);
+    try {
+      runs = reserveRuns(call, frames, worst);
+    } catch (err) {
+      await bookRefusal(call);
+      throw err;
+    }
+  }
+  let id: string | null;
+  try {
+    // Fails closed: a batch cannot be called back, so an unwritable hold stops it.
+    id = await holdDurable(call, frames, worst, BATCH_HOLD_TTL_MS, true);
+  } catch (err) {
+    settleRuns(runs, worst, 0);
+    throw err;
+  }
+  // The run cap counts the batch as spent now: its answers come back in a later run.
+  settleRuns(runs, worst, worst);
+  return id;
+}
+
+/**
+ * Book a picked-up batch job: one ledger row at `actualUsd` (the batch rate)
+ * with its summed usage, settling the job's hold, inside the caller's
+ * transaction `tx` (a failure throws, so the caller retries the whole pickup).
+ * The row counts on the day the hold was taken (`heldAt`), where the hold it
+ * replaces was counted, so a later day's cap never pays for it. An actual
+ * above the hold books the excess as overrun and pauses the path, as a paid
+ * call does.
+ */
+export async function settleBatchSpend(
+  tx: Engine,
+  call: TrackedCall,
+  reservationId: string | null,
+  heldUsd: number,
+  heldAt: Date,
+  usage: ReportedUsage,
+  actualUsd: number,
+): Promise<void> {
+  const role = walletTags().role;
+  const overrun = role !== null && actualUsd > heldUsd + OVERRUN_EPSILON_USD ? actualUsd - heldUsd : 0;
+  const entry = {
+    ...spendEntry(call, actualUsd, usage, { outcome: "ok", latencyMs: null }),
+    ...(overrun > 0 ? { overrunUsd: overrun } : {}),
+    at: heldAt,
+  };
+  if (overrun > 0) {
+    await pausePath(_ledgerEngine, currentWalletPath()!.role,
+      `overrun: batch '${call.operation}' on ${call.model} settled at $${actualUsd.toFixed(6)} against a hold of $${heldUsd.toFixed(6)}`,
+      call.model, heldUsd, actualUsd);
+  }
+  await logSpend(tx, entry);
+  if (reservationId) {
+    await tx.query(
+      `UPDATE mcp_spend_reservations
+          SET status = 'settled', actual_cents = $2, settled_at = NOW()
+        WHERE reservation_id = $1 AND status IN ('pending', 'expired')`,
+      [reservationId, usdToCents(overrun > 0 ? heldUsd : actualUsd)],
+    );
+  }
 }
 
 /** Book a refused call as a $0 `refused` row, best-effort: the refusal is
@@ -1787,7 +1901,7 @@ async function bookSpend(
     );
   }
   // Nothing reported means nothing billed; an unpriced model's cost is unknown.
-  const cost = !usage ? 0 : priced ? costUsd(call.model, chargeableUsage(usage)) : null;
+  const cost = !usage ? 0 : priced ? reportedCostUsd(call.model, usage) : null;
   // Only a wallet path settles at most its hold: a call outside every path
   // keeps counting its full actual, exactly as before the wallet.
   const role = walletTags().role;

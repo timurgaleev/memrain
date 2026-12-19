@@ -178,7 +178,7 @@ const DOMAIN_RULES: readonly [RegExp, SettingDomain][] = [
   [/^ALERT_/, "alerts"],
   [/_MODEL$/, "models"],
   [/(^|_)FACTS?(_|$)/, "facts"],
-  [/USD|BUDGET|SPEND|_COST/, "spend"],
+  [/USD|BUDGET|SPEND|_COST|PRICING|BEDROCK_BATCH/, "spend"],
   [/^(CONNECTOR|GMAIL|GOOGLE|MICROSOFT|SLACK|GITHUB|TELEGRAM|OUTLOOK|CALENDAR|DRIVE|SHAREPOINT|ONEDRIVE|WEBHOOK|VOICENOTES|IMAP|MAIL)/, "connectors"],
   [/^(CHAT|AGENT|THINK|ASK)/, "chat"],
   [/WRITE_GATE|SECRET_SCAN|SANITY|REDACTION|OAUTH|^PUBLIC_|TENANT|RATE_LIMIT|DCR|PRECONDITION|TRUST|FOLDER_RULE/, "security"],
@@ -208,7 +208,7 @@ function classOf(key: string): SettingClass {
 }
 
 // Money, models, connector limits, paths, and knobs that delete data on a schedule (retention, prune).
-const STEP_UP_RE = /USD|BUDGET|_MODEL$|^MEMRAIN_(?:CHAT|AGENT_|CONNECTOR_)|_REQUESTS_PER_RUN$|_PATHS?$|_DIR$|_FILE$|_RETENTION_DAYS$|_PRUNE$/;
+const STEP_UP_RE = /USD|BUDGET|PRICING|BEDROCK_BATCH|_MODEL$|^MEMRAIN_(?:CHAT|AGENT_|CONNECTOR_)|_REQUESTS_PER_RUN$|_PATHS?$|_DIR$|_FILE$|_RETENTION_DAYS$|_PRUNE$/;
 
 // Every *_USD string key is read as a non-negative dollar amount; anything else drops the cap (budget.ts envCapUsd).
 const USD_KEY_RE = /_USD(?:_|$)/;

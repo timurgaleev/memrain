@@ -149,6 +149,7 @@ export const OPS_CHECK_NAMES: ReadonlySet<string> = new Set([
   "unread-sources",
   "planner-stats",
   "db-connection-budget",
+  "postgres-tls",
   "stale-locks",
   "queue-health",
   "cycle-phase-health",

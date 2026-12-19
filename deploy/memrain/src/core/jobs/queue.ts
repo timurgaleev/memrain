@@ -11,6 +11,7 @@ import type { Engine } from "../engine/interface.ts";
 import { wellFormJsonbValue } from "../well-form.ts";
 import { backoffMs } from "./backoff.ts";
 import { inQuietHours, type QuietWindow } from "./quiet-hours.ts";
+import { TTL_REASON_PREFIX, coalesceEnabled, quotaFor, quotaRefusal } from "./admission.ts";
 import type { EnqueueInput, JobRow, JobStatus, JobUsageDelta } from "./types.ts";
 
 interface RawJobRow {
@@ -268,6 +269,44 @@ export class Queue {
     if ((input.submittedBy === undefined) !== (input.authority === undefined)) {
       throw new Error("Queue.enqueue: submittedBy and authority go together");
     }
+    const payloadJson = JSON.stringify(wellFormJsonbValue(input.payload ?? {}));
+    const authorityJson = input.authority === undefined ? null : JSON.stringify(input.authority);
+    // Admission (admission.ts): only a submit without a stable id.
+    if (input.id === undefined) {
+      // Only a submit due now: two scheduled copies are two runs at their times.
+      if (coalesceEnabled() && (input.runAt === undefined || input.runAt.getTime() <= Date.now())) {
+        const hit = await this.engine.query<RawJobRow>(
+          `UPDATE jobs
+              SET priority = LEAST(priority, $8),
+                  updated_at = CASE WHEN $8 < priority THEN NOW() ELSE updated_at END
+            WHERE id = (
+              SELECT id FROM jobs
+               WHERE kind = $1 AND status = 'pending' AND retry_count = 0
+                 AND parent_job_id IS NULL AND idempotency_key IS NULL
+                 AND payload = $2::text::jsonb
+                 AND submitted_by IS NOT DISTINCT FROM $3
+                 AND authority IS NOT DISTINCT FROM $4::text::jsonb
+                 AND max_retries = $5 AND quiet_hours_skip = $6
+                 AND timeout_ms IS NOT DISTINCT FROM $7
+                 AND next_attempt_at <= NOW()
+               ORDER BY next_attempt_at, created_at
+               LIMIT 1)
+              AND status = 'pending'
+            RETURNING ${SELECT_COLS}`,
+          [input.kind, payloadJson, input.submittedBy ?? null, authorityJson, maxRetries,
+            input.quietHoursSkip ?? false, timeoutMs, priority],
+        );
+        if (hit.rows[0]) return { job: rowToJob(hit.rows[0]), created: false };
+      }
+      const quota = quotaFor(input.kind);
+      if (quota !== null) {
+        const waiting = await this.engine.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM jobs WHERE kind = $1 AND status = 'pending'`,
+          [input.kind],
+        );
+        if ((waiting.rows[0]?.n ?? 0) >= quota) throw quotaRefusal(input.kind, quota);
+      }
+    }
     const r = await this.engine.query<RawJobRow>(
       `INSERT INTO jobs (id, kind, payload, priority, max_retries, next_attempt_at, quiet_hours_skip, timeout_ms,
                          submitted_by, authority)
@@ -277,14 +316,14 @@ export class Queue {
       [
         id,
         input.kind,
-        JSON.stringify(wellFormJsonbValue(input.payload ?? {})),
+        payloadJson,
         priority,
         maxRetries,
         input.runAt ?? null,
         input.quietHoursSkip ?? false,
         timeoutMs,
         input.submittedBy ?? null,
-        input.authority === undefined ? null : JSON.stringify(input.authority),
+        authorityJson,
       ],
     );
     if (r.rows[0]) return { job: rowToJob(r.rows[0]), created: true };
@@ -546,6 +585,36 @@ export class Queue {
       [id, gen],
     );
     return r.rows.length > 0;
+  }
+
+  /**
+   * The waiting TTL (admission.ts): cancel jobs still pending `ttlHours` after
+   * they became due, oldest first, at most `limit` per call. A DAG child or
+   * parent is left to its fan-in. Each cancel keeps its reason in last_error.
+   */
+  async expireWaiting(opts: { ttlHours: number; now?: Date; limit?: number }): Promise<Array<{ id: string; kind: string }>> {
+    const now = opts.now ?? new Date();
+    const cutoff = new Date(now.getTime() - opts.ttlHours * 3_600_000);
+    const r = await this.engine.query<{ id: string; kind: string }>(
+      `UPDATE jobs
+          SET status = 'cancelled',
+              finished_at = NOW(),
+              updated_at = NOW(),
+              lock_until = NULL,
+              last_error = $3
+        WHERE id IN (
+          SELECT j.id FROM jobs j
+           WHERE j.status = 'pending' AND j.next_attempt_at < $1
+             AND j.parent_job_id IS NULL
+             AND NOT EXISTS (SELECT 1 FROM job_children c WHERE c.parent_id = j.id)
+           ORDER BY j.next_attempt_at
+           LIMIT $2)
+          AND status = 'pending'
+        RETURNING id, kind`,
+      [cutoff, opts.limit ?? 500,
+        `${TTL_REASON_PREFIX}: still waiting more than ${opts.ttlHours} h after it was due (MEMRAIN_JOB_WAITING_TTL_HOURS)`],
+    );
+    return r.rows;
   }
 
   async cancel(id: string): Promise<JobRow | null> {

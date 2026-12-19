@@ -142,6 +142,9 @@ export const FACTS_ABSORB_REASONS = [
   // The model declined part of a page (a refusal or a content filter), even
   // read in halves. Logged with the character range only; the rest was read.
   "model_declined",
+  // The request went to a Bedrock batch (MEMRAIN_BEDROCK_BATCH); the page is
+  // read again once its answer is back. Not an error, never logged as a row.
+  "batch_queued",
 ] as const;
 
 export type FactsAbsorbReason = (typeof FACTS_ABSORB_REASONS)[number];
@@ -157,6 +160,7 @@ export function classifyFactsAbsorbError(err: unknown): FactsAbsorbReason {
   const msg = (err instanceof Error ? err.message : String(err)).slice(0, 500);
   const name = err instanceof Error ? err.name : "";
 
+  if (name === "BatchQueued") return "batch_queued";
   if (name === "BudgetExhausted") return "budget_exhausted";
   if ((err as { code?: unknown }).code === "budget_exhausted") return "budget_exhausted";
   // Paused batch work retries once the pause lifts.

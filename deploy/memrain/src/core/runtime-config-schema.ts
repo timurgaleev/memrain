@@ -3,6 +3,8 @@ import { canonicalKey, isRuntimeConfigKey, listRuntimeConfig } from "./runtime-c
 import type { Engine } from "./engine/interface.ts";
 import type { CheckVerdict } from "./doctor-categories.ts";
 import { parsePrivateSenders, PRIVATE_SENDERS_ENV } from "./connectors/mail-tiers.ts";
+import { parsePricingOverrides, PRICING_OVERRIDES_ENV } from "./pricing-overrides.ts";
+import { parseJobQuota } from "./jobs/admission.ts";
 
 export type ConfigValueType = "flag" | "int" | "string";
 
@@ -152,6 +154,10 @@ export const CONFIG_KEY_TYPES: Readonly<Record<string, ConfigValueType>> = {
   MEMRAIN_EXTRACT_STALE_BATCH: "int",
   MEMRAIN_EXTRACT_TIME_BUDGET_MS: "int",
   MEMRAIN_FACTS_BACKFILL: "flag",
+  MEMRAIN_BEDROCK_BATCH: "flag",
+  MEMRAIN_BEDROCK_BATCH_ROLE_ARN: "string",
+  MEMRAIN_BEDROCK_BATCH_BUCKET: "string",
+  MEMRAIN_BEDROCK_BATCH_PREFIX: "string",
   MEMRAIN_FACTS_BACKFILL_BUDGET_USD: "string",
   MEMRAIN_FACTS_BUDGET_USD: "string",
   MEMRAIN_FACTS_DEDUP: "flag",
@@ -202,6 +208,9 @@ export const CONFIG_KEY_TYPES: Readonly<Record<string, ConfigValueType>> = {
   MEMRAIN_JOB_CONCURRENCY: "int",
   MEMRAIN_JOB_LLM_HALT: "flag",
   MEMRAIN_JOB_STALL_GRACE_MS: "int",
+  MEMRAIN_JOB_COALESCE: "flag",
+  MEMRAIN_JOB_WAITING_TTL_HOURS: "int",
+  MEMRAIN_JOB_QUOTA: "string",
   MEMRAIN_JOB_TIMEOUT_MS: "int",
   MEMRAIN_KEYWORD_ONLY: "flag",
   MEMRAIN_LINKS_STALE_MAX_PER_CYCLE: "int",
@@ -268,6 +277,9 @@ export const CONFIG_KEY_TYPES: Readonly<Record<string, ConfigValueType>> = {
   MEMRAIN_PG_POOL_RESERVE: "flag",
   MEMRAIN_PG_POOLER: "string",
   MEMRAIN_PG_PREPARE: "flag",
+  MEMRAIN_PG_SSLMODE: "string",
+  MEMRAIN_PG_SSL_ROOT_CERT: "string",
+  MEMRAIN_PRICING_OVERRIDES: "string",
   MEMRAIN_PG_STATEMENT_TIMEOUT_MS: "int",
   MEMRAIN_POSTGRES_DIRECT_URL: "string",
   MEMRAIN_POSTGRES_URL: "string",
@@ -404,6 +416,23 @@ export function validateConfigValue(key: string, value: string, force = false): 
       return { ok: false, error: `${canon} requires a safe integer` };
     }
     return { ok: true, value: String(n) };
+  }
+  if (canon === "MEMRAIN_JOB_QUOTA") {
+    try {
+      parseJobQuota(value);
+    } catch (err) {
+      return { ok: false, error: `${canon} ${err instanceof Error ? err.message : String(err)}` };
+    }
+  }
+  if (canon === "MEMRAIN_JOB_WAITING_TTL_HOURS" && Number(value.trim()) < 0) {
+    return { ok: false, error: `${canon} requires 0 (off) or a number of hours` };
+  }
+  if (canon === PRICING_OVERRIDES_ENV) {
+    try {
+      parsePricingOverrides(value);
+    } catch (err) {
+      return { ok: false, error: `${canon} ${err instanceof Error ? err.message : String(err)}` };
+    }
   }
   if (canon === PRIVATE_SENDERS_ENV) {
     const { invalid } = parsePrivateSenders(value);

@@ -92,7 +92,7 @@ import {
 } from "../core/doctor-oauth.ts";
 import { checkKeptMemberData, checkOwnerIdentity, checkQueuedOffboard, checkOwnerOnlySources, checkSharedSources, checkUnreadSources, checkUnscopedSharedReads } from "../core/doctor-access.ts";
 import { checkPlannerStats } from "../core/planner-stats.ts";
-import { checkConnectionBudget } from "../core/pool-budget.ts";
+import { checkConnectionBudget, checkPostgresTls } from "../core/pool-budget.ts";
 import { latestEvalSnapshot, type EvalSnapshotRow } from "../core/eval-snapshot.ts";
 import { latestContradictionRun } from "../core/synthesis/contradictions.ts";
 import { Queue } from "../core/jobs/queue.ts";
@@ -536,6 +536,7 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<void> {
     checks.push(await checkUnreadSources(storage.raw()));
     checks.push(await checkPlannerStats(storage.raw()));
     checks.push(await checkConnectionBudget(storage.raw()));
+    checks.push(await checkPostgresTls(storage.raw()));
     checks.push(await checkSourceRoutingHealth(storage.raw()));
     checks.push(await checkDocumentIdDrift(storage.raw()));
 

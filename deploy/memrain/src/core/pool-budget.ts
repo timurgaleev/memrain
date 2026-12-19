@@ -16,6 +16,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { Semaphore } from "./concurrency.ts";
 import { couldNotCheck } from "./doctor-categories.ts";
 import type { Engine } from "./engine/interface.ts";
+import { PostgresEngine, pgSslOption } from "./engine/postgres.ts";
 import type { TenancyCheck } from "./doctor-oauth.ts";
 
 const DEFAULT_POOL_MAX = 10;
@@ -151,6 +152,38 @@ export async function checkConnectionBudget(engine: Engine): Promise<TenancyChec
       ? `; pooler ${engine.pooler}: statement_timeout ${row?.statement_timeout}, idle_in_transaction_session_timeout ${row?.idle_timeout} from the role`
       : "";
     return { name, ok: true, status: verdict.status, detail: verdict.detail + pooled };
+  } catch (e) {
+    return couldNotCheck(name, e);
+  }
+}
+
+/**
+ * Doctor `postgres-tls`: how this process's connections check the server's
+ * certificate (MEMRAIN_PG_SSLMODE) and whether the session is encrypted.
+ * `require` stays ok, as it always was: verify-full is the operator's opt-in.
+ */
+export async function checkPostgresTls(engine: Engine, env: NodeJS.ProcessEnv = process.env): Promise<TenancyCheck> {
+  const name = "postgres-tls";
+  if (engine.kind !== "postgres") return { name, ok: true, status: "ok", detail: "not applicable to PGLite" };
+  try {
+    // What this engine was opened with; another engine kind falls back to the settings.
+    const ssl = engine instanceof PostgresEngine ? engine.options().ssl : pgSslOption("", env);
+    const mode = ssl === false ? "disable" : ssl === "require" ? "require" : "verify-full";
+    const r = await engine.query<{ ssl: boolean | null; version: string | null }>(
+      "SELECT ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid()",
+    );
+    const row = r.rows[0];
+    const encrypted = row?.ssl === true;
+    const session = encrypted ? `session encrypted (${row?.version ?? "TLS"})` : "session not encrypted";
+    if (mode !== "disable" && !encrypted) {
+      return { name, ok: false, status: "fail", detail: `mode ${mode}, but the ${session}` };
+    }
+    const detail = mode === "verify-full"
+      ? `mode verify-full: certificate and host name checked against ${env.MEMRAIN_PG_SSL_ROOT_CERT?.trim() || "the system CA store"}; ${session}`
+      : mode === "require"
+        ? `mode require: ${session}, certificate not checked (set MEMRAIN_PG_SSLMODE=verify-full and MEMRAIN_PG_SSL_ROOT_CERT to check it)`
+        : `mode disable (sslmode=disable in the URL): ${session}`;
+    return { name, ok: true, status: "ok", detail };
   } catch (e) {
     return couldNotCheck(name, e);
   }

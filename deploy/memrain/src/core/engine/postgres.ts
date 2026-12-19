@@ -11,6 +11,7 @@
  * this adapter exists earlier so the rest of the codebase can be written
  * once against the Engine interface.
  */
+import { readFileSync } from "node:fs";
 import postgres, { type Sql } from "postgres";
 import type { Engine, PoolerMode, QueryResult } from "./interface.ts";
 import { poolerMigrationRefused } from "./direct.ts";
@@ -43,6 +44,44 @@ export interface PostgresEngineOptions {
   prepare?: boolean;
 }
 
+/** How the engine checks the server's TLS certificate (doctor `postgres-tls`). */
+export type PgTlsMode = "disable" | "require" | "verify-full";
+
+/**
+ * The TLS mode a URL connects with. `MEMRAIN_PG_SSLMODE=verify-full` checks
+ * the certificate chain against the CA bundle in `MEMRAIN_PG_SSL_ROOT_CERT`
+ * (the system store when unset) and the host name; otherwise `require`
+ * encrypts without checking, as always (an `sslmode` other than `disable` in
+ * the URL never changed that, and still does not). `sslmode=disable` in the
+ * URL keeps the connection plain.
+ */
+export function pgTlsMode(url: string, env: NodeJS.ProcessEnv = process.env): PgTlsMode {
+  if (url.includes("sslmode=disable")) return "disable";
+  const raw = env.MEMRAIN_PG_SSLMODE?.trim().toLowerCase();
+  if (raw === "verify-full") return "verify-full";
+  if (raw === undefined || raw === "" || raw === "require") return "require";
+  throw new Error(`memrain: MEMRAIN_PG_SSLMODE must be unset, 'require' or 'verify-full', got '${env.MEMRAIN_PG_SSLMODE}'`);
+}
+
+/** The postgres-js `ssl` option for a URL; reads the CA bundle when verify-full names one. */
+export function pgSslOption(url: string, env: NodeJS.ProcessEnv = process.env): false | "require" | { rejectUnauthorized: true; ca?: string } {
+  const mode = pgTlsMode(url, env);
+  if (mode === "disable") return false;
+  if (mode === "require") return "require";
+  const caFile = env.MEMRAIN_PG_SSL_ROOT_CERT?.trim();
+  if (!caFile) return { rejectUnauthorized: true };
+  let ca: string;
+  try {
+    ca = readFileSync(caFile, "utf8");
+  } catch (err) {
+    throw new Error(`memrain: MEMRAIN_PG_SSL_ROOT_CERT '${caFile}' could not be read (${err instanceof Error ? err.message : String(err)})`);
+  }
+  if (!ca.includes("-----BEGIN CERTIFICATE-----")) {
+    throw new Error(`memrain: MEMRAIN_PG_SSL_ROOT_CERT '${caFile}' holds no PEM certificate`);
+  }
+  return { rejectUnauthorized: true, ca };
+}
+
 /** The options postgres-js receives for `opts`. */
 export function buildPostgresOptions(opts: PostgresEngineOptions) {
   const max = opts.max ?? 10;
@@ -52,8 +91,8 @@ export function buildPostgresOptions(opts: PostgresEngineOptions) {
     max,
     // RDS requires TLS; postgres-js infers `ssl: true` when the URL has
     // `sslmode=require`, but be explicit so it doesn't silently fall back
-    // to plaintext when someone fat-fingers the URL.
-    ssl: opts.url.includes("sslmode=disable") ? false : "require" as const,
+    // to plaintext when someone fat-fingers the URL. verify-full is opt-in.
+    ssl: pgSslOption(opts.url),
     idle_timeout: 30,
     // Fail a connect in bounded time instead of hanging a request on a dead
     // endpoint.

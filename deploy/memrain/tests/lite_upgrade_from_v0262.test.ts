@@ -245,7 +245,7 @@ for (const { name, open } of ENGINES) describe(`Lite v0.26.2 brain upgraded to t
       await seedLiteBrain(e);
       const applied = (await runMigrations(e)).applied.map((m) => m.id);
       expect(applied[0]).toBe(LITE_LAST + 1);
-      expect(applied.at(-1)).toBe(242);
+      expect(applied.at(-1)).toBe(244);
       const state = (await e.query<{ model: string; switched_by: string }>(`SELECT model, switched_by FROM access_state`)).rows[0]!;
       expect(state).toEqual({ model: "collections", switched_by: "legacy-access-switch" });
       expect((await e.query(`SELECT action FROM collection_audit WHERE action = 'switch' AND actor = 'legacy-access-switch'`)).rows).toHaveLength(1);

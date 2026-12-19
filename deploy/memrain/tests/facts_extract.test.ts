@@ -41,7 +41,8 @@ describe("budget pricing", () => {
   });
 
   it("prices the 5-generation ids by their own row, not the family row", () => {
-    expect(priceFor("eu.anthropic.claude-haiku-5-5")).toEqual({ inputPer1M: 0.11, outputPer1M: 0.55 });
+    expect(priceFor("eu.anthropic.claude-haiku-5-5")).toEqual({ inputPer1M: 0.11, outputPer1M: 0.55,
+      longPrompt: { thresholdTokens: 100_000, inputPer1M: 0.55, outputPer1M: 2.75 } });
     expect(priceFor("eu.anthropic.claude-sonnet-5-5")).toEqual({ inputPer1M: 2.2, outputPer1M: 11.0 });
     expect(priceFor("eu.anthropic.claude-haiku-4-5-20251001-v1:0")).toEqual({ inputPer1M: 1.0, outputPer1M: 5.0 });
     expect(priceFor("eu.anthropic.claude-opus-5-5")).toEqual({ inputPer1M: 4.4, outputPer1M: 22.0 });

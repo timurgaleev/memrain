@@ -59,6 +59,10 @@ export const ENV_ONLY_KEYS: ReadonlySet<string> = new Set([
   JOBS_WORKER_ENV,
   CYCLE_ENV,
   "MEMRAIN_REQUIRE_POSTGRES",
+  // How the database connection checks its TLS certificate: read before any
+  // row exists, and a stored row must never be able to change it.
+  "MEMRAIN_PG_SSLMODE",
+  "MEMRAIN_PG_SSL_ROOT_CERT",
   "MEMRAIN_EVENT_LOOP_WATCHDOG_MS",
   "MEMRAIN_CONNECTOR_KEK",
   "MEMRAIN_CONNECTOR_KEK_FILE",

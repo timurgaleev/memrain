@@ -63,3 +63,18 @@ output "cloudwatch_log_group" {
   description = "CloudWatch log group for stack logs"
   value       = aws_cloudwatch_log_group.memrain.name
 }
+
+output "bedrock_batch_role_arn" {
+  description = "MEMRAIN_BEDROCK_BATCH_ROLE_ARN: the service role Bedrock batch jobs run as (null while bedrock_batch_enabled is false)"
+  value       = var.bedrock_batch_enabled ? aws_iam_role.bedrock_batch[0].arn : null
+}
+
+output "bedrock_batch_bucket" {
+  description = "MEMRAIN_BEDROCK_BATCH_BUCKET (null while bedrock_batch_enabled is false)"
+  value       = var.bedrock_batch_enabled ? aws_s3_bucket.scripts.bucket : null
+}
+
+output "bedrock_batch_prefix" {
+  description = "MEMRAIN_BEDROCK_BATCH_PREFIX (null while bedrock_batch_enabled is false)"
+  value       = var.bedrock_batch_enabled ? local.bedrock_batch_prefix : null
+}

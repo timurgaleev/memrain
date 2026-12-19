@@ -48,6 +48,18 @@ keep their names.
 
 ## [Unreleased]
 
+### Added
+
+- Bedrock batch inference for the facts backfill (`MEMRAIN_BEDROCK_BATCH`, off by default, migration 244): the backfill collects its model requests, sends them to Bedrock as one batch job at half the normal price, and applies the answers on its next run (they arrive within 24 hours). A batch goes out only with at least 100 requests and only when its most possible cost, at the batch rate, fits every daily cap; it is booked once in the spend ledger at what it cost. Fewer requests go the normal way. It needs a role and a bucket (`MEMRAIN_BEDROCK_BATCH_ROLE_ARN`, `MEMRAIN_BEDROCK_BATCH_BUCKET`, from the new `bedrock_batch_enabled` terraform option); without them the backfill sends nothing and says what is missing. Page text waits in your own encrypted S3 bucket between the two runs and is deleted when the answers are read.
+- Price overrides without a release: `MEMRAIN_PRICING_OVERRIDES` sets per-model prices (and a long-prompt tier) that win over the built-in table, checked when saved and applied at the next restart.
+- `MEMRAIN_PG_SSLMODE=verify-full` with `MEMRAIN_PG_SSL_ROOT_CERT` checks the database's TLS certificate and host name on every connection. The default stays `require`, as before. `memrain doctor` reports the mode (`postgres-tls`).
+- Job queue limits (migration 243 adds an index): a job submitted again while an identical one still waits gets the waiting job back instead of a second copy (`MEMRAIN_JOB_COALESCE`, on); a job still waiting 72 hours after it was due is cancelled with the reason in its error, counted only while the worker has been running that long (`MEMRAIN_JOB_WAITING_TTL_HOURS`, `0` turns it off); and `MEMRAIN_JOB_QUOTA` (off unless set) caps how many jobs of one kind may wait.
+
+### Changed
+
+- Prompts above 100,000 tokens are priced at the model's long-prompt rate where it has one (Haiku 5.5: five times the base rate), in the ledger and in every spend hold, so a long call cannot slip under a cap at the short rate.
+- Background agents stop when they ask for the same tool with the same input three turns in a row, with a clear error (`stop_reason: tool_loop`), instead of spending the rest of their turns on a repeat.
+
 ## [0.36.0] — 2026-12-19
 
 Migrations 236 to 242 (byte-identical to Memrain Pro's). Lite serves 119 MCP tools.
