@@ -9,7 +9,8 @@
  */
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { storageEngines } from "./helpers/storage-engines.ts";
-import { discoverMigrations, revertMigration, runMigrations } from "../src/core/migrate.ts";
+import { revertMigration, runMigrations } from "../src/core/migrate.ts";
+import { migrationIdsFrom, revertLaterThan } from "./helpers/migrations.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
 
 setDefaultTimeout(60_000);
@@ -22,7 +23,6 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const db = await open();
     const e = db.storage.engine();
     try {
-      expect(Math.max(...discoverMigrations().map((m) => m.id))).toBe(229);
       expect(await index(e)).toBe(true);
       const id = Number((await e.query<{ id: number }>(
         `INSERT INTO entity_facts (entity_slug, fact, source_slug) VALUES ('companies/acme-example', 'Bob runs ops', 'notes/a') RETURNING id`)).rows[0]!.id);
@@ -30,13 +30,14 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       for (const bad of ["lead:Ops", "team:x", "lead:", "hobby", "vendor:a-b"]) await expect(setSlot(e, id, bad)).rejects.toThrow();
 
       await setSlot(e, id, "lead:ops");
+      await revertLaterThan(e, 229);
       await expect(revertMigration(e, 229)).rejects.toThrow(/typed slots/);
       expect(await index(e)).toBe(true);
       await setSlot(e, id, "role");
       await revertMigration(e, 229);
       expect(await index(e)).toBe(false);
       await expect(setSlot(e, id, "team")).rejects.toThrow();
-      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual([229]);
+      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual(migrationIdsFrom(229));
       await setSlot(e, id, "team");
       expect((await runMigrations(e)).applied).toEqual([]);
     } finally {

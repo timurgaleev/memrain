@@ -33,6 +33,7 @@ export const CONFIG_KEY_TYPES: Readonly<Record<string, ConfigValueType>> = {
   MEMRAIN_ALIAS_HOP: "flag",
   MEMRAIN_ANOMALY_SIGMA: "string",
   MEMRAIN_ASSUME_PUBLIC: "flag",
+  MEMRAIN_ATOMS_SINCE: "string",
   MEMRAIN_AUDIT_DIR: "string",
   MEMRAIN_AUTO_CHRONICLE: "flag",
   MEMRAIN_AUTO_THINK: "flag",

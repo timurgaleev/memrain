@@ -54,6 +54,7 @@ import {
   type FactsAbsorbReason,
 } from "./ingest-log.ts";
 import { keepQuietClaims, keptQuiet, windowMessages } from "./fact-keep-quiet.ts";
+import { loadWindowReads, markPageCut, recordWindowReads, windowReadKey } from "./facts-window-reads.ts";
 import { RowGateError, rowHoldVerdict } from "./write-gate-rows.ts";
 import { factTypesEnabled } from "./fact-slots.ts";
 import { ENTITY_TYPES } from "./search/entity-anchor.ts";
@@ -827,10 +828,14 @@ export async function writeExtractedFacts(
      * gate error leaves no fact of the batch stored.
      */
     gateOnError?: "throw";
+    /** Publication guard threaded to addFact: write only while the page holds this body. */
+    publishIf?: { slug: string; source_id: string; content_hash: string };
   } = {},
-): Promise<{ written: number; skipped: number; failed: number; fact_ids: number[] }> {
+): Promise<{ written: number; skipped: number; failed: number; fact_ids: number[]; stale?: number }> {
   let written = 0;
   let skipped = 0;
+  // Facts the publication guard dropped because the page moved on.
+  let stale = 0;
   // Write errors, counted apart from deliberate drops: a caller that memoizes
   // "this page yields nothing" must not mistake a DB blip for an empty page.
   let failed = 0;
@@ -977,7 +982,13 @@ export async function writeExtractedFacts(
         // The up-front decision binds: a fact the gate passed is not assessed
         // again, so a later failure cannot strand the facts written before it.
         ...(gated?.passed.has(i) ? { gate_precheck: "pass" as const } : {}),
+        ...(opts.publishIf ? { publish_if: opts.publishIf } : {}),
       });
+      if (r.stale) {
+        skipped += 1;
+        stale += 1;
+        continue;
+      }
       if (r.inserted) written += 1;
       if (r.inserted && r.id !== null) factIds.push(r.id);
     } catch (e) {
@@ -988,7 +999,7 @@ export async function writeExtractedFacts(
       console.error(`[facts-extract] fact write failed: ${errorClass(e)}`);
     }
   }
-  return { written, skipped, failed, fact_ids: factIds };
+  return { written, skipped, failed, fact_ids: factIds, ...(stale > 0 ? { stale } : {}) };
 }
 
 /**
@@ -1499,6 +1510,15 @@ async function extractFactsForPageRun(
       : await pageObservationDate(storage, opts.slug, opts.sourceId);
   const entityHints = await pageEntityHints(storage, opts.slug, sourceId);
   const speaker = await pageSpeakerOwner(storage, opts.slug, sourceId);
+  // Windows a run already read cleanly (facts-window-reads.ts) are not paid for again.
+  const owner = speaker ? { label: speaker.label, entity: speaker.entity } : undefined;
+  const readKeyOf = (text: string) => windowReadKey(
+    buildExtractorUserMessage(text, { observationDate, entityHints, ...(owner ? { owner } : {}) }),
+    { extractorVersion: FACTS_EXTRACT_VERSION, modelId,
+      writer: opts.writtenBy ?? ON_WRITE_WRITER, notability: opts.notabilityFilter ?? "all" },
+  );
+  const doneKeys = await loadWindowReads(storage, opts.slug, sourceId);
+  const reads: Array<{ key: string; facts: number }> = [];
 
   const facts: ExtractedFact[] = [];
   let windowsRun = 0;
@@ -1570,6 +1590,11 @@ async function extractFactsForPageRun(
   };
 
   let stopped = false;
+  // The cap stopped the run with windows left (whatever else went wrong first),
+  // and how many non-empty windows are read cleanly, now or by an earlier run.
+  let capped = false;
+  let nonEmpty = 0;
+  let covered = 0;
   for (const window of windows) {
     if (stopped) break;
     if (readThrough > 0 && await held()) break;
@@ -1578,6 +1603,13 @@ async function extractFactsForPageRun(
     const windowEnd = windowStart + Math.min(window.length, EXTRACT_WINDOW_CHARS);
     if (window.slice(0, EXTRACT_WINDOW_CHARS).trim() === "") {
       readThrough = windowEnd;
+      continue;
+    }
+    nonEmpty += 1;
+    const key = readKeyOf(window);
+    if (doneKeys.has(key)) {
+      readThrough = windowEnd;
+      covered += 1;
       continue;
     }
     const result = await callWindow(window);
@@ -1596,6 +1628,7 @@ async function extractFactsForPageRun(
         };
       }
       absorbed ??= "budget_exhausted";
+      capped = true;
       break;
     }
     if ("error" in result) {
@@ -1608,6 +1641,10 @@ async function extractFactsForPageRun(
     readThrough = windowEnd;
     if (result.outcome !== "declined") {
       await take(window, result);
+      if (outcomeAbsorbReason(result.outcome) === null) {
+        reads.push({ key, facts: result.facts.length });
+        covered += 1;
+      }
       continue;
     }
     // Declined (a refusal or a content filter): read the window once more as
@@ -1618,11 +1655,14 @@ async function extractFactsForPageRun(
       await declined(windowStart, windowEnd, result.modelId);
       continue;
     }
+    let halvesRead = 0;
+    let halvesFacts = 0;
     for (const half of halves) {
       const r = await callWindow(half.text);
       if (r === "refused") {
         await refusedLog(windowsRun);
         absorbed ??= "budget_exhausted";
+        capped = true;
         stopped = true;
         break;
       }
@@ -1633,7 +1673,15 @@ async function extractFactsForPageRun(
       }
       windowsRun += 1;
       if (r.outcome === "declined") await declined(windowStart + half.offset, windowStart + half.offset + half.text.length, r.modelId);
-      else await take(half.text, r);
+      else {
+        await take(half.text, r);
+        if (outcomeAbsorbReason(r.outcome) === null) { halvesRead += 1; halvesFacts += r.facts.length; }
+      }
+    }
+    // Both halves read cleanly: the window counts as read.
+    if (halvesRead === halves.length) {
+      reads.push({ key, facts: halvesFacts });
+      covered += 1;
     }
   }
   if (windowsRun === 0 && absorbed !== null && absorbed !== "budget_exhausted") {
@@ -1653,6 +1701,14 @@ async function extractFactsForPageRun(
       spentUsd: Number(budget.totalSpent().toFixed(6)), absorbed, windowsRun, junkSkipped,
       truncated_chars: Math.max(0, opts.body.length - readThrough) };
   }
+  // A run the cap stopped is marked before its facts land; no mark, no facts
+  // (they would hide the unread windows from the backfill).
+  if (capped && windowsRun > 0
+      && !(await markPageCut(storage, { slug: opts.slug, sourceId, contentHash: expectedHash }))) {
+    return { factsWritten: 0, factsSkipped: facts.length, factsFailed: facts.length,
+      spentUsd: Number(budget.totalSpent().toFixed(6)), absorbed, windowsRun, junkSkipped,
+      truncated_chars: Math.max(0, opts.body.length - readThrough) };
+  }
   const attribution = await transcriptAttribution(storage, opts.slug, sourceId);
   const attributedFacts = attribution.agent
     ? facts.map(f => ({ ...f, attributed_to: f.attributed_to === "assistant" ? "assistant" as const : "other" as const }))
@@ -1669,7 +1725,24 @@ async function extractFactsForPageRun(
     ...(speaker ? { ownerEntity: speaker.entity, ownerLabel: speaker.label } : {}),
     ...(opts.sourceId ? { sourceId: opts.sourceId } : {}),
     tagSlots: budgetedSlotTagger(budget, modelId, opts.sonnetFn),
+    // A newer write of the page wins: this run's facts land only while the
+    // page still holds the body it read (the next run reads the new body).
+    publishIf: { slug: opts.slug, source_id: sourceId, content_hash: expectedHash },
   });
+  // Only what landed is remembered: a write failure or a page that moved on
+  // leaves its windows open.
+  if (w.failed === 0 && !w.stale) {
+    // A run that read every window of the whole stored body cleanly (now or
+    // earlier) clears the cut mark and keeps only this body's keys. The windows
+    // are the ones MEMRAIN_FACTS_MAX_WINDOWS asks for: text past them is never
+    // read on any page. A cut, failed, declined or append-window run leaves both.
+    const whole = absorbed === null && !capped && covered === nonEmpty
+      && (opts.expectedContentHash === undefined || createHash("sha256").update(opts.body, "utf8").digest("hex") === expectedHash);
+    await recordWindowReads(storage, { slug: opts.slug, sourceId, contentHash: expectedHash }, reads, {
+      finished: whole,
+      ...(whole ? { keep: windows.filter((t) => t.slice(0, EXTRACT_WINDOW_CHARS).trim() !== "").map(readKeyOf) } : {}),
+    });
+  }
   return {
     factsWritten: w.written,
     factsSkipped: w.skipped,

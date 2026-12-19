@@ -16,7 +16,9 @@
  * (nothing worth reflecting on), every transcript it was sent is parked for good
  * on its content hash and model (synth_failures kind `skipped`), so unchanged
  * text is not paid for again. An answer with no JSON array is asked once more
- * for the array; prose a second time parks the batch with the usual backoff.
+ * for the array; prose a second time parks the batch for good on that content
+ * and model (kind `unparseable`). Other unreadable answers back off, and give
+ * up after a few on the same text (synth-failures.ts GIVE_UP_AFTER).
  *
  * Paid Sonnet slice, default-OFF (MEMRAIN_REFLECTIONS). Injected `sonnetFn`
  * bypasses the flag for hermetic tests (no live Bedrock).
@@ -374,11 +376,13 @@ export async function reflectionsPhase(
       else {
         parsed = parseReflections(second.resp.text, validSlugs);
         if (parsed.status === "unreadable" && !second.truncated) {
-          // Still prose: park the transcripts with the usual backoff.
+          // Still prose after the one follow-up: asking again later pays for the
+          // same answer, so the transcripts are parked for good on this content
+          // and model. An edit or another model opens them again.
           for (const t of transcripts) {
-            await recordSynthFailure(engine, { docId: t.docId, phase: "reflections", contentHash: t.contentHash, model, kind: "unparseable" });
+            await recordSynthFailure(engine, { docId: t.docId, phase: "reflections", contentHash: t.contentHash, model, kind: "unparseable", forever: true });
           }
-          base.errors.push("model answered without the JSON array twice; transcripts parked");
+          base.errors.push("model answered without the JSON array twice; transcripts parked until they change");
         }
       }
     }

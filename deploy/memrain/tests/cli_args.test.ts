@@ -429,6 +429,7 @@ describe("COMMAND_FLAGS is derived from the code, not hand-maintained", () => {
       ...new Set([
         ...flagsIn(doctor, /argv\.includes\("--([a-z-]+)"\)/g),
         ...flagsIn(doctor, /parseNumFlag\(argv, "--([a-z-]+)"\)/g),
+        ...flagsIn(doctor, /a [!=]== "--([a-z-]+)"/g),
       ]),
     ].sort();
     expect([...COMMAND_FLAGS.get("doctor")!].sort()).toEqual(expected);

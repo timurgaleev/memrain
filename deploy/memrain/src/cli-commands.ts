@@ -69,7 +69,7 @@ export const CLI_COMMANDS: Readonly<Record<string, CliCommandSpec>> = {
   "cache": subs("stats", "prune", "clear"),
   "embed": free,
   "call": free,
-  "sources": subs("list", "show", "register", "update", "delete", "owner-only", "provenance", "add"),
+  "sources": subs("list", "show", "register", "update", "delete", "owner-only", "extract-atoms", "provenance", "add"),
   "folder": subs("sync", "status", "push"),
   "eval-replay": subs("capture", "list", "delete", "run"),
   "jobs": subs(

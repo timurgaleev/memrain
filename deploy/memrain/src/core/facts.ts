@@ -24,7 +24,7 @@ import type { Storage } from "./storage.ts";
 import type { Engine } from "./engine/interface.ts";
 import { andSourceScope } from "./source-scope.ts";
 import { embedText } from "./embedding.ts";
-import { getPage, validateSlug, type PageRow } from "./pages.ts";
+import { getPage, lockPageSlugs, validateSlug, type PageRow } from "./pages.ts";
 import {
   getEntityTimeline,
   type TimelineEventRow,
@@ -167,6 +167,14 @@ export interface AddFactInput {
    * stands and the gate is not asked again mid-batch.
    */
   gate_precheck?: "pass";
+  /**
+   * Publication guard for a fact extracted from a page: write only while the
+   * page still holds the body the extractor read (this content hash). Checked
+   * first, and again under the page's write lock in the insert transaction, so
+   * a late run over an older body never lands after a newer write. A stale
+   * write stores nothing and returns `stale`.
+   */
+  publish_if?: { slug: string; source_id: string; content_hash: string };
 }
 
 /** Allowed `kind` values — mirrors the migration 037 CHECK constraint. */
@@ -554,6 +562,17 @@ export interface AddFactResult {
   held?: RowHeld;
   /** Set when the fact would have replaced a more trusted one: that fact stays, and a trust proposal asks the owner. */
   contested?: Contested;
+  /** Set when `publish_if` no longer matched: the page moved on and nothing was written. */
+  stale?: true;
+}
+
+/** Whether the page still holds the body a publication was read from. */
+async function pageStillAt(engine: Engine, p: NonNullable<AddFactInput["publish_if"]>): Promise<boolean> {
+  const r = await engine.query(
+    `SELECT 1 FROM pages WHERE slug = $1 AND source_id = $2 AND content_hash = $3 AND deleted_at IS NULL`,
+    [p.slug, p.source_id, p.content_hash],
+  );
+  return r.rows.length > 0;
 }
 
 /**
@@ -647,6 +666,8 @@ export async function addFact(
   );
   const factContext = normaliseText(context);
   const slot = requestedSlot && slotValue ? { dimension: requestedSlot.dimension, value: slotValue } : null;
+  const stale = { id: null, entity_slug: input.entity_slug, inserted: false, stale: true } as const;
+  if (input.publish_if && !(await pageStillAt(storage.engine(), input.publish_if))) return stale;
 
   // A forgotten claim stays forgotten. Checked before the restatement lookup
   // and the paid embed/classify path: a withdrawn claim costs nothing and
@@ -677,32 +698,51 @@ export async function addFact(
     written_by: writtenBy,
     attributed_to: attributedTo,
   });
-  if (onFile !== null) {
-    await refreshClaim(storage.engine(), onFile, {
-      // An omitted confidence is "no opinion", never a reset to the 1.0
-      // default — the same rule `valid_from` already follows below.
-      confidence: input.confidence === undefined ? null : conf,
-      validFrom,
-      slot,
-      narrowToPrivate: visibility === "private",
+  // A guarded publication refreshes or adopts a claim on file under the page's
+  // write lock and only while the page still holds the body it was read from,
+  // like the insert below.
+  const guarded = <T>(fn: (q: Queryable) => Promise<T>): Promise<T | "stale"> => {
+    const p = input.publish_if;
+    if (!p) return fn(storage.engine());
+    return deadlockSafeTransaction(storage.engine(), async (tx) => {
+      await lockPageSlugs(tx, p.slug);
+      return (await pageStillAt(tx, p)) ? fn(tx) : "stale" as const;
     });
-    return { id: onFile, entity_slug: input.entity_slug, inserted: false };
-  }
-  if (attributedTo !== null) {
-    const adopted = await adoptUnattributedClaim(
-      storage.engine(),
-      { entity_slug: input.entity_slug, source_id: effectiveSource, fact, written_by: writtenBy, attributed_to: attributedTo },
-      chunkId,
-    );
-    if (adopted !== null) {
-      await refreshClaim(storage.engine(), adopted, {
+  };
+  if (onFile !== null) {
+    const done = await guarded(async (q) => {
+      await refreshClaim(q, onFile, {
+        // An omitted confidence is "no opinion", never a reset to the 1.0
+        // default — the same rule `valid_from` already follows below.
         confidence: input.confidence === undefined ? null : conf,
         validFrom,
         slot,
         narrowToPrivate: visibility === "private",
       });
-      return { id: adopted, entity_slug: input.entity_slug, inserted: false };
-    }
+      return true;
+    });
+    if (done === "stale") return stale;
+    return { id: onFile, entity_slug: input.entity_slug, inserted: false };
+  }
+  if (attributedTo !== null) {
+    const adopted = await guarded(async (q) => {
+      const id = await adoptUnattributedClaim(
+        q,
+        { entity_slug: input.entity_slug, source_id: effectiveSource, fact, written_by: writtenBy, attributed_to: attributedTo },
+        chunkId,
+      );
+      if (id !== null) {
+        await refreshClaim(q, id, {
+          confidence: input.confidence === undefined ? null : conf,
+          validFrom,
+          slot,
+          narrowToPrivate: visibility === "private",
+        });
+      }
+      return id;
+    });
+    if (adopted === "stale") return stale;
+    if (adopted !== null) return { id: adopted, entity_slug: input.entity_slug, inserted: false };
   }
 
   // Build the INSERT dynamically: the always-present columns plus whichever of
@@ -862,6 +902,12 @@ export async function addFact(
   // deadlock, because the tombstone waits on an existing row's lock while this
   // transaction holds the withdraw lock shared.
   const landed = await deadlockSafeTransaction(storage.engine(), async (tx) => {
+    // The page lock first, then the withdraw lock: the order a fence reconcile,
+    // a rename and a merge take them in.
+    if (input.publish_if) {
+      await lockPageSlugs(tx, input.publish_if.slug);
+      if (!(await pageStillAt(tx, input.publish_if))) return "stale" as const;
+    }
     await tx.query("SELECT pg_advisory_xact_lock_shared(hashtext($1))", [
       withdrawLockKey(effectiveSource),
     ]);
@@ -922,6 +968,7 @@ export async function addFact(
     }
     return { id: newId, inserted, contested };
   });
+  if (landed === "stale") return stale;
   if (landed === null) {
     return {
       id: null,

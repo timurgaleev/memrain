@@ -49,6 +49,7 @@ describe("doctor categorize", () => {
       "dangling-slug-redirects",
       "db-backends",
       "db-connection-budget",
+      "derived-unpriced-model",
       "document-id-drift",
       "duplicate-pages",
       "embed-backlog",
@@ -107,9 +108,11 @@ describe("doctor categorize", () => {
       // with an "uncategorized" warning at the moment something is wrong.
       "storage-teardown",
       "tenancy-isolation-config",
+      "trust-tiers",
       "unread-sources",
       "unscoped-shared-reads",
       "vault",
+      "write-gate-holds-stranded",
     ]);
   });
 

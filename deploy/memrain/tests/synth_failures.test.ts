@@ -18,6 +18,7 @@ import { extractAtomsPhase } from "../src/core/synthesis/atoms.ts";
 import {
   BACKOFF_BASE_MS,
   BACKOFF_CAP_MS,
+  GIVE_UP_AFTER,
   backoffMs,
 } from "../src/core/synthesis/synth-failures.ts";
 import type { LlmFn } from "../src/core/llm/haiku.ts";
@@ -199,5 +200,44 @@ describe("extract_atoms backoff", () => {
     await extractAtomsPhase(engine, { llmFn: perDocLlm(() => new Error("down")).fn });
     const r = await proposeTakesPhase(engine, { llmFn: perDocLlm(() => TAKE).fn });
     expect(r.takesQueued).toBe(1);
+  });
+});
+
+// Value: protects=an answer that was paid for and never parses stops being paid for after GIVE_UP_AFTER tries;
+// fails_when=the 7-day backoff repeats forever on the same content and model; why_new=only the doubling was pinned; seam=none
+describe("give up on a repeat unreadable answer", () => {
+  const forever = async (docId: string, phase: string) => (await engine.query<{ forever: boolean }>(
+    `SELECT next_eligible_at = 'infinity'::timestamptz AS forever FROM synth_failures WHERE doc_id = $1 AND phase = $2`,
+    [docId, phase],
+  )).rows[0]?.forever;
+
+  it("parks a document for good after the third unparseable answer on the same text and model", async () => {
+    await seedDoc("d1", "S".repeat(500));
+    const llm = perDocLlm(() => "Sorry, I could not find any claims.");
+    for (let i = 0; i < GIVE_UP_AFTER; i++) {
+      await proposeTakesPhase(engine, { llmFn: llm.fn });
+      expect(await forever("d1", "propose_takes")).toBe(i === GIVE_UP_AFTER - 1);
+      if (i < GIVE_UP_AFTER - 1) await expireBackoff();
+    }
+    expect(llm.calls.length).toBe(GIVE_UP_AFTER);
+    await proposeTakesPhase(engine, { llmFn: llm.fn });
+    expect(llm.calls.length).toBe(GIVE_UP_AFTER);
+
+    // An edit is a new question.
+    await engine.query(`UPDATE chunks SET content = $1 WHERE id = 'd1c0'`, ["E".repeat(600)]);
+    await proposeTakesPhase(engine, { llmFn: llm.fn });
+    expect(llm.calls.length).toBe(GIVE_UP_AFTER + 1);
+    expect(await forever("d1", "propose_takes")).toBe(false);
+  });
+
+  it("keeps backing off a failed call", async () => {
+    await seedDoc("d1", "S".repeat(500));
+    const llm = perDocLlm(() => new Error("throttled"));
+    for (let i = 0; i < GIVE_UP_AFTER + 1; i++) {
+      await proposeTakesPhase(engine, { llmFn: llm.fn });
+      await expireBackoff();
+    }
+    await proposeTakesPhase(engine, { llmFn: llm.fn });
+    expect(await forever("d1", "propose_takes")).toBe(false);
   });
 });

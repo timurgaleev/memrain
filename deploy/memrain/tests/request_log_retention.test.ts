@@ -208,3 +208,15 @@ describe("onboarding after retention", () => {
     expect(steps.first_search).toEqual({ done: true, source: "any" });
   });
 });
+
+describe("onboarding and search outcome rows", () => {
+  it("a failed search's outcome row alone does not mark first_search done", async () => {
+    await engine.query("DELETE FROM search_telemetry");
+    await engine.query("DELETE FROM mcp_request_log");
+    await engine.query(
+      `INSERT INTO search_telemetry (date, mode, intent, count) VALUES ($1, 'search_outcome', 'outcome:broad_unfiltered:failed', 1)`,
+      [new Date().toISOString().slice(0, 10)],
+    );
+    expect((await onboardingSteps(engine)).first_search.done).toBe(false);
+  });
+});

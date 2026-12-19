@@ -334,13 +334,13 @@ export const OPERATIONS: readonly Operation[] = [
     name: "search",
     outputRedaction: "retrieval",
     description:
-      "Ranked vector+keyword chunks, paths and titles. Language/symbol/date/type/slug-prefix filters precede limits and bypass cache. Broad concept/set questions can use query expand:true (paid, default-off); search has no expand. Hits are not exhaustive. meta exposes vectorEnabled/degraded; intent/mode/cache/counts are operator-only. Empty results include a recovery hint.",
+      "Ranked vector+keyword chunks, paths and titles. Language/symbol/date/type/slug-prefix filters precede limits and bypass cache. Broad concept/set questions can use query expand:true (paid, default-off); search has no expand. Hits are not exhaustive. meta exposes vectorEnabled/degraded; intent/mode/cache/counts are operator-only. missing_from_results lists query words no hit holds (operator: missing_term_pages counts pages holding each); filter_hint suggests since/until. Empty results include a recovery hint.",
     argAliases: { query: "q", limit: "k" },
     params: {
       source_ids: arr({ items: { type: "string" }, description: "≤100 exact source IDs within your grant (omitted: whole grant). [] reads nothing; a forbidden ID refuses." }),
       types: arr({ items: { type: "string" }, description: "≤20 lower-case page types; matches live pages and their mirrors/file twins, never non-page documents. Empty: no filter." }),
       slug_prefix: str({ description: "Literal canonical slug prefix (e.g. projects/x/), no wildcards; applied before limits." }),
-      q: str({ ...req, description: "Natural-language query." }),
+      q: str({ ...req, description: "Natural-language query. -word or -\"a phrase\" drops rows whose title or text holds it." }),
       k: int({ minimum: 1, maximum: 100, description: "Number of hits to return. Default 20." }),
       min_trust: str({ enum: [...TRUST_TIERS], description: "Lowest tier kept: owner>member>agent>external. Hits report trust_tier." }),
       token_budget: int({
@@ -619,6 +619,9 @@ export const OPERATIONS: readonly Operation[] = [
       version: int({ minimum: 1, maximum: 2147483647, description: "Read stored body/truth/hash plus written_at; version differs from current_version. Identity/title stay current. Missing snapshot: version_not_found." }),
       offset: int({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "UTF-8 byte offset for a body window; use the returned next_offset to continue." }),
       max_bytes: int({ minimum: 4, maximum: 262144, description: "Body window size in UTF-8 bytes (default 256 KiB). Windows return body_window instead of markdown_body; use page_edit or page_append to change a page." }),
+      lines: str({ description: 'Body lines "N-M" (1-based, "N-" to the end); returns numbered body_lines and total_lines instead of the body.' }),
+      grep: str({ description: 'Only body lines containing this text (case-insensitive substring, not a regex; "a|b" matches either), numbered, with total_matches.' }),
+      context: int({ minimum: 0, maximum: 5, description: "Lines either side of each grep match (default 0)." }),
       fuzzy: bool({ description: "Fuzzy slug resolution on a miss (default false)." }),
       include_deleted: bool({ description: "Surface soft-deleted pages (default false)." }),
       include_quarantined: bool({
@@ -1043,7 +1046,7 @@ export const OPERATIONS: readonly Operation[] = [
     description:
       "No-LLM relational query about a seed entity ('who works at acme', 'founders of companies alice invested in', up to 3 hops). Returns [{slug, relation, depth, path?}].",
     params: {
-      query: str(req),
+      query: str({ ...req, description: "The question; -word drops a slug whose name holds it." }),
       limit: int({ minimum: 1, maximum: 200 }),
       depth: int({ minimum: 1, maximum: 6 }),
     },
@@ -1238,12 +1241,12 @@ export const OPERATIONS: readonly Operation[] = [
     name: "query",
     outputRedaction: "retrieval",
     description:
-      "Hybrid retrieval with detail, salience/recency, date/code filters, offset and adaptive_return. expand is paid (mode default); mode overrides are operator-only. refine+weights uses deterministic two-query RRF. Otherwise returns search meta; counts are operator-only. token_budget without k considers 100 hits; explicit k wins. Adds ≤3 lexical ledger facts within budget, respecting source/visibility/diary fences; chunk filters affect hits. Empty results include a recovery hint.",
+      "Hybrid retrieval with detail, salience/recency, date/code filters, offset and adaptive_return. expand is paid (mode default); mode overrides are operator-only. refine+weights uses deterministic two-query RRF. Otherwise returns search meta; counts are operator-only. token_budget without k considers 100 hits; explicit k wins. Adds ≤3 lexical ledger facts within budget, respecting source/visibility/diary fences; chunk filters affect hits. missing_from_results and filter_hint as in search. Empty results include a recovery hint.",
     params: {
       source_ids: arr({ items: { type: "string" }, description: "≤100 exact source IDs within your grant (omitted: whole grant). [] reads nothing; a forbidden ID refuses." }),
       types: arr({ items: { type: "string" }, description: "≤20 lower-case page types; matches live pages and their mirrors/file twins, never non-page documents. Empty: no filter." }),
       slug_prefix: str({ description: "Literal canonical slug prefix (e.g. projects/x/), no wildcards; applied before limits." }),
-      q: str({ ...req, description: "Natural-language query." }),
+      q: str({ ...req, description: "Natural-language query. -word or -\"a phrase\" drops rows whose title or text holds it." }),
       k: int({ minimum: 1, maximum: 100, description: "Number of hits to return. Default 20; without refine, token_budget and no k uses up to 100 candidates." }),
       min_trust: str({ enum: [...TRUST_TIERS], description: "Lowest tier kept, as in search; also filters ledger facts." }),
       offset: int({ minimum: 0, maximum: 1000, description: "Skip the first N ranked hits (pagination)." }),

@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
 import {
   getTelemetryWriter,
+  recordSearchOutcome,
   recordSearchTelemetry,
   readSearchStats,
   _resetTelemetryWriterForTest,
@@ -24,6 +25,13 @@ import {
 import { getRuntimeConfig, unsetRuntimeConfig } from "../src/core/runtime-config.ts";
 import { putRuntimeConfigRow } from "./helpers/runtime-config-row.ts";
 import type { StatsWindow } from "../src/core/search/telemetry.ts";
+import {
+  SearchOutcomeAccumulator,
+  classifyOutcomeErrorCode,
+  classifyQueryFamily,
+  classifySearchOutcome,
+  emptySearchOutcomeStats,
+} from "../src/core/search/outcome-telemetry.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "memrain-telemetry-"));
 let storage: Storage;
@@ -126,6 +134,57 @@ describe("telemetry writer", () => {
   });
 });
 
+describe("search outcome buckets", () => {
+  it("diverts reserved outcome rows out of the call counts into the outcome section", async () => {
+    const e = storage.engine();
+    await e.query("DELETE FROM search_telemetry");
+    recordSearchTelemetry(e, { mode: "conservative", intent: "topic", cache: "miss" }, [hit("a", 0.5)]);
+    recordSearchOutcome(e, { outcome: "normal", query_family: "broad_unfiltered", latency_ms: 40, degraded: [] });
+    recordSearchOutcome(e, { outcome: "partial_degraded", query_family: "broad_unfiltered", latency_ms: 3000, degraded: ["keyword_timeout"] });
+    recordSearchOutcome(e, { outcome: "failed", query_family: "narrowed_filtered", latency_ms: 9000, degraded: [], hard_error_code: "57014" });
+    await getTelemetryWriter().flush();
+
+    const stats = await readSearchStats(e, { days: 7 });
+    expect(stats.total_calls).toBe(1);
+    expect(stats.mode_distribution).toEqual({ conservative: 1 });
+    const o = stats.outcomes;
+    expect(o.total_requests).toBe(3);
+    expect(o.by_outcome).toEqual({ normal: 1, recovered: 0, partial_degraded: 1, empty_legitimate: 0, failed: 1 });
+    expect(o.by_query_family.broad_unfiltered?.total).toBe(2);
+    expect(o.by_query_family.broad_unfiltered?.avg_latency_ms).toBe(1520);
+    expect(o.avg_latency_ms).toBeCloseTo(12040 / 3);
+    expect(o.latency_buckets_ms).toEqual({ le_100: 1, le_500: 0, le_2000: 0, le_8000: 1, gt_8000: 1 });
+    expect(o.degraded).toEqual({ keyword_timeout: 1 });
+    expect(o.hard_errors_by_code).toEqual({ "57014": 1 });
+  });
+
+  it("classifies the five buckets", () => {
+    expect(classifySearchOutcome({ hardError: true, resultsCount: 3, degraded: [] })).toBe("failed");
+    expect(classifySearchOutcome({ hardError: false, resultsCount: 0, degraded: ["embed_timeout"] })).toBe("partial_degraded");
+    expect(classifySearchOutcome({ hardError: false, resultsCount: 2, degraded: ["vector_candidates_incomplete"] })).toBe("partial_degraded");
+    expect(classifySearchOutcome({ hardError: false, resultsCount: 0, degraded: ["keyword_zero"] })).toBe("empty_legitimate");
+    expect(classifySearchOutcome({ hardError: false, resultsCount: 2, degraded: ["expansion_failed"] })).toBe("recovered");
+    expect(classifySearchOutcome({ hardError: false, resultsCount: 0, degraded: ["expansion_failed"] })).toBe("partial_degraded");
+    expect(classifySearchOutcome({ hardError: false, resultsCount: 2, degraded: [], cacheErrored: true })).toBe("recovered");
+    expect(classifySearchOutcome({ hardError: false, resultsCount: 2, degraded: ["budget_truncated"] })).toBe("normal");
+  });
+
+  it("drops rows whose intent is not a known counter, and never keeps an error message", () => {
+    const acc = new SearchOutcomeAccumulator();
+    acc.add("outcome:broad_unfiltered:bogus", 5, 0);
+    acc.add("hard_error:connection refused to db.example", 1, 0);
+    acc.add("degraded:free text", 1, 0);
+    const o = acc.finish();
+    expect(o.total_requests).toBe(0);
+    expect(o.hard_errors_by_code).toEqual({});
+    expect(o.degraded).toEqual({});
+    expect(classifyOutcomeErrorCode(new Error("password=hunter2"))).toBe("error");
+    expect(classifyOutcomeErrorCode(Object.assign(new Error("x"), { code: "57014" }))).toBe("57014");
+    expect(classifyQueryFamily({ sourceIds: ["one"] })).toBe("broad_source_scoped");
+    expect(classifyQueryFamily({ sourceIds: ["one", "two"], since: "2026-01-01" })).toBe("narrowed_filtered");
+  });
+});
+
 function statsWith(over: Partial<StatsWindow>): StatsWindow {
   return {
     total_calls: 100,
@@ -141,6 +200,7 @@ function statsWith(over: Partial<StatsWindow>): StatsWindow {
     avg_rank1_score: 0.5,
     rank1_count: 100,
     rank1_distribution: { lt_solid: 10, solid: 50, high: 40 },
+    outcomes: emptySearchOutcomeStats(),
     ...over,
   };
 }

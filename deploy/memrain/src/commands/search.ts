@@ -15,6 +15,8 @@ import { formatExplainList } from "../core/search/explain.ts";
 import { formatDegradedNotice, type SearchMeta } from "../core/search/search-meta.ts";
 import { loadConfig } from "../core/config.ts";
 import { federatedReadScope } from "../core/sources.ts";
+import { parseSearchExclusions } from "../core/search/query-operators.ts";
+import { missingFromResults } from "../core/search/term-evidence.ts";
 
 export interface SearchCommandOptions {
   query: string;
@@ -35,15 +37,20 @@ export async function runSearch(
     let meta: SearchMeta | undefined;
     // An unqualified search reads the default and federated sources only.
     const sourceIds = await federatedReadScope(storage.engine(), undefined);
-    const hits = await hybridSearch(storage, opts.query, {
+    // `-word` / `-"phrase"` exclusions, as over MCP.
+    const exclusions = parseSearchExclusions(opts.query, "search");
+    const query = exclusions.hasExclusions ? exclusions.cleanQuery : opts.query;
+    const hits = await hybridSearch(storage, query, {
       ...(opts.k ? { k: opts.k } : {}),
+      ...(exclusions.hasExclusions ? { exclude: exclusions } : {}),
       ...(sourceIds ? { sourceIds } : {}),
       ...(opts.explain ? { explain: true } : {}),
       onMeta: (m) => {
         meta = m;
       },
     });
-    console.log(JSON.stringify({ ok: true, hits, ...(meta ? { meta } : {}) }, null, 2));
+    const missing = missingFromResults(query, hits);
+    console.log(JSON.stringify({ ok: true, hits, ...(meta ? { meta } : {}), ...(missing.length ? { missing_from_results: missing } : {}) }, null, 2));
     if (opts.explain) {
       // Human-readable attribution on stderr — stdout stays pipeable JSON.
       process.stderr.write(formatExplainList(hits));

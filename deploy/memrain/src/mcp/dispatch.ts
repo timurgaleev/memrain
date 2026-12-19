@@ -26,6 +26,10 @@ import {
 } from "../core/auth-info.ts";
 import { hybridSearch, type SearchOptions } from "../core/search/index.ts";
 import { resolveSearchKnobs } from "../core/search/hybrid.ts";
+import { readPageLines } from "../core/page-lines.ts";
+import { checkExclusionLimits, dropExcludedRows, matchesExclusion, mergeExclusions, parseQueryOperators, parseSearchExclusions, type ParsedQueryOperators } from "../core/search/query-operators.ts";
+import { filterHint, missingFromResults } from "../core/search/term-evidence.ts";
+import { TERM_PAGE_COUNT_CAP, termPageCounts } from "../core/search/keyword.ts";
 import { applyTokenBudget, estTokens } from "../core/search/token-budget.ts";
 import { matchQueryFacts, supersededClaims, type QueryFactBounds } from "../core/facts-query-match.ts";
 import { factTypesEnabled, readSlotHistory, type SlotHistory, type SlotReadScope } from "../core/fact-slots.ts";
@@ -282,7 +286,7 @@ import { getBrainHotMemoryMeta, invalidateHotMemoryMeta } from "../core/hot-memo
 import { factInputMetadata, normalizeAddFactItems, runAddFactBatch } from "../core/facts-batch.ts";
 import { replaceFact } from "../core/facts-replace.ts";
 import { similarActiveAfterForget } from "../core/facts-similar-active.ts";
-import { ReferenceDateError, resolveThinkTemporalContext } from "../core/synthesis/think-temporal.ts";
+import { dayInZone, ReferenceDateError, resolveThinkTemporalContext, thinkTimeZone } from "../core/synthesis/think-temporal.ts";
 import { MAX_REQUEST_ID_LEN, OPERATIONS, normalizeOptionalArgs, validateParams } from "./operations.ts";
 import {
   claimWriteRequest,
@@ -1453,6 +1457,9 @@ async function callSearch(
         toolName: "mcp.search",
         remote: true,
       });
+  // `-word` / `-"phrase"`: the arms search the rest; matching rows are dropped.
+  const exclusions = parseSearchExclusions(q, "search");
+  const searchQ = exclusions.hasExclusions ? exclusions.cleanQuery : q;
   // Pagination: fetch offset extra hits in one ranked pass, slice below.
   const offset =
     typeof args["offset"] === "number"
@@ -1509,12 +1516,15 @@ async function callSearch(
   // boolean by the op contract; only an explicit true opts in.
   if (args["explain"] === true) { searchOpts.explain = true; searchOpts.diagnostics = isOperator; }
   if (embedQuery) searchOpts.embedQuery = embedQuery;
+  const budget = resolveSearchKnobs(searchOpts).tokenBudget;
+  if (exclusions.hasExclusions) widenForExclusions(searchOpts);
   let meta: SearchMeta | undefined;
   searchOpts.onMeta = (m) => {
     meta = m;
   };
-  const hitsAll = await hybridSearch(storage, q, searchOpts);
-  const hitsOffset = offset > 0 ? hitsAll.slice(offset) : hitsAll;
+  const hitsAll = await hybridSearch(storage, searchQ, searchOpts);
+  // With exclusions the offset is taken after the fences and the cut (below).
+  const hitsOffset = offset > 0 && !exclusions.hasExclusions ? hitsAll.slice(offset) : hitsAll;
   // Diary fence: a non-operator caller (public bearer OR OAuth tenant, even one
   // scoped into the diary's own source) must never receive life/diary/* page
   // chunks. Public also drops ALL page:// hits just below; this additionally
@@ -1535,22 +1545,25 @@ async function callSearch(
           ),
       )
     : hits;
-  const snippets = capHitSnippets(
-    (redact
-      ? redactBodies(visible as unknown as Record<string, unknown>[])
-      : visible) as Array<{ chunkId: string; content: string; sourcePath: string }>,
-    searchSnippetChars(),
-    readSources,
-  );
-  const out = redact ? snippets : await frameSearchHits(storage, snippets, readSources, resolveSearchKnobs(searchOpts).tokenBudget);
+  const bodies = (redact
+    ? redactBodies(visible as unknown as Record<string, unknown>[])
+    : visible) as Array<{ chunkId: string; content: string; sourcePath: string; title?: string | null }>;
+  // Exclusions judge only rows the caller may see, in the text it sees, so a
+  // fenced or redacted row can never change what comes back.
+  const kept = exclusions.hasExclusions ? dropExcludedRows(bodies, exclusions).slice(offset, offset + k) : bodies;
+  const snippets = capHitSnippets(kept, searchSnippetChars(), readSources);
+  // The public path never frames, so an excluding search applies the budget here.
+  const out = !redact ? await frameSearchHits(storage, snippets, readSources, budget)
+    : exclusions.hasExclusions && budget !== undefined ? applyTokenBudget(snippets, budget) : snippets;
   if (meta && out.length < snippets.length) meta = { ...meta, degraded: [...new Set([...meta.degraded, "budget_truncated" as const])] };
   // Non-operators see corpus-independent reason codes only, keyed on the caller
   // rather than on body redaction: counts are an existence oracle even when
   // bodies are opted in.
   const metaOut = responseSearchMeta(meta, out as ReadonlyArray<{ evidence?: Evidence }>, isOperator);
-  const metaField = metaOut ? { meta: metaOut } : {};
+  const metaField = { ...(metaOut ? { meta: metaOut } : {}), ...typeNotice,
+    ...await termSignals(storage, searchQ, withShownText(out, kept), readSources, isOperator, searchOpts) };
   if (out.length === 0) {
-    return jsonResult({ ok: true, hits: out, ...emptyRetrievalHint(readSources, metaOut), ...metaField, ...typeNotice });
+    return jsonResult({ ok: true, hits: out, ...emptyRetrievalHint(readSources, metaOut), ...metaField });
   }
   // A set-shaped question ("all the companies that…", "what are the different
   // approaches to…") is exactly the shape `search` answers badly when query
@@ -1583,9 +1596,77 @@ async function callSearch(
             "expands the question first; `query` alone inherits the same " +
             "expansion setting and would not change the outcome.",
         };
-    return jsonResult({ ok: true, hits: out, hint, ...metaField, ...typeNotice });
+    return jsonResult({ ok: true, hits: out, hint, ...metaField });
   }
-  return jsonResult({ ok: true, hits: out, ...metaField, ...typeNotice });
+  return jsonResult({ ok: true, hits: out, ...metaField });
+}
+
+/**
+ * The returned rows with the text they were cut from (before the snippet cap and
+ * the trust frame), so a word past the cut is not reported as missing and a
+ * frame label is not counted as found.
+ */
+function withShownText<R extends { chunkId: string; title?: string | null }>(
+  returned: readonly R[], uncut: ReadonlyArray<{ chunkId: string; content: string; title?: string | null }>,
+): Array<{ content: string; title?: string | null }> {
+  const full = new Map(uncut.map(r => [r.chunkId, r] as const));
+  return returned.flatMap(r => {
+    const u = full.get(r.chunkId);
+    return u ? [{ content: u.content, title: u.title ?? r.title ?? null }] : [];
+  });
+}
+
+/**
+ * An excluding search ranks a wider pool, and no token budget cuts it before the
+ * cut: the caller drops excluded rows after its fences and applies the budget.
+ */
+function widenForExclusions(opts: SearchOptions): void {
+  const k = opts.k ?? 10;
+  opts.k = Math.min(k * 3, k + 60);
+  opts.tokenBudget = Number.MAX_SAFE_INTEGER;
+}
+
+/**
+ * `missing_from_results` (query words no returned row holds), for the operator
+ * `missing_term_pages` (pages holding each of those words, which counts pages
+ * the fences would hide from anyone else), and `filter_hint` (a date in the
+ * query that became no time range). Advisory: the hits are unchanged.
+ */
+async function termSignals(
+  storage: Storage, q: string, rows: ReadonlyArray<{ content?: string | null; title?: string | null }>,
+  readSources: string[] | undefined, isOperator: boolean, bounds: { since?: string | undefined; until?: string | undefined },
+): Promise<Record<string, unknown>> {
+  const out: Record<string, unknown> = {};
+  // Judge the text the caller receives: a non-operator's results are scanned for
+  // credentials on the way out, so a word only a redacted secret holds is missing.
+  const shown = !isOperator && outputRedactionEnabled() ? redactedRows(rows) : rows;
+  const missing = missingFromResults(q, shown);
+  if (missing.length > 0) {
+    out["missing_from_results"] = missing;
+    // The counts ignore folder rules, so a reader they restrict (the internal ingress) gets none.
+    if (isOperator && !folderRestricted()) {
+      try {
+        const counts = await termPageCounts(storage.engine(), missing, readSources);
+        out["missing_term_pages"] = Object.fromEntries(missing.map(t => {
+          const n = counts.get(t) ?? 0;
+          return [t, n > TERM_PAGE_COUNT_CAP ? `${TERM_PAGE_COUNT_CAP}+` : n];
+        }));
+      } catch {
+        // Advisory count: a failed read leaves it out, never fails the search.
+      }
+    }
+  }
+  const hint = filterHint(q, dayInZone(new Date(), thinkTimeZone()), bounds);
+  if (hint) out["filter_hint"] = hint;
+  return out;
+}
+
+/** The rows as the output redaction would return them (dispatchTool's non-operator scan). */
+function redactedRows(
+  rows: ReadonlyArray<{ content?: string | null; title?: string | null }>,
+): Array<{ content?: string | null; title?: string | null }> {
+  const scanned = redactToolResult({ content: [{ type: "text", text: JSON.stringify(rows) }] }, allowedFingerprints());
+  return JSON.parse(scanned.content[0]!.text) as Array<{ content?: string | null; title?: string | null }>;
 }
 
 /**
@@ -2700,6 +2781,30 @@ async function callPageGet(
     quarantined !== null && untrusted && !(args["include_quarantined"] === true && isAdmin);
   const out = quarantineContent(row as unknown as Record<string, unknown>, withheld);
   const visible = redact ? redactBody(out) : out;
+  // A line read (`lines` / `grep`) returns numbered lines instead of the body.
+  const lineRead = typeof args["lines"] === "string" || typeof args["grep"] === "string";
+  if (lineRead && windowBodyEnabled && typeof visible.markdown_body === "string") {
+    if (args["offset"] !== undefined || args["max_bytes"] !== undefined) {
+      throw new OperationError("invalid_params", "page_get: `lines`/`grep` and `offset`/`max_bytes` are two ways to read part of a page; pass one",
+        "Use lines or grep for numbered lines, or offset/max_bytes for a byte window.");
+    }
+    const lines = readPageLines(visible.markdown_body, {
+      ...(typeof args["lines"] === "string" ? { lines: args["lines"] } : {}),
+      ...(typeof args["grep"] === "string" ? { grep: args["grep"] } : {}),
+      ...(typeof args["context"] === "number" ? { context: args["context"] } : {}),
+    });
+    const { markdown_body: _whole, ...meta } = visible;
+    return jsonResult({
+      ok: true,
+      page: meta,
+      ...lines,
+      version: Number(version ?? 0),
+      ...(snapshotWrittenAt !== undefined ? { written_at: snapshotWrittenAt, current_version: currentVersion } : {}),
+      ...(resolvedSlug ? { resolved_slug: resolvedSlug } : {}),
+      ...(quarantined ? { quarantined } : {}),
+      ...(withheld ? { notice: "page_quarantined" } : {}),
+    });
+  }
   // The admin API preserves its page-view contract and enforces its own
   // response cap; MCP and credential-audit reads keep byte windows.
   const window = windowBodyEnabled && typeof visible.markdown_body === "string"
@@ -3074,16 +3179,22 @@ async function callRelationalRecall(
   if (typeof args["query"] !== "string" || args["query"].length === 0) {
     return errResult("relational_recall: `query` is required");
   }
-  const query = args["query"];
+  // A hit here is a slug only, so an exclusion drops a slug whose name holds it.
+  const exclusions = parseSearchExclusions(args["query"], "relational_recall");
+  const query = exclusions.hasExclusions ? exclusions.cleanQuery : args["query"];
   const opts: Parameters<typeof relationalRecall>[2] = {};
-  if (typeof args["limit"] === "number") opts.limit = args["limit"];
+  // With exclusions, walk a wider list so dropped slugs leave room to refill.
+  const limit = typeof args["limit"] === "number" ? args["limit"] : undefined;
+  if (limit !== undefined) opts.limit = exclusions.hasExclusions ? Math.min(limit * 3, limit + 60, 200) : limit;
   if (typeof args["depth"] === "number") opts.depth = args["depth"];
   if (readSources !== undefined) opts.sourceIds = readSources;
   if (remote) opts.remote = true;
   // Diary fence, same rule as resolve_slugs: a non-operator caller is never
   // handed a diary slug, whichever arm produced it.
-  const fence = (list: { slug: string }[]) =>
-    remote ? list.filter((h) => !isDiarySlug(h.slug)) : list;
+  const fence = <T extends { slug: string }>(list: T[]): T[] => {
+    const kept = list.filter((h) => !(remote && isDiarySlug(h.slug)) && !matchesExclusion(slugName(h.slug), exclusions));
+    return exclusions.hasExclusions && limit !== undefined ? kept.slice(0, limit) : kept;
+  };
   let planned = false;
   opts.onMeta = (meta) => {
     planned = meta.kind === "chain";
@@ -3114,6 +3225,11 @@ async function callRelationalRecall(
     });
   }
   return jsonResult({ ok: true, query, hits: fence(hits) });
+}
+
+/** `people/alice-smith` → `alice smith`. */
+function slugName(slug: string): string {
+  return (slug.split("/").pop() ?? slug).replace(/[-_]+/g, " ");
 }
 
 // ---------------------------------------------------------------------------
@@ -4124,9 +4240,16 @@ async function callQuery(
     toolName: "mcp.query",
     remote: true,
   });
+  const exclusions = parseSearchExclusions(q, "query");
+  const searchQ = exclusions.hasExclusions ? exclusions.cleanQuery : q;
   const pageFilters = searchPageFilters(args);
   const minTrust = parseMinTrust(args["min_trust"], "query");
-  const refine = typeof args["refine"] === "string" ? args["refine"] : "";
+  const refineRaw = typeof args["refine"] === "string" ? args["refine"] : "";
+  // Exclusions in `refine` join those in `q`; the refine search gets the rest.
+  const refineOps = parseQueryOperators(refineRaw);
+  const refine = refineOps.hasExclusions ? refineOps.cleanQuery : refineRaw;
+  const exclude = mergeExclusions(exclusions, refineOps);
+  if (exclude) checkExclusionLimits(exclude, "query");
   if (refine && typeof args["window"] === "number" && args["window"] > 0) {
     throw new OperationError(
       "invalid_params",
@@ -4148,28 +4271,34 @@ async function callQuery(
       ? (await import("../core/search/diagnostics.ts")).searchDiagnostics(storage, readSources, pageFilters, ["refinement", "projection"])
       : undefined;
     const opts: Parameters<typeof queryRefine>[3] = {};
-    if (typeof args["k"] === "number") opts.k = args["k"];
+    const refineK = typeof args["k"] === "number" ? args["k"] : 5;
+    opts.k = exclude ? Math.min(refineK * 3, refineK + 60) : refineK;
     if (typeof args["primary_weight"] === "number") opts.primaryWeight = args["primary_weight"];
     if (typeof args["refine_weight"] === "number") opts.refineWeight = args["refine_weight"];
     if (readSources !== undefined) opts.sourceIds = readSources;
     const reasons = new Set<SearchMeta["degraded"][number]>();
     opts.search = { ...pageFilters, ...(minTrust ? { minTrust } : {}), ...(remote ? { remote: true } : {}), ...(onCapture ? { onCapture } : {}), ...(signal ? { signal } : {}), ...(embedQuery ? { embedQuery } : {}),
+      ...(exclude ? { tokenBudget: Number.MAX_SAFE_INTEGER } : {}),
       ...(since ? { since } : {}), ...(until ? { until } : {}),
       onMeta: m => { for (const reason of (isOperator ? m : publicSearchMeta(m)).degraded) reasons.add(reason); },
     };
-    const hits = await queryRefine(storage, q, refine, opts);
+    const hits = await queryRefine(storage, searchQ, refine, opts);
     diagnostic?.mark("refinement");
+    const fenced = await fenceOwnerOnlyHits(storage.engine(), fenceDiaryHits(hits, !remote), remote);
+    const uncut = exclude ? dropExcludedRows(fenced, exclude).slice(0, refineK) : fenced;
     const visible = await frameSearchHits(storage,
-      capHitSnippets(await fenceOwnerOnlyHits(storage.engine(), fenceDiaryHits(hits, !remote), remote), searchSnippetChars(), readSources), readSources,
+      capHitSnippets(uncut, searchSnippetChars(), readSources), readSources,
       typeof args["token_budget"] === "number" ? args["token_budget"] : undefined);
-    const ledger = await queryFactsForResult(storage, q, visible, readSources, remote,
-      typeof args["token_budget"] === "number" ? args["token_budget"] : undefined, minTrust, dateBounds);
+    const ledger = await queryFactsForResult(storage, searchQ, visible, readSources, remote,
+      typeof args["token_budget"] === "number" ? args["token_budget"] : undefined, minTrust, dateBounds, exclude);
     diagnostic?.mark("projection");
+    const refineSignals = await termSignals(storage, searchQ, withShownText(ledger.hits, uncut), readSources, isOperator, dateBounds);
     return jsonResult({
       ok: true,
       ...typeNotice,
       hits: ledger.hits,
       facts: ledger.facts,
+      ...refineSignals,
       ...(diagnostic ? { meta: { degraded: [...reasons], ...await diagnostic.finish() } } : {}),
       ...(ledger.truncated ? { facts_truncated: true } : {}),
       ...(ledger.hits.length === 0 && ledger.facts.length === 0 ? emptyRetrievalHint(readSources, { degraded: [...reasons] }) : {}),
@@ -4217,29 +4346,34 @@ async function callQuery(
   if (args["explain"] === true) { searchOpts.explain = true; searchOpts.diagnostics = isOperator; }
   applyPerCallMode(searchOpts, args["mode"], isOperator);
   if (embedQuery) searchOpts.embedQuery = embedQuery;
+  const budget = resolveSearchKnobs(searchOpts).tokenBudget;
+  if (exclude) widenForExclusions(searchOpts);
   let meta: SearchMeta | undefined;
   searchOpts.onMeta = (m) => {
     meta = m;
   };
-  const hitsAll = await hybridSearch(storage, q, searchOpts);
-  const hitsOffset = offset > 0 ? hitsAll.slice(offset) : hitsAll;
+  const hitsAll = await hybridSearch(storage, searchQ, searchOpts);
+  const hitsOffset = offset > 0 && !exclude ? hitsAll.slice(offset) : hitsAll;
   // Diary fence for the non-operator caller (mirrors callSearch).
-  const snippets = capHitSnippets(await fenceOwnerOnlyHits(storage.engine(), fenceDiaryHits(hitsOffset, !remote), remote), searchSnippetChars(), readSources);
-  const hits = await frameSearchHits(storage, snippets, readSources, resolveSearchKnobs(searchOpts).tokenBudget);
-  const ledger = await queryFactsForResult(storage, q, hits, readSources, remote, resolveSearchKnobs(searchOpts).tokenBudget, minTrust, dateBounds);
+  const fenced = await fenceOwnerOnlyHits(storage.engine(), fenceDiaryHits(hitsOffset, !remote), remote);
+  const uncut = exclude ? dropExcludedRows(fenced, exclude).slice(offset, offset + k) : fenced;
+  const snippets = capHitSnippets(uncut, searchSnippetChars(), readSources);
+  const hits = await frameSearchHits(storage, snippets, readSources, budget);
+  const ledger = await queryFactsForResult(storage, searchQ, hits, readSources, remote, budget, minTrust, dateBounds, exclude);
   if (meta && (ledger.hits.length < snippets.length || ledger.truncated)) meta = { ...meta, degraded: [...new Set([...meta.degraded, "budget_truncated" as const])] };
   const metaOut = responseSearchMeta(meta, ledger.hits, isOperator);
   // Neighbour windows only take what a token budget leaves after the hits and
   // the facts block, so the cap holds with them attached.
   const windowRadius = typeof args["window"] === "number" ? Math.min(2, Math.max(0, Math.floor(args["window"]))) : 0;
-  const windowBudget = resolveSearchKnobs(searchOpts).tokenBudget;
+  const windowBudget = budget;
   const outHits = windowRadius > 0
     ? await withChunkWindows(storage.engine(), ledger.hits, windowRadius, {
         ...(readSources !== undefined ? { sourceIds: readSources } : {}), maxChars: searchSnippetChars(),
         ...(windowBudget !== undefined ? { tokenRoom: windowBudget - ledger.used } : {}),
       })
     : ledger.hits;
-  return jsonResult({ ok: true, hits: outHits, facts: ledger.facts, ...typeNotice, ...(metaOut ? { meta: metaOut } : {}),
+  const signals = await termSignals(storage, searchQ, withShownText(ledger.hits, uncut), readSources, isOperator, searchOpts);
+  return jsonResult({ ok: true, hits: outHits, facts: ledger.facts, ...typeNotice, ...(metaOut ? { meta: metaOut } : {}), ...signals,
     ...(ledger.truncated ? { facts_truncated: true } : {}),
     ...(ledger.hits.length === 0 && ledger.facts.length === 0 ? emptyRetrievalHint(readSources, metaOut) : {}),
   });
@@ -4255,12 +4389,13 @@ async function callQuery(
 async function queryFactsForResult<H extends { content: string; title?: string | null; sourcePath: string; source_id?: string | null }>(
   storage: Storage, q: string, hits: readonly H[],
   readSources: string[] | undefined, remote: boolean, tokenBudget?: number, minTrust?: TrustTier,
-  bounds: QueryFactBounds = {},
+  bounds: QueryFactBounds = {}, exclude?: ParsedQueryOperators,
 ) {
   const matched = await matchQueryFacts(storage.engine(), q, readSources, remote, bounds);
   const tiers = (await readTrustTiers(storage.engine(), { facts: matched.map(f => f.fact_id) }, readSources)).facts;
   const tierOf = (id: number): TrustTier => tiers.get(id) ?? "external";
-  const rows = matched.filter(f => meetsMinTrust(tierOf(f.fact_id), minTrust));
+  const rows = matched.filter(f => meetsMinTrust(tierOf(f.fact_id), minTrust)
+    && !matchesExclusion(f.fact, exclude) && !matchesExclusion(slugName(f.entity_slug), exclude));
   const allFramed = rows.map(f => tierOf(f.fact_id) !== "owner" ? { ...f, fact: frameExternal(f.fact), trust: "external" as const } : f);
   // Under until the marks are read as of then: a correction made later is not shown.
   const asOf = bounds.until !== undefined ? new Date(Math.min(Date.now(), Date.parse(bounds.until))) : new Date();

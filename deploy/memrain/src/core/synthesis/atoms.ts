@@ -17,6 +17,7 @@ import { parseModelJson } from "../llm/json-output.ts";
 import { isQuoteInText } from "./quote-verify.ts";
 import { resolveModel } from "../llm/resolve-model.ts";
 import { clearSynthFailure, filterBackedOff, recordSynthFailure } from "./synth-failures.ts";
+import { atomsSince, atomsSinceSql, sourceAllowsAtomsSql } from "./source-atom-policy.ts";
 import { quarantineFilterFragment } from "../quarantine.ts";
 import { discoveryIdPage, type DiscoveryCursor } from "./discovery-page.ts";
 import { isTruncated } from "../llm/truncation.ts";
@@ -286,12 +287,15 @@ export function isWellFormedEmptyExtraction(raw: string): boolean {
  * text is the concatenation of its chunks (ordered). Soft-deleted documents
  * (migration 040 added `deleted_at`) are excluded, and so are quarantined
  * ones: text the gate hid from search must not come back as an atom. Code
- * documents are left out too: source code is not a note to learn lessons from.
+ * documents are left out too: source code is not a note to learn lessons from,
+ * and so are a source that turned atoms off and documents older than
+ * MEMRAIN_ATOMS_SINCE (source-atom-policy.ts).
  */
 async function discoverDocuments(
   engine: Engine,
   maxDocs: number,
   model: string,
+  since: string | null,
 ): Promise<SourceDoc[]> {
   // Newest first, one page at a time, until enough fresh documents are found:
   // a single statement over every live document outgrew the statement timeout
@@ -299,7 +303,7 @@ async function discoverDocuments(
   const picked: SourceDoc[] = [];
   let cursor: DiscoveryCursor | null = null;
   for (;;) {
-    const page = await discoverDocumentsPage(engine, cursor);
+    const page = await discoverDocumentsPage(engine, cursor, since);
     picked.push(...await freshDocuments(engine, page.docs, model));
     if (picked.length >= maxDocs || page.next === null) break;
     cursor = page.next;
@@ -310,6 +314,7 @@ async function discoverDocuments(
 async function discoverDocumentsPage(
   engine: Engine,
   cursor: DiscoveryCursor | null,
+  since: string | null,
 ): Promise<{ docs: SourceDoc[]; next: DiscoveryCursor | null }> {
   const page = await discoveryIdPage(
     engine,
@@ -317,7 +322,9 @@ async function discoverDocumentsPage(
         AND COALESCE(d.frontmatter->>'kind','') <> 'code'
         AND ${quarantineFilterFragment("d")}
         AND ${notSynthesizedDocSql("d")}
-        AND ${modelReadableDocSql("d")}`,
+        AND ${modelReadableDocSql("d")}
+        AND ${sourceAllowsAtomsSql("d")}
+        AND ${atomsSinceSql("d", since)}`,
     cursor,
   );
   if (page.ids.length === 0) return { docs: [], next: null };
@@ -485,7 +492,12 @@ export async function extractAtomsPhase(
     quotesDropped: 0, pagesHeld: 0, pagesRetired: 0, heldPages: [], errors: [],
   };
   const backoffModel = resolveModel("utility", opts.modelId);
-  const docs = await discoverDocuments(engine, maxDocs, backoffModel);
+  const cutoff = atomsSince();
+  if ("error" in cutoff) {
+    result.errors.push(cutoff.error);
+    return result;
+  }
+  const docs = await discoverDocuments(engine, maxDocs, backoffModel, cutoff.since);
   result.documentsScanned = docs.length;
   let retirementTargets = 0;
 

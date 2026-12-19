@@ -267,13 +267,24 @@
           "title",
           60
         ]
+      },
+      {
+        "text": "SELECT u.term, (SELECT count(*)::int FROM ( SELECT DISTINCT c.document_id FROM chunks c JOIN documents d ON d.id = c.document_id WHERE c.search_vector @@ plainto_tsquery('simple', u.term) AND d.deleted_at IS NULL AND NOT d.archived AND NOT (COALESCE(d.frontmatter, '{}'::jsonb) ? 'quarantine') AND NOT (CASE WHEN d.source_path LIKE 'page-truth://%' THEN substr(d.source_path, 14) WHEN d.source_path LIKE 'page://%' THEN substr(d.source_path, 8) ELSE d.source_path END LIKE 'test/%' OR CASE WHEN d.source_path LIKE 'page-truth://%' THEN substr(d.source_path, 14) WHEN d.source_path LIKE 'page://%' THEN substr(d.source_path, 8) ELSE d.source_path END LIKE 'attachments/%' OR CASE WHEN d.source_path LIKE 'page-truth://%' THEN substr(d.source_path, 14) WHEN d.source_path LIKE 'page://%' THEN substr(d.source_path, 8) ELSE d.source_path END LIKE '.raw/%') LIMIT $2::int) x) AS n FROM unnest($1::text[]) AS u(term)",
+        "params": [
+          [
+            "aardvark",
+            "shared",
+            "title"
+          ],
+          1001
+        ]
       }
     ],
     "result": {
       "content": [
         {
           "type": "text",
-          "text": "{\"ok\":true,\"hits\":[],\"hint\":{\"status\":\"retrieval_degraded\",\"reasons\":[\"vector_arm_failed\"],\"try\":[\"Retry the query; check server health if this persists.\"]},\"meta\":{\"vectorEnabled\":false,\"intent\":\"topic\",\"mode\":\"conservative\",\"cache\":\"miss\",\"degraded\":[\"vector_arm_failed\",\"keyword_zero\"],\"retrieved\":0,\"returned\":0,\"confidence\":{\"grade\":\"weak\",\"reason\":\"no hits\"}}}"
+          "text": "{\"ok\":true,\"hits\":[],\"hint\":{\"status\":\"retrieval_degraded\",\"reasons\":[\"vector_arm_failed\"],\"try\":[\"Retry the query; check server health if this persists.\"]},\"meta\":{\"vectorEnabled\":false,\"intent\":\"topic\",\"mode\":\"conservative\",\"cache\":\"miss\",\"degraded\":[\"vector_arm_failed\",\"keyword_zero\"],\"retrieved\":0,\"returned\":0,\"confidence\":{\"grade\":\"weak\",\"reason\":\"no hits\"}},\"missing_from_results\":[\"aardvark\",\"shared\",\"title\"],\"missing_term_pages\":{\"aardvark\":0,\"shared\":0,\"title\":0}}"
         }
       ],
       "_meta": {

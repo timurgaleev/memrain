@@ -218,7 +218,7 @@ export const COMMAND_FLAGS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   [
     "doctor",
     new Set([
-      "--execute", "--max-jobs", "--max-usd", "--remediate",
+      "--execute", "--max-jobs", "--max-usd", "--priority", "--remediate",
       "--remediation-plan", "--yes",
     ]),
   ],

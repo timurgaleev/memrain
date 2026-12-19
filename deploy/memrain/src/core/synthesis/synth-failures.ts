@@ -22,6 +22,13 @@
  * The reflections phase also parks here a transcript the model read and found
  * nothing in (recordSynthSkip, kind skipped): never eligible again on the same
  * content and model.
+ *
+ * No re-pay loop: the GIVE_UP_AFTER-th failure on the same content and model,
+ * when it and the one before were answers that were paid for and still could
+ * not be read (`unparseable`, `truncated`), parks the document for good, like
+ * a job that runs out of attempts. An edit or a model switch is a new question and opens
+ * it again. A failed call (`llm_error`: throttling, an outage) keeps backing
+ * off, because it usually costs nothing and passes.
  */
 import type { Engine } from "../engine/interface.ts";
 
@@ -34,6 +41,9 @@ export const BACKOFF_BASE_MS = 24 * 60 * 60 * 1000;
 
 /** The wait stops growing here. */
 export const BACKOFF_CAP_MS = 7 * 24 * 60 * 60 * 1000;
+
+/** Consecutive unreadable answers on one content and model before it is parked for good. */
+export const GIVE_UP_AFTER = 3;
 
 /** Wait after the `attempts`-th consecutive failure: min(24h · 2^(n-1), 7d). */
 export function backoffMs(attempts: number): number {
@@ -90,27 +100,35 @@ export interface SynthFailureInput {
 
 /**
  * Record one failed attempt. Consecutive failures on the same content and
- * model grow the wait; a different hash or model restarts it at 24h.
+ * model grow the wait; a different hash or model restarts it at 24h. The
+ * GIVE_UP_AFTER-th failure on the same content and model parks the document
+ * for good when it and the failure before it were unreadable answers. `forever` parks it at once: the caller already
+ * spent its one follow-up on it.
  */
-export async function recordSynthFailure(engine: Engine, f: SynthFailureInput): Promise<void> {
+export async function recordSynthFailure(engine: Engine, f: SynthFailureInput & { forever?: boolean }): Promise<void> {
   const sameQuestion =
     "synth_failures.content_hash = EXCLUDED.content_hash AND synth_failures.model = EXCLUDED.model";
   const attempts = `CASE WHEN ${sameQuestion} THEN synth_failures.attempts + 1 ELSE 1 END`;
+  const unreadable = "('unparseable', 'truncated')";
+  // A 'skipped' row is a clean read, so it never counts toward giving up.
+  const giveUp = `($10::boolean OR (EXCLUDED.kind IN ${unreadable} AND synth_failures.kind IN ${unreadable}
+    AND ${sameQuestion} AND synth_failures.attempts + 1 >= $9))`;
   try {
     await engine.query(
       `INSERT INTO synth_failures
          (doc_id, phase, content_hash, model, attempts, kind, next_eligible_at, last_at)
-       VALUES ($1, $2, $3, $4, 1, $5, now() + ($6::bigint * interval '1 millisecond'), now())
+       VALUES ($1, $2, $3, $4, 1, $5,
+               CASE WHEN $10::boolean THEN 'infinity'::timestamptz ELSE now() + ($6::bigint * interval '1 millisecond') END, now())
        ON CONFLICT (doc_id, phase) DO UPDATE SET
          attempts = ${attempts},
-         next_eligible_at = now() + LEAST(
+         next_eligible_at = CASE WHEN ${giveUp} THEN 'infinity'::timestamptz ELSE now() + LEAST(
            $7::bigint * power(2, LEAST(${attempts} - 1, 8)) * interval '1 millisecond',
-           $8::bigint * interval '1 millisecond'),
+           $8::bigint * interval '1 millisecond') END,
          content_hash = EXCLUDED.content_hash,
          model = EXCLUDED.model,
          kind = EXCLUDED.kind,
          last_at = now()`,
-      [f.docId, f.phase, f.contentHash, f.model, f.kind, backoffMs(1), BACKOFF_BASE_MS, BACKOFF_CAP_MS],
+      [f.docId, f.phase, f.contentHash, f.model, f.kind, backoffMs(1), BACKOFF_BASE_MS, BACKOFF_CAP_MS, GIVE_UP_AFTER, f.forever === true],
     );
   } catch (e) {
     warn(`${f.phase} backoff record for ${f.docId}`, e);

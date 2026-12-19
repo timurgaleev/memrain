@@ -192,14 +192,14 @@ Find literal substrings in live page bodies and compiled truth, without ranking 
 
 Scope: read. Effect: read-only. Pack: core.
 
-Ranked vector+keyword chunks, paths and titles. Language/symbol/date/type/slug-prefix filters precede limits and bypass cache. Broad concept/set questions can use query expand:true (paid, default-off); search has no expand. Hits are not exhaustive. meta exposes vectorEnabled/degraded; intent/mode/cache/counts are operator-only. Empty results include a recovery hint.
+Ranked vector+keyword chunks, paths and titles. Language/symbol/date/type/slug-prefix filters precede limits and bypass cache. Broad concept/set questions can use query expand:true (paid, default-off); search has no expand. Hits are not exhaustive. meta exposes vectorEnabled/degraded; intent/mode/cache/counts are operator-only. missing_from_results lists query words no hit holds (operator: missing_term_pages counts pages holding each); filter_hint suggests since/until. Empty results include a recovery hint.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `source_ids` | string[] | no | ≤100 exact source IDs within your grant (omitted: whole grant). [] reads nothing; a forbidden ID refuses. |
 | `types` | string[] | no | ≤20 lower-case page types; matches live pages and their mirrors/file twins, never non-page documents. Empty: no filter. |
 | `slug_prefix` | string | no | Literal canonical slug prefix (e.g. projects/x/), no wildcards; applied before limits. |
-| `q` | string | yes | Natural-language query. |
+| `q` | string | yes | Natural-language query. -word or -"a phrase" drops rows whose title or text holds it. |
 | `k` | integer (1–100) | no | Number of hits to return. Default 20. |
 | `min_trust` | string (one of `owner`, `member`, `agent`, `external`) | no | Lowest tier kept: owner>member>agent>external. Hits report trust_tier. |
 | `token_budget` | integer (1–200000) | no | Cap returned title + content (~chars/4 tokens), including trust frames. Keep whole hits in rank order; stop before the first that overflows. Omitted: mode default. |
@@ -254,6 +254,9 @@ Read a page or error on absence. fuzzy:true resolves a unique fuzzy miss; multip
 | `version` | integer (1–2147483647) | no | Read stored body/truth/hash plus written_at; version differs from current_version. Identity/title stay current. Missing snapshot: version_not_found. |
 | `offset` | integer (0–9007199254740991) | no | UTF-8 byte offset for a body window; use the returned next_offset to continue. |
 | `max_bytes` | integer (4–262144) | no | Body window size in UTF-8 bytes (default 256 KiB). Windows return body_window instead of markdown_body; use page_edit or page_append to change a page. |
+| `lines` | string | no | Body lines "N-M" (1-based, "N-" to the end); returns numbered body_lines and total_lines instead of the body. |
+| `grep` | string | no | Only body lines containing this text (case-insensitive substring, not a regex; "a\|b" matches either), numbered, with total_matches. |
+| `context` | integer (0–5) | no | Lines either side of each grep match (default 0). |
 | `fuzzy` | boolean | no | Fuzzy slug resolution on a miss (default false). |
 | `include_deleted` | boolean | no | Surface soft-deleted pages (default false). |
 | `include_quarantined` | boolean | no | Admin-only quarantined body access. Others receive metadata, quarantined and notice:page_quarantined, without body. |
@@ -523,7 +526,7 @@ No-LLM relational query about a seed entity ('who works at acme', 'founders of c
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
-| `query` | string | yes |  |
+| `query` | string | yes | The question; -word drops a slug whose name holds it. |
 | `limit` | integer (1–200) | no |  |
 | `depth` | integer (1–6) | no |  |
 
@@ -679,14 +682,14 @@ Load more tools. tools/list shows the core tools; the rest are in packs. {} list
 
 Scope: read. Effect: read-only. Pack: core.
 
-Hybrid retrieval with detail, salience/recency, date/code filters, offset and adaptive_return. expand is paid (mode default); mode overrides are operator-only. refine+weights uses deterministic two-query RRF. Otherwise returns search meta; counts are operator-only. token_budget without k considers 100 hits; explicit k wins. Adds ≤3 lexical ledger facts within budget, respecting source/visibility/diary fences; chunk filters affect hits. Empty results include a recovery hint.
+Hybrid retrieval with detail, salience/recency, date/code filters, offset and adaptive_return. expand is paid (mode default); mode overrides are operator-only. refine+weights uses deterministic two-query RRF. Otherwise returns search meta; counts are operator-only. token_budget without k considers 100 hits; explicit k wins. Adds ≤3 lexical ledger facts within budget, respecting source/visibility/diary fences; chunk filters affect hits. missing_from_results and filter_hint as in search. Empty results include a recovery hint.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
 | `source_ids` | string[] | no | ≤100 exact source IDs within your grant (omitted: whole grant). [] reads nothing; a forbidden ID refuses. |
 | `types` | string[] | no | ≤20 lower-case page types; matches live pages and their mirrors/file twins, never non-page documents. Empty: no filter. |
 | `slug_prefix` | string | no | Literal canonical slug prefix (e.g. projects/x/), no wildcards; applied before limits. |
-| `q` | string | yes | Natural-language query. |
+| `q` | string | yes | Natural-language query. -word or -"a phrase" drops rows whose title or text holds it. |
 | `k` | integer (1–100) | no | Number of hits to return. Default 20; without refine, token_budget and no k uses up to 100 candidates. |
 | `min_trust` | string (one of `owner`, `member`, `agent`, `external`) | no | Lowest tier kept, as in search; also filters ledger facts. |
 | `offset` | integer (0–1000) | no | Skip the first N ranked hits (pagination). |

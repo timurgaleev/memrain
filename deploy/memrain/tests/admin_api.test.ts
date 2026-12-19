@@ -1279,6 +1279,8 @@ describe("admin overview charts, graph hubs and onboarding", () => {
     await tele(dayKey(0), "keyword", "entity", 2);
     await tele(dayKey(1), "hybrid", "general", 4);
     await tele(dayKey(1), "keyword", "entity", 1);
+    // Outcome counters share the table but are not searches.
+    await tele(dayKey(1), "search_outcome", "outcome:broad_unfiltered:normal", 9);
     await tele(dayKey(8), "hybrid", "general", 6);
     await tele(dayKey(7), "hybrid", "general", 50);
     const body = await getJson<AdminTimeseries>("/admin/api/timeseries?days=7");

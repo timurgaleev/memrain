@@ -125,6 +125,9 @@ export const BRAIN_CHECK_NAMES: ReadonlySet<string> = new Set([
   "outside-content-fences",
   "embed-backlog",
   "contextual-coverage",
+  "write-gate-holds-stranded",
+  "trust-tiers",
+  "derived-unpriced-model",
 ]);
 
 /** Infrastructure / setup — "can the brain run here at all?" */
@@ -178,6 +181,52 @@ export const OPS_CHECK_NAMES: ReadonlySet<string> = new Set([
 export const META_CHECK_NAMES: ReadonlySet<string> = new Set<string>([]);
 
 export const SKILLS_CHECK_NAMES: ReadonlySet<string> = new Set(["skillpack"]);
+
+/**
+ * The second axis, `memrain doctor --priority p0`: checks whose failure means
+ * a security or privacy exposure, data at risk of loss, or a brain that cannot
+ * serve. Every other check is p1 (worth fixing, nothing at stake today).
+ * The filter applies to the report: the run still probes everything.
+ */
+export type CheckPriority = "p0" | "p1";
+
+export const P0_CHECK_NAMES: ReadonlySet<string> = new Set([
+  // can the brain run and serve at all
+  "config",
+  "stats",
+  "source-health",
+  "pglite",
+  "vault",
+  "schema-version",
+  "invalid-indexes",
+  "embedding-width",
+  "db-connection-budget",
+  "db-backends",
+  "stale-locks",
+  "queue-health",
+  "storage-teardown",
+  // data at risk
+  "jsonb-integrity",
+  "document-id-drift",
+  "purge-leftovers",
+  // security and privacy
+  "secret-exposure",
+  "secret-store",
+  "tenancy-isolation-config",
+  "unscoped-shared-reads",
+  "owner-only-sources",
+  "oauth-self-issued-config",
+  "oauth-client-health",
+  "oauth-client-hygiene",
+  "pat-scopes-recorded",
+  "redaction-markers",
+  "outside-content-fences",
+  "fence-rows-without-markers",
+]);
+
+export function checkPriority(name: string): CheckPriority {
+  return P0_CHECK_NAMES.has(name) ? "p0" : "p1";
+}
 
 /** Union of every categorized name — the drift-guard comparison set. */
 export const KNOWN_CHECK_NAMES: ReadonlySet<string> = new Set<string>([

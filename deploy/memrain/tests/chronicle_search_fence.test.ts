@@ -23,21 +23,24 @@ const _realSearchExports = { ..._searchNs };
 
 const NORMAL_PATH = "page://chron-a/projects/roadmap";
 const DIARY_PATH = "page://chron-a/life/diary/2026-07-01";
+// A credential the output scan redacts for every caller but the operator.
+const TOKEN = "ghp_" + "Ab12".repeat(10);
 
 let tmp: string;
 let storage: Storage;
 let dispatchTool: typeof import("../src/mcp/dispatch.ts")["dispatchTool"];
+let lastOpts: Record<string, unknown> = {};
 
 function cannedHits() {
   return [
-    { chunkId: "c-normal", documentId: "d-normal", sourcePath: NORMAL_PATH, title: "Roadmap", kind: "markdown", rank: 1, content: "normal body", score: 0.9 },
+    { chunkId: "c-normal", documentId: "d-normal", sourcePath: NORMAL_PATH, title: "Roadmap", kind: "markdown", rank: 1, content: `normal body ${TOKEN}`, score: 0.9 },
     { chunkId: "c-diary", documentId: "d-diary", sourcePath: DIARY_PATH, title: "Diary", kind: "markdown", rank: 2, content: "diary interiority", score: 0.8 },
   ];
 }
 
 beforeAll(async () => {
   mock.module("../src/core/search/index.ts", () => ({
-    hybridSearch: async () => cannedHits(),
+    hybridSearch: async (_s: unknown, _q: string, opts: Record<string, unknown>) => { lastOpts = opts; return cannedHits(); },
     // queryRefine lives in a different module; callQuery's non-refine path uses
     // hybridSearch, which is what we exercise here.
   }));
@@ -103,5 +106,38 @@ describe("query diary fence", () => {
     );
     expect(paths(out)).toContain(NORMAL_PATH);
     expect(paths(out)).not.toContain(DIARY_PATH);
+  });
+});
+
+describe("exclusions run after the fences", () => {
+  it("drop only rows the caller may see, then refill to k", async () => {
+    const op = payload(await dispatchTool(storage, { name: "search", arguments: { q: "roadmap -normal", k: 1 } }));
+    expect(paths(op)).toEqual([DIARY_PATH]);
+    // The search itself never drops rows for an MCP caller: that would run before the fences.
+    expect(lastOpts["exclude"]).toBeUndefined();
+    expect(lastOpts["k"]).toBe(3);
+    // The fenced diary row never counts: excluding a word only it holds changes nothing for the tenant.
+    const plain = payload(await dispatchTool(storage, { name: "search", arguments: { q: "roadmap", k: 1 } }, { authInfo: auth("chron-a") }));
+    const probe = payload(await dispatchTool(storage, { name: "search", arguments: { q: "roadmap -interiority", k: 1 } }, { authInfo: auth("chron-a") }));
+    expect(paths(probe)).toEqual(paths(plain));
+    const none = payload(await dispatchTool(storage, { name: "query", arguments: { q: "roadmap -normal", k: 1 } }, { authInfo: auth("chron-a") }));
+    expect(paths(none)).toEqual([]);
+    expect(lastOpts["exclude"]).toBeUndefined();
+  });
+
+  it("counts pages per missing word for the operator only", async () => {
+    const tenant = payload(await dispatchTool(storage, { name: "search", arguments: { q: "roadmap zzqqx" } }, { authInfo: auth("chron-a") }));
+    expect(tenant.missing_from_results).toEqual(["zzqqx"]);
+    expect(tenant.missing_term_pages).toBeUndefined();
+    const op = payload(await dispatchTool(storage, { name: "search", arguments: { q: "roadmap zzqqx" } }));
+    expect(op.missing_term_pages).toEqual({ zzqqx: 0 });
+  });
+
+  it("judges missing words in the text the caller receives, after the secret scan", async () => {
+    const tenant = payload(await dispatchTool(storage, { name: "search", arguments: { q: `roadmap ${TOKEN}` } }, { authInfo: auth("chron-a") }));
+    expect(JSON.stringify(tenant)).not.toContain(TOKEN);
+    expect(tenant.missing_from_results).toHaveLength(1);
+    const op = payload(await dispatchTool(storage, { name: "search", arguments: { q: `roadmap ${TOKEN}` } }));
+    expect(op.missing_from_results).toBeUndefined();
   });
 });

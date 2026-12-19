@@ -279,6 +279,14 @@ describe("counts and stored answers under the rules", () => {
       expect(r.content[0]!.text).toContain("permission_denied");
     }
     expect((await call("stats", {})).isError ?? false).toBe(false);
+    // missing_term_pages counts pages past the rules, so it is the host CLI's alone.
+    const search = async (q: string, viaIngress: boolean) => JSON.parse((viaIngress
+      ? await dispatchTool(storage, { name: "search", arguments: { q } }, { embedQuery, mcpIngress: true })
+      : await call("search", { q })).content[0]!.text) as Record<string, unknown>;
+    const restricted = await search("BBB_SECRET_NOTES_BODY zzqqx", true);
+    expect(restricted["missing_from_results"]).toContain("zzqqx");
+    expect(restricted["missing_term_pages"]).toBeUndefined();
+    expect((await search("zzqqx", false))["missing_term_pages"]).toEqual({ zzqqx: 0 });
     await setOwnerReadsRestricted(storage.engine(), true);
     try {
       expect(leaked(await internal(), {}, ["BBB_SECRET_NOTES_BODY"])).toBe("BBB_SECRET_NOTES_BODY");

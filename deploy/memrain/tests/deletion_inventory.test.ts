@@ -37,6 +37,8 @@ type Disposition =
 const PAGE_COLUMNS: Record<string, Disposition> = {
   "page_versions.slug": { kind: "cascade" },
   "page_aliases.slug": { kind: "cascade" },
+  "facts_window_reads.slug": { kind: "cascade" },
+  "facts_page_cuts.slug": { kind: "cascade" },
   "links.source_slug": { kind: "cascade" },
   "timeline_events.slug": { kind: "cascade" },
   "timeline_events.event_slug": { kind: "cascade" },
@@ -120,6 +122,8 @@ const SOURCE_TABLES: Record<string, Disposition> = {
   "wanted_links": { kind: "via", parent: "pages" },
   "context_volunteer_events": { kind: "exempt", reason: "the column is kept for row shape only; every write leaves it NULL (migration 044)" },
   "facts_backfill_scans": { kind: "exempt", reason: "a body-hash memo that never matches content written under a new source" },
+  "facts_window_reads": { kind: "exempt", reason: "a memo of window hashes the extractor already read, no text; rows go with their page by cascade and never match content written under a new source" },
+  "facts_page_cuts": { kind: "exempt", reason: "marks a page the cost cap cut, content hash only, no text; rows go with their page by cascade" },
   "fact_purge_receipts": { kind: "exempt", reason: "ids-only undo and audit receipts, kept after the source is gone" },
   "page_purges": { kind: "exempt", reason: "content hashes only, no text; a tombstone of a deleted source never matches a write elsewhere" },
   "secret_audit_runs": { kind: "exempt", reason: "operator audit history of counts and ids, no content" },

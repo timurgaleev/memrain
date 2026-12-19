@@ -23,6 +23,14 @@
 import type { Engine } from "../engine/interface.ts";
 import type { Evidence } from "./evidence.ts";
 import type { SearchCacheState } from "./search-meta.ts";
+import {
+  SEARCH_OUTCOME_TELEMETRY_MODE,
+  SearchOutcomeAccumulator,
+  emptySearchOutcomeStats,
+  encodeSearchOutcomeRows,
+  type SearchOutcomeRecord,
+  type SearchOutcomeStats,
+} from "./outcome-telemetry.ts";
 
 export interface SearchTelemetryMeta {
   /** Active search mode (conservative/balanced/tokenmax). */
@@ -85,28 +93,7 @@ class TelemetryWriter {
   }
 
   record(meta: SearchTelemetryMeta, hits: readonly TelemetryHit[], budgetDropped = 0): void {
-    const date = nowDate();
-    const key = `${date}::${meta.mode}::${meta.intent}`;
-    let b = this.buckets.get(key);
-    if (!b) {
-      b = {
-        date,
-        mode: meta.mode,
-        intent: meta.intent,
-        count: 0,
-        sum_results: 0,
-        sum_tokens: 0,
-        sum_budget_dropped: 0,
-        cache_hit: 0,
-        cache_miss: 0,
-        sum_rank1_score: 0,
-        count_rank1: 0,
-        rank1_lt_solid: 0,
-        rank1_solid: 0,
-        rank1_high: 0,
-      };
-      this.buckets.set(key, b);
-    }
+    const b = this.bucket(nowDate(), meta.mode, meta.intent);
 
     b.count += 1;
     b.sum_results += hits.length;
@@ -126,11 +113,54 @@ class TelemetryWriter {
       else if (top.evidence === "keyword_exact") b.rank1_solid += 1;
       else b.rank1_lt_solid += 1;
     }
+    this.bumpPending();
+  }
 
+  /**
+   * One search's outcome as reserved rows (mode = SEARCH_OUTCOME_TELEMETRY_MODE):
+   * `count` carries the counter and sum_rank1_score the latency sum, on the
+   * same flush SQL. Readers divert these rows, so they never count as calls.
+   */
+  recordOutcome(record: SearchOutcomeRecord): void {
+    const date = nowDate();
+    for (const row of encodeSearchOutcomeRows(record)) {
+      const b = this.bucket(date, SEARCH_OUTCOME_TELEMETRY_MODE, row.intent);
+      b.count += row.count;
+      if (row.sumMs) b.sum_rank1_score += row.sumMs;
+    }
+    this.bumpPending();
+  }
+
+  private bumpPending(): void {
     this.pendingCount += 1;
     if (this.pendingCount >= FLUSH_THRESHOLD_CALLS) {
       void this.flush().catch(() => {});
     }
+  }
+
+  private bucket(date: string, mode: string, intent: string): Bucket {
+    const key = `${date}::${mode}::${intent}`;
+    let b = this.buckets.get(key);
+    if (!b) {
+      b = {
+        date,
+        mode,
+        intent,
+        count: 0,
+        sum_results: 0,
+        sum_tokens: 0,
+        sum_budget_dropped: 0,
+        cache_hit: 0,
+        cache_miss: 0,
+        sum_rank1_score: 0,
+        count_rank1: 0,
+        rank1_lt_solid: 0,
+        rank1_solid: 0,
+        rank1_high: 0,
+      };
+      this.buckets.set(key, b);
+    }
+    return b;
   }
 
   /**
@@ -244,6 +274,17 @@ export function recordSearchTelemetry(
   }
 }
 
+/** Hot-path entry point for one search's outcome bucket. Never throws. */
+export function recordSearchOutcome(engine: Engine, record: SearchOutcomeRecord): void {
+  try {
+    const w = getTelemetryWriter();
+    w.setEngine(engine);
+    w.recordOutcome(record);
+  } catch {
+    // best-effort
+  }
+}
+
 /** Test-only — reset the module singleton between cases. */
 export function _resetTelemetryWriterForTest(): void {
   if (_writer) {
@@ -268,6 +309,8 @@ export interface StatsWindow {
   avg_rank1_score: number | null;
   rank1_count: number;
   rank1_distribution: { lt_solid: number; solid: number; high: number };
+  /** Per-search outcome buckets from the reserved rows; never counted in total_calls. */
+  outcomes: SearchOutcomeStats;
 }
 
 /** Aggregate the rollup over a trailing window; averages derived at read time. */
@@ -332,8 +375,13 @@ export async function readSearchStats(
     let r1_lt = 0;
     let r1_solid = 0;
     let r1_high = 0;
+    const outcomes = new SearchOutcomeAccumulator();
 
     for (const r of rows) {
+      if (r.mode === SEARCH_OUTCOME_TELEMETRY_MODE) {
+        outcomes.add(r.intent, r.count, r.sum_rank1_score);
+        continue;
+      }
       total_calls += r.count;
       cache_hits += r.cache_hit;
       cache_misses += r.cache_miss;
@@ -366,6 +414,7 @@ export async function readSearchStats(
       avg_rank1_score: count_rank1 > 0 ? sum_rank1 / count_rank1 : null,
       rank1_count: count_rank1,
       rank1_distribution: { lt_solid: r1_lt, solid: r1_solid, high: r1_high },
+      outcomes: outcomes.finish(),
     };
     if (oldest_seen !== undefined) out.oldest_seen = oldest_seen;
     if (newest_seen !== undefined) out.newest_seen = newest_seen;
@@ -386,6 +435,7 @@ export async function readSearchStats(
       avg_rank1_score: null,
       rank1_count: 0,
       rank1_distribution: { lt_solid: 0, solid: 0, high: 0 },
+      outcomes: emptySearchOutcomeStats(),
     };
   }
 }

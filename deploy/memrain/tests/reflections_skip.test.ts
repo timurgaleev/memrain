@@ -1,6 +1,6 @@
 /**
  * Reflections: a prose answer gets one follow-up for the JSON array, a `[]`
- * parks the transcripts for good, and prose twice parks them with backoff — so
+ * parks the transcripts for good, and so does prose twice — so
  * unchanged transcripts are not paid for on every run.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
@@ -81,7 +81,9 @@ describe("reflections skip", () => {
     expect(fn.prompts).toHaveLength(2);
   });
 
-  it("parks with backoff when the model answers in prose twice", async () => {
+  // Value: protects=prose after the one follow-up is paid once, not every 7 days; fails_when=the batch is parked
+  // with backoff and asked again after it; why_new=the old row pinned the backoff; seam=none
+  it("parks for good when the model answers in prose twice", async () => {
     await seed("notes/a", BODY);
     const fn = scripted(["I do not think there is anything here."]);
     const res = await reflectionsPhase(storage, { sonnetFn: fn, modelId: MODEL });
@@ -90,7 +92,7 @@ describe("reflections skip", () => {
     const row = (await storage.engine().query<{ kind: string; forever: boolean }>(
       "SELECT kind, next_eligible_at = 'infinity'::timestamptz AS forever FROM synth_failures WHERE phase = 'reflections'",
     )).rows[0]!;
-    expect(row).toEqual({ kind: "unparseable", forever: false });
+    expect(row).toEqual({ kind: "unparseable", forever: true });
     await reflectionsPhase(storage, { sonnetFn: fn, modelId: MODEL });
     expect(fn.prompts).toHaveLength(2);
   });

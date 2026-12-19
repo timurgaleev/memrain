@@ -87,6 +87,8 @@ function printStatsText(stats: StatsWindow): void {
     console.log(
       "No telemetry recorded yet. Run a few searches and re-check (the rollup flushes every 60s).",
     );
+    // Failed searches record only an outcome, so they can exist without a call row.
+    printOutcomesText(stats.outcomes);
     return;
   }
   const hitRatePct = (stats.cache_hit_rate * 100).toFixed(1);
@@ -120,6 +122,21 @@ function printStatsText(stats: StatsWindow): void {
     console.log("");
     console.log(`  Window: ${stats.oldest_seen ?? "?"} → ${stats.newest_seen ?? "?"}`);
   }
+  printOutcomesText(stats.outcomes);
+}
+
+function printOutcomesText(o: StatsWindow["outcomes"]): void {
+  if (o.total_requests === 0) return;
+  console.log("");
+  const avg = o.avg_latency_ms === null ? "" : `, avg ${o.avg_latency_ms.toFixed(0)} ms`;
+  console.log(`  Outcomes (${o.total_requests} searches${avg}):`);
+  for (const [k, c] of Object.entries(o.by_outcome)) {
+    if (c > 0) console.log(`    ${k.padEnd(18)} ${c} (${((c / o.total_requests) * 100).toFixed(1)}%)`);
+  }
+  const degraded = Object.entries(o.degraded).sort((a, b) => b[1] - a[1]);
+  if (degraded.length > 0) console.log(`  Degraded stages: ${degraded.map(([r, c]) => `${r} ${c}`).join(", ")}`);
+  const errors = Object.entries(o.hard_errors_by_code);
+  if (errors.length > 0) console.log(`  Failed searches by code: ${errors.map(([r, c]) => `${r} ${c}`).join(", ")}`);
 }
 
 export interface TuneRecommendation {

@@ -120,6 +120,7 @@ describe("doctor", () => {
       "dangling-slug-redirects",
       "db-backends",
       "db-connection-budget",
+      "derived-unpriced-model",
       "document-id-drift",
       "duplicate-pages",
       "embed-backlog",
@@ -173,9 +174,11 @@ describe("doctor", () => {
       "stale-locks",
       "stats",
       "tenancy-isolation-config",
+      "trust-tiers",
       "unread-sources",
       "unscoped-shared-reads",
       "vault",
+      "write-gate-holds-stranded",
     ]);
     // The eval-trend check is informational (ok) and reports the not-yet-run
     // state on a fresh brain where the probe has never appended a snapshot.

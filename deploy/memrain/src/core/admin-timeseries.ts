@@ -191,7 +191,7 @@ export async function adminTimeseries(
   const tele = await engine.query<{ day: string; searches: number }>(
     `SELECT date AS day, COALESCE(SUM(count), 0)::int AS searches
        FROM search_telemetry
-      WHERE date >= $1 AND date <= $2
+      WHERE date >= $1 AND date <= $2 AND mode <> 'search_outcome'
       GROUP BY date`,
     [prevFirstDay, today],
   );

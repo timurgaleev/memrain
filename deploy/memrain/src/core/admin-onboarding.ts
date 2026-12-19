@@ -72,7 +72,7 @@ export async function onboardingSteps(engine: Engine, env: NodeJS.ProcessEnv = p
        EXISTS (SELECT 1 FROM page_versions) AS ever_page,
        EXISTS (SELECT 1 FROM mcp_request_log
                 WHERE (${NOT_PANEL_ROW}) AND (operation IN ('search', 'query')) AND status = 'success') AS agent_search,
-       EXISTS (SELECT 1 FROM search_telemetry) AS any_search,
+       EXISTS (SELECT 1 FROM search_telemetry WHERE mode <> 'search_outcome') AS any_search,
        (SELECT count(*) FROM connector_accounts WHERE status <> 'revoked')::int AS accounts,
        EXISTS (SELECT 1 FROM notification_channels WHERE type IN ('slack', 'teams')) AS channels,
        (SELECT count(*) FROM admin_passkeys)::int AS passkeys`,

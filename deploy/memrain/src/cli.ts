@@ -52,6 +52,7 @@ import { runApplyMigrations } from "./commands/apply-migrations.ts";
 import {
   runSources,
   runSourceOwnerOnly,
+  runSourceExtractAtoms,
   runSourceFederate,
   runSourceProvenance,
   isSourceKind,
@@ -179,6 +180,7 @@ function printUsage(): void {
   console.log("  code restore <doc-id> | --sweep ID | [--limit N]");
   console.log("                               undo a prune, or list the recent prune passes");
   console.log("  doctor                       self-diagnostics — exits 0 on healthy");
+  console.log("  doctor --priority p0         only checks about security, privacy, data loss or an outage");
   console.log("  doctor --remediation-plan    read-only plan: what would be enqueued for each red check");
   console.log("  doctor --remediate [--execute|--yes] [--max-jobs N] [--max-usd X]");
   console.log("                               enqueue the safe subset; dry-run unless --execute/--yes");
@@ -281,6 +283,7 @@ function printUsage(): void {
   console.log("  sources owner-only <id> [on|off]   a personal mailbox/calendar only the owner reads");
   console.log("  sources federate <id>        unscoped reads (search, query, recall, ...) reach the source");
   console.log("  sources unfederate <id>      only grants, source_ids and the code tools reach it (code sources start so)");
+  console.log("  sources extract-atoms <id> [on|off]  show or set whether the source's documents go to atom extraction");
   console.log("  sources provenance [--apply]       record where older derived rows came from (dry run first)");
   console.log("  sources add --kind folder --path DIR [--id ID] [--include G,G] [--exclude G,G] [--collection C [--apply]]");
   console.log("                               mirror a directory (local, network share mount, USB mount) into pages");
@@ -1419,6 +1422,7 @@ async function dispatch(parsed: ParsedArgs, argv: readonly string[]): Promise<nu
         });
       }
       if (sub === "owner-only") return await runSourceOwnerOnly(positional[1], positional[2]);
+      if (sub === "extract-atoms") return await runSourceExtractAtoms(positional[1], positional[2]);
       if (sub === "federate" || sub === "unfederate") return await runSourceFederate(positional[1], sub === "federate");
       if (sub === "provenance") return await runSourceProvenance(flags.has("--apply"));
       if (
@@ -1429,7 +1433,7 @@ async function dispatch(parsed: ParsedArgs, argv: readonly string[]): Promise<nu
         sub !== "delete"
       ) {
         console.error(
-          "memrain sources: subcommand required (list|show|register|update|delete|owner-only|federate|unfederate|provenance)",
+          "memrain sources: subcommand required (list|show|register|update|delete|owner-only|extract-atoms|federate|unfederate|provenance)",
         );
         return 1;
       }

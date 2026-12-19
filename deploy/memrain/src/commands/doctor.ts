@@ -32,6 +32,8 @@ import {
 import type { Config, DatabaseConfig } from "../core/config.ts";
 import {
   categorize,
+  checkPriority,
+  type CheckPriority,
   couldNotCheck,
   worstStatus,
   type CheckCategory,
@@ -72,6 +74,7 @@ import {
 import { checkConnectorHealth } from "../core/connectors/health.ts";
 import { checkMixedScriptTargets } from "../core/mixed-script-targets.ts";
 import { checkDbBackends, checkJsonbIntegrity, checkPageVersionStorage } from "../core/doctor-storage.ts";
+import { checkTrustTiers, checkUnpricedDerivedModels, checkWriteGateHoldsStranded } from "../core/doctor-trust.ts";
 import { checkCyclePhaseHealth, checkMaintenanceHeld } from "../core/doctor-maintenance.ts";
 import { checkContextualCoverage, checkEmbedBacklog } from "../core/doctor-embed.ts";
 import { checkSecretExposure, checkSecretStore } from "../core/doctor-secrets.ts";
@@ -247,6 +250,7 @@ export function oauthSelfIssuedCheck(config: Config, liveOauthClients: number): 
 /** A check as rendered: the raw check plus its category. */
 interface CategorizedCheck extends Check {
   category: CheckCategory;
+  priority: CheckPriority;
 }
 
 export interface DoctorOptions {
@@ -260,6 +264,11 @@ export interface DoctorOptions {
 }
 
 export async function runDoctor(opts: DoctorOptions = {}): Promise<void> {
+  // Refused before any work, so a typo never costs a full run.
+  const priority = priorityFilter(opts.argv ?? process.argv.slice(2));
+  if (priority && (opts.argv ?? process.argv.slice(2)).some(a => a === "--remediate" || a === "--remediation-plan")) {
+    throw new Error("memrain doctor: --priority filters the report; run --remediate / --remediation-plan without it");
+  }
   const checks: Check[] = [];
   let config: ReturnType<typeof loadConfig> | null = null;
 
@@ -456,6 +465,9 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<void> {
       ["db-backends", checkDbBackends],
       ["jsonb-integrity", checkJsonbIntegrity],
       ["page-version-storage", checkPageVersionStorage],
+      ["write-gate-holds-stranded", checkWriteGateHoldsStranded],
+      ["trust-tiers", checkTrustTiers],
+      ["derived-unpriced-model", checkUnpricedDerivedModels],
       ["runtime-config-overlay", checkRuntimeConfigOverlay],
       ["runtime-config-values", checkRuntimeConfigValues],
       ["settings-env-pinned", () => checkSettingsEnvPinned()],
@@ -739,6 +751,13 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<void> {
   // warn must NOT turn a degraded-but-running brain into a red cron probe.
   // `status` is the honest rollup beside it — worst check wins, exactly as
   // CycleResult rolls up its phases.
+  // `--priority p0`: only the checks about security, privacy, data loss or an
+  // outage, and the exit code and rollups from them alone.
+  if (priority) {
+    const kept = checks.filter((c) => checkPriority(c.name) === priority);
+    checks.length = 0;
+    checks.push(...kept);
+  }
   const pass = checks.every((c) => c.ok);
   const status = worstStatus(checks.map((c) => c.status));
 
@@ -748,6 +767,7 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<void> {
   const categorized: CategorizedCheck[] = checks.map((c) => ({
     ...c,
     category: categorize(c.name),
+    priority: checkPriority(c.name),
   }));
   const byCategory: Record<CheckCategory, { ok: number; fail: number }> = {
     brain: { ok: 0, fail: 0 },
@@ -779,6 +799,18 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<void> {
     ),
   );
   if (!pass) process.exitCode = 1;
+}
+
+/** `--priority p0` / `--priority=p0`; any other value is refused. */
+function priorityFilter(argv: string[]): CheckPriority | undefined {
+  let found: CheckPriority | undefined;
+  argv.forEach((a, i) => {
+    if (a !== "--priority" && !a.startsWith("--priority=")) return;
+    const v = a.includes("=") ? a.slice("--priority=".length) : argv[i + 1];
+    if (v !== "p0") throw new Error("memrain doctor: --priority takes p0 (checks about security, privacy, data loss or an outage)");
+    found = "p0";
+  });
+  return found;
 }
 
 /** Parse `--flag N` / `--flag=N` as a finite number, else undefined. */

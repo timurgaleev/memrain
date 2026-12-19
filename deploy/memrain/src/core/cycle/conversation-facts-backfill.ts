@@ -23,7 +23,12 @@
  * content filter, even in halves), and extracted facts that failed to write,
  * write no row and stay retryable; a parked failure on the page's current body
  * also outranks that on-write coverage, so the retry is not hidden by the facts
- * the partial read already wrote.
+ * the partial read already wrote, and so does a run the cap stopped with
+ * windows unread (`facts_page_cuts`, mig 230).
+ *
+ * Resumable: every window read cleanly is remembered (`facts_window_reads`),
+ * so a rerun skips it. A capped page resumes at its first unread window, and
+ * an edit outside the text the extractor reads costs no call.
  *
  * FALLS-OPEN: a per-page failure is collected in `errors[]`; the phase never
  * throws (the cycle marks it `warn` when errors[] is non-empty).
@@ -190,15 +195,27 @@ async function backfillRun(
              WHERE pf.doc_id = ${PAGE_MIRROR_PATH_SQL} AND pf.phase = 'facts-backfill'
                AND pf.content_hash = p.content_hash AND pf.kind <> 'skipped'
           )
+          -- A run the cap stopped mid-page wrote facts for the windows it read;
+          -- they must not hide the windows it left, also after a later edit,
+          -- until a run reads the whole body (facts-window-reads.ts).
+          AND NOT EXISTS (
+            SELECT 1 FROM facts_page_cuts pc
+             WHERE pc.source_id = p.source_id AND pc.slug = p.slug
+          )
         )
         -- Before LIMIT, so memoized zero-yield pages do not take this run's slots.
-        AND NOT EXISTS (
+        -- A cut mark outranks the watermark: a later run (another model, on
+        -- write) that the cap stopped on the same body still gets finished.
+        AND (NOT EXISTS (
           SELECT 1 FROM facts_backfill_scans s
            WHERE s.source_id = p.source_id
              AND s.slug = p.slug
              AND s.content_hash = p.content_hash
              AND s.extractor_version = $4
-        )
+        ) OR EXISTS (
+          SELECT 1 FROM facts_page_cuts sc
+           WHERE sc.source_id = p.source_id AND sc.slug = p.slug
+        ))
         AND NOT EXISTS (
           SELECT 1 FROM synth_failures f
            WHERE f.doc_id = ${PAGE_MIRROR_PATH_SQL} AND f.phase = 'facts-backfill'

@@ -49,7 +49,9 @@ import { keywordOnlyMode } from "../llm/gateway.ts";
 import { rrfWeightsForLists } from "./intent-weights.ts";
 import { classifyQuerySuggestions } from "./query-intent.ts";
 import { activeModeBundle, resolveKnob, resolveSearchMode } from "./mode.ts";
-import { recordSearchTelemetry } from "./telemetry.ts";
+import { recordSearchOutcome, recordSearchTelemetry } from "./telemetry.ts";
+import { classifyOutcomeErrorCode, classifyQueryFamily, classifySearchOutcome } from "./outcome-telemetry.ts";
+import { dropExcludedRows, type ParsedQueryOperators } from "./query-operators.ts";
 import {
   getSearchExcludePrefixes,
   isExcludedPath,
@@ -247,6 +249,13 @@ export interface SearchOptions {
   noCache?: boolean;
   /** Leave this call out of the per-day search telemetry rollup. */
   noTelemetry?: boolean;
+  /**
+   * Inline exclusions parsed from the caller's query (query-operators.ts). The
+   * query passed alongside must already be the positive part (`cleanQuery`).
+   * The rows are dropped here, before any caller fence, so only a caller with no
+   * fences may set it; MCP drops them after its fences (dispatch.ts).
+   */
+  exclude?: ParsedQueryOperators;
   /**
    * Caller cancellation. Once it fires the query embed is skipped or aborted
    * and the search goes on keyword-only, so an abandoned request stops paying.
@@ -672,11 +681,69 @@ export function hybridSearch(
   query: string,
   optsOrK: SearchOptions | number = {},
 ): Promise<SearchHit[]> {
+  // Taken before the slot wait, so the latency is what the caller waited.
+  const startedAt = Date.now();
   return withSearchSlot(async () => {
-    const hits = await hybridSearchUnbounded(storage, query, optsOrK);
-    const minTrust = typeof optsOrK === "number" ? undefined : optsOrK.minTrust;
-    return minTrust === undefined ? hits : enforceMinTrust(storage, hits, minTrust, optsOrK as SearchOptions);
+    const opts: SearchOptions = typeof optsOrK === "number" ? { k: optsOrK } : optsOrK;
+    // The zero-result broaden re-enters here; its outer call records the outcome.
+    // The zero-result broaden re-enters with the outer call's options; the outer
+    // call applies the exclusions and records the outcome.
+    if (opts._zeroRetried) return runBounded(storage, query, opts);
+    if (opts.noTelemetry) return runExcluding(storage, query, opts);
+    let meta: SearchMeta | undefined;
+    const onMeta = opts.onMeta;
+    const tracked: SearchOptions = { ...opts, onMeta: (m) => { meta = m; onMeta?.(m); } };
+    const family = classifyQueryFamily(opts);
+    try {
+      const hits = await runExcluding(storage, query, tracked);
+      const degraded = meta?.degraded ?? [];
+      recordSearchOutcome(storage.engine(), {
+        outcome: classifySearchOutcome({ hardError: false, resultsCount: hits.length, degraded, cacheErrored: meta?.cache === "error" }),
+        query_family: family,
+        latency_ms: Date.now() - startedAt,
+        degraded,
+      });
+      return hits;
+    } catch (error) {
+      // Caller cancellation and refusals (budget, bad input) are not search failures.
+      const refused = isOperationError(error) && (error.code === "budget_exhausted" || error.code === "invalid_params");
+      if (!opts.signal?.aborted && !refused && (query ?? "").trim()) {
+        recordSearchOutcome(storage.engine(), {
+          outcome: "failed",
+          query_family: family,
+          latency_ms: Date.now() - startedAt,
+          degraded: meta?.degraded ?? [],
+          hard_error_code: classifyOutcomeErrorCode(error),
+        });
+      }
+      throw error;
+    }
   });
+}
+
+/**
+ * With exclusions (`opts.exclude`), rank a wider pool with no token budget, drop
+ * every row whose title or text holds an excluded word or phrase, trim back to k
+ * and only then apply the budget, so excluded rows neither fill the k nor spend
+ * the budget. `query` is already the positive query. For a caller with no
+ * fences (the CLI); an MCP caller drops rows after its fences instead.
+ */
+async function runExcluding(storage: Storage, query: string, opts: SearchOptions): Promise<SearchHit[]> {
+  const exclude = opts.exclude;
+  if (!exclude?.hasExclusions) return runBounded(storage, query, opts);
+  const k = opts.k ?? 10;
+  const budget = resolveSearchKnobs(opts).tokenBudget;
+  const hits = await runBounded(storage, query, { ...opts, k: Math.min(k * 3, k + EXCLUSION_EXTRA_POOL), tokenBudget: Number.MAX_SAFE_INTEGER });
+  const kept = dropExcludedRows(hits, exclude).slice(0, k);
+  return budget === undefined ? kept : applyTokenBudget(kept, budget);
+}
+
+/** Extra rows an excluding search ranks beyond k (at most 3k). */
+const EXCLUSION_EXTRA_POOL = 60;
+
+async function runBounded(storage: Storage, query: string, opts: SearchOptions): Promise<SearchHit[]> {
+  const hits = await hybridSearchUnbounded(storage, query, opts);
+  return opts.minTrust === undefined ? hits : enforceMinTrust(storage, hits, opts.minTrust, opts);
 }
 
 /**

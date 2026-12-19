@@ -226,6 +226,41 @@ async function lexemeChunkCounts(
   return new Map(r.rows.map((row) => [row.lex, Number(row.n)]));
 }
 
+/** A per-term page count stops one past this; the caller reports it as "1000+". */
+export const TERM_PAGE_COUNT_CAP = 1000;
+
+/**
+ * How many readable pages (documents) hold each term, by the same 'simple'
+ * keyword index the keyword arm reads, counted up to TERM_PAGE_COUNT_CAP + 1.
+ * Scoped to `sourceIds` and the visibility filter only, NOT to folder rules or
+ * the diary and owner-only fences, so only an operator caller may see it.
+ */
+export async function termPageCounts(
+  engine: Engine,
+  terms: readonly string[],
+  sourceIds: readonly string[] | undefined,
+): Promise<Map<string, number>> {
+  if (terms.length === 0) return new Map();
+  const params: unknown[] = [terms, TERM_PAGE_COUNT_CAP + 1];
+  let sourceFilter = "";
+  if (sourceIds !== undefined) {
+    params.push(sourceIds);
+    sourceFilter = ` AND d.source_id = ANY($3::text[])`;
+  }
+  const r = await engine.query<{ term: string; n: number | string }>(
+    `SELECT u.term,
+            (SELECT count(*)::int FROM (
+               SELECT DISTINCT c.document_id FROM chunks c
+                 JOIN documents d ON d.id = c.document_id
+                WHERE c.search_vector @@ plainto_tsquery('simple', u.term)
+                  AND ${visibilityClause("d")}${sourceFilter}${buildHardExcludeClauseSql("d.source_path")}
+                LIMIT $2::int) x) AS n
+       FROM unnest($1::text[]) AS u(term)`,
+    params,
+  );
+  return new Map(r.rows.map((row) => [row.term, Number(row.n)]));
+}
+
 /**
  * The keyword arm's SQL, parameterised on the tsquery expression. The query
  * text params are `$1..$n` (`queryParams`); every other param is appended after

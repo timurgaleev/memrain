@@ -17,6 +17,7 @@
  *   delete <id>                                  refuses if documents
  *                                                still reference it
  *   owner-only <id> [on|off]                     show or set the owner-only flag
+ *   extract-atoms <id> [on|off]                  show or set whether atom extraction reads it
  *   federate <id> / unfederate <id>              whether unscoped reads reach it
  *   provenance [--apply]                         record origins of older derived rows
  *
@@ -27,6 +28,7 @@
  */
 import { Storage } from "../core/storage.ts";
 import { provenanceBackfill, provenanceBackfilled, setSourceOwnerOnly } from "../core/owner-only.ts";
+import { readSourceExtractAtoms, setSourceExtractAtoms } from "../core/synthesis/source-atom-policy.ts";
 import { withStorage } from "./with-storage.ts";
 import { cliActor } from "./auth.ts";
 import { placeSource, readAccessState, CollectionError, type AccessDiff } from "../core/collections.ts";
@@ -261,6 +263,25 @@ export async function runSourceOwnerOnly(id: string | undefined, value: string |
       ok: true, ...set,
       ...(pending ? { note: "Rows derived from this source before this release are not closed yet: run memrain sources provenance, then --apply." } : {}),
     }, null, 2));
+    return 0;
+  });
+}
+
+/**
+ * `memrain sources extract-atoms <id> [on|off]`: whether the extract_atoms
+ * phase may read the source's documents (core/synthesis/source-atom-policy.ts).
+ * Without a value it shows the flag and how many live documents it covers.
+ */
+export async function runSourceExtractAtoms(id: string | undefined, value: string | undefined): Promise<number> {
+  if (!id || (value !== undefined && value !== "on" && value !== "off")) {
+    console.error("Usage: memrain sources extract-atoms <id> [on|off]");
+    return 1;
+  }
+  const storage = new Storage(loadConfig());
+  return withStorage(storage, async () => {
+    const engine = storage.engine();
+    const r = value === undefined ? await readSourceExtractAtoms(engine, id) : await setSourceExtractAtoms(engine, id, value === "on");
+    console.log(JSON.stringify({ ok: true, ...r }, null, 2));
     return 0;
   });
 }
