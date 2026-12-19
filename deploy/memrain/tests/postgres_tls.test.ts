@@ -24,7 +24,7 @@ describe("postgres TLS mode", () => {
   it("keeps require by default and for an sslmode in the URL", () => {
     expect(pgSslOption(URL_, {})).toBe("require");
     expect(pgSslOption("postgres://u:p@h/db?sslmode=verify-full", {})).toBe("require");
-    expect(pgSslOption("postgres://u:p@h/db?sslmode=disable", { MEMRAIN_PG_SSLMODE: "verify-full" })).toBe(false);
+    expect(pgSslOption("postgres://u:p@h/db?sslmode=disable", {})).toBe(false);
     expect(pgTlsMode(URL_, { MEMRAIN_PG_SSLMODE: "require" })).toBe("require");
   });
   it("verify-full checks the chain against the bundle, or the system store", () => {
@@ -35,6 +35,8 @@ describe("postgres TLS mode", () => {
     expect(pgSslOption(URL_, { MEMRAIN_PG_SSLMODE: "VERIFY-FULL" })).toEqual({ rejectUnauthorized: true });
   });
   it("stops on a mode it does not know or a bundle it cannot use", () => {
+    expect(() => pgTlsMode("postgres://u:p@h/db?sslmode=disable", { MEMRAIN_PG_SSLMODE: "verify-full" }))
+      .toThrow("sslmode=disable");
     expect(() => pgTlsMode(URL_, { MEMRAIN_PG_SSLMODE: "verify-ca" })).toThrow("must be unset, 'require' or 'verify-full'");
     expect(() => pgSslOption(URL_, { MEMRAIN_PG_SSLMODE: "verify-full", MEMRAIN_PG_SSL_ROOT_CERT: join(dir, "missing.pem") })).toThrow("could not be read");
     const junk = join(dir, "junk.pem");

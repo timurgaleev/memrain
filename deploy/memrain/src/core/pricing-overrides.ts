@@ -40,8 +40,9 @@ const MAX_RATE_PER_1M = 1_000;
 const MATCH_RE = /^[a-z0-9][a-z0-9._:-]{1,99}$/;
 
 function rate(v: unknown, what: string): number {
-  if (typeof v !== "number" || !Number.isFinite(v) || v < 0 || v > MAX_RATE_PER_1M) {
-    throw new Error(`${what} must be a number from 0 to ${MAX_RATE_PER_1M} (USD per 1M tokens)`);
+  // Above 0: a zero rate would let a paid model spend under every cap without counting.
+  if (typeof v !== "number" || !Number.isFinite(v) || v <= 0 || v > MAX_RATE_PER_1M) {
+    throw new Error(`${what} must be a number above 0 and at most ${MAX_RATE_PER_1M} (USD per 1M tokens)`);
   }
   return v;
 }

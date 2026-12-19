@@ -53,11 +53,15 @@ export type PgTlsMode = "disable" | "require" | "verify-full";
  * (the system store when unset) and the host name; otherwise `require`
  * encrypts without checking, as always (an `sslmode` other than `disable` in
  * the URL never changed that, and still does not). `sslmode=disable` in the
- * URL keeps the connection plain.
+ * URL keeps the connection plain, and stops the process when verify-full is
+ * set, so an asked-for check never falls back to plaintext.
  */
 export function pgTlsMode(url: string, env: NodeJS.ProcessEnv = process.env): PgTlsMode {
-  if (url.includes("sslmode=disable")) return "disable";
   const raw = env.MEMRAIN_PG_SSLMODE?.trim().toLowerCase();
+  if (url.includes("sslmode=disable")) {
+    if (raw === "verify-full") throw new Error("memrain: MEMRAIN_PG_SSLMODE=verify-full but the database URL says sslmode=disable; remove one of them");
+    return "disable";
+  }
   if (raw === "verify-full") return "verify-full";
   if (raw === undefined || raw === "" || raw === "require") return "require";
   throw new Error(`memrain: MEMRAIN_PG_SSLMODE must be unset, 'require' or 'verify-full', got '${env.MEMRAIN_PG_SSLMODE}'`);

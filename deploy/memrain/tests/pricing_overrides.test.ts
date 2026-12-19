@@ -43,7 +43,7 @@ describe("MEMRAIN_PRICING_OVERRIDES", () => {
   });
   it("is refused when stored wrong, and ignored on the host when set wrong", () => {
     expect(validateConfigValue("MEMRAIN_PRICING_OVERRIDES", "{\"sonnet-5\":{\"input\":2.2,\"output\":11}}").ok).toBe(true);
-    for (const bad of ["nope", "[]", "{\"Sonnet\":{\"input\":1,\"output\":1}}", "{\"x1\":{\"input\":-1,\"output\":1}}",
+    for (const bad of ["nope", "[]", "{\"Sonnet\":{\"input\":1,\"output\":1}}", "{\"x1\":{\"input\":-1,\"output\":1}}", "{\"x1\":{\"input\":0,\"output\":0}}", "{\"x1\":{\"input\":1,\"output\":1,\"long\":{\"threshold\":5,\"input\":0,\"output\":1}}}",
       "{\"x1\":{\"input\":1}}", "{\"x1\":{\"input\":1,\"output\":1,\"extra\":2}}", "{\"x1\":{\"input\":1,\"output\":5000}}",
       "{\"x1\":{\"input\":1,\"output\":1,\"long\":{\"threshold\":0,\"input\":1,\"output\":1}}}"]) {
       expect(validateConfigValue("MEMRAIN_PRICING_OVERRIDES", bad).ok).toBe(false);

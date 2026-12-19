@@ -400,6 +400,7 @@ export class BatchLane {
         if (job.status === "submitting") {
           if (ageMs(job.created_at) > UNCONFIRMED_RELEASE_MS) {
             await this.failJob(job.id, job.reservation_id, "never confirmed by Bedrock; released", "released");
+            await this.transport.deleteObject(job.bucket, job.input_key).catch((err) => report.errors.push(`batch job ${job.id}: ${errText(err)}`));
             report.released += 1;
           } else {
             await this.create(job.id, job.client_token, job.input_key, job.output_prefix, job.reservation_id);

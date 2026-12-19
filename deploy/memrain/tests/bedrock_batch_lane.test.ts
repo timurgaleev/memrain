@@ -239,6 +239,17 @@ describe("batch lane", () => {
     expect(row.status).toBe("submitted");
   });
 
+  it("deletes the input of a send Bedrock never confirmed when it releases it", async () => {
+    await openStorage();
+    const { lane, aws } = await sent();
+    await storage.engine().query(`UPDATE llm_batch_jobs SET status = 'submitting', created_at = now() - interval '26 hours'`);
+    const inputs = () => [...aws.objects.keys()].filter((k) => k.endsWith("/input.jsonl"));
+    expect(inputs()).toHaveLength(1);
+    const pick = await lane.pickup();
+    expect(pick.released).toBe(1);
+    expect(inputs()).toHaveLength(0);
+  });
+
   it("collects a sent batch from the backfill even after the lane was turned off", async () => {
     await openStorage();
     const { aws } = await sent();
