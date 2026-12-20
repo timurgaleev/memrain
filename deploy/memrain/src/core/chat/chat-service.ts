@@ -66,6 +66,8 @@ export { ChatError } from "./failures.ts";
 export type { ChatOwner } from "./store.ts";
 
 export const CHAT_MESSAGE_MAX_CHARS = 4000;
+/** The replied-to message a turn may carry as context (ChatTurnInput.context). */
+const CHAT_CONTEXT_MAX_CHARS = 4096;
 /** How long the durable hold may outlive a crashed turn. */
 const CHAT_HOLD_TTL_MS = 10 * 60 * 1000;
 const DEFAULT_TURN_TIMEOUT_MS = 120_000;
@@ -101,6 +103,12 @@ export interface ChatTurnInput {
   threadId?: string;
   message: string;
   model?: string;
+  /**
+   * A message of the assistant's the question refers to (a Telegram reply to
+   * the bot's digest or answer): given to the condense step as the turn before
+   * the question, never stored, never shown.
+   */
+  context?: string;
 }
 
 export interface ChatAnswer {
@@ -323,6 +331,8 @@ async function turn(
     threadId = await db(() => createChatThread(engine, owner, threadTitle(input.message)));
   }
   await db(() => appendChatMessage(engine, threadId!, { role: "user", content: input.message }));
+  // The message replied to is the turn right before the question, for condensing only.
+  if (input.context !== undefined && input.context.trim() !== "") history.push({ role: "assistant", content: input.context.trim().slice(0, CHAT_CONTEXT_MAX_CHARS) });
 
   const trace: ChatTraceEvent[] = [];
   const emitTrace = (e: ChatTraceEvent): void => {

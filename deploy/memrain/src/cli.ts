@@ -448,6 +448,7 @@ function printUsage(): void {
   console.log("  waiting [--source ID] [--type T] [--limit N] [--stale] [--json]");
   console.log("                               who waits on a reply, whom you wait on, promises, RSVPs (refuses if syncs are >24h old)");
   console.log("  waiting sweep [--source ID] | done|drop <id> [--dry-run] | mute|unmute sender|thread <id> [--dry-run]");
+  console.log("  waiting judge --dry-run [--source ID] [--limit N] [--include-closed N]   preview the reply judge (paid model calls, writes nothing)");
   console.log("  quarantine list [--include-flagged] [--json]");
   console.log("  quarantine clear <slug|path> [--force]");
   console.log("  quarantine scan [--limit N] [--apply]");
@@ -2257,6 +2258,12 @@ async function dispatch(parsed: ParsedArgs, argv: readonly string[]): Promise<nu
         const n = Number(limitStr);
         if (!Number.isInteger(n) || n < 1 || n > 500) throw new Error(`memrain waiting: invalid --limit ${limitStr} (1-500)`);
         opts.limit = n;
+      }
+      const closedStr = values.get("--include-closed");
+      if (closedStr !== undefined) {
+        const n = Number(closedStr);
+        if (!Number.isInteger(n) || n < 0 || n > 500) throw new Error(`memrain waiting: invalid --include-closed ${closedStr} (0-500)`);
+        opts.includeClosed = n;
       }
       if (flags.has("--stale")) opts.stale = true;
       if (flags.has("--dry-run")) opts.dryRun = true;

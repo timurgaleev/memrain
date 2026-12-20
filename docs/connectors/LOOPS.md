@@ -107,6 +107,39 @@ docker exec deploy-memrain-1 bun run src/cli.ts config set MEMRAIN_LOOPS_EXTRACT
 docker exec deploy-memrain-1 bun run src/cli.ts daemons enable loops_extract
 ```
 
+### Close what needs no answer (optional)
+
+With `MEMRAIN_LOOPS_REPLY_JUDGE=1` and the `loops_reply_judge` daemon enabled,
+a cheap model (Haiku) looks at each open reply owed, RSVP owed, promise and
+pending decision once per state, and closes the ones that do not wait on you
+(dropped, `closed_by` `not_reply_needed`). Besides the thread it reads up to six
+short pieces of what your brain holds about the person: messages you wrote to
+them later in another thread, account or chat; earlier loops with them and how
+you ended those; their person or company page and a few facts; and later notes,
+meetings or calls that name them. So a partner's forwarded FYI, a recruiter's
+cold mail, a pitch you never engaged with, a mail you answered from your other
+account and an all-staff invitation leave the list, while a concrete question
+to you that is still open stays. The context is read as you, under your
+folder rules, and pages that opt out of model reads are never sent. Each
+verdict keeps a short reason and the page it rests on, shown by `waiting` and
+`loops_list`.
+
+```sh
+docker exec deploy-memrain-1 bun run src/cli.ts config set MEMRAIN_LOOPS_REPLY_JUDGE 1
+docker exec deploy-memrain-1 bun run src/cli.ts waiting judge --dry-run --include-closed 20
+docker exec deploy-memrain-1 bun run src/cli.ts daemons enable loops_reply_judge
+```
+
+`waiting judge --dry-run` asks the same questions and writes nothing: per loop
+it prints the verdict, the reason, the evidence page and the context pages it
+was shown, then the spend (each question is a paid model call).
+`--include-closed N` also asks about the N loops closed last as not needed,
+`--source` and `--limit` narrow it. While the judge runs, the morning digest
+lists only what it found needed, with the reason, and counts the loops it has
+not checked yet on one line. `waiting reopen <id>` (or `loops_update` with
+`reopen`) puts back a loop it closed. Disabling the daemon or the switch makes
+the digest list every open loop again.
+
 ## Read the list
 
 ```sh

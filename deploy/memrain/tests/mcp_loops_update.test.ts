@@ -148,7 +148,7 @@ describe("MCP loops_update", () => {
     expect(done.body).toMatchObject({ ok: true, loop: { status: "open", closed_by: null, reply_check: "needed" } });
     const row = (await e.query<Record<string, unknown>>(
       `SELECT reply_check_key, to_char(last_activity_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS act FROM open_loops WHERE id = $1`, [ids["a1"]!])).rows[0]!;
-    expect(row["reply_check_key"]).toBe(`v1:${row["act"]}`);
+    expect(row["reply_check_key"]).toBe(`v2:${row["act"]}`);
 
     for (const [id, who] of [[ids["a1"], writer("mail-a")], [ids["a2"], writer("mail-a")], [ids["b1"], writer("mail-a", ["mail-a", "mail-b"])]] as const) {
       const r = await call({ id, action: "reopen" }, who);

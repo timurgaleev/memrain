@@ -137,7 +137,7 @@ export const VALUE_FLAGS: ReadonlySet<string> = new Set([
   "--config-b", "--corpus", "--rds-instance", "--efs-id", "--copy-report",
   "--date-context", "--days", "--dedup-type-ratio", "--depth", "--description", "--epsilon",
   "--dir", "--down", "--email", "--exclude", "--include", "--path", "--enrollment", "--example-limit", "--expect", "--expect-source", "--expect-version",
-  "--expected-doc", "--expected-revision", "--expected-top1", "--expected-version", "--family",
+  "--expected-doc", "--include-closed", "--expected-revision", "--expected-top1", "--expected-version", "--family",
   "--federated-read", "--file", "--format", "--group", "--id-field",
   "--filter", "--from", "--grant", "--grant-types", "--host", "--id", "--indexed-policy",
   "--input", "--issuer", "--judge-model", "--merchant", "--note", "--skill-version", "--k", "--keep-days", "--kind", "--kinds", "--label", "--limit", "--max-drop",
@@ -399,7 +399,7 @@ export const COMMAND_FLAGS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ],
   ["connectors", new Set(["--apply", "--cap", "--days", "--disable", "--dry-run", "--enable", "--expect", "--export", "--forget", "--full", "--json", "--new-file", "--old-file", "--plan-hash", "--preview", "--source", "--token-file", "--yes"])],
   ["daemons", new Set(["--json", "--reason", "--source"])],
-  ["waiting", new Set(["--dry-run", "--json", "--limit", "--source", "--stale", "--type"])],
+  ["waiting", new Set(["--dry-run", "--include-closed", "--json", "--limit", "--source", "--stale", "--type"])],
   ["version", new Set(["--json"])],
   ["help", new Set<string>()],
 ]);

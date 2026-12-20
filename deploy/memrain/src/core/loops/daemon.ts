@@ -9,6 +9,7 @@
  */
 import type { Engine } from "../engine/interface.ts";
 import type { DaemonSpec, DaemonTarget } from "../daemons/registry.ts";
+import { envSwitches, readControlsFor, resolveControl } from "../daemons/controls.ts";
 import { loopsExtractSources } from "./extract.ts";
 
 export const LOOPS_SWEEP_JOB_KIND = "loops_sweep";
@@ -35,8 +36,23 @@ export const LOOPS_SWEEP_DAEMON: DaemonSpec = {
 
 export const LOOPS_REPLY_JUDGE_JOB_KIND = "loops_reply_judge";
 
-/** Bump when the judge's prompt changes meaning: every open loop is then judged again. */
-export const REPLY_JUDGE_VERSION = "v1";
+/**
+ * Bump when the judge's prompt changes meaning: every open loop is then judged again.
+ * v2: the judge reads the brain's context about the counterparty and judges chat,
+ * RSVP, promise and decision loops too.
+ */
+export const REPLY_JUDGE_VERSION = "v2";
+
+/** Loop types the judge decides on: the ones the morning digest lists. */
+export const JUDGED_LOOP_TYPES = ["unanswered_inbound", "rsvp_owed", "commitment_owed_by_me", "decision_pending"] as const;
+
+/**
+ * SQL: open loop `l` (alias with its dot) is one the judge decides on: a type
+ * the digest lists, found by the sweep or the extraction (a loop the owner
+ * made by hand is the owner's own verdict), on a page.
+ */
+export const judgedLoopSql = (l: string): string =>
+  `${l}status = 'open' AND ${l}loop_type IN (${JUDGED_LOOP_TYPES.map(t => `'${t}'`).join(", ")}) AND ${l}detector IN ('deterministic', 'llm_extract') AND ${l}page_slug IS NOT NULL`;
 
 /**
  * SQL for a loop row's verdict key: the judge version and the row's last
@@ -52,6 +68,24 @@ export function replyJudgeEnabled(env: NodeJS.ProcessEnv = process.env): boolean
   return v === "1" || v === "true";
 }
 
+/**
+ * The judge is on and will run: the switch, MEMRAIN_DAEMONS=1, the daemon not
+ * disabled in the environment, enabled and not paused. While it is not, the
+ * digest lists every open loop as before, so turning the judge off (or pausing
+ * it) never leaves loops hidden as "not checked yet".
+ */
+export async function replyJudgeActive(engine: Engine, env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+  if (!replyJudgeEnabled(env)) return false;
+  const sw = envSwitches(env);
+  if (!sw.on || sw.disabled.has(LOOPS_REPLY_JUDGE_JOB_KIND)) return false;
+  try {
+    const c = resolveControl(await readControlsFor(engine, LOOPS_REPLY_JUDGE_JOB_KIND), LOOPS_REPLY_JUDGE_JOB_KIND, "*");
+    return c.enabled === true && c.pausedBy === null;
+  } catch {
+    return false;
+  }
+}
+
 /** The sources with an open reply-owed loop the judge has no verdict on for its current state. Empty while the switch is off. */
 export async function loopsReplyJudgeTargets(engine: Engine, env: NodeJS.ProcessEnv = process.env): Promise<DaemonTarget[]> {
   if (!replyJudgeEnabled(env)) return [];
@@ -59,7 +93,7 @@ export async function loopsReplyJudgeTargets(engine: Engine, env: NodeJS.Process
   const r = await engine.query<{ source_id: string }>(
     `SELECT DISTINCT l.source_id FROM open_loops l
        JOIN pages p ON p.slug = l.page_slug AND p.source_id = l.source_id AND p.deleted_at IS NULL
-      WHERE l.status = 'open' AND l.loop_type = 'unanswered_inbound' AND l.detector = 'deterministic' AND l.kind = 'mail'
+      WHERE ${judgedLoopSql("l.")}
         AND l.reply_check_key IS DISTINCT FROM ${replyCheckKeySql("l.")}
       ORDER BY l.source_id`,
   );

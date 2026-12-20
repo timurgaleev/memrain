@@ -156,9 +156,9 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
         items: [{ key: "MEMRAIN_DIGEST" }],
       },
       {
-        id: "reply-judge", name: "Close mail that needs no reply", purpose: "Receipts, notices and newsletters leave your replies-owed list.",
-        help: "A cheap model looks at each mail Memrain thinks you owe a reply to and closes the ones that need none. When unsure it leaves the mail open.",
-        needs: [{ kind: "mailbox" }, daemons, { kind: "task", daemon: "loops_reply_judge", label: "Close mail that needs no reply" }],
+        id: "reply-judge", name: "Close what needs no answer", purpose: "Notices, forwarded FYIs, cold pitches and mail you already answered leave your list and the morning digest.",
+        help: "A cheap model looks at each reply, invitation, promise and decision Memrain thinks waits on you, together with what your brain knows about the person: what you wrote to them later in other mail or chats, earlier items with them and how you ended those, their person page, and later notes and meetings that name them. It closes what does not need you and keeps a short reason. The digest then lists only what does, and counts what is not checked yet. Undo one with memrain waiting reopen; preview with memrain waiting judge --dry-run.",
+        needs: [{ kind: "mailbox" }, daemons, { kind: "task", daemon: "loops_reply_judge", label: "Close what needs no answer" }],
         items: [{ key: "MEMRAIN_LOOPS_REPLY_JUDGE", gated: true, cost: (c) => `Haiku, up to ${c("MEMRAIN_DAEMON_LOOPS_REPLY_JUDGE_MAX_USD_PER_DAY", "1")} a day` }],
       },
       {

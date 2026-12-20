@@ -32,13 +32,35 @@ saved as a note.
   nobody linked, and every group chat get no reply at all. Only text
   messages are read. Chats belong to the bot: saving a token for another
   bot, or deleting the token, clears them.
-- **Questions and notes.** A message ending in `?` (or sent as
-  `/ask <text>`) is a question. `/note <text>`, a forwarded message and any
-  other text is a note, saved as the page `telegram/<date>-<update id>` in
+- **Questions and notes.** `/ask <text>` is always a question and
+  `/note <text>` and a forwarded message always a note. Any other text is
+  read by a short utility-model call (Haiku, booked as `telegram-intent`) in
+  whatever language it is written: a question (with or without a `?`, and
+  questions about the bot itself), a note, or feedback on the morning digest
+  (below); small talk is answered as a question. If that call fails or the
+  budget refuses it, a message ending in `?` is a question and anything else
+  a note. A note is saved as the page `telegram/<date>-<update id>` in
   your own personal source, or `default` on a brain without one, through the
-  same
-  write gate, secret scan and quarantine as any write. `/start` and `/help`
-  say how to use the bot.
+  same write gate, secret scan and quarantine as any write. `/start` and
+  `/help` say how to use the bot. A question that replies to one of the
+  bot's messages (the digest, an earlier answer) gets that message as
+  context; the chat engine still has no tools.
+- **Acting on the digest.** The digest numbers promises and items waiting
+  on you, and each item has **Not needed** and **Done** buttons. A press
+  marks the item in the digest (✕ or ✓) and swaps its buttons for
+  **Undo**. A reply to the digest, or a plain message within a day of it,
+  such as "I don't need to answer these emails" or "2 and 3 are done",
+  closes the items it names (or all of them), and the bot lists what changed
+  with an **Undo** button. Every action is checked on the server: the chat
+  still linked and confirmed, the item listed in that digest in that chat,
+  the loop still open and in your own sources, under the folder rules. A
+  button carries one id and nothing else is taken from it. Not needed
+  closes the loop as dropped with `closed_by` `owner_not_needed`, Done as
+  done with `owner_done`; both show in `loops_list` and reopen with
+  **Undo**, `memrain waiting reopen <id>` or `loops_update` `reopen`. A bot
+  connected before buttons existed gets its webhook pointed here again,
+  once, before the first digest with items, so Telegram sends button
+  presses too; until that worked the digest has no buttons.
 - **Answers.** A message from a confirmed chat is queued as a durable
   `telegram_update` job and Telegram gets its `200` at once. The job asks the
   same chat engine as the admin's **Ask**. The per-answer cap

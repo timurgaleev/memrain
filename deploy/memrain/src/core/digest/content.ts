@@ -5,6 +5,13 @@
  * isolation, the folder rules, owner-only and member lineage), and written
  * as plain English text within one Telegram message.
  *
+ * With the reply judge active (loops/daemon.ts replyJudgeActive) the promise
+ * and waiting sections list only loops it found needed for their current
+ * state, each with its short reason; loops it has not checked yet are one
+ * count line, and loops it closed are gone. With the judge off or paused every
+ * open loop is listed as before. Today's calendar leaves out the events the
+ * owner declined and the ones the owner neither organizes nor attends.
+ *
  * "Today" is a local day of the digest's time zone (Europe/Berlin unless the
  * daemon's control row says otherwise), so it is 23 or 25 hours long on a DST
  * change. A promise is a reminder on the day it turns 3 and 7 days old.
@@ -19,7 +26,9 @@ import { andFolderPage, andFolderSlug } from "../folder-access.ts";
 import { andSourceScope, type SourceScope } from "../source-scope.ts";
 import { addDays, localDateTime, localDayStart } from "../daemons/cron.ts";
 import { digestLoops, notDiaryPageSql, type DigestLoopRow } from "../loops/store.ts";
-import { isLoopSignals } from "../loops/signals.ts";
+import { replyJudgeActive } from "../loops/daemon.ts";
+import { shownReason } from "../loops/reply-judge.ts";
+import { isLoopSignals, type CalendarLoopSignals } from "../loops/signals.ts";
 import { cutText, TELEGRAM_MESSAGE_MAX } from "../telegram/reply.ts";
 
 /** Items listed per section; the rest is counted. */
@@ -52,11 +61,17 @@ export interface DigestEvent {
 }
 
 export interface DigestLoop {
+  /** The open loop's id; the digest's buttons and replies act on it. Absent in a digest built by hand. */
+  id?: number;
+  /** The loop's source, so the sender knows which items its reader may act on. */
+  sourceId?: string;
   summary: string;
   loopType: string;
   openedAt: string;
   dueAt: string | null;
   remind: boolean;
+  /** Why the reply judge kept it, as the owner reads it; null without a verdict. */
+  reason?: string | null;
 }
 
 export interface DigestData {
@@ -66,6 +81,8 @@ export interface DigestData {
   promisesTotal: number;
   waiting: DigestLoop[];
   waitingTotal: number;
+  /** Open promises and waiting items the reply judge has not checked yet: counted, never listed. */
+  unchecked?: number;
 }
 
 interface CalendarRow { page_slug: string; thread_ref: string; signals: unknown }
@@ -78,6 +95,16 @@ interface CalendarRow { page_slug: string; thread_ref: string; signals: unknown 
  */
 export function isAllDay(at: string): boolean {
   return at.endsWith("T00:00:00.000Z");
+}
+
+/**
+ * Whether the owner takes part in an event: not declined, and the organizer
+ * or an attendee. An event with no organizer (a personal entry some providers
+ * send without one) counts as the owner's own.
+ */
+export function ownerAttends(s: CalendarLoopSignals): boolean {
+  if (s.myResponse === "declined") return false;
+  return s.organizerMine || s.organizer === null || s.myResponse !== null;
 }
 
 /** Today's calendar events in `scope`, not cancelled, all-day first then by start, each event once. */
@@ -102,7 +129,7 @@ async function todaysEvents(
   const events: Array<DigestEvent & { slug: string; thread: string }> = [];
   for (const row of r.rows) {
     const s = typeof row.signals === "string" ? JSON.parse(row.signals) as unknown : row.signals;
-    if (!isLoopSignals(s) || s.kind !== "calendar" || s.status === "cancelled") continue;
+    if (!isLoopSignals(s) || s.kind !== "calendar" || s.status === "cancelled" || !ownerAttends(s)) continue;
     const at = [s.start, ...(s.occurrences ?? [])].filter(t => t >= from && t < to).sort()[0];
     if (at === undefined) continue;
     events.push({ at, allDay: isAllDay(at), title: s.title, organizer: s.organizerMine ? null : s.organizer, slug: row.page_slug, thread: row.thread_ref });
@@ -122,8 +149,11 @@ export function dayWindow(date: string, tz: string): [string, string] {
  * or member lineage is dropped from the lists and the counts, and a member
  * never gets a diary page's loop or event (as a member's chat never reads one).
  */
-export async function readDigest(engine: Engine, access: ChatOwnerAccess, date: string, tz: string): Promise<DigestData> {
-  if (!access.live) return { events: [], eventsTotal: 0, promises: [], promisesTotal: 0, waiting: [], waitingTotal: 0 };
+export async function readDigest(
+  engine: Engine, access: ChatOwnerAccess, date: string, tz: string, opts: { judged?: boolean } = {},
+): Promise<DigestData> {
+  if (!access.live) return { events: [], eventsTotal: 0, promises: [], promisesTotal: 0, waiting: [], waitingTotal: 0, unchecked: 0 };
+  const judged = opts.judged ?? await replyJudgeActive(engine);
   return runWithIsolation(access.isolation, access.folder, async () => {
     const scope = access.readSources;
     const [from, to] = dayWindow(date, tz);
@@ -142,19 +172,23 @@ export async function readDigest(engine: Engine, access: ChatOwnerAccess, date: 
     const remindWindows = REMIND_AFTER_DAYS.map(d => dayWindow(addDays(date, -d), tz));
     for (let page = 0; page < MAX_PAGES; page++) {
       const offset = page * PAGE_ROWS;
-      const rows = await digestLoops(engine, scope, { cap: PAGE_ROWS, offset, remindWindows, excludeDiary: access.remote });
+      const rows = await digestLoops(engine, scope, { cap: PAGE_ROWS, offset, remindWindows, excludeDiary: access.remote, judged });
       const closed = await closedPageSlugs(engine, rows.map(l => l.page_slug).filter((s): s is string => s !== null), access.remote);
       for (const l of rows) if (l.page_slug === null || !closed.has(l.page_slug)) loops.set(l.id, l);
       if (!rows.some(l => l.rank === offset + PAGE_ROWS)) break;
     }
     // Counted after the visibility test, so "and N more" never counts a row this reader may not see.
     const section = (name: DigestLoopRow["section"]) => {
-      const visible = [...loops.values()].filter(l => l.section === name).sort((a, b) => a.rank - b.rank);
+      const visible = [...loops.values()].filter(l => l.section === name && l.checked).sort((a, b) => a.rank - b.rank);
       return { kept: visible.filter((l, i) => i < DIGEST_TOP || l.remind), total: visible.length };
     };
     const promises = section("promise");
     const waiting = section("waiting");
-    const toLoop = (l: DigestLoopRow): DigestLoop => ({ summary: l.summary, loopType: l.loop_type, openedAt: l.opened_at, dueAt: l.due_at, remind: l.remind });
+    const unchecked = [...loops.values()].filter(l => !l.checked).length;
+    const toLoop = (l: DigestLoopRow): DigestLoop => ({
+      id: l.id, sourceId: l.source_id, summary: l.summary, loopType: l.loop_type, openedAt: l.opened_at, dueAt: l.due_at, remind: l.remind,
+      reason: judged && l.reply_check === "needed" ? shownReason(l.reply_check_reason) : null,
+    });
     return {
       events: shownEvents.map(({ slug: _slug, ...e }) => e),
       eventsTotal: shownEvents.length,
@@ -162,6 +196,7 @@ export async function readDigest(engine: Engine, access: ChatOwnerAccess, date: 
       promisesTotal: promises.total,
       waiting: waiting.kept.map(toLoop),
       waitingTotal: waiting.total,
+      unchecked,
     };
   });
 }
@@ -178,12 +213,56 @@ function ageDays(iso: string, date: string, tz: string): number {
 
 const days = (n: number) => (n <= 0 ? "today" : n === 1 ? "1 day" : `${n} days`);
 
+/** Characters of the judge's reason shown after an item. */
+const REASON_SHOWN = 80;
+
+/** The promises the message lists, in its order: reminders first, so a long list never pushes them out. */
+export function shownPromises(data: DigestData): DigestLoop[] {
+  const ordered = [...data.promises.filter(p => p.remind), ...data.promises.filter(p => !p.remind)];
+  return ordered.slice(0, Math.max(DIGEST_TOP, data.promises.filter(p => p.remind).length));
+}
+
+/** The waiting items the message lists, in its order. */
+export function shownWaiting(data: DigestData): DigestLoop[] {
+  return data.waiting.slice(0, DIGEST_TOP);
+}
+
+/** The ids of the loops the message lists, promises first, in message order (for per-item actions). */
+export function digestShownLoopIds(data: DigestData): number[] {
+  return [...shownPromises(data), ...shownWaiting(data)].map(l => l.id).filter((id): id is number => typeof id === "number");
+}
+
+const why = (l: DigestLoop) => (l.reason ? ` - ${oneLine(l.reason).slice(0, REASON_SHOWN)}` : "");
+
+/**
+ * The promises and waiting items a digest lists, in its order: promises
+ * (reminders first, at least the top 5), then what waits on you (top 5).
+ * Their place in this list, from 1, is the number the text gives them.
+ */
+export function shownLoops(data: DigestData): { promises: DigestLoop[]; waiting: DigestLoop[] } {
+  // Reminders first, so a long list never pushes them out of the message.
+  const ordered = [...data.promises.filter(p => p.remind), ...data.promises.filter(p => !p.remind)];
+  return {
+    promises: ordered.slice(0, Math.max(DIGEST_TOP, data.promises.filter(p => p.remind).length)),
+    waiting: data.waiting.slice(0, DIGEST_TOP),
+  };
+}
+
+/** The numbered items of a digest, item 1 first; the ids the delivery record keeps. */
+export function digestItemLoops(data: DigestData): DigestLoop[] {
+  const shown = shownLoops(data);
+  return [...shown.promises, ...shown.waiting];
+}
+
 /**
  * The digest's text, or null when the day has nothing in it (no message is
- * sent then). Plain text, no markup, at most one Telegram message.
+ * sent then). Plain text, no markup, at most one Telegram message. Promises
+ * and waiting items are numbered across both sections, so a reply can name
+ * them ("not 2 and 3").
  */
 export function formatDigest(data: DigestData, date: string, tz: string): string | null {
-  if (data.events.length === 0 && data.promises.length === 0 && data.waiting.length === 0) return null;
+  // Loops not checked yet still make a message: one count line, so a day whose loops all wait on the judge is not silent.
+  if (data.events.length === 0 && data.promises.length === 0 && data.waiting.length === 0 && (data.unchecked ?? 0) === 0) return null;
   const weekday = new Date(`${date}T12:00:00Z`).toLocaleDateString("en-GB", { timeZone: "UTC", weekday: "long", day: "numeric", month: "long" });
   const out: string[] = [`Good morning. Your day, ${weekday}.`];
   const more = (shown: number, total: number) => (total > shown ? [`and ${total - shown} more`] : []);
@@ -195,26 +274,27 @@ export function formatDigest(data: DigestData, date: string, tz: string): string
     for (const e of shown) out.push(`${e.allDay ? "all day" : localDateTime(new Date(e.at), tz).clock} ${oneLine(e.title)}${e.organizer ? ` (${oneLine(e.organizer)})` : ""}`);
     out.push(...more(shown.length, data.eventsTotal));
   }
-  if (data.promises.length > 0) {
-    // Reminders first, so a long list never pushes them out of the message.
-    const ordered = [...data.promises.filter(p => p.remind), ...data.promises.filter(p => !p.remind)];
-    const shown = ordered.slice(0, Math.max(DIGEST_TOP, data.promises.filter(p => p.remind).length));
+  const shown = shownLoops(data);
+  let n = 0;
+  if (shown.promises.length > 0) {
     out.push("", "Open promises");
-    for (const p of shown) {
+    for (const p of shown.promises) {
       const age = ageDays(p.openedAt, date, tz);
-      out.push(`- ${oneLine(p.summary)} (${days(age)}${p.remind ? ", reminder" : ""})`);
+      out.push(`${++n}. ${oneLine(p.summary)} (${days(age)}${p.remind ? ", reminder" : ""})${why(p)}`);
     }
-    out.push(...more(shown.length, data.promisesTotal));
+    out.push(...more(shown.promises.length, data.promisesTotal));
   }
-  if (data.waiting.length > 0) {
-    const shown = data.waiting.slice(0, DIGEST_TOP);
+  if (shown.waiting.length > 0) {
     out.push("", "Waiting on you");
-    for (const w of shown) {
+    for (const w of shown.waiting) {
       const urgent = w.loopType === "rsvp_owed" && w.dueAt !== null && w.dueAt < tomorrowEnds;
-      out.push(`- ${urgent ? "URGENT " : ""}${oneLine(w.summary)} (${days(ageDays(w.openedAt, date, tz))})`);
+      out.push(`${++n}. ${urgent ? "URGENT " : ""}${oneLine(w.summary)} (${days(ageDays(w.openedAt, date, tz))})${why(w)}`);
     }
-    out.push(...more(shown.length, data.waitingTotal));
+    out.push(...more(shown.waiting.length, data.waitingTotal));
   }
+  const unchecked = data.unchecked ?? 0;
+  const listed = data.promises.length + data.waiting.length > 0;
+  if (unchecked > 0) out.push("", `${unchecked} ${listed ? "more " : ""}open item${unchecked === 1 ? "" : "s"} not checked yet`);
   return cutText(out.join("\n"), TELEGRAM_MESSAGE_MAX);
 }
 

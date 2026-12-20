@@ -17,7 +17,9 @@ const MAX_RESPONSE_BYTES = 256 * 1024;
 /** The shape BotFather hands out: `<bot id>:<secret>`. */
 export const BOT_TOKEN_RE = /^\d{3,20}:[\w-]{30,100}$/;
 
-export const TELEGRAM_METHODS = ["getMe", "getWebhookInfo", "setWebhook", "deleteWebhook", "sendMessage", "sendChatAction"] as const;
+export const TELEGRAM_METHODS = [
+  "getMe", "getWebhookInfo", "setWebhook", "deleteWebhook", "sendMessage", "sendChatAction", "answerCallbackQuery", "editMessageText",
+] as const;
 export type TelegramMethod = (typeof TELEGRAM_METHODS)[number];
 
 export type TelegramErrorCode =

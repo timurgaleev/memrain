@@ -1389,7 +1389,7 @@ Call shape: `{slug, occurred_at, event}`
 
 Scope: write. Effect: writes, idempotent. Pack: core.
 
-Change a loop from loops_list in your write source. done/dropped closes it. reopen puts back a loop the reply judge closed (closed_by not_reply_needed) and keeps the judge off it until a newer message. mute_* stops new loops for that sender/thread and closes its open reply-owed loops (closed); unmute_* re-judges those from stored replies: reopened, answered, stayed_muted, unverifiable. dry_run previews. Unknown or closed id: not_found.
+Change a loop from loops_list in your write source. done/dropped closes it. reopen puts back a loop the reply judge closed (closed_by not_reply_needed) or the owner closed from Telegram (owner_not_needed, owner_done) and keeps the judge off it until a newer message. mute_* stops new loops for that sender/thread and closes its open reply-owed loops (closed); unmute_* re-judges those from stored replies: reopened, answered, stayed_muted, unverifiable. dry_run previews. Unknown or closed id: not_found.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

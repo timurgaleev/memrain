@@ -48,6 +48,23 @@ keep their names.
 
 ## [Unreleased]
 
+### Added
+
+- Telegram understands plain messages: a short Haiku call reads each one, in any language, as a question, a note, or feedback on the morning digest, so a question without a question mark is answered instead of saved. `/ask` and `/note` still do what they say, a forwarded message is still a note, and if the model fails or the budget refuses, a message ending in `?` is a question and anything else a note, as before. Spend is booked as `telegram-intent`. "Saved" and the new replies come in the message's language (English, Russian, German).
+- Act on the morning digest from Telegram. Promises and items waiting on you are numbered, and each item has **Not needed** and **Done** buttons; a press marks the item in the digest and swaps its buttons for **Undo**. A reply to the digest such as "I don't need to answer these emails" (or a plain message within a day of it) closes the items it names, or all of them, and the bot lists what changed with an **Undo** button. Each action is checked on the server: the chat still linked and confirmed, the item listed in that very digest in that chat, the loop open and in your own sources, under the folder rules. Not needed closes as dropped with `closed_by` `owner_not_needed` and the reply judge's verdict `not_needed` ("owner: not needed"); Done closes as done with `owner_done`. Both show in `loops_list` and reopen with Undo, `memrain waiting reopen` or `loops_update` `reopen`.
+- A question that replies to one of the bot's messages (the digest, an answer) gets that message as context for the chat engine. The chat engine still has no tools.
+- `memrain waiting judge --dry-run [--source ID] [--limit N] [--include-closed N]` previews the reply judge before it is switched on: per loop its verdict, short reason, the page it rests on and the context pages it was shown, then the spend. Nothing is written; each question is a paid model call.
+
+### Changed
+
+- The reply judge (`MEMRAIN_LOOPS_REPLY_JUDGE`) reads what the brain knows about the person before it decides: messages you wrote to them later in another thread, account or chat; earlier loops with them and how you ended those (a loop you closed as not needed counts against a new one from the same sender); their person or company page and a few facts; and later notes, meetings or calls that name them. At most six short pieces, read as you, and never from pages that opt out of model reads. A partner's forwarded FYI, unsolicited recruiter or sales mail you never engaged with, and mail you already answered elsewhere now close; only a concrete question or request to you that is still open stays. The old "when unsure, keep it" lean is gone; a failed call still keeps the loop open. Each verdict stores the page it rests on with its reason.
+- The reply judge also decides on chat replies owed (Teams), RSVPs owed (an all-staff or FYI invitation, one you organize or already answered, or one in the past needs no answer), and your promises and pending decisions, each with its own question. Every open loop is judged once again after the upgrade. `waiting reopen` puts back any loop it closed.
+- The morning digest, while the reply judge is on and its daemon enabled, lists only the promises and replies it found needed, each with its short reason, and counts the ones it has not checked yet on one line ("3 more open items not checked yet"); a day with only such items still gets that one line. Switching the judge or its daemon off, or pausing it, lists every open loop again. The digest's content result carries the ids of the loops it lists.
+- The digest's "Today" leaves out events you declined and events you neither organize nor attend.
+- The admin's reply judge card is now "Close what needs no answer" and says what context it reads.
+- The Telegram webhook now also takes button presses (`callback_query`). A bot connected before asks Telegram for messages only; the first digest with items points the webhook here again with fresh credentials and both update types, once, and only when the webhook is this brain's. Until then the digest goes out without buttons. Reconnect on the Telegram card does the same.
+- Migration 248 records a sent digest's Telegram message id and numbered items, and the loops a reply closed for its Undo. Its down hands loops closed from Telegram to codes the release before can reopen (`owner_not_needed` becomes `not_reply_needed`, `owner_done` becomes `owner`).
+
 ## [0.39.0] — 2026-12-20
 
 ### Added

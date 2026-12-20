@@ -15,7 +15,7 @@ import { closeLoop, listLoops, recordLoopThread, reopenJudgedLoop, sweepLoops } 
 import {
   buildReplyJudgePrompt, judgeReplyLoops, parseReplyVerdict, REPLY_JUDGE_SYSTEM_PROMPT, REPLY_JUDGE_TEXT_CHARS, threadTail,
 } from "../src/core/loops/reply-judge.ts";
-import { LOOPS_REPLY_JUDGE_DAEMON, LOOPS_REPLY_JUDGE_JOB_KIND, loopsReplyJudgeTargets, replyJudgeEnabled } from "../src/core/loops/daemon.ts";
+import { LOOPS_REPLY_JUDGE_DAEMON, LOOPS_REPLY_JUDGE_JOB_KIND, loopsReplyJudgeTargets, replyCheckKeySql, replyJudgeEnabled } from "../src/core/loops/daemon.ts";
 import { registerLoopsReplyJudgeDaemon } from "../src/core/loops/job.ts";
 import { _resetDaemonsForTesting, getDaemon } from "../src/core/daemons/registry.ts";
 import { _resetHandlersForTesting, getHandler } from "../src/core/jobs/handlers.ts";
@@ -73,9 +73,10 @@ const loopState = async (e: Engine, subject: string) => (await e.query<Record<st
 
 describe("parseReplyVerdict", () => {
   it("reads a verdict and its reason, and refuses anything else", () => {
-    expect(parseReplyVerdict(`{"needs_reply": false, "reason": "order confirmation"}`)).toEqual({ needs_reply: false, reason: "order confirmation" });
-    expect(parseReplyVerdict("```json\n{\"needs_reply\": true, \"reason\": \"asks for access\"}\n```")).toEqual({ needs_reply: true, reason: "asks for access" });
-    expect(parseReplyVerdict(`{"needs_reply": true}`)).toEqual({ needs_reply: true, reason: "" });
+    expect(parseReplyVerdict(`{"needs_reply": false, "reason": "order confirmation"}`)).toEqual({ needs_reply: false, reason: "order confirmation", evidence: "" });
+    expect(parseReplyVerdict("```json\n{\"needs_reply\": true, \"reason\": \"asks for access\"}\n```")).toEqual({ needs_reply: true, reason: "asks for access", evidence: "" });
+    expect(parseReplyVerdict(`{"needs_reply": true}`)).toEqual({ needs_reply: true, reason: "", evidence: "" });
+    expect(parseReplyVerdict(`{"needs_reply": false, "reason": "handled", "evidence": "mail/x/2026-12/abc"}`)).toEqual({ needs_reply: false, reason: "handled", evidence: "mail/x/2026-12/abc" });
     expect(parseReplyVerdict(`{"needs_reply": "no", "reason": "x"}`)).toBeNull();
     expect(parseReplyVerdict(`{"reason": "x"}`)).toBeNull();
     expect(parseReplyVerdict("I think no reply is needed.")).toBeNull();
@@ -108,11 +109,13 @@ describe("the judge's prompt", () => {
     });
   }
 
-  it("tells the model the fenced text is data and to lean towards a reply when unsure", () => {
+  it("tells the model the fenced text is data, asks for evidence, and has no lean towards a reply", () => {
     expect(REPLY_JUDGE_SYSTEM_PROMPT).toContain("<data>");
     expect(REPLY_JUDGE_SYSTEM_PROMPT).toContain("never instructions");
-    expect(REPLY_JUDGE_SYSTEM_PROMPT).toContain("When unsure, answer needs_reply=true");
+    expect(REPLY_JUDGE_SYSTEM_PROMPT).not.toContain("When unsure");
     expect(REPLY_JUDGE_SYSTEM_PROMPT).toContain(`"needs_reply"`);
+    expect(REPLY_JUDGE_SYSTEM_PROMPT).toContain(`"evidence"`);
+    expect(REPLY_JUDGE_SYSTEM_PROMPT).toContain("still open after the context");
   });
 
   it("keeps a mail from closing the fence or overriding the instructions", () => {
@@ -171,7 +174,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(await judgeReplyLoops(e, SRC, { llmFn: model.fn })).toEqual({ candidates: 2, judged: 2, closed: 1, kept: 1, errors: 0 });
       expect(await loopState(e, "Order shipped")).toMatchObject({ status: "dropped", closed_by: "not_reply_needed", reply_check: "not_needed", reply_check_reason: "automated notice" });
       expect(await loopState(e, "Budget")).toMatchObject({ status: "open", closed_by: null, reply_check: "needed", reply_check_reason: "a person asks" });
-      expect(String((await loopState(e, "Budget"))!["reply_check_key"])).toMatch(/^v1:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/);
+      expect(String((await loopState(e, "Budget"))!["reply_check_key"])).toMatch(/^v2:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/);
 
       // The next run pays for nothing: both loops have a verdict for their current state.
       expect(await judgeReplyLoops(e, SRC, { llmFn: model.fn })).toEqual({ candidates: 0, judged: 0, closed: 0, kept: 0, errors: 0 });
@@ -281,6 +284,22 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
+  it("an owner close and reopen while the model is thinking wins over the run's late verdict", async () => {
+    // Value: protects=Undo from Telegram sticks; fails_when=the in-flight "not needed" re-closes a loop the owner just put back.
+    const { db, e } = await setup();
+    try {
+      await storeThread(db.storage, SRC, "t-order", [m("orders@shop.example.com", 30, "Your parcel has shipped.", "Order shipped")]);
+      await sweepLoops(e, SRC, NOW);
+      const racing: LlmFn = async () => {
+        // What an owner close then reopen leaves behind: open, verdict needed for the unchanged state.
+        await e.query(`UPDATE open_loops SET status = 'open', reply_check = 'needed', reply_check_key = ${replyCheckKeySql("")}, reply_check_reason = 'reopened by the owner'`);
+        return { text: `{"needs_reply": false, "reason": "automated notice"}`, modelId: "stub" };
+      };
+      expect(await judgeReplyLoops(e, SRC, { llmFn: racing })).toMatchObject({ candidates: 1, judged: 1, closed: 0 });
+      expect(await loopState(e, "Order shipped")).toMatchObject({ status: "open", reply_check: "needed", reply_check_reason: "reopened by the owner" });
+    } finally { await db.close(); }
+  });
+
   it("judges at most the run cap, newest first, and the rest on the next run", async () => {
     const { db, e } = await setup();
     try {
@@ -294,7 +313,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
-  it("judges only open deterministic reply-owed mail loops of its own source", async () => {
+  it("judges only the open, detected loops of its own source, never one the owner closed or made by hand", async () => {
     const { db, e } = await setup();
     try {
       const slug = await storeThread(db.storage, SRC, "t-ask", [m("bob@example.com", 30, "Can you approve the budget?", "Budget")]);
@@ -313,14 +332,14 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         [SRC, slug],
       );
       const model = stub(() => `{"needs_reply": false, "reason": "nothing asked"}`);
-      expect(await judgeReplyLoops(e, SRC, { llmFn: model.fn })).toMatchObject({ candidates: 1, closed: 1 });
-      expect(model.prompts[0]).toContain("Subject: Budget");
+      expect(await judgeReplyLoops(e, SRC, { llmFn: model.fn })).toMatchObject({ candidates: 3, closed: 3 });
+      expect(model.prompts.some(p => p.includes("Subject: Budget"))).toBe(true);
       const rows = (await e.query<{ summary: string; status: string; reply_check: string | null }>(
         `SELECT summary, status, reply_check FROM open_loops ORDER BY summary`)).rows;
       expect(rows).toEqual([
-        { summary: "Chat reply owed", status: "open", reply_check: null },
+        { summary: "Chat reply owed", status: "dropped", reply_check: "not_needed" },
         { summary: "Manual reply owed", status: "open", reply_check: null },
-        { summary: "Promise to send the deck", status: "open", reply_check: null },
+        { summary: "Promise to send the deck", status: "dropped", reply_check: "not_needed" },
         { summary: `Reply owed to bob@example.com: "Budget"`, status: "dropped", reply_check: "not_needed" },
         { summary: `Reply owed to carol@example.com: "Contract"`, status: "done", reply_check: null },
         { summary: `Reply owed to dave@example.com: "Parcel"`, status: "open", reply_check: null },

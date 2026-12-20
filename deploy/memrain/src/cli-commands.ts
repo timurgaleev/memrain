@@ -150,7 +150,7 @@ export const CLI_COMMANDS: Readonly<Record<string, CliCommandSpec>> = {
   "ledger": subs("confirm"),
   "value": bare,
   "skills": subs("list", "show", "enable", "rollback", "retire"),
-  "waiting": subs("sweep", "done", "drop", "reopen", "mute", "unmute"),
+  "waiting": subs("sweep", "done", "drop", "reopen", "mute", "unmute", "judge"),
   "secrets": subs("audit", "originals", "reveal", "restore", "backup", "restore-backup"),
   "version": bare,
   "help": bare,

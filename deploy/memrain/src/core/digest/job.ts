@@ -4,6 +4,13 @@
  * digest goes to chats with no member; a member's to chats that member
  * linked.
  *
+ * Under the digest go Not needed and Done buttons for each numbered item its
+ * reader may change (core/telegram/actions.ts), once Telegram delivers button
+ * presses to this brain (webhook-health.ts ensureCallbackUpdates; until then
+ * the digest goes out without them). A sent digest's message id and numbered
+ * loop ids are recorded with it (migration 248), so a press or a reply acts on
+ * exactly what that message listed.
+ *
  * Delivery is recorded per chat and day in digest_deliveries (migration 223):
  * `sending` before the Telegram call, `sent` or `failed` after it. A chat
  * recorded `sent` is never sent the day's digest again, so a retried or
@@ -36,7 +43,9 @@ import {
   botStatus, chatHolderLive, chatState, dropSendLease, loadBotToken, recordBotError, takeSendLease, TELEGRAM_SEND_TIMEOUT_MS,
   TelegramStateError,
 } from "../telegram/store.ts";
-import { digestItems, formatDigest, readDigest } from "./content.ts";
+import { digestItemLoops, digestItems, formatDigest, readDigest } from "./content.ts";
+import { actorFor, digestMarkup, visibleItems, type InlineKeyboard } from "../telegram/actions.ts";
+import { ensureCallbackUpdates } from "../telegram/webhook-health.ts";
 import { DIGEST_DAEMON, DIGEST_TIMEZONE, digestFeatureOn, digestWanted, recipientMember } from "./daemon.ts";
 
 /** Digest messages one process sends a second at most. */
@@ -95,7 +104,7 @@ export function digestDay(window: unknown, now: Date): { date: string; tz: strin
   return { date: localDateTime(now, DIGEST_TIMEZONE).date, tz: DIGEST_TIMEZONE };
 }
 
-export interface Delivery { recipient: string; day: string; chatId: string; items: number }
+export interface Delivery { recipient: string; day: string; chatId: string; items: number; loopIds?: readonly number[] }
 
 /**
  * Record `sending` before a call. Refused when the chat got the day's digest,
@@ -104,31 +113,37 @@ export interface Delivery { recipient: string; day: string; chatId: string; item
  */
 async function claimDelivery(engine: Engine, d: Delivery): Promise<boolean> {
   const r = await engine.query(
-    `INSERT INTO digest_deliveries (recipient, day, chat_id, state, items) VALUES ($1, $2::date, $3::bigint, 'sending', $4)
+    `INSERT INTO digest_deliveries (recipient, day, chat_id, state, items, loop_ids) VALUES ($1, $2::date, $3::bigint, 'sending', $4, $5::bigint[])
      ON CONFLICT (recipient, day, chat_id) DO UPDATE SET
        unsure = digest_deliveries.unsure + CASE WHEN digest_deliveries.state = 'sending' THEN 1 ELSE 0 END,
-       state = 'sending', attempts = digest_deliveries.attempts + 1, items = EXCLUDED.items, error = NULL, updated_at = now()
+       state = 'sending', attempts = digest_deliveries.attempts + 1, items = EXCLUDED.items, loop_ids = EXCLUDED.loop_ids,
+       message_id = NULL, error = NULL, updated_at = now()
      WHERE digest_deliveries.state <> 'sent'
        AND digest_deliveries.unsure + CASE WHEN digest_deliveries.state = 'sending' THEN 1 ELSE 0 END < 2
      RETURNING attempts`,
-    [d.recipient, d.day, d.chatId, d.items],
+    [d.recipient, d.day, d.chatId, d.items, [...(d.loopIds ?? [])]],
   );
   return r.rows.length > 0;
 }
 
-/** Record a call's outcome; only a row still `sending` moves, so a late outcome never undoes another run's `sent`. */
-export async function settleDelivery(engine: Pick<Engine, "query">, d: Delivery, state: "sent" | "failed", error: string | null): Promise<void> {
+/**
+ * Record a call's outcome, and a sent digest's Telegram message id; only a row
+ * still `sending` moves, so a late outcome never undoes another run's `sent`.
+ */
+export async function settleDelivery(
+  engine: Pick<Engine, "query">, d: Delivery, state: "sent" | "failed", error: string | null, messageId: number | null = null,
+): Promise<void> {
   await engine.query(
-    `UPDATE digest_deliveries SET state = $4::text, error = $5, sent_at = CASE WHEN $4::text = 'sent' THEN now() END, updated_at = now()
+    `UPDATE digest_deliveries SET state = $4::text, error = $5, sent_at = CASE WHEN $4::text = 'sent' THEN now() END, message_id = $6, updated_at = now()
       WHERE recipient = $1 AND day = $2::date AND chat_id = $3::bigint AND state = 'sending'`,
-    [d.recipient, d.day, d.chatId, state, error !== null && /^[a-z0-9_]{1,40}$/.test(error) ? error : error === null ? null : "telegram_failed"],
+    [d.recipient, d.day, d.chatId, state, error !== null && /^[a-z0-9_]{1,40}$/.test(error) ? error : error === null ? null : "telegram_failed", messageId],
   );
 }
 
 export type ChatOutcome = "sent" | "already" | "revoked" | "empty" | "unsure" | "failed";
 
 /** The digest as the person may read it right now; null when it has nothing in it or the person may not read. */
-type BuildDigest = () => Promise<{ text: string; items: number } | null>;
+type BuildDigest = () => Promise<{ text: string; items: number; loopIds: number[]; markup: InlineKeyboard | null } | null>;
 
 async function sendToChat(
   engine: Engine, d: Omit<Delivery, "items">, token: string, build: BuildDigest, allowed: (tx: Engine) => Promise<boolean>, deps: DigestJobDeps,
@@ -148,22 +163,26 @@ async function sendToChat(
       return "empty";
     }
     const text = built.text;
-    const delivery: Delivery = { ...d, items: built.items };
+    const delivery: Delivery = { ...d, items: built.items, loopIds: built.loopIds };
     if (!(await claimDelivery(engine, delivery))) {
       await dropSendLease(engine, lease);
       return "already";
     }
     let failure: unknown = null;
+    let messageId: number | null = null;
     try {
-      await telegramCall(token, "sendMessage", { chat_id: d.chatId, text, link_preview_options: { is_disabled: true } }, {
+      const sent = await telegramCall<{ message_id?: unknown }>(token, "sendMessage", {
+        chat_id: d.chatId, text, link_preview_options: { is_disabled: true }, ...(built.markup !== null ? { reply_markup: built.markup } : {}),
+      }, {
         timeoutMs: TELEGRAM_SEND_TIMEOUT_MS,
         ...(deps.fetch ? { fetch: deps.fetch } : {}),
       });
+      if (typeof sent?.message_id === "number" && Number.isSafeInteger(sent.message_id)) messageId = sent.message_id;
     } catch (e) {
       failure = e;
     }
     if (failure === null) {
-      await settleDelivery(engine, delivery, "sent", null);
+      await settleDelivery(engine, delivery, "sent", null, messageId);
       await dropSendLease(engine, lease);
       return "sent";
     }
@@ -243,15 +262,27 @@ export async function runDigestJob(
   if (!(await chatHolderLive(engine, memberId))) return skip("person_not_live");
   const chats = await personChats(engine, memberId);
   if (chats.length === 0) return skip("no_chat");
+  let buttons = false;
   const build: BuildDigest = async () => {
     const access = await chatOwnerAccess(engine, recipient);
     if (!access.live) return null;
     const data = await readDigest(engine, access, date, tz);
     const text = formatDigest(data, date, tz);
-    return text === null ? null : { text, items: digestItems(data) };
+    if (text === null) return null;
+    const shown = visibleItems(digestItemLoops(data), text);
+    // The buttons offer only what the person may change; the server checks again on every press.
+    const actor = buttons ? await actorFor(engine, memberId) : null;
+    return {
+      text, items: digestItems(data),
+      loopIds: shown.flatMap((l) => (l.id !== undefined ? [l.id] : [])),
+      markup: actor !== null ? digestMarkup(shown, actor.writeScope) : null,
+    };
   };
   const first = await build();
   if (first === null) return skip("empty");
+  if (first.loopIds.length > 0) {
+    buttons = await ensureCallbackUpdates(engine, token, { publicUrl: env.MEMRAIN_PUBLIC_URL, ...(deps.fetch ? { fetch: deps.fetch } : {}) });
+  }
 
   await engine.query(`DELETE FROM digest_deliveries WHERE recipient = $1 AND day < $2::date`, [recipient, addDays(date, -KEEP_DAYS)]);
   const outcomes: Record<string, ChatOutcome> = {};

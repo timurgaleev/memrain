@@ -1,4 +1,5 @@
 import { useId, useState } from "react";
+import { InfoTip } from "../components/InfoTip.tsx";
 import { automationApi } from "../api-automation.ts";
 import { useAsync, useNow } from "../hooks.ts";
 import { fmtAgo } from "../lib/format.ts";
@@ -142,7 +143,15 @@ export function TelegramCard({ onDone, onError }: { onDone: (message: string) =>
       <p className="hint">
         Ask your brain and save notes from Telegram. Each person links their own chat: a confirmed chat gets answers from what
         its holder may read, with their own spend caps, and anything that is not a question is kept as a note in their own
-        space. Only your own confirmed chats get a short message when a notification opens.
+        space. Only your own confirmed chats get a short message when a notification opens.{" "}
+        <InfoTip label="Telegram buttons and replies">
+          A short model call reads each plain message and decides whether it is a question, a note, or about the morning
+          digest; /ask and /note always do what they say. The digest has Not needed and Done buttons under each promise and
+          each item waiting on you. A reply to the digest such as "I don't need to answer these" closes the items it names,
+          and the bot lists what changed with an Undo button. Closed items show in the waiting list with their reason, and
+          Undo, or <code>memrain waiting reopen</code>, opens them again. If the model is unavailable, a message ending in ? is a
+          question and anything else a note.
+        </InfoTip>
       </p>
       {!r.vault.ready && <p className="error-text" role="alert">The connector key is not set, so a bot token cannot be stored. {r.vault.reason}</p>}
       {!r.public_url && <p className="hint">Set <code>MEMRAIN_PUBLIC_URL</code> to the brain's https address before connecting.</p>}

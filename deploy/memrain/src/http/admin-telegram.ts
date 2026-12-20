@@ -29,7 +29,7 @@ import type { FetchFn } from "../core/connectors/client.ts";
 import { loadKek } from "../core/connectors/vault.ts";
 import { BOT_TOKEN_RE, telegramCall, TelegramError } from "../core/telegram/api.ts";
 import { sendToChats } from "../core/telegram/notify.ts";
-import { clearWebhookHealth, unknownWebhookHealth, webhookHealth, type WebhookHealth } from "../core/telegram/webhook-health.ts";
+import { ALLOWED_UPDATES, clearWebhookHealth, withWebhookLock, unknownWebhookHealth, webhookHealth, type WebhookHealth } from "../core/telegram/webhook-health.ts";
 import {
   approvedChatIds,
   botStatus,
@@ -199,16 +199,22 @@ export async function handleAdminTelegram(req: Request, url: URL, d: AdminTelegr
           if (!base) return json({ error: "public_url_required", message: "Set MEMRAIN_PUBLIC_URL to the brain's https address first." }, 409);
           const token = await loadBotToken(d.engine, env);
           const h = newHookSecrets();
-          // Telegram keeps one webhook per bot: this replaces whatever it pointed at before.
-          await telegramCall(token, "setWebhook", {
-            url: `${base}${HOOKS_PREFIX}telegram/${h.pathToken}`,
-            secret_token: h.secretToken,
-            allowed_updates: ["message"],
-            max_connections: 5,
-          }, call);
+          let pointed = false;
           try {
-            await markConnected(d.engine, h.pathHash, h.secretHash);
+            // Under the lock the digest's webhook upgrade takes, so the two never swap credentials under each other.
+            await withWebhookLock(d.engine, async (tx) => {
+              // Telegram keeps one webhook per bot: this replaces whatever it pointed at before.
+              await telegramCall(token, "setWebhook", {
+                url: `${base}${HOOKS_PREFIX}telegram/${h.pathToken}`,
+                secret_token: h.secretToken,
+                allowed_updates: [...ALLOWED_UPDATES],
+                max_connections: 5,
+              }, call);
+              pointed = true;
+              await markConnected(tx, h.pathHash, h.secretHash);
+            });
           } catch (e) {
+            if (!pointed) throw e;
             // Telegram now points at credentials never stored: take the webhook
             // back and clear the local connection, both best effort.
             console.error(`[admin-api] telegram connect: ${e instanceof Error ? e.name : "error"}`);

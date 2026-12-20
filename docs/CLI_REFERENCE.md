@@ -99,7 +99,7 @@ a Docker install). `memrain <command> --help` prints a command's own help where 
 | `unpurge` | free text | `--source` |
 | `value` |  | `--json` |
 | `version` |  | `--json` |
-| `waiting` | `sweep`, `done`, `drop`, `reopen`, `mute`, `unmute` | `--dry-run`, `--json`, `--limit`, `--source`, `--stale`, `--type` |
+| `waiting` | `sweep`, `done`, `drop`, `reopen`, `mute`, `unmute`, `judge` | `--dry-run`, `--include-closed`, `--json`, `--limit`, `--source`, `--stale`, `--type` |
 | `watch` |  | `--json`, `--max-pages`, `--min-confidence`, `--window-turns` |
 | `works` | `sync` | `--json` |
 | `write-gate` | `list`, `approve`, `reject`, `rows`, `release`, `drop`, `scan` | `--all`, `--documents`, `--dry-run`, `--json` |
@@ -422,6 +422,7 @@ Commands:
   waiting [--source ID] [--type T] [--limit N] [--stale] [--json]
                                who waits on a reply, whom you wait on, promises, RSVPs (refuses if syncs are >24h old)
   waiting sweep [--source ID] | done|drop <id> [--dry-run] | mute|unmute sender|thread <id> [--dry-run]
+  waiting judge --dry-run [--source ID] [--limit N] [--include-closed N]   preview the reply judge (paid model calls, writes nothing)
   quarantine list [--include-flagged] [--json]
   quarantine clear <slug|path> [--force]
   quarantine scan [--limit N] [--apply]

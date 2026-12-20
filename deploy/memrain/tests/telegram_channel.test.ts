@@ -19,6 +19,7 @@ import { openNotice } from "../src/core/connectors/sync-store.ts";
 import { runMigrations } from "../src/core/migrate.ts";
 import { migrationIdsFrom, revertLaterThan } from "./helpers/migrations.ts";
 import type { FetchFn } from "../src/core/connectors/client.ts";
+import type { Engine } from "../src/core/engine/interface.ts";
 import type { SonnetFn } from "../src/core/llm/sonnet.ts";
 import type { ChatAnswer } from "../src/core/chat/chat-service.ts";
 import { telegramCall, TelegramError } from "../src/core/telegram/api.ts";
@@ -193,7 +194,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     path = m![1]!;
     secret = String(set.body.secret_token);
     expect(secret).toMatch(/^[\w-]{43}$/);
-    expect(set.body.allowed_updates).toEqual(["message"]);
+    expect(set.body.allowed_updates).toEqual(["message", "callback_query"]);
     const row = (await db.storage.engine().query<Record<string, string>>(`SELECT * FROM telegram_bot`)).rows[0]!;
     const stored = JSON.stringify(row);
     for (const s of [TOKEN, TOKEN.split(":")[1]!, path, secret]) expect(stored).not.toContain(s);
@@ -548,13 +549,16 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
   // setWebhook leaves Telegram delivering to a path that can never be checked, with no word to the admin.
   it("takes the webhook back when the connection cannot be stored", async () => {
     const real = db.storage.engine();
-    const broken = new Proxy(real, {
+    // The store's write fails, also inside the webhook lock's transaction.
+    const breakWrites = (engine: Engine): Engine => new Proxy(engine, {
       get(t, k) {
         const v = Reflect.get(t, k, t) as unknown;
+        if (k === "transaction") return <T>(fn: (tx: Engine) => Promise<T>) => t.transaction((tx) => fn(breakWrites(tx)));
         if (k !== "query" || typeof v !== "function") return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(t) : v;
         return (sql: string, params?: unknown[]) => sql.includes("SET path_hash = $1") ? Promise.reject(new Error("db down")) : (v as (s: string, p?: unknown[]) => unknown).call(t, sql, params);
       },
     });
+    const broken = breakWrites(real);
     const tg = fakeTelegram();
     const lines: string[] = [];
     const spy = spyOn(console, "error").mockImplementation((...a: unknown[]) => { lines.push(a.map(String).join(" ")); });

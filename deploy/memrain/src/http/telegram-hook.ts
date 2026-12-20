@@ -7,7 +7,13 @@
  * time on its own (either wrong, or no bot connected, is the same 404). Then
  * the body, capped at 64 KiB as it streams.
  *
- * Only `message.text` from a private chat is read. A re-delivered update id
+ * Only `message.text` from a private chat is read, with the id and text of
+ * the bot message it replies to (`reply_to_message`, only when the bot wrote
+ * it), and a press of one of the bot's buttons (`callback_query` on a message
+ * in a private chat: its id, its data, at most 64 characters, and the
+ * message's id and text). A press goes the same way as a message: the same
+ * limits, the same chat checks, a `telegram_update` job (core/telegram/job.ts),
+ * which trusts its data for nothing but an action and an id. A re-delivered update id
  * (telegram_updates) is answered 200 and dropped before any limit is
  * charged. Then the chat's own limit (core/telegram/inbound.ts): over it the
  * update is dropped with a 200, never a 429 Telegram would retry, and a
@@ -66,6 +72,13 @@ const reply = (body: unknown, status: number, headers: Record<string, string> = 
   Response.json(body, { status, headers: { ...NO_STORE, ...headers } });
 const ok = (extra: Record<string, unknown> = {}) => reply({ ok: true, ...extra }, 200);
 
+interface BotMessage {
+  message_id?: unknown;
+  text?: unknown;
+  chat?: { id?: unknown; type?: unknown };
+  from?: { is_bot?: unknown };
+}
+
 interface Update {
   update_id?: unknown;
   message?: {
@@ -75,7 +88,18 @@ interface Update {
     from?: unknown;
     forward_origin?: unknown;
     forward_date?: unknown;
+    reply_to_message?: BotMessage;
   };
+  callback_query?: { id?: unknown; data?: unknown; message?: BotMessage };
+}
+
+const isId = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v);
+const CALLBACK_DATA_MAX = 64;
+
+/** The bot message a message replies to: its id, and its text when the bot wrote it. */
+function replyTo(m: BotMessage | undefined): { message_id: number; text?: string } | undefined {
+  if (m === undefined || m === null || typeof m !== "object" || !isId(m.message_id) || m.from?.is_bot !== true) return undefined;
+  return { message_id: m.message_id, ...(typeof m.text === "string" && m.text !== "" ? { text: m.text.slice(0, MAX_TEXT_CHARS) } : {}) };
 }
 
 /** The code of `/start <code>` (a t.me deep link), or null for any other text. */
@@ -110,18 +134,21 @@ export async function handleTelegramHook(req: Request, pathToken: string, deps: 
     const updateId = update.update_id;
     if (typeof updateId !== "number" || !Number.isSafeInteger(updateId) || updateId < 0) return ok({ accepted: false });
     const msg = update.message;
-    const chatId = msg?.chat?.id;
-    const text = msg?.text;
-    if (msg?.chat?.type !== "private" || typeof chatId !== "number" || !Number.isSafeInteger(chatId) || typeof text !== "string" || text.trim() === "") {
-      return ok({ accepted: false });
-    }
+    const press = update.callback_query;
+    const pressed = press !== undefined && press !== null && typeof press === "object" && typeof press.id === "string" && press.id.length <= 64
+      && typeof press.data === "string" && press.data.length > 0 && press.data.length <= CALLBACK_DATA_MAX
+      && press.message?.chat?.type === "private" && isId(press.message.message_id) ? press : null;
+    const chatId = pressed !== null ? pressed.message!.chat!.id : msg?.chat?.id;
+    const text = pressed !== null ? "" : msg?.text;
+    if (pressed === null && (msg?.chat?.type !== "private" || typeof text !== "string" || text.trim() === "")) return ok({ accepted: false });
+    if (!isId(chatId) || typeof text !== "string") return ok({ accepted: false });
     // A re-delivery is answered before any limit is charged; nothing is written yet.
     if (await updateSeen(engine, updateId)) return ok({ accepted: false, duplicate: true });
     const chat = String(chatId);
     const state = await chatState(engine, chat);
     const admitted = deps.limits ? deps.limits.admit(chat, state.state === "approved") : "ok";
     if (admitted !== "ok") return admitted === "limited_notice" ? say(chatId, REPLIES.slowDown) : ok({ accepted: false, limited: true });
-    const code = startCode(text);
+    const code = pressed !== null ? null : startCode(text);
     // Only an update the bot acts on is recorded: a stranger's message costs no row.
     if (code === null && (state.state !== "approved" || !(await chatHolderLive(engine, state.memberId)))) return ok({ accepted: false });
     // Taken once: of two concurrent deliveries of the same update, one goes on.
@@ -129,7 +156,7 @@ export async function handleTelegramHook(req: Request, pathToken: string, deps: 
 
     try {
       if (code !== null) {
-        const linked = await redeemLinkCode(engine, code, chat, chatLabel(msg.from));
+        const linked = await redeemLinkCode(engine, code, chat, chatLabel(msg!.from));
         await setUpdateState(engine, updateId, "dropped");
         // Answered in the webhook answer itself (Telegram runs a method returned there), so no token is needed here.
         if (linked.outcome === "unconfirmed") return say(chatId, REPLIES.confirm(linked.check));
@@ -139,22 +166,31 @@ export async function handleTelegramHook(req: Request, pathToken: string, deps: 
       }
       // The chat's state was read before the limit; the job checks the linking again before it does anything.
       if (state.state !== "approved") return ok({ accepted: false });
-      const date = typeof msg.date === "number" && Number.isSafeInteger(msg.date) && msg.date > 0 ? new Date(msg.date * 1000).toISOString() : null;
-      await new Queue(engine).enqueueIfAbsent({
-        kind: TELEGRAM_UPDATE_JOB_KIND,
-        id: `telegram:update:${updateId}`,
-        payload: {
-          update_id: updateId,
-          chat_id: chat,
-          // The linking it arrived on: the job answers or saves it only while the chat is still on that one.
-          member_id: state.memberId,
-          link_id: state.linkId,
+      // The linking it arrived on: the job answers or saves it only while the chat is still on that one.
+      const linking = { update_id: updateId, chat_id: chat, member_id: state.memberId, link_id: state.linkId };
+      let payload: Record<string, unknown>;
+      if (pressed !== null) {
+        const pressedText = pressed.message!.text;
+        payload = {
+          ...linking,
+          callback: {
+            id: pressed.id, data: pressed.data, message_id: pressed.message!.message_id,
+            ...(typeof pressedText === "string" ? { text: pressedText.slice(0, MAX_TEXT_CHARS) } : {}),
+          },
+        };
+      } else {
+        const m = msg!;
+        const date = typeof m.date === "number" && Number.isSafeInteger(m.date) && m.date > 0 ? new Date(m.date * 1000).toISOString() : null;
+        const replied = replyTo(m.reply_to_message);
+        payload = {
+          ...linking,
           text: text.slice(0, MAX_TEXT_CHARS),
-          ...(msg.forward_origin !== undefined || msg.forward_date !== undefined ? { forwarded: true } : {}),
+          ...(m.forward_origin !== undefined || m.forward_date !== undefined ? { forwarded: true } : {}),
           ...(date !== null ? { at: date } : {}),
-        },
-        maxRetries: 2,
-      });
+          ...(replied !== undefined ? { reply_to: replied } : {}),
+        };
+      }
+      await new Queue(engine).enqueueIfAbsent({ kind: TELEGRAM_UPDATE_JOB_KIND, id: `telegram:update:${updateId}`, payload, maxRetries: 2 });
     } catch (e) {
       // Not handled: forget the id (only while still `received`) so Telegram's retry is taken again.
       await releaseUpdate(engine, updateId);

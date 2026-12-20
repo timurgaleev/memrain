@@ -5910,9 +5910,9 @@ async function callLoopsUpdate(storage: Storage, args: Record<string, unknown>, 
   const id = Number(args["id"]);
   const action = String(args["action"]);
   const dryRun = args["dry_run"] === true;
-  const notFound = () => new OperationError("not_found", `loops_update: no ${action === "done" || action === "dropped" ? "open " : action === "reopen" ? "judge-closed " : ""}loop ${id} in your write source`,
+  const notFound = () => new OperationError("not_found", `loops_update: no ${action === "done" || action === "dropped" ? "open " : action === "reopen" ? "reopenable " : ""}loop ${id} in your write source`,
     action === "reopen"
-      ? "reopen applies only to loops the reply judge closed: loops_list with status dropped shows them with closed_by not_reply_needed."
+      ? "reopen applies only to loops the reply judge closed (closed_by not_reply_needed) or the owner closed from Telegram (owner_not_needed, owner_done): loops_list with status dropped or done shows them."
       : "List loops with loops_list and pass an id from it.");
   if (action === "reopen") {
     const loop = await reopenJudgedLoop(engine, scope, id, { dryRun });

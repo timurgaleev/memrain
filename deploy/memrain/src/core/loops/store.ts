@@ -5,12 +5,14 @@
  * One SQL text for both engines. A loop closes by changing its status, never
  * by deletion; `closed_by` is a short code (reply, owner, muted, unmuted,
  * page_deleted, staleness, expired, cancelled, not_reply_needed: the reply
- * judge in reply-judge.ts found no reply owed). Every read takes a source scope (source-scope.ts): the
+ * judge in reply-judge.ts found no reply owed; owner_not_needed and
+ * owner_done: the owner said so from Telegram, core/telegram/actions.ts). Every read takes a source scope (source-scope.ts): the
  * operator passes none, a caller with no grant reads nothing.
  */
 import { andFolderPage, andFolderRow, andFolderSlug } from "../folder-access.ts";
 import type { Engine } from "../engine/interface.ts";
 import { andSourceScope, type SourceScope } from "../source-scope.ts";
+import { modelReadablePageSql } from "../model-read-opt-out.ts";
 import { replyCheckKeySql } from "./daemon.ts";
 import { detectCalendar, detectThread, LOOP_TYPES, type LoopSpec, type LoopSuppressions, type LoopType } from "./detect.ts";
 import { isLoopSignals, mergeThreadSignals, signalsActivityAt, type LoopSignals, type ThreadLoopSignals } from "./signals.ts";
@@ -268,10 +270,17 @@ export async function listLoops(engine: Engine, scope: SourceScope, opts: ListLo
 
 export interface DigestLoopRow extends OpenLoopRow {
   section: "promise" | "waiting";
-  /** Rank within the section, from 1. */
+  /** Rank within the section among rows with the same `checked`, from 1. */
   rank: number;
   /** A promise opened inside one of the reminder windows. */
   remind: boolean;
+  /**
+   * The digest may list it: the reply judge found it needed for its current
+   * state, or the judge never decides on it (made by hand, or on a page no
+   * model may read), or the digest does not ask for verdicts. False: not
+   * checked yet, counted on one line, never listed.
+   */
+  checked: boolean;
 }
 
 /** SQL: page `alias` (joined, may be NULL) is not a diary page, which only its own writer reads (chat's fenceDiary). */
@@ -290,11 +299,14 @@ export const DIGEST_WAITING_TYPES: readonly LoopType[] = ["unanswered_inbound", 
  * opened inside one of `remindWindows` (`[from, to)` ISO instants) wherever
  * it ranks. The caller drops what its reader may not see and reads further
  * pages while a section is full, so hidden rows never push visible ones out.
- * `excludeDiary` leaves out loops on diary pages. One query per page.
+ * `excludeDiary` leaves out loops on diary pages. With `judged` (the reply
+ * judge is active) a loop is `checked` only with a `needed` verdict for its
+ * current state; checked and unchecked rows rank apart, so unchecked ones
+ * never push listed ones off a page. One query per page.
  */
 export async function digestLoops(
   engine: Engine, scope: SourceScope,
-  opts: { cap: number; offset?: number; remindWindows: ReadonlyArray<readonly [string, string]>; excludeDiary?: boolean },
+  opts: { cap: number; offset?: number; remindWindows: ReadonlyArray<readonly [string, string]>; excludeDiary?: boolean; judged?: boolean },
 ): Promise<DigestLoopRow[]> {
   const cap = Math.max(1, Math.trunc(opts.cap));
   const offset = Math.max(0, Math.trunc(opts.offset ?? 0));
@@ -303,15 +315,22 @@ export async function digestLoops(
     params.push(from, to);
     return `(l.opened_at >= $${params.length - 1}::timestamptz AND l.opened_at < $${params.length}::timestamptz)`;
   });
+  // A loop the judge never decides on (made by hand, or on a page no model may read) is listed as before.
+  const checked = opts.judged
+    ? `(l.detector = 'manual' OR p.slug IS NULL OR NOT ${modelReadablePageSql("p")} OR (l.reply_check = 'needed' AND l.reply_check_key = ${replyCheckKeySql("l.")}))`
+    : "true";
   const r = await engine.query<Record<string, unknown>>(
     `SELECT * FROM (
+       SELECT y.*, row_number() OVER (PARTITION BY y.section, y.checked ORDER BY y.due_at ASC NULLS LAST, y.opened_at ASC, y.id ASC) AS rn
+         FROM (
        SELECT l.id, l.source_id, l.loop_type, l.status, l.kind, l.summary, l.counterparty_label, l.page_slug,
-              l.due_at, l.opened_at, l.last_activity_at, l.closed_at, l.closed_by,
+              l.due_at, l.opened_at, l.last_activity_at, l.closed_at, l.closed_by, l.reply_check, l.reply_check_reason,
               CASE WHEN l.loop_type = ANY($2::text[]) THEN 'promise' ELSE 'waiting' END AS section,
-              row_number() OVER (PARTITION BY l.loop_type = ANY($2::text[]) ORDER BY l.due_at ASC NULLS LAST, l.opened_at ASC, l.id ASC) AS rn,
+              ${checked} AS checked,
               (l.loop_type = ANY($2::text[]) AND ${remind.length > 0 ? `(${remind.join(" OR ")})` : "false"}) AS remind
          FROM open_loops l LEFT JOIN pages p ON p.slug = l.page_slug
         WHERE l.status = 'open' AND l.loop_type = ANY($1::text[]) AND (l.page_slug IS NULL OR p.deleted_at IS NULL)${opts.excludeDiary ? ` AND ${notDiaryPageSql("p")}` : ""}${andSourceScope("l.source_id", scope, params)}${andFolderSlug("l.source_id", "l.page_slug")}${andFolderPage("l.page_slug")}${andFolderRow("fact", "l.fact_id")}
+         ) y
      ) x
      WHERE (x.rn > $3 AND x.rn <= $4) OR (x.remind AND $3 = 0)
      ORDER BY x.section, x.rn
@@ -323,6 +342,7 @@ export async function digestLoops(
     section: row["section"] === "promise" ? "promise" : "waiting",
     rank: Number(row["rn"]),
     remind: row["remind"] === true,
+    checked: row["checked"] === true,
   }));
 }
 
@@ -353,16 +373,20 @@ function toLoopRow(row: Record<string, unknown>): OpenLoopRow {
   };
 }
 
+/** Closes a reopen undoes: the reply judge's, and the owner's one-tap closes from Telegram. */
+export const REOPENABLE_CLOSES: readonly string[] = ["not_reply_needed", "owner_not_needed", "owner_done"];
+
 /**
  * The owner puts back a loop the reply judge closed (closed_by
- * `not_reply_needed`). It reopens with the verdict `needed` stored for its
- * current state, so the judge leaves it alone until a newer message in the
- * thread makes it a new question. Null when no such loop is in scope; a loop
- * closed any other way is not touched. A dry run writes nothing.
+ * `not_reply_needed`) or the owner closed from Telegram (`owner_not_needed`,
+ * `owner_done`). It reopens with the verdict `needed` stored for its current
+ * state, so the judge leaves it alone until a newer message in the thread
+ * makes it a new question. Null when no such loop is in scope; a loop closed
+ * any other way is not touched. A dry run writes nothing.
  */
 export async function reopenJudgedLoop(engine: Engine, scope: SourceScope, id: number, opts: { dryRun?: boolean } = {}): Promise<OpenLoopRow | null> {
-  const params: unknown[] = [id];
-  const where = `WHERE id = $1 AND status = 'dropped' AND closed_by = 'not_reply_needed'${andSourceScope("source_id", scope, params)}${loopFolderSql("open_loops")}`;
+  const params: unknown[] = [id, [...REOPENABLE_CLOSES]];
+  const where = `WHERE id = $1 AND status IN ('dropped', 'done') AND closed_by = ANY($2::text[])${andSourceScope("source_id", scope, params)}${loopFolderSql("open_loops")}`;
   const r = await engine.query<Record<string, unknown>>(
     // scope: upstream `where` carries andSourceScope
     opts.dryRun
@@ -393,6 +417,39 @@ export async function closeLoop(engine: Engine, scope: SourceScope, id: number, 
     opts.dryRun ? params.slice(0, -1) : params,
   );
   return r.rows[0] ? toLoopRow(r.rows[0]) : null;
+}
+
+/**
+ * The owner closes an open loop from Telegram. `not_needed`: dropped with
+ * closed_by `owner_not_needed` and the stored verdict `not_needed` (the reply
+ * judge reads it as the owner's word on that thread); `done`: done with
+ * closed_by `owner_done`. Both reopen through reopenJudgedLoop. Null when no
+ * open loop with that id is in scope (closed meanwhile, or not the caller's).
+ */
+export async function ownerCloseLoop(engine: Engine, scope: SourceScope, id: number, action: "not_needed" | "done"): Promise<OpenLoopRow | null> {
+  const params: unknown[] = [id];
+  const where = `WHERE id = $1 AND status = 'open'${andSourceScope("source_id", scope, params)}${loopFolderSql("open_loops")}`;
+  const set = action === "not_needed"
+    ? `status = 'dropped', closed_by = 'owner_not_needed', reply_check = 'not_needed', reply_check_key = ${replyCheckKeySql("")},
+       reply_check_reason = 'owner: not needed', reply_checked_at = NOW()`
+    : `status = 'done', closed_by = 'owner_done'`;
+  const r = await engine.query<Record<string, unknown>>(
+    // scope: upstream `where` carries andSourceScope
+    `UPDATE open_loops SET ${set}, closed_at = NOW(), updated_at = NOW() ${where} RETURNING ${LOOP_COLUMNS}`,
+    params,
+  );
+  return r.rows[0] ? toLoopRow(r.rows[0]) : null;
+}
+
+/** Loops by id in scope (and the folder rules), whatever their state; for telling "closed already" from "not yours". */
+export async function loopsById(engine: Engine, scope: SourceScope, ids: readonly number[]): Promise<OpenLoopRow[]> {
+  if (ids.length === 0) return [];
+  const params: unknown[] = [[...ids]];
+  const r = await engine.query<Record<string, unknown>>(
+    `SELECT ${LOOP_COLUMNS} FROM open_loops WHERE id = ANY($1::bigint[])${andSourceScope("source_id", scope, params)}${loopFolderSql("open_loops")}`,
+    params,
+  );
+  return r.rows.map(toLoopRow);
 }
 
 export type MuteKind = "sender" | "thread";

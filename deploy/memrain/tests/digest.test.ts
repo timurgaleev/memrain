@@ -93,9 +93,9 @@ describe("digest text", () => {
     expect(text).toContain("06:30 Meeting 4");
     expect(text).not.toContain("Meeting 5");
     expect(text).toContain("and 2 more");
-    expect(text).toContain("- URGENT RSVP owed to Anna: \"Board\"");
-    expect(text).toContain("- RSVP owed to Ben: \"Offsite\" (2 days)");
-    expect(text).toContain("- Reply owed to Carl: \"Contract\" (1 day)");
+    expect(text).toContain("1. URGENT RSVP owed to Anna: \"Board\"");
+    expect(text).toContain("2. RSVP owed to Ben: \"Offsite\" (2 days)");
+    expect(text).toContain("3. Reply owed to Carl: \"Contract\" (1 day)");
   });
 
   // Value: protects=an all-day event (stored as its date's UTC midnight) shown as "all day", first, not as 01:00;
@@ -161,7 +161,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
   const event = async (source: string, key: string, title: string, start: string, extra: Record<string, unknown> = {}) => {
     const slug = `calendar/acc/${ref(key)}`;
     await putPage(db.storage, { slug, markdown_body: title, title, source_id: source, written_by: "connector-calendar" });
-    const signals = { v: 1, kind: "calendar", threadRef: ref(key), title, start, status: "confirmed", organizerMine: false, organizer: "Anna", organizerKey: null, myResponse: null, ...extra };
+    const signals = { v: 1, kind: "calendar", threadRef: ref(key), title, start, status: "confirmed", organizerMine: false, organizer: "Anna", organizerKey: null, myResponse: "accepted", ...extra };
     const all = [start, ...((extra.occurrences as string[] | undefined) ?? [])].sort();
     await e.query(
       `INSERT INTO loop_threads (page_slug, source_id, kind, thread_ref, signals, last_activity_at) VALUES ($1, $2, 'calendar', $3, $4::text::jsonb, $5)`,
@@ -337,8 +337,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     await loop("person-dana", "notes/r7", "R7 promise", "2026-12-04T12:00:00.000Z");
     await loop("person-dana", "notes/r2", "R2 promise", "2026-12-09T09:00:00.000Z");
     const text = await digestOf("member:dana");
-    expect(text).toContain("- R3 promise (3 days, reminder)");
-    expect(text).toContain("- R7 promise (7 days, reminder)");
+    expect(text).toContain("2. R3 promise (3 days, reminder)");
+    expect(text).toContain("1. R7 promise (7 days, reminder)");
     expect(text).not.toContain("R4 promise");
     expect(text).not.toContain("R2 promise");
     expect(text).toContain("and 5 more");

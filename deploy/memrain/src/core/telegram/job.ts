@@ -32,6 +32,13 @@
  * tells about delivery, then the update is marked failed. An update already answered, failed or dropped
  * is skipped.
  *
+ * A plain message (no command, not forwarded) is read by the utility model
+ * first (intent.ts): a question, a note, or feedback on the morning digest's
+ * items, in any language; on a model error it falls back to the rule (a
+ * question ends in ?). Digest feedback and the digest's buttons change loops
+ * only as actions.ts allows. A question that replies to a bot message gets
+ * that message as context for the chat engine, which still has no tools.
+ *
  * Errors and logs carry codes only, never the message, the answer or the token.
  */
 import type { Storage } from "../storage.ts";
@@ -51,6 +58,12 @@ import { dispatchTool } from "../../mcp/dispatch.ts";
 import { digestFeatureOn, digestWanted, setDigestWanted } from "../digest/daemon.ts";
 import { sendFailure, telegramCall, TelegramError, telegramErrorCode } from "./api.ts";
 import { cutText, formatAnswer, replyForChatError, REPLIES } from "./reply.ts";
+import type { LlmFn } from "../llm/haiku.ts";
+import { classifyIntent, guessLang, type IntentLang, type TelegramIntent } from "./intent.ts";
+import {
+  actionReply, actorFor, applyLoopAction, digestItems, digestLoopIds, keptText, noDigestText, parseCallbackData, recentDigest,
+  recordUndo, redrawDigest, savedText, TOASTS, undoLoops, undoMarkup, type Actor, type InlineKeyboard,
+} from "./actions.ts";
 import {
   botStatus,
   chatHolderLive,
@@ -86,6 +99,10 @@ export interface TelegramJobPayload {
   text: string;
   forwarded?: boolean;
   at?: string;
+  /** A press of one of the bot's buttons: its query id, data, and the message it sits under (id, text). No text then. */
+  callback?: { id: string; data: string; message_id: number; text?: string };
+  /** The bot message this one replies to: its id, and its text. */
+  reply_to?: { message_id: number; text?: string };
 }
 
 export interface TelegramJobDeps {
@@ -97,6 +114,8 @@ export interface TelegramJobDeps {
   chat?: Pick<ChatCtx, "sonnetFn" | "pagesFn" | "embedFn" | "embedQuery">;
   /** Waits between send attempts (default 1 s, then 3 s). */
   sendRetryDelaysMs?: readonly number[];
+  /** Test seam: the utility model that reads what a plain message means (intent.ts). */
+  intentLlm?: LlmFn;
 }
 
 const DEFAULT_SEND_DELAYS_MS = [1_000, 3_000];
@@ -111,7 +130,19 @@ function parsePayload(raw: Record<string, unknown>): TelegramJobPayload {
     throw new UnrecoverableJobError("refused: telegram_update: update_id is required");
   }
   if (typeof p.chat_id !== "string" || !CHAT_ID_RE.test(p.chat_id)) throw new UnrecoverableJobError("refused: telegram_update: chat_id is required");
-  if (typeof p.text !== "string" || p.text.trim() === "") throw new UnrecoverableJobError("refused: telegram_update: text is required");
+  if (p.callback !== undefined) {
+    const c = p.callback as Partial<NonNullable<TelegramJobPayload["callback"]>>;
+    if (typeof c !== "object" || c === null || typeof c.id !== "string" || c.id.length > 64 || typeof c.data !== "string" || c.data.length > 64
+      || typeof c.message_id !== "number" || !Number.isSafeInteger(c.message_id) || (c.text !== undefined && typeof c.text !== "string")) {
+      throw new UnrecoverableJobError("refused: telegram_update: callback is malformed");
+    }
+  } else if (typeof p.text !== "string" || p.text.trim() === "") throw new UnrecoverableJobError("refused: telegram_update: text is required");
+  if (p.reply_to !== undefined) {
+    const r = p.reply_to as Partial<NonNullable<TelegramJobPayload["reply_to"]>>;
+    if (typeof r !== "object" || r === null || typeof r.message_id !== "number" || !Number.isSafeInteger(r.message_id) || (r.text !== undefined && typeof r.text !== "string")) {
+      throw new UnrecoverableJobError("refused: telegram_update: reply_to is malformed");
+    }
+  }
   if (p.member_id !== undefined && p.member_id !== null && typeof p.member_id !== "string") throw new UnrecoverableJobError("refused: telegram_update: member_id must be a string");
   if (p.link_id !== undefined && typeof p.link_id !== "string") throw new UnrecoverableJobError("refused: telegram_update: link_id must be a string");
   if (p.forwarded !== undefined && typeof p.forwarded !== "boolean") throw new UnrecoverableJobError("refused: telegram_update: forwarded must be a boolean");
@@ -155,7 +186,7 @@ async function questionOwner(storage: Storage, memberId: string | null): Promise
 
 async function answerText(
   storage: Storage, p: TelegramJobPayload, question: string, holder: { memberId: string | null; threadId: string | null },
-  deps: TelegramJobDeps, signal?: AbortSignal,
+  deps: TelegramJobDeps, signal?: AbortSignal, context?: string,
 ): Promise<string | null> {
   const engine = storage.engine();
   const env = deps.env ?? process.env;
@@ -167,7 +198,7 @@ async function answerText(
     // A member's turn writes as the member, so a disable mid-turn stops its writes too.
     const answer = await runAsMember(holder.memberId, () => runWithIsolation(access.isolation, access.folder, () => runChatTurn(
       { storage, owner, env, ...(signal ? { signal } : {}), ...(deps.chat ?? {}) },
-      { message: question, ...(thread !== undefined ? { threadId: thread } : {}) },
+      { message: question, ...(thread !== undefined ? { threadId: thread } : {}), ...(context !== undefined ? { context } : {}) },
       () => {},
     )));
     await setChatThread(engine, p.chat_id, answer.thread_id);
@@ -198,7 +229,7 @@ async function answerText(
  */
 async function sendReply(
   engine: Engine, updateId: number, token: string, chatId: string, text: string, deps: TelegramJobDeps,
-  allowed: (tx: Engine) => Promise<boolean>, held: string | null,
+  allowed: (tx: Engine) => Promise<boolean>, held: string | null, markup: InlineKeyboard | null = null,
 ): Promise<"sent" | "revoked"> {
   const delays = deps.sendRetryDelaysMs ?? DEFAULT_SEND_DELAYS_MS;
   let uncertainRetried = false;
@@ -211,7 +242,9 @@ async function sendReply(
     if (lease === null) return "revoked";
     let failure: unknown = null;
     try {
-      await telegramCall(token, "sendMessage", { chat_id: chatId, text, link_preview_options: { is_disabled: true } }, {
+      await telegramCall(token, "sendMessage", {
+        chat_id: chatId, text, link_preview_options: { is_disabled: true }, ...(markup !== null ? { reply_markup: markup } : {}),
+      }, {
         timeoutMs: TELEGRAM_SEND_TIMEOUT_MS,
         ...(deps.fetch ? { fetch: deps.fetch } : {}),
       });
@@ -399,13 +432,45 @@ export async function runTelegramUpdateJob(
     throw new UnrecoverableJobError(`refused: telegram_update: ${e.code}`);
   }
 
-  const message = classifyTelegramMessage(p.text, p.forwarded === true);
+  if (p.callback !== undefined) return runButton(engine, p, holder, token, env, deps);
+  const said = p.text!;
+  let message = classifyTelegramMessage(said, p.forwarded === true);
   // A reply that waited out a long 429 in the queue goes out as it was written.
   const pending = await pendingReply(engine, p.update_id);
+  let lang: IntentLang = guessLang(said);
+  let feedback: { text: string; markup: InlineKeyboard | null } | null = null;
+  // Only the owner's chats are read by the model; a chat kept from a database with members keeps the old rule.
+  if (pending === null && holder.memberId === null && isPlain(p)) {
+    // The model is paid: only for a chat still allowed.
+    if (!(await stillAllowed(engine, p.chat_id, holder, token, env))) return dropped();
+    const read = await readIntent(engine, p, holder.memberId, deps);
+    // The model took a moment: the chat may have moved meanwhile.
+    if (!(await stillAllowed(engine, p.chat_id, holder, token, env))) return dropped();
+    if (read.intent !== null) {
+      if (read.intent.lang !== "other") lang = read.intent.lang;
+      if (read.intent.kind === "digest_feedback") {
+        await setUpdateState(engine, p.update_id, "answering");
+        // A run after a crash finds the loops closed already: it says again what the first run changed.
+        const before = read.actor !== null ? await undoLoops(engine, p.update_id, p.chat_id) : null;
+        feedback = before !== null && read.actor !== null
+          ? await replayFeedback(engine, p.update_id, read.actor, before, lang)
+          : read.actor === null || read.items.length === 0
+            ? { text: noDigestText(lang), markup: null }
+            : await applyFeedback(engine, p.update_id, p.chat_id, read.actor, read.intent, read.items, lang);
+      } else {
+        message = { kind: read.intent.kind, body: said.trim() };
+      }
+    }
+  }
   let text: string;
+  let markup: InlineKeyboard | null = null;
   let outcome = "answered";
   if (pending !== null) {
     text = pending.text;
+  } else if (feedback !== null) {
+    text = feedback.text;
+    markup = feedback.markup;
+    outcome = "digest_feedback";
   } else if (message.kind === "start" || message.kind === "help") {
     text = message.kind === "start" ? REPLIES.start : REPLIES.help;
   } else if (message.kind === "digest") {
@@ -420,14 +485,14 @@ export async function runTelegramUpdateJob(
     if (!(await stillAllowed(engine, p.chat_id, holder, token, env))) return dropped();
     const note = await writeTelegramNote(storage, { memberId: holder.memberId, updateId: p.update_id, text: message.body, at: p.at ?? new Date().toISOString() });
     outcome = note.outcome;
-    text = note.outcome === "saved" ? REPLIES.saved : note.outcome === "held" ? REPLIES.held : note.outcome === "not_ready" ? REPLIES.notReady : REPLIES.notSaved;
+    text = note.outcome === "saved" ? savedText(lang) : note.outcome === "held" ? REPLIES.held : note.outcome === "not_ready" ? REPLIES.notReady : REPLIES.notSaved;
   } else if (!(await claimAnswer(engine, p.update_id))) {
     // An earlier run started the turn and did not finish: no second paid answer.
     text = REPLIES.error;
   } else {
     if (!(await stillAllowed(engine, p.chat_id, holder, token, env))) return dropped();
     void telegramCall(token, "sendChatAction", { chat_id: p.chat_id, action: "typing" }, deps.fetch ? { fetch: deps.fetch } : {}).catch(() => {});
-    const answer = await answerText(storage, p, message.body, holder, deps, signal);
+    const answer = await answerText(storage, p, message.body, holder, deps, signal, p.reply_to?.text);
     if (answer === null) return dropped();
     text = answer;
     // Stopped mid-turn (shutdown): the queue runs the job again, which sends "try again".
@@ -438,7 +503,7 @@ export async function runTelegramUpdateJob(
   // meanwhile. Nothing is sent then.
   let sent: "sent" | "revoked";
   try {
-    sent = await sendReply(engine, p.update_id, token, p.chat_id, text, deps, (tx) => stillAllowed(tx, p.chat_id, holder, token, env), pending?.lease ?? null);
+    sent = await sendReply(engine, p.update_id, token, p.chat_id, text, deps, (tx) => stillAllowed(tx, p.chat_id, holder, token, env), pending?.lease ?? null, markup);
   } catch (e) {
     if (e instanceof DeferJobError) throw e;
     const code = telegramErrorCode(e);
@@ -453,6 +518,119 @@ export async function runTelegramUpdateJob(
   }
   await setUpdateState(engine, p.update_id, "answered");
   return { update_id: p.update_id, outcome, chars: text.length };
+}
+
+/** Typed text the rule would call a note or a question: no command, not forwarded. The model reads only these. */
+function isPlain(p: TelegramJobPayload): boolean {
+  return p.forwarded !== true && !(p.text ?? "").trim().startsWith("/");
+}
+
+type DigestItem = { n: number; loop: { id: number; summary: string } };
+
+/**
+ * What a plain message means, with the digest it may be about: the one it
+ * replies to, or (not a reply at all) the chat's latest digest from the last
+ * day. Only items still open are offered to the model, by their digest number.
+ */
+async function readIntent(
+  engine: Engine, p: TelegramJobPayload, memberId: string | null, deps: TelegramJobDeps,
+): Promise<{ intent: TelegramIntent | null; actor: Actor | null; items: DigestItem[] }> {
+  const actor = await actorFor(engine, memberId);
+  let items: DigestItem[] = [];
+  if (actor !== null) {
+    const ids = p.reply_to !== undefined
+      ? await digestLoopIds(engine, p.chat_id, p.reply_to.message_id, actor.recipient)
+      : (await recentDigest(engine, p.chat_id, actor.recipient))?.loopIds ?? null;
+    if (ids !== null) items = (await digestItems(engine, actor, ids)).filter((i) => i.loop.status === "open");
+  }
+  const intent = await classifyIntent(
+    { text: p.text ?? "", items: items.map((i) => ({ n: i.n, summary: i.loop.summary })), replyTo: p.reply_to?.text ?? null },
+    deps.intentLlm,
+  );
+  return { intent, actor, items };
+}
+
+/** Apply a reply about digest items: close the ones it names (or all), and answer with what changed and an Undo. */
+async function applyFeedback(
+  engine: Engine, updateId: number, chatId: string, actor: Actor, intent: Extract<TelegramIntent, { kind: "digest_feedback" }>, items: DigestItem[],
+  lang: IntentLang,
+): Promise<{ text: string; markup: InlineKeyboard | null }> {
+  if (intent.action === "keep") return { text: keptText(lang), markup: null };
+  const named = intent.items;
+  const chosen = named === "all" ? items : items.filter((i) => named.includes(i.n));
+  const r = await applyLoopAction(engine, actor, intent.action, chosen.map((i) => i.loop.id));
+  const number = new Map(chosen.map((i) => [i.loop.id, i.n]));
+  if (r.changed.length > 0) await recordUndo(engine, updateId, chatId, r.changed.map((l) => l.id));
+  return {
+    text: actionReply(lang, intent.action, r.changed.map((l) => ({ n: number.get(l.id) ?? 0, summary: l.summary })), r.refused.length),
+    markup: r.changed.length > 0 ? undoMarkup(updateId, lang) : null,
+  };
+}
+
+/** The reply a first run of this update sent (or meant to): what it closed, still closed, with its Undo. */
+async function replayFeedback(
+  engine: Engine, updateId: number, actor: Actor, closed: number[], lang: IntentLang,
+): Promise<{ text: string; markup: InlineKeyboard | null }> {
+  // Numbered by their place in what was closed; the action read from the loops, not from a second model answer.
+  const items = await digestItems(engine, actor, closed);
+  const action = items.length > 0 && items.every((i) => i.loop.status === "done") ? "done" : "not_needed";
+  return { text: actionReply(lang, action, items.map((i) => ({ n: i.n, summary: i.loop.summary })), 0), markup: undoMarkup(updateId, lang) };
+}
+
+/**
+ * A press of one of the bot's buttons. The chat is checked as for a message;
+ * the data names one action and one id (actions.ts parseCallbackData), and
+ * the loop is acted on only when the digest under which the button sits, in
+ * this chat and for its holder, listed it (an Undo: only loops its reply
+ * closed), within the holder's write scope. The press is always answered (a
+ * short toast); the digest is redrawn with its marks and buttons, or an Undo's
+ * message loses its button. Nothing here calls a model.
+ */
+async function runButton(
+  engine: Engine, p: TelegramJobPayload, holder: { memberId: string | null; linkId: string }, token: string, env: NodeJS.ProcessEnv,
+  deps: TelegramJobDeps,
+): Promise<Record<string, unknown>> {
+  const cb = p.callback!;
+  const allowed = () => stillAllowed(engine, p.chat_id, holder, token, env);
+  await setUpdateState(engine, p.update_id, "answering");
+  if (!(await allowed())) {
+    await setUpdateState(engine, p.update_id, "dropped");
+    return { update_id: p.update_id, skipped: "person_not_live" };
+  }
+  const action = parseCallbackData(cb.data);
+  const actor = action !== null ? await actorFor(engine, holder.memberId) : null;
+  let toast: string = TOASTS.gone;
+  let edit: { text: string | null; markup: InlineKeyboard } | null = null;
+  if (action !== null && actor !== null) {
+    if (action.kind === "undo") {
+      const ids = await undoLoops(engine, action.updateId, p.chat_id);
+      if (ids !== null) {
+        const r = await applyLoopAction(engine, actor, "reopen", ids);
+        toast = TOASTS.undone(r.changed.length);
+        edit = { text: cb.text !== undefined ? cutText(`${cb.text}\n\n↩ ${toast}`, 4096) : null, markup: { inline_keyboard: [] } };
+      }
+    } else {
+      const ids = await digestLoopIds(engine, p.chat_id, cb.message_id, actor.recipient);
+      if (ids !== null && ids.includes(action.loopId)) {
+        const r = await applyLoopAction(engine, actor, action.kind, [action.loopId]);
+        toast = r.changed.length > 0
+          ? action.kind === "reopen" ? TOASTS.reopened : action.kind === "done" ? TOASTS.done : TOASTS.notNeeded
+          : r.already.length > 0 ? TOASTS.already : TOASTS.refused;
+        edit = await redrawDigest(engine, actor, cb.text ?? null, ids);
+      }
+    }
+  }
+  const call = deps.fetch ? { fetch: deps.fetch } : {};
+  // Best effort: a press not answered only spins a little longer in the app.
+  await telegramCall(token, "answerCallbackQuery", { callback_query_id: cb.id, text: toast }, call).catch(() => {});
+  if (edit !== null && edit.text !== null && (await allowed())) {
+    // "message is not modified" and the like change nothing that matters.
+    await telegramCall(token, "editMessageText", {
+      chat_id: p.chat_id, message_id: cb.message_id, text: edit.text, reply_markup: edit.markup, link_preview_options: { is_disabled: true },
+    }, call).catch(() => {});
+  }
+  await setUpdateState(engine, p.update_id, "answered");
+  return { update_id: p.update_id, outcome: "button", toast };
 }
 
 export function registerTelegramHandler(storage: Storage, deps: TelegramJobDeps = {}): void {
