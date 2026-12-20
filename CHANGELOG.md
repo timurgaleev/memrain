@@ -48,6 +48,8 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.40.0] — 2026-12-20
+
 ### Added
 
 - Telegram understands plain messages: a short Haiku call reads each one, in any language, as a question, a note, or feedback on the morning digest, so a question without a question mark is answered instead of saved. `/ask` and `/note` still do what they say, a forwarded message is still a note, and if the model fails or the budget refuses, a message ending in `?` is a question and anything else a note, as before. Spend is booked as `telegram-intent`. "Saved" and the new replies come in the message's language (English, Russian, German).
