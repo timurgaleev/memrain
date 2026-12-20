@@ -12,8 +12,8 @@ import { getPage, putPage } from "../src/core/pages.ts";
 import { getFactsQueue } from "../src/core/facts-queue.ts";
 import { EXTRACTION_ELIGIBLE_TYPES } from "../src/core/facts-extract.ts";
 import { __allowLoopbackForTests } from "../src/core/net/guarded-fetch.ts";
-import { parseFeed, renderWork, syncPublishedWorks, WORK_PAGE_TYPE, workSlug } from "../src/core/published-works.ts";
-import { extractWikilinks } from "../src/core/links.ts";
+import { feedLabel, parseFeed, renderWork, syncPublishedWorks, WORK_PAGE_TYPE, workSlug } from "../src/core/published-works.ts";
+import { extractMarkdownLinks, extractWikilinks } from "../src/core/links.ts";
 import { parsePublishedFeeds, publishedWorksTargets } from "../src/core/published-works-config.ts";
 import { validateConfigValue } from "../src/core/runtime-config-schema.ts";
 import { deterministicEmbed } from "./det-embed.ts";
@@ -144,6 +144,20 @@ describe("syncPublishedWorks", () => {
       key: "k", title: "t", url: "https://example.org/?q=[[Secret]]", published: null, summary: "",
     });
     expect(extractWikilinks(body)).toEqual([]);
+  });
+
+  it("a link cannot plant a markdown link to another page", () => {
+    const body = renderWork("https://feed.example/rss", "[Feed](people/owner)", {
+      key: "k", title: "t", url: null, published: null, summary: "See [notes](people/alice) and [x](../private/plan.md)",
+    });
+    expect(extractMarkdownLinks(body, "works/t-0123456789")).toEqual([]);
+  });
+
+  it("a token in the feed's path never reaches the label", () => {
+    expect(feedLabel("https://feeds.example.com/private/a1b2c3d4e5f6a7b8c9d0/rss.xml")).toBe("https://feeds.example.com/private/…/rss.xml");
+    expect(feedLabel("https://host.example/f/0f8fad5b-d9cb-469f-a165-70867728950e.rss")).toBe("https://host.example/f/…");
+    expect(feedLabel("https://www.youtube.com/feeds/videos.xml?channel_id=UC123")).toBe("https://www.youtube.com/feeds/videos.xml?channel_id=…");
+    expect(feedLabel("https://blog.example/feed/atom")).toBe("https://blog.example/feed/atom");
   });
 
   it("a second run changes nothing, and an owner edit is kept", async () => {

@@ -34,7 +34,7 @@ what the operator tells it to fetch:
 | GitHub (connector, off by default) | Issues and pull requests of the repositories a fine-grained, read-only token can see: title, state, labels and description. |
 | Webhooks such as VoiceNotes (off until the operator creates a hook URL) | What the sender posts to its hook URL, for example a voice note's transcript. |
 | Telegram bot (off until the operator sets a bot token) | Messages sent to the operator's own bot from a chat the operator linked and confirmed. |
-| Published works feeds (off until the operator sets `MEMRAIN_PUBLISHED_FEEDS`) | The operator's own feed URLs (RSS, Atom or a YouTube channel feed), fetched every 6 hours and only from public internet addresses: per work its title, date, link and the feed's own summary. Nothing else is fetched from the feed's site, and a feed URL's query values are not shown on the page. |
+| Published works feeds (off until the operator sets `MEMRAIN_PUBLISHED_FEEDS`) | The operator's own feed URLs (RSS, Atom or a YouTube channel feed), fetched every 6 hours and only from public internet addresses: per work its title, date, link and the feed's own summary. Nothing else is fetched from the feed's site, and a token in a feed URL (its query values, or a long path segment with a digit) is not shown on the page. |
 
 Connectors are off unless the operator sets a connector key, turns on
 `MEMRAIN_CONNECTORS_ENABLED`, connects an account from the admin panel and

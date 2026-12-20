@@ -195,11 +195,21 @@ export function workSlug(feedUrl: string, work: Work): string {
   return `works/${words ? `${words}-` : ""}${hash}`;
 }
 
-/** A feed URL as shown: query values replaced, since a private feed carries its token there. */
+/**
+ * A feed URL as shown: query values replaced, and so is a path segment that
+ * looks like a token (16 characters or more with a digit), since a private feed
+ * carries its token in one or the other.
+ * shortcut: a long path segment with a digit is hidden even when it is a plain
+ * name; widen the rule only if owners miss their feed's name in the label.
+ */
 export function feedLabel(feedUrl: string): string {
   const u = new URL(feedUrl);
+  const path = u.pathname
+    .split("/")
+    .map((seg) => (seg.length >= 16 && /\d/.test(seg) ? "…" : seg))
+    .join("/");
   const query = [...u.searchParams.keys()].map((k) => `${encodeURIComponent(k)}=…`).join("&");
-  return `${u.origin}${u.pathname}${query ? `?${query}` : ""}`;
+  return `${u.origin}${path}${query ? `?${query}` : ""}`;
 }
 
 /** A URL in a page: brackets encoded, so it cannot open a wikilink. */
@@ -207,9 +217,9 @@ function pageUrl(url: string): string {
   return url.replaceAll("[", "%5B").replaceAll("]", "%5D");
 }
 
-/** Outside text cannot open a wikilink either. */
+/** Outside text cannot open a wikilink or a markdown link to another page either. */
 function defuse(text: string): string {
-  return neutralizeOutsideText(text).replaceAll("[[", "[\\[");
+  return neutralizeOutsideText(text).replaceAll("[[", "[\\[").replaceAll("](", "]\\(");
 }
 
 export function renderWork(feedUrl: string, feedTitle: string | null, work: Work): string {
