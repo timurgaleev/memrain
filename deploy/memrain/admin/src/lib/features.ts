@@ -28,8 +28,8 @@ export interface FeatureItem {
   key: string;
   /** Only on a card with several switches. */
   name?: string;
-  /** "amount": the daily limit; "choice": one of `choices`. */
-  kind?: "amount" | "choice";
+  /** "amount": the daily limit; "choice": one of `choices`; "time": a time of day (HH:MM); "timezone": an IANA zone. */
+  kind?: "amount" | "choice" | "time" | "timezone";
   choices?: readonly { value: string; label: string }[];
   /** The cost line when the docs mark the key as paid; a free key reads "Free". */
   cost?: (caps: Caps) => string;
@@ -150,15 +150,23 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
     title: "Mail and messages",
     features: [
       {
-        id: "digest", name: "Morning digest", purpose: "Today's events, open promises and replies owed, on Telegram at 07:00.",
-        help: "One message a day to your confirmed Telegram chats. Nothing is sent on an empty day. Send /digest off in the chat to stop it.",
+        id: "digest", name: "Morning digest", purpose: "Today's events, open promises and replies owed, on Telegram every morning.",
+        help: "One message a morning to your confirmed Telegram chats: today's calendar, open promises and what waits on you. "
+          + "A day with nothing in it gets a short \"Nothing waits for you\" message. "
+          + "Each item has Done and Not needed buttons, with Undo after a press, and a reply to the digest (\"2 and 3 are done\") closes what it names. "
+          + "It goes out at the time and in the time zone set here. Send /digest off in your chat to stop it, /digest on to start it again.",
         needs: [{ kind: "telegram" }, daemons, { kind: "task", daemon: "digest", label: "Morning digest" }],
-        items: [{ key: "MEMRAIN_DIGEST" }],
+        items: [
+          { key: "MEMRAIN_DIGEST", name: "Send it" },
+          { key: "MEMRAIN_DIGEST_TIME", name: "Time", kind: "time" },
+          { key: "MEMRAIN_DIGEST_TIMEZONE", name: "Time zone", kind: "timezone" },
+        ],
       },
       {
         id: "reply-judge", name: "Close what needs no answer", purpose: "Notices, forwarded FYIs, cold pitches and mail you already answered leave your list and the morning digest.",
-        help: "A cheap model looks at each reply, invitation, promise and decision Memrain thinks waits on you, together with what your brain knows about the person: what you wrote to them later in other mail or chats, earlier items with them and how you ended those, their person page, and later notes and meetings that name them. It closes what does not need you and keeps a short reason. The digest then lists only what does, and counts what is not checked yet. Undo one with memrain waiting reopen; preview with memrain waiting judge --dry-run.",
+        help: "A cheap model looks at each reply, invitation, promise and decision Memrain thinks waits on you, together with what your brain knows about the person: what you wrote to them later in other mail or chats, earlier items with them and how you ended those, their person page, and later notes and meetings that name them. It closes what does not need you and keeps a short reason. The digest then lists only what does, and counts what is not checked yet. Each closed item keeps its reason, and a newer message from the person brings it back for a fresh look. See and bring back anything it set aside under Activity → Notifications, in What Memrain set aside.",
         needs: [{ kind: "mailbox" }, daemons, { kind: "task", daemon: "loops_reply_judge", label: "Close what needs no answer" }],
+        link: { href: "#notifications", label: "See what it set aside" },
         items: [{ key: "MEMRAIN_LOOPS_REPLY_JUDGE", gated: true, cost: (c) => `Haiku, up to ${c("MEMRAIN_DAEMON_LOOPS_REPLY_JUDGE_MAX_USD_PER_DAY", "1")} a day` }],
       },
       {
@@ -237,6 +245,34 @@ export function nextValue(s: SettingView): string | null {
   if (s.locked) return s.value ?? s.default;
   if (s.dbValue !== null) return s.dbValue;
   return s.pendingRestart ? s.default : s.value ?? s.default;
+}
+
+const DIGEST_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+/** The time a time-of-day row holds after the next restart, as HH:MM; 07:00 (the documented default) otherwise. */
+export function timeValue(s: SettingView): string {
+  const v = (nextValue(s) ?? "").trim();
+  return DIGEST_TIME_RE.test(v) ? v : "07:00";
+}
+
+/** Whether a time-of-day draft can be saved. */
+export function validTime(v: string): boolean {
+  return DIGEST_TIME_RE.test(v.trim());
+}
+
+/** The zone a time-zone row holds after the next restart: its own, else the brain's MEMRAIN_TIMEZONE, else Europe/Berlin. */
+export function zoneValue(s: SettingView, settings: readonly SettingView[]): string {
+  const own = (nextValue(s) ?? "").trim();
+  if (own !== "") return own;
+  const brain = settings.find((x) => x.key === "MEMRAIN_TIMEZONE");
+  const v = brain ? (nextValue(brain) ?? "").trim() : "";
+  return v !== "" ? v : "Europe/Berlin";
+}
+
+/** Every IANA zone this browser knows, with `current` kept in the list even when the browser does not know it. */
+export function zoneChoices(current: string): string[] {
+  const known = (Intl as { supportedValuesOf?: (key: string) => string[] }).supportedValuesOf?.("timeZone") ?? [];
+  return [...new Set([...known, "UTC", current])].filter((z) => z !== "").sort();
 }
 
 /** The daily limit after the next restart, as dollars; null when there is none (blank, malformed or negative is off). */

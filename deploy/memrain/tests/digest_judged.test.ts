@@ -52,9 +52,10 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const slug = `mail/t/${n}`;
       await putPage(db.storage, { slug, markdown_body: summary, title: summary, source_id: "mail", written_by: "connector-mail" });
       const r = await e.query<{ id: number }>(
-        `INSERT INTO open_loops (source_id, dedup_key, loop_type, detector, kind, page_slug, summary, opened_at, last_activity_at)
-         VALUES ('mail', $1, $2, 'deterministic', 'mail', $3, $4, '2026-12-16T09:00:00Z', '2026-12-16T09:00:00Z') RETURNING id`,
-        [`k${n++}`, type, slug, summary],
+        `INSERT INTO open_loops (source_id, dedup_key, loop_type, detector, kind, page_slug, summary, counterparty_label, opened_at, last_activity_at)
+         VALUES ('mail', $1, $2, 'deterministic', 'mail', $3, $4, $5, '2026-12-16T09:00:00Z', '2026-12-16T09:00:00Z') RETURNING id`,
+        // The label as loops/detect.ts writes it into the summary.
+        [`k${n++}`, type, slug, summary, /^(?:Reply owed to|You promised) (.+?): "/.exec(summary)?.[1] ?? null],
       );
       const id = Number(r.rows[0]!.id);
       if (verdict.check !== null) {
@@ -98,34 +99,50 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
 
       const access = await chatOwnerAccess(e, "operator");
       const data = await readDigest(e, access, DAY, BERLIN, { judged: true });
-      const text = formatDigest(data, DAY, BERLIN)!;
-      expect(text).toContain(`2. Reply owed to Cora: "Staging access" (2 days) - asks for staging access by Friday`);
-      expect(text).not.toContain("[evidence:");
-      expect(text).toContain(`Reply owed to Sam: "Invoice" (2 days) - reopened by the owner`);
-      expect(text).toContain("Call the notary back");
-      expect(text).toContain(`You promised Dana: "Send the deck" (2 days) - deck not sent yet`);
-      expect(text).not.toContain("Website feedback");
-      expect(text).not.toContain("Opportunity");
-      expect(text).toContain("2 more open items not checked yet");
-      expect(text).toContain("STANDUP");
-      expect(text).toContain("FOCUS_TIME");
-      expect(text).not.toContain("DECLINED_TALK");
-      expect(text).not.toContain("COLLEAGUE_OFFSITE");
+      const text = formatDigest(data, DAY, BERLIN);
+      // The busy day, whole: no evidence slug, the reopen as the reader's own act, the unchecked ones only counted,
+      // no declined or foreign event.
+      expect(text).toBe([
+        "☀️ <b>Good morning.</b> 2 meetings · 4 things wait for you",
+        "Friday, 18 December",
+        "",
+        "<b>📅 Today</b>",
+        "10:00  FOCUS_TIME",
+        "10:00  STANDUP · Anna",
+        "",
+        "<b>🤝 Your promises</b>",
+        "1. <b>Dana</b> — Send the deck",
+        "<i>deck not sent yet · since 16 Dec</i>",
+        "",
+        "<b>✉️ Waiting on you</b>",
+        "2. <b>Cora</b> — Staging access",
+        "<i>asks for staging access by Friday · since 16 Dec</i>",
+        "3. <b>Sam</b> — Invoice",
+        "<i>reopened by you · since 16 Dec</i>",
+        "4. Call the notary back",
+        "<i>since 17 Dec</i>",
+        "",
+        "<i>Plus 2 more I haven't checked yet.</i>",
+        "",
+        "That's everything. Have a good Friday.",
+      ].join("\n"));
       expect(data).toMatchObject({ waitingTotal: 3, promisesTotal: 1, unchecked: 2, eventsTotal: 2 });
       const manual = Number((await e.query<{ id: number }>(`SELECT id FROM open_loops WHERE dedup_key = 'manual:1'`)).rows[0]!.id);
       expect(digestShownLoopIds(data).sort((a, b) => a - b)).toEqual([needed, reopened, promise, manual].sort((a, b) => a - b));
 
       // A day whose open loops all wait on the judge still gets one honest line, never an urgent list.
-      const only = formatDigest({ events: [], eventsTotal: 0, promises: [], promisesTotal: 0, waiting: [], waitingTotal: 0, unchecked: 1 }, DAY, BERLIN)!;
-      expect(only).toContain("1 open item not checked yet");
-      expect(formatDigest({ events: [], eventsTotal: 0, promises: [], promisesTotal: 0, waiting: [], waitingTotal: 0, unchecked: 0 }, DAY, BERLIN)).toBeNull();
+      const only = formatDigest({ events: [], eventsTotal: 0, promises: [], promisesTotal: 0, waiting: [], waitingTotal: 0, unchecked: 1 }, DAY, BERLIN);
+      expect(only).toContain("Nothing waits for you\n");
+      expect(only).toContain("<i>1 thing I haven't checked yet.</i>");
+      expect(formatDigest({ events: [], eventsTotal: 0, promises: [], promisesTotal: 0, waiting: [], waitingTotal: 0, unchecked: 0 }, DAY, BERLIN))
+        .toContain("Nothing waits for you today.");
 
       // The down path: with the judge off every open loop is listed again, without reasons or a count line.
-      const off = formatDigest(await readDigest(e, access, DAY, BERLIN, { judged: false }), DAY, BERLIN)!;
+      const off = formatDigest(await readDigest(e, access, DAY, BERLIN, { judged: false }), DAY, BERLIN);
       expect(off).toContain("Website feedback");
       expect(off).toContain("Opportunity");
-      expect(off).not.toContain("not checked yet");
-      expect(off).not.toContain(" - asks for staging access");
+      expect(off).not.toContain("haven't checked yet");
+      expect(off).not.toContain("asks for staging access");
     } finally { await db.close(); }
   });
 

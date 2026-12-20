@@ -56,7 +56,7 @@ export function parseCallbackData(data: string): CallbackAction | null {
 
 export interface Actor {
   access: ChatOwnerAccess;
-  /** Where the owner may change loops; undefined: anywhere (no source held by anyone else). */
+  /** Where the owner may change loops: the owner's sources, never one a member holds. */
   writeScope: SourceScope;
   /** The digest recipient key (`operator`). */
   recipient: string;
@@ -76,7 +76,7 @@ export async function actorFor(engine: Engine, memberId: string | null): Promise
   const reads = access.readSources ?? (await readBrainAccess(engine)).allSources;
   const own: string[] = [];
   for (const s of reads) if (!(await heldByMember(engine, s))) own.push(s);
-  return { access, recipient, writeScope: access.readSources === undefined && own.length === reads.length ? undefined : own };
+  return { access, recipient, writeScope: own };
 }
 
 const inScope = (scope: SourceScope, source: string | undefined): boolean =>
@@ -85,9 +85,9 @@ const inScope = (scope: SourceScope, source: string | undefined): boolean =>
 type Button = { text: string; callback_data: string };
 export type InlineKeyboard = { inline_keyboard: Button[][] };
 
-/** One item's row: Not needed and Done while open, Undo after a close from Telegram, nothing otherwise. */
+/** One item's row: Done and Not needed while open, Undo after a close from Telegram, nothing otherwise. */
 function itemRow(n: number, id: number, loop: Pick<OpenLoopRow, "status" | "closed_by"> | null): Button[] | null {
-  if (loop === null || loop.status === "open") return [{ text: `${n} ✕ Not needed`, callback_data: `n:${id}` }, { text: `${n} ✓ Done`, callback_data: `d:${id}` }];
+  if (loop === null || loop.status === "open") return [{ text: `${n} ✓ Done`, callback_data: `d:${id}` }, { text: `${n} ✕ Not needed`, callback_data: `n:${id}` }];
   if (loop.closed_by === "owner_not_needed" || loop.closed_by === "owner_done") return [{ text: `${n} ↩ Undo`, callback_data: `r:${id}` }];
   return null;
 }
@@ -178,13 +178,69 @@ async function statesFor(engine: Engine, actor: Actor, ids: readonly number[]): 
 
 const NUMBERED_LINE = /^(\d+)\. (?:[✕✓] )?/u;
 
+/** A formatting entity of a bot message as Telegram returns it; only the plain styles the bot itself sends are kept. */
+export interface MessageEntity { type: "bold" | "italic" | "underline" | "strikethrough"; offset: number; length: number }
+const ENTITY_TYPES: ReadonlySet<string> = new Set(["bold", "italic", "underline", "strikethrough"]);
+/** Entities kept from one message at most. */
+const MAX_ENTITIES = 200;
+const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+
+/** Index `i` of `text` falls between the two halves of one surrogate pair. */
+const splitsPair = (text: string, i: number): boolean =>
+  i > 0 && i < text.length && /[\uD800-\uDBFF]/.test(text[i - 1]!) && /[\uDC00-\uDFFF]/.test(text[i]!);
+
+/**
+ * A message's entities from Telegram, checked as untrusted input: only plain
+ * styles, whole numbers, inside `text` counted in UTF-16 code units (as
+ * Telegram counts) and never splitting a character, at most MAX_ENTITIES;
+ * anything else is dropped.
+ */
+export function cleanEntities(raw: unknown, text: string): MessageEntity[] {
+  if (!Array.isArray(raw)) return [];
+  const out: MessageEntity[] = [];
+  for (const e of raw.slice(0, MAX_ENTITIES)) {
+    if (typeof e !== "object" || e === null) continue;
+    const { type, offset, length } = e as Record<string, unknown>;
+    if (typeof type !== "string" || !ENTITY_TYPES.has(type) || !isCount(offset) || !isCount(length) || length === 0 || offset + length > text.length) continue;
+    if (splitsPair(text, offset) || splitsPair(text, offset + length)) continue;
+    out.push({ type: type as MessageEntity["type"], offset, length });
+  }
+  return out;
+}
+
+/**
+ * Entities after `removed` code units at `at` were replaced by `inserted`
+ * ones: those after the change move, one spanning it grows or shrinks, one
+ * that began inside the removed text starts after the insertion, and one left
+ * empty is dropped. An insertion exactly at an entity's start stays outside it.
+ */
+export function spliceEntities(entities: readonly MessageEntity[], at: number, removed: number, inserted: number): MessageEntity[] {
+  const delta = inserted - removed;
+  const start = (o: number) => (o < at ? o : o >= at + removed ? o + delta : at + inserted);
+  const end = (x: number) => (x <= at ? x : x >= at + removed ? x + delta : at);
+  return entities.flatMap((e) => {
+    const s = start(e.offset);
+    const length = end(e.offset + e.length) - s;
+    return length > 0 ? [{ ...e, offset: s, length }] : [];
+  });
+}
+
+/** Entities cut to a text now `length` code units long. */
+export function clipEntities(entities: readonly MessageEntity[], length: number): MessageEntity[] {
+  return entities.flatMap((e) => (e.offset >= length ? [] : [{ ...e, length: Math.min(e.length, length - e.offset) }]));
+}
+
 /**
  * The digest message redrawn after an action: each numbered item the person
  * may change marked ✕ (dropped) or ✓ (done) when closed, and its buttons
- * (Not needed and Done while open, Undo after a close from Telegram). The text
- * is the message as Telegram sent it back; only the markers change.
+ * (Done and Not needed while open, Undo after a close from Telegram). The text
+ * is the message as Telegram sent it back with its entities (bold, italic);
+ * only the marks change, and the entities move with them, so the formatting
+ * survives the edit.
  */
-export async function redrawDigest(engine: Engine, actor: Actor, text: string | null, loopIds: readonly number[]): Promise<{ text: string | null; markup: InlineKeyboard }> {
+export async function redrawDigest(
+  engine: Engine, actor: Actor, text: string | null, entities: readonly MessageEntity[], loopIds: readonly number[],
+): Promise<{ text: string | null; entities: MessageEntity[]; markup: InlineKeyboard }> {
   const states = await statesFor(engine, actor, loopIds);
   const rows: Button[][] = [];
   loopIds.forEach((id, i) => {
@@ -193,15 +249,29 @@ export async function redrawDigest(engine: Engine, actor: Actor, text: string | 
     const row = itemRow(i + 1, id, loop);
     if (row) rows.push(row);
   });
-  const marked = text === null ? null : text.split("\n").map((line) => {
+  const markup = { inline_keyboard: rows };
+  if (text === null) return { text: null, entities: [], markup };
+  const edits: Array<{ at: number; removed: number; inserted: string }> = [];
+  let lineStart = 0;
+  for (const line of text.split("\n")) {
     const m = NUMBERED_LINE.exec(line);
-    if (!m) return line;
-    const loop = states.get(loopIds[Number(m[1]) - 1] ?? -1);
-    if (loop === undefined) return line;
-    const mark = loop.status === "open" ? "" : loop.status === "done" ? "✓ " : "✕ ";
-    return `${m[1]}. ${mark}${line.slice(m[0].length)}`;
-  }).join("\n");
-  return { text: marked, markup: { inline_keyboard: rows } };
+    const loop = m ? states.get(loopIds[Number(m[1]) - 1] ?? -1) : undefined;
+    if (m && loop !== undefined) {
+      const mark = loop.status === "open" ? "" : loop.status === "done" ? "✓ " : "✕ ";
+      const at = lineStart + m[1]!.length + 2;
+      const removed = m[0].length - m[1]!.length - 2;
+      if (text.slice(at, at + removed) !== mark) edits.push({ at, removed, inserted: mark });
+    }
+    lineStart += line.length + 1;
+  }
+  let out = text;
+  let ents = [...entities];
+  // From the end, so each edit's place is still where it was found.
+  for (const e of edits.reverse()) {
+    out = `${out.slice(0, e.at)}${e.inserted}${out.slice(e.at + e.removed)}`;
+    ents = spliceEntities(ents, e.at, e.removed, e.inserted.length);
+  }
+  return { text: out, entities: ents, markup };
 }
 
 /** Remember which loops a reply in `chatId` closed, so its Undo, in that chat only, reopens exactly them. */
@@ -223,13 +293,13 @@ type Lang = "en" | "ru" | "de";
 const langOf = (l: IntentLang): Lang => (l === "ru" || l === "de" ? l : "en");
 
 const T: Record<Lang, {
-  saved: string; notNeeded: string; done: string; nothing: string; noDigest: string; kept: string; undo: string;
+  saved: string; notNeeded: (ns: string) => string; done: (ns: string) => string; nothing: string; noDigest: string; kept: string; undo: string;
   skipped: (n: number) => string;
 }> = {
   en: {
     saved: "Saved to your notes.",
-    notNeeded: "Marked as not needed:",
-    done: "Marked as done:",
+    notNeeded: (ns) => `Got it — marked not needed: ${ns}.`,
+    done: (ns) => `Got it — marked done: ${ns}.`,
     nothing: "Nothing changed: those items are closed already, or not yours to change here.",
     noDigest: "I can change digest items only from today's digest. Reply to the digest message, or use its buttons.",
     kept: "OK, they stay on your list.",
@@ -239,8 +309,9 @@ const T: Record<Lang, {
   // Russian, as escapes: the scrub audit keeps Cyrillic out of tracked source.
   ru: {
     saved: "\u0421\u043E\u0445\u0440\u0430\u043D\u0438\u043B \u0432 \u0437\u0430\u043C\u0435\u0442\u043A\u0438.",
-    notNeeded: "\u041E\u0442\u043C\u0435\u0442\u0438\u043B \u043A\u0430\u043A \u043D\u0435\u043D\u0443\u0436\u043D\u043E\u0435:",
-    done: "\u041E\u0442\u043C\u0435\u0442\u0438\u043B \u043A\u0430\u043A \u0441\u0434\u0435\u043B\u0430\u043D\u043D\u043E\u0435:",
+    // "Got it, marked as not needed: 2, 3." / "... as done: 2, 3."
+    notNeeded: (ns) => `\u041F\u043E\u043D\u044F\u043B \u2014 \u043E\u0442\u043C\u0435\u0442\u0438\u043B \u043A\u0430\u043A \u043D\u0435\u043D\u0443\u0436\u043D\u043E\u0435: ${ns}.`,
+    done: (ns) => `\u041F\u043E\u043D\u044F\u043B \u2014 \u043E\u0442\u043C\u0435\u0442\u0438\u043B \u043A\u0430\u043A \u0441\u0434\u0435\u043B\u0430\u043D\u043D\u043E\u0435: ${ns}.`,
     nothing: "\u041D\u0438\u0447\u0435\u0433\u043E \u043D\u0435 \u0438\u0437\u043C\u0435\u043D\u0438\u043B\u043E\u0441\u044C: \u044D\u0442\u0438 \u043F\u0443\u043D\u043A\u0442\u044B \u0443\u0436\u0435 \u0437\u0430\u043A\u0440\u044B\u0442\u044B \u0438\u043B\u0438 \u0438\u0445 \u043D\u0435\u043B\u044C\u0437\u044F \u043C\u0435\u043D\u044F\u0442\u044C \u043E\u0442\u0441\u044E\u0434\u0430.",
     noDigest: "\u041F\u0443\u043D\u043A\u0442\u044B \u0434\u0430\u0439\u0434\u0436\u0435\u0441\u0442\u0430 \u044F \u043C\u0435\u043D\u044F\u044E \u0442\u043E\u043B\u044C\u043A\u043E \u043F\u043E \u0441\u0435\u0433\u043E\u0434\u043D\u044F\u0448\u043D\u0435\u043C\u0443 \u0434\u0430\u0439\u0434\u0436\u0435\u0441\u0442\u0443. \u041E\u0442\u0432\u0435\u0442\u044C\u0442\u0435 \u043D\u0430 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435 \u0434\u0430\u0439\u0434\u0436\u0435\u0441\u0442\u0430 \u0438\u043B\u0438 \u043D\u0430\u0436\u043C\u0438\u0442\u0435 \u0435\u0433\u043E \u043A\u043D\u043E\u043F\u043A\u0438.",
     kept: "\u0425\u043E\u0440\u043E\u0448\u043E, \u043E\u043D\u0438 \u043E\u0441\u0442\u0430\u044E\u0442\u0441\u044F \u0432 \u0441\u043F\u0438\u0441\u043A\u0435.",
@@ -249,8 +320,8 @@ const T: Record<Lang, {
   },
   de: {
     saved: "In deinen Notizen gespeichert.",
-    notNeeded: "Als nicht nötig markiert:",
-    done: "Als erledigt markiert:",
+    notNeeded: (ns) => `Alles klar — als nicht nötig markiert: ${ns}.`,
+    done: (ns) => `Alles klar — als erledigt markiert: ${ns}.`,
     nothing: "Nichts geändert: diese Punkte sind schon geschlossen oder hier nicht änderbar.",
     noDigest: "Digest-Punkte ändere ich nur über den heutigen Digest. Antworte auf die Digest-Nachricht oder nutze ihre Knöpfe.",
     kept: "Gut, sie bleiben auf deiner Liste.",
@@ -273,16 +344,17 @@ export function actionReply(
   const t = T[langOf(lang)];
   if (changed.length === 0) return t.nothing;
   const lines = changed.map((c) => `${c.n}. ${cutText(c.summary.replace(/\s+/g, " ").trim(), 120)}`);
-  return [action === "done" ? t.done : t.notNeeded, ...lines, ...(notChanged > 0 ? ["", t.skipped(notChanged)] : [])].join("\n");
+  const ns = changed.map((c) => c.n).join(", ");
+  return [action === "done" ? t.done(ns) : t.notNeeded(ns), ...lines, ...(notChanged > 0 ? ["", t.skipped(notChanged)] : [])].join("\n");
 }
 
 /** Toasts a button press answers with (Telegram shows them for a moment). */
 export const TOASTS = {
-  notNeeded: "Marked as not needed.",
-  done: "Marked as done.",
-  reopened: "Back on your list.",
+  notNeeded: "Removed. Tap Undo if that was wrong.",
+  done: "Done ✓",
+  reopened: "Back on the list.",
   already: "That item changed already.",
   refused: "This item cannot be changed from here.",
   gone: "This button no longer works.",
-  undone: (n: number) => (n === 0 ? "Nothing to undo." : `Reopened ${n} item${n === 1 ? "" : "s"}.`),
+  undone: (n: number) => (n === 0 ? "Nothing to undo." : "Back on the list."),
 } as const;

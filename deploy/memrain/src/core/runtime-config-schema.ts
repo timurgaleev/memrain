@@ -6,6 +6,7 @@ import { parsePrivateSenders, PRIVATE_SENDERS_ENV } from "./connectors/mail-tier
 import { parsePricingOverrides, PRICING_OVERRIDES_ENV } from "./pricing-overrides.ts";
 import { parseJobQuota } from "./jobs/admission.ts";
 import { parsePublishedFeeds, PUBLISHED_FEEDS_ENV } from "./published-works-config.ts";
+import { parseDigestTime, validTimeZone } from "./digest/daemon.ts";
 
 export type ConfigValueType = "flag" | "int" | "string";
 
@@ -120,6 +121,8 @@ export const CONFIG_KEY_TYPES: Readonly<Record<string, ConfigValueType>> = {
   MEMRAIN_DEEP_SYNTH_MAX_QUESTIONS: "int",
   MEMRAIN_DEPLOYMENT_IDENTITY: "string",
   MEMRAIN_DIGEST: "flag",
+  MEMRAIN_DIGEST_TIME: "string",
+  MEMRAIN_DIGEST_TIMEZONE: "string",
   MEMRAIN_DOCTOR_JOB_WEDGE_SEC: "int",
   MEMRAIN_DOCTOR_PER_SOURCE: "flag",
   MEMRAIN_DREAM_INTERVAL_S: "int",
@@ -445,6 +448,14 @@ export function validateConfigValue(key: string, value: string, force = false): 
     } catch (err) {
       return { ok: false, error: `${canon} ${err instanceof Error ? err.message : String(err)}` };
     }
+  }
+  if (canon === "MEMRAIN_DIGEST_TIME" && parseDigestTime(value) === null) {
+    return { ok: false, error: `${canon} takes a time of day as HH:MM, 24-hour (07:00)` };
+  }
+  if (canon === "MEMRAIN_DIGEST_TIMEZONE") {
+    const tz = validTimeZone(value);
+    if (tz === null) return { ok: false, error: `${canon} takes an IANA time zone such as Europe/Berlin or America/New_York` };
+    return { ok: true, value: tz };
   }
   if (canon === PRIVATE_SENDERS_ENV) {
     const { invalid } = parsePrivateSenders(value);

@@ -11,6 +11,7 @@ import type { RouteName } from "../lib/route.ts";
 import { navPlace } from "../lib/nav.ts";
 import type { NotificationList } from "../admin-types.ts";
 import { ChannelsCard } from "./NotificationChannels.tsx";
+import { SetAsideList } from "../components/SetAsideList.tsx";
 import { SettingsSection } from "../components/SettingsSection.tsx";
 import { notificationSettings } from "../lib/settings.ts";
 
@@ -72,11 +73,10 @@ export function NotificationsPage({ param, onChange }: { param: string | null; o
               Morning digest: {r.digest.on ? "on" : "off"}
               {r.digest.last_sent_at !== null && `, last sent ${fmtAgo(r.digest.last_sent_at, now)}`}{" "}
               <InfoTip label="Morning digest">
-                At 07:00 (Berlin time) each person gets one Telegram message with today's calendar, the promises they
-                have not kept yet and what waits on them, only from what they may read. Nothing is sent on an empty day.
-                You get it while it is on; a member gets it after sending /digest on to the bot, and anyone stops it
-                with /digest off. To turn it on, set MEMRAIN_DIGEST=1 and enable the digest daemon (memrain daemons
-                enable digest).
+                Every morning you get one Telegram message with today's calendar, the promises you have not kept yet
+                and what waits on you; a day with nothing in it gets a short "Nothing waits for you". You get it while
+                it is on, and /digest off in your chat stops it. Turn it on and choose the time and time zone under{" "}
+                <a href="#features">Features → Morning digest</a>.
               </InfoTip>
             </p>
             {!r.external_delivery && r.notifications.some((n) => n.kind === "telegram_webhook_lost" && n.resolved_at === null) && (
@@ -129,6 +129,8 @@ export function NotificationsPage({ param, onChange }: { param: string | null; o
           </>
         )}
       </Section>
+
+      <SetAsideList load={api.setAside} bringBack={api.bringBack} />
 
       <ChannelsCard />
 

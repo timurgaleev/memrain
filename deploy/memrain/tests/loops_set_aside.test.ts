@@ -1,0 +1,147 @@
+/**
+ * "What Memrain set aside" in the admin (core/loops/set-aside.ts,
+ * http/set-aside.ts): the loops the reply judge closed and the ones closed from
+ * Telegram, listed for the owner and brought back.
+ * Value: protects=the owner seeing and reopening what the judge or a Telegram tap closed, only in the owner's own
+ * sources; fails_when=the evidence slug or an address shows, paging skips or repeats a row, Bring back leaves the
+ * judge free to close it again, or a loop in a source someone else holds (kept from a database with members) is
+ * listed or reopened.
+ */
+import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { storageEngines } from "./helpers/storage-engines.ts";
+import type { Storage } from "../src/core/storage.ts";
+import type { Engine } from "../src/core/engine/interface.ts";
+import { registerSource } from "../src/core/sources.ts";
+import { putPage } from "../src/core/pages.ts";
+import { addMember, type MemberActor } from "../src/core/members.ts";
+import { setOwner } from "../src/core/brain-owner.ts";
+import { replyCheckKeySql } from "../src/core/loops/daemon.ts";
+import { setOwnerReadsMembers } from "../src/core/member-isolation.ts";
+import { handleAdminApi } from "../src/http/admin-api.ts";
+import { actorFor } from "../src/core/telegram/actions.ts";
+
+setDefaultTimeout(120_000);
+
+const OPS: MemberActor = { actor: "ops", via: "cli" };
+const HOST = "https://brain.example.test";
+type Page = { items: Array<{ id: number; kind: string; name: string | null; subject: string; reason: string | null; closed_by: string }>; next_cursor: string | null };
+
+for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) describe(`set-aside list (${name})`, () => {
+  let db: { storage: Storage; close: () => Promise<void> };
+  let e: Engine;
+  let n = 0;
+  /** A closed loop on its own page, closed `minutesAgo` minutes ago. */
+  const closed = async (source: string, closedBy: string, minutesAgo: number, opts: { slug?: string; reason?: string; label?: string } = {}) => {
+    const slug = opts.slug ?? `mail/m${n}`;
+    await putPage(db.storage, { slug, markdown_body: "x", title: "x", source_id: source, written_by: "connector-mail" });
+    const label = opts.label ?? `Cora Lind <cora${n}@example.test>`;
+    const r = await e.query<{ id: number }>(
+      `INSERT INTO open_loops (source_id, dedup_key, loop_type, detector, kind, page_slug, summary, counterparty_label, opened_at, last_activity_at,
+                               status, closed_at, closed_by, reply_check, reply_check_reason)
+       VALUES ($1, $2, 'unanswered_inbound', 'deterministic', 'mail', $3, $4, $5, now() - interval '3 days', now() - interval '3 days',
+               $6, now() - make_interval(mins => $7), $8, $9, $10) RETURNING id`,
+      [source, `k${n}`, slug, `Reply owed: ${label}: "Subject ${n}"`, label, closedBy === "owner_done" ? "done" : "dropped", minutesAgo, closedBy,
+        closedBy === "not_reply_needed" ? "not_needed" : null, opts.reason ?? null],
+    );
+    n++;
+    return Number(r.rows[0]!.id);
+  };
+  const admin = async (path: string, body?: unknown) => {
+    const r = new Request(`${HOST}${path}`, { ...(body === undefined ? {} : { method: "POST", body: JSON.stringify(body) }), headers: { origin: HOST } });
+    return (await handleAdminApi(r, new URL(r.url), { storage: db.storage, requireAdmin: () => true }))!;
+  };
+  const ids = (p: Page) => p.items.map((i) => i.id);
+  const row = async (id: number) => (await e.query<{ status: string; closed_by: string | null; reply_check: string | null; fresh: boolean }>(
+    `SELECT status, closed_by, reply_check, reply_check_key = ${replyCheckKeySql("")} AS fresh FROM open_loops WHERE id = $1`, [id])).rows[0]!;
+
+  let oraJudged = 0, oraNotNeeded = 0, oraDone = 0, heldJudged = 0;
+  beforeAll(async () => {
+    db = await open();
+    e = db.storage.engine();
+    for (const id of ["person-ora", "held"]) await registerSource(e, { id, kind: "vault", pathPrefix: `/${id}` });
+    await addMember(e, "ora", { personalSource: "person-ora" }, OPS);
+    await setOwner(e, "ora");
+    // A member row kept from a database with members, holding its own source.
+    await e.query(`INSERT INTO members (id, personal_source_id) VALUES ('kept', 'held')`);
+    oraJudged = await closed("person-ora", "not_reply_needed", 1, { reason: "a newsletter, no question to you [evidence: people/cora-lind]" });
+    oraNotNeeded = await closed("person-ora", "owner_not_needed", 2, { reason: "owner: not needed" });
+    oraDone = await closed("person-ora", "owner_done", 3);
+    await closed("person-ora", "reply", 4); // closed by a reply: never listed
+    heldJudged = await closed("held", "not_reply_needed", 5, { reason: "an automatic notice" });
+  });
+  afterAll(async () => {
+    await db.close();
+  });
+
+  // Value: protects=the owner's three tabs in plain words; fails_when=the evidence slug or an address shows, a loop
+  // closed by a reply is listed, or a loop in a source someone else holds shows.
+  it("lists the owner's closes by kind, with the reason and without addresses", async () => {
+    const judged = await (await admin("/admin/api/loops/set-aside?kind=judge")).json() as Page;
+    expect(ids(judged)).toEqual([oraJudged]);
+    expect(judged.items[0]).toMatchObject({ kind: "judge", name: "Cora Lind", reason: "a newsletter, no question to you", closed_by: "memrain" });
+    expect(judged.items[0]!.subject).toMatch(/^Subject \d+$/);
+    expect(JSON.stringify(judged)).not.toContain("@example.test");
+    expect(JSON.stringify(judged)).not.toContain("evidence");
+    const notNeeded = await (await admin("/admin/api/loops/set-aside?kind=not_needed")).json() as Page;
+    expect(notNeeded.items).toMatchObject([{ id: oraNotNeeded, kind: "not_needed", reason: null, closed_by: "you" }]);
+    expect(ids(await (await admin("/admin/api/loops/set-aside?kind=done")).json() as Page)).toEqual([oraDone]);
+    expect((await admin("/admin/api/loops/set-aside?kind=everything")).status).toBe(400);
+    expect((await admin("/admin/api/loops/set-aside?cursor=1;DROP")).status).toBe(400);
+  });
+
+  // Value: protects=keyset paging over many rows; fails_when=a page repeats or skips a row, or the last page offers more.
+  it("pages most recently closed first without repeats", async () => {
+    const many: number[] = [];
+    for (let i = 0; i < 30; i++) many.push(await closed("person-ora", "owner_done", 100 + i));
+    const seen: number[] = [];
+    let cursor: string | null = null;
+    let pages = 0;
+    do {
+      const r: Response = await admin(`/admin/api/loops/set-aside?kind=done${cursor === null ? "" : `&cursor=${encodeURIComponent(cursor)}`}`);
+      const page = await r.json() as Page;
+      seen.push(...ids(page));
+      cursor = page.next_cursor;
+      pages++;
+    } while (cursor !== null && pages < 5);
+    expect(pages).toBe(2);
+    expect(seen).toEqual([oraDone, ...many]);
+  });
+
+  // Value: protects=Bring back as the owner's word on the current state; fails_when=the loop stays closed, the judge
+  // may close it again before a newer message, or a second press changes anything.
+  it("brings a loop back with the judge kept off it", async () => {
+    expect((await admin("/admin/api/loops/set-aside/bring-back", { id: oraJudged })).status).toBe(200);
+    expect(await row(oraJudged)).toEqual({ status: "open", closed_by: null, reply_check: "needed", fresh: true });
+    expect(ids(await (await admin("/admin/api/loops/set-aside?kind=judge")).json() as Page)).toEqual([]);
+    const again = await admin("/admin/api/loops/set-aside/bring-back", { id: oraJudged });
+    expect(again.status).toBe(409);
+    expect((await admin("/admin/api/loops/set-aside/bring-back", { id: "1" })).status).toBe(400);
+    expect((await admin("/admin/api/loops/set-aside/bring-back", { id: 99999999 })).status).toBe(404);
+  });
+
+  // Value: protects=the owner's scope; fails_when=the admin lists or reopens a loop in a source someone else holds,
+  // also while the owner reads that source.
+  it("keeps the admin off a source someone else holds, also while the owner reads it", async () => {
+    for (const on of [false, true]) {
+      await setOwnerReadsMembers(e, on);
+      const judged = await (await admin("/admin/api/loops/set-aside?kind=judge")).json() as Page;
+      expect(ids(judged)).not.toContain(heldJudged);
+      expect((await admin("/admin/api/loops/set-aside/bring-back", { id: heldJudged })).status).toBe(404);
+      expect((await row(heldJudged)).status).toBe("dropped");
+    }
+    await setOwnerReadsMembers(e, false);
+  });
+
+  // Value: protects=the owner's Telegram digest buttons; fails_when=while the owner reads a held source, a button press
+  // may close or reopen a loop in it (the write scope came back unlimited).
+  it("gives the owner's Telegram actor no held source, also while the owner reads it", async () => {
+    for (const on of [false, true]) {
+      await setOwnerReadsMembers(e, on);
+      const scope = (await actorFor(e, null))!.writeScope;
+      expect(scope).toBeDefined();
+      expect(scope).toContain("person-ora");
+      expect(scope).not.toContain("held");
+    }
+    await setOwnerReadsMembers(e, false);
+  });
+});

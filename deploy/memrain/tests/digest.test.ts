@@ -26,7 +26,7 @@ import { classifyTelegramMessage, runTelegramUpdateJob } from "../src/core/teleg
 import { DeferJobError } from "../src/core/jobs/types.ts";
 import { setDaemonEnabled } from "../src/core/daemons/controls.ts";
 import { enqueueDueDaemons } from "../src/core/daemons/scheduler.ts";
-import { dayWindow, formatDigest, isAllDay, readDigest, type DigestData, type DigestLoop } from "../src/core/digest/content.ts";
+import { dayWindow, displayName, formatDigest, isAllDay, itemParts, readDigest, type DigestData, type DigestLoop } from "../src/core/digest/content.ts";
 import { digestTargets, digestWanted } from "../src/core/digest/daemon.ts";
 import { digestStatus, registerDigestDaemon, runDigestJob, SendPacer, settleDelivery } from "../src/core/digest/job.ts";
 import { seedGroup, seedGroupLeave, seedGroupMember, seedMember } from "./helpers/member-seed.ts";
@@ -63,39 +63,101 @@ describe("digest text", () => {
     ({ summary, loopType: "commitment_owed_by_me", openedAt: "2026-12-09T09:00:00.000Z", dueAt: null, remind: false, ...extra });
   const empty: DigestData = { events: [], eventsTotal: 0, promises: [], promisesTotal: 0, waiting: [], waitingTotal: 0 };
 
-  // Value: protects=an empty day sending nothing; fails_when=a digest with no event, promise or waiting item is written.
-  it("an empty day has no message", () => {
-    expect(formatDigest(empty, DAY, BERLIN)).toBeNull();
+  // Value: protects=an empty day still getting a short message (silence reads as a broken bot); fails_when=a day with
+  // no event, promise or waiting item sends nothing or a long digest.
+  it("an empty day gets a short message", () => {
+    expect(formatDigest(empty, DAY, BERLIN)).toBe("☀️ <b>Good morning.</b> Nothing waits for you today.\nFriday, 11 December\n\nEnjoy the quiet.");
   });
 
-  // Value: protects=a digest fitting one Telegram message even when many reminders fall on one day; fails_when=the text
-  // passes 4,096 characters, or the cut splits a surrogate pair.
-  it("is cut to one Telegram message", () => {
-    const promises = Array.from({ length: 60 }, (_, i) => loop(`Promised 😀 report ${i} `.padEnd(400, "x"), { remind: true }));
-    const text = formatDigest({ ...empty, promises, promisesTotal: 60 }, DAY, BERLIN)!;
+  // Value: protects=a digest fitting one Telegram message, cut between whole items; fails_when=the text passes 4,096
+  // characters, a cut leaves an open <b> or <i>, splits an item from its italic line, or keeps the closing line.
+  it("is cut to one Telegram message, on whole items", () => {
+    const promises = Array.from({ length: 60 }, (_, i) => loop(`Promised 😀 <b>report</b> ${i} `.padEnd(400, "&"), { remind: true }));
+    const text = formatDigest({ ...empty, promises, promisesTotal: 60 }, DAY, BERLIN);
     expect(text.length).toBeLessThanOrEqual(TELEGRAM_MESSAGE_MAX);
-    expect(text.endsWith("…")).toBe(true);
-    expect(text.startsWith("Good morning. Your day, Friday 11 December.")).toBe(true);
+    expect(text.endsWith("\n…")).toBe(true);
+    expect(text.startsWith("☀️ <b>Good morning.</b> 60 things wait for you\nFriday, 11 December")).toBe(true);
+    expect(text).not.toContain("That's everything");
+    for (const line of text.split("\n")) {
+      for (const tag of ["b", "i"]) expect(line.split(`<${tag}>`).length).toBe(line.split(`</${tag}>`).length);
+    }
+    const lines = text.split("\n");
+    const lastItem = lines.map((l) => /^\d+\. /.test(l)).lastIndexOf(true);
+    expect(lines[lastItem + 1]).toMatch(/^<i>since .*<\/i>$/);
+    expect(text).not.toContain("<b>report");
   });
 
-  // Value: protects=sections listing the top 5 with the rest counted, times in Berlin, and an RSVP due today or tomorrow
-  // flagged; fails_when=more than 5 items are listed, the count is wrong, a time is shown in UTC, or an RSVP due in
-  // three days is flagged urgent.
-  it("lists the top 5 per section, Berlin times, urgent RSVPs", () => {
+  // Value: protects=mail text never becoming markup; fails_when=a name, subject, reason, event title or organizer
+  // with <, >, & or " reaches Telegram unescaped.
+  it("escapes outside text", () => {
+    const evil = loop(`Reply owed to <script>x</script> & "Co" <a@b.de>: "Q&A <b>now</b>"`, {
+      loopType: "unanswered_inbound", counterparty: `<script>x</script> & "Co" <a@b.de>`, reason: "says </i><b>urgent</b> & more",
+    });
+    const plain = loop(`Do <i>this</i> & "that"`, { loopType: "unanswered_inbound" });
+    const events = [{ at: "2026-12-11T09:00:00.000Z", allDay: false, title: "<b>Board</b> & co", organizer: "\"Eve\" <e@x.de>" }];
+    const text = formatDigest({ ...empty, events, eventsTotal: 1, waiting: [evil, plain], waitingTotal: 2 }, DAY, BERLIN);
+    expect(text).toContain("1. <b>&lt;script&gt;x&lt;/script&gt; &amp; &quot;Co</b> — Q&amp;A &lt;b&gt;now&lt;/b&gt;\n<i>says &lt;/i&gt;&lt;b&gt;urgent&lt;/b&gt; &amp; more · since 9 Dec</i>");
+    expect(text).toContain("2. Do &lt;i&gt;this&lt;/i&gt; &amp; &quot;that&quot;\n<i>since 9 Dec</i>");
+    expect(text).toContain("10:00  &lt;b&gt;Board&lt;/b&gt; &amp; co · &quot;Eve&quot; &lt;e@x.de&gt;");
+    expect(text).not.toContain("<script>");
+  });
+
+  // Value: protects=an item read as its person and subject; fails_when=the email address shows, a bare address shows
+  // whole, or a loop without a counterparty loses its summary.
+  it("names the person without the address", () => {
+    expect(displayName("Jonas Paul Klatt <jpk@x.de>")).toBe("Jonas Paul Klatt");
+    expect(displayName("\"Klatt, Jonas\" <jpk@x.de>")).toBe("Klatt, Jonas");
+    expect(displayName("<jpk@x.de>")).toBe("jpk");
+    expect(displayName("jpk@x.de")).toBe("jpk");
+    expect(itemParts({ summary: `Reply owed to Jonas <j@x.de>: "Search Console"`, counterparty: "Jonas <j@x.de>" })).toEqual({ name: "Jonas", subject: "Search Console" });
+    expect(itemParts({ summary: "Call the notary back", counterparty: null })).toBeNull();
+    expect(itemParts({ summary: "Model wrote this", counterparty: "Jonas" })).toBeNull();
+  });
+
+  // Value: protects=sections listing the top 5 with the rest counted, times in Berlin, a due date instead of the age,
+  // and no "URGENT"; fails_when=more than 5 items are listed, the count is wrong, a time is shown in UTC, or a due day
+  // is named wrong.
+  it("lists the top 5 per section, Berlin times, due days", () => {
     const events = Array.from({ length: 7 }, (_, i) => ({ at: `2026-12-11T0${i + 1}:30:00.000Z`, allDay: false, title: `Meeting ${i}`, organizer: i === 0 ? "Anna" : null }));
+    const rsvp = (who: string, title: string, dueAt: string) => loop(`RSVP owed to ${who}: "${title}"`, { loopType: "rsvp_owed", counterparty: who, dueAt });
     const waiting = [
-      loop("RSVP owed to Anna: \"Board\"", { loopType: "rsvp_owed", dueAt: "2026-12-12T15:00:00.000Z" }),
-      loop("RSVP owed to Ben: \"Offsite\"", { loopType: "rsvp_owed", dueAt: "2026-12-14T09:00:00.000Z" }),
-      loop("Reply owed to Carl: \"Contract\"", { loopType: "unanswered_inbound", openedAt: "2026-12-10T08:00:00.000Z" }),
+      rsvp("Anna", "Board", "2026-12-11T15:00:00.000Z"),
+      rsvp("Ben", "Offsite", "2026-12-12T15:00:00.000Z"),
+      rsvp("Cleo", "Retro", "2026-12-14T09:00:00.000Z"),
+      rsvp("Dirk", "Party", "2026-12-24T18:00:00.000Z"),
+      loop("Reply owed to Carl: \"Contract\"", { loopType: "unanswered_inbound", counterparty: "Carl", openedAt: "2026-12-10T08:00:00.000Z" }),
     ];
-    const text = formatDigest({ ...empty, events, eventsTotal: 7, waiting, waitingTotal: 3 }, DAY, BERLIN)!;
-    expect(text).toContain("02:30 Meeting 0 (Anna)");
-    expect(text).toContain("06:30 Meeting 4");
+    const text = formatDigest({ ...empty, events, eventsTotal: 7, waiting, waitingTotal: 6 }, DAY, BERLIN);
+    expect(text.split("\n")[0]).toBe("☀️ <b>Good morning.</b> 7 meetings · 6 things wait for you");
+    expect(text).toContain("<b>📅 Today</b>\n02:30  Meeting 0 · Anna\n03:30  Meeting 1");
+    expect(text).toContain("06:30  Meeting 4\nand 2 more");
     expect(text).not.toContain("Meeting 5");
-    expect(text).toContain("and 2 more");
-    expect(text).toContain("1. URGENT RSVP owed to Anna: \"Board\"");
-    expect(text).toContain("2. RSVP owed to Ben: \"Offsite\" (2 days)");
-    expect(text).toContain("3. Reply owed to Carl: \"Contract\" (1 day)");
+    expect(text).not.toContain("URGENT");
+    expect(text).toContain("1. <b>Anna</b> — Board\n<i>asks for your answer · due today</i>");
+    expect(text).toContain("2. <b>Ben</b> — Offsite\n<i>asks for your answer · due tomorrow</i>");
+    expect(text).toContain("3. <b>Cleo</b> — Retro\n<i>asks for your answer · due Monday</i>");
+    expect(text).toContain("4. <b>Dirk</b> — Party\n<i>asks for your answer · due 24 Dec</i>");
+    expect(text).toContain("5. <b>Carl</b> — Contract\n<i>since 10 Dec</i>\nand 1 more");
+    expect(text.endsWith("\n\nThat's everything. Have a good Friday.")).toBe(true);
+  });
+
+  // Value: protects=the first line, the one a notification previews, counting only what the message shows; fails_when=
+  // a day with meetings only, or one reply only, reads wrong.
+  it("meetings only, and one reply only", () => {
+    const meetings = formatDigest({ ...empty, events: [{ at: "2026-12-11T00:00:00.000Z", allDay: true, title: "Offsite", organizer: null }], eventsTotal: 1 }, DAY, BERLIN);
+    expect(meetings).toBe([
+      "☀️ <b>Good morning.</b> 1 meeting · nothing waits for you", "Friday, 11 December", "",
+      "<b>📅 Today</b>", "All day  Offsite", "", "That's everything. Have a good Friday.",
+    ].join("\n"));
+    const reply = loop(`Reply owed to Jonas Paul Klatt <jpk@example.com>: "Search Console"`, {
+      id: 7, loopType: "unanswered_inbound", counterparty: "Jonas Paul Klatt <jpk@example.com>", openedAt: "2026-12-10T08:00:00.000Z",
+      reason: "asks whether you can grant Search Console access",
+    });
+    expect(formatDigest({ ...empty, waiting: [reply], waitingTotal: 1 }, DAY, BERLIN)).toBe([
+      "☀️ <b>Good morning.</b> 1 thing waits for you", "Friday, 11 December", "",
+      "<b>✉️ Waiting on you</b>", "1. <b>Jonas Paul Klatt</b> — Search Console",
+      "<i>asks whether you can grant Search Console access · since 10 Dec</i>", "", "That's everything. Have a good Friday.",
+    ].join("\n"));
   });
 
   // Value: protects=an all-day event (stored as its date's UTC midnight) shown as "all day", first, not as 01:00;
@@ -107,8 +169,8 @@ describe("digest text", () => {
       { at: "2026-12-11T07:00:00.000Z", allDay: false, title: "Standup", organizer: null },
       { at: "2026-12-11T00:00:00.000Z", allDay: true, title: "Holiday", organizer: null },
     ];
-    const text = formatDigest({ ...empty, events: [events[1]!, events[0]!], eventsTotal: 2 }, DAY, BERLIN)!;
-    expect(text).toContain("Today\nall day Holiday\n08:00 Standup");
+    const text = formatDigest({ ...empty, events: [events[1]!, events[0]!], eventsTotal: 2 }, DAY, BERLIN);
+    expect(text).toContain("<b>📅 Today</b>\nAll day  Holiday\n08:00  Standup");
     expect(text).not.toContain("01:00");
   });
 
@@ -168,7 +230,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       [slug, source, ref(key), JSON.stringify(signals), all.at(-1)],
     );
   };
-  const digestOf = async (key: string, day = DAY) => formatDigest(await readDigest(e, await chatOwnerAccess(e, key), day, BERLIN), day, BERLIN) ?? "";
+  const digestOf = async (key: string, day = DAY) => formatDigest(await readDigest(e, await chatOwnerAccess(e, key), day, BERLIN), day, BERLIN);
   const run = (key: string, tg = fakeTelegram(), extra: Record<string, unknown> = {}) =>
     runDigestJob(e, { daemon: "digest", sourceId: key, window: WINDOW, ...extra }, { env: ENV, fetch: tg.fetch, sleep: noSleep, pacer: fastPacer(), retryDelaysMs: [1, 1] });
   const delivery = async (recipient: string, chat: number) => (await e.query<{ state: string; attempts: number; unsure: number; error: string | null }>(
@@ -224,7 +286,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(await seen("member:alice")).toEqual(["ALICE_OWN", "TEAM_SHARED", "TEAM_STANDUP"]);
     expect(await seen("member:bob")).toEqual(["BOB_PERSONAL", "BOB_MAIL", "TEAM_SHARED", "TEAM_HR", "TEAM_STANDUP", "BOB_DENTIST"]);
     expect(await seen("operator")).toEqual(["ORA_PRIVATE", "OWNER_SECRET", "TEAM_SHARED", "TEAM_STANDUP"]);
-    expect(digestText.get("member:alice")).toContain("09:30 TEAM_STANDUP (Anna)");
+    expect(digestText.get("member:alice")).toContain("09:30  TEAM_STANDUP · Anna");
   });
 
   // Value: protects=members getting nothing until they opt in, and /digest on|off switching it for the person whatever
@@ -284,12 +346,12 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
   // left `sending` is never sent again or is sent a third time.
   it("a crash between send and record resends once at most", async () => {
     // Bob's call went out and the run died before recording it.
-    await e.query(`INSERT INTO digest_deliveries (recipient, day, chat_id, state) VALUES ('member:bob', $1::date, 31, 'sending')`, [DAY]);
+    await e.query(`INSERT INTO digest_deliveries (recipient, day, chat_id, state, updated_at) VALUES ('member:bob', $1::date, 31, 'sending', now() - interval '5 minutes')`, [DAY]);
     const tg = fakeTelegram();
     expect(await run("member:bob", tg)).toMatchObject({ chats: { "31": "sent" } });
     expect(await delivery("member:bob", 31)).toEqual({ state: "sent", attempts: 2, unsure: 1, error: null });
     // Left `sending` again (another crash): two calls may have reached it, so no third.
-    await e.query(`UPDATE digest_deliveries SET state = 'sending', sent_at = NULL WHERE recipient = 'member:bob' AND chat_id = 31`);
+    await e.query(`UPDATE digest_deliveries SET state = 'sending', sent_at = NULL, updated_at = now() - interval '5 minutes' WHERE recipient = 'member:bob' AND chat_id = 31`);
     expect(await run("member:bob", tg)).toMatchObject({ chats: { "31": "already" } });
     expect(tg.sent()).toHaveLength(1);
   });
@@ -317,13 +379,16 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(later.sent()).toHaveLength(1);
   });
 
-  // Value: protects=a person with nothing today getting no message and no record; fails_when=an empty digest is sent.
-  it("an empty day sends nothing", async () => {
+  // Value: protects=a person with nothing today still getting the short message, recorded once with no items;
+  // fails_when=an empty day sends nothing (reads as a broken bot), sends a long digest, or is not recorded.
+  it("an empty day sends a short message", async () => {
     const tg = fakeTelegram();
     await e.query(`UPDATE members SET digest_opt_in = true WHERE id = 'dana'`);
-    expect(await run("member:dana", tg)).toMatchObject({ skipped: "empty" });
-    expect(tg.calls).toEqual([]);
-    expect(await delivery("member:dana", 41)).toBeNull();
+    expect(await run("member:dana", tg)).toMatchObject({ items: 0, chats: { "41": "sent" } });
+    expect(tg.sent().map((c) => [c.body.chat_id, c.body.parse_mode, c.body.reply_markup])).toEqual([["41", "HTML", undefined]]);
+    expect(String(tg.sent()[0]!.body.text)).toContain("Nothing waits for you today.");
+    expect(await delivery("member:dana", 41)).toEqual({ state: "sent", attempts: 1, unsure: 0, error: null });
+    expect((await e.query(`SELECT items FROM digest_deliveries WHERE recipient = 'member:dana' AND day = $1::date`, [DAY])).rows).toEqual([{ items: 0 }]);
     await e.query(`UPDATE members SET digest_opt_in = false WHERE id = 'dana'`);
   });
 
@@ -337,12 +402,12 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     await loop("person-dana", "notes/r7", "R7 promise", "2026-12-04T12:00:00.000Z");
     await loop("person-dana", "notes/r2", "R2 promise", "2026-12-09T09:00:00.000Z");
     const text = await digestOf("member:dana");
-    expect(text).toContain("2. R3 promise (3 days, reminder)");
-    expect(text).toContain("1. R7 promise (7 days, reminder)");
+    expect(text).toContain("2. R3 promise\n<i>since 8 Dec</i>");
+    expect(text).toContain("1. R7 promise\n<i>since 4 Dec</i>");
     expect(text).not.toContain("R4 promise");
     expect(text).not.toContain("R2 promise");
     expect(text).toContain("and 5 more");
-    expect((text.match(/, reminder\)/g) ?? []).length).toBe(2);
+    expect(text).toContain("3. OLD_0 promise");
   });
 
   // Value: protects=today's calendar being the Berlin day, a series counted by today's occurrence and a cancelled event
@@ -355,13 +420,13 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     await event("person-dana", "gone", "AUTUMN_CANCELLED", "2026-10-25T09:00:00.000Z", { status: "cancelled" });
     await event("person-dana", "spring", "SPRING_MIDNIGHT", "2026-03-29T22:00:00.000Z");
     const autumn = await digestOf("member:dana", "2026-10-25");
-    expect(autumn).toContain("09:00 AUTUMN_SERIES");
-    expect(autumn).toContain("23:30 AUTUMN_LATE");
+    expect(autumn).toContain("09:00  AUTUMN_SERIES");
+    expect(autumn).toContain("23:30  AUTUMN_LATE");
     expect(autumn).not.toContain("AUTUMN_NEXT_DAY");
     expect(autumn).not.toContain("AUTUMN_CANCELLED");
     expect(autumn.indexOf("AUTUMN_SERIES")).toBeLessThan(autumn.indexOf("AUTUMN_LATE"));
     expect(await digestOf("member:dana", "2026-03-29")).not.toContain("SPRING_MIDNIGHT");
-    expect(await digestOf("member:dana", "2026-03-30")).toContain("00:00 SPRING_MIDNIGHT");
+    expect(await digestOf("member:dana", "2026-03-30")).toContain("00:00  SPRING_MIDNIGHT");
   });
 
   // Value: protects=an outcome recorded only on a row still `sending`; fails_when=a late "failed" overwrites a chat

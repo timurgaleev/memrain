@@ -1,6 +1,7 @@
 /**
- * The `digest` job: one person's morning digest (content.ts), sent to each of
- * that person's confirmed Telegram chats and to no one else's. The owner's
+ * The `digest` job: one person's morning digest (content.ts, Telegram HTML;
+ * a short "nothing waits for you" one on an empty day), sent to each of that
+ * person's confirmed Telegram chats and to no one else's. The owner's
  * digest goes to chats with no member; a member's to chats that member
  * linked.
  *
@@ -11,7 +12,8 @@
  * loop ids are recorded with it (migration 248), so a press or a reply acts on
  * exactly what that message listed.
  *
- * Delivery is recorded per chat and day in digest_deliveries (migration 223):
+ * Delivery is recorded per chat and day in digest_deliveries (migration 223),
+ * the day being the person's local day (their own zone, migration 249):
  * `sending` before the Telegram call, `sent` or `failed` after it. A chat
  * recorded `sent` is never sent the day's digest again, so a retried or
  * caught-up run sends only what is missing. A run that stops between the call
@@ -46,7 +48,7 @@ import {
 import { digestItemLoops, digestItems, formatDigest, readDigest } from "./content.ts";
 import { actorFor, digestMarkup, visibleItems, type InlineKeyboard } from "../telegram/actions.ts";
 import { ensureCallbackUpdates } from "../telegram/webhook-health.ts";
-import { DIGEST_DAEMON, DIGEST_TIMEZONE, digestFeatureOn, digestWanted, recipientMember } from "./daemon.ts";
+import { DIGEST_DAEMON, DIGEST_TIMEZONE, digestFeatureOn, digestTimeZone, digestWanted, recipientMember } from "./daemon.ts";
 
 /** Digest messages one process sends a second at most. */
 export const DIGEST_SENDS_PER_SECOND = 25;
@@ -91,8 +93,11 @@ export interface DigestJobDeps {
   retryDelaysMs?: readonly number[];
 }
 
-/** The local day and zone a run is for: its window's (`YYYY-MM-DDTHH:MM@zone`), else today on the Europe/Berlin clock. */
-export function digestDay(window: unknown, now: Date): { date: string; tz: string } {
+/**
+ * The local day and zone a run is for: its window's (`YYYY-MM-DDTHH:MM@zone`,
+ * the person's own morning), else today on the `fallbackTz` clock.
+ */
+export function digestDay(window: unknown, now: Date, fallbackTz: string = DIGEST_TIMEZONE): { date: string; tz: string } {
   const m = typeof window === "string" ? /^(\d{4}-\d{2}-\d{2})T\d{2}:\d{2}@(.+)$/.exec(window) : null;
   if (m) {
     try {
@@ -101,17 +106,23 @@ export function digestDay(window: unknown, now: Date): { date: string; tz: strin
       if (!(e instanceof CronError)) throw e;
     }
   }
-  return { date: localDateTime(now, DIGEST_TIMEZONE).date, tz: DIGEST_TIMEZONE };
+  return { date: localDateTime(now, fallbackTz).date, tz: fallbackTz };
 }
 
 export interface Delivery { recipient: string; day: string; chatId: string; items: number; loopIds?: readonly number[] }
 
+/** A `sending` row younger than this may be a call still in flight (the send timeout is 10 s), so it is not claimed again. */
+const IN_FLIGHT_S = 60;
+
 /**
  * Record `sending` before a call. Refused when the chat got the day's digest,
- * or when two earlier calls may already have reached it (a `sending` row
- * found here is one such call).
+ * when two earlier calls may already have reached it (a `sending` row
+ * found here is one such call): "done". A `sending` row young enough to be
+ * another run's call still in flight (two runs of one local day: a time or
+ * zone changed while the first was sending; or this job retried at once after
+ * a failure) is "in_flight": the caller comes back once it no longer can be.
  */
-async function claimDelivery(engine: Engine, d: Delivery): Promise<boolean> {
+async function claimDelivery(engine: Engine, d: Delivery): Promise<"claimed" | "done" | "in_flight"> {
   const r = await engine.query(
     `INSERT INTO digest_deliveries (recipient, day, chat_id, state, items, loop_ids) VALUES ($1, $2::date, $3::bigint, 'sending', $4, $5::bigint[])
      ON CONFLICT (recipient, day, chat_id) DO UPDATE SET
@@ -119,11 +130,18 @@ async function claimDelivery(engine: Engine, d: Delivery): Promise<boolean> {
        state = 'sending', attempts = digest_deliveries.attempts + 1, items = EXCLUDED.items, loop_ids = EXCLUDED.loop_ids,
        message_id = NULL, error = NULL, updated_at = now()
      WHERE digest_deliveries.state <> 'sent'
+       AND NOT (digest_deliveries.state = 'sending' AND digest_deliveries.updated_at > now() - make_interval(secs => ${IN_FLIGHT_S}))
        AND digest_deliveries.unsure + CASE WHEN digest_deliveries.state = 'sending' THEN 1 ELSE 0 END < 2
      RETURNING attempts`,
     [d.recipient, d.day, d.chatId, d.items, [...(d.loopIds ?? [])]],
   );
-  return r.rows.length > 0;
+  if (r.rows.length > 0) return "claimed";
+  const young = await engine.query(
+    `SELECT 1 FROM digest_deliveries WHERE recipient = $1 AND day = $2::date AND chat_id = $3::bigint
+        AND state = 'sending' AND unsure < 2 AND updated_at > now() - make_interval(secs => ${IN_FLIGHT_S})`,
+    [d.recipient, d.day, d.chatId],
+  );
+  return young.rows.length > 0 ? "in_flight" : "done";
 }
 
 /**
@@ -140,9 +158,9 @@ export async function settleDelivery(
   );
 }
 
-export type ChatOutcome = "sent" | "already" | "revoked" | "empty" | "unsure" | "failed";
+export type ChatOutcome = "sent" | "already" | "revoked" | "unsure" | "failed";
 
-/** The digest as the person may read it right now; null when it has nothing in it or the person may not read. */
+/** The digest as the person may read it right now; null when the person may no longer read. An empty day is a short message. */
 type BuildDigest = () => Promise<{ text: string; items: number; loopIds: number[]; markup: InlineKeyboard | null } | null>;
 
 async function sendToChat(
@@ -160,19 +178,22 @@ async function sendToChat(
     const built = await build();
     if (built === null) {
       await dropSendLease(engine, lease);
-      return "empty";
+      return "revoked";
     }
     const text = built.text;
     const delivery: Delivery = { ...d, items: built.items, loopIds: built.loopIds };
-    if (!(await claimDelivery(engine, delivery))) {
+    const claim = await claimDelivery(engine, delivery);
+    if (claim !== "claimed") {
       await dropSendLease(engine, lease);
+      // Back in the queue until that call can no longer be in flight; chats recorded `sent` are skipped then.
+      if (claim === "in_flight") throw new DeferJobError(new Date((deps.now?.() ?? new Date()).getTime() + IN_FLIGHT_S * 1000), "digest_in_flight");
       return "already";
     }
     let failure: unknown = null;
     let messageId: number | null = null;
     try {
       const sent = await telegramCall<{ message_id?: unknown }>(token, "sendMessage", {
-        chat_id: d.chatId, text, link_preview_options: { is_disabled: true }, ...(built.markup !== null ? { reply_markup: built.markup } : {}),
+        chat_id: d.chatId, text, parse_mode: "HTML", link_preview_options: { is_disabled: true }, ...(built.markup !== null ? { reply_markup: built.markup } : {}),
       }, {
         timeoutMs: TELEGRAM_SEND_TIMEOUT_MS,
         ...(deps.fetch ? { fetch: deps.fetch } : {}),
@@ -246,7 +267,7 @@ export async function runDigestJob(
   const recipient = typeof payload.sourceId === "string" ? payload.sourceId : "";
   const memberId = recipientMember(recipient);
   if (memberId === undefined) throw new UnrecoverableJobError("refused: digest: the target is not a person");
-  const { date, tz } = digestDay(payload.window, deps.now?.() ?? new Date());
+  const { date, tz } = digestDay(payload.window, deps.now?.() ?? new Date(), digestTimeZone(env));
   const skip = (why: string) => ({ recipient, day: date, skipped: why });
   if (!digestFeatureOn(env)) return skip("feature_off");
   const bot = await botStatus(engine);
@@ -268,7 +289,6 @@ export async function runDigestJob(
     if (!access.live) return null;
     const data = await readDigest(engine, access, date, tz);
     const text = formatDigest(data, date, tz);
-    if (text === null) return null;
     const shown = visibleItems(digestItemLoops(data), text);
     // The buttons offer only what the person may change; the server checks again on every press.
     const actor = buttons ? await actorFor(engine, memberId) : null;
@@ -279,7 +299,7 @@ export async function runDigestJob(
     };
   };
   const first = await build();
-  if (first === null) return skip("empty");
+  if (first === null) return skip("person_not_live");
   if (first.loopIds.length > 0) {
     buttons = await ensureCallbackUpdates(engine, token, { publicUrl: env.MEMRAIN_PUBLIC_URL, ...(deps.fetch ? { fetch: deps.fetch } : {}) });
   }

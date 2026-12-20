@@ -25,6 +25,11 @@ export interface DaemonTarget {
   sourceId: string;
   submittedBy?: string;
   authority?: Record<string, unknown>;
+  /**
+   * This target's own schedule, in place of the daemon's and its control
+   * row's: a person's morning on their own clock (core/digest/daemon.ts).
+   */
+  schedule?: { cron: string; timezone: string };
 }
 
 export interface DaemonSpec {
@@ -53,6 +58,11 @@ export interface DaemonSpec {
    * the spread over the number of targets, so many sources never start at once.
    */
   spreadMs?: number;
+  /**
+   * The schedule comes from settings (and each target's own): a cron or time
+   * zone on the control row is ignored, so status shows what runs.
+   */
+  settingsSchedule?: boolean;
 }
 
 /** The operator's brain, the target of a daemon that names no others. */

@@ -59,6 +59,7 @@ import { isValidKind } from "../core/jobs/handlers.ts";
 import { classifyJobError } from "../core/jobs/error-classify.ts";
 import { VOICENOTES_WEBHOOK_JOB_KIND, voicenotesErrorCode } from "../core/webhooks/voicenotes-job.ts";
 import { handleAdminTelegram } from "./admin-telegram.ts";
+import { handleSetAside } from "./set-aside.ts";
 import { handleAdminEval } from "./admin-eval.ts";
 import { handleAdminApprovals } from "./admin-approvals.ts";
 import { adminAccessNeedsStepUp, handleAdminAccess, isAdminAccessPath } from "./admin-access.ts";
@@ -512,6 +513,11 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
 
   if (p === "/admin/api/telegram" || p.startsWith("/admin/api/telegram/")) {
     const r = await handleAdminTelegram(req, url, { engine, publicUrl: deps.publicUrl });
+    if (r) return r;
+  }
+
+  if (p.startsWith("/admin/api/loops/set-aside")) {
+    const r = await handleSetAside(req, url, "/admin/api/loops/set-aside", engine).catch((e: unknown) => serverError("set-aside", e));
     if (r) return r;
   }
 

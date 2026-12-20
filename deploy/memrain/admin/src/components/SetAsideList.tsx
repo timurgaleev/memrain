@@ -1,0 +1,121 @@
+import { useCallback, useEffect, useId, useState } from "react";
+import { InfoTip } from "./InfoTip.tsx";
+import { fmtAgo } from "../lib/format.ts";
+import type { SetAsideItem, SetAsideKind, SetAsidePage } from "../lib/set-aside.ts";
+
+// "What Memrain set aside": the loops the reply judge closed and the ones the
+// reader closed from Telegram, with Bring back, on the admin's Notifications
+// page; the caller passes the calls.
+
+const TABS: Array<[SetAsideKind, string]> = [["judge", "Set aside by Memrain"], ["not_needed", "Marked not needed by you"], ["done", "Done"]];
+const EMPTY: Record<SetAsideKind, string> = {
+  judge: "Memrain has set nothing aside.",
+  not_needed: "Nothing marked not needed.",
+  done: "Nothing marked done.",
+};
+
+export function SetAsideList({ load, bringBack }: {
+  load: (kind: SetAsideKind, cursor: string | null) => Promise<SetAsidePage>;
+  bringBack: (id: number) => Promise<unknown>;
+}) {
+  const titleId = useId();
+  const [kind, setKind] = useState<SetAsideKind>("judge");
+  const [items, setItems] = useState<SetAsideItem[] | null>(null);
+  const [next, setNext] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+
+  const fetchPage = useCallback(async (k: SetAsideKind, cursor: string | null) => {
+    setBusy(true);
+    setError("");
+    try {
+      const page = await load(k, cursor);
+      setItems((prev) => (cursor === null || prev === null ? page.items : [...prev, ...page.items]));
+      setNext(page.next_cursor);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not load the list.");
+    } finally {
+      setBusy(false);
+    }
+  }, [load]);
+
+  useEffect(() => {
+    setItems(null);
+    setMessage("");
+    void fetchPage(kind, null);
+  }, [kind, fetchPage]);
+
+  const back = async (item: SetAsideItem) => {
+    setBusy(true);
+    setError("");
+    setMessage("");
+    try {
+      await bringBack(item.id);
+      setItems((prev) => prev?.filter((i) => i.id !== item.id) ?? null);
+      setMessage(`"${item.subject}" is back on your list.`);
+    } catch (e) {
+      setError(e instanceof Error && e.message === "already_open" ? "That item is already back on your list." : "Could not bring it back. Reload and try again.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const now = Date.now();
+  return (
+    <section className="panel" aria-labelledby={titleId}>
+      <div className="panel-head">
+        <h3 className="panel-title" id={titleId}>
+          What Memrain set aside{" "}
+          <InfoTip label="What Memrain set aside">
+            Memrain leaves out of your morning digest the emails and messages it finds need no answer from you, and the items you
+            marked Not needed or Done in Telegram. They are listed here, newest first. Bring back puts one on your list again: it
+            shows in your next digest, and Memrain does not set it aside again until a newer message arrives in that conversation.
+          </InfoTip>
+        </h3>
+        <div className="segmented" role="group" aria-label="Show">
+          {TABS.map(([k, label]) => (
+            <button key={k} className={kind === k ? "active" : ""} aria-pressed={kind === k} onClick={() => setKind(k)}>{label}</button>
+          ))}
+        </div>
+      </div>
+      {message && <p className="hint" role="status">{message}</p>}
+      {error && <p className="error-text" role="alert">{error}</p>}
+      {items === null ? (
+        !error && <div className="skeleton" aria-busy="true" aria-label="Loading"><span /><span /></div>
+      ) : items.length === 0 && next === null ? (
+        <div className="empty-note">{EMPTY[kind]}</div>
+      ) : (
+        <div className="table-wrap">
+          <table className="stack-table">
+            <thead>
+              <tr><th>What</th><th>Closed</th><th>Why</th><th><span className="sr-only">Actions</span></th></tr>
+            </thead>
+            <tbody>
+              {items.map((i) => (
+                <tr key={i.id}>
+                  <th scope="row">
+                    {i.name !== null && <strong>{i.name}</strong>}
+                    {i.name !== null && " — "}
+                    {i.subject}
+                  </th>
+                  <td data-label="Closed">
+                    {fmtAgo(i.closed_at, now)}
+                    <div className="muted small">{i.closed_by === "memrain" ? "by Memrain" : "by you, from Telegram"}</div>
+                  </td>
+                  <td data-label="Why">{i.reason ?? (i.kind === "done" ? "You marked it done." : i.kind === "not_needed" ? "You marked it not needed." : "—")}</td>
+                  <td className="row-actions">
+                    <button className="btn btn-secondary btn-sm" disabled={busy} onClick={() => void back(i)}>Bring back</button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {next !== null && (
+        <button className="btn btn-secondary btn-sm" disabled={busy} onClick={() => void fetchPage(kind, next)}>Show more</button>
+      )}
+    </section>
+  );
+}

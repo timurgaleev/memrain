@@ -1,0 +1,111 @@
+/**
+ * "What Memrain set aside": the loops closed without the owner's answer (the
+ * reply judge's `not_reply_needed`) or by a tap or reply in Telegram
+ * (`owner_not_needed`, `owner_done`), listed for the owner and brought back.
+ *
+ * The owner sees and changes only loops in their write scope (telegram/actions.ts
+ * actorFor: the owner's read set without any source someone else holds), under
+ * the folder rules, without what the digest would hide (owner-only and lineage
+ * closed pages). Bringing one back is reopenJudgedLoop, so the judge leaves it
+ * until a newer message arrives.
+ */
+import type { Engine } from "../engine/interface.ts";
+import { runWithIsolation } from "../member-isolation.ts";
+import { closedPageSlugs } from "../owner-only.ts";
+import { actorFor, applyLoopAction, type Actor } from "../telegram/actions.ts";
+import { itemParts } from "../digest/content.ts";
+import { shownReason } from "./reply-judge.ts";
+import { closedLoops, loopsById, type ClosedLoopRow } from "./store.ts";
+
+export type SetAsideKind = "judge" | "not_needed" | "done";
+export const SET_ASIDE_KINDS: readonly SetAsideKind[] = ["judge", "not_needed", "done"];
+const CLOSED_BY: Record<SetAsideKind, string> = { judge: "not_reply_needed", not_needed: "owner_not_needed", done: "owner_done" };
+export const SET_ASIDE_PAGE = 25;
+
+export interface SetAsideItem {
+  id: number;
+  kind: SetAsideKind;
+  /** Who it is from or for, without an address; null when the loop names nobody. */
+  name: string | null;
+  /** The subject, or the loop's summary without addresses when it has no subject. */
+  subject: string;
+  closed_at: string;
+  /** The judge's reason without its evidence slug; null for a close from Telegram. */
+  reason: string | null;
+  /** Who closed it: Memrain's judge, or the person from Telegram. */
+  closed_by: "memrain" | "you";
+}
+
+export interface SetAsidePage {
+  items: SetAsideItem[];
+  next_cursor: string | null;
+}
+
+export function isSetAsideKind(v: unknown): v is SetAsideKind {
+  return typeof v === "string" && (SET_ASIDE_KINDS as readonly string[]).includes(v);
+}
+
+const ADDRESS = /\s*<[^<>\s@]+@[^<>\s]+>|\b[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+/g;
+
+function toItem(l: ClosedLoopRow): SetAsideItem {
+  const kind = (Object.keys(CLOSED_BY) as SetAsideKind[]).find((k) => CLOSED_BY[k] === l.closed_by) ?? "judge";
+  const parts = itemParts(l);
+  return {
+    id: l.id,
+    kind,
+    name: parts?.name ?? null,
+    subject: parts?.subject ?? l.summary.replace(ADDRESS, "").trim(),
+    closed_at: l.closed_at!,
+    reason: kind === "judge" ? shownReason(l.reply_check_reason) : null,
+    closed_by: kind === "judge" ? "memrain" : "you",
+  };
+}
+
+/**
+ * The brain owner acting from the admin; null when the owner has no live
+ * access. The scope never reaches a source someone else holds, also where the
+ * owner reads such a source.
+ */
+export async function setAsideActor(engine: Engine): Promise<Actor | null> {
+  return actorFor(engine, null);
+}
+
+/** Rows the actor may see: the digest's diary, owner-only and lineage fences after the SQL scope. */
+async function visible(engine: Engine, actor: Actor, rows: ClosedLoopRow[]): Promise<ClosedLoopRow[]> {
+  const closed = await closedPageSlugs(engine, rows.flatMap((l) => (l.page_slug === null ? [] : [l.page_slug])), actor.access.remote);
+  return rows.filter((l) => l.page_slug === null || !closed.has(l.page_slug));
+}
+
+/** One page of the actor's loops closed as `kind`, most recently closed first. */
+export async function listSetAside(
+  engine: Engine, actor: Actor, kind: SetAsideKind, opts: { cursor?: string | null; limit?: number } = {},
+): Promise<SetAsidePage> {
+  const limit = Math.min(Math.max(Math.trunc(opts.limit ?? SET_ASIDE_PAGE), 1), 100);
+  return runWithIsolation(actor.access.isolation, actor.access.folder, async () => {
+    const rows = await closedLoops(engine, actor.writeScope, {
+      closedBy: [CLOSED_BY[kind]], limit: limit + 1, cursor: opts.cursor ?? null, excludeDiary: actor.access.remote,
+    });
+    const page = rows.slice(0, limit);
+    // The cursor follows the last row read, so a hidden row never stops the paging.
+    return { items: (await visible(engine, actor, page)).map(toItem), next_cursor: rows.length > limit ? page[page.length - 1]!.cursor : null };
+  });
+}
+
+/**
+ * Put one loop back on the actor's list. `not_found` for a loop they may not
+ * see or that was closed some other way, `already_open` when it is open.
+ */
+export async function bringBack(engine: Engine, actor: Actor, id: number): Promise<"reopened" | "already_open" | "not_found"> {
+  const seen = await runWithIsolation(actor.access.isolation, actor.access.folder, async () => {
+    const rows = await closedLoops(engine, actor.writeScope, {
+      closedBy: Object.values(CLOSED_BY), limit: 1, ids: [id], excludeDiary: actor.access.remote,
+    });
+    if ((await visible(engine, actor, rows)).length > 0) return "closed" as const;
+    const [now] = await loopsById(engine, actor.writeScope, [id]);
+    return now?.status === "open" && (await visible(engine, actor, [{ ...now, cursor: "" }])).length > 0 ? "open" as const : null;
+  });
+  if (seen === null) return "not_found";
+  if (seen === "open") return "already_open";
+  const r = await applyLoopAction(engine, actor, "reopen", [id]);
+  return r.changed.length > 0 ? "reopened" : r.already.length > 0 ? "already_open" : "not_found";
+}

@@ -145,7 +145,9 @@ export function guardFallback(key: string): string | null {
  * admin is projected into the running process at once (runtime-config.ts
  * projectLiveSetting) instead of waiting for a restart.
  */
-const LIVE_KEYS = new Set([PUBLISHED_FEEDS_ENV, "MEMRAIN_RERANK", "MEMRAIN_RERANK_PROVIDER"]);
+const LIVE_KEYS = new Set([
+  PUBLISHED_FEEDS_ENV, "MEMRAIN_RERANK", "MEMRAIN_RERANK_PROVIDER", "MEMRAIN_DIGEST", "MEMRAIN_DIGEST_TIME", "MEMRAIN_DIGEST_TIMEZONE",
+]);
 
 const MASKS: Readonly<Record<string, (v: string) => string>> = { [PUBLISHED_FEEDS_ENV]: maskPublishedFeeds };
 
@@ -171,6 +173,8 @@ const LABELS: Readonly<Record<string, string>> = {
   MEMRAIN_CONNECTOR_KEK: "Connector key",
   MEMRAIN_POSTGRES_URL: "Database URL",
   MEMRAIN_DAILY_BUDGET_USD: "Daily budget (USD)",
+  MEMRAIN_DIGEST_TIME: "Morning digest time",
+  MEMRAIN_DIGEST_TIMEZONE: "Morning digest time zone",
 };
 
 const WORDS: Readonly<Record<string, string>> = {

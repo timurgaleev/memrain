@@ -48,6 +48,19 @@ keep their names.
 
 ## [Unreleased]
 
+### Added
+
+- The morning digest's time and time zone are set in the admin: **Features → Morning digest** has the on/off switch, a **Time** field (07:00 unless set) and a **Time zone** list, saved as `MEMRAIN_DIGEST_TIME` and `MEMRAIN_DIGEST_TIMEZONE` (default: `MEMRAIN_TIMEZONE`, else Europe/Berlin). All three apply without a restart; the scheduler reads them on every tick. A time or zone changed after the day's digest went out does not send it again: the delivery record is per chat and local day, a run that finds the chat's delivery still being sent by another run (within the last minute) goes back to the queue for a minute and then sends only what is still missing, and a morning missed by a restart is still caught up once. A time moved to more than 6 hours before now starts the next morning.
+- **What Memrain set aside** (admin: **Activity → Notifications**): what never reached the morning digest because the reply judge found no answer owed, or because you marked it Not needed or Done in Telegram, with the judge's reason (its evidence slug and email addresses left out), in three tabs (Set aside by Memrain, Marked not needed by you, Done), newest first and paged. **Bring back** puts an item on the list again, and the judge leaves it alone until a newer message arrives. It lists and brings back only loops in your own write scope, under the folder rules and the digest's owner-only fences. New routes `GET /admin/api/loops/set-aside` and `POST /admin/api/loops/set-aside/bring-back`. The Features card **Close what needs no answer** links to it.
+- Migration 249 adds `members.digest_timezone`, byte for byte as in the Pro schema, so a brain moves between editions without a schema gap; Lite does not use it. Its down drops it.
+
+### Changed
+
+- The morning digest on Telegram reads clearer. The first line, the one a notification previews, counts what the message holds ("2 meetings · 4 things wait for you"), the second gives the day and date, and sections carry a bold heading. Each promise and item waiting on you shows its person in bold and the subject (no email address), with an italic line under it: the reason it is listed and since when, or when it is due (today, tomorrow, a weekday or a date); RSVPs ask for your answer, and "URGENT" is gone. Items not checked yet by the reply judge are one italic line, and the digest ends with "That's everything." An empty day now gets a short "nothing waits for you" message instead of none, so silence no longer looks like a broken bot. The message is sent as Telegram HTML, with every name, subject, reason and event title escaped, and cut between whole items if it is too long.
+- The digest buttons read **Done** then **Not needed**, the toasts are shorter ("Done ✓", "Removed. Tap Undo if that was wrong.", "Back on the list."), and a reply that closes items confirms with their numbers ("Got it — marked not needed: 2, 3."). A press keeps the digest's bold and italics: the webhook now passes the message's formatting entities (plain styles only, checked against the text) and the redraw moves them around the ✓ or ✕ mark.
+- The morning digest's help no longer says nothing is sent on an empty day, and the Notifications page points to Features → Morning digest instead of environment and CLI steps; the reply judge's and Telegram's admin help name no CLI commands. The `/digest on` reply no longer says the digest comes only when the day has something in it. A cron or time zone on the `digest` daemon's control row no longer steers the digest.
+- The owner's write scope for digest buttons and replies is now always the owner's own sources listed out, never open-ended.
+
 ## [0.40.0] — 2026-12-20
 
 ### Added

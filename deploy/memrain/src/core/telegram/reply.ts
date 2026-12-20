@@ -27,7 +27,7 @@ export const REPLIES = {
   error: "Something went wrong while answering. Please try again.",
   start: "Ready. Ask me anything in your own words, or send me a note to save.",
   help: "Ask in your own words, or start with /ask. /note text or a forwarded message is always saved as a note in your own space. Reply to the morning digest, or use its buttons, to mark items not needed or done. /digest on or /digest off switches your morning digest.",
-  digestOn: "Your morning digest is on. It comes every morning when your day has something in it. Send /digest off to stop it.",
+  digestOn: "Your morning digest is on. It comes every morning. Send /digest off to stop it.",
   digestOff: "Your morning digest is off. Send /digest on to get it again.",
   digestStatus: (on: boolean) => `Your morning digest is ${on ? "on" : "off"}. Send /digest on or /digest off to change it.`,
   digestNotYet: " It is not switched on for this brain yet, so nothing is sent until the owner turns it on.",

@@ -45,10 +45,17 @@ saved as a note.
   `/help` say how to use the bot. A question that replies to one of the
   bot's messages (the digest, an earlier answer) gets that message as
   context; the chat engine still has no tools.
+- **The morning digest.** Once you switch it on under **Features →
+  Morning digest** in the admin, you get one message every morning at the
+  time and in the time zone set there (07:00 unless changed): today's
+  calendar, open promises and what waits on you; a day with nothing in it
+  gets a short "Nothing waits for you". `/digest off` in your chat stops it,
+  `/digest on` starts it again. A digest goes to a chat at most once per
+  local day, even when the time or zone changes after it went out.
 - **Acting on the digest.** The digest numbers promises and items waiting
-  on you, and each item has **Not needed** and **Done** buttons. A press
-  marks the item in the digest (✕ or ✓) and swaps its buttons for
-  **Undo**. A reply to the digest, or a plain message within a day of it,
+  on you, and each item has **Done** and **Not needed** buttons. A press
+  marks the item in the digest (✓ or ✕, its bold and italics kept) and
+  swaps its buttons for **Undo**. A reply to the digest, or a plain message within a day of it,
   such as "I don't need to answer these emails" or "2 and 3 are done",
   closes the items it names (or all of them), and the bot lists what changed
   with an **Undo** button. Every action is checked on the server: the chat
@@ -56,8 +63,10 @@ saved as a note.
   the loop still open and in your own sources, under the folder rules. A
   button carries one id and nothing else is taken from it. Not needed
   closes the loop as dropped with `closed_by` `owner_not_needed`, Done as
-  done with `owner_done`; both show in `loops_list` and reopen with
-  **Undo**, `memrain waiting reopen <id>` or `loops_update` `reopen`. A bot
+  done with `owner_done`; both show in `loops_list` and in **What Memrain
+  set aside** (admin: Activity → Notifications), and reopen with **Undo**,
+  that list's **Bring back**, `memrain waiting reopen <id>` or
+  `loops_update` `reopen`. A bot
   connected before buttons existed gets its webhook pointed here again,
   once, before the first digest with items, so Telegram sends button
   presses too; until that worked the digest has no buttons.

@@ -67,13 +67,15 @@ export interface DaemonsReport {
 const pauseOf = (r: DaemonControlRow | undefined | null): PauseInfo | null =>
   r?.paused ? { by: r.paused_by, reason: r.paused_reason, at: r.paused_at } : null;
 
-function scheduleOf(spec: DaemonSpec, row: DaemonControlRow | undefined): string {
+function scheduleOf(spec: DaemonSpec, wide: DaemonControlRow | undefined): string {
   if (spec.schedule === "external") return "external";
+  const row = spec.settingsSchedule ? undefined : wide;
   return `${row?.cron ?? spec.schedule.cron} @ ${row?.timezone ?? spec.schedule.timezone ?? "UTC"}`;
 }
 
-function nextWindow(spec: DaemonSpec, row: DaemonControlRow | undefined, now: Date): string | null {
+function nextWindow(spec: DaemonSpec, wide: DaemonControlRow | undefined, now: Date): string | null {
   if (spec.schedule === "external") return null;
+  const row = spec.settingsSchedule ? undefined : wide;
   const tz = row?.timezone ?? spec.schedule.timezone ?? "UTC";
   try {
     const f = nextFire(parseCron(row?.cron ?? spec.schedule.cron), now, assertTimeZone(tz));

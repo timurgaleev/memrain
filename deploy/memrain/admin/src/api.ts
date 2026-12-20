@@ -1,6 +1,7 @@
 import { normalizeToolResponse, ToolError } from "./lib/tool-result.ts";
 import { expectOk, passkeyFetch, ApiError } from "./lib/passkey-fetch.ts";
 import type { ClientGrant, GrantSource } from "./components/ClientGrant.tsx";
+import type { SetAsideKind, SetAsidePage } from "./lib/set-aside.ts";
 
 const BASE = "";
 
@@ -103,6 +104,10 @@ export const api = {
   onboarding: (signal?: AbortSignal) => apiFetch("/admin/api/onboarding", signal ? { signal } : undefined),
   notifications: (all: boolean, signal?: AbortSignal) =>
     apiFetch(all ? "/admin/api/notifications?all=1" : "/admin/api/notifications", signal ? { signal } : undefined),
+  /** One page of what Memrain set aside or the owner closed from Telegram (http/set-aside.ts). */
+  setAside: (kind: SetAsideKind, cursor: string | null): Promise<SetAsidePage> =>
+    apiFetch(`/admin/api/loops/set-aside?kind=${kind}${cursor === null ? "" : `&cursor=${encodeURIComponent(cursor)}`}`),
+  bringBack: (id: number) => apiFetch("/admin/api/loops/set-aside/bring-back", { method: "POST", body: JSON.stringify({ id }) }),
   notificationSummary: (signal?: AbortSignal) => apiFetch("/admin/api/notifications/summary", signal ? { signal } : undefined),
   markNotificationsRead: (ids: number[] | "all") =>
     apiFetch("/admin/api/notifications/read", { method: "POST", body: JSON.stringify(ids === "all" ? { all: true } : { ids }) }),

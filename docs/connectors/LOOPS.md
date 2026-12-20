@@ -136,8 +136,11 @@ was shown, then the spend (each question is a paid model call).
 `--include-closed N` also asks about the N loops closed last as not needed,
 `--source` and `--limit` narrow it. While the judge runs, the morning digest
 lists only what it found needed, with the reason, and counts the loops it has
-not checked yet on one line. `waiting reopen <id>` (or `loops_update` with
-`reopen`) puts back a loop it closed. Disabling the daemon or the switch makes
+not checked yet on one line. **What Memrain set aside** lists what it closed,
+with its reason, and what you marked Not needed or Done in Telegram, in the
+admin under Activity → Notifications. Its **Bring back** button (or `waiting reopen <id>`,
+or `loops_update` with `reopen`) puts back a loop, and the judge leaves it until
+a newer message arrives. Disabling the daemon or the switch makes
 the digest list every open loop again.
 
 ## Read the list

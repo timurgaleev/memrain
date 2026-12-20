@@ -21,7 +21,11 @@ import {
   missingNeeds,
   ownAccounts,
   switchBlock,
+  timeValue,
   usd,
+  validTime,
+  zoneChoices,
+  zoneValue,
   type Feature,
   type FeatureItem,
   type Missing,
@@ -295,6 +299,25 @@ function Control({ row, name, st }: { row: Row; name: string; st: CardState }) {
     );
   }
 
+  if (item.kind === "time" || item.kind === "timezone") {
+    const now = item.kind === "time" ? timeValue(s) : zoneValue(s, st.ctx.settings);
+    return (
+      <div className="feature-control">
+        {pending}
+        {s.locked ? <><span className="setting-state state-value">{now}</span><Locked s={s} /></>
+          : item.kind === "time"
+            ? <TimeControl key={now} now={now} name={name} busy={busy} disabled={st.busy !== null}
+                onSave={(v) => void st.save(s, v, `${name} set to ${v}`)} />
+            : (
+              <select aria-label={name} value={now} disabled={st.busy !== null}
+                onChange={(e) => { if (e.target.value !== now) void st.save(s, e.target.value, `${name} set to ${e.target.value}`); }}>
+                {zoneChoices(now).map((z) => <option key={z} value={z}>{z.replaceAll("_", " ")}</option>)}
+              </select>
+            )}
+      </div>
+    );
+  }
+
   const on = isOn(s);
   const to = on ? "0" : "1";
   const block = switchBlock(s, to, st.limit);
@@ -309,5 +332,19 @@ function Control({ row, name, st }: { row: Row; name: string; st: CardState }) {
         {busy ? "Saving…" : on ? "On" : "Off"}
       </button>
     </div>
+  );
+}
+
+// A time of day, saved when the field is left or Enter is pressed, only when it changed and is a whole HH:MM.
+function TimeControl({ now, name, busy, disabled, onSave }: { now: string; name: string; busy: boolean; disabled: boolean; onSave: (v: string) => void }) {
+  const [draft, setDraft] = useState(now);
+  const commit = () => { if (!disabled && draft !== now && validTime(draft)) onSave(draft); };
+  return (
+    <>
+      <input type="time" aria-label={name} value={draft} disabled={disabled} step={60}
+        onChange={(e) => setDraft(e.target.value)} onBlur={commit}
+        onKeyDown={(e) => { if (e.key === "Enter") commit(); }} />
+      {busy && <span className="muted small">Saving…</span>}
+    </>
   );
 }

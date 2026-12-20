@@ -176,6 +176,9 @@ export function overviewRoute(path: string): Response | null {
       ],
     });
   }
+  if (path === "/admin/api/loops/set-aside") return Response.json({ next_cursor: null, items: [
+    { id: 41, kind: "judge", name: "Cora Lind", subject: "Newsletter: December update", closed_at: "2026-11-09T05:40:00Z", reason: "a newsletter, no question to you", closed_by: "memrain" },
+  ] });
   if (path === "/admin/api/notifications/summary") return Response.json({ open: 3, unread: 2, by_kind: {} });
   if (path === "/admin/api/notifications/channels") return Response.json({ external: true, channels: [
     { id: 1, type: "slack", label: "Ops channel", kinds: "all", recovery: true, url_host: "hooks.slack.com", created_at: "2026-11-01T09:00:00Z", pending: 0, failed: 0, last_error: null, working: true },

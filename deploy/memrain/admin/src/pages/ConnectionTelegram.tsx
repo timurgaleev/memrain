@@ -149,7 +149,7 @@ export function TelegramCard({ onDone, onError }: { onDone: (message: string) =>
           digest; /ask and /note always do what they say. The digest has Not needed and Done buttons under each promise and
           each item waiting on you. A reply to the digest such as "I don't need to answer these" closes the items it names,
           and the bot lists what changed with an Undo button. Closed items show in the waiting list with their reason, and
-          Undo, or <code>memrain waiting reopen</code>, opens them again. If the model is unavailable, a message ending in ? is a
+          Undo opens them again. If the model is unavailable, a message ending in ? is a
           question and anything else a note.
         </InfoTip>
       </p>

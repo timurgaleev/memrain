@@ -22,7 +22,7 @@ import { setOwnerReadsMembers } from "../src/core/member-isolation.ts";
 import { markConnected, newHookSecrets, saveBotToken, setBotSwitches } from "../src/core/telegram/store.ts";
 import { runTelegramUpdateJob } from "../src/core/telegram/job.ts";
 import { parseIntent } from "../src/core/telegram/intent.ts";
-import { actorFor, digestMarkup, parseCallbackData, visibleItems } from "../src/core/telegram/actions.ts";
+import { actorFor, cleanEntities, digestMarkup, parseCallbackData, spliceEntities, visibleItems, type MessageEntity } from "../src/core/telegram/actions.ts";
 import { listLoops } from "../src/core/loops/store.ts";
 import { runDigestJob, SendPacer } from "../src/core/digest/job.ts";
 import { handleHookRoute } from "../src/http/hooks.ts";
@@ -40,6 +40,24 @@ const WINDOW = `${DAY}T07:00@Europe/Berlin`;
 const noSleep = async () => {};
 
 interface Call { method: string; body: Record<string, unknown> }
+
+/** A digest's HTML as Telegram hands it back: plain text, and bold and italic as entities in UTF-16 code units. */
+function asTelegram(html: string): { text: string; entities: MessageEntity[] } {
+  let text = "";
+  const opened: Record<string, number> = {};
+  const entities: MessageEntity[] = [];
+  for (const m of html.matchAll(/<(\/?)([bi])>|&(amp|lt|gt|quot);|[^<&]+/g)) {
+    if (m[2] !== undefined) {
+      const type = m[2] === "b" ? "bold" : "italic";
+      if (m[1] === "/") entities.push({ type, offset: opened[type]!, length: text.length - opened[type]! });
+      else opened[type] = text.length;
+    } else if (m[3] !== undefined) text += ({ amp: "&", lt: "<", gt: ">", quot: "\"" } as Record<string, string>)[m[3]]!;
+    else text += m[0];
+  }
+  return { text, entities: entities.sort((a, b) => a.offset - b.offset) };
+}
+/** What each entity covers: the same after a redraw as before it. */
+const covered = (t: { text: string; entities: readonly MessageEntity[] }) => t.entities.map((e) => `${e.type}:${t.text.slice(e.offset, e.offset + e.length)}`);
 /** A Bot API stand-in: sendMessage answers with a fresh message id; `webhook` is what getWebhookInfo says. */
 function fakeTelegram(webhook: Record<string, unknown> = {}) {
   const calls: Call[] = [];
@@ -95,15 +113,53 @@ describe("intent and button data", () => {
   it("offers buttons only for items in the write scope", () => {
     const item = (id: number, sourceId: string) => ({ id, sourceId, summary: "x", loopType: "unanswered_inbound", openedAt: "", dueAt: null, remind: false });
     const markup = digestMarkup([item(1, "held"), item(2, "own")], ["own"]);
-    expect(markup!.inline_keyboard).toEqual([[{ text: "2 ✕ Not needed", callback_data: "n:2" }, { text: "2 ✓ Done", callback_data: "d:2" }]]);
+    expect(markup!.inline_keyboard).toEqual([[{ text: "2 ✓ Done", callback_data: "d:2" }, { text: "2 ✕ Not needed", callback_data: "n:2" }]]);
     expect(digestMarkup([item(1, "held")], ["own"])).toBeNull();
   });
 
   // Value: protects=a digest cut to one Telegram message recording only the items its reader could see; fails_when=an
   // item cut off the end gets a button or is closed by "all".
   it("records only the numbered items that survived the cut", () => {
-    expect(visibleItems(["a", "b", "c"], "Good morning.\n\nOpen promises\n1. a (3 days)\n2. b…")).toEqual(["a", "b"]);
+    const cut = "☀️ <b>Good morning.</b> 3 things wait for you\n\n<b>🤝 Your promises</b>\n1. <b>A</b> — x\n<i>since 9 Dec</i>\n2. b\n<i>since 9 Dec</i>\n…";
+    expect(visibleItems(["a", "b", "c"], cut)).toEqual(["a", "b"]);
     expect(visibleItems(["a"], "Good morning.\n11. not one")).toEqual([]);
+  });
+
+  // Value: protects=the digest's bold and italics surviving a tap; fails_when=a mark inserted after an emoji (two
+  // UTF-16 units) shifts the wrong entities, an entity starting at the mark swallows it, or one spanning it is not
+  // extended.
+  it("moves entities around an inserted or replaced mark", () => {
+    const t = asTelegram("☀️ <b>Good morning.</b> 1 thing\n\n<b>✉️ Waiting on you</b>\n2. <b>Cora</b> — Staging\n<i>since 16 Dec</i>\nend");
+    expect(t.text.startsWith("☀️ Good morning.")).toBe(true);
+    expect(t.entities[0]).toEqual({ type: "bold", offset: 3, length: 13 });
+    const at = t.text.indexOf("2. ") + 3;
+    const marked = { text: `${t.text.slice(0, at)}✓ ${t.text.slice(at)}`, entities: spliceEntities(t.entities, at, 0, 2) };
+    expect(covered(marked)).toEqual(covered(t));
+    expect(marked.text).toContain("2. ✓ Cora — Staging");
+    // ✓ replaced by ✕: same length, nothing moves.
+    const swapped = { text: `${marked.text.slice(0, at)}✕ ${marked.text.slice(at + 2)}`, entities: spliceEntities(marked.entities, at, 2, 2) };
+    expect(covered(swapped)).toEqual(covered(t));
+    // Removed again: back to the original.
+    expect(spliceEntities(marked.entities, at, 2, 0)).toEqual(t.entities);
+    // An entity spanning the insertion grows; one ending right at it does not.
+    expect(spliceEntities([{ type: "bold", offset: 0, length: 10 }, { type: "italic", offset: 0, length: 4 }], 4, 0, 2))
+      .toEqual([{ type: "bold", offset: 0, length: 12 }, { type: "italic", offset: 0, length: 4 }]);
+  });
+
+  // Value: protects=entities from a callback being untrusted input; fails_when=a link, a mention, a negative or
+  // fractional offset, or one past the text's end is passed on to editMessageText.
+  it("keeps only plain, in-range entities", () => {
+    const raw = [
+      { type: "bold", offset: 0, length: 3 }, { type: "text_link", offset: 0, length: 3, url: "https://evil.test" },
+      { type: "italic", offset: -1, length: 2 }, { type: "italic", offset: 1.5, length: 1 }, { type: "italic", offset: 2, length: 9 },
+      { type: "italic", offset: 2, length: 0 }, "bold", null, { type: "italic", offset: 4, length: 1, extra: "x" },
+    ];
+    expect(cleanEntities(raw, "abcde")).toEqual([{ type: "bold", offset: 0, length: 3 }, { type: "italic", offset: 4, length: 1 }]);
+    expect(cleanEntities("nope", "abcde")).toEqual([]);
+    expect(cleanEntities(Array.from({ length: 500 }, () => ({ type: "bold", offset: 0, length: 1 })), "abcde")).toHaveLength(200);
+    // A boundary inside an emoji's surrogate pair would make Telegram refuse the edit.
+    expect(cleanEntities([{ type: "bold", offset: 1, length: 1 }, { type: "bold", offset: 0, length: 1 }, { type: "italic", offset: 0, length: 2 }], "😀x"))
+      .toEqual([{ type: "italic", offset: 0, length: 2 }]);
   });
 });
 
@@ -133,6 +189,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     `SELECT message_id, loop_ids FROM digest_deliveries WHERE recipient = $1 AND chat_id = $2 AND day = $3::date`, [recipient, chat, DAY])).rows[0]!;
   const asIds = (v: unknown) => (Array.isArray(v) ? v : String(v).replace(/[{}]/g, "").split(",")).map(Number);
   let digestText = "";
+  let digest = { text: "", entities: [] as MessageEntity[] };
   let digestMessage = 0;
   let ownerItems: number[] = [];
   const hook = newHookSecrets();
@@ -166,15 +223,18 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(r).toMatchObject({ chats: { "11": "sent", "21": "sent" } });
     expect(tg.of("setWebhook")[0]!.body.allowed_updates).toEqual(["message", "callback_query"]);
     const sent = tg.sent().find((c) => c.body.chat_id === "11")!;
-    digestText = String(sent.body.text);
-    expect(digestText).toContain("Waiting on you\n1. Reply owed: ORA_A");
+    expect(sent.body.parse_mode).toBe("HTML");
+    expect(String(sent.body.text)).toContain("<b>✉️ Waiting on you</b>\n1. Reply owed: ORA_A\n<i>since 9 Dec</i>");
+    // From here on the digest is what Telegram hands back: plain text and entities.
+    digest = asTelegram(String(sent.body.text));
+    digestText = digest.text;
     const row = await delivery("operator", 11);
     digestMessage = Number(row.message_id);
     expect(digestMessage).toBe(500);
     ownerItems = asIds(row.loop_ids);
     expect(ownerItems).toEqual([ids.ORA_A!, ids.ORA_B!, ids.ORA_C!]);
     const keyboard = (sent.body.reply_markup as { inline_keyboard: Array<Array<{ callback_data: string }>> }).inline_keyboard;
-    expect(keyboard.map((row) => row.map((b) => b.callback_data))).toEqual(ownerItems.map((id) => [`n:${id}`, `d:${id}`]));
+    expect(keyboard.map((row) => row.map((b) => b.callback_data))).toEqual(ownerItems.map((id) => [`d:${id}`, `n:${id}`]));
   });
 
   // Value: protects=a question in Russian without a question mark reaching the chat engine; fails_when=it is saved as
@@ -220,7 +280,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     }
     expect((await state("ORA_LATER")).status).toBe("open");
     const reply = tg.sent()[0]!.body;
-    expect(String(reply.text).split("\n")[0]).toBe("\u041E\u0442\u043C\u0435\u0442\u0438\u043B \u043A\u0430\u043A \u043D\u0435\u043D\u0443\u0436\u043D\u043E\u0435:");
+    expect(String(reply.text).split("\n")[0]).toBe("\u041F\u043E\u043D\u044F\u043B — \u043E\u0442\u043C\u0435\u0442\u0438\u043B \u043A\u0430\u043A \u043D\u0435\u043D\u0443\u0436\u043D\u043E\u0435: 1, 2, 3.");
     expect(reply.reply_markup).toEqual({ inline_keyboard: [[{ text: "\u041E\u0442\u043C\u0435\u043D\u0438\u0442\u044C", callback_data: `u:${u}` }]] });
     // The waiting list shows why each one closed.
     const dropped = await listLoops(e, undefined, { status: "dropped" });
@@ -234,10 +294,15 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
 
     // Undo puts exactly them back.
     const undo = fakeTelegram();
-    await job("11", null, { callback: { id: "cb1", data: `u:${u}`, message_id: 777, text: String(reply.text) } }, undo);
+    const bold = [{ type: "bold", offset: 0, length: 5 }];
+    await job("11", null, { callback: { id: "cb1", data: `u:${u}`, message_id: 777, text: String(reply.text), entities: bold } }, undo);
     for (const key of ["ORA_A", "ORA_B", "ORA_C"]) expect((await state(key)).status).toBe("open");
-    expect(undo.of("answerCallbackQuery")[0]!.body.text).toBe("Reopened 3 items.");
-    expect(undo.of("editMessageText")[0]!.body.reply_markup).toEqual({ inline_keyboard: [] });
+    expect(undo.of("answerCallbackQuery")[0]!.body.text).toBe("Back on the list.");
+    const undone = undo.of("editMessageText")[0]!.body;
+    expect(undone.reply_markup).toEqual({ inline_keyboard: [] });
+    expect(String(undone.text).endsWith("\n\n↩ Back on the list.")).toBe(true);
+    expect(undone.entities).toEqual(bold);
+    expect(undone.parse_mode).toBeUndefined();
   });
 
   // Value: protects=a button acting on its own digest item, the digest redrawn, and a second press on a closed item
@@ -245,24 +310,32 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
   // press throws or changes the loop again.
   it("Not needed, then Done on the same item, answers gracefully", async () => {
     const tg = fakeTelegram();
-    await job("11", null, { callback: { id: "cb2", data: `n:${ids.ORA_B}`, message_id: digestMessage, text: digestText } }, tg);
+    await job("11", null, { callback: { id: "cb2", data: `n:${ids.ORA_B}`, message_id: digestMessage, text: digestText, entities: digest.entities } }, tg);
     expect((await state("ORA_B")).closed_by).toBe("owner_not_needed");
-    expect(tg.of("answerCallbackQuery")[0]!.body).toMatchObject({ callback_query_id: "cb2", text: "Marked as not needed." });
+    expect(tg.of("answerCallbackQuery")[0]!.body).toMatchObject({ callback_query_id: "cb2", text: "Removed. Tap Undo if that was wrong." });
     const edit = tg.of("editMessageText")[0]!.body;
-    expect(String(edit.text)).toContain("2. ✕ Reply owed: ORA_B");
+    expect(String(edit.text)).toContain("2. ✕ Reply owed: ORA_B\nsince 9 Dec");
+    // The formatting survives the tap: every bold and italic still covers the same words, item 2's italic line too.
+    expect(edit.parse_mode).toBeUndefined();
+    const after = { text: String(edit.text), entities: edit.entities as MessageEntity[] };
+    expect(covered(after)).toEqual(covered(digest));
+    expect(covered(after)).toContain("italic:since 9 Dec");
     expect((edit.reply_markup as { inline_keyboard: unknown[][] }).inline_keyboard[1]).toEqual([{ text: "2 ↩ Undo", callback_data: `r:${ids.ORA_B}` }]);
 
     const again = fakeTelegram();
-    const r = await job("11", null, { callback: { id: "cb3", data: `d:${ids.ORA_B}`, message_id: digestMessage, text: String(edit.text) } }, again);
+    const r = await job("11", null, { callback: { id: "cb3", data: `d:${ids.ORA_B}`, message_id: digestMessage, ...after } }, again);
     expect(r).toMatchObject({ outcome: "button" });
     expect(again.of("answerCallbackQuery")[0]!.body.text).toBe("That item changed already.");
     expect((await state("ORA_B")).status).toBe("dropped");
 
     // Its Undo button reopens it.
     const undo = fakeTelegram();
-    await job("11", null, { callback: { id: "cb4", data: `r:${ids.ORA_B}`, message_id: digestMessage, text: String(edit.text) } }, undo);
+    await job("11", null, { callback: { id: "cb4", data: `r:${ids.ORA_B}`, message_id: digestMessage, ...after } }, undo);
     expect((await state("ORA_B")).status).toBe("open");
-    expect(String(undo.of("editMessageText")[0]!.body.text)).toContain("2. Reply owed: ORA_B");
+    expect(undo.of("answerCallbackQuery")[0]!.body.text).toBe("Back on the list.");
+    const reopened = undo.of("editMessageText")[0]!.body;
+    expect(String(reopened.text)).toBe(digestText);
+    expect(reopened.entities).toEqual(digest.entities);
   });
 
   // Value: protects=a press acting only on the digest it sits under, in that chat; fails_when=the owner's other chat
@@ -293,11 +366,12 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     // The first test re-pointed the webhook with fresh credentials; take them back for this check.
     await markConnected(e, hook.pathHash, hook.secretHash);
     const chat = { id: 11, type: "private" };
-    expect((await post({ update_id: 50_001, callback_query: { id: "q1", data: `n:${ids.ORA_A}`, message: { message_id: 500, chat, text: "digest" } } }))!.status).toBe(200);
+    const entities = [{ type: "bold", offset: 0, length: 3 }, { type: "text_link", offset: 0, length: 3, url: "https://evil.test" }, { type: "italic", offset: 4, length: 9 }];
+    expect((await post({ update_id: 50_001, callback_query: { id: "q1", data: `n:${ids.ORA_A}`, message: { message_id: 500, chat, text: "digest", entities } } }))!.status).toBe(200);
     expect((await post({ update_id: 50_002, message: { message_id: 9, text: "why?", chat, reply_to_message: { message_id: 500, text: "digest", from: { is_bot: true } } } }))!.status).toBe(200);
     expect((await post({ update_id: 50_003, message: { message_id: 10, text: "hm", chat, reply_to_message: { message_id: 8, text: "mine", from: { is_bot: false } } } }))!.status).toBe(200);
     const jobs = (await e.query<{ payload: Record<string, unknown> }>(`SELECT payload FROM jobs WHERE id IN ('telegram:update:50001', 'telegram:update:50002', 'telegram:update:50003') ORDER BY id`)).rows;
-    expect(jobs[0]!.payload).toMatchObject({ chat_id: "11", callback: { id: "q1", data: `n:${ids.ORA_A}`, message_id: 500, text: "digest" } });
+    expect(jobs[0]!.payload).toMatchObject({ chat_id: "11", callback: { id: "q1", data: `n:${ids.ORA_A}`, message_id: 500, text: "digest", entities: [{ type: "bold", offset: 0, length: 3 }] } });
     expect(jobs[0]!.payload.text).toBeUndefined();
     expect(jobs[1]!.payload).toMatchObject({ text: "why?", reply_to: { message_id: 500, text: "digest" } });
     expect(jobs[2]!.payload.reply_to).toBeUndefined();

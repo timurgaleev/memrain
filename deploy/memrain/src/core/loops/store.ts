@@ -452,6 +452,54 @@ export async function loopsById(engine: Engine, scope: SourceScope, ids: readonl
   return r.rows.map(toLoopRow);
 }
 
+export interface ClosedLoopRow extends OpenLoopRow {
+  /** The keyset position after this row: its exact close time (microseconds, UTC) and id. */
+  cursor: string;
+}
+
+/** A closed-list cursor: `<closed_at ISO, microseconds>_<id>`. */
+export const CLOSED_CURSOR_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z)_([1-9]\d{0,14})$/;
+
+/**
+ * Loops closed one of the ways a reopen undoes (`closedBy`, a subset of
+ * REOPENABLE_CLOSES) in scope and under the folder rules, most recently
+ * closed first, `limit` at a time after `cursor` (keyset on closed_at, id).
+ * `ids` narrows to those loops; `excludeDiary` leaves out loops on diary
+ * pages, as the digest does for a reader who is not the owner.
+ */
+export async function closedLoops(
+  engine: Engine, scope: SourceScope,
+  opts: { closedBy: readonly string[]; limit: number; cursor?: string | null; ids?: readonly number[]; excludeDiary?: boolean },
+): Promise<ClosedLoopRow[]> {
+  const closedBy = opts.closedBy.filter((c) => REOPENABLE_CLOSES.includes(c));
+  if (closedBy.length === 0) return [];
+  const limit = Math.min(Math.max(Math.trunc(opts.limit), 1), 200);
+  const params: unknown[] = [closedBy];
+  let after = "";
+  const m = opts.cursor ? CLOSED_CURSOR_RE.exec(opts.cursor) : null;
+  if (m) {
+    params.push(m[1], Number(m[2]));
+    after = ` AND (l.closed_at, l.id) < ($${params.length - 1}::timestamptz, $${params.length}::bigint)`;
+  }
+  let only = "";
+  if (opts.ids !== undefined) {
+    params.push([...opts.ids]);
+    only = ` AND l.id = ANY($${params.length}::bigint[])`;
+  }
+  const r = await engine.query<Record<string, unknown>>(
+    `SELECT l.id, l.source_id, l.loop_type, l.status, l.kind, l.summary, l.counterparty_label, l.page_slug,
+            l.due_at, l.opened_at, l.last_activity_at, l.closed_at, l.closed_by, l.reply_check, l.reply_check_reason,
+            to_char(l.closed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') || '_' || l.id AS cursor
+       FROM open_loops l LEFT JOIN pages p ON p.slug = l.page_slug
+      WHERE l.status IN ('dropped', 'done') AND l.closed_by = ANY($1::text[]) AND l.closed_at IS NOT NULL
+        AND (l.page_slug IS NULL OR p.deleted_at IS NULL)${after}${only}${opts.excludeDiary ? ` AND ${notDiaryPageSql("p")}` : ""}${andSourceScope("l.source_id", scope, params)}${andFolderSlug("l.source_id", "l.page_slug")}${andFolderPage("l.page_slug")}${andFolderRow("fact", "l.fact_id")}
+      ORDER BY l.closed_at DESC, l.id DESC
+      LIMIT ${limit}`,
+    params,
+  );
+  return r.rows.map((row) => ({ ...toLoopRow(row), cursor: String(row["cursor"]) }));
+}
+
 export type MuteKind = "sender" | "thread";
 
 export interface MuteResult {

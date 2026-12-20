@@ -11,7 +11,8 @@
  * the bot message it replies to (`reply_to_message`, only when the bot wrote
  * it), and a press of one of the bot's buttons (`callback_query` on a message
  * in a private chat: its id, its data, at most 64 characters, and the
- * message's id and text). A press goes the same way as a message: the same
+ * message's id, text and formatting entities, only plain styles inside the
+ * text, so a redraw keeps the digest's bold and italics). A press goes the same way as a message: the same
  * limits, the same chat checks, a `telegram_update` job (core/telegram/job.ts),
  * which trusts its data for nothing but an action and an id. A re-delivered update id
  * (telegram_updates) is answered 200 and dropped before any limit is
@@ -52,6 +53,7 @@ import {
 import { redeemLinkCode } from "../core/telegram/link.ts";
 import { readBodyWithCap } from "./body_limit.ts";
 import { REPLIES } from "../core/telegram/reply.ts";
+import { cleanEntities } from "../core/telegram/actions.ts";
 import type { TelegramInbound } from "../core/telegram/inbound.ts";
 
 export const TELEGRAM_BODY_MAX_BYTES = 64 * 1024;
@@ -75,6 +77,7 @@ const ok = (extra: Record<string, unknown> = {}) => reply({ ok: true, ...extra }
 interface BotMessage {
   message_id?: unknown;
   text?: unknown;
+  entities?: unknown;
   chat?: { id?: unknown; type?: unknown };
   from?: { is_bot?: unknown };
 }
@@ -170,12 +173,12 @@ export async function handleTelegramHook(req: Request, pathToken: string, deps: 
       const linking = { update_id: updateId, chat_id: chat, member_id: state.memberId, link_id: state.linkId };
       let payload: Record<string, unknown>;
       if (pressed !== null) {
-        const pressedText = pressed.message!.text;
+        const pressedText = typeof pressed.message!.text === "string" ? pressed.message!.text.slice(0, MAX_TEXT_CHARS) : null;
         payload = {
           ...linking,
           callback: {
             id: pressed.id, data: pressed.data, message_id: pressed.message!.message_id,
-            ...(typeof pressedText === "string" ? { text: pressedText.slice(0, MAX_TEXT_CHARS) } : {}),
+            ...(pressedText !== null ? { text: pressedText, entities: cleanEntities(pressed.message!.entities, pressedText) } : {}),
           },
         };
       } else {

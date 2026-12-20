@@ -3,7 +3,9 @@
  * have not kept yet, and what waits on them, read only from what that person
  * may read now (core/chat/chat-access.ts chatOwnerAccess: the read set after
  * isolation, the folder rules, owner-only and member lineage), and written
- * as plain English text within one Telegram message.
+ * as English Telegram HTML (parse_mode HTML) within one Telegram message.
+ * Every string from outside (names, subjects, reasons, event titles) is
+ * HTML-escaped: it is untrusted mail and calendar text.
  *
  * With the reply judge active (loops/daemon.ts replyJudgeActive) the promise
  * and waiting sections list only loops it found needed for their current
@@ -12,8 +14,8 @@
  * open loop is listed as before. Today's calendar leaves out the events the
  * owner declined and the ones the owner neither organizes nor attends.
  *
- * "Today" is a local day of the digest's time zone (Europe/Berlin unless the
- * daemon's control row says otherwise), so it is 23 or 25 hours long on a DST
+ * "Today" is a local day of the reader's digest time zone (their own, else
+ * the brain's; core/digest/daemon.ts), so it is 23 or 25 hours long on a DST
  * change. A promise is a reminder on the day it turns 3 and 7 days old.
  *
  * Deterministic and free: three bounded queries, no model, no network.
@@ -66,6 +68,8 @@ export interface DigestLoop {
   /** The loop's source, so the sender knows which items its reader may act on. */
   sourceId?: string;
   summary: string;
+  /** The counterparty's label as stored ("Name <addr>"), for the item's bold name; absent: the summary is shown as is. */
+  counterparty?: string | null;
   loopType: string;
   openedAt: string;
   dueAt: string | null;
@@ -186,7 +190,7 @@ export async function readDigest(
     const waiting = section("waiting");
     const unchecked = [...loops.values()].filter(l => !l.checked).length;
     const toLoop = (l: DigestLoopRow): DigestLoop => ({
-      id: l.id, sourceId: l.source_id, summary: l.summary, loopType: l.loop_type, openedAt: l.opened_at, dueAt: l.due_at, remind: l.remind,
+      id: l.id, sourceId: l.source_id, summary: l.summary, counterparty: l.counterparty, loopType: l.loop_type, openedAt: l.opened_at, dueAt: l.due_at, remind: l.remind,
       reason: judged && l.reply_check === "needed" ? shownReason(l.reply_check_reason) : null,
     });
     return {
@@ -205,15 +209,28 @@ function oneLine(s: string): string {
   return cutText(s.replace(/[\p{Cc}\p{Cf}\u2028\u2029]+/gu, " ").replace(/\s+/g, " ").trim(), LINE_MAX);
 }
 
-/** Whole local days from `iso` to `date` in `tz`. */
-function ageDays(iso: string, date: string, tz: string): number {
-  const opened = localDateTime(new Date(iso), tz).date;
-  return Math.round((Date.parse(`${date}T00:00:00Z`) - Date.parse(`${opened}T00:00:00Z`)) / 86_400_000);
+/** Text for Telegram HTML: `&`, `<`, `>` and `"` escaped, so outside text can never open or close a tag. */
+export function escapeHtml(s: string): string {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
-const days = (n: number) => (n <= 0 ? "today" : n === 1 ? "1 day" : `${n} days`);
+/** One line of outside text, escaped. */
+const safe = (s: string) => escapeHtml(oneLine(s));
 
-/** Characters of the judge's reason shown after an item. */
+const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const noon = (date: string) => new Date(`${date}T12:00:00Z`);
+const weekdayOf = (date: string) => WEEKDAYS[noon(date).getUTCDay()]!;
+/** "18 Dec": fixed names, not the runtime's locale data (which writes "Sept" in some versions). */
+const dayMonth = (date: string) => `${noon(date).getUTCDate()} ${MONTHS[noon(date).getUTCMonth()]!.slice(0, 3)}`;
+
+/** Whole days from local day `date` to the local day of `iso` in `tz` (negative: before). */
+function daysUntil(iso: string, date: string, tz: string): number {
+  const day = localDateTime(new Date(iso), tz).date;
+  return Math.round((Date.parse(`${day}T00:00:00Z`) - Date.parse(`${date}T00:00:00Z`)) / 86_400_000);
+}
+
+/** Characters of the judge's reason shown under an item. */
 const REASON_SHOWN = 80;
 
 /** The promises the message lists, in its order: reminders first, so a long list never pushes them out. */
@@ -231,8 +248,6 @@ export function shownWaiting(data: DigestData): DigestLoop[] {
 export function digestShownLoopIds(data: DigestData): number[] {
   return [...shownPromises(data), ...shownWaiting(data)].map(l => l.id).filter((id): id is number => typeof id === "number");
 }
-
-const why = (l: DigestLoop) => (l.reason ? ` - ${oneLine(l.reason).slice(0, REASON_SHOWN)}` : "");
 
 /**
  * The promises and waiting items a digest lists, in its order: promises
@@ -255,47 +270,126 @@ export function digestItemLoops(data: DigestData): DigestLoop[] {
 }
 
 /**
- * The digest's text, or null when the day has nothing in it (no message is
- * sent then). Plain text, no markup, at most one Telegram message. Promises
- * and waiting items are numbered across both sections, so a reply can name
- * them ("not 2 and 3").
+ * A counterparty label as a name: "Jonas Klatt <jk@x.de>" is "Jonas Klatt", a
+ * bare "jk@x.de" is "jk" (the address's local part, only when there is no name).
  */
-export function formatDigest(data: DigestData, date: string, tz: string): string | null {
-  // Loops not checked yet still make a message: one count line, so a day whose loops all wait on the judge is not silent.
-  if (data.events.length === 0 && data.promises.length === 0 && data.waiting.length === 0 && (data.unchecked ?? 0) === 0) return null;
-  const weekday = new Date(`${date}T12:00:00Z`).toLocaleDateString("en-GB", { timeZone: "UTC", weekday: "long", day: "numeric", month: "long" });
-  const out: string[] = [`Good morning. Your day, ${weekday}.`];
-  const more = (shown: number, total: number) => (total > shown ? [`and ${total - shown} more`] : []);
-  const tomorrowEnds = localDayStart(addDays(date, 2), tz).toISOString();
+export function displayName(label: string): string {
+  let name = label.trim();
+  let addr = "";
+  const m = /^(.*?)\s*<([^<>]*)>$/.exec(name);
+  if (m) {
+    name = m[1]!;
+    addr = m[2]!.trim();
+  }
+  name = name.replace(/^["'\s]+|["'\s]+$/g, "");
+  if (name === "") name = addr;
+  return /^[^\s@]+@[^\s@]+$/.test(name) ? name.slice(0, name.indexOf("@")) : name;
+}
 
+/**
+ * An item's name and subject, read from its counterparty and its summary
+ * (loops/detect.ts writes `<prefix> <label>: "<title>"`); null when the loop
+ * has no counterparty or its summary is not in that form (a loop made by hand,
+ * a model's own summary), and the summary is shown as it is.
+ */
+export function itemParts(l: Pick<DigestLoop, "summary" | "counterparty">): { name: string; subject: string } | null {
+  const label = l.counterparty;
+  if (!label) return null;
+  const at = l.summary.indexOf(`${label}: "`);
+  if (at === -1) return null;
+  const name = displayName(label);
+  if (name === "") return null;
+  let subject = l.summary.slice(at + label.length + 3);
+  if (subject.endsWith("\"")) subject = subject.slice(0, -1);
+  return { name, subject };
+}
+
+/** The reason as the digest shows it; the stored reopen reason is the reader's own act. */
+function shownReasonText(reason: string | null | undefined): string | null {
+  if (!reason) return null;
+  // A reason never starts like a numbered item line, which the buttons and replies read by its number.
+  const text = oneLine(reason).slice(0, REASON_SHOWN).replace(/^\d+\.\s*/, "");
+  if (text === "") return null;
+  return text === "reopened by the owner" ? "reopened by you" : text;
+}
+
+/** One numbered item: its title line, and its italic line (reason, then since when or when due). */
+function itemLines(n: number, l: DigestLoop, date: string, tz: string): string {
+  const parts = itemParts(l);
+  const title = parts === null
+    ? safe(l.summary)
+    : `<b>${safe(parts.name)}</b>${oneLine(parts.subject) === "" ? "" : ` — ${safe(parts.subject)}`}`;
+  let when = `since ${dayMonth(localDateTime(new Date(l.openedAt), tz).date)}`;
+  if (l.dueAt !== null) {
+    const d = daysUntil(l.dueAt, date, tz);
+    const dueDay = localDateTime(new Date(l.dueAt), tz).date;
+    when = `due ${d === 0 ? "today" : d === 1 ? "tomorrow" : d > 1 && d < 7 ? weekdayOf(dueDay) : dayMonth(dueDay)}`;
+  }
+  const reason = shownReasonText(l.reason) ?? (l.loopType === "rsvp_owed" ? "asks for your answer" : null);
+  return `${n}. ${title}\n<i>${reason !== null ? `${escapeHtml(reason)} · ` : ""}${when}</i>`;
+}
+
+/**
+ * The digest's text in Telegram HTML, at most one Telegram message. A day
+ * with nothing in it still gets a short message: silence reads as a broken
+ * bot. Promises and waiting items are numbered across both sections, so a
+ * reply can name them ("not 2 and 3"). Too long a digest is cut between
+ * whole items, never inside a tag, and ends with "…" instead of its closing
+ * line.
+ */
+export function formatDigest(data: DigestData, date: string, tz: string): string {
+  const weekday = weekdayOf(date);
+  const dateLine = `${weekday}, ${noon(date).getUTCDate()} ${MONTHS[noon(date).getUTCMonth()]}`;
+  const unchecked = data.unchecked ?? 0;
+  const things = data.promisesTotal + data.waitingTotal;
+  if (data.events.length === 0 && data.promises.length === 0 && data.waiting.length === 0 && unchecked === 0) {
+    return `☀️ <b>Good morning.</b> Nothing waits for you today.\n${dateLine}\n\nEnjoy the quiet.`;
+  }
+  const counts: string[] = [];
+  if (data.eventsTotal > 0) counts.push(`${data.eventsTotal} meeting${data.eventsTotal === 1 ? "" : "s"}`);
+  counts.push(things === 0 ? (counts.length > 0 ? "nothing waits for you" : "Nothing waits for you")
+    : `${things} thing${things === 1 ? " waits" : "s wait"} for you`);
+
+  // Blocks the cut keeps or drops whole; "" is a blank line.
+  const blocks: string[] = [`☀️ <b>Good morning.</b> ${counts.join(" · ")}\n${dateLine}`];
+  const more = (shown: number, total: number) => { if (total > shown) blocks.push(`and ${total - shown} more`); };
   if (data.events.length > 0) {
     const shown = data.events.slice(0, DIGEST_TOP);
-    out.push("", "Today");
-    for (const e of shown) out.push(`${e.allDay ? "all day" : localDateTime(new Date(e.at), tz).clock} ${oneLine(e.title)}${e.organizer ? ` (${oneLine(e.organizer)})` : ""}`);
-    out.push(...more(shown.length, data.eventsTotal));
+    blocks.push("", "<b>📅 Today</b>");
+    for (const e of shown) {
+      blocks.push(`${e.allDay ? "All day" : localDateTime(new Date(e.at), tz).clock}  ${safe(e.title)}${e.organizer ? ` · ${safe(e.organizer)}` : ""}`);
+    }
+    more(shown.length, data.eventsTotal);
   }
   const shown = shownLoops(data);
   let n = 0;
   if (shown.promises.length > 0) {
-    out.push("", "Open promises");
-    for (const p of shown.promises) {
-      const age = ageDays(p.openedAt, date, tz);
-      out.push(`${++n}. ${oneLine(p.summary)} (${days(age)}${p.remind ? ", reminder" : ""})${why(p)}`);
-    }
-    out.push(...more(shown.promises.length, data.promisesTotal));
+    blocks.push("", "<b>🤝 Your promises</b>");
+    for (const p of shown.promises) blocks.push(itemLines(++n, p, date, tz));
+    more(shown.promises.length, data.promisesTotal);
   }
   if (shown.waiting.length > 0) {
-    out.push("", "Waiting on you");
-    for (const w of shown.waiting) {
-      const urgent = w.loopType === "rsvp_owed" && w.dueAt !== null && w.dueAt < tomorrowEnds;
-      out.push(`${++n}. ${urgent ? "URGENT " : ""}${oneLine(w.summary)} (${days(ageDays(w.openedAt, date, tz))})${why(w)}`);
-    }
-    out.push(...more(shown.waiting.length, data.waitingTotal));
+    blocks.push("", "<b>✉️ Waiting on you</b>");
+    for (const w of shown.waiting) blocks.push(itemLines(++n, w, date, tz));
+    more(shown.waiting.length, data.waitingTotal);
   }
-  const unchecked = data.unchecked ?? 0;
-  const listed = data.promises.length + data.waiting.length > 0;
-  if (unchecked > 0) out.push("", `${unchecked} ${listed ? "more " : ""}open item${unchecked === 1 ? "" : "s"} not checked yet`);
-  return cutText(out.join("\n"), TELEGRAM_MESSAGE_MAX);
+  if (unchecked > 0) {
+    const listed = data.promises.length + data.waiting.length > 0;
+    blocks.push("", listed
+      ? `<i>Plus ${unchecked} more I haven't checked yet.</i>`
+      : `<i>${unchecked} thing${unchecked === 1 ? "" : "s"} I haven't checked yet.</i>`);
+  }
+  blocks.push("", `That's everything. Have a good ${weekday}.`);
+
+  const full = blocks.join("\n");
+  if (full.length <= TELEGRAM_MESSAGE_MAX) return full;
+  // Cut between whole blocks: each one closes every tag it opens. The closing line would claim too much, so "…".
+  let out = blocks[0]!;
+  for (const b of blocks.slice(1)) {
+    if (out.length + 1 + b.length + 2 > TELEGRAM_MESSAGE_MAX) break;
+    out += `\n${b}`;
+  }
+  return `${out.trimEnd()}\n…`;
 }
 
 /** Items a digest names, for the delivery record. */

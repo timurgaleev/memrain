@@ -63,6 +63,7 @@ import { classifyIntent, guessLang, type IntentLang, type TelegramIntent } from 
 import {
   actionReply, actorFor, applyLoopAction, digestItems, digestLoopIds, keptText, noDigestText, parseCallbackData, recentDigest,
   recordUndo, redrawDigest, savedText, TOASTS, undoLoops, undoMarkup, type Actor, type InlineKeyboard,
+  cleanEntities, clipEntities, type MessageEntity,
 } from "./actions.ts";
 import {
   botStatus,
@@ -99,8 +100,8 @@ export interface TelegramJobPayload {
   text: string;
   forwarded?: boolean;
   at?: string;
-  /** A press of one of the bot's buttons: its query id, data, and the message it sits under (id, text). No text then. */
-  callback?: { id: string; data: string; message_id: number; text?: string };
+  /** A press of one of the bot's buttons: its query id, data, and the message it sits under (id, text, its formatting). No text then. */
+  callback?: { id: string; data: string; message_id: number; text?: string; entities?: MessageEntity[] };
   /** The bot message this one replies to: its id, and its text. */
   reply_to?: { message_id: number; text?: string };
 }
@@ -136,6 +137,8 @@ function parsePayload(raw: Record<string, unknown>): TelegramJobPayload {
       || typeof c.message_id !== "number" || !Number.isSafeInteger(c.message_id) || (c.text !== undefined && typeof c.text !== "string")) {
       throw new UnrecoverableJobError("refused: telegram_update: callback is malformed");
     }
+    // Checked again here (the webhook checked them first): a malformed entity is dropped, not acted on.
+    if (c.entities !== undefined) c.entities = cleanEntities(c.entities, c.text ?? "");
   } else if (typeof p.text !== "string" || p.text.trim() === "") throw new UnrecoverableJobError("refused: telegram_update: text is required");
   if (p.reply_to !== undefined) {
     const r = p.reply_to as Partial<NonNullable<TelegramJobPayload["reply_to"]>>;
@@ -600,14 +603,16 @@ async function runButton(
   const action = parseCallbackData(cb.data);
   const actor = action !== null ? await actorFor(engine, holder.memberId) : null;
   let toast: string = TOASTS.gone;
-  let edit: { text: string | null; markup: InlineKeyboard } | null = null;
+  let edit: { text: string | null; entities: MessageEntity[]; markup: InlineKeyboard } | null = null;
   if (action !== null && actor !== null) {
     if (action.kind === "undo") {
       const ids = await undoLoops(engine, action.updateId, p.chat_id);
       if (ids !== null) {
         const r = await applyLoopAction(engine, actor, "reopen", ids);
         toast = TOASTS.undone(r.changed.length);
-        edit = { text: cb.text !== undefined ? cutText(`${cb.text}\n\n↩ ${toast}`, 4096) : null, markup: { inline_keyboard: [] } };
+        const text = cb.text !== undefined ? cutText(`${cb.text}\n\n↩ ${toast}`, 4096) : null;
+        // Appended at the end, so the message's own formatting keeps its places (cut only if the text was).
+        edit = { text, entities: text !== null ? clipEntities(cb.entities ?? [], text.length) : [], markup: { inline_keyboard: [] } };
       }
     } else {
       const ids = await digestLoopIds(engine, p.chat_id, cb.message_id, actor.recipient);
@@ -616,7 +621,7 @@ async function runButton(
         toast = r.changed.length > 0
           ? action.kind === "reopen" ? TOASTS.reopened : action.kind === "done" ? TOASTS.done : TOASTS.notNeeded
           : r.already.length > 0 ? TOASTS.already : TOASTS.refused;
-        edit = await redrawDigest(engine, actor, cb.text ?? null, ids);
+        edit = await redrawDigest(engine, actor, cb.text ?? null, cb.entities ?? [], ids);
       }
     }
   }
@@ -626,7 +631,9 @@ async function runButton(
   if (edit !== null && edit.text !== null && (await allowed())) {
     // "message is not modified" and the like change nothing that matters.
     await telegramCall(token, "editMessageText", {
-      chat_id: p.chat_id, message_id: cb.message_id, text: edit.text, reply_markup: edit.markup, link_preview_options: { is_disabled: true },
+      // Entities, not parse_mode: the text is Telegram's plain copy, and its formatting goes back as it came, moved by the marks.
+      chat_id: p.chat_id, message_id: cb.message_id, text: edit.text, entities: edit.entities, reply_markup: edit.markup,
+      link_preview_options: { is_disabled: true },
     }, call).catch(() => {});
   }
   await setUpdateState(engine, p.update_id, "answered");

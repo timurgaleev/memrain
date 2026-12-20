@@ -186,11 +186,11 @@ async function enqueueTarget(
     return { ...base, outcome: "auto_paused" };
   }
   const schedule = spec.schedule as { cron: string; timezone?: string };
-  const tz = ctl.timezone ?? schedule.timezone ?? "UTC";
+  const tz = t.schedule?.timezone ?? ctl.timezone ?? schedule.timezone ?? "UTC";
   let fire;
   let next;
   try {
-    const cron = parseCron(ctl.cron ?? schedule.cron);
+    const cron = parseCron(t.schedule?.cron ?? ctl.cron ?? schedule.cron);
     fire = previousFire(cron, now, assertTimeZone(tz));
     next = spec.spreadMs !== undefined && fire ? nextFire(cron, fire.at, tz) : null;
   } catch (e) {
