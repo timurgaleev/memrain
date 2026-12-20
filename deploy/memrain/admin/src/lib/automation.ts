@@ -976,6 +976,7 @@ const DAEMON_LABELS: Record<string, string> = {
   digest: "Morning digest",
   dedupe_auto: "Merge duplicate people",
   folder_sync: "Sync watched folders",
+  published_works: "Fetch your published works",
 };
 
 /** A background task's plain name; its id (shown beside it in an info tip) when it has none. */

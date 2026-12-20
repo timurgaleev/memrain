@@ -34,6 +34,7 @@ what the operator tells it to fetch:
 | GitHub (connector, off by default) | Issues and pull requests of the repositories a fine-grained, read-only token can see: title, state, labels and description. |
 | Webhooks such as VoiceNotes (off until the operator creates a hook URL) | What the sender posts to its hook URL, for example a voice note's transcript. |
 | Telegram bot (off until the operator sets a bot token) | Messages sent to the operator's own bot from a chat the operator linked and confirmed. |
+| Published works feeds (off until the operator sets `MEMRAIN_PUBLISHED_FEEDS`) | The operator's own feed URLs (RSS, Atom or a YouTube channel feed), fetched every 6 hours and only from public internet addresses: per work its title, date, link and the feed's own summary. Nothing else is fetched from the feed's site, and a feed URL's query values are not shown on the page. |
 
 Connectors are off unless the operator sets a connector key, turns on
 `MEMRAIN_CONNECTORS_ENABLED`, connects an account from the admin panel and
@@ -83,6 +84,12 @@ configured region:
   | Agent and skill jobs | `MEMRAIN_AGENT_ENABLED`, `MEMRAIN_SKILLOPT_ENABLED` | What the job reads |
   | Reply judge for mail loops | `MEMRAIN_LOOPS_REPLY_JUDGE` plus the `loops_reply_judge` daemon | The last 3,000 characters of a mail thread with an open reply-owed loop (never a thread with one of `MEMRAIN_CONNECTOR_PRIVATE_SENDERS`) |
   | Batch fact backfill | `MEMRAIN_BEDROCK_BATCH` plus a batch role and bucket | The same pages as fact extraction. They wait as a file in the operator's own S3 bucket, under the batch prefix, until the answers are read; the file is then deleted, and a bucket rule removes any leftover after 7 days |
+
+  With `MEMRAIN_RERANK_PROVIDER=bedrock`, the rerank goes to **Amazon Rerank
+  1.0** on Bedrock instead of a Claude model: it receives the search query and
+  the candidate passages (each one's title and first 600 characters), in
+  `MEMRAIN_RERANK_REGION`, by default `eu-central-1`, because the model is not
+  offered in every region. It is off by default, like the Haiku rerank.
 
   docs/CONFIGURATION.md lists every switch with its default and cost. Bedrock
   requests stay inside AWS, though cross-region inference profiles can route

@@ -275,6 +275,12 @@ variable "multi_az_subnet_cidrs" {
   }
 }
 
+variable "bedrock_rerank_region" {
+  description = "Region where the instance role may call the Amazon Rerank 1.0 model (MEMRAIN_RERANK_REGION). The model is not offered in eu-west-1."
+  type        = string
+  default     = "eu-central-1"
+}
+
 variable "bedrock_allowed_regions" {
   description = <<-EOT
     Regions where the EC2 instance role may invoke the EXPENSIVE Claude

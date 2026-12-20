@@ -101,6 +101,7 @@ a Docker install). `memrain <command> --help` prints a command's own help where 
 | `version` |  | `--json` |
 | `waiting` | `sweep`, `done`, `drop`, `reopen`, `mute`, `unmute` | `--dry-run`, `--json`, `--limit`, `--source`, `--stale`, `--type` |
 | `watch` |  | `--json`, `--max-pages`, `--min-confidence`, `--window-turns` |
+| `works` | `sync` | `--json` |
 | `write-gate` | `list`, `approve`, `reject`, `rows`, `release`, `drop`, `scan` | `--all`, `--documents`, `--dry-run`, `--json` |
 
 ## Usage
@@ -237,6 +238,7 @@ Commands:
   status --quiescent           exit 3 unless no background work can write
                                (switches are read from this env: run it with
                                docker exec inside the serving container)
+  works sync [--json]          fetch the MEMRAIN_PUBLISHED_FEEDS feeds now and update the works/ catalog
   salience [--type T] [--days N] [--limit N]
                                pages ranked by deterministic salience score
   cycle [--phases a,b,c] [--stale-days N]

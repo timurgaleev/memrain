@@ -131,6 +131,7 @@ export const CLI_COMMANDS: Readonly<Record<string, CliCommandSpec>> = {
   "config": subs("show", "get", "set", "unset", "effective", "import-env"),
   "capture": free,
   "quarantine": subs("list", "clear", "scan"),
+  works: subs("sync"),
   "write-gate": subs("list", "approve", "reject", "rows", "release", "drop", "scan"),
   "trust": subs("proposals", "accept", "reject"),
   "member": subs("list", "show", "add", "disable", "enable", "remove", "bind", "unbind", "owner"),

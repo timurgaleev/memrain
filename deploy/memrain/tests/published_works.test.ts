@@ -1,0 +1,204 @@
+/**
+ * The published-works catalog: RSS, Atom and YouTube fixtures served by a
+ * loopback fake (allowed through the guard's test hook only), one `work` page
+ * per entry, no model call and no fact extraction, owner edits kept.
+ */
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Storage } from "../src/core/storage.ts";
+import { getPage, putPage } from "../src/core/pages.ts";
+import { getFactsQueue } from "../src/core/facts-queue.ts";
+import { EXTRACTION_ELIGIBLE_TYPES } from "../src/core/facts-extract.ts";
+import { __allowLoopbackForTests } from "../src/core/net/guarded-fetch.ts";
+import { parseFeed, renderWork, syncPublishedWorks, WORK_PAGE_TYPE, workSlug } from "../src/core/published-works.ts";
+import { extractWikilinks } from "../src/core/links.ts";
+import { parsePublishedFeeds, publishedWorksTargets } from "../src/core/published-works-config.ts";
+import { validateConfigValue } from "../src/core/runtime-config-schema.ts";
+import { deterministicEmbed } from "./det-embed.ts";
+
+const fixture = (name: string): string => readFileSync(join(import.meta.dir, "fixtures", "published-works", name), "utf8");
+
+let server: ReturnType<typeof Bun.serve>;
+let base: string;
+let tmp: string;
+let storage: Storage;
+const embedFn = async (t: string) => deterministicEmbed(t);
+
+beforeAll(() => {
+  server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch(req) {
+      const name = new URL(req.url).pathname.slice(1);
+      if (["rss.xml", "atom.xml", "youtube.xml"].includes(name)) {
+        return new Response(fixture(name), { headers: { "content-type": "application/xml" } });
+      }
+      if (name === "html") return new Response("<html><body>not a feed</body></html>");
+      return new Response("gone", { status: 404 });
+    },
+  });
+  base = `http://127.0.0.1:${server.port}`;
+});
+afterAll(() => server.stop(true));
+
+beforeEach(async () => {
+  tmp = mkdtempSync(join(tmpdir(), "memrain-works-"));
+  storage = new Storage({ dbPath: join(tmp, "db") });
+  await storage.init();
+  __allowLoopbackForTests(true);
+});
+
+afterEach(async () => {
+  __allowLoopbackForTests(false);
+  await storage.close();
+  rmSync(tmp, { recursive: true, force: true });
+});
+
+describe("parseFeed", () => {
+  it("reads RSS 2.0", () => {
+    const feed = parseFeed(fixture("rss.xml"));
+    expect(feed.title).toBe("Example Blog");
+    expect(feed.works).toHaveLength(2);
+    const [a, b] = feed.works;
+    expect(a).toMatchObject({
+      key: "post-41",
+      title: "Writing a search engine & living to tell",
+      url: "https://blog.example.org/posts/search-engine",
+      published: "2026-11-30T09:00:00.000Z",
+    });
+    expect(a!.summary).toContain("How the ranking works.");
+    // A javascript: link is dropped; an unreadable date is left out.
+    expect(b).toMatchObject({ key: "post-42", url: null, published: null, summary: "Plain text summary." });
+  });
+
+  it("reads Atom and a YouTube channel feed", () => {
+    const atom = parseFeed(fixture("atom.xml"));
+    expect(atom.title).toBe("Example Talks");
+    expect(atom.works[0]).toMatchObject({
+      key: "urn:example:talks:1",
+      url: "https://talks.example.org/memory",
+      published: "2026-10-05T16:30:00.000Z",
+      summary: "A talk about memory.",
+    });
+    const yt = parseFeed(fixture("youtube.xml"));
+    expect(yt.title).toBe("Example Channel");
+    expect(yt.works[0]).toMatchObject({
+      key: "yt:video:vid00000001",
+      title: "Demo: the brain in five minutes",
+      url: "https://www.youtube.com/watch?v=vid00000001",
+      summary: "A short demo of the search.",
+    });
+  });
+
+  it("refuses a page that is not a feed", () => {
+    expect(() => parseFeed("<html><body>hi</body></html>")).toThrow("not an RSS or Atom feed");
+  });
+
+  it("stays linear on a document of unclosed tags", () => {
+    const t = performance.now();
+    parseFeed(`<rss>${"<item><title>".repeat(50_000)}`);
+    expect(performance.now() - t).toBeLessThan(2000);
+  });
+});
+
+describe("syncPublishedWorks", () => {
+  it("writes one work page per entry, without a model call or fact extraction", async () => {
+    const before = getFactsQueue().getCounters().enqueued;
+    const feeds = [`${base}/rss.xml`, `${base}/atom.xml`, `${base}/youtube.xml`];
+    const results = await syncPublishedWorks(storage, { feeds, embedFn });
+    expect(results.map((r) => [r.ok, r.works, r.written])).toEqual([[true, 2, 2], [true, 1, 1], [true, 1, 1]]);
+
+    const work = parseFeed(fixture("rss.xml")).works[0]!;
+    const slug = workSlug(feeds[0]!, work);
+    expect(slug).toMatch(/^works\/writing-a-search-engine-living-to-tell-[0-9a-f]{10}$/);
+    const page = await getPage(storage, slug);
+    expect(page?.type).toBe(WORK_PAGE_TYPE);
+    expect(page?.title).toBe("Writing a search engine & living to tell");
+    expect(page?.markdown_body).toContain("- Published: 2026-11-30");
+    expect(page?.markdown_body).toContain("- Link: https://blog.example.org/posts/search-engine");
+    expect(page?.markdown_body).toContain(`- Feed: Example Blog (${feeds[0]})`);
+    // Feed text cannot plant a wikilink, a facts fence or a timeline line.
+    expect(page?.markdown_body).not.toContain("[[Secret Page]]");
+    expect(page?.markdown_body).not.toMatch(/<!--- memrain:facts/);
+    expect(page?.markdown_body).not.toMatch(/^### 2026-01-01/m);
+
+    expect(EXTRACTION_ELIGIBLE_TYPES).not.toContain(WORK_PAGE_TYPE);
+    expect(getFactsQueue().getCounters().enqueued).toBe(before);
+  });
+
+  it("a feed URL's query values never reach the page or the report", async () => {
+    const feeds = [`${base}/atom.xml?token=s3cr3t-value`];
+    const [r] = await syncPublishedWorks(storage, { feeds, embedFn });
+    expect(r!.ok).toBe(true);
+    expect(JSON.stringify(r)).not.toContain("s3cr3t-value");
+    const slug = workSlug(feeds[0]!, parseFeed(fixture("atom.xml")).works[0]!);
+    const body = (await getPage(storage, slug))!.markdown_body;
+    expect(body).not.toContain("s3cr3t-value");
+    expect(body).toContain(`${base}/atom.xml?token=…`);
+  });
+
+  it("a link cannot plant a wikilink", () => {
+    const body = renderWork("https://feed.example/rss?x=[[Feed]]", null, {
+      key: "k", title: "t", url: "https://example.org/?q=[[Secret]]", published: null, summary: "",
+    });
+    expect(extractWikilinks(body)).toEqual([]);
+  });
+
+  it("a second run changes nothing, and an owner edit is kept", async () => {
+    const feeds = [`${base}/atom.xml`];
+    await syncPublishedWorks(storage, { feeds, embedFn });
+    const slug = workSlug(feeds[0]!, parseFeed(fixture("atom.xml")).works[0]!);
+    expect((await syncPublishedWorks(storage, { feeds, embedFn }))[0]).toMatchObject({ written: 0, unchanged: 1 });
+    await putPage(storage, { slug, markdown_body: "My own notes on this talk.", written_by: "owner" });
+    expect((await syncPublishedWorks(storage, { feeds, embedFn }))[0]).toMatchObject({ written: 0, kept: 1 });
+    expect((await getPage(storage, slug))?.markdown_body).toBe("My own notes on this talk.");
+  });
+
+  it("a feed that resolves to a private address is refused and writes nothing", async () => {
+    const lookup = async () => [{ address: "10.20.30.40", family: 4 }];
+    const [r] = await syncPublishedWorks(storage, { feeds: ["http://feeds.example.org/rss"], fetch: { lookup }, embedFn });
+    expect(r).toMatchObject({ ok: false, written: 0 });
+    expect(r!.error).toContain("not a public address");
+    const n = await storage.engine().query<{ n: number }>(`SELECT count(*)::int AS n FROM pages WHERE type = 'work'`);
+    expect(n.rows[0]!.n).toBe(0);
+  });
+
+  it("one failing feed does not stop the others", async () => {
+    const results = await syncPublishedWorks(storage, { feeds: [`${base}/html`, `${base}/missing`, `${base}/atom.xml`], embedFn });
+    expect(results.map((r) => r.ok)).toEqual([false, false, true]);
+    expect(results[1]!.error).toBe("HTTP 404");
+  });
+});
+
+describe("MEMRAIN_PUBLISHED_FEEDS", () => {
+  it("parses a list, turns a YouTube channel into its feed and drops repeats", () => {
+    expect(parsePublishedFeeds(" https://a.example/rss, https://www.youtube.com/channel/UCaaaaaaaaaaaaaaaaaaaaaa\nhttps://a.example/rss ")).toEqual([
+      "https://a.example/rss",
+      "https://www.youtube.com/feeds/videos.xml?channel_id=UCaaaaaaaaaaaaaaaaaaaaaa",
+    ]);
+    expect(parsePublishedFeeds(undefined)).toEqual([]);
+  });
+
+  it("is refused when saved with a bad entry or too many feeds", () => {
+    expect(validateConfigValue("MEMRAIN_PUBLISHED_FEEDS", "https://a.example/rss").ok).toBe(true);
+    expect(validateConfigValue("MEMRAIN_PUBLISHED_FEEDS", "file:///etc/passwd").ok).toBe(false);
+    expect(validateConfigValue("MEMRAIN_PUBLISHED_FEEDS", "https://user:pw@a.example/rss").ok).toBe(false);
+    const many = Array.from({ length: 21 }, (_, i) => `https://a.example/${i}`).join(" ");
+    expect(validateConfigValue("MEMRAIN_PUBLISHED_FEEDS", many).ok).toBe(false);
+  });
+
+  it("the daemon has nothing to run until a feed is set", async () => {
+    const prev = process.env.MEMRAIN_PUBLISHED_FEEDS;
+    try {
+      delete process.env.MEMRAIN_PUBLISHED_FEEDS;
+      expect(await publishedWorksTargets()).toEqual([]);
+      process.env.MEMRAIN_PUBLISHED_FEEDS = "https://a.example/rss";
+      expect(await publishedWorksTargets()).toEqual([{ sourceId: "default" }]);
+    } finally {
+      if (prev === undefined) delete process.env.MEMRAIN_PUBLISHED_FEEDS;
+      else process.env.MEMRAIN_PUBLISHED_FEEDS = prev;
+    }
+  });
+});

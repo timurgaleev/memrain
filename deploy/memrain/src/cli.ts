@@ -28,6 +28,7 @@ import { runBenchCli, isBenchFamilySelector } from "./commands/bench.ts";
 import { runBacklinks } from "./commands/backlinks.ts";
 import { runMerge } from "./commands/merge.ts";
 import { runDedupe } from "./commands/dedupe.ts";
+import { runWorks } from "./commands/works.ts";
 import { runExtract } from "./commands/extract.ts";
 import { runExtractConversationFactsCli } from "./commands/extract-conversation-facts.ts";
 import { runThinkCli } from "./commands/think.ts";
@@ -263,6 +264,7 @@ function printUsage(): void {
   console.log("  status --quiescent           exit 3 unless no background work can write");
   console.log("                               (switches are read from this env: run it with");
   console.log("                               docker exec inside the serving container)");
+  console.log("  works sync [--json]          fetch the MEMRAIN_PUBLISHED_FEEDS feeds now and update the works/ catalog");
   console.log("  salience [--type T] [--days N] [--limit N]");
   console.log("                               pages ranked by deterministic salience score");
   console.log("  cycle [--phases a,b,c] [--stale-days N]");
@@ -1031,6 +1033,8 @@ async function dispatch(parsed: ParsedArgs, argv: readonly string[]): Promise<nu
       if (seed !== undefined) opts.seed = seed;
       return await runDedupe(opts);
     }
+    case "works":
+      return await runWorks({ sub: positional[0] ?? "", json: flags.has("--json") });
     case "salience": {
       const typeStr = values.get("--type");
       const daysStr = values.get("--days");

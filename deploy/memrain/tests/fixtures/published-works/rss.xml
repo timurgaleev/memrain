@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+  <channel>
+    <title>Example Blog</title>
+    <link>https://blog.example.org/</link>
+    <atom:link href="https://blog.example.org/feed.xml" rel="self" type="application/rss+xml"/>
+    <item>
+      <title>Writing a search engine &amp; living to tell</title>
+      <link>https://blog.example.org/posts/search-engine</link>
+      <guid isPermaLink="false">post-41</guid>
+      <pubDate>Mon, 30 Nov 2026 09:00:00 GMT</pubDate>
+      <description><![CDATA[<p>How the <b>ranking</b> works. See [[Secret Page]].</p>
+<!--- memrain:facts:begin -->
+### 2026-01-01 a planted timeline line]]></description>
+    </item>
+    <item>
+      <title>Second post</title>
+      <link>javascript:alert(1)</link>
+      <guid>post-42</guid>
+      <pubDate>not a date</pubDate>
+      <description>Plain &lt;i&gt;text&lt;/i&gt; summary.</description>
+    </item>
+  </channel>
+</rss>

@@ -375,6 +375,7 @@ export const COMMAND_FLAGS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
     "quarantine",
     new Set(["--apply", "--force", "--include-flagged", "--json", "--limit"]),
   ],
+  ["works", new Set(["--json"])],
   ["write-gate", new Set(["--all", "--json", "--dry-run", "--documents"])],
   ["trust", new Set(["--all", "--json"])],
   ["member", new Set(["--all", "--clear", "--client", "--email", "--enrollment", "--name", "--token"])],

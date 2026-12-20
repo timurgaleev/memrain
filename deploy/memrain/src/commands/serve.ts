@@ -47,6 +47,7 @@ import { registerNotificationsDaemon } from "../core/notifications/job.ts";
 import { registerLoopsExtractDaemon, registerLoopsReplyJudgeDaemon, registerLoopsSweepDaemon } from "../core/loops/job.ts";
 import { registerDigestDaemon } from "../core/digest/job.ts";
 import { registerDedupeAutoDaemon } from "../core/dedupe-job.ts";
+import { registerPublishedWorksDaemon } from "../core/published-works.ts";
 import { registerFolderSyncDaemon, stopFolderWatchers } from "../core/folder-watch.ts";
 import { recordBootState } from "../core/settings-effective.ts";
 import {
@@ -682,6 +683,7 @@ export function startBackgroundWork(
   registerDigestDaemon(storage.engine());
   // Automatic duplicate-person merges: free, recorded and undoable, and off until the operator enables it.
   registerDedupeAutoDaemon(storage);
+  registerPublishedWorksDaemon(storage);
   // Folder sources: off until enabled; runs here also start the folder watches.
   registerFolderSyncDaemon(storage, { watch: true });
   if (registerConnectorRuntimeIfEnabled(storage)) {

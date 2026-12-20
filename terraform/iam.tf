@@ -112,6 +112,30 @@ data "aws_iam_policy_document" "memrain_custom" {
     }
   }
 
+  # Cross-encoder rerank (MEMRAIN_RERANK_PROVIDER=bedrock): Amazon Rerank 1.0
+  # through the bedrock-agent-runtime Rerank API. The model is not offered in
+  # eu-west-1, so the call goes to var.bedrock_rerank_region. bedrock:Rerank
+  # defines no resource type, so it is region-locked by condition; the
+  # InvokeModel it makes on the caller's behalf is scoped to the one model ARN.
+  statement {
+    sid       = "BedrockRerank"
+    effect    = "Allow"
+    actions   = ["bedrock:Rerank"]
+    resources = ["*"]
+    condition {
+      test     = "StringEquals"
+      variable = "aws:RequestedRegion"
+      values   = [var.bedrock_rerank_region]
+    }
+  }
+
+  statement {
+    sid       = "BedrockRerankModel"
+    effect    = "Allow"
+    actions   = ["bedrock:InvokeModel"]
+    resources = ["arn:aws:bedrock:${var.bedrock_rerank_region}::foundation-model/amazon.rerank-v1:0"]
+  }
+
   # Bedrock list/discovery — these are account-level actions, require * resource
   statement {
     sid    = "BedrockList"

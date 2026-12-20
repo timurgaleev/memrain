@@ -5,6 +5,7 @@ import type { CheckVerdict } from "./doctor-categories.ts";
 import { parsePrivateSenders, PRIVATE_SENDERS_ENV } from "./connectors/mail-tiers.ts";
 import { parsePricingOverrides, PRICING_OVERRIDES_ENV } from "./pricing-overrides.ts";
 import { parseJobQuota } from "./jobs/admission.ts";
+import { parsePublishedFeeds, PUBLISHED_FEEDS_ENV } from "./published-works-config.ts";
 
 export type ConfigValueType = "flag" | "int" | "string";
 
@@ -299,6 +300,7 @@ export const CONFIG_KEY_TYPES: Readonly<Record<string, ConfigValueType>> = {
   MEMRAIN_PUBLIC_READ_BODIES: "flag",
   MEMRAIN_PUBLIC_URL: "string",
   MEMRAIN_PUBLIC_WRITE: "flag",
+  MEMRAIN_PUBLISHED_FEEDS: "string",
   MEMRAIN_QUERY_CACHE: "flag",
   MEMRAIN_QUERY_CACHE_SEMANTIC: "flag",
   MEMRAIN_QUERY_CACHE_SIM: "string",
@@ -329,8 +331,11 @@ export const CONFIG_KEY_TYPES: Readonly<Record<string, ConfigValueType>> = {
   MEMRAIN_REQUIRE_POSTGRES: "flag",
   MEMRAIN_REQUIRE_WRITE_PRECONDITION: "string",
   MEMRAIN_RERANK: "flag",
+  MEMRAIN_RERANK_BEDROCK_MODEL: "string",
   MEMRAIN_RERANK_GATE: "string",
   MEMRAIN_RERANK_MODEL: "string",
+  MEMRAIN_RERANK_PROVIDER: "string",
+  MEMRAIN_RERANK_REGION: "string",
   MEMRAIN_RERANK_TIMEOUT_MS: "int",
   MEMRAIN_RERANK_WINDOW: "int",
   MEMRAIN_SALIENCE_HIGH_TAGS: "string",
@@ -430,6 +435,13 @@ export function validateConfigValue(key: string, value: string, force = false): 
   if (canon === PRICING_OVERRIDES_ENV) {
     try {
       parsePricingOverrides(value);
+    } catch (err) {
+      return { ok: false, error: `${canon} ${err instanceof Error ? err.message : String(err)}` };
+    }
+  }
+  if (canon === PUBLISHED_FEEDS_ENV) {
+    try {
+      parsePublishedFeeds(value);
     } catch (err) {
       return { ok: false, error: `${canon} ${err instanceof Error ? err.message : String(err)}` };
     }

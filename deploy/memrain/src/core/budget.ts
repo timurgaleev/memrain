@@ -75,8 +75,19 @@ export const EMBEDDING_PRICING: { match: string; price: ModelPricing }[] = [
 ];
 
 /**
+ * Bedrock RERANK pricing: billed per search unit (one query over up to 100
+ * document chunks), not per token. A rerank call reports its units as OUTPUT
+ * tokens, so the rate here is dollars per 1M units: Amazon Rerank 1.0 at $1 per
+ * 1,000 units in eu-central-1. Any other rerank model stays unpriced, so a cap
+ * refuses it until the operator prices it in MEMRAIN_PRICING_OVERRIDES.
+ */
+export const RERANK_PRICING: { match: string; price: ModelPricing }[] = [
+  { match: "amazon.rerank", price: { inputPer1M: 0, outputPer1M: 1000 } },
+];
+
+/**
  * The price of a model: the operator's MEMRAIN_PRICING_OVERRIDES first
- * (pricing-overrides.ts), then the embedding table, then the chat table.
+ * (pricing-overrides.ts), then the embedding, rerank and chat tables.
  */
 export function priceFor(modelId: string): ModelPricing | null {
   const id = modelId.toLowerCase();
@@ -84,6 +95,9 @@ export function priceFor(modelId: string): ModelPricing | null {
     if (id.includes(match)) return price;
   }
   for (const { match, price } of EMBEDDING_PRICING) {
+    if (id.includes(match)) return price;
+  }
+  for (const { match, price } of RERANK_PRICING) {
     if (id.includes(match)) return price;
   }
   for (const { match, price } of MODEL_PRICING) {

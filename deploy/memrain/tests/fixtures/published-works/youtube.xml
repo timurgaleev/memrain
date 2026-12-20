@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/" xmlns="http://www.w3.org/2005/Atom">
+ <link rel="self" href="http://www.youtube.com/feeds/videos.xml?channel_id=UCaaaaaaaaaaaaaaaaaaaaaa"/>
+ <id>yt:channel:aaaaaaaaaaaaaaaaaaaaaa</id>
+ <yt:channelId>aaaaaaaaaaaaaaaaaaaaaa</yt:channelId>
+ <title>Example Channel</title>
+ <entry>
+  <id>yt:video:vid00000001</id>
+  <yt:videoId>vid00000001</yt:videoId>
+  <title>Demo: the brain in five minutes</title>
+  <link rel="alternate" href="https://www.youtube.com/watch?v=vid00000001"/>
+  <published>2026-12-01T12:00:00+00:00</published>
+  <media:group>
+   <media:title>Demo: the brain in five minutes</media:title>
+   <media:description>A short demo of the search.</media:description>
+  </media:group>
+ </entry>
+</feed>

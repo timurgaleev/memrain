@@ -194,7 +194,7 @@ export function rankingSignature(): string {
     `mt=${getMaxTypeRatio()}`,
     `rw=${env["MEMRAIN_RERANK_WINDOW"] ?? ""}`,
   ].join(":");
-  return `${RANKING_VERSION}:tb=${getTitleBoost()}:rd=${recency}:nd=${getNearDupThreshold()}:gsf=${getGraphSignalsFloorRatio()}:ah=${aliasHopEnabled() ? 1 : 0}:af=${aliasFanoutEnabled() ? 1 : 0}:${knobs}${entityAnchorEnabled() ? ":ea=1" : ""}${relationalChainEnabled() ? "" : ":rc=0"}${pinSig()}${fanoutMaxSig()}${collapseEnabled() ? "" : ":co=0"}`;
+  return `${RANKING_VERSION}:tb=${getTitleBoost()}:rd=${recency}:nd=${getNearDupThreshold()}:gsf=${getGraphSignalsFloorRatio()}:ah=${aliasHopEnabled() ? 1 : 0}:af=${aliasFanoutEnabled() ? 1 : 0}:${knobs}${entityAnchorEnabled() ? ":ea=1" : ""}${relationalChainEnabled() ? "" : ":rc=0"}${pinSig()}${fanoutMaxSig()}${collapseEnabled() ? "" : ":co=0"}${env["MEMRAIN_RERANK_PROVIDER"]?.trim().toLowerCase() === "bedrock" ? ":rp=bedrock" : ""}`;
 }
 
 /**

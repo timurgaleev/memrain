@@ -26,6 +26,7 @@ import { getTitleBoost, isTitlePhraseMatch } from "../title-match.ts";
 import { isCanonicalQuery } from "../recency-gate.ts";
 import { dedupByDocument, dedupByTextSimilarity, enforceTypeDiversity, getMaxTypeRatio, getNearDupThreshold } from "../dedup.ts";
 import { rerank } from "../two-pass.ts";
+import { bedrockRerank, rerankProvider } from "../bedrock-rerank.ts";
 import { hitPageKey, pinRelationalRows, relationalPinMax } from "../relational-pin.ts";
 import { rerankConfident, rerankGateMode } from "../confidence-grade.ts";
 import { promoteExactLookup } from "../exact-lookup.ts";
@@ -395,7 +396,8 @@ const typeDiversity: RankStage = {
 export async function rerankWindow(
   hits: Hit[],
   ctx: StageContext,
-  rerankFn: (query: string, window: Hit[]) => Promise<Hit[]> = rerank,
+  rerankFn: (query: string, window: Hit[]) => Promise<Hit[]> = (q, w) =>
+    rerankProvider() === "bedrock" ? bedrockRerank(q, w) : rerank(q, w),
 ): Promise<Hit[]> {
   const gate = ctx.rerankGate;
   const top = hits[0];
