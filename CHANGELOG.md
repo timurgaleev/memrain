@@ -48,6 +48,8 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.38.0] — 2026-12-20
+
 ### Added
 
 - A second reranker: `MEMRAIN_RERANK_PROVIDER=bedrock` makes the `MEMRAIN_RERANK` pass use a cross-encoder on the Bedrock Rerank API (Amazon Rerank 1.0 by default, `MEMRAIN_RERANK_BEDROCK_MODEL`) instead of the Haiku two-pass rerank. It gives the same order for the same input, costs $1 per 1,000 searches and is booked in the spend ledger under the same caps. A failed, slow or over-budget call returns the results unreranked and is written to the rerank failure audit, with the error's name only. The model is not offered in eu-west-1, so it is called in `MEMRAIN_RERANK_REGION` (default `eu-central-1`). On a test set of 36 queries, Amazon Rerank 1.0 put the right page in the top 5 for 72% of them, against about 64% for the Haiku rerank. The default stays `haiku`: nothing changes until you switch. On AWS the instance role needs the new `BedrockRerank` statements (`terraform apply`; the region is the `bedrock_rerank_region` variable). Compare the two on your own brain first with `memrain eval --config-a … --config-b …` (see CONFIGURATION.md).
