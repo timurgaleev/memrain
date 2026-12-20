@@ -48,6 +48,8 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.41.0] — 2026-12-20
+
 ### Added
 
 - The morning digest's time and time zone are set in the admin: **Features → Morning digest** has the on/off switch, a **Time** field (07:00 unless set) and a **Time zone** list, saved as `MEMRAIN_DIGEST_TIME` and `MEMRAIN_DIGEST_TIMEZONE` (default: `MEMRAIN_TIMEZONE`, else Europe/Berlin). All three apply without a restart; the scheduler reads them on every tick. A time or zone changed after the day's digest went out does not send it again: the delivery record is per chat and local day, a run that finds the chat's delivery still being sent by another run (within the last minute) goes back to the queue for a minute and then sends only what is still missing, and a morning missed by a restart is still caught up once. A time moved to more than 6 hours before now starts the next morning.
