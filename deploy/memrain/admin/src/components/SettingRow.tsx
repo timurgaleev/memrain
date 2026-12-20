@@ -198,7 +198,7 @@ function SettingEditor({ s, mode, choices, busy, stepUp, onCancel, onSave }: {
 }) {
   const id = useId();
   const stored = s.dbValue ?? s.value ?? "";
-  const [draft, setDraft] = useState(mode === "choice" ? choices[0] ?? "" : stored === "***" ? "" : stored);
+  const [draft, setDraft] = useState(mode === "choice" ? choices[0] ?? "" : stored === "***" || s.masked ? "" : stored);
   const [touched, setTouched] = useState(false);
   const problem = mode === "input" ? draftProblem(s, draft) : null;
   const showProblem = touched && problem !== null;

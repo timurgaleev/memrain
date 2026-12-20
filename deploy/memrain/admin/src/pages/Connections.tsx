@@ -47,14 +47,15 @@ import { TelegramCard } from "./ConnectionTelegram.tsx";
 import { UnreadSourcesBanner } from "./ConnectionUnreadSources.tsx";
 import { FactsPanel, FactsSummary, OnOffBadge } from "./ConnectionFacts.tsx";
 import { MailTiersRow } from "./ConnectionMailTiers.tsx";
+import { PublicationsCard } from "./ConnectionPublications.tsx";
 import { withReauth } from "../lib/passkey-ceremony.ts";
 import { parseHash } from "../lib/route.ts";
 
 type Flash = { ok: boolean; message: string };
 
-const TABS = ["Accounts", "Add account", "Telegram & webhooks"] as const;
+const TABS = ["Accounts", "Add account", "Telegram & webhooks", "Your publications"] as const;
 // A notification links to the tab that holds its fix: #connections/add, #connections/hooks.
-const TAB_PARAMS: Record<string, number> = { add: 1, hooks: 2 };
+const TAB_PARAMS: Record<string, number> = { add: 1, hooks: 2, publications: 3 };
 function tabFromHash(hash: string): number | null {
   const param = parseHash(hash).param;
   return param !== null && Object.hasOwn(TAB_PARAMS, param) ? TAB_PARAMS[param]! : null;
@@ -262,6 +263,7 @@ export function ConnectionsPage() {
             <TelegramCard onDone={done} onError={failed} />
           </>
         )}
+        {tab === 3 && <PublicationsCard />}
       </Tabs>
 
       {open?.kind === "disconnect" && (

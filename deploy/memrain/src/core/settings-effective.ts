@@ -28,7 +28,9 @@ import { guardRank, settingDef, settingsRegistry, type SettingDef } from "./sett
 export type SettingOrigin = "env" | "env_empty" | "db" | "default";
 export type SettingLockReason = "environment" | "env_only" | "secret";
 
-export interface EffectiveSetting extends Omit<SettingDef, "validate" | "sensitive"> {
+export interface EffectiveSetting extends Omit<SettingDef, "validate" | "sensitive" | "mask"> {
+  /** The value and stored value are shown with parts hidden (a feed URL's token): an editor starts empty. */
+  masked?: boolean;
   /** What this process runs: null for a secret, and for a key left at its default (see `default`). */
   value: string | null;
   origin: SettingOrigin;
@@ -88,7 +90,7 @@ export function dbConfigDisabled(env: Env): boolean {
 // applied at boot. The stored row is reported beside it, with pendingRestart
 // when a restart would apply something else.
 function resolveOne(def: SettingDef, env: Env, winners: Map<string, StoredSettingRow> | null, applied: ReadonlyMap<string, string>): EffectiveSetting {
-  const { validate, sensitive: _sensitive, ...shown } = def;
+  const { validate, sensitive: _sensitive, mask: hide, ...shown } = def;
   const envVal = env[def.key] ?? env[legacyKey(def.key)];
   const row = winners?.get(def.key) ?? null;
   const envOnly = isEnvOnlyKey(def.key);
@@ -112,7 +114,7 @@ function resolveOne(def: SettingDef, env: Env, winners: Map<string, StoredSettin
       ? "env_only"
       : fromEnv ? "environment" : null;
   // A guard's modes are a closed set, shown even when its name reads as sensitive (SECRET_SCAN_*).
-  const mask = (v: string) => (v === "" || def.guardOrder?.includes(v) ? v : redactConfigValue(def.key, v));
+  const mask = (v: string) => (v === "" || def.guardOrder?.includes(v) ? v : hide ? hide(v) : redactConfigValue(def.key, v));
   const prefix = env.SECRETS_PREFIX || "memex";
 
   return {
@@ -127,8 +129,10 @@ function resolveOne(def: SettingDef, env: Env, winners: Map<string, StoredSettin
     dbUpdatedAt: row?.updated_at ?? null,
     dbRevision: row ? row.revision ?? 0 : null,
     // A restart applies the winning row unless it fails its rule (the overlay skips those).
-    pendingRestart: winners !== null && !dbConfigDisabled(env) && def.apply === "restart" && !fromEnv && !envOnly &&
+    // A live key is applied as it is saved here; one changed elsewhere (the CLI) still waits for a restart.
+    pendingRestart: winners !== null && !dbConfigDisabled(env) && !fromEnv && !envOnly &&
       (running ?? null) !== (invalid === null ? row?.value ?? null : null),
+    ...(hide && ((raw !== null && hide(raw) !== raw) || (row !== null && hide(row.value) !== row.value)) ? { masked: true } : {}),
     ...(def.risk === "guard" ? { guardAllowed: def.guardOrder?.slice(guardRank(def.key, row?.value ?? null) ?? 0) ?? [] } : {}),
     ...(invalid !== null ? { invalid } : {}),
   };
@@ -210,4 +214,40 @@ export function recordBootState(): void {
 /** This process's boot. Outside `serve` (CLI, tests) it is read live from the environment and the overlay. */
 export function bootState(): BootState {
   return recorded ?? stateFrom(currentRealEnv(), overlayProjectedKnobs(), MODULE_STARTED_AT);
+}
+
+/**
+ * What this process runs from stored rows now: the boot's values, with every
+ * live key (settings-registry.ts LIVE_KEYS) as it was last projected since.
+ */
+export function runningStored(boot: BootState = bootState()): Map<string, string> {
+  const out = new Map(boot.applied);
+  const now = overlayProjectedKnobs();
+  for (const def of settingsRegistry()) {
+    if (def.apply !== "live") continue;
+    const v = now.get(def.key);
+    if (v === undefined) out.delete(def.key);
+    else out.set(def.key, v);
+  }
+  return out;
+}
+
+export type StoredState = "ok" | "unavailable" | "disabled";
+
+/**
+ * The named settings as the Settings page shows them (value, origin, lock,
+ * revision), for a card that edits a few of them in place. `database` says
+ * whether stored rows could be read and are applied.
+ */
+export async function settingViews(engine: Engine, keys: readonly string[]): Promise<{ views: Map<string, EffectiveSetting>; database: StoredState }> {
+  const boot = bootState();
+  let rows: StoredSettingRow[] | null = null;
+  try {
+    rows = await loadRuntimeRows(engine);
+  } catch {
+    // Answered from the environment and boot state, as the Settings page does.
+  }
+  const want = new Set(keys);
+  const views = new Map(resolveEffectiveSettings(boot.realEnv, rows, runningStored(boot)).filter((s) => want.has(s.key)).map((s) => [s.key, s]));
+  return { views, database: rows === null ? "unavailable" : dbConfigDisabled(boot.realEnv) ? "disabled" : "ok" };
 }

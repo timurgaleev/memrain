@@ -5,6 +5,7 @@ import { account, automation, automationRoute, GITHUB, MICROSOFT, OWNER, scenari
 import { ANSWER, chat, chatRoute, chatScenario, MODELS, OK_SCRIPT } from "./chat-server.ts";
 import { team, teamRoute, teamScenario } from "./team-server.ts";
 import { collections, collectionsRoute, legacyScenario, switchedScenario } from "./collections-server.ts";
+import { cards, cardsRoute } from "./cards-server.ts";
 import { overviewRoute, tourAutomation, tourCollections, tourTeam } from "./tour-data.ts";
 import { cronText } from "../src/pages/Autonomy.tsx";
 import { FEATURE_GROUPS, advancedHref } from "../src/lib/features.ts";
@@ -66,9 +67,9 @@ const settingRow = (over: Record<string, unknown>) => ({
   doc: "A setting.", value: null, origin: "default", locked: false, dbValue: null, dbUpdatedAt: null, dbRevision: null, pendingRestart: false, ...over,
 });
 // What the checks change in it: whether the daily budget is set, the switches saved since (they wait for a restart), and every POST.
-const settingsState = { budget: true, features: false, failKey: "", stored: new Map<string, string | null>(), pending: new Set<string>(), posts: [] as Array<{ changes: Array<{ key: string; value: string | null; expected_revision: number | null }> }> };
+const settingsState = { budget: true, features: false, batch: false, failKey: "", stored: new Map<string, string | null>(), pending: new Set<string>(), posts: [] as Array<{ changes: Array<{ key: string; value: string | null; expected_revision: number | null }> }> };
 const resetSettings = (budget = true, features = false) => {
-  settingsState.budget = budget; settingsState.features = features; settingsState.failKey = "";
+  settingsState.budget = budget; settingsState.features = features; settingsState.batch = false; settingsState.failKey = "";
   settingsState.stored.clear(); settingsState.pending.clear(); settingsState.posts = [];
 };
 // The rest of the Features page's keys: free and paid switches, the server-locked cycle and digest, and the sign-in guard at its strictest.
@@ -98,6 +99,7 @@ const settingsReport = (supervised: boolean) => ({
     settingRow({ key: "MEMRAIN_DAEMON_CONNECTOR_SYNC_MAX_USD_PER_DAY", label: "Daemon connector_sync: most USD per day", type: "string", default: "5", domain: "spend", scope: "per_daemon", risk: "step_up", paid: true }),
     settingRow({ key: "MEMRAIN_SPEND_PATH_DEEP_SYNTH_MAX_USD_PER_DAY", label: "Paid path deep-synth: most USD per day", type: "string", default: "off", domain: "spend", scope: "per_spend_path", risk: "step_up", paid: true, origin: "env", value: "1", locked: true, lockReason: "environment" }),
     settingRow({ key: "MEMRAIN_RERANK", label: "Reranking", default: "off (=1 on)", domain: "search" }),
+    ...(settingsState.batch ? [settingRow({ key: "MEMRAIN_BEDROCK_BATCH", label: "Bedrock batch", default: "off", domain: "spend", risk: "step_up", paid: true })] : []),
     ...(settingsState.features ? featureRows() : []),
   ],
   pending: [...settingsState.pending],
@@ -151,6 +153,8 @@ const server = Bun.serve({
     if (overview) return overview;
     const collected = await collectionsRoute(request);
     if (collected) return collected;
+    const carded = await cardsRoute(request);
+    if (carded) return carded;
     const chatted = await chatRoute(request);
     if (chatted) return chatted;
     const automated = await automationRoute(request);
@@ -254,7 +258,7 @@ const server = Bun.serve({
     if (path === "/index.css") return new Response(stylesheet, { headers: { "Content-Type": "text/css" } });
     // Office, Ask, Connections and the rest below render with the admin stylesheet and CSP, so layout and blocked styles show.
     const query = new URL(request.url).searchParams;
-    const styled = query.has("tour") || ["app", "office", "ask", "palette", "settings", "settingsfind", "features", "notifications", "autonomy", "connections", "collections", "reads"].includes(query.get("view") ?? "");
+    const styled = query.has("tour") || ["app", "office", "ask", "palette", "settings", "settingsfind", "features", "notifications", "autonomy", "connections", "collections", "reads", "publications", "ranking", "batchlane"].includes(query.get("view") ?? "");
     const csp: Record<string, string> = styled ? { "Content-Security-Policy": ADMIN_CSP } : {};
     const css = styled ? '<link rel="stylesheet" href="/index.css">' : "";
     return new Response(`<!doctype html>${css}<div id="root"></div><script type="module" src="/ui-fixture.js"></script>`, { headers: { "Content-Type": "text/html", ...csp } });
@@ -2215,6 +2219,52 @@ try {
     await page.setViewportSize({ width: 1280, height: 900 });
     await shoot(page, "nav-activity");
   }, { noWebGL: true, before: () => { resetSettings(); automation.reset(scenario()); } });
+  await check("Your publications tests a feed before adding it, shows feeds with their token hidden, and reads them now", "publications", async (page) => {
+    await page.getByText("https://blog.example.com/feed?key=…").waitFor();
+    await page.getByText("12 works in the catalog.").waitFor();
+    const add = page.getByRole("button", { name: "Add feed" });
+    assert.equal(await add.isDisabled(), true, "a feed is added only after a test");
+    await page.getByLabel("Feed or YouTube channel address").fill("https://example.org/nofeed");
+    await page.getByRole("button", { name: "Test", exact: true }).click();
+    await page.getByText("It could not be read as a feed: not an RSS or Atom feed.").waitFor();
+    assert.equal(await add.isDisabled(), true);
+    await page.getByLabel("Feed or YouTube channel address").fill("https://news.example.org/rss");
+    await page.getByRole("button", { name: "Test", exact: true }).click();
+    await page.getByText("Found “Field notes” with 12 items.").waitFor();
+    await add.click();
+    await page.getByText("Feed added. It applies now.").waitFor();
+    assert.deepEqual(cards.posts.find((x) => x.path === "/admin/api/works/feeds")?.body, { add: "https://news.example.org/rss", expected_revision: 4 });
+    await page.getByRole("button", { name: "Read now" }).click();
+    await page.getByRole("list", { name: "What Read now did" }).waitFor();
+    await shoot(page, "card-publications");
+  }, { before: () => cards.reset() });
+
+  await check("Search result ranking offers three choices with their price, saves Amazon Rerank and names a test's exact problem", "ranking", async (page) => {
+    await page.getByText("about $1.00 per 1000 searches").waitFor();
+    await page.getByText("about $3.60 per 1000 searches").waitFor();
+    assert.equal(await page.getByRole("radio", { name: /^Off/ }).isChecked(), true);
+    await page.getByRole("radio", { name: /^Amazon Rerank/ }).check();
+    await page.getByRole("button", { name: "Test", exact: true }).click();
+    await page.getByText("No permission to call amazon.rerank-v1:0 in eu-central-1", { exact: false }).waitFor();
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await page.getByText("Saved.", { exact: false }).waitFor();
+    assert.deepEqual(settingsState.posts.at(-1), { changes: [
+      { key: "MEMRAIN_RERANK", value: "1", expected_revision: null },
+      { key: "MEMRAIN_RERANK_PROVIDER", value: "bedrock", expected_revision: null },
+    ] });
+    await shoot(page, "card-ranking");
+  }, { before: () => { resetSettings(); cards.reset(); } });
+
+  await check("Half-price fact extraction says what it costs, the smallest batch, why it cannot run, and turns on in place", "batchlane", async (page) => {
+    await page.getByText("A batch holds at least 100 pages", { exact: false }).waitFor();
+    await page.getByText("Raise MEMRAIN_FACTS_BACKFILL_BUDGET_USD to at least $4.80", { exact: false }).waitFor();
+    assert.equal(await page.locator(".kv dd").first().textContent(), "Not set");
+    await page.getByRole("button", { name: "Turn on" }).click();
+    await page.waitForFunction(() => document.body.textContent?.includes("Saved. It starts working after Memrain restarts."));
+    assert.deepEqual(settingsState.posts.at(-1), { changes: [{ key: "MEMRAIN_BEDROCK_BATCH", value: "1", expected_revision: null }] });
+    await shoot(page, "card-batch");
+  }, { before: () => { resetSettings(); settingsState.batch = true; cards.reset(); } });
+
   // The page tour: every admin page on a busier brain loads without an error, and UI_SHOTS keeps a picture of each.
   const TOUR: Array<[string, string, string, ((page: Page) => Promise<void>)?]> = [
     ["home", "overview", "Home"],

@@ -49,6 +49,15 @@ describe("settings registry", () => {
     }
   });
 
+  it("applies only keys whose readers look at the environment on every use live, and hides a feed's token", () => {
+    const live = defs.filter((d) => d.apply === "live").map((d) => d.key).sort();
+    expect(live).toEqual(["MEMRAIN_PUBLISHED_FEEDS", "MEMRAIN_RERANK", "MEMRAIN_RERANK_PROVIDER"]);
+    expect(settingDef("MEMRAIN_RERANK_PROVIDER")?.risk).toBe("step_up");
+    const mask = settingDef("MEMRAIN_PUBLISHED_FEEDS")!.mask!;
+    expect(mask("https://a.example/feed/abc123def456ghi789?token=s3cret https://user:pw@b.example/rss"))
+      .toBe("https://a.example/feed/…?token=… …");
+  });
+
   it("resolves the legacy spelling to the same definition", () => {
     expect(settingDef("MEMEX_RERANK")?.key).toBe("MEMRAIN_RERANK");
     expect(settingDef("MEMRAIN_NOT_A_KNOB")).toBeNull();

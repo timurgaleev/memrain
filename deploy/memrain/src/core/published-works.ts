@@ -18,8 +18,12 @@ import { mirrorPage, type MirrorPageOptions } from "./page-index.ts";
 import { htmlToText } from "./connectors/render.ts";
 import { neutralizeOutsideText } from "./neutralize-outside-text.ts";
 import { checkUrl, guardedFetch, type GuardedFetchOptions } from "./net/guarded-fetch.ts";
-import { PUBLISHED_WORKS_DAEMON, publishedFeeds } from "./published-works-config.ts";
+import { feedLabel, PUBLISHED_WORKS_DAEMON, publishedFeeds } from "./published-works-config.ts";
+
+export { feedLabel };
 import { registerDaemonHandler } from "./daemons/scheduler.ts";
+import { andFolderSlug } from "./folder-access.ts";
+import type { Engine } from "./engine/interface.ts";
 
 export const WORKS_WRITER = "published-works";
 export const WORK_PAGE_TYPE = "work";
@@ -195,23 +199,6 @@ export function workSlug(feedUrl: string, work: Work): string {
   return `works/${words ? `${words}-` : ""}${hash}`;
 }
 
-/**
- * A feed URL as shown: query values replaced, and so is a path segment that
- * looks like a token (16 characters or more with a digit), since a private feed
- * carries its token in one or the other.
- * shortcut: a long path segment with a digit is hidden even when it is a plain
- * name; widen the rule only if owners miss their feed's name in the label.
- */
-export function feedLabel(feedUrl: string): string {
-  const u = new URL(feedUrl);
-  const path = u.pathname
-    .split("/")
-    .map((seg) => (seg.length >= 16 && /\d/.test(seg) ? "…" : seg))
-    .join("/");
-  const query = [...u.searchParams.keys()].map((k) => `${encodeURIComponent(k)}=…`).join("&");
-  return `${u.origin}${path}${query ? `?${query}` : ""}`;
-}
-
 /** A URL in a page: brackets encoded, so it cannot open a wikilink. */
 function pageUrl(url: string): string {
   return url.replaceAll("[", "%5B").replaceAll("]", "%5D");
@@ -318,4 +305,22 @@ export function registerPublishedWorksDaemon(storage: Storage, opts: { env?: Nod
       written: results.reduce((n, r) => n + r.written, 0),
     };
   }, opts.env ? { env: opts.env } : {});
+}
+
+/** Pages in the catalog now (the admin's Your publications card). */
+export async function countWorks(engine: Engine): Promise<number> {
+  // scope: operator-only the admin's catalog count; the works are written to the owner's default source
+  const r = await engine.query<{ n: number }>(
+    `SELECT count(*)::int AS n FROM pages WHERE type = $1 AND deleted_at IS NULL${andFolderSlug("source_id", "slug")}`,
+    [WORK_PAGE_TYPE],
+  );
+  return r.rows[0]?.n ?? 0;
+}
+
+/** The title and number of works a feed URL gives now, fetched through the same guard as a sync; nothing is written. */
+export async function probeFeed(feed: string, fetchOpts: SyncDeps["fetch"] = {}): Promise<{ title: string | null; works: number }> {
+  const res = await guardedFetch(feed, { maxBytes: FEED_MAX_BYTES, timeoutMs: FEED_TIMEOUT_MS, accept: FEED_ACCEPT, ...fetchOpts });
+  if (res.status !== 200) throw new Error(`the address answered HTTP ${res.status}`);
+  const parsed = parseFeed(res.body.toString("utf8"));
+  return { title: parsed.title, works: parsed.works.length };
 }

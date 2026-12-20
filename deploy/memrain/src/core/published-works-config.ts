@@ -29,6 +29,49 @@ export function parsePublishedFeeds(raw: string | undefined): string[] {
   return out;
 }
 
+// Path segments a feed address commonly has; any other segment may be a token.
+const FEED_WORDS = new Set([
+  "", "feed", "feeds", "rss", "rss2", "atom", "podcast", "podcasts", "blog", "posts", "news", "private", "public",
+  "rss.xml", "atom.xml", "feed.xml", "index.xml", "videos.xml", "feed.rss", "feed.atom",
+]);
+
+// Query parameter names a feed address commonly has; any other name may be a token itself.
+const QUERY_WORDS = new Set([
+  "channel_id", "playlist_id", "user", "format", "type", "feed", "token", "key", "auth", "access_token", "api_key", "apikey",
+  "id", "lang", "category", "tag", "page",
+]);
+
+/**
+ * A feed URL as shown: query values replaced, and every path segment and
+ * query parameter name that is not a common feed word, since a private feed
+ * carries its token in the query (as a value or a bare name) or in any part
+ * of the path, short or long.
+ * shortcut: a plain name in the path (a blog's slug) is hidden too; the host
+ * still names the feed. Widen FEED_WORDS only if owners miss a name in the label.
+ */
+export function feedLabel(feedUrl: string): string {
+  const u = new URL(feedUrl);
+  const path = u.pathname
+    .split("/")
+    .map((seg) => (FEED_WORDS.has(seg.toLowerCase()) ? seg : "…"))
+    .join("/");
+  const query = [...u.searchParams.keys()].map((k) => `${QUERY_WORDS.has(k.toLowerCase()) ? encodeURIComponent(k) : "…"}=…`).join("&");
+  return `${u.origin}${path}${query ? `?${query}` : ""}`;
+}
+
+/** The setting's value as the admin and its change history show it: each feed as `feedLabel` shows it. */
+export function maskPublishedFeeds(raw: string): string {
+  return raw.split(/[\s,]+/).filter((e) => e !== "").map((e) => {
+    try {
+      const u = new URL(e);
+      // Credentials in the URL are refused on save; one stored by hand is never shown.
+      return u.username || u.password ? "…" : feedLabel(e);
+    } catch {
+      return "…";
+    }
+  }).join(" ");
+}
+
 /** The configured feeds; an unreadable value counts as none (the save check refuses it first). */
 export function publishedFeeds(env: NodeJS.ProcessEnv = process.env): string[] {
   try {

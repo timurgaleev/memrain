@@ -7,6 +7,7 @@ import type { AgentSpendRow, SpendReport } from "../admin-types.ts";
 import { CapTable, SpendTable } from "./Status.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
+import { BatchLaneCard } from "./SpendBatchLane.tsx";
 
 const WINDOWS = [1, 7, 30] as const;
 
@@ -87,6 +88,8 @@ export function SpendPage() {
           </>
         )}
       </Section>
+
+      <BatchLaneCard />
 
       <h2 className="section-title">Agents against their daily cap, today (UTC)</h2>
       <section className="panel">

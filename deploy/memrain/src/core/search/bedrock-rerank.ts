@@ -47,11 +47,11 @@ export function rerankProvider(env: NodeJS.ProcessEnv = process.env): RerankProv
   return env.MEMRAIN_RERANK_PROVIDER?.trim().toLowerCase() === "bedrock" ? "bedrock" : "haiku";
 }
 
-function bedrockRerankModel(): string {
+export function bedrockRerankModel(): string {
   return process.env.MEMRAIN_RERANK_BEDROCK_MODEL?.trim() || DEFAULT_BEDROCK_RERANK_MODEL;
 }
 
-function bedrockRerankRegion(): string {
+export function bedrockRerankRegion(): string {
   return process.env.MEMRAIN_RERANK_REGION?.trim() || DEFAULT_BEDROCK_RERANK_REGION;
 }
 
@@ -86,6 +86,8 @@ export interface BedrockRerankOptions {
   timeoutMs?: number;
   /** Test seam: a stub client. */
   client?: Pick<BedrockAgentRuntimeClient, "send">;
+  /** Told of a failure the search hides by keeping the input order (the admin's Test button). */
+  onFailure?: (err: unknown) => void;
 }
 
 export async function bedrockRerank<T extends ChunkPayloadForRerank>(
@@ -105,6 +107,7 @@ export async function bedrockRerank<T extends ChunkPayloadForRerank>(
   const units = searchUnits(query, documents);
 
   const audit = (reason: "timeout" | "parse" | "upstream", err: unknown): void => {
+    opts.onFailure?.(err);
     logRerankFailure({
       model: modelId,
       reason,

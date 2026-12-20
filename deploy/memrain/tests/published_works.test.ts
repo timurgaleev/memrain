@@ -155,9 +155,15 @@ describe("syncPublishedWorks", () => {
 
   it("a token in the feed's path never reaches the label", () => {
     expect(feedLabel("https://feeds.example.com/private/a1b2c3d4e5f6a7b8c9d0/rss.xml")).toBe("https://feeds.example.com/private/…/rss.xml");
-    expect(feedLabel("https://host.example/f/0f8fad5b-d9cb-469f-a165-70867728950e.rss")).toBe("https://host.example/f/…");
+    expect(feedLabel("https://host.example/f/0f8fad5b-d9cb-469f-a165-70867728950e.rss")).toBe("https://host.example/…/…");
     expect(feedLabel("https://www.youtube.com/feeds/videos.xml?channel_id=UC123")).toBe("https://www.youtube.com/feeds/videos.xml?channel_id=…");
     expect(feedLabel("https://blog.example/feed/atom")).toBe("https://blog.example/feed/atom");
+    // A short or letters-only token in the path is hidden too: only common feed words are shown.
+    expect(feedLabel("https://blog.example/feed/sEcReTtOkEn/rss")).toBe("https://blog.example/feed/…/rss");
+    expect(feedLabel("https://blog.example/u/abc123/rss.xml")).toBe("https://blog.example/…/…/rss.xml");
+    // A token can be the name of a query parameter, not only its value.
+    expect(feedLabel("https://blog.example/feed?private-token-abc123")).toBe("https://blog.example/feed?…=…");
+    expect(feedLabel("https://blog.example/feed?key=1&sEcReTtOkEn&format=rss")).toBe("https://blog.example/feed?key=…&…=…&format=…");
   });
 
   it("a second run changes nothing, and an owner edit is kept", async () => {

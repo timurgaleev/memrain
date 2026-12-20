@@ -66,6 +66,8 @@ import { AccessModelError } from "../core/collection-holders.ts";
 import { handleUnreadSources, isUnreadSourcesPath } from "./admin-unread-sources.ts";
 import { handleAdminCollections, isAdminCollectionsPath } from "./admin-collections.ts";
 import { handleAdminSettings, isAdminSettingsPath } from "./admin-settings.ts";
+import { handleAdminWorks, isAdminWorksPath } from "./admin-works.ts";
+import { handleAdminSearchLanes, isAdminSearchLanesPath } from "./admin-search-lanes.ts";
 import { handleAdminAutonomy } from "./admin-autonomy.ts";
 import { handleAdminOffice } from "./admin-office.ts";
 import { handleChatApi } from "./chat-api.ts";
@@ -463,6 +465,16 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
       ...(deps.sessionFresh ? { sessionFresh: deps.sessionFresh } : {}),
       ...(deps.restartProcess ? { restartProcess: deps.restartProcess } : {}),
     }).catch((e: unknown) => serverError("settings", e));
+    if (r) return r;
+  }
+  if (isAdminWorksPath(p)) {
+    const r = await handleAdminWorks(req, url, deps.storage, {
+      ...(deps.sessionFresh ? { sessionFresh: deps.sessionFresh } : {}),
+    }).catch((e: unknown) => serverError("works", e));
+    if (r) return r;
+  }
+  if (isAdminSearchLanesPath(p)) {
+    const r = await handleAdminSearchLanes(req, url, engine).catch((e: unknown) => serverError("search-lanes", e));
     if (r) return r;
   }
   if (isAdminCollectionsPath(p)) {

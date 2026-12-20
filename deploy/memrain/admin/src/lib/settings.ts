@@ -24,6 +24,8 @@ export interface SettingView {
   doc: string;
   value: string | null;
   origin: SettingOrigin;
+  /** The value is shown with parts hidden (a feed URL's token), so an editor starts empty. */
+  masked?: boolean;
   /** A stored value nobody has changed since the new-install defaults wrote it (core/fresh-install.ts). */
   setAtInstall?: boolean;
   set?: boolean;

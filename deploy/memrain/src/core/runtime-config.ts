@@ -300,6 +300,31 @@ export function overlayProjectedKnobs(): Map<string, string> {
   return new Map([...projected].filter(([name]) => name.startsWith("MEMRAIN_")));
 }
 
+/**
+ * Apply a stored setting to this process at once (a key the registry marks
+ * `apply: "live"`): the value is projected as the overlay would at boot, and
+ * null takes a projected value away. A value the real environment set is left
+ * alone, as is an env-only key. Returns whether the process now runs `value`.
+ */
+export function projectLiveSetting(key: string, value: string | null): boolean {
+  const canon = canonicalKey(key);
+  const legacy = legacyKey(canon);
+  if (!isRuntimeConfigKey(canon) || isEnvOnlyKey(canon)) return false;
+  for (const name of [canon, legacy]) {
+    if (process.env[name] !== undefined && !isOverlayProjected(name)) return false;
+  }
+  for (const name of [canon, legacy]) {
+    if (value === null) {
+      delete process.env[name];
+      projected.delete(name);
+    } else {
+      process.env[name] = value;
+      projected.set(name, value);
+    }
+  }
+  return true;
+}
+
 /** Whether `process.env[name]` currently holds a value the overlay projected. */
 export function isOverlayProjected(name: string): boolean {
   return projected.has(name) && process.env[name] === projected.get(name);

@@ -21,6 +21,9 @@ import { OverviewPage } from "../src/pages/Overview.tsx";
 import { StatusPage } from "../src/pages/Status.tsx";
 import { AgentsPage } from "../src/pages/Agents.tsx";
 import { App } from "../src/App.tsx";
+import { PublicationsCard } from "../src/pages/ConnectionPublications.tsx";
+import { SearchRankingCard } from "../src/pages/SearchRanking.tsx";
+import { BatchLaneCard } from "../src/pages/SpendBatchLane.tsx";
 
 // Ask follows the hash like the real App does, so a thread link and a
 // source link both land where they would in the panel.
@@ -76,6 +79,9 @@ const VIEWS: Record<string, () => React.ReactElement> = {
   agents: () => <AgentsPage />,
   app: () => <App />,
   change: () => <ChangeFixture />,
+  publications: () => <PublicationsCard />,
+  ranking: () => <SearchRankingCard />,
+  batchlane: () => <BatchLaneCard />,
   reads: () => <CredentialReads kind="token" id={new URLSearchParams(location.search).get("id") ?? ""} />,
 };
 

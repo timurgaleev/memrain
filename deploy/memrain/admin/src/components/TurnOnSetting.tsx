@@ -18,11 +18,16 @@ function hasValue(s: SettingView): boolean {
  * checks, Change history row and passkey step-up. Never throws.
  */
 export async function saveSetting(s: SettingView, value: string | null): Promise<{ ok: true; applied: "live" | "restart" } | { ok: false; text: string }> {
+  return saveSettings([{ s, value }]);
+}
+
+/** Several settings in one all-or-nothing batch through the same path; `applied` is "restart" when any of them waits for one. */
+export async function saveSettings(changes: ReadonlyArray<{ s: SettingView; value: string | null }>): Promise<{ ok: true; applied: "live" | "restart" } | { ok: false; text: string }> {
   try {
-    const out = await withReauth(() => settingsApi.save([{ key: s.key, value, expected_revision: s.dbRevision ?? null }]));
-    const mine = out.results.find((r) => r.key === s.key);
-    if (!out.ok || !mine?.ok) return { ok: false, text: writeErrorText(mine && !mine.ok ? mine : { error: "unknown", message: "" }) };
-    return { ok: true, applied: mine.applied };
+    const out = await withReauth(() => settingsApi.save(changes.map(({ s, value }) => ({ key: s.key, value, expected_revision: s.dbRevision ?? null }))));
+    const refused = out.results.find((r) => !r.ok);
+    if (!out.ok || refused) return { ok: false, text: writeErrorText(refused && !refused.ok ? refused : { error: "unknown", message: "" }) };
+    return { ok: true, applied: out.results.some((r) => r.ok && r.applied === "restart") ? "restart" : "live" };
   } catch (e) {
     return {
       ok: false,

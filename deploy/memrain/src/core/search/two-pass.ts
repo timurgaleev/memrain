@@ -69,6 +69,8 @@ export interface RerankOptions {
   timeoutMs?: number;
   /** Override the Bedrock client (tests pass a stub), as embedding.ts does. */
   client?: BedrockRuntimeClient;
+  /** Told of a failure the search hides by keeping the input order (the admin's Test button). */
+  onFailure?: (err: unknown) => void;
 }
 
 const SYSTEM_PROMPT = `You are a relevance reranker. You see a search query and a list of candidate chunks (numbered 0..N-1). Output ONE LINE: a JSON array of indices, in the order most-to-least relevant to the query. Output nothing else. Example: [3,0,1,2,4]`;
@@ -93,6 +95,7 @@ export async function rerank<T extends ChunkPayloadForRerank>(
   const c = opts.client ?? client(region);
 
   const audit = (reason: RerankFailureReason, err: unknown): void => {
+    opts.onFailure?.(err);
     logRerankFailure({
       model: modelId,
       reason,

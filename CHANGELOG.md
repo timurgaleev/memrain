@@ -48,6 +48,18 @@ keep their names.
 
 ## [Unreleased]
 
+### Added
+
+- Three admin cards set up the newest features without editing the server's environment. Each shows the value in force and where it comes from (server environment, saved here, or the default), and a save asks for the same passkey step-up as the Settings page:
+  - **Sources → Your publications**: your feeds, each shown with any token hidden; test a feed (its title and number of items) before adding it, remove one, and read them all now. It also shows how many works are in the catalog and when the feeds were last read automatically. A change applies at once.
+  - **Library → Search → Search result ranking**: Off, Haiku or Amazon Rerank, each with its price per 1000 searches, and a Test button that makes one real call and names the exact problem (for example, no permission to call the model in eu-central-1). A change applies to the next search.
+  - **Spend → Half-price fact extraction**: the Bedrock batch switch, its price, the smallest batch and what it is held at against your limits, whether the batch role and bucket are set, and every reason it cannot send a batch now (such as a run budget below the smallest batch). A change applies after a restart.
+
+### Changed
+
+- `MEMRAIN_PUBLISHED_FEEDS`, `MEMRAIN_RERANK` and `MEMRAIN_RERANK_PROVIDER` apply as soon as they are saved from the admin, without a restart. A live save is skipped while `MEMRAIN_NO_DB_CONFIG` turns stored settings off, and always applies the value stored last, even when two saves overlap. Saving `MEMRAIN_RERANK_PROVIDER` now asks for the passkey step-up, since the two choices cost different amounts.
+- A feed's address is shown with every path part and query parameter name hidden except common feed words (`feed`, `rss`, `atom.xml`, `channel_id` and the like), so a short or letters-only token in the path, or a token used as a parameter name, no longer shows in the admin, work pages or sync reports. The Settings page and the change history show a feed's address the same way. Work pages pick up the new label on their next read.
+
 ## [0.38.0] — 2026-12-20
 
 ### Added

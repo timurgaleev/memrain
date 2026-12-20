@@ -22,7 +22,7 @@
  */
 import type { Engine } from "../core/engine/interface.ts";
 import { canonicalKey, isRuntimeConfigKey, type RuntimeConfigRow } from "../core/runtime-config.ts";
-import { bootState, dbConfigDisabled, loadRuntimeRows, resolveEffectiveSettings } from "../core/settings-effective.ts";
+import { bootState, dbConfigDisabled, loadRuntimeRows, resolveEffectiveSettings, runningStored } from "../core/settings-effective.ts";
 import { listSettingsAudit, settingsStepUp, writeSettings, type SettingChange } from "../core/settings-write.ts";
 import { requestRestart, requestSelfRestart, RESTART_EXIT_DELAY_MS, safeBootState, type SafeBootState } from "../core/settings-boot.ts";
 import { listDaemons } from "../core/daemons/registry.ts";
@@ -92,7 +92,7 @@ async function postRestart(engine: Engine, deps: AdminSettingsDeps): Promise<Res
   const boot = bootState();
   let pending: string[] = [];
   try {
-    pending = resolveEffectiveSettings(boot.realEnv, await loadRuntimeRows(engine), boot.applied).filter((s) => s.pendingRestart).map((s) => s.key);
+    pending = resolveEffectiveSettings(boot.realEnv, await loadRuntimeRows(engine), runningStored(boot)).filter((s) => s.pendingRestart).map((s) => s.key);
   } catch {
     // The pending list only annotates the audit row.
   }
@@ -138,7 +138,7 @@ export async function handleAdminSettings(req: Request, url: URL, engine: Engine
   const caps = capDefaults();
   // Only labels a stored value: an unreadable history leaves the plain "changed here".
   const atInstall = rows === null ? new Set<string>() : await keysAtInstallDefault(engine).catch(() => new Set<string>());
-  const settings = resolveEffectiveSettings(boot.realEnv, rows, boot.applied, [...caps.keys()])
+  const settings = resolveEffectiveSettings(boot.realEnv, rows, runningStored(boot), [...caps.keys()])
     .map((s) => (caps.has(s.key) ? { ...s, default: caps.get(s.key)! } : s))
     .map((s) => (s.dbValue !== null && atInstall.has(s.key) ? { ...s, setAtInstall: true } : s));
   const database = rows === null ? "unavailable" : dbConfigDisabled(boot.realEnv) ? "disabled" : "ok";

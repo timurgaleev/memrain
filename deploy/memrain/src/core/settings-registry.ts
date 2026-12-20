@@ -16,6 +16,7 @@
 import { CONFIG_KEY_TYPES, validateConfigValue, type ConfigValueType } from "./runtime-config-schema.ts";
 import { canonicalKey, isEnvOnlyKey, isNeverStoredKey, isSensitiveConfigKey } from "./runtime-config.ts";
 import { SETTINGS_DOCS } from "./settings-docs.generated.ts";
+import { maskPublishedFeeds, PUBLISHED_FEEDS_ENV } from "./published-works-config.ts";
 
 export type SettingClass = "secret" | "infra" | "behaviour" | "dead";
 export type SettingApply = "live" | "restart";
@@ -33,7 +34,7 @@ export interface SettingDef {
   domain: SettingDomain;
   class: SettingClass;
   scope: SettingScope;
-  /** Every key needs a restart until a live-apply test proves otherwise. */
+  /** A restart, unless the key is in LIVE_KEYS: its readers look at the environment on every use (settings_live_apply.test.ts). */
   apply: SettingApply;
   risk: SettingRisk;
   /** Secrets, and values whose key name reads as a credential: never shown. */
@@ -46,6 +47,8 @@ export interface SettingDef {
   guardOrder?: readonly string[];
   /** The type rule a stored value must pass; null = ok. */
   validate: (v: string) => string | null;
+  /** How a value is shown (admin, change history) when parts of it can be credentials, such as a feed URL's token. */
+  mask?: (v: string) => string;
   label: string;
   doc: string;
 }
@@ -137,6 +140,15 @@ export function guardFallback(key: string): string | null {
   return GUARD_ORDER[key]?.fallback ?? null;
 }
 
+/**
+ * Keys whose readers look at the environment on every use, so a save from the
+ * admin is projected into the running process at once (runtime-config.ts
+ * projectLiveSetting) instead of waiting for a restart.
+ */
+const LIVE_KEYS = new Set([PUBLISHED_FEEDS_ENV, "MEMRAIN_RERANK", "MEMRAIN_RERANK_PROVIDER"]);
+
+const MASKS: Readonly<Record<string, (v: string) => string>> = { [PUBLISHED_FEEDS_ENV]: maskPublishedFeeds };
+
 const OVERRIDDEN_BY: Readonly<Record<string, SettingDef["overriddenBy"]>> = {
   MEMRAIN_RERANK: "search_mode",
   MEMRAIN_QUERY_EXPANSION: "search_mode",
@@ -207,8 +219,9 @@ function classOf(key: string): SettingClass {
   return "behaviour";
 }
 
-// Money, models, connector limits, paths, and knobs that delete data on a schedule (retention, prune).
-const STEP_UP_RE = /USD|BUDGET|PRICING|BEDROCK_BATCH|_MODEL$|^MEMRAIN_(?:CHAT|AGENT_|CONNECTOR_)|_REQUESTS_PER_RUN$|_PATHS?$|_DIR$|_FILE$|_RETENTION_DAYS$|_PRUNE$/;
+// Money, models, connector limits, paths, knobs that delete data on a schedule (retention, prune) and
+// the rerank provider (its price differs).
+const STEP_UP_RE = /USD|BUDGET|PRICING|BEDROCK_BATCH|_MODEL$|^MEMRAIN_(?:CHAT|AGENT_|CONNECTOR_|RERANK_PROVIDER$)|_REQUESTS_PER_RUN$|_PATHS?$|_DIR$|_FILE$|_RETENTION_DAYS$|_PRUNE$/;
 
 // Every *_USD string key is read as a non-negative dollar amount; anything else drops the cap (budget.ts envCapUsd).
 const USD_KEY_RE = /_USD(?:_|$)/;
@@ -239,13 +252,14 @@ function typedDef(key: string): SettingDef {
     domain: domainOf(key, cls, docs?.section ?? ""),
     class: cls,
     scope: "global",
-    apply: "restart",
+    apply: LIVE_KEYS.has(key) && cls === "behaviour" ? "live" : "restart",
     risk: GUARDS.has(key) ? "guard" : STEP_UP_RE.test(key) || paid ? "step_up" : "low",
     sensitive: cls === "secret" || isSensitiveConfigKey(key),
     paid,
     ...(OVERRIDDEN_BY[key] ? { overriddenBy: OVERRIDDEN_BY[key] } : {}),
     ...(GUARD_ORDER[key] ? { guardOrder: GUARD_ORDER[key].order } : {}),
     validate: typeRule(key, type),
+    ...(MASKS[key] ? { mask: MASKS[key] } : {}),
     label: labelOf(key),
     doc: docs?.doc || "Not documented yet.",
   };

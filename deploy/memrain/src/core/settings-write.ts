@@ -27,9 +27,10 @@ import {
   isRuntimeConfigKey,
   isSensitiveConfigKey,
   legacyKey,
+  projectLiveSetting,
   redactConfigValue,
 } from "./runtime-config.ts";
-import { bootState } from "./settings-effective.ts";
+import { bootState, dbConfigDisabled } from "./settings-effective.ts";
 import { guardFallback, guardMode, guardRank, settingDef, type SettingApply, type SettingDef } from "./settings-registry.ts";
 
 /** `boot`: the defaults a new install writes on its first start (core/fresh-install.ts). */
@@ -158,6 +159,7 @@ function shown(p: Planned, v: string | null): string | null {
   if (p.def?.class === "secret" || isNeverStoredKey(p.canon)) return "***";
   // A guard's modes are a closed set, never a credential, even when its name reads as one (SECRET_SCAN_*).
   if (p.def?.guardOrder && p.def.guardOrder.includes(v)) return v;
+  if (p.def?.mask) return p.def.mask(v);
   // redactConfigValue keeps the rest of a connection URL; under a credential-looking key nothing is kept.
   return isSensitiveConfigKey(p.canon) ? "***" : redactConfigValue(p.canon, v);
 }
@@ -185,6 +187,43 @@ function judge(p: Planned, rows: Map<string, Row>, actor: SettingsActor): WriteR
 }
 
 class Rollback extends Error {}
+
+// Projections run one at a time, each reading what is stored when its turn
+// comes: a save whose commit was overtaken by a later one then applies the
+// later value, never its own stale one.
+let projecting: Promise<void> = Promise.resolve();
+
+/**
+ * Project the stored winner (the current spelling's row, else the legacy one's, else none) of each
+ * live key into this process. Nothing while stored settings are turned off
+ * (MEMRAIN_NO_DB_CONFIG), as at boot.
+ */
+function projectStoredWinners(engine: Engine, keys: readonly string[]): Promise<void> {
+  const run = projecting.then(async () => {
+    if (dbConfigDisabled(process.env)) return;
+    try {
+      const names = keys.flatMap((k) => [k, legacyKey(k)]);
+      const r = await engine.query<{ key: string; value: string }>(`SELECT key, value FROM runtime_config WHERE key = ANY($1::text[])`, [names]);
+      const rows = new Map(r.rows.map((row) => [row.key, row.value]));
+      for (const k of keys) {
+        const value = rows.get(k) ?? rows.get(legacyKey(k)) ?? null;
+        // A row that fails its rule is skipped at boot too: the setting runs its default.
+        projectLiveSetting(k, value !== null && valueProblem(k, value) === null ? value : null);
+      }
+    } catch {
+      // The change is stored; the Settings page shows it waiting for a restart.
+      console.error(`[memrain] saved settings not applied live (${keys.join(", ")}); they apply after a restart`);
+    }
+  });
+  projecting = run;
+  return run;
+}
+
+let afterCommit: (() => Promise<void>) | null = null;
+/** Test seam: run between a batch's commit and its live projection, where another save can land. */
+export function __setAfterCommitForTests(fn: (() => Promise<void>) | null): void {
+  afterCommit = fn;
+}
 
 /**
  * Check and apply a batch of setting changes. Nothing is written unless every
@@ -241,6 +280,10 @@ export async function writeSettings(
     if (!(e instanceof Rollback)) throw e;
     return { ok: false, revision: null, results };
   }
+  await afterCommit?.();
+  // Committed: a live key runs the stored winner in this process from now on.
+  const live = planned.filter((p, i): p is Planned => !("ok" in p) && results[i]!.ok && (results[i] as { applied?: string }).applied === "live");
+  if (live.length > 0) await projectStoredWinners(engine, live.map((p) => p.canon));
   return { ok: true, revision, results };
 }
 

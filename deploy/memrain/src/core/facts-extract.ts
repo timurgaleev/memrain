@@ -154,7 +154,7 @@ const ATTRIBUTION_BLOCK = [
   '  assistant did, "other" for a named third party, null when the speaker is unclear.',
 ].join("\n");
 
-const EXTRACTOR_SYSTEM = EXTRACTOR_BASE + ATTRIBUTION_BLOCK + DATE_GROUNDING_BLOCK;
+export const EXTRACTOR_SYSTEM = EXTRACTOR_BASE + ATTRIBUTION_BLOCK + DATE_GROUNDING_BLOCK;
 
 /**
  * Deterministic junk gate. Transcripts of agent sessions make the extractor

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { tool } from "../api.ts";
 import { describeError, useAsync } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
+import { SearchRankingCard } from "./SearchRanking.tsx";
 import { Highlight } from "../components/Highlight.tsx";
 import { parseSearch } from "../lib/tool-result.ts";
 import type { SearchHit } from "../lib/tool-result.ts";
@@ -99,6 +100,8 @@ export function SearchPage({ query }: { query: string | null }) {
           )}
         </Section>
       )}
+
+      <SearchRankingCard />
     </>
   );
 }
