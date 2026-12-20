@@ -48,6 +48,8 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.39.0] — 2026-12-20
+
 ### Added
 
 - Three admin cards set up the newest features without editing the server's environment. Each shows the value in force and where it comes from (server environment, saved here, or the default), and a save asks for the same passkey step-up as the Settings page:
