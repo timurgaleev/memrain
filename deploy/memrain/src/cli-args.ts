@@ -399,7 +399,7 @@ export const COMMAND_FLAGS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ],
   ["connectors", new Set(["--apply", "--cap", "--days", "--disable", "--dry-run", "--enable", "--expect", "--export", "--forget", "--full", "--json", "--new-file", "--old-file", "--plan-hash", "--preview", "--source", "--token-file", "--yes"])],
   ["daemons", new Set(["--json", "--reason", "--source"])],
-  ["waiting", new Set(["--dry-run", "--include-closed", "--json", "--limit", "--source", "--stale", "--type"])],
+  ["waiting", new Set(["--dry-run", "--include-closed", "--json", "--kind", "--limit", "--source", "--stale", "--type"])],
   ["version", new Set(["--json"])],
   ["help", new Set<string>()],
 ]);

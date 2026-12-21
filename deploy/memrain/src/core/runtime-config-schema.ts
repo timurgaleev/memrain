@@ -226,6 +226,10 @@ export const CONFIG_KEY_TYPES: Readonly<Record<string, ConfigValueType>> = {
   MEMRAIN_LOCK_STEAL_GRACE_SECONDS: "int",
   MEMRAIN_LOG_REQUESTS: "flag",
   MEMRAIN_LOOPS_EXTRACT: "flag",
+  MEMRAIN_LOOPS_EXTRACT_CHATS: "flag",
+  MEMRAIN_LOOPS_EXTRACT_MAIL: "flag",
+  MEMRAIN_LOOPS_EXTRACT_MEETINGS: "flag",
+  MEMRAIN_LOOPS_EXTRACT_VOICE: "flag",
   MEMRAIN_LOOPS_REPLY_JUDGE: "flag",
   MEMRAIN_MAINTENANCE: "flag",
   MEMRAIN_MAXPOOL: "flag",
@@ -262,6 +266,7 @@ export const CONFIG_KEY_TYPES: Readonly<Record<string, ConfigValueType>> = {
   MEMRAIN_ORPHAN_EXCLUDE_WRITERS: "string",
   MEMRAIN_OUTPUT_REDACTION: "flag",
   MEMRAIN_OWNER_ENTITY: "string",
+  MEMRAIN_OWNER_NAMES: "string",
   MEMRAIN_PAGE_BLOCK_BYTES: "int",
   MEMRAIN_PAGE_MAX_BYTES: "int",
   MEMRAIN_PAGE_MIRROR_SYNC: "flag",
@@ -456,6 +461,13 @@ export function validateConfigValue(key: string, value: string, force = false): 
     const tz = validTimeZone(value);
     if (tz === null) return { ok: false, error: `${canon} takes an IANA time zone such as Europe/Berlin or America/New_York` };
     return { ok: true, value: tz };
+  }
+  if (canon === "MEMRAIN_OWNER_NAMES") {
+    const names = value.split(/[,\n;]/).map((n) => n.trim()).filter((n) => n !== "");
+    if (names.length > 20) return { ok: false, error: `${canon} takes at most 20 names` };
+    const bad = names.find((n) => n.length < 2 || n.length > 80 || /[@/<>]/.test(n));
+    if (bad !== undefined) return { ok: false, error: `${canon} takes plain names, 2 to 80 characters each, separated by commas (no addresses)` };
+    return { ok: true, value: names.join(", ") };
   }
   if (canon === PRIVATE_SENDERS_ENV) {
     const { invalid } = parsePrivateSenders(value);

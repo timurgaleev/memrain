@@ -35,6 +35,6 @@ export function registerLoopsExtractDaemon(engine: Engine, opts: { env?: NodeJS.
   registerDaemonHandler(engine, LOOPS_EXTRACT_DAEMON, async (payload) => {
     if (!loopsExtractEnabled(opts.env ?? process.env)) return { skipped: "feature_off" };
     const sourceId = typeof payload.sourceId === "string" ? payload.sourceId : DEFAULT_DAEMON_SOURCE;
-    return { ...await extractLoops(engine, sourceId, opts.llmFn ? { llmFn: opts.llmFn } : {}) };
+    return { ...await extractLoops(engine, sourceId, { ...(opts.llmFn ? { llmFn: opts.llmFn } : {}), ...(opts.env ? { env: opts.env } : {}) }) };
   }, opts.env ? { env: opts.env } : {});
 }

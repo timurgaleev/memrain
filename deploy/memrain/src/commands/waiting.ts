@@ -4,6 +4,7 @@
  * `memrain waiting done|drop <id> [--dry-run] [--json]`
  * `memrain waiting mute|unmute sender|thread <id> [--dry-run] [--json]`
  * `memrain waiting judge --dry-run [--source ID] [--limit N] [--include-closed N] [--json]`
+ * `memrain waiting extract --dry-run [--kind mail|meeting|voice|chat] [--source ID] [--limit N] [--json]`
  *
  * Who is waiting for a reply from the owner, whom the owner is waiting on,
  * what the owner promised, and which invitations want an answer: the open
@@ -16,6 +17,13 @@
  * not needed), and prints per loop its verdict, reason, evidence and the
  * context pages it was shown. It writes nothing, but each question is a paid
  * model call: the total spend is printed.
+ *
+ * `extract --dry-run` previews the loops extractor (core/loops/extract.ts) on
+ * the pages it would read now (of one kind, or of every kind, whatever the
+ * switches say; --limit pages per source, 10 by default), and prints per page
+ * its slug and kind, every item the model named (type, counterparty, quote,
+ * due date) with why one would be dropped, and its cost. It writes nothing:
+ * no loop and no record of the read, so the real run pays for it again.
  *
  * The list refuses when the newest mail, chat or calendar sync is older than
  * 24 hours (or none ever ran): a stale list that looks clean is worse than no
@@ -30,6 +38,8 @@ import {
 } from "../core/loops/store.ts";
 import { judgeReplyLoops, type JudgedLoop } from "../core/loops/reply-judge.ts";
 import { judgedLoopSql } from "../core/loops/daemon.ts";
+import { extractCandidateSources, extractLoops, type ExtractPreview } from "../core/loops/extract.ts";
+import { EXTRACT_KINDS, isExtractKind } from "../core/loops/conversations.ts";
 import { withStorage } from "./with-storage.ts";
 
 export interface WaitingCmdOptions {
@@ -46,6 +56,8 @@ export interface WaitingCmdOptions {
   dryRun?: boolean;
   /** judge: also re-ask about this many loops closed as not needed. */
   includeClosed?: number;
+  /** extract: preview one kind only. */
+  kind?: string;
   json?: boolean;
   configPath?: string;
   /** An open Storage owned by the caller. */
@@ -53,7 +65,7 @@ export interface WaitingCmdOptions {
   now?: () => Date;
 }
 
-const USAGE = "usage: memrain waiting [--source ID] [--type T] [--limit N] [--stale] | sweep | done|drop|reopen <id> [--dry-run] | mute|unmute sender|thread <id> [--dry-run] | judge --dry-run [--source ID] [--limit N] [--include-closed N]";
+const USAGE = "usage: memrain waiting [--source ID] [--type T] [--limit N] [--stale] | sweep | done|drop|reopen <id> [--dry-run] | mute|unmute sender|thread <id> [--dry-run] | judge --dry-run [--source ID] [--limit N] [--include-closed N] | extract --dry-run [--kind mail|meeting|voice|chat] [--source ID] [--limit N]";
 
 function fail(msg: string, json: boolean | undefined): number {
   if (json) console.log(JSON.stringify({ ok: false, error: msg }, null, 2));
@@ -78,8 +90,11 @@ function parseId(raw: string | undefined): number | null {
 
 export async function runWaiting(opts: WaitingCmdOptions): Promise<number> {
   const sub = opts.sub;
-  if (sub !== undefined && !["sweep", "done", "drop", "reopen", "mute", "unmute", "judge"].includes(sub)) return fail(USAGE, opts.json);
+  if (sub !== undefined && !["sweep", "done", "drop", "reopen", "mute", "unmute", "judge", "extract"].includes(sub)) return fail(USAGE, opts.json);
   if (sub === "judge" && !opts.dryRun) return fail("judge: only a preview is offered here: pass --dry-run (the loops_reply_judge daemon writes verdicts)", opts.json);
+  if (sub === "extract" && !opts.dryRun) return fail("extract: only a preview is offered here: pass --dry-run (the loops_extract daemon writes loops)", opts.json);
+  if (sub !== "extract" && opts.kind !== undefined) return fail("--kind applies to extract only", opts.json);
+  if (opts.kind !== undefined && !isExtractKind(opts.kind)) return fail(`unknown --kind '${opts.kind}' (${EXTRACT_KINDS.join(", ")})`, opts.json);
   if (sub !== "judge" && opts.includeClosed !== undefined) return fail("--include-closed applies to judge only", opts.json);
   if (opts.type !== undefined && !isLoopType(opts.type)) return fail(`unknown --type '${opts.type}'`, opts.json);
   if ((sub === "mute" || sub === "unmute") && opts.target !== "sender" && opts.target !== "thread") {
@@ -109,6 +124,7 @@ export async function runWaiting(opts: WaitingCmdOptions): Promise<number> {
       return 0;
     }
     if (sub === "judge") return previewJudge(engine, opts);
+    if (sub === "extract") return previewExtract(engine, opts);
     if (sub === "done" || sub === "drop") {
       const closed = await closeLoop(engine, scope, id!, sub === "done" ? "done" : "dropped", { dryRun: opts.dryRun === true });
       if (!closed) return fail(`no open loop ${id}${opts.sourceId ? ` in ${opts.sourceId}` : ""}`, opts.json);
@@ -212,6 +228,40 @@ async function previewJudge(engine: ReturnType<Storage["engine"]>, opts: Waiting
   for (const r of results) {
     console.log(`\n${r.source_id}: ${r.candidates} open to judge, ${r.kept} needed, ${r.closed} not needed, ${r.errors} without a verdict${r.stopped ? ` (stopped: ${r.stopped})` : ""}`);
     for (const l of r.loops ?? []) console.log(judgeLine(l));
+  }
+  console.log(`\nspent: $${cost.toFixed(5)} (model calls of this preview)`);
+  return 0;
+}
+
+function extractLines(p: ExtractPreview): string {
+  const cost = p.costUsd === null ? "" : ` $${p.costUsd.toFixed(5)}`;
+  const head = `${p.slug} [${p.kind}] ${p.error ? p.error : `${p.items.length} item(s)`}${cost}`;
+  return [head, ...p.items.map((i) => [
+    `  ${i.type}${i.dropped ? ` (dropped: ${i.dropped})` : ""}: ${i.text.replace(/\s+/g, " ").slice(0, 160)}`,
+    `    counterparty: ${i.counterparty || "-"}; due: ${i.due ?? "-"}`,
+    `    quote: "${i.quote.replace(/\s+/g, " ")}"`,
+  ].join("\n"))].join("\n");
+}
+
+/** `waiting extract --dry-run`: ask the extractor about the pages it would read now and print its answers; nothing is written. */
+async function previewExtract(engine: ReturnType<Storage["engine"]>, opts: WaitingCmdOptions): Promise<number> {
+  const kinds = opts.kind !== undefined && isExtractKind(opts.kind) ? [opts.kind] : [...EXTRACT_KINDS];
+  const sources = opts.sourceId !== undefined ? [opts.sourceId] : await extractCandidateSources(engine, kinds);
+  const results = [];
+  let cost = 0;
+  for (const source of sources) {
+    const r = await extractLoops(engine, source, { dryRun: true, kinds, limit: opts.limit ?? 10 });
+    cost += r.costUsd;
+    results.push({ source_id: source, ...r });
+  }
+  if (opts.json) {
+    console.log(JSON.stringify({ ok: true, dry_run: true, written: 0, cost_usd: Number(cost.toFixed(6)), sources: results }, null, 2));
+    return 0;
+  }
+  console.log("dry run: nothing is written");
+  for (const r of results) {
+    console.log(`\n${r.source_id}: ${r.candidates} page(s) to read, ${r.read} read, ${r.invented} invented, ${r.misattributed} misattributed, ${r.deduped} the detector's, ${r.errors} without an answer${r.stopped ? ` (stopped: ${r.stopped})` : ""}`);
+    for (const p of r.pages ?? []) console.log(extractLines(p));
   }
   console.log(`\nspent: $${cost.toFixed(5)} (model calls of this preview)`);
   return 0;

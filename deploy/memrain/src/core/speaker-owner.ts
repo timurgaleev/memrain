@@ -89,7 +89,7 @@ export function speakerOwnerFromTurns(
 }
 
 /** The member a source belongs to: the one holding it for her own connectors, else the one whose personal source it is. */
-function holderSql(source: string): string {
+export function holderSql(source: string): string {
   return `COALESCE((SELECT ms.member_id FROM member_sources ms WHERE ms.source_id = ${source}),
                      (SELECT m.id FROM members m WHERE m.personal_source_id = ${source} AND m.status <> 'removed' ORDER BY m.id LIMIT 1))`;
 }
@@ -120,7 +120,7 @@ export async function readSpeakerOwner(engine: Pick<Engine, "query">, page: { sl
             ${holderSql("p.source_id")} AS holder
        FROM pages p
        LEFT JOIN LATERAL (SELECT pv.written_by, pv.written_by_principal FROM page_versions pv
-                           WHERE pv.slug = p.slug ORDER BY pv.version_n DESC LIMIT 1) v ON true
+                           WHERE pv.slug = p.slug AND pv.source_id = p.source_id ORDER BY pv.version_n DESC LIMIT 1) v ON true
       WHERE p.slug = $1 AND p.source_id = $2 AND p.deleted_at IS NULL`,
     [page.slug, page.source_id],
   );

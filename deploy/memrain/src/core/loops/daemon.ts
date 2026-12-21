@@ -40,8 +40,10 @@ export const LOOPS_REPLY_JUDGE_JOB_KIND = "loops_reply_judge";
  * Bump when the judge's prompt changes meaning: every open loop is then judged again.
  * v2: the judge reads the brain's context about the counterparty and judges chat,
  * RSVP, promise and decision loops too.
+ * v3: promises and decisions need a concrete action or question of the owner's own;
+ * musings, other people's tasks and another team's decisions are not needed.
  */
-export const REPLY_JUDGE_VERSION = "v2";
+export const REPLY_JUDGE_VERSION = "v3";
 
 /** Loop types the judge decides on: the ones the morning digest lists. */
 export const JUDGED_LOOP_TYPES = ["unanswered_inbound", "rsvp_owed", "commitment_owed_by_me", "decision_pending"] as const;
@@ -126,8 +128,9 @@ export const LOOPS_EXTRACT_JOB_KIND = "loops_extract";
 
 /**
  * `loops_extract`: every 30 minutes, at :05 and :35, the utility model reads
- * the recent mail threads it has not read at their current revision and opens
- * the commitments and pending decisions in them (extract.ts). Paid: it waits
+ * the recent mail threads and conversations (of the kinds switched on) it has
+ * not read at their current revision and opens the commitments and pending
+ * decisions in them (extract.ts). Paid: it waits
  * for the brain-wide daily cap and spends at most its own day cap, $0.50 unless
  * its MEMRAIN_DAEMON_<NAME>_MAX_USD_PER_DAY cap says otherwise. Off by default,
  * and needs MEMRAIN_LOOPS_EXTRACT=1 as well.

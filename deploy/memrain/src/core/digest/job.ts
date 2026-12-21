@@ -287,7 +287,7 @@ export async function runDigestJob(
   const build: BuildDigest = async () => {
     const access = await chatOwnerAccess(engine, recipient);
     if (!access.live) return null;
-    const data = await readDigest(engine, access, date, tz);
+    const data = await readDigest(engine, access, date, tz, { reader: memberId });
     const text = formatDigest(data, date, tz);
     const shown = visibleItems(digestItemLoops(data), text);
     // The buttons offer only what the person may change; the server checks again on every press.

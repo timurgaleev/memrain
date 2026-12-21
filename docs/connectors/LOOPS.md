@@ -107,6 +107,93 @@ docker exec deploy-memrain-1 bun run src/cli.ts config set MEMRAIN_LOOPS_EXTRACT
 docker exec deploy-memrain-1 bun run src/cli.ts daemons enable loops_extract
 ```
 
+The same switches are on **Admin → Features → Promises and to-dos from
+conversations**, and apply without a restart.
+
+#### Conversations: meetings, voice notes, chats
+
+Mail is read by default; each other kind of conversation has its own switch,
+off until turned on (on the same Features card, or `config set`):
+
+| Switch | Reads |
+|---|---|
+| `MEMRAIN_LOOPS_EXTRACT_MAIL` (on) | mail threads |
+| `MEMRAIN_LOOPS_EXTRACT_MEETINGS` | meeting transcripts a connector wrote (Fireflies, Teams transcripts) |
+| `MEMRAIN_LOOPS_EXTRACT_VOICE` | VoiceNotes recordings (`voicenotes/`) and notes sent to the Telegram bot (`telegram/`) |
+| `MEMRAIN_LOOPS_EXTRACT_CHATS` | chat days a connector wrote (Teams, Slack) |
+
+Nothing else is read: no agent or Claude Code transcript (a work log, not a
+promise to a person), no page the brain wrote itself (`synthesis/`,
+`reflections/`, `patterns/`, `atoms/`), no other note.
+
+From a meeting or a voice note the model names the action items you took on
+("I'll send the offer by Friday", or a task given to you by name), promises
+others made to you, and decisions left open that wait on you; a due date is
+counted from the day of the conversation. Each item must quote a sentence of
+the page word for word, in its own language, and must agree with who said it:
+
+- your turns are found by your name (your display name, your person
+  page's title and its `aliases`, the names in **Names people call you** on
+  the Features card (`MEMRAIN_OWNER_NAMES`), say your name
+  in another script, and the meeting's Participants addresses that are yours)
+  or, in a chat, by the provider's own mark on your messages;
+- a speaker label that is one of those names counts as you too, so an
+  account handle that older recordings use as a speaker label goes into the
+  same **Names people call you** field;
+- a recording labelled "Speaker 1", "Speaker 2" names no one, so code reads
+  which label is you from the words, in a talk of two: a speaker who calls you
+  by name ("Mark, ...", "thanks, Mark"; not reported speech such as "she told
+  me: Mark, ...") speaks to someone else, and the label that address goes to
+  (the one who answers) is you, when it never says or calls your name itself.
+  With three speakers or more no label is inferred. The model's
+  word never makes a label yours, and when it names another label the
+  recording has no label of yours. Without one, no promise of yours or to you
+  and no open decision is kept from the recording;
+- a Telegram note, and a recording without speaker labels, is your own words
+  only when your own bot or VoiceNotes webhook wrote it (also the same
+  account's earlier n8n import, `written_by` `n8n-voicenotes`, from one of
+  your own credentials, before the webhook's first write);
+- a speaker's words never open another speaker's turn: a meeting's turns are
+  its transcript lines, a recording's its time stamps;
+- a promise of yours must sit in one of your turns, and a turn that calls you
+  by name is someone else's whatever its label says ("Mark, I'll send you the
+  price within an hour" is a promise to you); a retold one ("Alex said he'll
+  send it", "I was told: I will pay") counts for nobody. A promise to you must sit in someone else's turn.
+  A quote outside every turn (a meeting's summary) counts for nobody. Anything
+  else is dropped, and that reading closes nothing;
+- an open decision must say so in its quote (a question, or "decide",
+  "choose", "approve" and the like), and a musing ("maybe", "let's think about
+  it in May") only with an explicit "we need to decide". It must be yours to
+  make: in one of your turns, or in someone else's turn that puts it to "you"
+  (calling you by name, or in a talk of two). Another speaker's own choice
+  ("we", "our team needs to decide", a client team's technical decisions) is
+  dropped.
+
+A page is read whole up to 24,000 characters; a longer one as its first 8,000
+(a meeting's summary and action items) and its last 16,000 (how it ended).
+One call per page revision, at most 1,500 tokens back: about $0.003 for a long
+transcript, less for a short one; mail stays about $0.0003 a thread. Only pages
+active in the last 30 days are read; there is no backfill of older ones.
+
+**Whose items they are.** A conversation is read only in a source that is
+yours: `default`, or a connector source. A source your own VoiceNotes URL
+writes to, that no connector writes, is yours too, but only for the recordings
+that URL wrote there (under its own principal) or the same account's earlier
+n8n import did; anything else in it is not read, and another URL pointing
+there makes it nobody's. Its loops are written in that source, behind the
+page's own read rules, and show in your morning digest. A project source a
+client pushes into names nobody as "me" and is not read.
+
+Preview before turning a kind on; it asks the model (and pays for it) but
+writes nothing, not even the record that a page was read:
+
+```sh
+docker exec deploy-memrain-1 bun run src/cli.ts waiting extract --dry-run --kind meeting --limit 5
+```
+
+It prints per page its slug, kind, each item (type, counterparty, quote, due
+date, and why one would be dropped) and the cost.
+
 ### Close what needs no answer (optional)
 
 With `MEMRAIN_LOOPS_REPLY_JUDGE=1` and the `loops_reply_judge` daemon enabled,

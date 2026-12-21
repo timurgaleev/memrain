@@ -1,6 +1,8 @@
 /**
  * The model half of open loops: commitments and pending decisions read out of
- * a mail thread, beside the header-based detector (detect.ts).
+ * a mail thread or a conversation (a meeting transcript, a chat day, a voice
+ * note, a Telegram note: conversations.ts), beside the header-based detector
+ * (detect.ts).
  *
  * The detector sees who wrote last; it cannot see "I'll send the deck by
  * Friday" or "they promised the contract next week" or "we still have to pick
@@ -30,13 +32,30 @@
  *     senders and threads are never sent;
  *   - every row is written in the page's own source.
  *
+ * Conversations add: a kind switch each (mail on, the others off until
+ * switched on); a page is read whole up to three 8,000-character windows, and
+ * a longer one as its first window and its last two (its summary and action
+ * items, and how it ended); a promise must agree with the speaker of the turn
+ * its quote sits in (conversations.ts attributionHolds), a pending decision
+ * must mark a decision in its quote and wait on the owner (decisionHolds), and
+ * an answer that fails either settles nothing; a later revision closes what it no
+ * longer names on that page only.
+ *
+ * Mail has the same check by message (mail-attribution.ts): a promise of the
+ * owner's must sit in a message the owner sent, in the first person; one made
+ * to the owner in a message someone else sent; a pending decision must be put
+ * to the owner by someone else, or be one the owner's own message says they
+ * still have to make. A question the owner asked the other side is not theirs
+ * to decide.
+ *
  * Paid: the daemon spends at most its own day cap
  * (MEMRAIN_DAEMON_<NAME>_MAX_USD_PER_DAY for loops_extract, default $0.50), under the
- * brain-wide daily budget; Haiku costs about $0.0003 a thread.
+ * brain-wide daily budget; Haiku costs about $0.0003 a mail thread and up to
+ * $0.003 a long conversation (24,000 characters in, 1,500 tokens out at most).
  */
 import { createHash, randomUUID } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
-import { isBudgetRefusal } from "../budget.ts";
+import { isBudgetRefusal, reportedCostUsd } from "../budget.ts";
 import { acquireWorkerLock, releaseWorkerLock } from "../jobs/worker-lock.ts";
 import { resolveLlmFn, type LlmFn } from "../llm/haiku.ts";
 import { parseModelJson } from "../llm/json-output.ts";
@@ -45,6 +64,12 @@ import { modelReadablePageSql } from "../model-read-opt-out.ts";
 import type { LoopType } from "./detect.ts";
 import { counterpartyKey } from "./signals.ts";
 import { detectInstructionLike } from "../write-gate.ts";
+import {
+  attributionHolds, CONVERSATION_EXTRACT_SYSTEM_PROMPT, CONVERSATION_TEXT_CHARS, conversationActivitySql, conversationDateSql,
+  conversationHeader, conversationKindSql, conversationOwner, conversationText, decisionHolds, loopRowKind, loopsExtractKinds, ownerLabels, pageKindSql,
+  ownVoiceImportSql, pageOwner, pageThreadRefSql, type ConversationOwner, type ConversationPageKind, type ExtractKind, type PageOwner,
+} from "./conversations.ts";
+import { mailAttributionHolds, mailDecisionHolds, mailOwnerNames, mailTurns, type MailTurn } from "./mail-attribution.ts";
 
 export const LOOPS_EXTRACT_SPEND_OP = "loops-extract";
 /** Threads one run reads at most; a larger backlog spreads over later runs. */
@@ -54,6 +79,7 @@ export const LOOPS_EXTRACT_WINDOW_DAYS = 30;
 /** Thread text the model sees, from the end of the page. */
 const TEXT_CHARS = 8_000;
 const MAX_TOKENS = 1_200;
+const CONVERSATION_MAX_TOKENS = 1_500;
 /** An answer with more items than this is not trusted whole: it writes nothing. */
 const MAX_ITEMS = 50;
 const MAX_CONSECUTIVE_ERRORS = 3;
@@ -64,15 +90,22 @@ const EXTRACT_TYPES: readonly ExtractType[] = ["commitment_owed_by_me", "commitm
 
 export const LOOPS_EXTRACT_SYSTEM_PROMPT = `You extract OPEN LOOPS from one email thread: commitments and pending decisions.
 
+Who is who:
+- The thread is a list of messages, each under "## Message N" with a "From:" line. The request says which messages the ACCOUNT OWNER sent. Every other message is someone else's.
+- In a message, "I" and "we" are its sender, "you" is its reader. A sentence that names the owner in the third person ("we will send the parts to <owner's name and address>") is written by someone else about the owner.
+
 A commitment is a concrete promise to do something. Direction matters:
-- "owed_by_me": the ACCOUNT OWNER promised something to someone.
-- "owed_to_me": someone promised something to the account owner.
-A pending decision is an explicit question or choice in the thread that nobody has resolved yet.
+- "owed_by_me": the ACCOUNT OWNER promised something, in the first person, in a message the owner sent ("I'll send the offer by Friday").
+- "owed_to_me": someone else promised something to the owner, in a message they sent. A shop's "we will ship your order on Monday" is owed_to_me, never owed_by_me.
+A pending decision waits on the OWNER only:
+- someone else's message asks the owner to choose, decide or approve ("do you want a refund or to wait for the restock?", "please approve the quote"); or
+- the owner's own message says the owner still has to decide ("I still need to decide which offer to take").
+- Not decisions: a question the owner asked the other side (a restock date, whether a part is available, when it ships, a meeting the owner proposed that they have not agreed to yet): the other side answers or decides, and the owner waits. Order, shipping, shop and customer-service threads have no pending decision unless the other side explicitly asks the owner to choose.
 
 Rules:
 - Output STRICT JSON, nothing else:
   {"commitments":[{"direction":"owed_by_me"|"owed_to_me","text":"...","counterparty_name":"...","counterparty_email":"...","due_iso":"YYYY-MM-DD"|null,"quote":"..."}],"decisions_pending":[{"text":"...","quote":"..."}]}
-- "quote" is a VERBATIM sentence from the thread (max 200 chars) proving the item. Never paraphrase the quote.
+- "quote" is a VERBATIM sentence from the thread (max 200 chars) proving the item, from the message that makes the promise or asks for the decision, not from text a reply quotes. Never paraphrase the quote.
 - "due_iso" only when a date is explicit or clearly derivable ("by Friday" relative to the message date); otherwise null.
 - Only real, unresolved items. A promise already fulfilled in a later message is NOT an open loop.
 - A forwarded message or an FYI that asks nothing opens nothing.
@@ -107,9 +140,15 @@ const clean = (v: unknown, max: number): string => (typeof v === "string" ? v.re
 
 /** The model's answer as items, or null when any part of it is malformed (all or nothing). */
 export function parseLoopsExtraction(raw: string): ExtractedItem[] | null {
+  return parseConversationExtraction(raw)?.items ?? null;
+}
+
+/** The same for a conversation, with the speaker label the model says the owner speaks under (null: none named). */
+export function parseConversationExtraction(raw: string): { items: ExtractedItem[]; ownerSpeaker: string | null } | null {
   const value = parseModelJson(raw ?? "", "{");
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
   const o = value as Record<string, unknown>;
+  if (!(o.owner_speaker === undefined || o.owner_speaker === null || typeof o.owner_speaker === "string")) return null;
   if (!Array.isArray(o.commitments) || !Array.isArray(o.decisions_pending)) return null;
   const items: ExtractedItem[] = [];
   for (const c of o.commitments) {
@@ -134,7 +173,8 @@ export function parseLoopsExtraction(raw: string): ExtractedItem[] | null {
     if (typeof r.text !== "string" || r.text.trim() === "" || typeof r.quote !== "string") return null;
     items.push({ type: "decision_pending", text: clean(r.text, 500), quote: clean(r.quote, 200), counterpartyName: "", counterpartyEmail: "", due: null });
   }
-  return items.length > MAX_ITEMS ? null : items;
+  if (items.length > MAX_ITEMS) return null;
+  return { items, ownerSpeaker: typeof o.owner_speaker === "string" ? clean(o.owner_speaker, 80) || null : null };
 }
 
 const norm = (s: string): string => s.toLowerCase().replace(/\s+/g, " ").trim();
@@ -169,17 +209,52 @@ export interface LoopsExtractResult {
   deduped: number;
   /** Items whose quote is not on the page. */
   invented: number;
+  /** Promises whose direction disagrees with who said or wrote their quote, and decisions not the owner's to make. */
+  misattributed: number;
   /** Loops of earlier revisions a later one no longer names. */
   resolved: number;
   errors: number;
+  /** What the model calls of this run cost, where the model reported its usage. */
+  costUsd: number;
   stopped?: "budget" | "errors" | "locked";
+  /** A dry run's pages, with every item the model named and whether it would be kept. */
+  pages?: ExtractPreview[];
 }
 
-interface Candidate { slug: string; content_hash: string; title: string | null; markdown_body: string | null; thread_ref: string; last_activity_at: string }
+export interface ExtractPreviewItem {
+  type: ExtractType;
+  text: string;
+  counterparty: string;
+  quote: string;
+  due: string | null;
+  /** Why it would not be written; absent when it would be. */
+  dropped?: "invented" | "misattributed" | "deduped";
+}
+
+export interface ExtractPreview {
+  slug: string;
+  kind: ExtractKind;
+  items: ExtractPreviewItem[];
+  costUsd: number | null;
+  error?: string;
+}
+
+interface Candidate {
+  slug: string; content_hash: string; title: string | null; markdown_body: string | null; thread_ref: string; last_activity_at: string;
+  at_epoch: number | string; page_kind: ConversationPageKind | null; conv_date: string | null;
+  /** A mail thread's loop signals (who sent each message); null for a conversation. */
+  signals: unknown;
+}
+
+const EXTRACT_KIND_OF: Readonly<Record<ConversationPageKind, Exclude<ExtractKind, "mail">>> = {
+  meeting: "meeting", chat: "chat", voicenote: "voice", telegram: "voice",
+};
+const kindOf = (row: Candidate): ExtractKind => (row.page_kind === null ? "mail" : EXTRACT_KIND_OF[row.page_kind]);
 
 /** `one`: the same rules for one page at one revision ($2 slug, $3 content hash), checked again right before its call. */
 const candidateSql = (limit: number, one = false) => `
-  SELECT p.slug, p.content_hash, p.title, p.markdown_body, t.thread_ref, t.last_activity_at::text AS last_activity_at
+  SELECT p.slug, p.content_hash, p.title, p.markdown_body, t.thread_ref, t.last_activity_at::text AS last_activity_at,
+         extract(epoch FROM t.last_activity_at)::float8 AS at_epoch, NULL::text AS page_kind, NULL::text AS conv_date, t.signals
     FROM loop_threads t
     JOIN pages p ON p.slug = t.page_slug AND p.source_id = t.source_id AND p.deleted_at IS NULL
    WHERE t.source_id = $1 AND t.kind = 'mail'${one ? " AND p.slug = $2 AND p.content_hash = $3" : ""}
@@ -192,32 +267,92 @@ const candidateSql = (limit: number, one = false) => `
    ORDER BY t.last_activity_at DESC, p.slug
    LIMIT ${limit}`;
 
-/** The sources with a thread page the extractor has not read at its current revision. Empty while the switch is off. */
+/**
+ * The conversation pages of `kinds` in source $1 not read at their current
+ * revision, active within the window, readable by a model, and not muted (the
+ * page itself, or a chat's thread or sender the detector tracks); `one` as above.
+ */
+const conversationSql = (kinds: readonly Exclude<ExtractKind, "mail">[], limit: number, one = false, voiceImportOnly = false) => `
+  SELECT p.slug, p.content_hash, p.title, p.markdown_body, ${pageThreadRefSql("p")} AS thread_ref,
+         (${conversationActivitySql("p")})::text AS last_activity_at, extract(epoch FROM ${conversationActivitySql("p")})::float8 AS at_epoch,
+         ${pageKindSql("p")} AS page_kind, ${conversationDateSql("p")} AS conv_date, NULL::jsonb AS signals
+    FROM pages p
+   WHERE p.source_id = $1 AND p.deleted_at IS NULL${one ? " AND p.slug = $2 AND p.content_hash = $3" : ""}
+     AND (${kinds.map((k) => conversationKindSql("p", k)).join(" OR ")})${voiceImportOnly ? `
+     AND ${ownVoiceImportSql("p", "$1")}` : ""}
+     AND ${conversationActivitySql("p")} >= now() - interval '${LOOPS_EXTRACT_WINDOW_DAYS} days'
+     AND ${modelReadablePageSql("p")}
+     AND NOT EXISTS (SELECT 1 FROM loop_suppressions s WHERE s.source_id = p.source_id AND s.kind = 'thread' AND s.value_hash = ${pageThreadRefSql("p")})
+     AND NOT EXISTS (SELECT 1 FROM loop_threads t JOIN loop_suppressions s ON s.source_id = t.source_id
+                      WHERE t.page_slug = p.slug AND t.source_id = p.source_id
+                        AND ((s.kind = 'thread' AND s.value_hash = t.thread_ref)
+                          OR (s.kind = 'sender' AND EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(t.signals->'messages') = 'array' THEN t.signals->'messages' ELSE '[]'::jsonb END) m
+                                                             WHERE s.value_hash = m->>'fromKey'))))
+     AND NOT EXISTS (SELECT 1 FROM loop_extract_scans x WHERE x.source_id = p.source_id AND x.page_slug = p.slug AND x.content_hash = p.content_hash)
+   ORDER BY ${conversationActivitySql("p")} DESC, p.slug
+   LIMIT ${limit}`;
+
+const conversationKinds = (kinds: readonly ExtractKind[]): Exclude<ExtractKind, "mail">[] =>
+  kinds.filter((k): k is Exclude<ExtractKind, "mail"> => k !== "mail");
+
+/** The sources with a page of a switched-on kind the extractor has not read at its current revision. Empty while the switch is off. */
 export async function loopsExtractSources(engine: Engine, env: NodeJS.ProcessEnv = process.env): Promise<string[]> {
   if (!loopsExtractEnabled(env)) return [];
-  // scope: operator-only the scheduler queues one run per source; each run reads and writes only its own source's threads
-  const r = await engine.query<{ source_id: string }>(
-    `SELECT DISTINCT t.source_id FROM loop_threads t
-       JOIN pages p ON p.slug = t.page_slug AND p.source_id = t.source_id AND p.deleted_at IS NULL
-      WHERE t.kind = 'mail' AND t.last_activity_at >= now() - interval '${LOOPS_EXTRACT_WINDOW_DAYS} days'
-        AND NOT EXISTS (SELECT 1 FROM loop_extract_scans x WHERE x.source_id = t.source_id AND x.page_slug = p.slug AND x.content_hash = p.content_hash)
-      ORDER BY t.source_id`,
-  );
-  return r.rows.map((x) => x.source_id);
+  return extractCandidateSources(engine, loopsExtractKinds(env));
 }
 
+/** The sources with a page of `kinds` not read at its current revision, whatever the switches say (the preview's list). */
+export async function extractCandidateSources(engine: Engine, kinds: readonly ExtractKind[]): Promise<string[]> {
+  const out = new Set<string>();
+  if (kinds.includes("mail")) {
+    // scope: operator-only the scheduler queues one run per source; each run reads and writes only its own source's threads
+    const r = await engine.query<{ source_id: string }>(
+      `SELECT DISTINCT t.source_id FROM loop_threads t
+         JOIN pages p ON p.slug = t.page_slug AND p.source_id = t.source_id AND p.deleted_at IS NULL
+        WHERE t.kind = 'mail' AND t.last_activity_at >= now() - interval '${LOOPS_EXTRACT_WINDOW_DAYS} days'
+          AND NOT EXISTS (SELECT 1 FROM loop_extract_scans x WHERE x.source_id = t.source_id AND x.page_slug = p.slug AND x.content_hash = p.content_hash)
+        ORDER BY t.source_id`,
+    );
+    for (const row of r.rows) out.add(row.source_id);
+  }
+  const conv = conversationKinds(kinds);
+  if (conv.length > 0) {
+    // scope: operator-only the scheduler queues one run per source; each run reads and writes only its own source's pages
+    const r = await engine.query<{ source_id: string }>(
+      `SELECT DISTINCT p.source_id FROM pages p
+        WHERE p.deleted_at IS NULL AND (${conv.map((k) => conversationKindSql("p", k)).join(" OR ")})
+          AND ${conversationActivitySql("p")} >= now() - interval '${LOOPS_EXTRACT_WINDOW_DAYS} days'
+          AND NOT EXISTS (SELECT 1 FROM loop_extract_scans x WHERE x.source_id = p.source_id AND x.page_slug = p.slug AND x.content_hash = p.content_hash)
+        ORDER BY p.source_id`,
+    );
+    for (const row of r.rows) out.add(row.source_id);
+  }
+  return [...out].sort();
+}
+
+export interface ExtractLoopsOptions {
+  llmFn?: LlmFn;
+  limit?: number;
+  /** The kinds to read; the switched-on kinds by default. */
+  kinds?: readonly ExtractKind[];
+  env?: NodeJS.ProcessEnv;
+  /** Ask the model and check its answer, but write nothing (no loop, no scan): the preview. */
+  dryRun?: boolean;
+}
+
+const emptyResult = (): LoopsExtractResult => ({ candidates: 0, read: 0, opened: 0, deduped: 0, invented: 0, misattributed: 0, resolved: 0, errors: 0, costUsd: 0 });
+
 /**
- * One run for one source: read up to `limit` thread pages not read at their
- * current revision, newest activity first, and open, keep or close the
- * model's loops on them.
+ * One run for one source: read up to `limit` pages not read at their current
+ * revision, newest activity first, and open, keep or close the model's loops
+ * on them. A dry run takes no lock and writes nothing.
  */
-export async function extractLoops(engine: Engine, sourceId: string, opts: { llmFn?: LlmFn; limit?: number } = {}): Promise<LoopsExtractResult> {
+export async function extractLoops(engine: Engine, sourceId: string, opts: ExtractLoopsOptions = {}): Promise<LoopsExtractResult> {
+  if (opts.dryRun) return extractLoopsLocked(engine, sourceId, opts);
   // One run per source at a time: two would read, and pay for, the same unread revisions.
   const lockId = `loops-extract:${sourceId}`;
   const holder = `loops-extract:${randomUUID()}`;
-  if (!(await acquireWorkerLock(engine, lockId, holder, LOCK_TTL_SEC))) {
-    return { candidates: 0, read: 0, opened: 0, deduped: 0, invented: 0, resolved: 0, errors: 0, stopped: "locked" };
-  }
+  if (!(await acquireWorkerLock(engine, lockId, holder, LOCK_TTL_SEC))) return { ...emptyResult(), stopped: "locked" };
   try {
     return await extractLoopsLocked(engine, sourceId, opts);
   } finally {
@@ -225,26 +360,58 @@ export async function extractLoops(engine: Engine, sourceId: string, opts: { llm
   }
 }
 
-async function extractLoopsLocked(engine: Engine, sourceId: string, opts: { llmFn?: LlmFn; limit?: number }): Promise<LoopsExtractResult> {
+/** What one page's call needs beyond the page: who the owner is on it (a conversation's speakers, a thread's messages). */
+interface PageCtx { kind: ExtractKind; po: PageOwner | null; owners: ReadonlySet<string>; mail: { turns: MailTurn[] | null; names: string[] } | null }
+
+async function extractLoopsLocked(engine: Engine, sourceId: string, opts: ExtractLoopsOptions): Promise<LoopsExtractResult> {
   const limit = Math.max(1, Math.trunc(opts.limit ?? LOOPS_EXTRACT_RUN_CAP));
-  const rows = (await engine.query<Candidate>(candidateSql(limit), [sourceId])).rows;
-  const out: LoopsExtractResult = { candidates: rows.length, read: 0, opened: 0, deduped: 0, invented: 0, resolved: 0, errors: 0 };
+  const kinds = opts.kinds ?? loopsExtractKinds(opts.env ?? process.env);
+  const conv = conversationKinds(kinds);
+  // A conversation is read only in a source that is someone's own: who "me" is must be known.
+  const owner: ConversationOwner | null = conv.length > 0 ? await conversationOwner(engine, sourceId, opts.env ?? process.env) : null;
+  const voiceOnly = owner?.voiceImportOnly ?? false;
+  const rows = [
+    ...(kinds.includes("mail") ? (await engine.query<Candidate>(candidateSql(limit), [sourceId])).rows : []),
+    ...(owner !== null ? (await engine.query<Candidate>(conversationSql(conv, limit, false, voiceOnly), [sourceId])).rows : []),
+  ].sort((a, b) => Number(b.at_epoch) - Number(a.at_epoch) || a.slug.localeCompare(b.slug)).slice(0, limit);
+  const out: LoopsExtractResult = { ...emptyResult(), candidates: rows.length, ...(opts.dryRun ? { pages: [] } : {}) };
   const llm = resolveLlmFn(opts.llmFn, { operation: LOOPS_EXTRACT_SPEND_OP });
   let failedInRow = 0;
   for (const row of rows) {
     const body = row.markdown_body ?? "";
-    let items: ExtractedItem[] | null = null;
+    const kind = kindOf(row);
+    // An opt-out or a mute set while this run worked through earlier pages holds for this one too.
+    const recheck = row.page_kind === null ? candidateSql(1, true) : conversationSql([EXTRACT_KIND_OF[row.page_kind]], 1, true, voiceOnly);
+    if ((await engine.query(recheck, [sourceId, row.slug, row.content_hash])).rows.length === 0) continue;
+    const po = row.page_kind !== null && owner !== null
+      ? await pageOwner(engine, owner, { slug: row.slug, source_id: sourceId, body, kind: row.page_kind })
+      : null;
+    const mail = row.page_kind === null ? (() => {
+      const turns = mailTurns(body, row.signals);
+      return { turns, names: turns === null ? [] : mailOwnerNames(turns, opts.env ?? process.env) };
+    })() : null;
+    let parsed: { items: ExtractedItem[]; ownerSpeaker: string | null } | null = null;
     let threw = false;
-    // An opt-out or a mute set while this run worked through earlier threads holds for this one too.
-    if ((await engine.query(candidateSql(1, true), [sourceId, row.slug, row.content_hash])).rows.length === 0) continue;
+    let cost: number | null = null;
     try {
-      const resp = await llm({
+      const resp = await llm(row.page_kind === null || po === null ? {
         system: LOOPS_EXTRACT_SYSTEM_PROMPT,
         // The subject is the sender's text too: it goes inside the fence with the thread.
-        user: `Extract the open loops of this thread.\n\n${fenceAsData(`Subject: ${clean(row.title, 300) || "(no subject)"}\n\n${threadText(body)}`, { maxChars: TEXT_CHARS + 800 })}`,
+        user: `${mailHeader(mail?.turns ?? null)}\n\nExtract the open loops of this thread.\n\n${fenceAsData(`Subject: ${clean(row.title, 300) || "(no subject)"}\n\n${threadText(body)}`, { maxChars: TEXT_CHARS + 800 })}`,
         maxTokens: MAX_TOKENS,
+      } : {
+        system: CONVERSATION_EXTRACT_SYSTEM_PROMPT,
+        user: `${conversationHeader(row.page_kind, row.conv_date, po)}\n\nExtract the open loops of this conversation.\n\n`
+          + fenceAsData(`Title: ${clean(row.title, 300) || "(untitled)"}\n\n${conversationText(body)}`, { maxChars: CONVERSATION_TEXT_CHARS + 800 }),
+        maxTokens: CONVERSATION_MAX_TOKENS,
       });
-      items = parseLoopsExtraction(resp.text);
+      if (resp.usage) {
+        cost = reportedCostUsd(resp.modelId, resp.usage);
+        out.costUsd += cost;
+      }
+      parsed = row.page_kind === null
+        ? (() => { const items = parseLoopsExtraction(resp.text); return items === null ? null : { items, ownerSpeaker: null }; })()
+        : parseConversationExtraction(resp.text);
     } catch (e) {
       if (isBudgetRefusal(e)) {
         out.stopped = "budget";
@@ -252,11 +419,12 @@ async function extractLoopsLocked(engine: Engine, sourceId: string, opts: { llmF
       }
       threw = true;
     }
-    if (items === null) {
+    if (parsed === null) {
       out.errors++;
+      out.pages?.push({ slug: row.slug, kind, items: [], costUsd: cost, error: threw ? "the model call failed" : "the answer was not the expected JSON" });
       // A call that failed is asked again next run. An answer that came back unusable was paid for: the
-      // revision is recorded as rejected (nothing written), so one bad thread cannot spend the day's cap.
-      if (!threw) await recordRejected(engine, sourceId, row);
+      // revision is recorded as rejected (nothing written), so one bad page cannot spend the day's cap.
+      if (!threw && !opts.dryRun) await recordRejected(engine, sourceId, row);
       failedInRow = threw ? failedInRow + 1 : 0;
       if (failedInRow >= MAX_CONSECUTIVE_ERRORS) {
         out.stopped = "errors";
@@ -266,13 +434,32 @@ async function extractLoopsLocked(engine: Engine, sourceId: string, opts: { llmF
     }
     failedInRow = 0;
     out.read++;
-    const r = await storeExtraction(engine, sourceId, row, items);
+    const ctx: PageCtx = { kind, po, owners: po ? ownerLabels(po, parsed.ownerSpeaker) : new Set(), mail };
+    if (opts.dryRun) {
+      const checked = await checkItems(engine, sourceId, row, parsed.items, ctx);
+      out.deduped += checked.deduped;
+      out.invented += checked.invented;
+      out.misattributed += checked.misattributed;
+      out.pages!.push({ slug: row.slug, kind, costUsd: cost, items: checked.all });
+      continue;
+    }
+    const r = await storeExtraction(engine, sourceId, row, parsed.items, ctx);
     out.opened += r.opened;
     out.deduped += r.deduped;
     out.invented += r.invented;
+    out.misattributed += r.misattributed;
     out.resolved += r.resolved;
   }
   return out;
+}
+
+/** The user turn's header for a thread, outside the fence: which messages the owner sent (numbers only, no text). */
+function mailHeader(turns: readonly MailTurn[] | null): string {
+  if (turns === null) return "Which messages the account owner sent is not known: report no commitments and no pending decisions.";
+  const mine = turns.flatMap((t, i) => (t.mine ? [i + 1] : []));
+  return mine.length === 0
+    ? "The account owner sent none of these messages."
+    : `The account owner sent message${mine.length === 1 ? "" : "s"} ${mine.join(", ")}.`;
 }
 
 async function recordRejected(engine: Engine, sourceId: string, row: Candidate): Promise<void> {
@@ -284,14 +471,66 @@ async function recordRejected(engine: Engine, sourceId: string, row: Candidate):
   );
 }
 
+interface Checked {
+  keep: Array<{ item: ExtractedItem; key: string }>;
+  all: ExtractPreviewItem[];
+  deduped: number;
+  invented: number;
+  misattributed: number;
+}
+
+/** Which of the model's items stand: on the page, not instructions, said by the right person, not the detector's. */
+async function checkItems(
+  q: Pick<Engine, "query">, sourceId: string, row: Candidate, items: readonly ExtractedItem[], ctx: PageCtx,
+): Promise<Checked> {
+  const body = row.markdown_body ?? "";
+  const res: Checked = { keep: [], all: [], deduped: 0, invented: 0, misattributed: 0 };
+  const held = row.page_kind !== null ? new Set<string>() : new Set((await q.query<{ loop_type: string }>(
+    `SELECT DISTINCT loop_type FROM open_loops WHERE source_id = $1 AND thread_ref = $2 AND detector = 'deterministic'`,
+    [sourceId, row.thread_ref],
+  )).rows.map((x) => x.loop_type));
+  for (const item of items) {
+    const shown: ExtractPreviewItem = { type: item.type, text: item.text, counterparty: item.counterpartyName, quote: item.quote, due: item.due };
+    res.all.push(shown);
+    // A real quote does not vouch for the model's own words: a summary or name that reads as instructions
+    // is dropped with the invented items.
+    if (!quoteIsVerbatim(item.quote, body)
+      || detectInstructionLike([{ field: "summary", text: item.text }, { field: "counterparty", text: item.counterpartyName }]).flagged) {
+      res.invented++;
+      shown.dropped = "invented";
+      continue;
+    }
+    if ((ctx.po !== null && (item.type === "decision_pending"
+      ? !decisionHolds(item.quote, ctx.po, ctx.owners)
+      : !attributionHolds(item.type, item.quote, ctx.po, ctx.owners)))
+      || (ctx.mail !== null && (item.type === "decision_pending"
+        ? !mailDecisionHolds(item.quote, ctx.mail.turns)
+        : !mailAttributionHolds(item.type, item.quote, ctx.mail.turns, ctx.mail.names)))) {
+      res.misattributed++;
+      shown.dropped = "misattributed";
+      continue;
+    }
+    if (held.has(item.type)) {
+      res.deduped++;
+      shown.dropped = "deduped";
+      continue;
+    }
+    const key = dedupKey(row.thread_ref, item);
+    if (!res.keep.some((k) => k.key === key)) res.keep.push({ item, key });
+  }
+  return res;
+}
+
 async function storeExtraction(
   engine: Engine,
   sourceId: string,
   row: Candidate,
   items: readonly ExtractedItem[],
-): Promise<{ opened: number; deduped: number; invented: number; resolved: number }> {
+  ctx: PageCtx,
+): Promise<{ opened: number; deduped: number; invented: number; misattributed: number; resolved: number }> {
   const body = row.markdown_body ?? "";
-  const res = { opened: 0, deduped: 0, invented: 0, resolved: 0 };
+  const res = { opened: 0, deduped: 0, invented: 0, misattributed: 0, resolved: 0 };
+  const conversation = row.page_kind !== null;
   return engine.transaction(async (tx) => {
     // The page may have changed since it was read: then this answer is for an old revision, and nothing is written.
     const still = await tx.query(
@@ -299,31 +538,18 @@ async function storeExtraction(
       [row.slug, sourceId, row.content_hash],
     );
     if (still.rows.length === 0) return res;
-    const held = new Set((await tx.query<{ loop_type: string }>(
-      `SELECT DISTINCT loop_type FROM open_loops WHERE source_id = $1 AND thread_ref = $2 AND detector = 'deterministic'`,
-      [sourceId, row.thread_ref],
-    )).rows.map((x) => x.loop_type));
-    const keys: string[] = [];
-    for (const item of items) {
-      // A real quote does not vouch for the model's own words: a summary or name that reads as instructions
-      // is dropped with the invented items.
-      if (!quoteIsVerbatim(item.quote, body)
-        || detectInstructionLike([{ field: "summary", text: item.text }, { field: "counterparty", text: item.counterpartyName }]).flagged) {
-        res.invented++;
-        continue;
-      }
-      if (held.has(item.type)) {
-        res.deduped++;
-        continue;
-      }
-      const key = dedupKey(row.thread_ref, item);
-      if (keys.includes(key)) continue;
-      keys.push(key);
-      const email = EMAIL_RE.test(item.counterpartyEmail) ? item.counterpartyEmail : null;
+    const checked = await checkItems(tx, sourceId, row, items, ctx);
+    res.deduped = checked.deduped;
+    res.invented = checked.invented;
+    res.misattributed = checked.misattributed;
+    const keys = checked.keep.map((k) => k.key);
+    for (const { item, key } of checked.keep) {
+      // A conversation names no address the model could vouch for: its rows carry the name as spoken only.
+      const email = !conversation && EMAIL_RE.test(item.counterpartyEmail) ? item.counterpartyEmail : null;
       const ins = await tx.query<{ inserted: boolean }>(
         `INSERT INTO open_loops (source_id, dedup_key, loop_type, detector, kind, thread_ref, page_slug, counterparty_label, counterparty_key,
                                  summary, evidence, due_at, confidence, opened_at, last_activity_at)
-         SELECT $1, $2, $3, 'llm_extract', 'mail', $4, $5, $6, $7, $8, $9::text::jsonb, $10::date::timestamptz, 0.7, now(), $11::timestamptz
+         SELECT $1, $2, $3, 'llm_extract', $12, $4, $5, $6, $7, $8, $9::text::jsonb, $10::date::timestamptz, $13, now(), $11::timestamptz
           WHERE NOT EXISTS (SELECT 1 FROM loop_suppressions s WHERE s.source_id = $1 AND s.kind = 'sender' AND s.value_hash = $7)
          ON CONFLICT (source_id, dedup_key) DO UPDATE SET
            page_slug = EXCLUDED.page_slug, summary = EXCLUDED.summary, evidence = EXCLUDED.evidence, due_at = EXCLUDED.due_at,
@@ -335,19 +561,21 @@ async function storeExtraction(
         [
           sourceId, key, item.type, row.thread_ref, row.slug, item.counterpartyName || null, email ? counterpartyKey(email) : null, item.text,
           JSON.stringify([{ page_slug: row.slug, quote: item.quote }]), item.due, row.last_activity_at,
+          conversation ? loopRowKind(row.page_kind!) : "mail", conversation ? 0.6 : 0.7,
         ],
       );
       if (ins.rows[0]?.inserted) res.opened++;
     }
     // What this revision no longer names is settled, when the model saw the sentence it rested on (or the
     // sentence left the page): an older promise above the text the model was shown is not judged. An answer
-    // that dropped an item as invented settles nothing: the dropped item may be an open loop reworded.
-    const shown = threadText(body);
-    const stale = res.invented > 0 ? [] : (await tx.query<{ id: number; quote: string | null }>(
+    // that dropped an item as invented or misattributed settles nothing: the dropped item may be an open loop
+    // reworded. A conversation settles only its own page's loops (a chat channel spans many day pages).
+    const shown = conversation ? conversationText(body) : threadText(body);
+    const stale = res.invented > 0 || res.misattributed > 0 ? [] : (await tx.query<{ id: number; quote: string | null }>(
       `SELECT id, evidence->0->>'quote' AS quote FROM open_loops
-        WHERE source_id = $1 AND thread_ref = $2 AND detector = 'llm_extract' AND status = 'open'
+        WHERE source_id = $1 AND ${conversation ? "page_slug" : "thread_ref"} = $2 AND detector = 'llm_extract' AND status = 'open'
           AND loop_type = ANY($3::text[]) AND NOT (dedup_key = ANY($4::text[]))`,
-      [sourceId, row.thread_ref, [...EXTRACT_TYPES], keys],
+      [sourceId, conversation ? row.slug : row.thread_ref, [...EXTRACT_TYPES], keys],
     )).rows.filter((l) => l.quote === null || !quoteIsVerbatim(l.quote, body) || quoteIsVerbatim(l.quote, shown));
     if (stale.length > 0) {
       const closed = await tx.query(

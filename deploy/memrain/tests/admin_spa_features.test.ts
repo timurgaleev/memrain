@@ -16,6 +16,7 @@ import {
   isOn,
   missingNeeds,
   switchBlock,
+  textValue,
   usd,
   type NeedsContext,
 } from "../admin/src/lib/features.ts";
@@ -40,9 +41,9 @@ describe("features registry", () => {
     expect(new Set(FEATURE_KEYS).size).toBe(FEATURE_KEYS.length);
   });
 
-  it("has about eighteen cards and no team feature", () => {
+  it("has about nineteen cards and no team feature", () => {
     const cards = FEATURE_GROUPS.flatMap((g) => g.features);
-    expect(cards.length).toBe(18);
+    expect(cards.length).toBe(19);
     for (const key of FEATURE_KEYS) expect(key).not.toMatch(/MEMBER|GROUP|TEAM|INVITE|COLLECTION|TENANT|HOSTING/);
   });
 
@@ -54,6 +55,12 @@ describe("features registry", () => {
       i.cost?.((key, fallback) => { read.push(key); return usd(fallback); });
       for (const key of read) expect(settingDef(key)).not.toBeNull();
     }
+  });
+
+  it("shows a free-text row's stored value, never the docs' word for an empty default", () => {
+    const names = (over: Partial<SettingView>) => textValue(s({ key: "MEMRAIN_OWNER_NAMES", type: "string", default: "empty", ...over }));
+    expect([names({ value: null }), names({ value: "Mark" }), names({ dbValue: "Marky", value: "Mark" })]).toEqual(["", "Mark", "Marky"]);
+    expect(items.find(({ i }) => i.key === "MEMRAIN_OWNER_NAMES")?.i).toMatchObject({ kind: "text", name: "Names people call you", help: expect.any(String) });
   });
 
   it("links each row to the Settings page searched for its key", () => {

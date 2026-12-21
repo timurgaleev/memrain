@@ -14,6 +14,7 @@ import type { Engine } from "../engine/interface.ts";
 import { andSourceScope, type SourceScope } from "../source-scope.ts";
 import { modelReadablePageSql } from "../model-read-opt-out.ts";
 import { replyCheckKeySql } from "./daemon.ts";
+import { holderSql } from "../speaker-owner.ts";
 import { detectCalendar, detectThread, LOOP_TYPES, type LoopSpec, type LoopSuppressions, type LoopType } from "./detect.ts";
 import { isLoopSignals, mergeThreadSignals, signalsActivityAt, type LoopSignals, type ThreadLoopSignals } from "./signals.ts";
 
@@ -306,7 +307,15 @@ export const DIGEST_WAITING_TYPES: readonly LoopType[] = ["unanswered_inbound", 
  */
 export async function digestLoops(
   engine: Engine, scope: SourceScope,
-  opts: { cap: number; offset?: number; remindWindows: ReadonlyArray<readonly [string, string]>; excludeDiary?: boolean; judged?: boolean },
+  opts: {
+    cap: number; offset?: number; remindWindows: ReadonlyArray<readonly [string, string]>; excludeDiary?: boolean; judged?: boolean;
+    /**
+     * Whose digest it is: a promise read out of a conversation (a meeting, chat or voice note) is that source's
+     * person's own, so it is listed only to the member holding its source, or to the owner for a source no member
+     * holds (or the owner's own). Unset: no such test.
+     */
+    reader?: { member: string | null; ownerMember: string | null };
+  },
 ): Promise<DigestLoopRow[]> {
   const cap = Math.max(1, Math.trunc(opts.cap));
   const offset = Math.max(0, Math.trunc(opts.offset ?? 0));
@@ -316,6 +325,16 @@ export async function digestLoops(
     return `(l.opened_at >= $${params.length - 1}::timestamptz AND l.opened_at < $${params.length}::timestamptz)`;
   });
   // A loop the judge never decides on (made by hand, or on a page no model may read) is listed as before.
+  const own = (() => {
+    if (!opts.reader) return "";
+    const conversation = `NOT (l.detector = 'llm_extract' AND l.kind <> 'mail')`;
+    if (opts.reader.member !== null) {
+      params.push(opts.reader.member);
+      return ` AND (${conversation} OR ${holderSql("l.source_id")} = $${params.length})`;
+    }
+    params.push(opts.reader.ownerMember);
+    return ` AND (${conversation} OR ${holderSql("l.source_id")} IS NULL OR ${holderSql("l.source_id")} = $${params.length})`;
+  })();
   const checked = opts.judged
     ? `(l.detector = 'manual' OR p.slug IS NULL OR NOT ${modelReadablePageSql("p")} OR (l.reply_check = 'needed' AND l.reply_check_key = ${replyCheckKeySql("l.")}))`
     : "true";
@@ -329,7 +348,7 @@ export async function digestLoops(
               ${checked} AS checked,
               (l.loop_type = ANY($2::text[]) AND ${remind.length > 0 ? `(${remind.join(" OR ")})` : "false"}) AS remind
          FROM open_loops l LEFT JOIN pages p ON p.slug = l.page_slug
-        WHERE l.status = 'open' AND l.loop_type = ANY($1::text[]) AND (l.page_slug IS NULL OR p.deleted_at IS NULL)${opts.excludeDiary ? ` AND ${notDiaryPageSql("p")}` : ""}${andSourceScope("l.source_id", scope, params)}${andFolderSlug("l.source_id", "l.page_slug")}${andFolderPage("l.page_slug")}${andFolderRow("fact", "l.fact_id")}
+        WHERE l.status = 'open' AND l.loop_type = ANY($1::text[]) AND (l.page_slug IS NULL OR p.deleted_at IS NULL)${opts.excludeDiary ? ` AND ${notDiaryPageSql("p")}` : ""}${andSourceScope("l.source_id", scope, params)}${own}${andFolderSlug("l.source_id", "l.page_slug")}${andFolderPage("l.page_slug")}${andFolderRow("fact", "l.fact_id")}
          ) y
      ) x
      WHERE (x.rn > $3 AND x.rn <= $4) OR (x.remind AND $3 = 0)

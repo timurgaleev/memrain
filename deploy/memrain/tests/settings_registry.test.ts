@@ -52,7 +52,9 @@ describe("settings registry", () => {
   it("applies only keys whose readers look at the environment on every use live, and hides a feed's token", () => {
     const live = defs.filter((d) => d.apply === "live").map((d) => d.key).sort();
     expect(live).toEqual([
-      "MEMRAIN_DIGEST", "MEMRAIN_DIGEST_TIME", "MEMRAIN_DIGEST_TIMEZONE", "MEMRAIN_PUBLISHED_FEEDS", "MEMRAIN_RERANK", "MEMRAIN_RERANK_PROVIDER",
+      "MEMRAIN_DIGEST", "MEMRAIN_DIGEST_TIME", "MEMRAIN_DIGEST_TIMEZONE",
+      "MEMRAIN_LOOPS_EXTRACT", "MEMRAIN_LOOPS_EXTRACT_CHATS", "MEMRAIN_LOOPS_EXTRACT_MAIL", "MEMRAIN_LOOPS_EXTRACT_MEETINGS", "MEMRAIN_LOOPS_EXTRACT_VOICE",
+      "MEMRAIN_OWNER_NAMES", "MEMRAIN_PUBLISHED_FEEDS", "MEMRAIN_RERANK", "MEMRAIN_RERANK_PROVIDER",
     ]);
     expect(settingDef("MEMRAIN_RERANK_PROVIDER")?.risk).toBe("step_up");
     const mask = settingDef("MEMRAIN_PUBLISHED_FEEDS")!.mask!;

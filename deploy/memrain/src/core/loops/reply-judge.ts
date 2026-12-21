@@ -87,15 +87,15 @@ ANSWER NEEDED (needs_reply=true): a person invites the owner to a meeting that i
 
 const PROMISE_RULES = `You decide whether a promise the owner made is still open: something the owner said they would do or send.
 
-NOT NEEDED (needs_reply=false): the context shows it was done or sent, the other side withdrew or no longer needs it, it was a polite phrase rather than a promise, or the owner closed earlier loops with this person as not needed.
+NOT NEEDED (needs_reply=false): the context shows it was done or sent, the other side withdrew or no longer needs it, it was a polite phrase rather than a promise, the owner closed earlier loops with this person as not needed, or the text shows someone else said it or will do it: in a conversation, "I'll send you" spoken by another person is their promise to the owner, not the owner's; a task of other people or another team; a musing or plan without a concrete action ("maybe we should", "let's think about it").
 
-NEEDED (needs_reply=true): the owner promised something concrete to this person and nothing in the context shows it was delivered.`;
+NEEDED (needs_reply=true): the owner promised a concrete action of their own (send, prepare, call, fix) to this person and nothing in the context shows it was delivered.`;
 
 const DECISION_RULES = `You decide whether a decision is still waiting on the owner.
 
-NOT NEEDED (needs_reply=false): the context shows it was decided, someone else decides it, the question was withdrawn or overtaken, or it was only mentioned in passing.
+NOT NEEDED (needs_reply=false): the context shows it was decided, someone else decides it, the question was withdrawn or overtaken, or it was only mentioned in passing; a musing or hypothetical without a concrete question ("maybe move abroad at the end of the year", "let's think about it in May"); a decision that belongs to other people or another team, such as a client team's own technical choices discussed in a meeting the owner attends.
 
-NEEDED (needs_reply=true): someone waits for the owner's own decision and nothing in the context shows it was made.`;
+NEEDED (needs_reply=true): a concrete open question that the owner must decide or approve personally, or a joint decision the owner is party to, and nothing in the context shows it was made.`;
 
 /** The system prompt for a loop type: its own rules, then the shared context, data and output rules. */
 export function replyJudgeSystemPrompt(loopType: string): string {
@@ -127,6 +127,22 @@ export function parseReplyVerdict(raw: string): ReplyVerdict | null {
   const reason = typeof v.reason === "string" ? clean(v.reason).slice(0, REASON_MAX) : "";
   const evidence = typeof v.evidence === "string" ? clean(v.evidence).slice(0, EVIDENCE_MAX) : "";
   return { needs_reply: v.needs_reply, reason, evidence };
+}
+
+/**
+ * The page text the judge reads for a loop: the page itself, or, when the
+ * loop's sentence sits above the tail the judge would see (a promise early in
+ * a long transcript), the text around that sentence.
+ */
+export function judgedBody(body: string, quote: string | null): string {
+  const text = body.trim();
+  const probe = (quote ?? "").trim().toLowerCase().slice(0, 60);
+  if (probe.length < 8 || text.length <= REPLY_JUDGE_TEXT_CHARS) return body;
+  const at = text.toLowerCase().indexOf(probe);
+  if (at < 0 || at >= text.length - REPLY_JUDGE_TEXT_CHARS + 200) return body;
+  const room = REPLY_JUDGE_TEXT_CHARS - 100;
+  const start = Math.max(0, at - Math.floor(room / 2));
+  return `${start > 0 ? "[…] " : ""}${text.slice(start, start + room)} […]`;
 }
 
 /** The end of a thread page, where the newest message is; earlier text is cut at a line start. */
@@ -196,6 +212,8 @@ export interface ReplyJudgeResult {
 
 interface CandidateRow {
   id: number;
+  /** The sentence the loop rests on, when it was read out of the page. */
+  quote: string | null;
   source_id: string;
   loop_type: string;
   status: string;
@@ -234,7 +252,7 @@ const iso = (v: unknown): string => {
 export async function judgeReplyLoops(engine: Engine, sourceId: string, opts: JudgeOptions = {}): Promise<ReplyJudgeResult> {
   const limit = Math.max(1, Math.trunc(opts.limit ?? REPLY_JUDGE_RUN_CAP));
   const columns = `l.id, l.source_id, l.loop_type, l.status, l.thread_ref, l.page_slug, l.summary, l.counterparty_label, l.counterparty_key,
-                   l.last_activity_at, p.title, p.markdown_body, ${replyCheckKeySql("l.")} AS check_key`;
+                   l.last_activity_at, p.title, p.markdown_body, l.evidence->0->>'quote' AS quote, ${replyCheckKeySql("l.")} AS check_key`;
   const rows = (await engine.query<CandidateRow>(
     `SELECT ${columns}
        FROM open_loops l JOIN pages p ON p.slug = l.page_slug AND p.source_id = l.source_id AND p.deleted_at IS NULL
@@ -287,7 +305,7 @@ export async function judgeReplyLoops(engine: Engine, sourceId: string, opts: Ju
       const resp = await llm({
         system: replyJudgeSystemPrompt(row.loop_type),
         user: buildReplyJudgePrompt({
-          subject: row.title ?? "", sender: row.counterparty_label, body: row.markdown_body ?? "",
+          subject: row.title ?? "", sender: row.counterparty_label, body: judgedBody(row.markdown_body ?? "", row.quote),
           loopType: row.loop_type, summary: row.summary, context,
         }),
         maxTokens: 200,

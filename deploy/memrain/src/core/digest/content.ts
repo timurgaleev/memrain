@@ -24,6 +24,7 @@ import type { Engine } from "../engine/interface.ts";
 import type { ChatOwnerAccess } from "../chat/chat-access.ts";
 import { runWithIsolation } from "../member-isolation.ts";
 import { closedPageSlugs } from "../owner-only.ts";
+import { ownerMemberId } from "../brain-owner.ts";
 import { andFolderPage, andFolderSlug } from "../folder-access.ts";
 import { andSourceScope, type SourceScope } from "../source-scope.ts";
 import { addDays, localDateTime, localDayStart } from "../daemons/cron.ts";
@@ -154,10 +155,12 @@ export function dayWindow(date: string, tz: string): [string, string] {
  * never gets a diary page's loop or event (as a member's chat never reads one).
  */
 export async function readDigest(
-  engine: Engine, access: ChatOwnerAccess, date: string, tz: string, opts: { judged?: boolean } = {},
+  engine: Engine, access: ChatOwnerAccess, date: string, tz: string, opts: { judged?: boolean; reader?: string | null } = {},
 ): Promise<DigestData> {
   if (!access.live) return { events: [], eventsTotal: 0, promises: [], promisesTotal: 0, waiting: [], waitingTotal: 0, unchecked: 0 };
   const judged = opts.judged ?? await replyJudgeActive(engine);
+  // A promise read out of a conversation is its source's person's own: the reader's digest lists only theirs.
+  const reader = opts.reader === undefined ? undefined : { member: opts.reader, ownerMember: opts.reader === null ? await ownerMemberId(engine) : null };
   return runWithIsolation(access.isolation, access.folder, async () => {
     const scope = access.readSources;
     const [from, to] = dayWindow(date, tz);
@@ -176,7 +179,7 @@ export async function readDigest(
     const remindWindows = REMIND_AFTER_DAYS.map(d => dayWindow(addDays(date, -d), tz));
     for (let page = 0; page < MAX_PAGES; page++) {
       const offset = page * PAGE_ROWS;
-      const rows = await digestLoops(engine, scope, { cap: PAGE_ROWS, offset, remindWindows, excludeDiary: access.remote, judged });
+      const rows = await digestLoops(engine, scope, { cap: PAGE_ROWS, offset, remindWindows, excludeDiary: access.remote, judged, ...(reader ? { reader } : {}) });
       const closed = await closedPageSlugs(engine, rows.map(l => l.page_slug).filter((s): s is string => s !== null), access.remote);
       for (const l of rows) if (l.page_slug === null || !closed.has(l.page_slug)) loops.set(l.id, l);
       if (!rows.some(l => l.rank === offset + PAGE_ROWS)) break;

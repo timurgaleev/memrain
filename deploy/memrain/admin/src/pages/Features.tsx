@@ -21,6 +21,7 @@ import {
   missingNeeds,
   ownAccounts,
   switchBlock,
+  textValue,
   timeValue,
   usd,
   validTime,
@@ -34,7 +35,7 @@ import {
 
 let toastSeq = 0;
 
-type Save = (s: SettingView, value: string, what: string) => Promise<void>;
+type Save = (s: SettingView, value: string | null, what: string) => Promise<void>;
 
 interface CardState {
   ctx: NeedsContext;
@@ -189,6 +190,7 @@ function FeatureCard({ f, st }: { f: Feature; st: CardState }) {
             <li key={row.s.key} className="feature-item">
               <span className="feature-item-name">
                 {row.item.name ?? plainLabel(row.s.label)}
+                {row.item.help && <InfoTip label={row.item.name ?? plainLabel(row.s.label)}>{row.item.help}</InfoTip>}
                 {row.s.paid && row.item.cost && <span className="feature-item-cost">{row.item.cost(caps)}</span>}
               </span>
               <Control row={row} name={row.item.name ?? f.name} st={st} />
@@ -318,6 +320,18 @@ function Control({ row, name, st }: { row: Row; name: string; st: CardState }) {
     );
   }
 
+  if (item.kind === "text") {
+    const now = textValue(s);
+    return (
+      <div className="feature-control">
+        {pending}
+        {s.locked ? <><span className="setting-state state-value">{now || "None"}</span><Locked s={s} /></>
+          : <TextControl key={now} now={now} name={name} placeholder={item.placeholder} busy={busy} disabled={st.busy !== null}
+              onSave={(v) => void st.save(s, v === "" ? null : v, v === "" ? `${name} cleared` : `${name} saved`)} />}
+      </div>
+    );
+  }
+
   const on = isOn(s);
   const to = on ? "0" : "1";
   const block = switchBlock(s, to, st.limit);
@@ -332,6 +346,22 @@ function Control({ row, name, st }: { row: Row; name: string; st: CardState }) {
         {busy ? "Saving…" : on ? "On" : "Off"}
       </button>
     </div>
+  );
+}
+
+// Free text, saved when the field is left or Enter is pressed, only when it changed.
+function TextControl({ now, name, placeholder, busy, disabled, onSave }: {
+  now: string; name: string; placeholder?: string | undefined; busy: boolean; disabled: boolean; onSave: (v: string) => void;
+}) {
+  const [draft, setDraft] = useState(now);
+  const commit = () => { const v = draft.trim(); if (!disabled && v !== now.trim()) onSave(v); };
+  return (
+    <>
+      <input type="text" aria-label={name} value={draft} disabled={disabled} placeholder={placeholder} maxLength={1700}
+        onChange={(e) => setDraft(e.target.value)} onBlur={commit}
+        onKeyDown={(e) => { if (e.key === "Enter") commit(); }} />
+      {busy && <span className="muted small">Saving…</span>}
+    </>
   );
 }
 

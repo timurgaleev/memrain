@@ -117,4 +117,15 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     await importer("chat/alice/day3", OWNER, { source_id: "alice-home", written_by: "connector-microsoft" });
     expect(await read("chat/alice/day3", "alice-home")).toBe("member_mismatch");
   });
+
+  it("reads the writer of the page's version in its own source, never the same slug's in another", async () => {
+    // A local write without provenance stamps a marker in alice-home; the same slug has a newer-numbered version in
+    // default (a page that lived there once) that the importer wrote. That version is not this page's.
+    await importer("transcripts/dup", { ...OWNER, member: "alice" }, { source_id: "alice-home", written_by: "cli" });
+    await db.storage.engine().query(
+      `INSERT INTO page_versions (slug, version_n, hash_new, body_snapshot, compiled_truth_snapshot, written_by, source_id)
+       VALUES ('transcripts/dup', 99, 'h', 'Ora: hi', '{}'::jsonb, 'transcripts-ingest', 'default')`,
+    );
+    expect(await read("transcripts/dup", "alice-home")).toBe("untrusted_writer");
+  });
 });

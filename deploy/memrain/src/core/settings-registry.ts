@@ -147,6 +147,8 @@ export function guardFallback(key: string): string | null {
  */
 const LIVE_KEYS = new Set([
   PUBLISHED_FEEDS_ENV, "MEMRAIN_RERANK", "MEMRAIN_RERANK_PROVIDER", "MEMRAIN_DIGEST", "MEMRAIN_DIGEST_TIME", "MEMRAIN_DIGEST_TIMEZONE",
+  "MEMRAIN_LOOPS_EXTRACT", "MEMRAIN_LOOPS_EXTRACT_MAIL", "MEMRAIN_LOOPS_EXTRACT_MEETINGS", "MEMRAIN_LOOPS_EXTRACT_VOICE", "MEMRAIN_LOOPS_EXTRACT_CHATS",
+  "MEMRAIN_OWNER_NAMES",
 ]);
 
 const MASKS: Readonly<Record<string, (v: string) => string>> = { [PUBLISHED_FEEDS_ENV]: maskPublishedFeeds };
@@ -175,6 +177,12 @@ const LABELS: Readonly<Record<string, string>> = {
   MEMRAIN_DAILY_BUDGET_USD: "Daily budget (USD)",
   MEMRAIN_DIGEST_TIME: "Morning digest time",
   MEMRAIN_DIGEST_TIMEZONE: "Morning digest time zone",
+  MEMRAIN_LOOPS_EXTRACT: "Promises and to-dos from conversations",
+  MEMRAIN_LOOPS_EXTRACT_MAIL: "Promises and to-dos: mail",
+  MEMRAIN_LOOPS_EXTRACT_MEETINGS: "Promises and to-dos: meetings",
+  MEMRAIN_LOOPS_EXTRACT_VOICE: "Promises and to-dos: voice and Telegram notes",
+  MEMRAIN_LOOPS_EXTRACT_CHATS: "Promises and to-dos: chats",
+  MEMRAIN_OWNER_NAMES: "Names people call you",
 };
 
 const WORDS: Readonly<Record<string, string>> = {

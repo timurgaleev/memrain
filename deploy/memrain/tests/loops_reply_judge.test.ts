@@ -174,7 +174,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(await judgeReplyLoops(e, SRC, { llmFn: model.fn })).toEqual({ candidates: 2, judged: 2, closed: 1, kept: 1, errors: 0 });
       expect(await loopState(e, "Order shipped")).toMatchObject({ status: "dropped", closed_by: "not_reply_needed", reply_check: "not_needed", reply_check_reason: "automated notice" });
       expect(await loopState(e, "Budget")).toMatchObject({ status: "open", closed_by: null, reply_check: "needed", reply_check_reason: "a person asks" });
-      expect(String((await loopState(e, "Budget"))!["reply_check_key"])).toMatch(/^v2:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/);
+      expect(String((await loopState(e, "Budget"))!["reply_check_key"])).toMatch(/^v3:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/);
 
       // The next run pays for nothing: both loops have a verdict for their current state.
       expect(await judgeReplyLoops(e, SRC, { llmFn: model.fn })).toEqual({ candidates: 0, judged: 0, closed: 0, kept: 0, errors: 0 });

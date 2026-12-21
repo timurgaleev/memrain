@@ -2199,6 +2199,10 @@ details.how > * + * { margin-top: 6px; }
 .feature-items { list-style: none; margin: var(--space-1) 0 0; padding: var(--space-2) 0 0; border-top: 1px solid var(--border); display: grid; gap: var(--space-2); }
 .feature-item { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); font-size: var(--fs-sm); }
 .feature-item-name { min-width: 0; }
+/* A free-text row (Names people call you): the field takes the row's full width under its name. */
+.feature-item:has(input[type="text"]) { flex-wrap: wrap; }
+.feature-item:has(input[type="text"]) .feature-control { flex: 1 1 100%; justify-content: flex-start; }
+.feature-control input[type="text"] { flex: 1; min-width: 0; }
 .feature-item-cost { display: block; font-size: var(--fs-xs); color: var(--text-muted); font-variant-numeric: tabular-nums; }
 .feature-meta { padding-top: var(--space-1); display: grid; gap: var(--space-1); font-size: var(--fs-xs); color: var(--text-muted); }
 .feature-cost { font-variant-numeric: tabular-nums; }

@@ -59,7 +59,7 @@ const ANSWER = JSON.stringify({
     { direction: "owed_to_me", text: "Ana sends the signed contract", counterparty_name: "Ana Lee", counterparty_email: "ana@example.net", due_iso: null, quote: "We will send the signed contract next week." },
     { direction: "owed_to_me", text: "Invented promise", counterparty_name: "", counterparty_email: "", due_iso: null, quote: "This sentence is not in the thread at all." },
   ],
-  decisions_pending: [{ text: "Pick the pilot vendor", quote: "Which vendor should we pick for the pilot?" }],
+  decisions_pending: [{ text: "Pick the pilot vendor", quote: "Which vendor do you want us to pick for the pilot?" }],
 });
 
 function stub(answer: (user: string) => string | Error): { fn: LlmFn; calls: string[] } {
@@ -107,7 +107,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     try {
       await registerSource(e, { id: SRC, kind: "mailbox", pathPrefix: "/mail" });
       const thread = [
-        msg("ana@example.net", ME, 5, "We will send the signed contract next week. Which vendor should we pick for the pilot?"),
+        msg("ana@example.net", ME, 5, "We will send the signed contract next week. Which vendor do you want us to pick for the pilot?"),
         msg(ME, "ana@example.net", 4, "Thanks. I will send you the pilot deck by Thursday."),
       ];
       const t = await storeThread(storage, "t1", thread);
@@ -224,7 +224,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const e = storage.engine();
     try {
       await registerSource(e, { id: SRC, kind: "mailbox", pathPrefix: "/mail" });
-      await storeThread(storage, "t8", [msg("hal@example.net", ME, 2, "Which vendor should we pick for the pilot?")]);
+      await storeThread(storage, "t8", [msg("hal@example.net", ME, 2, "Which vendor do you want us to pick for the pilot?")]);
       const second = await storeThread(storage, "t9", [msg("ivy@example.net", ME, 3, "Which venue should we book for the offsite?")]);
       const s = stub(() => '{"commitments":[],"decisions_pending":[]}');
       const muting: LlmFn = async (input) => {
@@ -245,14 +245,14 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const e = storage.engine();
     try {
       await registerSource(e, { id: SRC, kind: "mailbox", pathPrefix: "/mail" });
-      const base = [msg("fay@example.net", ME, 8, "Which vendor should we pick for the pilot?")];
+      const base = [msg("fay@example.net", ME, 8, "Which vendor do you want us to pick for the pilot?")];
       await storeThread(storage, "t6", base);
       const bad = stub(() => "{oops");
       expect(await extractLoops(e, SRC, { llmFn: bad.fn })).toMatchObject({ errors: 1 });
       expect(await extractLoops(e, SRC, { llmFn: bad.fn })).toMatchObject({ candidates: 0 });
       expect(bad.calls).toHaveLength(1);
 
-      const decision = JSON.stringify({ commitments: [], decisions_pending: [{ text: "Pick the vendor", quote: "Which vendor should we pick for the pilot?" }] });
+      const decision = JSON.stringify({ commitments: [], decisions_pending: [{ text: "Pick the vendor", quote: "Which vendor do you want us to pick for the pilot?" }] });
       await storeThread(storage, "t6", [...base, msg(ME, "fay@example.net", 6, "Let me think.")]);
       expect(await extractLoops(e, SRC, { llmFn: stub(() => decision).fn })).toMatchObject({ opened: 1 });
       await storeThread(storage, "t6", [...base, msg(ME, "fay@example.net", 6, "Let me think."), msg("fay@example.net", ME, 4, "Any news?")]);

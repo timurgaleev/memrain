@@ -28,8 +28,12 @@ export interface FeatureItem {
   key: string;
   /** Only on a card with several switches. */
   name?: string;
-  /** "amount": the daily limit; "choice": one of `choices`; "time": a time of day (HH:MM); "timezone": an IANA zone. */
-  kind?: "amount" | "choice" | "time" | "timezone";
+  /** "amount": the daily limit; "choice": one of `choices`; "time": a time of day (HH:MM); "timezone": an IANA zone; "text": free text. */
+  kind?: "amount" | "choice" | "time" | "timezone" | "text";
+  /** A short help behind the item's own (i) icon. */
+  help?: string;
+  /** The empty field's placeholder, for a "text" item. */
+  placeholder?: string;
   choices?: readonly { value: string; label: string }[];
   /** The cost line when the docs mark the key as paid; a free key reads "Free". */
   cost?: (caps: Caps) => string;
@@ -170,6 +174,35 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
         items: [{ key: "MEMRAIN_LOOPS_REPLY_JUDGE", gated: true, cost: (c) => `Haiku, up to ${c("MEMRAIN_DAEMON_LOOPS_REPLY_JUDGE_MAX_USD_PER_DAY", "1")} a day` }],
       },
       {
+        id: "conversation-loops", name: "Promises and to-dos from conversations",
+        purpose: "Finds what you promised, what others promised you and decisions left to you, in mail, meetings, voice notes and chats.",
+        help: "A cheap model reads each new or changed conversation from the last 30 days once: mail threads, meeting transcripts, "
+          + "your voice notes and the notes you send to your Telegram bot, and chat days. It keeps an item only with the exact sentence it rests on, "
+          + "and only when it was said by the right person: a promise of yours must be something you said or were given by name, "
+          + "a promise to you something someone else said. Due dates such as 'by Friday' count from the day of the conversation. "
+          + "When a later version of the conversation no longer has an item, it is closed. Pages kept away from AI and muted people or threads are never read. "
+          + "They show in your morning digest, beside replies owed; "
+          + "what Memrain decides needs nothing from you is listed under Activity → Notifications, in What Memrain set aside. "
+          + "Choose below which kinds of conversations it reads.",
+        needs: [daemons, { kind: "task", daemon: "loops_extract", label: "Promises and to-dos from conversations" }],
+        link: { href: "#notifications", label: "See what was set aside" },
+        items: [
+          { key: "MEMRAIN_LOOPS_EXTRACT", name: "Find them", gated: true, cost: (c) => `Haiku, up to ${c("MEMRAIN_DAEMON_LOOPS_EXTRACT_MAX_USD_PER_DAY", "0.50")} a day` },
+          { key: "MEMRAIN_LOOPS_EXTRACT_MAIL", name: "Mail" },
+          { key: "MEMRAIN_LOOPS_EXTRACT_MEETINGS", name: "Meetings" },
+          { key: "MEMRAIN_LOOPS_EXTRACT_VOICE", name: "Voice notes and Telegram notes" },
+          { key: "MEMRAIN_LOOPS_EXTRACT_CHATS", name: "Chats" },
+          {
+            key: "MEMRAIN_OWNER_NAMES", name: "Names people call you", kind: "text", placeholder: "Nickname, short name, your name in another script",
+            help: "The names people use for you in your conversations, separated by commas: a nickname, a short form, "
+              + "your name spelled in another script, an account handle older recordings show as your speaker label. "
+              + "Your display name and your own person page are already known. "
+              + "A voice note that labels its speakers \"Speaker 1\", \"Speaker 2\" counts a speaker as you only when someone "
+              + "calls you by one of your names next to that speaker's turns, so a promise of yours is not missed when people use a name Memrain does not know yet.",
+          },
+        ],
+      },
+      {
         id: "account-facts", name: "Facts from an account's mail and chats", purpose: "Pulls names, dates and decisions out of one account's messages.",
         help: "Switched on per account, each with its own daily cap, on the account's card under Connections. The facts are held for your review first.",
         needs: [{ kind: "limit" }, connectors, needSetting("MEMRAIN_FACTS_EXTRACTION", "facts from conversations"),
@@ -253,6 +286,11 @@ const DIGEST_TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 export function timeValue(s: SettingView): string {
   const v = (nextValue(s) ?? "").trim();
   return DIGEST_TIME_RE.test(v) ? v : "07:00";
+}
+
+/** A free-text row's value: what is stored, never the docs' description of an empty default. */
+export function textValue(s: SettingView): string {
+  return (s.locked ? s.value : s.dbValue ?? (s.pendingRestart ? null : s.value)) ?? "";
 }
 
 /** Whether a time-of-day draft can be saved. */

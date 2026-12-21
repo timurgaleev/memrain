@@ -61,7 +61,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       if (verdict.check !== null) {
         await e.query(
           `UPDATE open_loops SET reply_check = $2, reply_check_reason = $3,
-                  reply_check_key = CASE WHEN $4 = 'current' THEN 'v2:' ELSE 'v1:' END || to_char(last_activity_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+                  reply_check_key = CASE WHEN $4 = 'current' THEN 'v3:' ELSE 'v1:' END || to_char(last_activity_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
             WHERE id = $1`,
           [id, verdict.check, verdict.reason ?? null, verdict.key],
         );
