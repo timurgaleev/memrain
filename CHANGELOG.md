@@ -48,6 +48,8 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.43.0] — 2026-12-21
+
 ### Added
 
 - "Keep promises for (days)" on Admin → Features → Promises and to-dos from conversations (`MEMRAIN_LOOPS_FRESH_DAYS`, default 7, applies without a restart). A promise or decision read out of mail or a conversation stays on your list only while its page was active within that many days, or while its due date is ahead or at most two days past. Older ones close as stale with the reason "older than 7 days with no follow-up" and are listed under What Memrain set aside, where Bring back keeps one on your list until a newer version of its page. A newer version that mentions the item again brings it back as of that day. The `loops_sweep` daemon now also visits sources that only the extractor fills. `memrain waiting freshness --dry-run` shows what would close, per type and kind with examples, and writes nothing.
