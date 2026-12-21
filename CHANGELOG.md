@@ -48,6 +48,8 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.42.0] — 2026-12-21
+
 ### Added
 
 - **Promises and to-dos from conversations**: the loops extractor reads meeting transcripts (Fireflies, Teams), voice notes, notes sent to the Telegram bot and chat days, not only mail, and opens the action items you took on, promises others made to you and decisions left to you, with due dates counted from the conversation's day. Each kind has its own switch (`MEMRAIN_LOOPS_EXTRACT_MAIL` on, `_MEETINGS`, `_VOICE`, `_CHATS` off until turned on) on the new **Features → Promises and to-dos from conversations** card, live without a restart. A promise must quote the page word for word and agree with who said it (your turns by your name, your person page, the meeting's participant addresses or a chat's own mark; in a "Speaker 1/2" recording the label is read from the recording in code, kept only when someone calls that speaker by one of your names). **Names people call you** on the same card (`MEMRAIN_OWNER_NAMES`, comma separated, live) adds the names your person page does not know yet, say your name in another script or an account handle used as a speaker label. Your voice notes are read in the source your own VoiceNotes URL writes to even when it is not `default`, but there only the recordings that URL (or the same account's earlier n8n import) wrote: a page that merely claims the importer's name is not yours. A source anyone else's URL writes to, or a project source, is not read. Long transcripts are read as up to three 8,000-character windows; the reply judge reads the text around a promise in a long page. `memrain waiting extract --dry-run [--kind mail|meeting|voice|chat] [--source ID] [--limit N]` previews it and writes nothing.
