@@ -7,6 +7,7 @@ import { parsePricingOverrides, PRICING_OVERRIDES_ENV } from "./pricing-override
 import { parseJobQuota } from "./jobs/admission.ts";
 import { parsePublishedFeeds, PUBLISHED_FEEDS_ENV } from "./published-works-config.ts";
 import { parseDigestTime, validTimeZone } from "./digest/daemon.ts";
+import { LOOPS_FRESH_DAYS_KEY, MAX_FRESH_DAYS } from "./loops/freshness.ts";
 
 export type ConfigValueType = "flag" | "int" | "string";
 
@@ -230,6 +231,7 @@ export const CONFIG_KEY_TYPES: Readonly<Record<string, ConfigValueType>> = {
   MEMRAIN_LOOPS_EXTRACT_MAIL: "flag",
   MEMRAIN_LOOPS_EXTRACT_MEETINGS: "flag",
   MEMRAIN_LOOPS_EXTRACT_VOICE: "flag",
+  MEMRAIN_LOOPS_FRESH_DAYS: "int",
   MEMRAIN_LOOPS_REPLY_JUDGE: "flag",
   MEMRAIN_MAINTENANCE: "flag",
   MEMRAIN_MAXPOOL: "flag",
@@ -427,6 +429,9 @@ export function validateConfigValue(key: string, value: string, force = false): 
     const n = Number(value.trim());
     if (!/^[+-]?\d+$/.test(value.trim()) || !Number.isSafeInteger(n)) {
       return { ok: false, error: `${canon} requires a safe integer` };
+    }
+    if (canon === LOOPS_FRESH_DAYS_KEY && (n < 1 || n > MAX_FRESH_DAYS)) {
+      return { ok: false, error: `${canon} takes a number of days from 1 to ${MAX_FRESH_DAYS}` };
     }
     return { ok: true, value: String(n) };
   }

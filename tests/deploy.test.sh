@@ -65,6 +65,8 @@ case "$1" in
     case "$*" in
       *"cli.ts status"*)
         if [ -e "$S/status_hangs" ] && [ ! -e "$S/up_done" ]; then exec /bin/sleep 30; fi
+        # An image older than `status --fast` refuses the flag.
+        if [ -e "$S/no_fast" ] && [ ! -e "$S/up_done" ] && printf '%s' "$*" | grep -q -- '--fast'; then echo "unknown flag --fast" >&2; exit 1; fi
         # serve holds the PGLite data-dir lock; a second process cannot open it.
         if grep -q '"db":"pglite"' "$S/health.json"; then echo "PgliteLockedError: open in another process" >&2; exit 1; fi
         if [ ! -e "$S/up_done" ] && [ -e "$S/pre_build_status.json" ] && ! ls "$S"/stopped_* >/dev/null 2>&1; then cat "$S/pre_build_status.json"
@@ -232,6 +234,14 @@ if [ "$ec" -eq 1 ] && stopped && no_ingress && grep -q 'fewer than the 100' "$WS
   pass "pages < pages of the running container: stop, no ingress"
 else
   die "pages < pre (exit $ec)"; cat "$WS/out.log"
+fi
+
+# A running image older than `status --fast` is pre-read with plain `status`.
+ws_new; touch "$S/pre_running" "$S/no_fast"; status_json 100 true 0 pre_status.json; status_json 100 true 0
+if run_deploy && ! stopped && ! no_ingress && calls | grep -q 'cli.ts status$'; then
+  pass "old running image without status --fast: pre-read falls back to status"
+else
+  die "status --fast fallback"; cat "$WS/out.log"; calls
 fi
 
 # 5. No running container: DEPLOY_MIN_PAGES is the floor.

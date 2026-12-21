@@ -92,7 +92,7 @@ a Docker install). `memrain <command> --help` prints a command's own help where 
 | `speaker` | `backfill` | `--apply`, `--expect`, `--json`, `--preview` |
 | `spend` |  | `--days` |
 | `standing` | `list`, `add`, `remove`, `pin`, `unpin` |  |
-| `status` |  | `--per-source`, `--quiescent` |
+| `status` |  | `--fast`, `--per-source`, `--quiescent` |
 | `think` | free text | `--anchor`, `--budget`, `--json`, `--k`, `--model`, `--question`, `--rounds`, `--save`, `--since`, `--take`, `--until`, `--with-calibration` |
 | `transcripts` | `ingest`, `status`, `push` | `--apply`, `--dry-run`, `--facts`, `--format`, `--hook-stdin`, `--json`, `--max-cost-usd`, `--no-embed`, `--plan-hash`, `--since`, `--source`, `--token-file`, `--url` |
 | `trust` | `proposals`, `accept`, `reject` | `--all`, `--json` |
@@ -424,6 +424,8 @@ Commands:
   waiting sweep [--source ID] | done|drop <id> [--dry-run] | mute|unmute sender|thread <id> [--dry-run]
   waiting judge --dry-run [--source ID] [--limit N] [--include-closed N]   preview the reply judge (paid model calls, writes nothing)
   waiting extract --dry-run [--kind mail|meeting|voice|chat] [--source ID] [--limit N]   preview promises read from mail and conversations (paid model calls, writes nothing)
+  waiting freshness [--dry-run] [--source ID]   close promises read from pages that are no longer current (free)
+  waiting cleanup-transactional [--dry-run] [--source ID]   close promises to you and decisions read from automated mail (free)
   quarantine list [--include-flagged] [--json]
   quarantine clear <slug|path> [--force]
   quarantine scan [--limit N] [--apply]

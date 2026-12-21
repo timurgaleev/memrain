@@ -450,6 +450,8 @@ function printUsage(): void {
   console.log("  waiting sweep [--source ID] | done|drop <id> [--dry-run] | mute|unmute sender|thread <id> [--dry-run]");
   console.log("  waiting judge --dry-run [--source ID] [--limit N] [--include-closed N]   preview the reply judge (paid model calls, writes nothing)");
   console.log("  waiting extract --dry-run [--kind mail|meeting|voice|chat] [--source ID] [--limit N]   preview promises read from mail and conversations (paid model calls, writes nothing)");
+  console.log("  waiting freshness [--dry-run] [--source ID]   close promises read from pages that are no longer current (free)");
+  console.log("  waiting cleanup-transactional [--dry-run] [--source ID]   close promises to you and decisions read from automated mail (free)");
   console.log("  quarantine list [--include-flagged] [--json]");
   console.log("  quarantine clear <slug|path> [--force]");
   console.log("  quarantine scan [--limit N] [--apply]");
@@ -694,6 +696,7 @@ async function dispatch(parsed: ParsedArgs, argv: readonly string[]): Promise<nu
       return await runStatus({
         ...(flags.has("--per-source") ? { perSource: true } : {}),
         ...(flags.has("--quiescent") ? { quiescent: true } : {}),
+        ...(flags.has("--fast") ? { fast: true } : {}),
       });
     }
     case "integrity": {

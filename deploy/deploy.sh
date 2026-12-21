@@ -82,7 +82,9 @@ env_value() {
 # first line that opens with `{`; a stray log line before it cannot break jq.
 app_status() {
   local out
-  out="$(timeout "$STATUS_TIMEOUT" docker exec "$CONTAINER" bun run src/cli.ts status)" || return 1
+  # --fast skips the whole-brain health scan; a running image older than the flag refuses it, so fall back once.
+  out="$(timeout "$STATUS_TIMEOUT" docker exec "$CONTAINER" bun run src/cli.ts status --fast)" \
+    || out="$(timeout "$STATUS_TIMEOUT" docker exec "$CONTAINER" bun run src/cli.ts status)" || return 1
   printf '%s\n' "$out" | sed -n '/^{/,$p'
 }
 

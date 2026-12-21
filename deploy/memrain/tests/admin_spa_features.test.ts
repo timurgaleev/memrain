@@ -17,6 +17,8 @@ import {
   missingNeeds,
   switchBlock,
   textValue,
+  daysValue,
+  validDays,
   usd,
   type NeedsContext,
 } from "../admin/src/lib/features.ts";
@@ -61,6 +63,16 @@ describe("features registry", () => {
     const names = (over: Partial<SettingView>) => textValue(s({ key: "MEMRAIN_OWNER_NAMES", type: "string", default: "empty", ...over }));
     expect([names({ value: null }), names({ value: "Mark" }), names({ dbValue: "Marky", value: "Mark" })]).toEqual(["", "Mark", "Marky"]);
     expect(items.find(({ i }) => i.key === "MEMRAIN_OWNER_NAMES")?.i).toMatchObject({ kind: "text", name: "Names people call you", help: expect.any(String) });
+  });
+
+  // Value: protects=the "Keep promises for (days)" row; fails_when=it shows the docs' wording instead of a number, or
+  // a draft that is no day count from 1 to 365 can be saved.
+  it("shows a day-count row's number and saves only a day count from 1 to 365", () => {
+    const days = (over: Partial<SettingView>) => daysValue(s({ key: "MEMRAIN_LOOPS_FRESH_DAYS", type: "int", default: "`7`", ...over }));
+    expect([days({ value: null }), days({ value: "14" }), days({ dbValue: "30", value: "14" }), days({ value: "abc" })]).toEqual(["7", "14", "30", "7"]);
+    expect(["1", "7", "365"].every(validDays)).toBe(true);
+    expect(["0", "366", "-1", "1.5", "", "7d"].some(validDays)).toBe(false);
+    expect(items.find(({ i }) => i.key === "MEMRAIN_LOOPS_FRESH_DAYS")?.i).toMatchObject({ kind: "days", name: "Keep promises for (days)", help: expect.any(String) });
   });
 
   it("links each row to the Settings page searched for its key", () => {

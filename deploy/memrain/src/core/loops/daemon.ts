@@ -1,7 +1,8 @@
 /**
  * `loops_sweep` as a scheduled daemon: every 30 minutes, for each source that
  * has connector reply states, re-judge the recent threads and open or close
- * loops. It makes no model call and no network call, so it spends nothing.
+ * loops; and in every source with promises read out of pages, close the ones
+ * no longer current (freshness.ts). It makes no model call and no network call, so it spends nothing.
  *
  * Off by default (`defaultEnabled: false`, and the scheduler itself needs
  * MEMRAIN_DAEMONS=1). Thread states are recorded by the connector sync either
@@ -14,10 +15,13 @@ import { loopsExtractSources } from "./extract.ts";
 
 export const LOOPS_SWEEP_JOB_KIND = "loops_sweep";
 
-/** The sources with at least one recorded thread state. */
+/** The sources with at least one recorded thread state, or an open loop read out of a page (freshness.ts closes those). */
 export async function loopsSweepTargets(engine: Engine): Promise<DaemonTarget[]> {
   // scope: operator-only the scheduler queues one run per source; each run reads only its own source's threads
-  const r = await engine.query<{ source_id: string }>(`SELECT DISTINCT source_id FROM loop_threads ORDER BY source_id`);
+  const r = await engine.query<{ source_id: string }>(
+    `SELECT source_id FROM loop_threads
+     UNION SELECT source_id FROM open_loops WHERE status = 'open' AND detector = 'llm_extract'
+     ORDER BY source_id`);
   return r.rows.map(row => ({ sourceId: row.source_id }));
 }
 
@@ -42,8 +46,10 @@ export const LOOPS_REPLY_JUDGE_JOB_KIND = "loops_reply_judge";
  * RSVP, promise and decision loops too.
  * v3: promises and decisions need a concrete action or question of the owner's own;
  * musings, other people's tasks and another team's decisions are not needed.
+ * v4: a promise from a meeting, voice note or chat older than three days needs a
+ * concrete sign it is still open; "no delivery shown" is not enough.
  */
-export const REPLY_JUDGE_VERSION = "v3";
+export const REPLY_JUDGE_VERSION = "v4";
 
 /** Loop types the judge decides on: the ones the morning digest lists. */
 export const JUDGED_LOOP_TYPES = ["unanswered_inbound", "rsvp_owed", "commitment_owed_by_me", "decision_pending"] as const;

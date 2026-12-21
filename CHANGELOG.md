@@ -48,6 +48,22 @@ keep their names.
 
 ## [Unreleased]
 
+### Added
+
+- "Keep promises for (days)" on Admin → Features → Promises and to-dos from conversations (`MEMRAIN_LOOPS_FRESH_DAYS`, default 7, applies without a restart). A promise or decision read out of mail or a conversation stays on your list only while its page was active within that many days, or while its due date is ahead or at most two days past. Older ones close as stale with the reason "older than 7 days with no follow-up" and are listed under What Memrain set aside, where Bring back keeps one on your list until a newer version of its page. A newer version that mentions the item again brings it back as of that day. The `loops_sweep` daemon now also visits sources that only the extractor fills. `memrain waiting freshness --dry-run` shows what would close, per type and kind with examples, and writes nothing.
+- `memrain waiting cleanup-transactional [--dry-run]` closes the promises to you and the decisions read out of automated mail before such mail was skipped. They are listed under What Memrain set aside and can be brought back.
+- `memrain status --fast` skips the whole-brain health scan (`health` is null) and keeps the page count and OAuth fields. On a large brain that scan read every chunk and took about 28 s, close to the 30 s statement timeout.
+
+### Changed
+
+- Automated and transactional mail (shop, delivery, bank, utility and support notices) no longer opens promises made to you or decisions: a thread where every message from someone else is machine or bulk mail by its headers or category, or that Gmail files under Updates, Promotions, Social or Forums. Such a thread you never wrote in is not sent to the model at all, and `waiting extract --dry-run` lists it as `skipped: transactional`. A person's promise in a personal mail still counts, and so do your own promises in a shop thread.
+- The reply judge no longer keeps a promise of yours from a meeting, voice note or chat older than three days just because nothing shows it was delivered: such work is usually followed up where the brain does not see it, so it stays only with a concrete sign it is still open (a later reminder, a later mention that it is pending, a due date ahead). Promises from mail are judged as before. The judge version moves to v4, so the open loops are judged once more.
+- `deploy/deploy.sh` reads the running and the new app's page count with `memrain status --fast`, so its status gate no longer stops the service on a large brain; a running image older than the flag is read once more with plain `status`.
+
+### Migrations
+
+- Migration 250 adds `open_loops.kept_at` (the owner's Bring back holds against the freshness close), byte for byte as in the Pro schema. Its down drops the column and reopens the promises this release closed as stale or as automated mail.
+
 ## [0.42.0] — 2026-12-21
 
 ### Added

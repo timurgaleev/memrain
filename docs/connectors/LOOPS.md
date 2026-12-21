@@ -110,6 +110,46 @@ docker exec deploy-memrain-1 bun run src/cli.ts daemons enable loops_extract
 The same switches are on **Admin → Features → Promises and to-dos from
 conversations**, and apply without a restart.
 
+Automated and transactional mail (a shop's delivery notice, a bank's or a
+utility's confirmation, a support ticket system) opens no promise to you and
+no pending decision: a thread where every message from someone else is
+machine or bulk mail by its headers or category, or that Gmail files under
+Updates, Promotions, Social or Forums. Such a thread you never wrote in is not
+sent to the model at all; in one you wrote in, only your own promises are
+kept. `waiting extract --dry-run` lists such a page as `skipped:
+transactional`. Loops of those types opened from automated mail before this
+rule close with one command, preview first:
+
+```sh
+docker exec deploy-memrain-1 bun run src/cli.ts waiting cleanup-transactional --dry-run
+docker exec deploy-memrain-1 bun run src/cli.ts waiting cleanup-transactional
+```
+
+They close as dropped (`closed_by: transactional`) and are listed under What
+Memrain set aside, where Bring back puts one back for good.
+
+#### How long a promise stays
+
+Work promised in a meeting or a voice note is usually followed up where the
+brain does not look (a client's chat, a call), so a promise or decision read
+out of a page stays on the list only while the page was active in the last
+`MEMRAIN_LOOPS_FRESH_DAYS` days (default 7), or while its due date is ahead or
+at most two days past. The `loops_sweep` and `loops_extract` daemons close the
+rest as `stale` (`closed_by: staleness`, reason "older than 7 days with no
+follow-up"); they are listed under What Memrain set aside, and Bring back keeps
+one open until a newer version of its page. A newer version of the page that
+names the item again counts from that day. Set the days on **Admin → Features
+→ Promises and to-dos from conversations → Keep promises for (days)**. Preview
+before anything closes:
+
+```sh
+docker exec deploy-memrain-1 bun run src/cli.ts waiting freshness --dry-run
+```
+
+It prints how many would close per type and page kind (mail, meeting, chat),
+with a few examples, and writes nothing; without `--dry-run` it closes them now
+instead of at the next sweep.
+
 #### Conversations: meetings, voice notes, chats
 
 Mail is read by default; each other kind of conversation has its own switch,
@@ -206,7 +246,12 @@ you ended those; their person or company page and a few facts; and later notes,
 meetings or calls that name them. So a partner's forwarded FYI, a recruiter's
 cold mail, a pitch you never engaged with, a mail you answered from your other
 account and an all-staff invitation leave the list, while a concrete question
-to you that is still open stays. The context is read as you, under your
+to you that is still open stays. A promise of yours from a meeting, voice note
+or chat said more than three days ago stays only with a concrete sign it is
+still open (a later reminder, a later mention that it is pending, a due date
+ahead): "nothing shows it was delivered" is not enough there, since such work
+is usually followed up where the brain does not see it. Promises from mail are
+judged as before. The context is read as you, under your
 folder rules, and pages that opt out of model reads are never sent. Each
 verdict keeps a short reason and the page it rests on, shown by `waiting` and
 `loops_list`.
@@ -224,7 +269,8 @@ was shown, then the spend (each question is a paid model call).
 `--source` and `--limit` narrow it. While the judge runs, the morning digest
 lists only what it found needed, with the reason, and counts the loops it has
 not checked yet on one line. **What Memrain set aside** lists what it closed,
-with its reason, and what you marked Not needed or Done in Telegram, in the
+with its reason, the promises set aside as too old or as automated mail, and
+what you marked Not needed or Done in Telegram, in the
 admin under Activity → Notifications. Its **Bring back** button (or `waiting reopen <id>`,
 or `loops_update` with `reopen`) puts back a loop, and the judge leaves it until
 a newer message arrives. Disabling the daemon or the switch makes

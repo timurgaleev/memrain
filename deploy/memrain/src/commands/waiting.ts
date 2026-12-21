@@ -5,6 +5,8 @@
  * `memrain waiting mute|unmute sender|thread <id> [--dry-run] [--json]`
  * `memrain waiting judge --dry-run [--source ID] [--limit N] [--include-closed N] [--json]`
  * `memrain waiting extract --dry-run [--kind mail|meeting|voice|chat] [--source ID] [--limit N] [--json]`
+ * `memrain waiting freshness [--dry-run] [--source ID] [--json]`
+ * `memrain waiting cleanup-transactional [--dry-run] [--source ID] [--json]`
  *
  * Who is waiting for a reply from the owner, whom the owner is waiting on,
  * what the owner promised, and which invitations want an answer: the open
@@ -23,7 +25,20 @@
  * switches say; --limit pages per source, 10 by default), and prints per page
  * its slug and kind, every item the model named (type, counterparty, quote,
  * due date) with why one would be dropped, and its cost. It writes nothing:
- * no loop and no record of the read, so the real run pays for it again.
+ * no loop and no record of the read, so the real run pays for it again. An
+ * automated mail thread the owner never wrote in is listed as "skipped:
+ * transactional" and costs nothing.
+ *
+ * `freshness` closes the promises and decisions read out of pages that are no
+ * longer current (core/loops/freshness.ts), as the loops_sweep daemon does
+ * every 30 minutes; with --dry-run it prints how many would close per type and
+ * page kind, with examples, and writes nothing.
+ *
+ * `cleanup-transactional` closes the promises to the owner and the decisions
+ * read out of automated mail before the extractor skipped such mail
+ * (core/loops/transactional.ts): dropped, closed_by transactional, listed
+ * under What Memrain set aside. --dry-run prints the counts per type with
+ * examples and writes nothing.
  *
  * The list refuses when the newest mail, chat or calendar sync is older than
  * 24 hours (or none ever ran): a stale list that looks clean is worse than no
@@ -40,6 +55,8 @@ import { judgeReplyLoops, type JudgedLoop } from "../core/loops/reply-judge.ts";
 import { judgedLoopSql } from "../core/loops/daemon.ts";
 import { extractCandidateSources, extractLoops, type ExtractPreview } from "../core/loops/extract.ts";
 import { EXTRACT_KINDS, isExtractKind } from "../core/loops/conversations.ts";
+import { closeStaleExtracted, type FreshnessResult } from "../core/loops/freshness.ts";
+import { cleanupTransactional } from "../core/loops/transactional.ts";
 import { withStorage } from "./with-storage.ts";
 
 export interface WaitingCmdOptions {
@@ -65,7 +82,7 @@ export interface WaitingCmdOptions {
   now?: () => Date;
 }
 
-const USAGE = "usage: memrain waiting [--source ID] [--type T] [--limit N] [--stale] | sweep | done|drop|reopen <id> [--dry-run] | mute|unmute sender|thread <id> [--dry-run] | judge --dry-run [--source ID] [--limit N] [--include-closed N] | extract --dry-run [--kind mail|meeting|voice|chat] [--source ID] [--limit N]";
+const USAGE = "usage: memrain waiting [--source ID] [--type T] [--limit N] [--stale] | sweep | done|drop|reopen <id> [--dry-run] | mute|unmute sender|thread <id> [--dry-run] | judge --dry-run [--source ID] [--limit N] [--include-closed N] | extract --dry-run [--kind mail|meeting|voice|chat] [--source ID] [--limit N] | freshness [--dry-run] [--source ID] | cleanup-transactional [--dry-run] [--source ID]";
 
 function fail(msg: string, json: boolean | undefined): number {
   if (json) console.log(JSON.stringify({ ok: false, error: msg }, null, 2));
@@ -90,7 +107,7 @@ function parseId(raw: string | undefined): number | null {
 
 export async function runWaiting(opts: WaitingCmdOptions): Promise<number> {
   const sub = opts.sub;
-  if (sub !== undefined && !["sweep", "done", "drop", "reopen", "mute", "unmute", "judge", "extract"].includes(sub)) return fail(USAGE, opts.json);
+  if (sub !== undefined && !["sweep", "done", "drop", "reopen", "mute", "unmute", "judge", "extract", "freshness", "cleanup-transactional"].includes(sub)) return fail(USAGE, opts.json);
   if (sub === "judge" && !opts.dryRun) return fail("judge: only a preview is offered here: pass --dry-run (the loops_reply_judge daemon writes verdicts)", opts.json);
   if (sub === "extract" && !opts.dryRun) return fail("extract: only a preview is offered here: pass --dry-run (the loops_extract daemon writes loops)", opts.json);
   if (sub !== "extract" && opts.kind !== undefined) return fail("--kind applies to extract only", opts.json);
@@ -101,7 +118,9 @@ export async function runWaiting(opts: WaitingCmdOptions): Promise<number> {
     return fail(`${sub}: say what to ${sub}: sender or thread`, opts.json);
   }
   // A preview flag a subcommand would ignore must refuse, never run the write.
-  if (opts.dryRun && (sub === undefined || sub === "sweep")) return fail(`--dry-run applies to done, drop, reopen, mute and unmute`, opts.json);
+  if (opts.dryRun && (sub === undefined || sub === "sweep")) {
+    return fail("--dry-run applies to done, drop, reopen, mute, unmute, freshness and cleanup-transactional (the sweep's freshness close: waiting freshness --dry-run)", opts.json);
+  }
   const id = parseId(opts.id);
   if ((sub === "done" || sub === "drop" || sub === "reopen" || sub === "mute" || sub === "unmute") && id === null) {
     return fail(`${sub}: a loop id is required (see \`memrain waiting\`)`, opts.json);
@@ -124,6 +143,8 @@ export async function runWaiting(opts: WaitingCmdOptions): Promise<number> {
       return 0;
     }
     if (sub === "judge") return previewJudge(engine, opts);
+    if (sub === "freshness") return runFreshness(engine, opts, now());
+    if (sub === "cleanup-transactional") return runCleanupTransactional(engine, opts);
     if (sub === "extract") return previewExtract(engine, opts);
     if (sub === "done" || sub === "drop") {
       const closed = await closeLoop(engine, scope, id!, sub === "done" ? "done" : "dropped", { dryRun: opts.dryRun === true });
@@ -235,7 +256,7 @@ async function previewJudge(engine: ReturnType<Storage["engine"]>, opts: Waiting
 
 function extractLines(p: ExtractPreview): string {
   const cost = p.costUsd === null ? "" : ` $${p.costUsd.toFixed(5)}`;
-  const head = `${p.slug} [${p.kind}] ${p.error ? p.error : `${p.items.length} item(s)`}${cost}`;
+  const head = `${p.slug} [${p.kind}] ${p.skipped ? `skipped: ${p.skipped}` : p.error ? p.error : `${p.items.length} item(s)`}${cost}`;
   return [head, ...p.items.map((i) => [
     `  ${i.type}${i.dropped ? ` (dropped: ${i.dropped})` : ""}: ${i.text.replace(/\s+/g, " ").slice(0, 160)}`,
     `    counterparty: ${i.counterparty || "-"}; due: ${i.due ?? "-"}`,
@@ -260,9 +281,57 @@ async function previewExtract(engine: ReturnType<Storage["engine"]>, opts: Waiti
   }
   console.log("dry run: nothing is written");
   for (const r of results) {
-    console.log(`\n${r.source_id}: ${r.candidates} page(s) to read, ${r.read} read, ${r.invented} invented, ${r.misattributed} misattributed, ${r.deduped} the detector's, ${r.errors} without an answer${r.stopped ? ` (stopped: ${r.stopped})` : ""}`);
+    console.log(`\n${r.source_id}: ${r.candidates} page(s) to read, ${r.read} read, ${r.invented} invented, ${r.misattributed} misattributed, ${r.transactional} transactional, ${r.deduped} the detector's, ${r.errors} without an answer${r.stopped ? ` (stopped: ${r.stopped})` : ""}`);
     for (const p of r.pages ?? []) console.log(extractLines(p));
   }
   console.log(`\nspent: $${cost.toFixed(5)} (model calls of this preview)`);
+  return 0;
+}
+
+/** `waiting freshness [--dry-run]`: close (or count) the read-out promises and decisions no longer current, per source. */
+async function runFreshness(engine: ReturnType<Storage["engine"]>, opts: WaitingCmdOptions, at: Date): Promise<number> {
+  const sources = opts.sourceId !== undefined ? [opts.sourceId]
+    // scope: operator-only the local CLI checks every source with open loops read out of pages
+    : (await engine.query<{ source_id: string }>(
+      `SELECT DISTINCT source_id FROM open_loops WHERE status = 'open' AND detector = 'llm_extract' ORDER BY source_id`)).rows.map(r => r.source_id);
+  const results: Array<{ source_id: string } & FreshnessResult> = [];
+  for (const source of sources) {
+    // The groups come from the preview; a real run then reports what it closed.
+    const preview = await closeStaleExtracted(engine, source, at, { dryRun: true });
+    const r = opts.dryRun ? preview : { ...await closeStaleExtracted(engine, source, at), groups: preview.groups };
+    results.push({ source_id: source, ...r });
+  }
+  const total = results.reduce((a, r) => a + r.closed, 0);
+  if (opts.json) {
+    console.log(JSON.stringify({ ok: true, ...(opts.dryRun ? { dry_run: true } : {}), [opts.dryRun ? "would_close" : "closed"]: total, sources: results }, null, 2));
+    return 0;
+  }
+  if (opts.dryRun) console.log("dry run: nothing is written");
+  for (const r of results) {
+    console.log(`\n${r.source_id}: ${r.closed} ${opts.dryRun ? "would close" : "closed"} as stale (older than ${r.days} days with no follow-up)`);
+    for (const g of r.groups) {
+      console.log(`  ${g.loop_type} [${g.kind}]: ${g.count}`);
+      for (const x of g.examples) {
+        console.log(`    #${x.id} ${x.summary.replace(/\s+/g, " ").slice(0, 140)} (last activity ${x.last_activity_at.slice(0, 10)}${x.due_at ? `, due ${x.due_at.slice(0, 10)}` : ""})`);
+      }
+    }
+  }
+  console.log(`\n${opts.dryRun ? "would close" : "closed"}: ${total}`);
+  return 0;
+}
+
+/** `waiting cleanup-transactional [--dry-run]`: close (or count) the promises to the owner and decisions read out of automated mail. */
+async function runCleanupTransactional(engine: ReturnType<Storage["engine"]>, opts: WaitingCmdOptions): Promise<number> {
+  const r = await cleanupTransactional(engine, { ...(opts.sourceId !== undefined ? { sourceId: opts.sourceId } : {}), dryRun: opts.dryRun === true });
+  if (opts.json) {
+    console.log(JSON.stringify({ ok: true, ...(opts.dryRun ? { dry_run: true } : {}), [opts.dryRun ? "would_close" : "closed"]: r.closed, by_type: r.byType }, null, 2));
+    return 0;
+  }
+  if (opts.dryRun) console.log("dry run: nothing is written");
+  for (const g of r.byType) {
+    console.log(`${g.loop_type}: ${g.count}`);
+    for (const x of g.examples) console.log(`  #${x.id} [${x.source_id}] ${x.summary.replace(/\s+/g, " ").slice(0, 140)}`);
+  }
+  console.log(`${opts.dryRun ? "would close" : "closed"} as transactional: ${r.closed}`);
   return 0;
 }

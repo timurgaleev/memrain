@@ -65,4 +65,21 @@ describe("memrain status", () => {
     // No worker has acquired the lock on a fresh brain.
     expect(parsed.worker).toBeNull();
   });
+
+  // Value: protects=deploy gates on a large brain; fails_when=--fast still runs the full-chunk health scan that hit the
+  // statement timeout on prod (2026-12-21), or drops the stats.pages / oauth fields deploy.sh reads.
+  it("--fast skips the health scan but keeps what the deploy gate reads", async () => {
+    const lines: string[] = [];
+    const orig = console.log;
+    console.log = (...a: unknown[]) => lines.push(a.map(String).join(" "));
+    try {
+      await runStatus({ configPath: cfgPath, fast: true });
+    } finally {
+      console.log = orig;
+    }
+    const parsed = JSON.parse(lines.join("\n")) as { stats: { pages: number }; health: unknown; oauth_self_issued?: unknown };
+    expect(parsed.health).toBeNull();
+    expect(parsed.stats.pages).toBe(0);
+    expect("oauth_self_issued" in parsed).toBe(true);
+  });
 });

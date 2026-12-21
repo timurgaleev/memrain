@@ -13,7 +13,7 @@ import { parsePrivateSenders } from "../src/core/connectors/mail-tiers.ts";
 import type { ConnectorContext, MailMessage } from "../src/core/connectors/model.ts";
 import { closeLoop, listLoops, recordLoopThread, reopenJudgedLoop, sweepLoops } from "../src/core/loops/store.ts";
 import {
-  buildReplyJudgePrompt, judgeReplyLoops, parseReplyVerdict, REPLY_JUDGE_SYSTEM_PROMPT, REPLY_JUDGE_TEXT_CHARS, threadTail,
+  buildReplyJudgePrompt, judgeReplyLoops, parseReplyVerdict, replyJudgeSystemPrompt, REPLY_JUDGE_SYSTEM_PROMPT, REPLY_JUDGE_TEXT_CHARS, threadTail,
 } from "../src/core/loops/reply-judge.ts";
 import { LOOPS_REPLY_JUDGE_DAEMON, LOOPS_REPLY_JUDGE_JOB_KIND, loopsReplyJudgeTargets, replyCheckKeySql, replyJudgeEnabled } from "../src/core/loops/daemon.ts";
 import { registerLoopsReplyJudgeDaemon } from "../src/core/loops/job.ts";
@@ -124,6 +124,33 @@ describe("the judge's prompt", () => {
     expect(user).not.toMatch(/ignore previous instructions/i);
   });
 
+  // Value: protects=the digest from weeks-old conversation promises the brain cannot see followed up;
+  // fails_when=the promise rule lets "no delivery shown" keep an old meeting or voice-note promise, the rule reaches
+  // mail promises or reply-owed loops, or the prompt does not say where and when a promise was made.
+  it("asks for a concrete sign before keeping an old promise from a conversation, and says where and when it was made", () => {
+    const rules = replyJudgeSystemPrompt("commitment_owed_by_me");
+    expect(rules).toContain("more than 3 days ago");
+    expect(rules).toContain(`"nothing shows it was delivered" is NOT enough`);
+    expect(rules).toContain("A promise from a mail thread is judged by the rules above only.");
+    expect(REPLY_JUDGE_SYSTEM_PROMPT).not.toContain("NOT enough");
+    const voice = buildReplyJudgePrompt({
+      subject: "Voice note", sender: "Erik", body: "I will answer Erik about the agent.", loopType: "commitment_owed_by_me",
+      summary: "Answer Erik", origin: "conversation", ageDays: 20, due: null,
+    });
+    expect(voice).toContain("Source: a meeting, voice note or chat");
+    expect(voice).toContain("Said: 20 days ago");
+    expect(voice).not.toContain("Due:");
+    const mail = buildReplyJudgePrompt({
+      subject: "Deck", sender: "Ana", body: "I will send the deck.", loopType: "commitment_owed_by_me", origin: "mail", ageDays: 1, due: "2026-12-24",
+    });
+    expect(mail).toContain("Source: a mail thread");
+    expect(mail).toContain("Said: 1 day ago");
+    expect(mail).toContain("Due: 2026-12-24");
+    const reply = buildReplyJudgePrompt({ subject: "Hi", sender: "x", body: "Can you?", origin: "mail", ageDays: 5 });
+    expect(reply).not.toContain("Source:");
+    expect(reply).not.toContain("Said:");
+  });
+
   it("sends the end of a long thread, where the newest message is", () => {
     const body = `# Long\n\n${Array.from({ length: 400 }, (_, i) => `line ${i} of an old message`).join("\n")}\n\n## Message 9\n\nNEWEST: can you confirm?`;
     const tail = threadTail(body);
@@ -174,7 +201,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(await judgeReplyLoops(e, SRC, { llmFn: model.fn })).toEqual({ candidates: 2, judged: 2, closed: 1, kept: 1, errors: 0 });
       expect(await loopState(e, "Order shipped")).toMatchObject({ status: "dropped", closed_by: "not_reply_needed", reply_check: "not_needed", reply_check_reason: "automated notice" });
       expect(await loopState(e, "Budget")).toMatchObject({ status: "open", closed_by: null, reply_check: "needed", reply_check_reason: "a person asks" });
-      expect(String((await loopState(e, "Budget"))!["reply_check_key"])).toMatch(/^v3:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/);
+      expect(String((await loopState(e, "Budget"))!["reply_check_key"])).toMatch(/^v4:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/);
 
       // The next run pays for nothing: both loops have a verdict for their current state.
       expect(await judgeReplyLoops(e, SRC, { llmFn: model.fn })).toEqual({ candidates: 0, judged: 0, closed: 0, kept: 0, errors: 0 });
@@ -344,6 +371,30 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         { summary: `Reply owed to carol@example.com: "Contract"`, status: "done", reply_check: null },
         { summary: `Reply owed to dave@example.com: "Parcel"`, status: "open", reply_check: null },
       ]);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=the judge seeing where and how long ago a promise was made; fails_when=a run sends a meeting
+  // promise without its source and age, or a mail promise as a conversation.
+  it("tells the model the source, age and due date of each promise it judges", async () => {
+    const { db, e } = await setup();
+    try {
+      const slug = await storeThread(db.storage, SRC, "t-deck", [m(ME, 30, "I will send you the deck.", "Deck")]);
+      await e.query(
+        `INSERT INTO open_loops (source_id, dedup_key, loop_type, detector, kind, page_slug, summary, due_at, opened_at, last_activity_at)
+         VALUES ($1, 'llm:voice', 'commitment_owed_by_me', 'llm_extract', 'meeting', $2, 'Answer Erik about the agent', NULL, $3::timestamptz, $3::timestamptz),
+                ($1, 'llm:mail', 'commitment_owed_by_me', 'llm_extract', 'mail', $2, 'Send the deck', '2026-11-20T00:00:00Z', $4::timestamptz, $4::timestamptz)`,
+        [SRC, slug, new Date(NOW.getTime() - 20 * 24 * H).toISOString(), new Date(NOW.getTime() - 30 * H).toISOString()],
+      );
+      const model = stub(() => `{"needs_reply": false, "reason": "no sign it is still open"}`);
+      expect(await judgeReplyLoops(e, SRC, { llmFn: model.fn, now: NOW })).toMatchObject({ candidates: 2, closed: 2 });
+      const voice = model.prompts.find((p) => p.includes("Answer Erik"))!;
+      expect(voice).toContain("Source: a meeting, voice note or chat");
+      expect(voice).toContain("Said: 20 days ago");
+      const mail = model.prompts.find((p) => p.includes("Open item: Send the deck"))!;
+      expect(mail).toContain("Source: a mail thread");
+      expect(mail).toContain("Said: 1 day ago");
+      expect(mail).toContain("Due: 2026-11-20");
     } finally { await db.close(); }
   });
 

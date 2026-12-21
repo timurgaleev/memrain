@@ -22,6 +22,8 @@ import {
   ownAccounts,
   switchBlock,
   textValue,
+  daysValue,
+  validDays,
   timeValue,
   usd,
   validTime,
@@ -320,6 +322,18 @@ function Control({ row, name, st }: { row: Row; name: string; st: CardState }) {
     );
   }
 
+  if (item.kind === "days") {
+    const now = daysValue(s);
+    return (
+      <div className="feature-control">
+        {pending}
+        {s.locked ? <><span className="setting-state state-value">{now}</span><Locked s={s} /></>
+          : <DaysControl key={now} now={now} name={name} busy={busy} disabled={st.busy !== null}
+              onSave={(v) => void st.save(s, v, `${name} set to ${v}`)} />}
+      </div>
+    );
+  }
+
   if (item.kind === "text") {
     const now = textValue(s);
     return (
@@ -358,6 +372,21 @@ function TextControl({ now, name, placeholder, busy, disabled, onSave }: {
   return (
     <>
       <input type="text" aria-label={name} value={draft} disabled={disabled} placeholder={placeholder} maxLength={1700}
+        onChange={(e) => setDraft(e.target.value)} onBlur={commit}
+        onKeyDown={(e) => { if (e.key === "Enter") commit(); }} />
+      {busy && <span className="muted small">Saving…</span>}
+    </>
+  );
+}
+
+// A number of days, saved when the field is left or Enter is pressed, only when it changed and is 1 to 365.
+function DaysControl({ now, name, busy, disabled, onSave }: { now: string; name: string; busy: boolean; disabled: boolean; onSave: (v: string) => void }) {
+  const [draft, setDraft] = useState(now);
+  const commit = () => { const v = draft.trim(); if (!disabled && v !== now && validDays(v)) onSave(String(Number(v))); };
+  return (
+    <>
+      <input type="number" aria-label={name} value={draft} disabled={disabled} min={1} max={365} step={1} inputMode="numeric"
+        aria-invalid={!validDays(draft) || undefined}
         onChange={(e) => setDraft(e.target.value)} onBlur={commit}
         onKeyDown={(e) => { if (e.key === "Enter") commit(); }} />
       {busy && <span className="muted small">Saving…</span>}

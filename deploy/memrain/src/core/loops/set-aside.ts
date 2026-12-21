@@ -1,6 +1,8 @@
 /**
  * "What Memrain set aside": the loops closed without the owner's answer (the
- * reply judge's `not_reply_needed`) or by a tap or reply in Telegram
+ * reply judge's `not_reply_needed`; for a promise or decision read out of a
+ * page, `staleness` when it was no longer current and `transactional` when it
+ * came from automated mail) or by a tap or reply in Telegram
  * (`owner_not_needed`, `owner_done`), listed for the owner and brought back.
  *
  * The owner sees and changes only loops in their write scope (telegram/actions.ts
@@ -19,7 +21,9 @@ import { closedLoops, loopsById, type ClosedLoopRow } from "./store.ts";
 
 export type SetAsideKind = "judge" | "not_needed" | "done";
 export const SET_ASIDE_KINDS: readonly SetAsideKind[] = ["judge", "not_needed", "done"];
-const CLOSED_BY: Record<SetAsideKind, string> = { judge: "not_reply_needed", not_needed: "owner_not_needed", done: "owner_done" };
+const CLOSED_BY: Record<SetAsideKind, readonly string[]> = {
+  judge: ["not_reply_needed", "staleness", "transactional"], not_needed: ["owner_not_needed"], done: ["owner_done"],
+};
 export const SET_ASIDE_PAGE = 25;
 
 export interface SetAsideItem {
@@ -48,7 +52,7 @@ export function isSetAsideKind(v: unknown): v is SetAsideKind {
 const ADDRESS = /\s*<[^<>\s@]+@[^<>\s]+>|\b[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+/g;
 
 function toItem(l: ClosedLoopRow): SetAsideItem {
-  const kind = (Object.keys(CLOSED_BY) as SetAsideKind[]).find((k) => CLOSED_BY[k] === l.closed_by) ?? "judge";
+  const kind = (Object.keys(CLOSED_BY) as SetAsideKind[]).find((k) => CLOSED_BY[k].includes(l.closed_by ?? "")) ?? "judge";
   const parts = itemParts(l);
   return {
     id: l.id,
@@ -83,7 +87,7 @@ export async function listSetAside(
   const limit = Math.min(Math.max(Math.trunc(opts.limit ?? SET_ASIDE_PAGE), 1), 100);
   return runWithIsolation(actor.access.isolation, actor.access.folder, async () => {
     const rows = await closedLoops(engine, actor.writeScope, {
-      closedBy: [CLOSED_BY[kind]], limit: limit + 1, cursor: opts.cursor ?? null, excludeDiary: actor.access.remote,
+      closedBy: CLOSED_BY[kind], limit: limit + 1, cursor: opts.cursor ?? null, excludeDiary: actor.access.remote,
     });
     const page = rows.slice(0, limit);
     // The cursor follows the last row read, so a hidden row never stops the paging.
@@ -98,7 +102,7 @@ export async function listSetAside(
 export async function bringBack(engine: Engine, actor: Actor, id: number): Promise<"reopened" | "already_open" | "not_found"> {
   const seen = await runWithIsolation(actor.access.isolation, actor.access.folder, async () => {
     const rows = await closedLoops(engine, actor.writeScope, {
-      closedBy: Object.values(CLOSED_BY), limit: 1, ids: [id], excludeDiary: actor.access.remote,
+      closedBy: Object.values(CLOSED_BY).flat(), limit: 1, ids: [id], excludeDiary: actor.access.remote,
     });
     if ((await visible(engine, actor, rows)).length > 0) return "closed" as const;
     const [now] = await loopsById(engine, actor.writeScope, [id]);

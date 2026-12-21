@@ -82,6 +82,7 @@ export const VALUELESS_FLAGS: ReadonlySet<string> = new Set([
   "--overwrite",
   "--no-respect-quiet-hours",
   "--per-source",
+  "--fast",
   "--pglite",
   "--postgres",
   "--preview",
@@ -231,7 +232,7 @@ export const COMMAND_FLAGS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
     ]),
   ],
   ["hnsw", new Set(["--force"])],
-  ["status", new Set(["--per-source", "--quiescent"])],
+  ["status", new Set(["--per-source", "--quiescent", "--fast"])],
   ["integrity", new Set(["--vault"])],
   [
     "eval",

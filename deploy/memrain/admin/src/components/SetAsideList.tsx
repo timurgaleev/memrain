@@ -3,8 +3,9 @@ import { InfoTip } from "./InfoTip.tsx";
 import { fmtAgo } from "../lib/format.ts";
 import type { SetAsideItem, SetAsideKind, SetAsidePage } from "../lib/set-aside.ts";
 
-// "What Memrain set aside": the loops the reply judge closed and the ones the
-// reader closed from Telegram, with Bring back, on the admin's Notifications
+// "What Memrain set aside": the loops the reply judge closed, the promises set
+// aside as too old or as automated mail, and the ones the reader closed from
+// Telegram, with Bring back, on the admin's Notifications
 // page; the caller passes the calls.
 
 const TABS: Array<[SetAsideKind, string]> = [["judge", "Set aside by Memrain"], ["not_needed", "Marked not needed by you"], ["done", "Done"]];
@@ -68,7 +69,8 @@ export function SetAsideList({ load, bringBack }: {
         <h3 className="panel-title" id={titleId}>
           What Memrain set aside{" "}
           <InfoTip label="What Memrain set aside">
-            Memrain leaves out of your morning digest the emails and messages it finds need no answer from you, and the items you
+            Memrain leaves out of your morning digest the emails and messages it finds need no answer from you, promises and to-dos
+            older than you keep them with nothing new about them, promises read out of automated mail, and the items you
             marked Not needed or Done in Telegram. They are listed here, newest first. Bring back puts one on your list again: it
             shows in your next digest, and Memrain does not set it aside again until a newer message arrives in that conversation.
           </InfoTip>

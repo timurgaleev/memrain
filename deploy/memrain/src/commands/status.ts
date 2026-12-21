@@ -134,6 +134,8 @@ export interface StatusCmdOptions {
   perSource?: boolean;
   /** Exit 3 unless the brain is quiescent (see `quiescentFailures`). */
   quiescent?: boolean;
+  /** Skip the whole-brain health metrics (a full chunk scan that grows with the brain); `health` is null. Deploy gates use it. */
+  fast?: boolean;
 }
 
 /** Prints the snapshot; returns the exit code (3 when `--quiescent` fails). */
@@ -147,7 +149,7 @@ export async function runStatus(opts: StatusCmdOptions = {}): Promise<number> {
     // first (data dependency).
     const stats = { ...(await storage.stats()), pages: await storage.pageCount() };
     const oauthClientsLive = await storage.liveOauthClientCount();
-    const health = await brainHealthMetrics(engine);
+    const health = opts.fast ? null : await brainHealthMetrics(engine);
     const clock = await currentDocumentClock(engine);
     const cache = await cacheStats(engine, clock);
     // Active job worker: holder + heartbeat staleness. `null` = no worker has

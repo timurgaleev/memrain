@@ -19,7 +19,7 @@ import { registerSource } from "../src/core/sources.ts";
 import { putPage } from "../src/core/pages.ts";
 import { chatOwnerAccess } from "../src/core/chat/chat-access.ts";
 import { digestShownLoopIds, formatDigest, ownerAttends, readDigest } from "../src/core/digest/content.ts";
-import { replyJudgeActive } from "../src/core/loops/daemon.ts";
+import { REPLY_JUDGE_VERSION, replyJudgeActive } from "../src/core/loops/daemon.ts";
 import { setDaemonEnabled, pauseDaemon } from "../src/core/daemons/controls.ts";
 import type { CalendarLoopSignals } from "../src/core/loops/signals.ts";
 
@@ -61,7 +61,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       if (verdict.check !== null) {
         await e.query(
           `UPDATE open_loops SET reply_check = $2, reply_check_reason = $3,
-                  reply_check_key = CASE WHEN $4 = 'current' THEN 'v3:' ELSE 'v1:' END || to_char(last_activity_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+                  reply_check_key = CASE WHEN $4 = 'current' THEN '${REPLY_JUDGE_VERSION}:' ELSE 'v1:' END || to_char(last_activity_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
             WHERE id = $1`,
           [id, verdict.check, verdict.reason ?? null, verdict.key],
         );

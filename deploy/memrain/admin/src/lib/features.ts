@@ -28,8 +28,11 @@ export interface FeatureItem {
   key: string;
   /** Only on a card with several switches. */
   name?: string;
-  /** "amount": the daily limit; "choice": one of `choices`; "time": a time of day (HH:MM); "timezone": an IANA zone; "text": free text. */
-  kind?: "amount" | "choice" | "time" | "timezone" | "text";
+  /**
+   * "amount": the daily limit; "choice": one of `choices`; "time": a time of day (HH:MM); "timezone": an IANA zone;
+   * "text": free text; "days": a whole number of days from 1 to 365.
+   */
+  kind?: "amount" | "choice" | "time" | "timezone" | "text" | "days";
   /** A short help behind the item's own (i) icon. */
   help?: string;
   /** The empty field's placeholder, for a "text" item. */
@@ -181,6 +184,7 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
           + "and only when it was said by the right person: a promise of yours must be something you said or were given by name, "
           + "a promise to you something someone else said. Due dates such as 'by Friday' count from the day of the conversation. "
           + "When a later version of the conversation no longer has an item, it is closed. Pages kept away from AI and muted people or threads are never read. "
+          + "Mail from shops, banks, delivery services and other automated senders adds no promises to you and no decisions. "
           + "They show in your morning digest, beside replies owed; "
           + "what Memrain decides needs nothing from you is listed under Activity → Notifications, in What Memrain set aside. "
           + "Choose below which kinds of conversations it reads.",
@@ -192,6 +196,13 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
           { key: "MEMRAIN_LOOPS_EXTRACT_MEETINGS", name: "Meetings" },
           { key: "MEMRAIN_LOOPS_EXTRACT_VOICE", name: "Voice notes and Telegram notes" },
           { key: "MEMRAIN_LOOPS_EXTRACT_CHATS", name: "Chats" },
+          {
+            key: "MEMRAIN_LOOPS_FRESH_DAYS", name: "Keep promises for (days)", kind: "days",
+            help: "Work promised in a meeting or voice note is often followed up somewhere Memrain does not see, such as a client's chat or a call. "
+              + "So a promise or to-do stays on your list only this many days after the conversation it came from, unless its due date is still ahead. "
+              + "Older ones are set aside and listed under Activity → Notifications, in What Memrain set aside, where Bring back puts one on your list again. "
+              + "When a newer version of the conversation mentions it again, it counts from that day.",
+          },
           {
             key: "MEMRAIN_OWNER_NAMES", name: "Names people call you", kind: "text", placeholder: "Nickname, short name, your name in another script",
             help: "The names people use for you in your conversations, separated by commas: a nickname, a short form, "
@@ -291,6 +302,19 @@ export function timeValue(s: SettingView): string {
 /** A free-text row's value: what is stored, never the docs' description of an empty default. */
 export function textValue(s: SettingView): string {
   return (s.locked ? s.value : s.dbValue ?? (s.pendingRestart ? null : s.value)) ?? "";
+}
+
+/** A day-count row's value after the next restart, as digits; the documented default when it holds no day count. */
+export function daysValue(s: SettingView): string {
+  const v = (nextValue(s) ?? "").trim();
+  if (validDays(v)) return v;
+  const d = (s.default ?? "").replace(/`/g, "").trim();
+  return validDays(d) ? d : "";
+}
+
+/** Whether a day-count draft can be saved: a whole number from 1 to 365. */
+export function validDays(v: string): boolean {
+  return /^\d{1,3}$/.test(v.trim()) && Number(v) >= 1 && Number(v) <= 365;
 }
 
 /** Whether a time-of-day draft can be saved. */

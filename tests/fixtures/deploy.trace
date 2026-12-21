@@ -11,14 +11,14 @@ docker compose --env-file .env -f deploy/docker-compose.yml ps --status running 
 docker inspect deploy-memrain-1 --format {{.State.Running}}
 timeout 60 docker exec deploy-memrain-1 wget -qO- http://localhost:18790/health
 docker exec deploy-memrain-1 wget -qO- http://localhost:18790/health
-timeout 60 docker exec deploy-memrain-1 bun run src/cli.ts status
-docker exec deploy-memrain-1 bun run src/cli.ts status
+timeout 60 docker exec deploy-memrain-1 bun run src/cli.ts status --fast
+docker exec deploy-memrain-1 bun run src/cli.ts status --fast
 docker compose --env-file .env -f deploy/docker-compose.yml up -d --no-build --no-deps memrain
 docker inspect deploy-memrain-1 --format {{.State.Health.Status}}
 timeout 60 docker exec deploy-memrain-1 wget -qO- http://localhost:18790/health
 docker exec deploy-memrain-1 wget -qO- http://localhost:18790/health
-timeout 60 docker exec deploy-memrain-1 bun run src/cli.ts status
-docker exec deploy-memrain-1 bun run src/cli.ts status
+timeout 60 docker exec deploy-memrain-1 bun run src/cli.ts status --fast
+docker exec deploy-memrain-1 bun run src/cli.ts status --fast
 docker compose --env-file .env -f deploy/docker-compose.yml up -d --no-build
 docker compose --env-file .env -f deploy/docker-compose.yml ps --status running --services
 docker compose --env-file .env -f deploy/docker-compose.yml config --services
@@ -44,8 +44,8 @@ docker compose --env-file .env -f deploy/docker-compose.yml -f /etc/memrain/comp
 docker inspect deploy-memrain-1 --format {{.State.Health.Status}}
 timeout 60 docker exec deploy-memrain-1 wget -qO- http://localhost:18790/health
 docker exec deploy-memrain-1 wget -qO- http://localhost:18790/health
-timeout 60 docker exec deploy-memrain-1 bun run src/cli.ts status
-docker exec deploy-memrain-1 bun run src/cli.ts status
+timeout 60 docker exec deploy-memrain-1 bun run src/cli.ts status --fast
+docker exec deploy-memrain-1 bun run src/cli.ts status --fast
 docker compose --env-file .env -f deploy/docker-compose.yml -f /etc/memrain/compose.caddy.yml up -d --no-build
 docker compose --env-file .env -f deploy/docker-compose.yml -f /etc/memrain/compose.caddy.yml ps --status running --services
 docker compose --env-file .env -f deploy/docker-compose.yml -f /etc/memrain/compose.caddy.yml config --services
@@ -71,8 +71,8 @@ docker compose --env-file .env -f deploy/docker-compose.yml up -d --no-build --n
 docker inspect deploy-memrain-1 --format {{.State.Health.Status}}
 timeout 60 docker exec deploy-memrain-1 wget -qO- http://localhost:18790/health
 docker exec deploy-memrain-1 wget -qO- http://localhost:18790/health
-timeout 60 docker exec deploy-memrain-1 bun run src/cli.ts status
-docker exec deploy-memrain-1 bun run src/cli.ts status
+timeout 60 docker exec deploy-memrain-1 bun run src/cli.ts status --fast
+docker exec deploy-memrain-1 bun run src/cli.ts status --fast
 --- exit 0
 ==> building memrain stamped v1.0.0
 ==> stopping the ingress (cloudflared) until the new app passes its gates
@@ -98,8 +98,8 @@ docker compose --env-file .env -f deploy/docker-compose.yml up -d --no-build --n
 docker inspect deploy-memrain-1 --format {{.State.Health.Status}}
 timeout 60 docker exec deploy-memrain-1 wget -qO- http://localhost:18790/health
 docker exec deploy-memrain-1 wget -qO- http://localhost:18790/health
-timeout 60 docker exec deploy-memrain-1 bun run src/cli.ts status
-docker exec deploy-memrain-1 bun run src/cli.ts status
+timeout 60 docker exec deploy-memrain-1 bun run src/cli.ts status --fast
+docker exec deploy-memrain-1 bun run src/cli.ts status --fast
 docker compose --env-file .env -f deploy/docker-compose.yml stop memrain
 --- exit 1
 ==> building memrain stamped v1.0.0

@@ -134,7 +134,7 @@ describe("memrain waiting", () => {
     for (const sub of ["sweep", undefined]) {
       const refused = await run({ sub, dryRun: true });
       expect(refused.code).toBe(1);
-      expect(refused.err).toContain("--dry-run applies to done, drop, reopen, mute and unmute");
+      expect(refused.err).toContain("--dry-run applies to done, drop, reopen, mute, unmute, freshness and cleanup-transactional");
     }
   });
 
@@ -150,5 +150,34 @@ describe("memrain waiting", () => {
     expect(again.code).toBe(1);
     expect(again.err).toContain(`no open loop ${loop!.id}`);
     expect((await run({ sub: "done", id: "abc" })).code).toBe(1);
+  });
+
+  // Value: protects=preview before data changes for the freshness close and the automated-mail cleanup; fails_when=a
+  // dry run closes a loop or prints no counts, or the real run does not close what the preview counted.
+  it("freshness and cleanup-transactional preview with --dry-run, writing nothing, then close", async () => {
+    const e = storage.engine();
+    const slug = (await e.query<{ page_slug: string }>(`SELECT page_slug FROM loop_threads LIMIT 1`)).rows[0]!.page_slug;
+    await e.query(
+      `INSERT INTO open_loops (source_id, dedup_key, loop_type, detector, kind, page_slug, summary, opened_at, last_activity_at)
+       VALUES ('mail', 'llm:old', 'commitment_owed_by_me', 'llm_extract', 'meeting', $1, 'Answer Erik about the agent', $2::timestamptz, $2::timestamptz)`,
+      [slug, new Date(NOW.getTime() - 20 * 24 * H).toISOString()]);
+    const snapshot = async () => (await e.query(`SELECT id, status, closed_by, updated_at FROM open_loops ORDER BY id`)).rows;
+    const before = await snapshot();
+    const dry = await run({ sub: "freshness", dryRun: true });
+    expect(dry.code).toBe(0);
+    expect(dry.out).toContain("dry run: nothing is written");
+    expect(dry.out).toContain("mail: 1 would close as stale (older than 7 days with no follow-up)");
+    expect(dry.out).toContain("commitment_owed_by_me [meeting]: 1");
+    expect(dry.out).toContain("Answer Erik about the agent");
+    expect(await snapshot()).toEqual(before);
+    const json = JSON.parse((await run({ sub: "freshness", dryRun: true, json: true })).out) as { dry_run: boolean; would_close: number };
+    expect(json).toMatchObject({ dry_run: true, would_close: 1 });
+    expect((await run({ sub: "freshness" })).out).toContain("closed: 1");
+    expect((await e.query(`SELECT status, closed_by FROM open_loops WHERE dedup_key = 'llm:old'`)).rows).toEqual([{ status: "stale", closed_by: "staleness" }]);
+
+    const cleanup = await run({ sub: "cleanup-transactional", dryRun: true });
+    expect(cleanup.code).toBe(0);
+    expect(cleanup.out).toContain("would close as transactional: 0");
+    expect((await run({ sub: "cleanup-transactional" })).out).toContain("closed as transactional: 0");
   });
 });

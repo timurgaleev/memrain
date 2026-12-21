@@ -19,6 +19,7 @@ import { replyCheckKeySql } from "../src/core/loops/daemon.ts";
 import { setOwnerReadsMembers } from "../src/core/member-isolation.ts";
 import { handleAdminApi } from "../src/http/admin-api.ts";
 import { actorFor } from "../src/core/telegram/actions.ts";
+import { sweepLoops } from "../src/core/loops/store.ts";
 
 setDefaultTimeout(120_000);
 
@@ -143,5 +144,34 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(scope).not.toContain("held");
     }
     await setOwnerReadsMembers(e, false);
+  });
+
+  // Value: protects=the promises Memrain set aside as too old or as automated mail being visible and reversible;
+  // fails_when=they are missing from Set aside by Memrain, show no reason, Bring back fails, the next sweep closes the
+  // brought-back promise again, or an old header-detected loop gone stale is listed.
+  it("lists read-out promises set aside as stale or transactional under Set aside by Memrain, and brings them back for good", async () => {
+    const insert = async (closedBy: string, status: string, reason: string, detector = "llm_extract") => {
+      const slug = `voicenotes/sa${n}`;
+      await putPage(db.storage, { slug, markdown_body: "x", title: "x", source_id: "person-ora" });
+      const r = await e.query<{ id: number }>(
+        `INSERT INTO open_loops (source_id, dedup_key, loop_type, detector, kind, page_slug, summary, opened_at, last_activity_at,
+                                 status, closed_at, closed_by, reply_check_reason)
+         VALUES ('person-ora', $1, 'commitment_owed_by_me', $5, 'meeting', $2, 'Answer Erik about the agent', now() - interval '20 days',
+                 now() - interval '20 days', $3, now(), $4, $6) RETURNING id`,
+        [`llm:sa${n}`, slug, status, closedBy, detector, reason]);
+      n++;
+      return Number(r.rows[0]!.id);
+    };
+    const stale = await insert("staleness", "stale", "older than 7 days with no follow-up");
+    const auto = await insert("transactional", "dropped", "automated or transactional mail");
+    const oldHeader = await insert("staleness", "stale", "x", "deterministic");
+    const judged = await (await admin("/admin/api/loops/set-aside?kind=judge")).json() as Page;
+    expect(judged.items.filter((i) => [stale, auto, oldHeader].includes(i.id)).map((i) => [i.id, i.reason, i.closed_by])).toEqual([
+      [auto, "automated or transactional mail", "memrain"], [stale, "older than 7 days with no follow-up", "memrain"],
+    ]);
+    expect((await admin("/admin/api/loops/set-aside/bring-back", { id: stale })).status).toBe(200);
+    expect((await admin("/admin/api/loops/set-aside/bring-back", { id: oldHeader })).status).toBe(404);
+    await sweepLoops(e, "person-ora");
+    expect((await row(stale)).status).toBe("open");
   });
 });

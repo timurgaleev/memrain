@@ -4,7 +4,9 @@
  *
  * One SQL text for both engines. A loop closes by changing its status, never
  * by deletion; `closed_by` is a short code (reply, owner, muted, unmuted,
- * page_deleted, staleness, expired, cancelled, not_reply_needed: the reply
+ * page_deleted, staleness (no activity for months, or for a promise read out of
+ * a page no longer current: freshness.ts), expired, cancelled, transactional (a
+ * promise read out of automated mail: transactional.ts), not_reply_needed: the reply
  * judge in reply-judge.ts found no reply owed; owner_not_needed and
  * owner_done: the owner said so from Telegram, core/telegram/actions.ts). Every read takes a source scope (source-scope.ts): the
  * operator passes none, a caller with no grant reads nothing.
@@ -17,6 +19,7 @@ import { replyCheckKeySql } from "./daemon.ts";
 import { holderSql } from "../speaker-owner.ts";
 import { detectCalendar, detectThread, LOOP_TYPES, type LoopSpec, type LoopSuppressions, type LoopType } from "./detect.ts";
 import { isLoopSignals, mergeThreadSignals, signalsActivityAt, type LoopSignals, type ThreadLoopSignals } from "./signals.ts";
+import { closeStaleExtracted } from "./freshness.ts";
 
 export type LoopStatus = "open" | "done" | "dropped" | "stale";
 export const LOOP_STATUSES: readonly LoopStatus[] = ["open", "done", "dropped", "stale"];
@@ -110,6 +113,8 @@ export async function sweepLoops(engine: Engine, sourceId: string, now: Date = n
   // expires on its own when the meeting starts, however early it was sent.
   result.closed += await closeWhere(engine, sourceId, `loop_type <> 'rsvp_owed' AND last_activity_at < $2::timestamptz`,
     [new Date(now.getTime() - LOOP_STALE_DAYS * 86_400_000).toISOString()], "stale", "staleness");
+  // A promise or decision read out of a page is current for days, not months.
+  result.closed += (await closeStaleExtracted(engine, sourceId, now)).closed;
 
   const since = new Date(now.getTime() - SWEEP_WINDOW_DAYS * 86_400_000).toISOString();
   const suppress = await loadSuppressions(engine, sourceId);
@@ -392,25 +397,37 @@ function toLoopRow(row: Record<string, unknown>): OpenLoopRow {
   };
 }
 
-/** Closes a reopen undoes: the reply judge's, and the owner's one-tap closes from Telegram. */
-export const REOPENABLE_CLOSES: readonly string[] = ["not_reply_needed", "owner_not_needed", "owner_done"];
+/**
+ * Closes a reopen undoes: the reply judge's, the owner's one-tap closes from
+ * Telegram, and for a promise or decision read out of a page the freshness
+ * close (staleness) and the automated-mail cleanup (transactional).
+ */
+export const REOPENABLE_CLOSES: readonly string[] = ["not_reply_needed", "owner_not_needed", "owner_done", "staleness", "transactional"];
+
+/** SQL: a closed loop (table alias with its dot, or empty) a reopen may undo; a staleness close only of a read-out loop. */
+const reopenableSql = (a: string, closesParam: string): string =>
+  `${a}status IN ('dropped', 'done', 'stale') AND ${a}closed_by = ANY(${closesParam}::text[])
+   AND (${a}closed_by NOT IN ('staleness', 'transactional') OR ${a}detector = 'llm_extract')`;
 
 /**
  * The owner puts back a loop the reply judge closed (closed_by
- * `not_reply_needed`) or the owner closed from Telegram (`owner_not_needed`,
- * `owner_done`). It reopens with the verdict `needed` stored for its current
- * state, so the judge leaves it alone until a newer message in the thread
- * makes it a new question. Null when no such loop is in scope; a loop closed
- * any other way is not touched. A dry run writes nothing.
+ * `not_reply_needed`), the owner closed from Telegram (`owner_not_needed`,
+ * `owner_done`), or that was set aside as no longer current or as automated
+ * mail (`staleness`, `transactional`, read-out loops only). It reopens with
+ * the verdict `needed` stored for its current state, so the judge leaves it
+ * alone until a newer message in the thread makes it a new question, and with
+ * kept_at, so the freshness close leaves it alone until a newer revision.
+ * Null when no such loop is in scope; a loop closed any other way is not
+ * touched. A dry run writes nothing.
  */
 export async function reopenJudgedLoop(engine: Engine, scope: SourceScope, id: number, opts: { dryRun?: boolean } = {}): Promise<OpenLoopRow | null> {
   const params: unknown[] = [id, [...REOPENABLE_CLOSES]];
-  const where = `WHERE id = $1 AND status IN ('dropped', 'done') AND closed_by = ANY($2::text[])${andSourceScope("source_id", scope, params)}${loopFolderSql("open_loops")}`;
+  const where = `WHERE id = $1 AND ${reopenableSql("", "$2")}${andSourceScope("source_id", scope, params)}${loopFolderSql("open_loops")}`;
   const r = await engine.query<Record<string, unknown>>(
     // scope: upstream `where` carries andSourceScope
     opts.dryRun
       ? `SELECT ${LOOP_COLUMNS} FROM open_loops ${where}`
-      : `UPDATE open_loops SET status = 'open', closed_at = NULL, closed_by = NULL,
+      : `UPDATE open_loops SET status = 'open', closed_at = NULL, closed_by = NULL, kept_at = NOW(),
                 reply_check = 'needed', reply_check_key = ${replyCheckKeySql("")}, reply_check_reason = 'reopened by the owner',
                 reply_checked_at = NOW(), updated_at = NOW()
           ${where} RETURNING ${LOOP_COLUMNS}`,
@@ -510,7 +527,7 @@ export async function closedLoops(
             l.due_at, l.opened_at, l.last_activity_at, l.closed_at, l.closed_by, l.reply_check, l.reply_check_reason,
             to_char(l.closed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') || '_' || l.id AS cursor
        FROM open_loops l LEFT JOIN pages p ON p.slug = l.page_slug
-      WHERE l.status IN ('dropped', 'done') AND l.closed_by = ANY($1::text[]) AND l.closed_at IS NOT NULL
+      WHERE ${reopenableSql("l.", "$1")} AND l.closed_at IS NOT NULL
         AND (l.page_slug IS NULL OR p.deleted_at IS NULL)${after}${only}${opts.excludeDiary ? ` AND ${notDiaryPageSql("p")}` : ""}${andSourceScope("l.source_id", scope, params)}${andFolderSlug("l.source_id", "l.page_slug")}${andFolderPage("l.page_slug")}${andFolderRow("fact", "l.fact_id")}
       ORDER BY l.closed_at DESC, l.id DESC
       LIMIT ${limit}`,
