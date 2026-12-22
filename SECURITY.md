@@ -105,6 +105,9 @@ opened and nothing is synced or queued.
 - **Hook endpoints.** `/hooks/telegram/…` and `/hooks/<integration>/<token>` (VoiceNotes and
   other webhooks) each check their own random secret; Memrain stores only its
   SHA-256 hash, and a wrong secret is a `404`.
+- **Unsubscribe links.** `/email/unsubscribe/<token>` in a digest email needs no
+  login. The token is signed, a `GET` changes nothing, and a `POST` can only
+  stop the digest to that one address.
 - **Admin routes** for connectors, notifications, autonomy and approvals sit
   behind the admin passkey session and its same-origin check on writes.
   Disconnect and delete everything need the account's name typed back, and

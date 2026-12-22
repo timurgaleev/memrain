@@ -40,7 +40,7 @@ export const NAV: readonly NavItem[] = [
     label: "Activity",
     tabs: [
       { name: "activity", label: "Status" },
-      { name: "notifications", label: "Notifications" },
+      { name: "notifications", label: "Notifications", also: ["digest"] },
       { name: "approvals", label: "Approvals" },
       { name: "autonomy", label: "Background tasks" },
       { name: "jobs", label: "Jobs" },

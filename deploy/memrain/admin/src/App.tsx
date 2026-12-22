@@ -36,6 +36,8 @@ import { useAsync } from "./hooks.ts";
 import { badgeText } from "./lib/notifications.ts";
 import { eventLabel, isPreAuthRoute, listOf } from "./lib/passkey.ts";
 import { buildHash, parseHash } from "./lib/route.ts";
+import { takeReturn } from "./lib/return-to.ts";
+import { DigestItemPage } from "./pages/DigestItem.tsx";
 import type { Route, RouteName } from "./lib/route.ts";
 import { NAV, navPlace } from "./lib/nav.ts";
 
@@ -196,7 +198,7 @@ export function App() {
   };
 
   if (page === "login") {
-    return <LoginPage onLogin={() => navigate("overview")} />;
+    return <LoginPage onLogin={() => { const back = takeReturn(); if (back !== null) window.location.hash = back; else navigate("overview"); }} />;
   }
   if (page === "enroll") {
     return <EnrollPage onDone={() => navigate("overview")} />;
@@ -396,6 +398,7 @@ export function App() {
         {page === "access" && <AccessPage />}
         {page === "collections" && <CollectionsPage />}
         {page === "features" && <FeaturesPage />}
+        {page === "digest" && <DigestItemPage param={route.param} />}
         {page === "settings" && <SettingsPage key={route.param ?? ""} param={route.param} />}
       </main>
       <CommandPalette open={paletteOpen} onClose={closePalette} />

@@ -2,7 +2,9 @@
  * `digest` as a scheduled daemon: every morning at the digest time
  * (MEMRAIN_DIGEST_TIME, 07:00 unless set) in the digest time zone, the
  * scheduler queues one run for each person, and the run sends their digest to
- * their own confirmed Telegram chats (core/digest/job.ts). Free: no model call.
+ * their own destinations: confirmed Telegram chats, and the Slack, Teams,
+ * Google Chat or email destinations they chose (core/digest/job.ts,
+ * destinations.ts). Free: no model call.
  *
  * The clock is the brain's digest zone (MEMRAIN_DIGEST_TIMEZONE, else
  * MEMRAIN_TIMEZONE, else Europe/Berlin). Each target carries that schedule;
@@ -88,6 +90,10 @@ export function recipientKey(memberId: string | null): string {
   return memberId === null ? OPERATOR_RECIPIENT : `${MEMBER_PREFIX}${memberId}`;
 }
 
+/** The owner's digest switch: telegram_bot.owner_digest, or with no bot row, whether they have an active non-Telegram destination. */
+export const OWNER_DIGEST_SQL = `COALESCE((SELECT b.owner_digest FROM telegram_bot b WHERE b.id = 1),
+  EXISTS (SELECT 1 FROM digest_destinations d WHERE d.recipient = 'operator' AND d.type <> 'telegram' AND d.state = 'active'))`;
+
 /**
  * Everyone who gets a digest, each with the schedule of their own morning, in
  * one query. Empty while MEMRAIN_DIGEST is off.
@@ -96,8 +102,10 @@ export async function digestTargets(engine: Pick<Engine, "query">, env: NodeJS.P
   if (!digestFeatureOn(env)) return [];
   const r = await engine.query<{ recipient: string; tz: string | null }>(
     `SELECT $1::text AS recipient, NULL::text AS tz
-      WHERE EXISTS (SELECT 1 FROM telegram_bot b WHERE b.id = 1 AND b.enabled AND b.connected_at IS NOT NULL AND b.owner_digest)
-        AND EXISTS (SELECT 1 FROM telegram_chats c WHERE c.state = 'approved' AND c.member_id IS NULL)
+      WHERE ${OWNER_DIGEST_SQL}
+        AND (EXISTS (SELECT 1 FROM telegram_bot b WHERE b.id = 1 AND b.enabled AND b.connected_at IS NOT NULL)
+             AND EXISTS (SELECT 1 FROM telegram_chats c WHERE c.state = 'approved' AND c.member_id IS NULL)
+             OR EXISTS (SELECT 1 FROM digest_destinations d WHERE d.recipient = $1 AND d.type <> 'telegram' AND d.state = 'active'))
      UNION ALL
      SELECT $2::text || m.id, NULL::text FROM members m
       WHERE m.digest_opt_in AND m.status = 'enabled' AND m.personal_source_id IS NOT NULL
@@ -111,10 +119,15 @@ export async function digestTargets(engine: Pick<Engine, "query">, env: NodeJS.P
   return r.rows.map(row => ({ sourceId: row.recipient, schedule: { cron, timezone: validTimeZone(row.tz) ?? brainZone } }));
 }
 
-/** Whether the person wants the digest: a member only after `/digest on`, the owner until `/digest off`. */
+/**
+ * Whether the person wants the digest: a member only after `/digest on`, the
+ * owner until `/digest off`. With no bot set up, the owner wants it while
+ * they have an active Slack, Teams, Google Chat or email destination (those
+ * are switched one by one).
+ */
 export async function digestWanted(engine: Pick<Engine, "query">, memberId: string | null): Promise<boolean> {
   const r = memberId === null
-    ? await engine.query<{ on: boolean }>(`SELECT owner_digest AS on FROM telegram_bot WHERE id = 1`)
+    ? await engine.query<{ on: boolean }>(`SELECT ${OWNER_DIGEST_SQL} AS on`)
     : await engine.query<{ on: boolean }>(`SELECT digest_opt_in AS on FROM members WHERE id = $1`, [memberId]);
   return r.rows[0]?.on === true;
 }

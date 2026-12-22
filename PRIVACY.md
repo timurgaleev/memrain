@@ -46,7 +46,8 @@ Credentials found in what is written are cut out before it is stored; the
 originals are kept encrypted with AES-256-GCM under the secret-store key,
 which lives in AWS Secrets Manager or a file only its owner can read, never in
 the database (see SECURITY.md). Connector credentials (Google and Microsoft
-refresh tokens, Slack bot tokens, API keys) are stored encrypted the same way
+refresh tokens, Slack bot tokens, API keys) and the outgoing mail server's
+password are stored encrypted the same way
 under the connector key.
 
 ## Where the data goes
@@ -99,7 +100,9 @@ configured region:
 Stored data stays in your AWS account. Query results go to the MCP client you
 connect, and with the default Cloudflare Tunnel, requests pass through
 Cloudflare. A connected connector calls only its provider's API with the
-stored credential. Telegram messages pass through Telegram's servers. An Ask
+stored credential. Telegram messages pass through Telegram's servers. A morning
+digest sent to Slack, Teams, Google Chat or email passes through that service or
+the mail server the operator set, and holds names, subjects and reasons. An Ask
 answer the operator shares by link can be read by anyone who has the link
 until the operator revokes it. Owner notifications, when the operator sets
 `MEMRAIN_NOTIFY_WEBHOOK_URL`, send the configured receiver a signed pointer

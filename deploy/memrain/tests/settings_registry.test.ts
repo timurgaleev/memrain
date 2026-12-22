@@ -55,8 +55,12 @@ describe("settings registry", () => {
       "MEMRAIN_DIGEST", "MEMRAIN_DIGEST_TIME", "MEMRAIN_DIGEST_TIMEZONE",
       "MEMRAIN_LOOPS_EXTRACT", "MEMRAIN_LOOPS_EXTRACT_CHATS", "MEMRAIN_LOOPS_EXTRACT_MAIL", "MEMRAIN_LOOPS_EXTRACT_MEETINGS", "MEMRAIN_LOOPS_EXTRACT_VOICE",
       "MEMRAIN_LOOPS_FRESH_DAYS", "MEMRAIN_OWNER_NAMES", "MEMRAIN_PUBLISHED_FEEDS", "MEMRAIN_RERANK", "MEMRAIN_RERANK_PROVIDER",
+      "MEMRAIN_SMTP_FROM", "MEMRAIN_SMTP_HOST", "MEMRAIN_SMTP_PORT", "MEMRAIN_SMTP_SECURITY", "MEMRAIN_SMTP_USER",
     ]);
     expect(settingDef("MEMRAIN_RERANK_PROVIDER")?.risk).toBe("step_up");
+    // Where email goes is a step-up; opening a private relay is environment only.
+    expect(settingDef("MEMRAIN_SMTP_HOST")?.risk).toBe("step_up");
+    expect(settingDef("MEMRAIN_SMTP_ALLOW_PRIVATE")?.class).toBe("infra");
     const mask = settingDef("MEMRAIN_PUBLISHED_FEEDS")!.mask!;
     expect(mask("https://a.example/feed/abc123def456ghi789?token=s3cret https://user:pw@b.example/rss"))
       .toBe("https://a.example/feed/…?token=… …");

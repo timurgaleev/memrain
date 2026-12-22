@@ -76,7 +76,7 @@ describe("memrain connectors rotate-kek", () => {
   it("re-seals every row under the new key and prints counts, never key material", async () => {
     expect(await runConnectors({ sub: "rotate-kek", configPath: cfgPath, oldKekFile: oldFile, newKekFile: newFile, json: true })).toBe(0);
     const out = JSON.parse(String(log.mock.calls.at(-1)![0]));
-    expect(out).toEqual({ ok: true, from: kekFromBytes(OLD).id, to: kekFromBytes(NEW).id, credentials: 1, revocations: 0, oauth_clients: 0, oauth_states: 0, notification_channels: 0, telegram_bot: 1 });
+    expect(out).toEqual({ ok: true, from: kekFromBytes(OLD).id, to: kekFromBytes(NEW).id, credentials: 1, revocations: 0, oauth_clients: 0, oauth_states: 0, notification_channels: 0, telegram_bot: 1, email_secrets: 0 });
     expect(printed()).not.toContain(NEW.toString("base64"));
     expect(printed()).not.toContain("cli-live");
     const s = open();

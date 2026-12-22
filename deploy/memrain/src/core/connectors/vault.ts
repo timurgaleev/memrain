@@ -158,6 +158,16 @@ export function notificationChannelAad(channelId: number | string, type: string,
   return `memrain:notification-channel:v1|${channelId}|${type}|${kekId}`;
 }
 
+/** AAD of the SMTP password: binds it to the server and user it was given for, so it is never sent anywhere else. */
+export function smtpPasswordAad(host: string, user: string, kekId: string): string {
+  return `memrain:smtp-password:v1|${host}|${user}|${kekId}`;
+}
+
+/** AAD of the key that signs List-Unsubscribe links (the single email_transport row). */
+export function emailUnsubscribeKeyAad(kekId: string): string {
+  return `memrain:email-unsubscribe-key:v1|${kekId}`;
+}
+
 export function seal(kek: Kek, plaintext: string, aad: string): Sealed {
   const nonce = randomBytes(NONCE_BYTES);
   const cipher = createCipheriv("aes-256-gcm", kek.key, nonce, { authTagLength: TAG_BYTES });

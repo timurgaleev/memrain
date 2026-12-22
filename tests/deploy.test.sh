@@ -103,6 +103,8 @@ case "$1" in
         exit 0 ;;
       ps)
         if [ -e "$S/ps_fails" ]; then rm -f "$S/ps_fails"; echo "ps failed" >&2; exit 1; fi
+        # The ingress is listed as running only from the second look on.
+        if [ -e "$S/ingress_up" ] && [ -e "$S/ingress_late" ]; then rm -f "$S/ingress_late"; echo memrain; exit 0; fi
         if [ -e "$S/ingress_up" ]; then cat "$S/running_after" 2>/dev/null; exit 0; fi
         while read -r svc; do
           case "$svc" in
@@ -394,6 +396,14 @@ if [ "$ec" -eq 1 ] && grep -q 'not running after the ingress start: cloudflared'
   pass "ingress service not running: exit 1"
 else
   die "running-services check (exit $ec)"; cat "$WS/out.log"
+fi
+
+# ... but one that needs a moment to be listed as running does not.
+ws_new; touch "$S/ingress_late"
+if run_deploy && grep -q 'ingress up' "$WS/out.log"; then
+  pass "ingress service running a moment later: deploy succeeds"
+else
+  die "late ingress"; cat "$WS/out.log"
 fi
 
 # 13. A log line printed before the status JSON does not break the gates.

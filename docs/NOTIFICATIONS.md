@@ -4,7 +4,7 @@ Memrain tells the owner when something needs attention: a connector that lost
 its authorization, deletions held for confirmation, or something that simply
 stopped working. Every notification shows on the admin **Notifications** page
 and in `memrain doctor` (`notifications`). Channels send it on to Telegram,
-Slack, Teams or a signed webhook.
+Slack, Teams, Google Chat or a signed webhook.
 
 A notification is a pointer, not a copy. It holds a kind, a reference (an
 account id, a source, a path) and a link into the admin. Messages are built
@@ -52,7 +52,7 @@ others.
 
 ## Channels
 
-The **Channels** card on the Notifications page lists every channel and
+The **Channels** card under **Sources → Channels** lists every channel and
 whether it is sending. For each channel you can:
 
 - choose **Health alerts only**, to skip the other kinds;
@@ -96,7 +96,7 @@ anywhere.
 
 1. In Slack, create an app with **Incoming Webhooks** on, add a webhook to the
    channel, and copy its URL (`https://hooks.slack.com/services/...`).
-2. On the Notifications page, under **Add a channel**, pick Slack, paste the
+2. Under **Sources → Channels**, select **Add a channel**, pick Slack, paste the
    URL, name it, and select **Add channel**. The admin asks for your passkey
    when the session needs a step-up.
 3. Select **Send test**.
@@ -109,6 +109,20 @@ gives (`https://<name>.<region>.logic.azure.com/workflows/...`). A classic
 Incoming Webhook connector URL (`https://<tenant>.webhook.office.com/webhookb2/...`)
 also works while Microsoft still runs them. Add it as for Slack, picking
 Teams. Messages arrive as an Adaptive Card with one line of text.
+
+### Google Chat
+
+In the Google Chat space, open **Apps & integrations**, then **Webhooks**, add
+one and copy its URL
+(`https://chat.googleapis.com/v1/spaces/<space>/messages?key=...&token=...`).
+Add it as for Slack, picking Google Chat.
+
+### The morning digest in a channel
+
+A Slack, Teams or Google Chat channel can also carry your morning digest:
+tick it under **Features → Morning digest → Send to** (see
+[DIGEST.md](./DIGEST.md)). Everyone who can read the channel sees your whole
+digest (names, subjects, reasons), so use a channel only you read.
 
 ### Signed webhook
 
@@ -124,9 +138,38 @@ and refused when any answer is loopback, private or link-local, the
 connection goes to that same address, no redirect is followed, at most 64 KiB
 of the answer is read, and the POST times out after 10 seconds.
 
+## Email delivery
+
+The morning digest can also go out by email, through an SMTP server you
+choose. Set it up in **Sources → Channels → Email**: the server, port,
+connection security, user name, password and From address, then **Send test
+email**, which goes to your own address.
+
+- **Use your own domain.** The From address should be on a domain you
+  control, with SPF and DKIM set up for it at your mail provider; without
+  them digests land in spam.
+- **Microsoft 365 and Google Workspace** restrict plain SMTP sign-in. Use an
+  app password for the account, where your admin allows it, or a sending
+  relay: Amazon SES (SMTP credentials from the SES console), Postmark or
+  Mailgun each give a server, a user and a password for this form.
+- **Always encrypted.** Port 587 uses STARTTLS and port 465 TLS; a server
+  that does not offer encryption is refused, and its certificate is checked.
+  Mail goes only to a public address, resolved once per send (a relay on the
+  same host or network needs `MEMRAIN_SMTP_ALLOW_PRIVATE`, docs/CONFIGURATION.md).
+- **The password is sealed** in the connector vault, never shown again, and
+  kept only for the server and user it was saved with: change either and
+  enter it again.
+- **Unsubscribe in one click.** Every digest email carries `List-Unsubscribe`
+  and `List-Unsubscribe-Post` (RFC 8058), so the mail client's unsubscribe
+  button works. Opening the link only shows a page with a button; the button
+  stops the digest at that address. No email has a tracking pixel.
+- **Bounces.** When the receiving server refuses the address three times in
+  a row, Memrain stops sending to it and opens an `email_bouncing`
+  notification. Check the address and switch it on again.
+
 ## How channel URLs are kept
 
-A Slack or Teams webhook URL is a credential: whoever has it can post into
+A Slack, Teams or Google Chat webhook URL is a credential: whoever has it can post into
 the channel. Memrain keeps it as follows:
 
 - **Sealed.** The URL is encrypted in the connector vault (AES-256-GCM under
@@ -135,8 +178,9 @@ the channel. Memrain keeps it as follows:
 - **Never shown again.** Only the URL's host is shown. The URL is never
   returned by the API or written to a log.
 - **Checked against known hosts.** It must be https to `hooks.slack.com`,
-  `*.webhook.office.com` or `*.logic.azure.com`, in their URL shape, with no
-  credentials, port or fragment.
+  `*.webhook.office.com`, `*.logic.azure.com` or `chat.googleapis.com`
+  (`/v1/spaces/<space>/messages` with only `key` and `token`), in their URL
+  shape, with no credentials, port or fragment.
 - **Sent safely.** Each send resolves the host once and refuses a loopback,
   private or link-local address. It connects to that same address, follows no
   redirect, reads at most 64 KiB of the answer and times out after 10

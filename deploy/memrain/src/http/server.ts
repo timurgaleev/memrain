@@ -68,6 +68,7 @@ import { handleAdminEventsRoute } from "./admin-events.ts";
 import type { AuthInfo } from "../core/auth-info.ts";
 import { assertNotWrapped } from "../core/startup-guard.ts";
 import { handleShareView } from "./share.ts";
+import { handleEmailUnsubscribe } from "./email-unsubscribe.ts";
 
 /** RFC 6749 §5.2-style throttle response for the rate-limited OAuth endpoints. */
 function rateLimited(): Response {
@@ -774,6 +775,8 @@ export function startServer(opts: ServerOptions): ServerHandle {
       }
       const shared = await handleShareView(req, url, opts.storage);
       if (shared) return shared;
+      const unsubscribed = await handleEmailUnsubscribe(req, url, opts.storage.engine());
+      if (unsubscribed) return unsubscribed;
       if (adminAuth && (url.pathname === "/admin" || url.pathname.startsWith("/admin/"))) {
         // A1 auth routes, then A2 data/provisioning routes (each gates on
         // requireAdmin itself). The embedded SPA (B/C) dispatches here later.

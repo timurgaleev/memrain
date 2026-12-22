@@ -163,9 +163,10 @@ describe("needs first", () => {
     expect(missingNeeds(card("reply-judge"), ctx({ connectors: connectors([{ services: ["gmail"] }]), daemons: daemons(true) }))).toEqual([]);
   });
 
-  it("asks for the owner's own linked Telegram chat, background tasks and the digest task", () => {
+  // The digest also goes to Slack, Teams, Google Chat or email (its Send to list), so Telegram is no longer a need.
+  it("asks for background tasks and the digest task", () => {
     const off = ctx({ settings: [s({ key: "MEMRAIN_DAEMONS", value: "0" })], telegram: telegram(true, false), daemons: daemons(false) });
-    expect(missingNeeds(card("digest"), off).map((m) => m.text)).toEqual(["Telegram linked to your chat", "background tasks on", "the “Morning digest” task on"]);
+    expect(missingNeeds(card("digest"), off).map((m) => m.text)).toEqual(["background tasks on", "the “Morning digest” task on"]);
     expect(missingNeeds(card("digest"), ctx({ telegram: telegram(true, true), daemons: daemons(true) }))).toEqual([]);
   });
 

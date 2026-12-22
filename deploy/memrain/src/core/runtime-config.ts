@@ -64,6 +64,8 @@ export const ENV_ONLY_KEYS: ReadonlySet<string> = new Set([
   "MEMRAIN_PG_SSLMODE",
   "MEMRAIN_PG_SSL_ROOT_CERT",
   "MEMRAIN_EVENT_LOOP_WATCHDOG_MS",
+  // Lets the SMTP client reach a private or loopback address: a stored row must never open that egress.
+  "MEMRAIN_SMTP_ALLOW_PRIVATE",
   "MEMRAIN_CONNECTOR_KEK",
   "MEMRAIN_CONNECTOR_KEK_FILE",
   "MEMRAIN_GOOGLE_OAUTH_CLIENT_SECRET",

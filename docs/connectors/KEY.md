@@ -122,8 +122,9 @@ line in `deploy/.secrets/memrain.env` (mode 0400) instead, and do not run
 ## Replace the key (rotate)
 
 `memrain connectors rotate-kek` reseals every stored credential, OAuth client
-secret, pending connect, Slack or Teams channel URL and the Telegram bot token
-under a new key in one database transaction. If any row fails to open,
+secret, pending connect, Slack, Teams or Google Chat channel URL, the Telegram
+bot token and the outgoing mail password under a new key in one database
+transaction. If any row fails to open,
 nothing changes and the old key keeps working. Rows already under the new key
 are skipped, so running it twice is harmless.
 

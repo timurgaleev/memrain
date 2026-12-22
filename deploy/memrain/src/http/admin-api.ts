@@ -54,11 +54,13 @@ import { isSameOriginPost } from "./same-origin.ts";
 import { handleAdminTool } from "./admin-tool.ts";
 import { defaultConnectorDeps, handleAdminConnectors } from "./admin-connectors.ts";
 import { handleAdminNotifications } from "./admin-notifications.ts";
+import { handleAdminDigest } from "./digest-routes.ts";
 import { handleAdminWebhooks } from "./admin-webhooks.ts";
 import { isValidKind } from "../core/jobs/handlers.ts";
 import { classifyJobError } from "../core/jobs/error-classify.ts";
 import { VOICENOTES_WEBHOOK_JOB_KIND, voicenotesErrorCode } from "../core/webhooks/voicenotes-job.ts";
 import { handleAdminTelegram } from "./admin-telegram.ts";
+import { handleAdminEmail } from "./admin-email.ts";
 import { handleSetAside } from "./set-aside.ts";
 import { handleAdminEval } from "./admin-eval.ts";
 import { handleAdminApprovals } from "./admin-approvals.ts";
@@ -240,6 +242,8 @@ const STEP_UP_PATTERNS: readonly RegExp[] = [
   // A Slack or Teams incoming-webhook URL is a credential to post into that channel; changing or removing a
   // channel can silence the alerts, so a stolen session alone must not do it.
   /^\/admin\/api\/notifications\/channels(?:\/(?:update|remove))?$/,
+  // The SMTP password is a credential; a stolen session alone must not replace it.
+  /^\/admin\/api\/email\/password$/,
 ];
 
 /**
@@ -516,8 +520,18 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
     if (r) return r;
   }
 
+  if (p === "/admin/api/email" || p.startsWith("/admin/api/email/")) {
+    const r = await handleAdminEmail(req, url, engine);
+    if (r) return r;
+  }
+
   if (p.startsWith("/admin/api/loops/set-aside")) {
     const r = await handleSetAside(req, url, "/admin/api/loops/set-aside", engine).catch((e: unknown) => serverError("set-aside", e));
+    if (r) return r;
+  }
+
+  if (p.startsWith("/admin/api/digest/")) {
+    const r = await handleAdminDigest(req, p, engine);
     if (r) return r;
   }
 

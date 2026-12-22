@@ -217,9 +217,6 @@ export function escapeHtml(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
-/** One line of outside text, escaped. */
-const safe = (s: string) => escapeHtml(oneLine(s));
-
 const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
 const noon = (date: string) => new Date(`${date}T12:00:00Z`);
@@ -316,12 +313,42 @@ function shownReasonText(reason: string | null | undefined): string | null {
   return text === "reopened by the owner" ? "reopened by you" : text;
 }
 
-/** One numbered item: its title line, and its italic line (reason, then since when or when due). */
-function itemLines(n: number, l: DigestLoop, date: string, tz: string): string {
+/** One numbered item as every renderer shows it: plain text, one line each, not escaped yet. */
+export interface DigestItemView {
+  n: number;
+  loop: DigestLoop;
+  /** The bold name; null when the item shows its summary as it is (`text`). */
+  name: string | null;
+  /** The subject after the name ("" for none), or the whole summary when `name` is null. */
+  text: string;
+  /** The italic line: the reason, then since when or when due. */
+  meta: string;
+}
+
+/** A digest as every renderer shows it: the same copy in Telegram, Slack, Teams, Google Chat and email. */
+export interface DigestView {
+  /** "Friday", for the closing line. */
+  weekday: string;
+  /** "Friday, 11 December". */
+  dateLine: string;
+  /** Nothing to show: the calm "Nothing waits for you today." */
+  empty: boolean;
+  /** "2 meetings · 3 things wait for you" (after "Good morning."). */
+  headline: string;
+  events: { lines: Array<{ time: string; title: string; organizer: string | null }>; more: number } | null;
+  promises: { items: DigestItemView[]; more: number } | null;
+  waiting: { items: DigestItemView[]; more: number } | null;
+  /** The italic line about items not checked yet, or null. */
+  unchecked: string | null;
+}
+
+export const EMPTY_HEADLINE = "Nothing waits for you today.";
+export const QUIET_LINE = "Enjoy the quiet.";
+export const closingLine = (v: Pick<DigestView, "weekday">) => `That's everything. Have a good ${v.weekday}.`;
+
+/** One numbered item's view: its title (bold name and subject, or the summary) and its italic line. */
+function itemView(n: number, l: DigestLoop, date: string, tz: string): DigestItemView {
   const parts = itemParts(l);
-  const title = parts === null
-    ? safe(l.summary)
-    : `<b>${safe(parts.name)}</b>${oneLine(parts.subject) === "" ? "" : ` — ${safe(parts.subject)}`}`;
   let when = `since ${dayMonth(localDateTime(new Date(l.openedAt), tz).date)}`;
   if (l.dueAt !== null) {
     const d = daysUntil(l.dueAt, date, tz);
@@ -329,7 +356,50 @@ function itemLines(n: number, l: DigestLoop, date: string, tz: string): string {
     when = `due ${d === 0 ? "today" : d === 1 ? "tomorrow" : d > 1 && d < 7 ? weekdayOf(dueDay) : dayMonth(dueDay)}`;
   }
   const reason = shownReasonText(l.reason) ?? (l.loopType === "rsvp_owed" ? "asks for your answer" : null);
-  return `${n}. ${title}\n<i>${reason !== null ? `${escapeHtml(reason)} · ` : ""}${when}</i>`;
+  return {
+    n, loop: l,
+    name: parts === null ? null : oneLine(parts.name),
+    text: parts === null ? oneLine(l.summary) : oneLine(parts.subject),
+    meta: `${reason !== null ? `${reason} · ` : ""}${when}`,
+  };
+}
+
+/** The digest's content, section by section, before any format is applied. */
+export function digestView(data: DigestData, date: string, tz: string): DigestView {
+  const weekday = weekdayOf(date);
+  const dateLine = `${weekday}, ${noon(date).getUTCDate()} ${MONTHS[noon(date).getUTCMonth()]}`;
+  const unchecked = data.unchecked ?? 0;
+  const things = data.promisesTotal + data.waitingTotal;
+  const empty = data.events.length === 0 && data.promises.length === 0 && data.waiting.length === 0 && unchecked === 0;
+  const counts: string[] = [];
+  if (data.eventsTotal > 0) counts.push(`${data.eventsTotal} meeting${data.eventsTotal === 1 ? "" : "s"}`);
+  counts.push(things === 0 ? (counts.length > 0 ? "nothing waits for you" : "Nothing waits for you")
+    : `${things} thing${things === 1 ? " waits" : "s wait"} for you`);
+  const shownEvents = data.events.slice(0, DIGEST_TOP);
+  const shown = shownLoops(data);
+  let n = 0;
+  const promises = shown.promises.map(p => itemView(++n, p, date, tz));
+  const waiting = shown.waiting.map(w => itemView(++n, w, date, tz));
+  const listed = data.promises.length + data.waiting.length > 0;
+  return {
+    weekday, dateLine, empty,
+    headline: empty ? EMPTY_HEADLINE : counts.join(" · "),
+    events: shownEvents.length === 0 ? null : {
+      lines: shownEvents.map(e => ({ time: e.allDay ? "All day" : localDateTime(new Date(e.at), tz).clock, title: oneLine(e.title), organizer: e.organizer ? oneLine(e.organizer) : null })),
+      more: Math.max(0, data.eventsTotal - shownEvents.length),
+    },
+    promises: promises.length === 0 ? null : { items: promises, more: Math.max(0, data.promisesTotal - promises.length) },
+    waiting: waiting.length === 0 ? null : { items: waiting, more: Math.max(0, data.waitingTotal - waiting.length) },
+    unchecked: unchecked === 0 ? null : listed
+      ? `Plus ${unchecked} more I haven't checked yet.`
+      : `${unchecked} thing${unchecked === 1 ? "" : "s"} I haven't checked yet.`,
+  };
+}
+
+/** One numbered item in Telegram HTML: its title line, and its italic line. */
+function itemLines(i: DigestItemView): string {
+  const title = i.name === null ? escapeHtml(i.text) : `<b>${escapeHtml(i.name)}</b>${i.text === "" ? "" : ` — ${escapeHtml(i.text)}`}`;
+  return `${i.n}. ${title}\n<i>${escapeHtml(i.meta)}</i>`;
 }
 
 /**
@@ -341,48 +411,29 @@ function itemLines(n: number, l: DigestLoop, date: string, tz: string): string {
  * line.
  */
 export function formatDigest(data: DigestData, date: string, tz: string): string {
-  const weekday = weekdayOf(date);
-  const dateLine = `${weekday}, ${noon(date).getUTCDate()} ${MONTHS[noon(date).getUTCMonth()]}`;
-  const unchecked = data.unchecked ?? 0;
-  const things = data.promisesTotal + data.waitingTotal;
-  if (data.events.length === 0 && data.promises.length === 0 && data.waiting.length === 0 && unchecked === 0) {
-    return `☀️ <b>Good morning.</b> Nothing waits for you today.\n${dateLine}\n\nEnjoy the quiet.`;
-  }
-  const counts: string[] = [];
-  if (data.eventsTotal > 0) counts.push(`${data.eventsTotal} meeting${data.eventsTotal === 1 ? "" : "s"}`);
-  counts.push(things === 0 ? (counts.length > 0 ? "nothing waits for you" : "Nothing waits for you")
-    : `${things} thing${things === 1 ? " waits" : "s wait"} for you`);
+  const v = digestView(data, date, tz);
+  if (v.empty) return `☀️ <b>Good morning.</b> ${EMPTY_HEADLINE}\n${v.dateLine}\n\n${QUIET_LINE}`;
 
   // Blocks the cut keeps or drops whole; "" is a blank line.
-  const blocks: string[] = [`☀️ <b>Good morning.</b> ${counts.join(" · ")}\n${dateLine}`];
-  const more = (shown: number, total: number) => { if (total > shown) blocks.push(`and ${total - shown} more`); };
-  if (data.events.length > 0) {
-    const shown = data.events.slice(0, DIGEST_TOP);
+  const blocks: string[] = [`☀️ <b>Good morning.</b> ${v.headline}\n${v.dateLine}`];
+  const more = (n: number) => { if (n > 0) blocks.push(`and ${n} more`); };
+  if (v.events) {
     blocks.push("", "<b>📅 Today</b>");
-    for (const e of shown) {
-      blocks.push(`${e.allDay ? "All day" : localDateTime(new Date(e.at), tz).clock}  ${safe(e.title)}${e.organizer ? ` · ${safe(e.organizer)}` : ""}`);
-    }
-    more(shown.length, data.eventsTotal);
+    for (const e of v.events.lines) blocks.push(`${e.time}  ${escapeHtml(e.title)}${e.organizer ? ` · ${escapeHtml(e.organizer)}` : ""}`);
+    more(v.events.more);
   }
-  const shown = shownLoops(data);
-  let n = 0;
-  if (shown.promises.length > 0) {
+  if (v.promises) {
     blocks.push("", "<b>🤝 Your promises</b>");
-    for (const p of shown.promises) blocks.push(itemLines(++n, p, date, tz));
-    more(shown.promises.length, data.promisesTotal);
+    for (const p of v.promises.items) blocks.push(itemLines(p));
+    more(v.promises.more);
   }
-  if (shown.waiting.length > 0) {
+  if (v.waiting) {
     blocks.push("", "<b>✉️ Waiting on you</b>");
-    for (const w of shown.waiting) blocks.push(itemLines(++n, w, date, tz));
-    more(shown.waiting.length, data.waitingTotal);
+    for (const w of v.waiting.items) blocks.push(itemLines(w));
+    more(v.waiting.more);
   }
-  if (unchecked > 0) {
-    const listed = data.promises.length + data.waiting.length > 0;
-    blocks.push("", listed
-      ? `<i>Plus ${unchecked} more I haven't checked yet.</i>`
-      : `<i>${unchecked} thing${unchecked === 1 ? "" : "s"} I haven't checked yet.</i>`);
-  }
-  blocks.push("", `That's everything. Have a good ${weekday}.`);
+  if (v.unchecked !== null) blocks.push("", `<i>${v.unchecked}</i>`);
+  blocks.push("", closingLine(v));
 
   const full = blocks.join("\n");
   if (full.length <= TELEGRAM_MESSAGE_MAX) return full;

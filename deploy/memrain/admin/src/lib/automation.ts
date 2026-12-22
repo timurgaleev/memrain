@@ -1278,6 +1278,17 @@ export function telegramConnection(bot: Pick<TelegramBotView, "configured" | "co
   return webhook.state === "ok" ? "connected" : "drifted";
 }
 
+/** GET /admin/api/email: whether email can send and what is missing; never the password. */
+export interface EmailReport {
+  ready: boolean;
+  problems: string[];
+  vault: { ready: true } | { ready: false; reason: string };
+  password: { set: boolean; stale: boolean; updated_at: string | null };
+  needs_password: boolean;
+  owner_email: string | null;
+  unsubscribe_links: boolean;
+}
+
 export interface TelegramReport {
   bot: TelegramBotView;
   webhook: TelegramWebhookView | null;

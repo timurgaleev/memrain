@@ -157,12 +157,13 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
     title: "Mail and messages",
     features: [
       {
-        id: "digest", name: "Morning digest", purpose: "Today's events, open promises and replies owed, on Telegram every morning.",
-        help: "One message a morning to your confirmed Telegram chats: today's calendar, open promises and what waits on you. "
+        id: "digest", name: "Morning digest", purpose: "Today's events, open promises and replies owed, every morning on Telegram, Slack, Teams, Google Chat or email.",
+        help: "One message a morning, wherever you choose under Send to: today's calendar, open promises and what waits on you. "
           + "A day with nothing in it gets a short \"Nothing waits for you\" message. "
-          + "Each item has Done and Not needed buttons, with Undo after a press, and a reply to the digest (\"2 and 3 are done\") closes what it names. "
-          + "It goes out at the time and in the time zone set here. Send /digest off in your chat to stop it, /digest on to start it again.",
-        needs: [{ kind: "telegram" }, daemons, { kind: "task", daemon: "digest", label: "Morning digest" }],
+          + "On Telegram each item has Done and Not needed buttons, with Undo after a press, and a reply to the digest (\"2 and 3 are done\") closes what it names. "
+          + "In Slack, Teams, Google Chat and email each item links to its page here, which asks you to sign in and has the same buttons. "
+          + "It goes out at the time and in the time zone set here. Send /digest off in your Telegram chat to stop it, /digest on to start it again.",
+        needs: [daemons, { kind: "task", daemon: "digest", label: "Morning digest" }],
         items: [
           { key: "MEMRAIN_DIGEST", name: "Send it" },
           { key: "MEMRAIN_DIGEST_TIME", name: "Time", kind: "time" },
@@ -174,7 +175,7 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
         help: "A cheap model looks at each reply, invitation, promise and decision Memrain thinks waits on you, together with what your brain knows about the person: what you wrote to them later in other mail or chats, earlier items with them and how you ended those, their person page, and later notes and meetings that name them. It closes what does not need you and keeps a short reason. The digest then lists only what does, and counts what is not checked yet. Each closed item keeps its reason, and a newer message from the person brings it back for a fresh look. See and bring back anything it set aside under Activity → Notifications, in What Memrain set aside.",
         needs: [{ kind: "mailbox" }, daemons, { kind: "task", daemon: "loops_reply_judge", label: "Close what needs no answer" }],
         link: { href: "#notifications", label: "See what it set aside" },
-        items: [{ key: "MEMRAIN_LOOPS_REPLY_JUDGE", gated: true, cost: (c) => `Haiku, up to ${c("MEMRAIN_DAEMON_LOOPS_REPLY_JUDGE_MAX_USD_PER_DAY", "1")} a day` }],
+        items: [{ key: "MEMRAIN_LOOPS_REPLY_JUDGE", name: "Set them aside", gated: true, cost: (c) => `Haiku, up to ${c("MEMRAIN_DAEMON_LOOPS_REPLY_JUDGE_MAX_USD_PER_DAY", "1")} a day` }],
       },
       {
         id: "conversation-loops", name: "Promises and to-dos from conversations",

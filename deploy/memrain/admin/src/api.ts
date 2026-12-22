@@ -2,6 +2,8 @@ import { normalizeToolResponse, ToolError } from "./lib/tool-result.ts";
 import { expectOk, passkeyFetch, ApiError } from "./lib/passkey-fetch.ts";
 import type { ClientGrant, GrantSource } from "./components/ClientGrant.tsx";
 import type { SetAsideKind, SetAsidePage } from "./lib/set-aside.ts";
+import type { DigestDestinations, DigestItem } from "./admin-types.ts";
+import { rememberReturn } from "./lib/return-to.ts";
 
 const BASE = "";
 
@@ -15,6 +17,7 @@ async function apiFetch(path: string, options?: RequestInit) {
     headers: { "Content-Type": "application/json", ...options?.headers },
   });
   if (res.status === 401) {
+    rememberReturn(window.location.hash);
     window.location.hash = "#login";
     throw new Error("Unauthorized");
   }
@@ -112,7 +115,7 @@ export const api = {
   markNotificationsRead: (ids: number[] | "all") =>
     apiFetch("/admin/api/notifications/read", { method: "POST", body: JSON.stringify(ids === "all" ? { all: true } : { ids }) }),
   notificationChannels: (signal?: AbortSignal) => apiFetch("/admin/api/notifications/channels", signal ? { signal } : undefined),
-  addNotificationChannel: (body: { type: "slack" | "teams"; url: string; label?: string; kinds: "all" | "health"; recovery: boolean }) =>
+  addNotificationChannel: (body: { type: "slack" | "teams" | "google_chat"; url: string; label?: string; kinds: "all" | "health"; recovery: boolean }) =>
     apiFetch("/admin/api/notifications/channels", { method: "POST", body: JSON.stringify(body) }),
   updateNotificationChannel: (id: number, patch: { kinds?: "all" | "health"; recovery?: boolean; label?: string }) =>
     apiFetch("/admin/api/notifications/channels/update", { method: "POST", body: JSON.stringify({ id, ...patch }) }),
@@ -120,6 +123,16 @@ export const api = {
     apiFetch("/admin/api/notifications/channels/remove", { method: "POST", body: JSON.stringify({ id }) }),
   testNotificationChannel: (id: number) =>
     apiFetch("/admin/api/notifications/channels/test", { method: "POST", body: JSON.stringify({ id }) }),
+  digestDestinations: (): Promise<DigestDestinations> => apiFetch("/admin/api/digest/destinations"),
+  setDigestDestination: (id: number, on: boolean): Promise<DigestDestinations> =>
+    apiFetch("/admin/api/digest/destinations", { method: "POST", body: JSON.stringify({ id, on }) }),
+  setDigestChannel: (channelId: number, on: boolean): Promise<DigestDestinations> =>
+    apiFetch("/admin/api/digest/destinations/channel", { method: "POST", body: JSON.stringify({ channel_id: channelId, on }) }),
+  setDigestEmail: (address: string | null): Promise<DigestDestinations> =>
+    apiFetch("/admin/api/digest/destinations/email", { method: "POST", body: JSON.stringify({ address }) }),
+  digestItem: (ref: string): Promise<{ item: DigestItem }> => apiFetch(`/admin/api/digest/item/${encodeURIComponent(ref)}`),
+  actOnDigestItem: (ref: string, action: "done" | "not_needed" | "reopen"): Promise<{ item: DigestItem; result: string }> =>
+    apiFetch(`/admin/api/digest/item/${encodeURIComponent(ref)}`, { method: "POST", body: JSON.stringify({ action }) }),
   evalCandidates: (signal?: AbortSignal) => apiFetch("/admin/api/eval/candidates", signal ? { signal } : undefined),
   evalPreview: (target: { candidate_id: number } | { query: string }) =>
     apiFetch("/admin/api/eval/preview", { method: "POST", body: JSON.stringify(target) }),

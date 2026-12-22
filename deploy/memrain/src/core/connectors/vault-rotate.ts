@@ -1,16 +1,18 @@
 /**
  * Re-seal every connector secret, every redacted original the secret store
  * keeps under the same key, every Slack or Teams notification channel URL and
- * the Telegram bot token, under a new key-encryption key.
+ * the Telegram bot token, the SMTP password and the key that signs email
+ * unsubscribe links, under a new key-encryption key.
  *
- * All six tables are rewritten in one transaction: if any row fails to open
+ * Every table is rewritten in one transaction: if any row fails to open
  * under the old key (damaged, or sealed by a key that is not loaded) nothing is
  * changed and every row stays readable with the old key. Rows already under
  * the new key are skipped, so a rotation that is run again is a no-op.
  */
 import type { Engine } from "../engine/interface.ts";
 import {
-  credentialAad, notificationChannelAad, oauthClientAad, oauthStateAad, seal, telegramBotTokenAad, unseal, type Kek,
+  credentialAad, emailUnsubscribeKeyAad, notificationChannelAad, oauthClientAad, oauthStateAad, seal, smtpPasswordAad, telegramBotTokenAad,
+  unseal, type Kek,
 } from "./vault.ts";
 import { secretStoreAad } from "../secret-store.ts";
 
@@ -23,6 +25,8 @@ export interface RotationResult {
   secretOriginals: number;
   notificationChannels: number;
   telegramBot: number;
+  /** The SMTP password and the unsubscribe signing key (email_transport). */
+  emailSecrets: number;
 }
 
 interface SealedRow {
@@ -33,7 +37,7 @@ interface SealedRow {
 
 export async function rotateKek(engine: Engine, oldKeys: Kek | readonly Kek[], next: Kek): Promise<RotationResult> {
   return engine.transaction(async (tx) => {
-    await tx.query(`LOCK TABLE connector_credentials, connector_revocations, connector_oauth_clients, connector_oauth_states, secret_store, notification_channels, telegram_bot IN SHARE ROW EXCLUSIVE MODE`);
+    await tx.query(`LOCK TABLE connector_credentials, connector_revocations, connector_oauth_clients, connector_oauth_states, secret_store, notification_channels, telegram_bot, email_transport IN SHARE ROW EXCLUSIVE MODE`);
 
     // scope: operator-only key rotation reseals every credential in the brain
     const creds = await tx.query<SealedRow & { account_id: string; provider: string }>(
@@ -140,9 +144,39 @@ export async function rotateKek(engine: Engine, oldKeys: Kek | readonly Kek[], n
       );
     }
 
+    // scope: operator-only key rotation reseals the SMTP password and the unsubscribe key
+    const email = (await tx.query<{
+      password_host: string | null; password_user: string | null; password_kek_id: string | null; password_nonce: string | null;
+      password_ciphertext: string | null; unsubscribe_kek_id: string | null; unsubscribe_nonce: string | null; unsubscribe_ciphertext: string | null;
+    }>(`SELECT password_host, password_user, password_kek_id, password_nonce, password_ciphertext,
+               unsubscribe_kek_id, unsubscribe_nonce, unsubscribe_ciphertext FROM email_transport WHERE id = 1`)).rows[0];
+    let emailSecrets = 0;
+    if (email?.password_kek_id && email.password_kek_id !== next.id) {
+      const host = email.password_host ?? "";
+      const user = email.password_user ?? "";
+      const plain = unseal(oldKeys, { kek_id: email.password_kek_id, nonce: email.password_nonce!, ciphertext: email.password_ciphertext! },
+        smtpPasswordAad(host, user, email.password_kek_id));
+      const sealed = seal(next, plain, smtpPasswordAad(host, user, next.id));
+      await tx.query(
+        `UPDATE email_transport SET password_kek_id = $1, password_nonce = $2, password_ciphertext = $3, updated_at = now() WHERE id = 1`,
+        [sealed.kek_id, sealed.nonce, sealed.ciphertext],
+      );
+      emailSecrets++;
+    }
+    if (email?.unsubscribe_kek_id && email.unsubscribe_kek_id !== next.id) {
+      const plain = unseal(oldKeys, { kek_id: email.unsubscribe_kek_id, nonce: email.unsubscribe_nonce!, ciphertext: email.unsubscribe_ciphertext! },
+        emailUnsubscribeKeyAad(email.unsubscribe_kek_id));
+      const sealed = seal(next, plain, emailUnsubscribeKeyAad(next.id));
+      await tx.query(
+        `UPDATE email_transport SET unsubscribe_kek_id = $1, unsubscribe_nonce = $2, unsubscribe_ciphertext = $3, updated_at = now() WHERE id = 1`,
+        [sealed.kek_id, sealed.nonce, sealed.ciphertext],
+      );
+      emailSecrets++;
+    }
+
     return {
       credentials: creds.rows.length, revocations: queued.rows.length, oauthClients: clients.rows.length, oauthStates: states.rows.length,
-      secretOriginals: originals.rows.length, notificationChannels: channels.rows.length, telegramBot: bot.rows.length,
+      secretOriginals: originals.rows.length, notificationChannels: channels.rows.length, telegramBot: bot.rows.length, emailSecrets,
     };
   });
 }

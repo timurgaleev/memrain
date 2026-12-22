@@ -149,6 +149,7 @@ const LIVE_KEYS = new Set([
   PUBLISHED_FEEDS_ENV, "MEMRAIN_RERANK", "MEMRAIN_RERANK_PROVIDER", "MEMRAIN_DIGEST", "MEMRAIN_DIGEST_TIME", "MEMRAIN_DIGEST_TIMEZONE",
   "MEMRAIN_LOOPS_EXTRACT", "MEMRAIN_LOOPS_EXTRACT_MAIL", "MEMRAIN_LOOPS_EXTRACT_MEETINGS", "MEMRAIN_LOOPS_EXTRACT_VOICE", "MEMRAIN_LOOPS_EXTRACT_CHATS",
   "MEMRAIN_LOOPS_FRESH_DAYS", "MEMRAIN_OWNER_NAMES",
+  "MEMRAIN_SMTP_HOST", "MEMRAIN_SMTP_PORT", "MEMRAIN_SMTP_SECURITY", "MEMRAIN_SMTP_USER", "MEMRAIN_SMTP_FROM",
 ]);
 
 const MASKS: Readonly<Record<string, (v: string) => string>> = { [PUBLISHED_FEEDS_ENV]: maskPublishedFeeds };
@@ -177,6 +178,12 @@ const LABELS: Readonly<Record<string, string>> = {
   MEMRAIN_DAILY_BUDGET_USD: "Daily budget (USD)",
   MEMRAIN_DIGEST_TIME: "Morning digest time",
   MEMRAIN_DIGEST_TIMEZONE: "Morning digest time zone",
+  MEMRAIN_SMTP_HOST: "Email: SMTP server",
+  MEMRAIN_SMTP_PORT: "Email: SMTP port",
+  MEMRAIN_SMTP_SECURITY: "Email: connection security",
+  MEMRAIN_SMTP_USER: "Email: SMTP user name",
+  MEMRAIN_SMTP_FROM: "Email: From address",
+  MEMRAIN_SMTP_ALLOW_PRIVATE: "Email: allow a local relay",
   MEMRAIN_LOOPS_EXTRACT: "Promises and to-dos from conversations",
   MEMRAIN_LOOPS_EXTRACT_MAIL: "Promises and to-dos: mail",
   MEMRAIN_LOOPS_EXTRACT_MEETINGS: "Promises and to-dos: meetings",
@@ -201,6 +208,7 @@ function labelOf(key: string): string {
 
 const DOMAIN_RULES: readonly [RegExp, SettingDomain][] = [
   [/^ALERT_/, "alerts"],
+  [/^SMTP_/, "alerts"],
   [/_MODEL$/, "models"],
   [/(^|_)FACTS?(_|$)/, "facts"],
   [/USD|BUDGET|SPEND|_COST|PRICING|BEDROCK_BATCH/, "spend"],
@@ -232,9 +240,10 @@ function classOf(key: string): SettingClass {
   return "behaviour";
 }
 
-// Money, models, connector limits, paths, knobs that delete data on a schedule (retention, prune) and
-// the rerank provider (its price differs).
-const STEP_UP_RE = /USD|BUDGET|PRICING|BEDROCK_BATCH|_MODEL$|^MEMRAIN_(?:CHAT|AGENT_|CONNECTOR_|RERANK_PROVIDER$)|_REQUESTS_PER_RUN$|_PATHS?$|_DIR$|_FILE$|_RETENTION_DAYS$|_PRUNE$/;
+// Money, models, connector limits, paths, knobs that delete data on a schedule (retention, prune), the
+// rerank provider (its price differs), and where email goes (a changed SMTP server or From would carry the
+// digest, and the password, elsewhere).
+const STEP_UP_RE = /USD|BUDGET|PRICING|BEDROCK_BATCH|_MODEL$|^MEMRAIN_(?:CHAT|AGENT_|CONNECTOR_|RERANK_PROVIDER$|SMTP_)|_REQUESTS_PER_RUN$|_PATHS?$|_DIR$|_FILE$|_RETENTION_DAYS$|_PRUNE$/;
 
 // Every *_USD string key is read as a non-negative dollar amount; anything else drops the cap (budget.ts envCapUsd).
 const USD_KEY_RE = /_USD(?:_|$)/;

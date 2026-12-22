@@ -48,6 +48,28 @@ keep their names.
 
 ## [Unreleased]
 
+### Added
+
+- The morning digest goes beyond Telegram: under **Features → Morning digest → Send to** you tick Telegram chats, Slack, Teams and Google Chat channels, and an email address. Slack gets Block Kit, Teams an Adaptive Card, Google Chat a card, email HTML with a plain-text part, all with the Telegram digest's copy and every outside string escaped for its format; a digest too big for its channel ends with "and N more". The email subject names only the day. See docs/DIGEST.md.
+- Outside Telegram each digest item links to its page in the admin (`/admin/#digest/item/<ref>`), which needs the normal sign-in and offers Done, Not needed and Undo with the same checks as the Telegram buttons. The link holds a random id and grants nothing by itself.
+- Google Chat as a notification channel (space incoming webhook, `chat.googleapis.com` only, sealed like Slack and Teams, test button), for alerts and the digest.
+- Email delivery for the morning digest: an SMTP transport (STARTTLS or TLS, AUTH PLAIN or LOGIN, certificate checked, the server resolved once and a private address refused unless `MEMRAIN_SMTP_ALLOW_PRIVATE`), set in Sources → Channels → Email with a test button. Settings `MEMRAIN_SMTP_HOST`, `_PORT`, `_SECURITY`, `_USER`, `_FROM` apply without a restart; the password is sealed in the connector vault for its server and user only. Each email is text and HTML, with no tracking, and carries a one-click unsubscribe link (RFC 8058) that acts only on POST; three refusals of an address in a row pause it and open an `email_bouncing` notification.
+
+### Changed
+
+- Sources → **Telegram & webhooks** is now **Channels** (Telegram, Slack, Teams, Google Chat, Email, then the inbound webhooks); the Channels card left the Notifications page and lives there only.
+- A Slack, Teams, Google Chat or email digest whose send outcome is unknown is never sent again. A Slack, Teams or Google Chat destination refused three days in a row stops and is shown as failing under Send to; an email address is counted only by the email bounce pause (switching it on again, changing or removing it clears the count).
+- With no Telegram bot set up, the digest switch counts as on only while you have an active Slack, Teams, Google Chat or email destination. If you unticked every Telegram chat, a chat you link later does not get the digest until you tick it.
+
+### Fixed
+
+- On a phone the admin's Notifications page no longer scrolls sideways: the "What Memrain set aside" tabs and every panel head wrap. The reply judge's switch on Features reads "Set them aside" instead of its setting name.
+- `deploy/deploy.sh` could report a failed deploy although everything was up: it checked the ingress container in the instant after starting it. It now looks again for up to 10 seconds.
+
+### Migrations
+
+- Migration 251 adds `digest_destinations` (one row per Telegram chat, channel or email; active, paused or failing) and `digest_deliveries.destination_id` and `item_refs`. Every chat that had the digest becomes a Telegram destination, so nothing changes for a brain that already sends it, and buttons on digests already sent keep working. Migration 252 adds the sealed mail password and the count of refused emails. Both are byte for byte as in the Pro schema, with down files.
+
 ## [0.43.0] — 2026-12-21
 
 ### Added

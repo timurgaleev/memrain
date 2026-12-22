@@ -581,7 +581,7 @@ label { display: block; font-size: var(--fs-sm); font-weight: 500; margin-bottom
   min-width: 0;
 }
 .panel + .panel { margin-top: var(--space-4); }
-.panel-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); margin-bottom: var(--space-2); }
+.panel-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); margin-bottom: var(--space-2); }
 .panel-title { font-size: var(--fs-md); font-weight: 600; margin-bottom: 10px; color: var(--text-primary); }
 .panel-head .panel-title { margin-bottom: 0; }
 .panel-link { font-size: var(--fs-xs); }
@@ -756,6 +756,8 @@ label { display: block; font-size: var(--fs-sm); font-weight: 500; margin-bottom
 input[type="date"] { color-scheme: dark; }
 .segmented {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   border: 1px solid var(--border-strong);
   border-radius: 6px;
   overflow: hidden;
@@ -2197,6 +2199,7 @@ details.how > * + * { margin-top: 6px; }
 .feature-control { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px var(--space-2); flex: none; }
 .feature-choice { display: flex; flex-wrap: wrap; gap: var(--space-1); }
 .feature-items { list-style: none; margin: var(--space-1) 0 0; padding: var(--space-2) 0 0; border-top: 1px solid var(--border); display: grid; gap: var(--space-2); }
+fieldset.feature-items { border-width: 0; padding-inline: 0; }
 .feature-item { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); font-size: var(--fs-sm); }
 .feature-item-name { min-width: 0; }
 /* A free-text row (Names people call you): the field takes the row's full width under its name. */

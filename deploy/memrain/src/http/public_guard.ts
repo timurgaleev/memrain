@@ -397,6 +397,8 @@ function isPreCredentialRoute(req: Request, url: URL): boolean {
   if (url.pathname.startsWith("/hooks/") && req.method === "POST") return true;
   // A shared chat answer: the link's password is the credential (http/share.ts).
   if (url.pathname.startsWith("/s/") && (req.method === "GET" || req.method === "POST") && chatShareEnabled()) return true;
+  // A digest email's unsubscribe link: the signed token in its path is the credential (http/email-unsubscribe.ts).
+  if (url.pathname.startsWith("/email/unsubscribe/") && (req.method === "GET" || req.method === "POST")) return true;
   return url.pathname === "/admin" || url.pathname.startsWith("/admin/");
 }
 

@@ -49,12 +49,13 @@ export async function runRotateKek(opts: RotateKekOptions): Promise<number> {
     oauth_states: result.oauthStates,
     notification_channels: result.notificationChannels,
     telegram_bot: result.telegramBot,
+    email_secrets: result.emailSecrets,
   };
   if (opts.json) console.log(JSON.stringify(summary));
   else {
     console.log(`rotated connector key ${summary.from} -> ${summary.to}: ${summary.credentials} credential(s), `
       + `${summary.revocations} pending revocation(s), ${summary.oauth_clients} oauth client(s), ${summary.oauth_states} pending connect(s), `
-      + `${summary.notification_channels} notification channel URL(s), ${summary.telegram_bot} Telegram bot token(s)`);
+      + `${summary.notification_channels} notification channel URL(s), ${summary.telegram_bot} Telegram bot token(s), ${summary.email_secrets} email secret(s)`);
     // The live store is resealed; an export taken before this opens only under the old key.
     console.log("secret store backups taken before this rotation open only under the old key: run `memrain secrets backup` now");
   }

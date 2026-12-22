@@ -1,0 +1,150 @@
+/**
+ * The morning digest's destinations and its item page (under /admin/api,
+ * behind the admin session, same-origin and cooldown gates of handleAdminApi):
+ *
+ *   GET  /admin/api/digest/destinations                 the destinations, channels to tick and email
+ *   POST /admin/api/digest/destinations                 {id, on} switch one destination on or off
+ *   POST /admin/api/digest/destinations/channel         {channel_id, on} the digest to a Slack, Teams or Google Chat channel
+ *   POST /admin/api/digest/destinations/email           {address | null} the digest by email (null: none)
+ *   GET  /admin/api/digest/item/<ref>                   one digest item
+ *   POST /admin/api/digest/item/<ref>                   {action: done | not_needed | reopen}
+ *
+ * The item page is how a digest outside Telegram acts: its links carry a
+ * random reference (core/digest/destinations.ts) and nothing else. The page
+ * acts only for the owner's own digest: a reference from any other delivery
+ * is `not_found`, exactly like one that never existed, and the loop must
+ * still be readable (read set, isolation, folder rules) and, to change it,
+ * lie in the owner's write scope (core/telegram/actions.ts actorFor and
+ * applyLoopAction, the checks a Telegram button gets). There is no
+ * login-free link.
+ */
+import type { Engine } from "../core/engine/interface.ts";
+import { actorFor, applyLoopAction, digestItems, type LoopAction } from "../core/telegram/actions.ts";
+import { loopsById, type OpenLoopRow } from "../core/loops/store.ts";
+import { runWithIsolation } from "../core/member-isolation.ts";
+import { itemParts } from "../core/digest/content.ts";
+import {
+  addChannelDestination, DestinationError, findItemRef, listDestinations, setDestinationActive, setOwnerEmail,
+} from "../core/digest/destinations.ts";
+import { emailTransportConfigured } from "../core/digest/email-transport.ts";
+import { OPERATOR_RECIPIENT } from "../core/digest/daemon.ts";
+import { CHAT_TYPES, listChannels } from "../core/notifications/channels.ts";
+import { readBodyWithCap } from "./body_limit.ts";
+
+const MAX_BODY = 4 * 1024;
+const ITEM_RE = /^\/digest\/item\/([A-Za-z0-9_-]{16})$/;
+const ACTIONS: ReadonlySet<string> = new Set(["done", "not_needed", "reopen"]);
+/** Closes an Undo on the item page reopens: the ones its buttons (and Telegram's) make. */
+const UNDOABLE = new Set(["owner_done", "owner_not_needed"]);
+
+const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } });
+const notFound = () => json({ error: "not_found" }, 404);
+
+async function readBody(req: Request): Promise<Record<string, unknown> | null> {
+  const read = await readBodyWithCap(req, MAX_BODY);
+  if (!read.ok) return null;
+  try {
+    const v = JSON.parse(new TextDecoder().decode(read.buf)) as unknown;
+    return v !== null && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** One item as the page shows it: what it is and whether this person may change it now. */
+function itemJson(n: number, loop: OpenLoopRow, canChange: boolean) {
+  const parts = itemParts(loop);
+  return {
+    n,
+    name: parts?.name ?? null,
+    title: parts?.subject ?? loop.summary,
+    loop_type: loop.loop_type,
+    opened_at: loop.opened_at,
+    due_at: loop.due_at,
+    status: loop.status,
+    can_change: canChange,
+    can_undo: canChange && loop.status !== "open" && UNDOABLE.has(loop.closed_by ?? ""),
+  };
+}
+
+/** GET or POST one item of the owner's digest. Null when `sub` (the path after /admin/api) is not an item route. */
+async function handleDigestItem(req: Request, sub: string, engine: Engine): Promise<Response | null> {
+  const m = ITEM_RE.exec(sub);
+  if (!m) return null;
+  if (req.method !== "GET" && req.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+  const found = await findItemRef(engine, m[1]!);
+  // A reference from another delivery reads exactly like an unknown one.
+  if (found === null || found.recipient !== OPERATOR_RECIPIENT) return notFound();
+  const actor = await actorFor(engine, null);
+  if (actor === null) return json({ error: "not_allowed" }, 403);
+  let action: LoopAction | null = null;
+  if (req.method === "POST") {
+    const body = await readBody(req);
+    if (body === null || typeof body.action !== "string" || !ACTIONS.has(body.action)) return json({ error: "send {\"action\": \"done\" | \"not_needed\" | \"reopen\"}" }, 400);
+    action = body.action as LoopAction;
+  }
+  const readable = async () => (await digestItems(engine, actor, [found.loopId]))[0]?.loop ?? null;
+  const writable = async () => (await runWithIsolation(actor.access.isolation, actor.access.folder, () => loopsById(engine, actor.writeScope, [found.loopId]))).length > 0;
+  if ((await readable()) === null) return notFound();
+  let result: "changed" | "already" | "refused" | null = null;
+  if (action !== null) {
+    const r = await applyLoopAction(engine, actor, action, [found.loopId]);
+    result = r.changed.length > 0 ? "changed" : r.already.length > 0 ? "already" : "refused";
+  }
+  const loop = await readable();
+  if (loop === null) return notFound();
+  return json({ item: itemJson(found.n, loop, await writable()), ...(result !== null ? { result } : {}) }, result === "refused" ? 403 : 200);
+}
+
+/** GET/POST /admin/api/digest/*: the owner's destinations and items. Null for any other path. */
+export async function handleAdminDigest(req: Request, p: string, engine: Engine, env: NodeJS.ProcessEnv = process.env): Promise<Response | null> {
+  if (!p.startsWith("/admin/api/digest/")) return null;
+  const sub = p.slice("/admin/api".length);
+  const item = await handleDigestItem(req, sub, engine);
+  if (item !== null) return item;
+  if (sub === "/digest/destinations" && req.method === "GET") return json(await ownerReport(engine, env));
+  if (req.method !== "POST" || !sub.startsWith("/digest/destinations")) return null;
+  const body = await readBody(req);
+  if (body === null) return json({ error: "invalid JSON body" }, 400);
+  try {
+    if (sub === "/digest/destinations") {
+      if (!Number.isSafeInteger(body.id) || typeof body.on !== "boolean") return json({ error: "send {\"id\": <destination id>, \"on\": true | false}" }, 400);
+      if (!(await setDestinationActive(engine, OPERATOR_RECIPIENT, body.id as number, body.on))) return notFound();
+    } else if (sub === "/digest/destinations/channel") {
+      if (!Number.isSafeInteger(body.channel_id) || typeof body.on !== "boolean") return json({ error: "send {\"channel_id\": <channel id>, \"on\": true | false}" }, 400);
+      if (body.on) await addChannelDestination(engine, body.channel_id as number);
+      else {
+        const r = await engine.query<{ id: number | string }>(
+          `SELECT id FROM digest_destinations WHERE recipient = $1 AND channel_id = $2`, [OPERATOR_RECIPIENT, body.channel_id]);
+        if (r.rows[0]) await setDestinationActive(engine, OPERATOR_RECIPIENT, Number(r.rows[0].id), false);
+      }
+    } else if (sub === "/digest/destinations/email") {
+      if (body.address !== null && typeof body.address !== "string") return json({ error: "send {\"address\": \"you@example.com\" | null}" }, 400);
+      await setOwnerEmail(engine, body.address === null || body.address.trim() === "" ? null : body.address);
+    } else {
+      return null;
+    }
+  } catch (e) {
+    if (e instanceof DestinationError) return json({ error: e.code, message: e.message }, e.code === "not_found" ? 404 : 400);
+    throw e;
+  }
+  return json({ ok: true, ...(await ownerReport(engine, env)) });
+}
+
+/** The owner's Send to list: every destination, the channels not ticked yet, and email. */
+async function ownerReport(engine: Engine, env: NodeJS.ProcessEnv) {
+  const destinations = await listDestinations(engine, null);
+  const ticked = await engine.query<{ channel_id: number | string; id: number | string; state: string; last_error: string | null }>(
+    `SELECT channel_id, id, state, last_error FROM digest_destinations WHERE recipient = $1 AND channel_id IS NOT NULL`, [OPERATOR_RECIPIENT]);
+  const byChannel = new Map(ticked.rows.map(r => [Number(r.channel_id), { id: Number(r.id), state: r.state, last_error: r.last_error }]));
+  const channels = (await listChannels(engine))
+    .filter(c => (CHAT_TYPES as readonly string[]).includes(c.type))
+    .map(c => ({ id: c.id, type: c.type, label: c.label, destination: byChannel.get(c.id) ?? null }));
+  const email = destinations.find(d => d.type === "email") ?? null;
+  return {
+    destinations: destinations.filter(d => d.type === "telegram"),
+    channels,
+    email: email === null ? null : { id: email.id, address: email.label, state: email.state, last_error: email.last_error },
+    email_configured: emailTransportConfigured(env),
+  };
+}

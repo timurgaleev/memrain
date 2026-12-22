@@ -126,6 +126,8 @@
     "migrations-down/248_telegram_digest_actions.down.sql": "1067fd88964a9155d079c8bf8c23542638f076c5e4f36e0d264a9da9500aaf41",
     "migrations-down/249_digest_member_timezone.down.sql": "c9d1b7a60f6e0b53d09c72f7065c7b5d10f555bce90a12b26be3053b7cdbe5c0",
     "migrations-down/250_open_loops_kept_at.down.sql": "f1381bbc38f59b136c2aad954c9eeb081db3e1fe48d84562202f6e3884ebe4ee",
+    "migrations-down/251_digest_destinations.down.sql": "5c889b4dea195b6cac24a39fe27456732a80b99ec99bb0df7458425c2647c185",
+    "migrations-down/252_email_transport.down.sql": "133efb068c625f2ac7da904293a9de6b4d0f384e1e07f3e658f9ec43500cc3b2",
     "migrations/001_initial.sql": "610bb290437c2d8b97087bdebe4b64671366fa156f4cdc1ec5f990ec6b0adda0",
     "migrations/002_entities.sql": "edf63a3cdaae551203ae0dd80112be404eb629e0c67a12c2f48f5c1a082aaab5",
     "migrations/003_cycle_snapshots.sql": "6705ff58a7a2bcc28f39ff20608cb2bad5a92ef20e69d205f395da4b34c67e98",
@@ -369,6 +371,8 @@
     "migrations/244_llm_batch.sql": "ddc17430958578e4290d7cab97a3b1c63678b44588abeeb13e4c1bdf27d3d541",
     "migrations/248_telegram_digest_actions.sql": "b45ab7cb8f7ee3d37d6901d706f3f422d136d6af5648fed7444ec8b22329481e",
     "migrations/249_digest_member_timezone.sql": "e10c1348defa4a861d2e8a05385858ffef2bdfb0a3cb8fb8920bdae961024bbe",
-    "migrations/250_open_loops_kept_at.sql": "bc4040f10a477e0e375b82aa24469f0987952d99cbfd89217a61dbbb03236603"
+    "migrations/250_open_loops_kept_at.sql": "bc4040f10a477e0e375b82aa24469f0987952d99cbfd89217a61dbbb03236603",
+    "migrations/251_digest_destinations.sql": "94bdb5a502f1fab5488207497dd495cff0ee7b34cb97eec896900a4fce1a1d07",
+    "migrations/252_email_transport.sql": "08c30b4ff793cd84f79b104d1f5c1726a3f9e0a7d0ca471ec0a83fc7d7656717"
   }
 }

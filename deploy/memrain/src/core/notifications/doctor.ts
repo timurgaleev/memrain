@@ -25,7 +25,7 @@ export interface NotificationsCheckOptions {
   statfs?: StatfsFn;
 }
 
-const NAMES: Record<ChannelType, string> = { webhook: "webhook", telegram: "Telegram", slack: "Slack", teams: "Teams" };
+const NAMES: Record<ChannelType, string> = { webhook: "webhook", telegram: "Telegram", slack: "Slack", teams: "Teams", google_chat: "Google Chat" };
 
 export async function checkNotifications(engine: Engine, opts: NotificationsCheckOptions = {}): Promise<OpsCheckResult> {
   const env = opts.env ?? process.env;
@@ -57,7 +57,7 @@ export async function checkNotifications(engine: Engine, opts: NotificationsChec
     parts.push("webhook on");
   }
   if (telegramOn) parts.push("Telegram on");
-  const chats = channels.filter(c => c.type === "slack" || c.type === "teams");
+  const chats = channels.filter(c => c.type === "slack" || c.type === "teams" || c.type === "google_chat");
   if (chats.length > 0) {
     if (chatOn) parts.push(`${chats.length} Slack/Teams channel(s)`);
     else warnings.push(`${chats.length} Slack/Teams channel(s) cannot send: the connector key is not loaded`);

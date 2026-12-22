@@ -27,7 +27,8 @@ Every user-facing document, one line each. New here? Read
 |---|---|
 | [CHAT.md](./CHAT.md) | The admin Ask chat: turning it on, money, privacy, HTTP API |
 | [TRANSCRIPTS.md](./TRANSCRIPTS.md) | Importing ChatGPT, Claude, Codex and Claude Code history |
-| [NOTIFICATIONS.md](./NOTIFICATIONS.md) | What each notification and health alert means; sending them to Telegram, Slack, Teams or a webhook |
+| [NOTIFICATIONS.md](./NOTIFICATIONS.md) | What each notification and health alert means; sending them to Telegram, Slack, Teams, Google Chat or a webhook |
+| [DIGEST.md](./DIGEST.md) | The morning digest on Telegram, Slack, Teams, Google Chat or by email, and acting on its items |
 | [DEPLOYMENT.md](./DEPLOYMENT.md) | Every install and update step, ingress modes |
 | [CONFIGURATION.md](./CONFIGURATION.md) | Every setting with its default and cost tier, budgets, Terraform variables |
 | [../UPGRADING.md](../UPGRADING.md) | Upgrading: each release, including 0.26 → 0.27 |

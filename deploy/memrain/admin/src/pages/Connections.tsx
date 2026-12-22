@@ -44,6 +44,8 @@ import { ProviderPanel, providerKeyFieldId } from "./ConnectionProviders.tsx";
 import { actionError, goToConsent } from "./connection-actions.ts";
 import { WebhooksSection } from "./ConnectionWebhooks.tsx";
 import { TelegramCard } from "./ConnectionTelegram.tsx";
+import { ChannelsCard } from "./NotificationChannels.tsx";
+import { EmailCard } from "./ConnectionEmail.tsx";
 import { UnreadSourcesBanner } from "./ConnectionUnreadSources.tsx";
 import { FactsPanel, FactsSummary, OnOffBadge } from "./ConnectionFacts.tsx";
 import { MailTiersRow } from "./ConnectionMailTiers.tsx";
@@ -53,7 +55,7 @@ import { parseHash } from "../lib/route.ts";
 
 type Flash = { ok: boolean; message: string };
 
-const TABS = ["Accounts", "Add account", "Telegram & webhooks", "Your publications"] as const;
+const TABS = ["Accounts", "Add account", "Channels", "Your publications"] as const;
 // A notification links to the tab that holds its fix: #connections/add, #connections/hooks.
 const TAB_PARAMS: Record<string, number> = { add: 1, hooks: 2, publications: 3 };
 function tabFromHash(hash: string): number | null {
@@ -259,8 +261,10 @@ export function ConnectionsPage() {
         )}
         {tab === 2 && (
           <>
-            <WebhooksSection onDone={done} onError={failed} />
             <TelegramCard onDone={done} onError={failed} />
+            <ChannelsCard />
+            <EmailCard onDone={done} onError={failed} />
+            <WebhooksSection onDone={done} onError={failed} />
           </>
         )}
         {tab === 3 && <PublicationsCard />}

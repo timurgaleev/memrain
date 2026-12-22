@@ -31,12 +31,13 @@ export const NOTIFICATION_KINDS = [
   "write_gate_hold",
   "oauth_client_rejected",
   "provider_access_open",
+  "email_bouncing",
   ...HEALTH_KINDS,
 ] as const;
 export type NotificationKind = (typeof NOTIFICATION_KINDS)[number];
 
 export type DeliveryState = "pending" | "delivered" | "failed" | "cancelled";
-export type ChannelType = "webhook" | "telegram" | "slack" | "teams";
+export type ChannelType = "webhook" | "telegram" | "slack" | "teams" | "google_chat";
 
 /** A problem as its own table records it. */
 export interface Problem {
@@ -136,6 +137,8 @@ export async function currentProblems(engine: Engine, opts: HealthOptions = {}):
             CASE r.reason WHEN 'app_switched' THEN 'app:' ELSE '' END || COALESCE(r.member_id, '-') || ':' || r.provider, 'default'
        FROM connector_revocations r WHERE r.state IN ('failed', 'manual') AND r.cleared_at IS NULL
       GROUP BY r.reason, r.member_id, r.provider
+     UNION ALL
+     SELECT 'email_bouncing', b.destination_id::text, 'default' FROM email_bounces b WHERE b.paused_at IS NOT NULL
      ORDER BY 1, 2`,
   );
   const recorded = r.rows.map(p => ({ kind: p.kind, ref: p.ref, source_id: p.source_id }));

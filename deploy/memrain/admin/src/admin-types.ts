@@ -220,7 +220,33 @@ export interface NotificationDelivery {
   error: string | null;
 }
 
-export type NotificationChannelType = "webhook" | "telegram" | "slack" | "teams";
+export type NotificationChannelType = "webhook" | "telegram" | "slack" | "teams" | "google_chat";
+
+export type DigestDestinationState = "active" | "paused" | "failing";
+
+// GET /admin/api/digest/destinations: where the owner's morning digest goes (http/digest-routes.ts).
+export interface DigestDestinations {
+  /** The owner's confirmed Telegram chats. */
+  destinations: Array<{ id: number; type: "telegram"; label: string; state: DigestDestinationState; last_error: string | null }>;
+  /** Every Slack, Teams and Google Chat channel; `destination` once it was ticked. */
+  channels: Array<{ id: number; type: "slack" | "teams" | "google_chat"; label: string; destination: { id: number; state: DigestDestinationState; last_error: string | null } | null }>;
+  email: { id: number; address: string; state: DigestDestinationState; last_error: string | null } | null;
+  /** The email transport is set up (Sources → Channels → Email). */
+  email_configured: boolean;
+}
+
+// GET/POST /admin/api/digest/item/<ref>.
+export interface DigestItem {
+  n: number;
+  name: string | null;
+  title: string;
+  loop_type: string;
+  opened_at: string;
+  due_at: string | null;
+  status: "open" | "done" | "dropped" | string;
+  can_change: boolean;
+  can_undo: boolean;
+}
 
 // GET /admin/api/notifications/channels: never a URL, only its host.
 export interface NotificationChannel {

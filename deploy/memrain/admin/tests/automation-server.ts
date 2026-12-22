@@ -243,10 +243,15 @@ export const automation = {
   },
 };
 
-const OWNED = ["/admin/api/sources/", "/app/api/connectors", "/app/api/telegram", "/app/api/spend", "/admin/api/connectors", "/admin/api/daemons", "/admin/api/spend/", "/admin/api/write-gate/", "/admin/api/trust/", "/admin/api/webhooks", "/admin/api/telegram"];
+const OWNED = ["/admin/api/sources/", "/app/api/connectors", "/app/api/telegram", "/app/api/spend", "/admin/api/connectors", "/admin/api/daemons", "/admin/api/spend/", "/admin/api/write-gate/", "/admin/api/trust/", "/admin/api/webhooks", "/admin/api/telegram", "/admin/api/email"];
 const TELEGRAM_OFF = {
   bot: { configured: false, bot_username: null, enabled: false, notify: false, connected: false, connected_at: null, last_update_at: null, last_error: null },
   webhook: null, chats: [], vault: { ready: true, reason: null }, public_url: true, member_link: true,
+};
+/** The Email card with nothing set up. */
+const EMAIL_OFF = {
+  ready: false, problems: ["no SMTP server is set", "no From address is set"], vault: { ready: true }, password: { set: false, stale: false, updated_at: null },
+  needs_password: false, owner_email: null, unsubscribe_links: true,
 };
 /** The member's Telegram card with the bot not set up: it says so and offers no link. */
 const MEMBER_TELEGRAM_OFF = { available: false, reason: "bot_not_connected", bot_username: null, chats: [] };
@@ -301,9 +306,10 @@ export async function automationRoute(request: Request): Promise<Response | null
     if (/\/accounts\/[^/]+\/sharepoint-sites$/.test(path)) return "status" in st.sites ? Response.json(st.sites.body, { status: st.sites.status }) : Response.json(st.sites);
     if (/\/accounts\/[^/]+\/shared-drives$/.test(path)) return Response.json(st.sharedDrives);
     if (/\/accounts\/[^/]+\/repos$/.test(path)) return Response.json(st.repos);
-    // The Connections page also renders the webhook and Telegram cards; neither is set up here.
+    // The Connections page also renders the webhook, Telegram and Email cards; none is set up here.
     if (path === "/admin/api/webhooks") return Response.json({ webhooks: [], sources: [], preferred_source_id: null, rotate_overlap_seconds: 3600 });
     if (path === "/admin/api/telegram") return Response.json(TELEGRAM_OFF);
+    if (path === "/admin/api/email") return Response.json(EMAIL_OFF);
     if (path === "/admin/api/daemons") return Response.json(st.daemons);
     if (path === "/admin/api/spend/paused") return Response.json({ paths: st.pausedSpend });
     if (path === "/admin/api/write-gate/holds") return Response.json({ holds: st.holds });

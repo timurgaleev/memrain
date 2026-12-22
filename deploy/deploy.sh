@@ -318,10 +318,15 @@ fi
 # overlay's container must never be treated as an orphan.
 compose up -d --no-build
 
-missing=""
-running_services="$(compose ps --status running --services)"
-for svc in $(compose config --services); do
-  printf '%s\n' "$running_services" | grep -qx "$svc" || missing="${missing} ${svc}"
+# A container just started may not be listed as running yet: look again for up to 10 s.
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  missing=""
+  running_services="$(compose ps --status running --services)"
+  for svc in $(compose config --services); do
+    printf '%s\n' "$running_services" | grep -qx "$svc" || missing="${missing} ${svc}"
+  done
+  [ -n "$missing" ] || break
+  sleep 1
 done
 if [ -n "$missing" ]; then
   echo "FAIL: not running after the ingress start:${missing}" >&2

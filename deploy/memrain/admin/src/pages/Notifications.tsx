@@ -10,7 +10,6 @@ import { buildHash } from "../lib/route.ts";
 import type { RouteName } from "../lib/route.ts";
 import { navPlace } from "../lib/nav.ts";
 import type { NotificationList } from "../admin-types.ts";
-import { ChannelsCard } from "./NotificationChannels.tsx";
 import { SetAsideList } from "../components/SetAsideList.tsx";
 import { SettingsSection } from "../components/SettingsSection.tsx";
 import { notificationSettings } from "../lib/settings.ts";
@@ -131,8 +130,6 @@ export function NotificationsPage({ param, onChange }: { param: string | null; o
       </Section>
 
       <SetAsideList load={api.setAside} bringBack={api.bringBack} />
-
-      <ChannelsCard />
 
       <SettingsSection
         title="Alert settings"

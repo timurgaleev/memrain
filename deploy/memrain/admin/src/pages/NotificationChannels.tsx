@@ -5,7 +5,14 @@ import { withReauth } from "../lib/passkey-ceremony.ts";
 import type { NotificationChannel, NotificationChannelList } from "../admin-types.ts";
 import { InfoTip } from "../components/InfoTip.tsx";
 
-const TYPE_NAMES: Record<NotificationChannel["type"], string> = { webhook: "Signed webhook", telegram: "Telegram", slack: "Slack", teams: "Teams" };
+const TYPE_NAMES: Record<NotificationChannel["type"], string> = { webhook: "Signed webhook", telegram: "Telegram", slack: "Slack", teams: "Teams", google_chat: "Google Chat" };
+type ChatType = "slack" | "teams" | "google_chat";
+const isChat = (t: NotificationChannel["type"]): t is ChatType => t === "slack" || t === "teams" || t === "google_chat";
+const PLACEHOLDER: Record<ChatType, string> = {
+  slack: "https://hooks.slack.com/services/…",
+  teams: "https://…logic.azure.com/workflows/…",
+  google_chat: "https://chat.googleapis.com/v1/spaces/…/messages?key=…&token=…",
+};
 
 /** Where a built-in channel is switched on, since this card cannot. */
 const BUILT_IN_HINT: Record<"webhook" | "telegram", string> = {
@@ -21,15 +28,16 @@ function statusLine(c: NotificationChannel): string {
 }
 
 /**
- * Notifications → Channels: where each notification is sent. Slack and Teams
- * channels are added with their incoming-webhook URL, which the server seals
+ * Channels (Notifications, and Sources → Channels): where each notification,
+ * and the owner's morning digest when ticked under Features, is sent. Slack,
+ * Teams and Google Chat channels are added with their incoming-webhook URL, which the server seals
  * and never shows again; adding one confirms with a passkey when the session
  * needs a step-up.
  */
 export function ChannelsCard() {
   const list = useAsync<NotificationChannelList>((signal) => api.notificationChannels(signal), [], { intervalMs: 60_000 });
   const fieldId = useId();
-  const [type, setType] = useState<"slack" | "teams">("slack");
+  const [type, setType] = useState<ChatType>("slack");
   const [url, setUrl] = useState("");
   const [label, setLabel] = useState("");
   const [healthOnly, setHealthOnly] = useState(false);
@@ -82,14 +90,18 @@ export function ChannelsCard() {
       </div>
       <p className="muted small">
         Where else notifications go. A lost Telegram webhook is never sent through Telegram.{" "}
-        <InfoTip label="channels">Each channel gets every notification, or only the health alerts (VoiceNotes or a connector stopped, the Telegram webhook lost, jobs failing, disk almost full), and a short message when the problem is fixed.</InfoTip>
+        <InfoTip label="channels">
+          Each channel gets every notification, or only the health alerts (VoiceNotes or a connector stopped, the Telegram webhook lost, jobs failing, disk almost full), and a short message when the problem is fixed.
+          {" "}A Slack, Teams or Google Chat channel can also get your morning digest: tick it under Features → Morning digest → Send to.
+          Everyone who can read that channel then sees your whole digest (names, subjects, reasons), so pick a channel only you read.
+        </InfoTip>
       </p>
       {message && <p className="hint" role="status">{message}</p>}
       {error && <p className="error-text" role="alert">{error}</p>}
       {list.error !== null && !list.data && <p className="error-text" role="alert">Channels could not be loaded.</p>}
       {list.data && !list.data.channels.some((c) => c.working) && (
         <p className="empty-note">
-          No channel can send alerts yet. Add Slack or Teams below, or link Telegram on <a href="#connections/hooks">Sources</a>.
+          No channel can send alerts yet. Add Slack, Teams or Google Chat below, or link Telegram on <a href="#connections/hooks">Sources</a>.
         </p>
       )}
       {list.data && (
@@ -115,7 +127,7 @@ export function ChannelsCard() {
                 {c.type !== "webhook" && (
                   <button className="btn btn-sm" type="button" disabled={busy || !c.working} onClick={() => void test(c)}>Send test</button>
                 )}
-                {(c.type === "slack" || c.type === "teams") && (confirmRemove === c.id ? (
+                {isChat(c.type) && (confirmRemove === c.id ? (
                   <>
                     <button className="btn btn-danger btn-sm" type="button" disabled={busy} onClick={() => void remove(c)}>Remove now</button>
                     <button className="btn-link" type="button" disabled={busy} onClick={() => setConfirmRemove(null)}>Cancel</button>
@@ -135,16 +147,18 @@ export function ChannelsCard() {
       {adding && <form className="connect-form" onSubmit={(e) => { e.preventDefault(); void add(); }}>
         <div className="field">
           <label htmlFor={`${fieldId}-type`}>Channel type</label>
-          <select id={`${fieldId}-type`} value={type} disabled={busy} onChange={(e) => setType(e.target.value === "teams" ? "teams" : "slack")}>
+          <select id={`${fieldId}-type`} value={type} disabled={busy}
+            onChange={(e) => setType(e.target.value === "teams" ? "teams" : e.target.value === "google_chat" ? "google_chat" : "slack")}>
             <option value="slack">Slack (Incoming Webhook)</option>
             <option value="teams">Teams (Workflows or Incoming Webhook)</option>
+            <option value="google_chat">Google Chat (space webhook)</option>
           </select>
         </div>
         <div className="field connect-key">
           <label htmlFor={`${fieldId}-url`}>Webhook URL</label>
           <input
             id={`${fieldId}-url`} type="password" value={url} autoComplete="off" spellCheck={false}
-            placeholder={type === "slack" ? "https://hooks.slack.com/services/…" : "https://…logic.azure.com/workflows/…"}
+            placeholder={PLACEHOLDER[type]}
             onChange={(e) => setUrl(e.target.value)}
           />
         </div>

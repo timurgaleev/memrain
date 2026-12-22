@@ -5,6 +5,7 @@ import { useAsync } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
+import { DigestSendTo } from "../components/DigestSendTo.tsx";
 import { RestartBanner } from "../components/RestartBanner.tsx";
 import { Toast, type ToastSpec } from "../components/Toast.tsx";
 import { saveSetting } from "../components/TurnOnSetting.tsx";
@@ -200,6 +201,7 @@ function FeatureCard({ f, st }: { f: Feature; st: CardState }) {
           ))}
         </ul>
       )}
+      {f.id === "digest" && <DigestSendTo />}
       <div className="feature-meta">
         <span className={`feature-cost${paid ? " is-paid" : ""}`}>{cost}</span>
         {facts && (

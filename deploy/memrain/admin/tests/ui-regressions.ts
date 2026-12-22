@@ -84,6 +84,13 @@ const featureRows = () => [
   ...["LOOPS_REPLY_JUDGE", "CONTEXTUAL_LLM", "FACTS_EXTRACTION", "DEEP_SYNTH", "REFLECTIONS", "PATTERNS", "DRIFT", "ENRICH_THIN", "AUTO_THINK", "AUTO_CHRONICLE", "AGENT_ENABLED"]
     .map((k) => settingRow({ key: `MEMRAIN_${k}`, label: k, default: "off (=1 on)", domain: "facts", risk: "step_up", paid: true })),
   settingRow({ key: "MEMRAIN_CHAT_ANSWER_MAX_USD", label: "Chat answer max", type: "string", default: "0.02", domain: "chat", risk: "step_up" }),
+  settingRow({ key: "MEMRAIN_DIGEST_TIME", label: "Digest time", type: "string", default: "07:00", domain: "cycle", apply: "live" }),
+  settingRow({ key: "MEMRAIN_DIGEST_TIMEZONE", label: "Digest time zone", type: "string", default: "Europe/Berlin", domain: "cycle", apply: "live" }),
+  settingRow({ key: "MEMRAIN_LOOPS_EXTRACT", label: "Promises and to-dos from conversations", default: "off (=1 on)", domain: "facts", risk: "step_up", paid: true }),
+  settingRow({ key: "MEMRAIN_LOOPS_EXTRACT_MAIL", label: "Promises and to-dos: mail", default: "on (=0 off)", domain: "facts" }),
+  ...["MEETINGS", "VOICE", "CHATS"].map((k) => settingRow({ key: `MEMRAIN_LOOPS_EXTRACT_${k}`, label: `Promises and to-dos: ${k}`, default: "off (=1 on)", domain: "facts" })),
+  settingRow({ key: "MEMRAIN_LOOPS_FRESH_DAYS", label: "Keep promises for (days)", type: "int", default: "7", domain: "facts" }),
+  settingRow({ key: "MEMRAIN_OWNER_NAMES", label: "Names people call you", type: "string", default: null, domain: "facts" }),
 ];
 const settingsReport = (supervised: boolean) => ({
   settings: [
@@ -129,6 +136,17 @@ async function shoot(page: Page, name: string): Promise<void> {
   }
 }
 const historyRequests: number[] = [];
+// Features -> Morning digest -> Send to (http/digest-routes.ts): a Telegram chat, one channel on, one off, one failing, and email.
+const digestTo = () => ({
+  destinations: [{ id: 1, type: "telegram", label: "Owner chat", state: "active", last_error: null }],
+  channels: [
+    { id: 11, type: "slack", label: "my-digest", destination: { id: 2, state: "active", last_error: null } },
+    { id: 12, type: "teams", label: "Leadership", destination: { id: 3, state: "failing", last_error: "http_404" } },
+    { id: 13, type: "google_chat", label: "Morning space with a long name", destination: null as { id: number; state: string; last_error: string | null } | null },
+  ],
+  email: null as { id: number; address: string; state: string; last_error: string | null } | null, email_configured: true,
+});
+let digestState = digestTo();
 const server = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
@@ -136,6 +154,16 @@ const server = Bun.serve({
     const path = new URL(request.url).pathname;
     const file = built.get(path);
     if (file) return new Response(file, { headers: { "Content-Type": file.type } });
+    if (path === "/admin/api/email") return Response.json({ ready: false, problems: [], vault: { ready: true }, password: { set: false, stale: false, updated_at: null }, needs_password: true, owner_email: "owner@example.test", unsubscribe_links: true });
+    if (path.startsWith("/admin/api/digest/destinations")) {
+      if (request.method === "POST") {
+        const b = await request.json() as { channel_id?: number; on?: boolean; address?: string | null };
+        const channel = digestState.channels.find((c) => c.id === b.channel_id);
+        if (channel) channel.destination = { id: 9, state: b.on ? "active" : "paused", last_error: null };
+        if (path.endsWith("/email")) digestState.email = b.address ? { id: 10, address: b.address, state: "active", last_error: null } : null;
+      }
+      return Response.json(digestState);
+    }
     if (path === "/admin/api/office") {
       officeCalls += 1;
       if (officeFailures > 0) {
@@ -1949,21 +1977,28 @@ try {
     }));
     assert.ok(fit.page <= 375, `page scrolls to ${fit.page}px: ${fit.wide}`);
   }, { viewport: { width: 375, height: 800 } });
-  await check("Notifications name each problem in plain words, keep the add-channel form behind a button, and fit a phone", "notifications&tour=1", async (page) => {
+  await check("Notifications name each problem in plain words and fit a phone; the channels live under Sources only", "notifications&tour=1", async (page) => {
     await page.getByRole("row", { name: /Account needs a reconnect/ }).waitFor();
     assert.equal(await page.getByRole("columnheader", { name: "Source" }).count(), 0);
     await page.getByText("Each new notification is also sent to your webhook.", { exact: true }).waitFor();
-    assert.equal(await page.getByLabel("Webhook URL").count(), 0);
-    await page.getByRole("button", { name: "Add a channel" }).click();
-    await page.getByLabel("Webhook URL").waitFor();
+    assert.equal(await page.getByRole("button", { name: "Add a channel" }).count(), 0);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no sideways scroll");
     // A webhook alert opens the Connections tab that holds the webhooks, not the account list.
     const hook = page.getByRole("row", { name: /A webhook keeps failing/ });
     assert.equal(await hook.getByRole("link", { name: /Open Sources/ }).getAttribute("href"), "#connections/hooks");
   }, { viewport: { width: 375, height: 800 } });
+  await check("Sources -> Channels keeps the add-channel form behind a button and fits a phone", "connections&tour=1#connections/hooks", async (page) => {
+    await page.getByRole("tab", { name: "Channels", selected: true }).waitFor();
+    assert.equal(await page.getByLabel("Webhook URL").count(), 0);
+    await page.getByRole("button", { name: "Add a channel" }).click();
+    await page.getByLabel("Webhook URL").waitFor();
+    await page.getByRole("button", { name: "Send test email" }).waitFor();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no sideways scroll");
+    await shoot(page, "channels");
+  }, { viewport: { width: 375, height: 800 } });
   await check("Connections opens the tab a notification link names", "connections#connections/hooks", async (page) => {
     automation.reset(scenario());
-    await page.getByRole("tab", { name: "Telegram & webhooks", selected: true }).waitFor();
+    await page.getByRole("tab", { name: "Channels", selected: true }).waitFor();
     // A link on the open page switches the tab too; an unknown parameter leaves it alone.
     await page.evaluate(() => { window.location.hash = "connections/add"; });
     await page.getByRole("tab", { name: "Add account", selected: true }).waitFor();
@@ -2021,7 +2056,7 @@ try {
       const card = page.locator(".feature-card").filter({ has: page.getByRole("heading", { name: f.name, exact: true }) });
       for (const item of f.items) {
         assert.ok(await card.locator(`a[href="${advancedHref(item.key)}"]`).count() >= 1, `${item.key} links to its Settings row`);
-        if (item.kind === "amount" || ["MEMRAIN_CYCLE", "MEMRAIN_DIGEST", "MEMRAIN_OAUTH_REQUIRE_LOGIN"].includes(item.key)) continue;
+        if (["amount", "time", "timezone", "days", "text"].includes(item.kind ?? "") || ["MEMRAIN_CYCLE", "MEMRAIN_DIGEST", "MEMRAIN_OAUTH_REQUIRE_LOGIN"].includes(item.key)) continue;
         const control = item.kind === "choice"
           ? card.getByRole("button", { name: "Balanced", exact: true })
           : card.getByRole("button", { name: item.name ?? f.name, exact: true });
@@ -2036,9 +2071,27 @@ try {
         if (item.kind !== "choice") assert.equal(await control.getAttribute("aria-pressed"), wasOn ? "false" : "true");
       }
     }
-    assert.equal(clicked, 24, "every switch the fixture can flip was tried");
+    assert.equal(clicked, 29, "every switch the fixture can flip was tried");
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= 1280), true);
   }, { before: () => { resetSettings(true, true); automation.reset(scenario()); } });
+  await check("Morning digest: Send to lists chat, channels and email, ticks one, saves an address and fits a phone", "features&tour=1", async (page) => {
+    const card = page.locator(".feature-card").filter({ has: page.getByRole("heading", { name: "Morning digest", exact: true }) });
+    assert.equal(await card.getByLabel("Telegram: Owner chat").isChecked(), true);
+    assert.equal(await card.getByLabel("Slack: my-digest").isChecked(), true);
+    await card.getByText("stopped after repeated errors (http_404)", { exact: false }).waitFor();
+    const space = card.getByLabel("Google Chat: Morning space with a long name");
+    assert.equal(await space.isChecked(), false);
+    await space.click();
+    await page.waitForFunction(() => [...document.querySelectorAll<HTMLInputElement>(".feature-card input[type=checkbox]")].filter((i) => i.checked).length === 3);
+    await card.getByRole("textbox", { name: /Email to/ }).fill("owner@example.test");
+    await card.getByRole("button", { name: "Save", exact: true }).click();
+    for (let i = 0; i < 50 && digestState.email === null; i++) await Bun.sleep(20);
+    assert.equal(digestState.email?.address, "owner@example.test");
+    if (shots !== "") await card.screenshot({ path: join(shots, "digest-send-to-desktop.png") });
+    await page.setViewportSize({ width: 375, height: 900 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= 375), true, "no sideways scroll on a 375 px phone");
+    if (shots !== "") await card.screenshot({ path: join(shots, "digest-send-to-mobile.png") });
+  }, { before: () => { digestState = digestTo(); resetSettings(true, true); automation.reset(scenario()); } });
   await check("Features: a paid card cannot be switched on without a daily limit; it says why and sets one", "features&tour=1", async (page) => {
     const ask = page.locator(".feature-card").filter({ has: page.getByRole("heading", { name: "Ask", exact: true }) });
     await ask.getByText("Needs first:", { exact: true }).waitFor();
@@ -2060,7 +2113,7 @@ try {
   await check("Features: a value the server environment sets is read-only and names where it comes from", "features", async (page) => {
     const card = (name: string) => page.locator(".feature-card").filter({ has: page.getByRole("heading", { name, exact: true }) });
     await card("Morning digest").getByText("Locked by environment", { exact: true }).waitFor();
-    assert.equal(await card("Morning digest").getByRole("button", { name: "Morning digest", exact: true }).isDisabled(), true);
+    assert.equal(await card("Morning digest").getByRole("button", { name: "Send it", exact: true }).isDisabled(), true);
     await card("Nightly upkeep").getByText("Environment only", { exact: true }).waitFor();
     assert.equal(await card("Nightly upkeep").getByRole("button", { name: "Nightly upkeep", exact: true }).isDisabled(), true);
     // The sign-in guard is on at its strictest: on here, off only on the server.

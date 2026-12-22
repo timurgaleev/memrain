@@ -8,6 +8,7 @@ import { parseJobQuota } from "./jobs/admission.ts";
 import { parsePublishedFeeds, PUBLISHED_FEEDS_ENV } from "./published-works-config.ts";
 import { parseDigestTime, validTimeZone } from "./digest/daemon.ts";
 import { LOOPS_FRESH_DAYS_KEY, MAX_FRESH_DAYS } from "./loops/freshness.ts";
+import { checkSmtpHost, checkSmtpUser, parseSmtpSecurity, smtpFromProblem } from "./email/config.ts";
 
 export type ConfigValueType = "flag" | "int" | "string";
 
@@ -366,6 +367,12 @@ export const CONFIG_KEY_TYPES: Readonly<Record<string, ConfigValueType>> = {
   MEMRAIN_SLACK_OAUTH_CLIENT_ID: "string",
   MEMRAIN_SLACK_OAUTH_CLIENT_SECRET: "string",
   MEMRAIN_SLACK_REQUESTS_PER_RUN: "int",
+  MEMRAIN_SMTP_ALLOW_PRIVATE: "flag",
+  MEMRAIN_SMTP_FROM: "string",
+  MEMRAIN_SMTP_HOST: "string",
+  MEMRAIN_SMTP_PORT: "int",
+  MEMRAIN_SMTP_SECURITY: "string",
+  MEMRAIN_SMTP_USER: "string",
   MEMRAIN_SLACK_SHARED_WINDOW_BYTES: "int",
   MEMRAIN_SUPERVISED: "flag",
   MEMRAIN_SYNTHESIS_ONCE_PER_DAY: "flag",
@@ -466,6 +473,25 @@ export function validateConfigValue(key: string, value: string, force = false): 
     const tz = validTimeZone(value);
     if (tz === null) return { ok: false, error: `${canon} takes an IANA time zone such as Europe/Berlin or America/New_York` };
     return { ok: true, value: tz };
+  }
+  if (canon === "MEMRAIN_SMTP_HOST") {
+    const host = checkSmtpHost(value);
+    return host === null ? { ok: false, error: `${canon} takes a host name such as smtp.example.com (no https://, no port)` } : { ok: true, value: host };
+  }
+  if (canon === "MEMRAIN_SMTP_PORT" && !(Number(value.trim()) >= 1 && Number(value.trim()) <= 65535)) {
+    return { ok: false, error: `${canon} takes a port number, 1 to 65535 (587 or 465)` };
+  }
+  if (canon === "MEMRAIN_SMTP_SECURITY") {
+    const sec = parseSmtpSecurity(value);
+    return sec === null ? { ok: false, error: `${canon} takes starttls, tls or none` } : { ok: true, value: sec };
+  }
+  if (canon === "MEMRAIN_SMTP_USER") {
+    const user = checkSmtpUser(value);
+    return user === null ? { ok: false, error: `${canon} takes one line of text` } : { ok: true, value: user };
+  }
+  if (canon === "MEMRAIN_SMTP_FROM") {
+    const problem = smtpFromProblem(value);
+    if (problem !== null) return { ok: false, error: `${canon}: ${problem}; write Name <address@your-domain> or a bare address` };
   }
   if (canon === "MEMRAIN_OWNER_NAMES") {
     const names = value.split(/[,\n;]/).map((n) => n.trim()).filter((n) => n !== "");

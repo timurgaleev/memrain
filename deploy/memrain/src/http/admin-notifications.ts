@@ -5,10 +5,10 @@
  *   GET  /admin/api/notifications/summary  badge counts only
  *   POST /admin/api/notifications/read     {ids: number[]} or {all: true}
  *   GET  /admin/api/notifications/channels          every channel, never a URL
- *   POST /admin/api/notifications/channels          {type: slack|teams, url, label?, kinds?, recovery?} (step-up)
+ *   POST /admin/api/notifications/channels          {type: slack|teams|google_chat, url, label?, kinds?, recovery?} (step-up)
  *   POST /admin/api/notifications/channels/update   {id, label?, kinds?: all|health, recovery?}
- *   POST /admin/api/notifications/channels/remove   {id} a Slack or Teams channel
- *   POST /admin/api/notifications/channels/test     {id} one test message (Slack, Teams, Telegram)
+ *   POST /admin/api/notifications/channels/remove   {id} a Slack, Teams or Google Chat channel
+ *   POST /admin/api/notifications/channels/test     {id} one test message (Slack, Teams, Google Chat, Telegram)
  *
  * Dispatched from handleAdminApi after its gates (admin session, same-origin
  * on writes, post-enroll cooldown). Both reads reconcile first, so the list is
@@ -57,6 +57,7 @@ const HINTS: Record<NotificationKind, string> = {
   write_gate_hold: "Writes from this source read as instructions to an AI and are held out of search. Approve or reject them on the Approvals page (or: memrain write-gate list).",
   oauth_client_rejected: "The provider refused this OAuth app when renewing access: its client secret has expired or is wrong, or the app was deleted. Save a new secret for the same client ID on the Connections page (Use your own OAuth app); the provider's accounts need no reconnect and sync again once it is saved. Until then they try once an hour.",
   provider_access_open: "Memrain could not end an access at this provider itself: usually an account was reconnected through another OAuth app, and another connected account may still use the old app's access, or the revoke failed for a day (a database brought over from Memrain Pro can also hold rows its offboardings left). memrain connectors revocations lists each one with the OAuth app and the step to take: remove that app in the account's security settings at the provider, then mark it done (memrain connectors revocations clear <id>).",
+  email_bouncing: "The receiving mail server refused the morning digest for this address three times in a row, so Memrain stopped sending it there. Check the address under Features, Morning digest, then switch it on again; a typo or a mailbox that no longer exists is the usual cause.",
   webhook_failing: "The last VoiceNotes recordings sent to Memrain all failed to save. Check the failed webhook_voicenotes jobs on the Jobs page (or: memrain jobs list --kind webhook_voicenotes); the integration's URL is on the Connections page under Webhooks.",
   connector_stalled: "This connector account has not finished a clean sync for longer than its alert threshold. See memrain doctor (connector-health) for its last run and stop reason, then reconnect or retry it on the Connections page.",
   telegram_webhook_lost: "Telegram is not delivering the bot's messages to Memrain: its webhook is missing, set to another URL, or failing. Connect the bot again on the Telegram card (Connections, Webhooks). This alert is never sent through Telegram itself.",
@@ -117,7 +118,7 @@ async function handleChannels(req: Request, p: string, engine: Engine, publicUrl
   try {
     if (p === "/admin/api/notifications/channels") {
       if (!(CHAT_TYPES as readonly unknown[]).includes(body.type) || typeof body.url !== "string") {
-        return bad("send {\"type\": \"slack\" | \"teams\", \"url\": \"https://...\"}");
+        return bad("send {\"type\": \"slack\" | \"teams\" | \"google_chat\", \"url\": \"https://...\"}");
       }
       const id = await addChannel(engine, { type: body.type as ChatType, url: body.url, label: body.label, kinds: body.kinds, recovery: body.recovery });
       return json({ ok: true, id });

@@ -51,7 +51,10 @@ saved as a note.
   calendar, open promises and what waits on you; a day with nothing in it
   gets a short "Nothing waits for you". `/digest off` in your chat stops it,
   `/digest on` starts it again. A digest goes to a chat at most once per
-  local day, even when the time or zone changes after it went out.
+  local day, even when the time or zone changes after it went out. The same
+  digest can also go to Slack, Teams, Google Chat or email
+  ([DIGEST.md](../DIGEST.md)); each linked chat is one of its destinations
+  and can be unticked there.
 - **Acting on the digest.** The digest numbers promises and items waiting
   on you, and each item has **Done** and **Not needed** buttons. A press
   marks the item in the digest (✓ or ✕, its bold and italics kept) and

@@ -82,9 +82,10 @@ search them. Each result points to the exact page it came from.
 - **Chat history import.** ChatGPT, Claude, Codex and Claude Code exports
   become searchable pages ([docs/TRANSCRIPTS.md](./docs/TRANSCRIPTS.md)), and
   capture hooks can send new sessions as they happen.
-- **Telegram and notifications.** A Telegram bot, a morning digest, and
-  notices when a connector stalls or a cap is reached
-  ([docs/NOTIFICATIONS.md](./docs/NOTIFICATIONS.md)).
+- **Telegram and notifications.** A Telegram bot, a morning digest on
+  Telegram, Slack, Teams, Google Chat or by email
+  ([docs/DIGEST.md](./docs/DIGEST.md)), and notices when a connector stalls or
+  a cap is reached ([docs/NOTIFICATIONS.md](./docs/NOTIFICATIONS.md)).
 - **Background work under caps.** A maintenance cycle and scheduled workers
   with approvals for what they would write; every paid call is held at its
   maximum cost before it is sent.

@@ -84,7 +84,7 @@ ingress configured before the rename to Memrain keeps working.
 | `core/cycle/*` + `core/daemons/*` + `core/jobs/*` | The maintenance cycle, the daemon scheduler and the jobs worker. See [Background work](#background-work). |
 | `core/chat/*` + `http/chat-api.ts` + `http/share.ts` | The **Ask** chat: one `think` synthesis per answer under a per-answer hold, threads, saving an answer as a page, optional share links. |
 | `core/loops/*` | Open loops: reply-owed, waiting, promise and invitation detection over connector pages, with no model call. |
-| `core/notifications/*` + `core/digest/*` + `http/telegram-hook.ts` | Owner notifications (admin, doctor, signed webhook, Telegram), the morning digest and the Telegram bot. |
+| `core/notifications/*` + `core/digest/*` + `core/email/*` + `http/telegram-hook.ts` | Owner notifications (admin, doctor, signed webhook, Telegram, Slack, Teams, Google Chat), the morning digest and where it is sent, outgoing email, and the Telegram bot. |
 | `core/write-gate*.ts` + `core/trust-tier.ts` + `core/trust-frame.ts` | The write gate: a deterministic detector for text that reads as instructions to an AI, run when outside text (and, if switched on, agent text) is indexed. Rows record the least trusted writer; outside and agent text is read back inside a trust frame. |
 | `core/output-redaction.ts` | Read-side credential scan over every retrieval result returned to a non-operator caller. |
 | `core/scope.ts` + `core/source-scope.ts` + `core/visibility.ts` | Source scoping. Every row carries a `source_id`; application-layer scoping plus write-time fail-closed checks confine each remote credential (OAuth client / PAT) to its granted sources. `scope.ts` defines the scope hierarchy (`admin` ⊃ `write` ⊃ `read`). |

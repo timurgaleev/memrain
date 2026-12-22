@@ -24,6 +24,7 @@ import type {
   TelegramBotView,
   TelegramChatView,
   TelegramReport,
+  EmailReport,
   VoicenotesEventView,
   WebhookStatusView,
   WebhooksReport,
@@ -145,6 +146,11 @@ export const automationApi = {
   rotateWebhook: (integration: string) => call<WebhookUrlResult>(`/admin/api/webhooks/${encodeURIComponent(integration)}/rotate`, post()),
   revokeWebhook: (integration: string) => call<{ ok: true; status: WebhookStatusView }>(`/admin/api/webhooks/${encodeURIComponent(integration)}/revoke`, post()),
 
+  email: () => call<EmailReport>("/admin/api/email"),
+  /** Needs a passkey step-up: the caller wraps it in withReauth. */
+  saveEmailPassword: (password: string) => call<{ ok: true }>("/admin/api/email/password", post({ password })),
+  removeEmailPassword: () => call<{ ok: true; removed: boolean }>("/admin/api/email/password/remove", post()),
+  testEmail: (to?: string) => call<{ ok: true; to: string }>("/admin/api/email/test", post(to ? { to } : {})),
   telegram: (refresh = false) => call<TelegramReport>(`/admin/api/telegram${refresh ? "?refresh=1" : ""}`),
   telegramChats: (cursor: string) =>
     call<{ chats: TelegramChatView[]; total: number; next_cursor: string | null }>(`/admin/api/telegram/chats?cursor=${encodeURIComponent(cursor)}`),

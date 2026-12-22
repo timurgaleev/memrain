@@ -16,6 +16,7 @@ import { probeLiveness } from "../src/http/health.ts";
 import type { Worker } from "../src/core/jobs/worker.ts";
 import { getHandler } from "../src/core/jobs/handlers.ts";
 import { LOOPS_SWEEP_JOB_KIND } from "../src/core/loops/daemon.ts";
+import { pauseEmailDestination, provideEmailDestinationPause } from "../src/core/email/destinations.ts";
 
 let dir: string;
 let storage: Storage;
@@ -71,6 +72,26 @@ describe("daemon scheduler in serve", () => {
     const h = daemonSchedulerHealth();
     expect(h).toEqual({ leader: false, tick_age_s: null });
     expect((await probeLiveness(storage)).body.daemons).toEqual({ leader: false, tick_age_s: null });
+  });
+
+  it("registers the digest destination store as the email transport's pause hook at boot", async () => {
+    delete process.env.MEMRAIN_DAEMONS;
+    provideEmailDestinationPause(null);
+    const e = storage.engine();
+    const id = Number((await e.query<{ id: number }>(
+      `INSERT INTO digest_destinations (recipient, type, email) VALUES ('operator', 'email', 'boot@example.test') RETURNING id`)).rows[0]!.id);
+    try {
+      expect(await pauseEmailDestination(e, id, "unsubscribed", null)).toBeNull();
+      const { worker } = await boot({});
+      await worker.stop();
+      // An unsubscribe link for another address pauses nothing; its own address does.
+      expect(await pauseEmailDestination(e, id, "unsubscribed", (a) => a === "other@example.test")).toBe(false);
+      expect(await pauseEmailDestination(e, id, "unsubscribed", (a) => a === "boot@example.test")).toBe(true);
+      expect((await e.query(`SELECT state, last_error FROM digest_destinations WHERE id = $1`, [id])).rows).toEqual([{ state: "paused", last_error: "unsubscribed" }]);
+    } finally {
+      provideEmailDestinationPause(null);
+      await e.query(`DELETE FROM digest_destinations WHERE id = $1`, [id]);
+    }
   });
 
   it("registers the loops_sweep handler at boot, so the scheduler can queue it once enabled", async () => {

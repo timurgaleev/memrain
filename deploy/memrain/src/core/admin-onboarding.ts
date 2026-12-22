@@ -135,7 +135,7 @@ export async function onboardingSteps(engine: Engine, env: NodeJS.ProcessEnv = p
                 WHERE (${NOT_PANEL_ROW}) AND (operation IN ('search', 'query')) AND status = 'success') AS agent_search,
        EXISTS (SELECT 1 FROM search_telemetry WHERE mode <> 'search_outcome') AS any_search,
        (SELECT count(*) FROM connector_accounts WHERE status <> 'revoked')::int AS accounts,
-       EXISTS (SELECT 1 FROM notification_channels WHERE type IN ('slack', 'teams')) AS channels,
+       EXISTS (SELECT 1 FROM notification_channels WHERE type IN ('slack', 'teams', 'google_chat')) AS channels,
        (SELECT count(*) FROM admin_passkeys)::int AS passkeys`,
   );
   const row = r.rows[0];
