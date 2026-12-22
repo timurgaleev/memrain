@@ -48,6 +48,8 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.44.0] — 2026-12-22
+
 ### Added
 
 - The morning digest goes beyond Telegram: under **Features → Morning digest → Send to** you tick Telegram chats, Slack, Teams and Google Chat channels, and an email address. Slack gets Block Kit, Teams an Adaptive Card, Google Chat a card, email HTML with a plain-text part, all with the Telegram digest's copy and every outside string escaped for its format; a digest too big for its channel ends with "and N more". The email subject names only the day. See docs/DIGEST.md.
