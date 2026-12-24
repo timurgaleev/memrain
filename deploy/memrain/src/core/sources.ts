@@ -571,6 +571,8 @@ export function rereadCandidateWhere(rootsParam: number): string {
 }
 
 
+const SOURCE_BACKFILL_BATCH = 100;
+
 /**
  * Classify documents that carry no source yet, picking the most specific
  * `path_prefix` that owns their path, and hand the source down to their chunks
@@ -590,7 +592,18 @@ export async function backfillDocumentSources(
   engine: Engine,
   paths: readonly string[],
 ): Promise<{ updated: number; unmatched: number }> {
-  if (paths.length === 0) return { updated: 0, unmatched: 0 };
+  // One transaction per batch: a deploy that rewrites much of a checkout went past the statement timeout as one,
+  // rolled back whole, and was as large again at every later sweep. A batch that fails leaves those before it.
+  const done = { updated: 0, unmatched: 0 };
+  for (let i = 0; i < paths.length; i += SOURCE_BACKFILL_BATCH) {
+    const r = await backfillSourceBatch(engine, paths.slice(i, i + SOURCE_BACKFILL_BATCH));
+    done.updated += r.updated;
+    done.unmatched += r.unmatched;
+  }
+  return done;
+}
+
+async function backfillSourceBatch(engine: Engine, paths: readonly string[]): Promise<{ updated: number; unmatched: number }> {
   return engine.transaction(async (tx) => {
     // `source_id` is a ranking-relevant field (source-boost weighting + the
     // scope filter on the keyword/vector arms), so changing it must invalidate

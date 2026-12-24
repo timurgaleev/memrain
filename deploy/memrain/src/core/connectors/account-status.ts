@@ -89,6 +89,8 @@ export interface AccountRunRecord {
   items_skipped?: number;
   deletions_applied?: number;
   deletions_held?: number;
+  /** On a run that found the item cap already spent and took nothing: how the last run that did take part ended. */
+  capped_after?: SyncStopReason | null;
 }
 
 /** What a run did, in a few words: "12 items, 3 written, 6 unchanged, 1 failed, 2 held". */
@@ -126,7 +128,22 @@ export async function recordAccountRun(engine: Engine, accountId: string, result
     deletions_applied: result.counts.deletions_applied,
     deletions_held: result.counts.deletions_held,
   };
-  await setRecipeState(engine, accountRunRecipeId(accountId), LAST_RUN_KEY, record);
+  if (record.stop_reason === "item_cap_reached" && record.items === 0) {
+    // Such a run never asks the provider, so it must not wipe out that the one before it failed. In one statement:
+    // it holds no account lock, so a run that did ask may be recording its own end right now.
+    await engine.query(
+      `INSERT INTO recipe_state (recipe_id, key, value, updated_at) VALUES ($1, $2, $3::text::jsonb, NOW())
+       ON CONFLICT (recipe_id, key) DO UPDATE SET updated_at = NOW(), value = EXCLUDED.value || CASE
+         WHEN recipe_state.value->>'stop_reason' = 'item_cap_reached' AND recipe_state.value->>'items' = '0'
+           THEN CASE WHEN recipe_state.value->'capped_after' IS NULL THEN '{}'::jsonb
+                     ELSE jsonb_build_object('capped_after', recipe_state.value->'capped_after') END
+         WHEN recipe_state.value->'stop_reason' IS NULL THEN '{}'::jsonb
+         ELSE jsonb_build_object('capped_after', recipe_state.value->'stop_reason') END`,
+      [accountRunRecipeId(accountId), LAST_RUN_KEY, JSON.stringify(record)],
+    );
+  } else {
+    await setRecipeState(engine, accountRunRecipeId(accountId), LAST_RUN_KEY, record);
+  }
   if (result.stop_reason === "needs_reconnect") {
     await engine.query(
       `INSERT INTO recipe_state (recipe_id, key, value, updated_at)

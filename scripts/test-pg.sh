@@ -86,11 +86,11 @@ cleanup() {
     ') >/dev/null 2>&1 || echo "[test-pg] could not drop template database $PG_TEMPLATE_DB" >&2
   fi
   if [ -n "$BOUNCER" ]; then
-    docker rm -f "$BOUNCER" >/dev/null 2>&1 || true
+    docker rm -fv "$BOUNCER" >/dev/null 2>&1 || true
     echo "[test-pg] removed container $BOUNCER"
   fi
   if [ -n "$CONTAINER" ]; then
-    docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
+    docker rm -fv "$CONTAINER" >/dev/null 2>&1 || true
     echo "[test-pg] removed container $CONTAINER"
   fi
   if [ -n "$NETWORK" ]; then

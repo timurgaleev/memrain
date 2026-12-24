@@ -16,7 +16,9 @@
  *                          started, not done) is left alone while it is verifiably progressing: its
  *                          last run inside that window took items, or deferred the backfill under
  *                          backpressure, and did not report a stalled listing. Past the first
- *                          backfill, nothing but a clean run counts.
+ *                          backfill only a clean run counts, except while a whole Google Drive is
+ *                          listed again: a run that its item cap ended, with the listing moved in
+ *                          the last 36 hours, opens nothing (relistingDrive).
  *   telegram_webhook_lost  the connected bot's webhook, as Telegram last reported it, is missing,
  *                          set elsewhere, or failing (a delivery error in the last 30 minutes with
  *                          updates waiting). Checked by the notifications daemon at most every 15
@@ -50,6 +52,7 @@ import type { FetchFn } from "../connectors/client.ts";
 import { connectorsSwitchOn } from "../connectors/vault.ts";
 import { readAccountRuns } from "../connectors/account-status.ts";
 import { BACKFILL_DONE_KEY, BACKFILL_STARTED_KEY, backfillStreams } from "../connectors/backfill.ts";
+import { DRIVE_STREAM, GOOGLE_DRIVE_SERVICE, parseDriveCursor } from "../connectors/google/drive.ts";
 import { endingSecrets, SECRET_REMIND_DAYS } from "../connectors/oauth-clients.ts";
 import { CONNECTOR_SYNC_DAEMON } from "../connectors/sync-daemon.ts";
 import { envSwitches, readControls, resolveControl } from "../daemons/controls.ts";
@@ -229,6 +232,7 @@ export interface StalledAccount {
   id: string;
   source_id: string;
   provider: string;
+  services: string[];
   source_kind: string;
   last_success_at: string | null;
   /** When the clock started: the last clean run, or the account's creation or last change if later. */
@@ -247,7 +251,7 @@ export function inFirstBackfill(config: Readonly<Record<string, unknown>> | null
 export async function syncingAccounts(engine: Engine): Promise<StalledAccount[]> {
   // scope: operator-only health checks read every source's connector accounts
   const r = await engine.query<StalledAccount>(
-    `SELECT a.id::text AS id, a.source_id, a.provider, s.kind AS source_kind,
+    `SELECT a.id::text AS id, a.source_id, a.provider, a.services, s.kind AS source_kind,
             a.last_success_at::text AS last_success_at,
             GREATEST(a.last_success_at, a.updated_at, a.created_at)::text AS since, a.config
        FROM connector_accounts a JOIN sources s ON s.id = a.source_id
@@ -272,6 +276,21 @@ async function cursorMovedAt(engine: Engine, accountId: string): Promise<number>
   return at == null ? 0 : new Date(at).getTime();
 }
 
+/**
+ * An account that syncs only a Google Drive, now listing all of it again (excluded folders, more file types) with
+ * the listing moved in the last 36 hours. At the daily item cap that takes days without one clean run.
+ */
+async function relistingDrive(engine: Engine, a: StalledAccount, now: Date): Promise<boolean> {
+  if (a.provider !== "google" || a.services.length !== 1 || a.services[0] !== GOOGLE_DRIVE_SERVICE) return false;
+  const r = await engine.query<{ cursor: string | null; at: string | Date }>(
+    // scope: operator-only one account's Drive cursor, by its id
+    `SELECT cursor, updated_at AS at FROM connector_cursors WHERE account_id = $1 AND stream = $2`,
+    [a.id, DRIVE_STREAM],
+  );
+  const row = r.rows[0];
+  return row !== undefined && parseDriveCursor(row.cursor)?.mode === "full" && now.getTime() - new Date(row.at).getTime() <= 36 * HOUR_MS;
+}
+
 async function connectorStalled(engine: Engine, c: AlertConfig, now: Date, env: NodeJS.ProcessEnv): Promise<HealthProblem[]> {
   // Nothing syncs with connectors or the scheduler off: a stall there is the owner's setting, not an outage.
   const daemons = envSwitches(env);
@@ -289,20 +308,21 @@ async function connectorStalled(engine: Engine, c: AlertConfig, now: Date, env: 
     if (!Number.isFinite(since) || activeMsBetween(since, now.getTime(), limit) <= limit) continue;
     stalled.push({ a, limit, backfill: inFirstBackfill(typeof a.config === "string" ? JSON.parse(a.config) as Record<string, unknown> : a.config) });
   }
-  // The last runs of the accounts still in a first backfill, in one read.
-  const runs = await readAccountRuns(engine, stalled.filter((s) => s.backfill).map((s) => s.a.id));
+  const runs = await readAccountRuns(engine, stalled.map((s) => s.a.id));
   const out: HealthProblem[] = [];
   for (const { a, limit, backfill } of stalled) {
-    if (backfill) {
-      const run = runs.get(a.id) ?? null;
-      const runAt = run === null ? Number.NaN : Date.parse(run.at);
-      // A listing that starts over at the same place takes the same items again: no progress.
-      const progressing = run !== null && run.stop_reason !== "listing_stalled" && Number.isFinite(runAt) && now.getTime() - runAt <= limit
-        && (run.items > 0 || run.stop_reason === "backfill_deferred"
+    const run = runs.get(a.id) ?? null;
+    const runAt = run === null ? Number.NaN : Date.parse(run.at);
+    // A listing that starts over at the same place takes the same items again: no progress.
+    const progressing = run !== null && run.stop_reason !== "listing_stalled" && Number.isFinite(runAt) && now.getTime() - runAt <= limit
+      && (backfill
+        ? run.items > 0 || run.stop_reason === "backfill_deferred"
           // The day's cap is spent, by design; a listing that moved no cursor since the day before is stuck all the same.
-          || (run.stop_reason === "item_cap_reached" && now.getTime() - await cursorMovedAt(engine, a.id) <= 36 * HOUR_MS));
-      if (progressing) continue;
-    }
+          || (run.stop_reason === "item_cap_reached" && now.getTime() - await cursorMovedAt(engine, a.id) <= 36 * HOUR_MS)
+        // With the day's cap already spent a run never asks Google: the last run that did decides.
+        : run.stop_reason === "item_cap_reached" && (run.items > 0 || run.capped_after === "item_cap_reached" || run.capped_after === null)
+          && await relistingDrive(engine, a, now));
+    if (progressing) continue;
     out.push({ kind: "connector_stalled", ref: a.id, source_id: a.source_id });
   }
   return out;

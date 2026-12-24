@@ -120,6 +120,40 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
+  // Value: protects=a run that found the item cap spent keeping how the last real run ended, also when that run
+  // records its end at the same moment; fails_when=a failure that used up the cap is forgotten by the next run.
+  it("keeps how the last run that asked the provider ended when the cap is already spent", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const a = await seedAccount(e);
+      const none = { ...result().counts, items: 0, pages_written: 0, pages_unchanged: 0 };
+      const idle = result({ status: "partial", stop_reason: "item_cap_reached", counts: none });
+      const after = async () => (await readAccountRun(e, a.id))?.capped_after;
+      await recordAccountRun(e, a.id, idle);
+      expect(await after()).toBeUndefined();
+      await recordAccountRun(e, a.id, idle);
+      expect(await after()).toBeUndefined();
+      await recordAccountRun(e, a.id, result());
+      await recordAccountRun(e, a.id, idle);
+      await recordAccountRun(e, a.id, idle);
+      expect(await after()).toBeNull();
+      // The run that asked fails and is recorded right before the write of the one that did not.
+      let raced = false;
+      const racing = new Proxy(e, { get: (t, k) => k !== "query" ? Reflect.get(t, k) : async (sql: string, params?: unknown[]) => {
+        if (!raced && sql.includes("INSERT INTO recipe_state")) {
+          raced = true;
+          await recordAccountRun(e, a.id, result({ status: "partial", stop_reason: "items_failed" }));
+        }
+        return t.query(sql, params);
+      } });
+      await recordAccountRun(racing, a.id, idle);
+      expect(await after()).toBe("items_failed");
+      await recordAccountRun(e, a.id, idle);
+      expect(await after()).toBe("items_failed");
+    } finally { await db.close(); }
+  });
+
   it("dates a grant from its last consent: a reconnect restarts the clock, a token refresh does not", async () => {
     const db = await open();
     try {

@@ -9,7 +9,8 @@ import { randomBytes } from "node:crypto";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { pauseDaemon } from "../src/core/daemons/controls.ts";
-import { accountRunRecipeId } from "../src/core/connectors/account-status.ts";
+import { accountRunRecipeId, recordAccountRun } from "../src/core/connectors/account-status.ts";
+import type { SyncStopReason } from "../src/core/connectors/sync-engine.ts";
 import { setRecipeState } from "../src/core/recipe-state.ts";
 import { HEALTH_BASELINE_KEY, listNotifications, syncNotifications } from "../src/core/notifications/store.ts";
 import { checkTelegramHook, type StatfsFn } from "../src/core/notifications/health.ts";
@@ -256,6 +257,16 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         await lastRun(40, 12, "items_failed");
         await syncNotifications(e, { now, env: SYNCING });
         expect(await openOf(e, "connector_stalled")).toEqual([{ ref: MAIL, generation: 1 }]);
+        const cursorAt = (hoursAgo: number) => e.query(
+          `INSERT INTO connector_cursors (account_id, stream, cursor, updated_at) VALUES ($1, 'gmail:all', 'c', $2)
+           ON CONFLICT (account_id, stream) DO UPDATE SET updated_at = EXCLUDED.updated_at`,
+          [MAIL, minutes(now, -60 * hoursAgo).toISOString()]);
+        // Nor is one its cap ended, whatever its cursor did: a mailbox or calendar has no days-long relist by design.
+        await lastRun(500, 188, "item_cap_reached");
+        await cursorAt(10);
+        await syncNotifications(e, { now, env: SYNCING });
+        expect(await openOf(e, "connector_stalled")).toEqual([{ ref: MAIL, generation: 1 }]);
+        await e.query("DELETE FROM connector_cursors");
         // Still in its first listing and taking items: progressing, left alone.
         await setMarkers({ backfill_started: { "gmail:all": "2026-11-29T00:00:00Z" } });
         await lastRun(100, 90, "item_cap_reached");
@@ -263,10 +274,6 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         expect(await openOf(e, "connector_stalled")).toEqual([]);
         // The day's cap is spent, so later runs take nothing: by design, as long as the listing moved lately.
         await lastRun(0, 0, "item_cap_reached");
-        const cursorAt = (hoursAgo: number) => e.query(
-          `INSERT INTO connector_cursors (account_id, stream, cursor, updated_at) VALUES ($1, 'gmail:all', 'c', $2)
-           ON CONFLICT (account_id, stream) DO UPDATE SET updated_at = EXCLUDED.updated_at`,
-          [MAIL, minutes(now, -60 * hoursAgo).toISOString()]);
         await cursorAt(10);
         await syncNotifications(e, { now, env: SYNCING });
         expect(await openOf(e, "connector_stalled")).toEqual([]);
@@ -288,6 +295,66 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         await lastRun(0, 0, "fetch_failed");
         await syncNotifications(e, { now: minutes(now, 61), env: SYNCING });
         expect(await openOf(e, "connector_stalled")).toEqual([{ ref: MAIL, generation: 1 }]);
+      } finally { await db.close(); }
+    });
+
+    // Value: protects=a whole Google Drive listed again at the daily item cap opening no alert while its listing
+    // moves, and a real outage staying open through a run that never asked Google; fails_when=excluding folders pages
+    // the owner for days, or a spent cap, another cursor or a stopped listing hides an outage.
+    it("leaves a Google Drive that is listed again alone, but not an outage", async () => {
+      const db = await open();
+      const e = db.storage.engine();
+      try {
+        await seed(e);
+        await e.query(`DELETE FROM connector_accounts WHERE id = $1`, [MAIL]);
+        const services = (list: string[]) => e.query(`UPDATE connector_accounts SET services = $2 WHERE id = $1`, [DRIVE, list]);
+        const lastRun = (items: number, stop: SyncStopReason) => recordAccountRun(e, DRIVE, {
+          account_id: DRIVE, source_id: "drive", status: "partial", stop_reason: stop, streams: [], error_class: null, http_status: null, error: null,
+          counts: {
+            items, pages_written: 0, pages_unchanged: 0, duplicates: 0, items_failed: 0, items_held: 0, items_skipped: 0, items_skipped_held: 0,
+            deletions_seen: 0, deletions_applied: 0, deletions_held: 0, retention_deleted: 0, mirror_failures: 0,
+          },
+        }, at("2026-11-30T13:45:00Z"));
+        const cursor = (stream: string, mode: string, hoursAgo: number) => e.query(
+          `INSERT INTO connector_cursors (account_id, stream, cursor, updated_at) VALUES ($1, $2, $3, $4)
+           ON CONFLICT (account_id, stream) DO UPDATE SET cursor = EXCLUDED.cursor, updated_at = EXCLUDED.updated_at`,
+          [DRIVE, stream, JSON.stringify({ v: 1, mode, token: "t", pageToken: "p", since: "2026-11-28T00:00:00Z", listedAt: null, incomplete: false }),
+            minutes(now, -60 * hoursAgo).toISOString()]);
+        const late = minutes(now, 4 * 60);
+        const state = async () => {
+          await syncNotifications(e, { now: late, env: SYNCING });
+          return (await openOf(e, "connector_stalled")).length;
+        };
+        await services(["drive"]);
+        await cursor("gdrive", "full", 2);
+        await lastRun(500, "item_cap_reached");
+        expect(await state()).toBe(0);
+        // The rest of the day: the cap is spent, nothing is asked of Google.
+        await lastRun(0, "item_cap_reached");
+        expect(await state()).toBe(0);
+        // Files fail and spend the cap: the runs after it take nothing, and still say an outage began.
+        await lastRun(3, "items_failed");
+        await lastRun(0, "item_cap_reached");
+        await lastRun(0, "item_cap_reached");
+        expect(await state()).toBe(1);
+        await lastRun(500, "item_cap_reached");
+        expect(await state()).toBe(0);
+        // A listing that starts over, one that stopped moving, an ordinary listing of changes: each a stall.
+        await lastRun(500, "listing_stalled");
+        expect(await state()).toBe(1);
+        await lastRun(500, "item_cap_reached");
+        expect(await state()).toBe(0);
+        await cursor("gdrive", "full", 48);
+        expect(await state()).toBe(1);
+        await cursor("gdrive", "full", 2);
+        expect(await state()).toBe(0);
+        await cursor("gdrive", "delta", 2);
+        expect(await state()).toBe(1);
+        // With another service on the account, the relist says nothing about that one.
+        await cursor("gdrive", "full", 2);
+        expect(await state()).toBe(0);
+        await services(["drive", "calendar"]);
+        expect(await state()).toBe(1);
       } finally { await db.close(); }
     });
   });

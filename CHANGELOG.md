@@ -48,6 +48,14 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.45.1] — 2026-12-24
+
+### Fixed
+
+- No more "A connector stopped syncing" while Memrain lists a whole Google Drive again, for example after you excluded folders. That takes days at the daily item limit, and each run ends on its limit by design. The alert still opens when the listing stops moving or runs fail, also when the failing run used up the day's limit.
+- After a deploy that changed many files, the code index could leave those files without their source, so a search limited to sources did not find them. They were assigned in one step that ran out of time and was undone at every start. They are now assigned 100 at a time, and the next start finishes what an earlier one left.
+- For contributors: `make test-pg` now removes the Docker volume of its throwaway database. Each run left about 135 MB behind. `docker volume prune` clears the old ones.
+
 ## [0.45.0] — 2026-12-24
 
 ### Added

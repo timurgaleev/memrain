@@ -107,6 +107,23 @@ describe("sources", () => {
     expect(r2.updated).toBe(0);
   });
 
+  // Value: protects=a sweep over a large checkout converging: what was classified before a statement ran out of time
+  // stays, and the next sweep goes on; fails_when=all paths share one transaction, so a timeout undoes them all, at
+  // every sweep; why_new=production lost the source of 960 code files this way; seam=none
+  it("keeps the batches before one that fails, and finishes at the next call", async () => {
+    const e = storage.engine();
+    await registerSource(e, { id: "code", kind: "code", pathPrefix: "/repo-source/" });
+    const paths = Array.from({ length: 250 }, (_, i) => `/repo-source/${String(i).padStart(3, "0")}.ts`);
+    await e.query("INSERT INTO documents (id, source_path, title, last_indexed_mtime) SELECT p, p, p, 1 FROM unnest($1::text[]) AS p", [paths]);
+    const classified = async () => (await e.query<{ n: number }>("SELECT count(*)::int AS n FROM documents WHERE source_id = 'code'")).rows[0]!.n;
+    await e.exec(`ALTER TABLE documents ADD CONSTRAINT out_of_time CHECK (source_path <> '/repo-source/249.ts' OR source_id IS NULL)`);
+    await expect(backfillDocumentSources(e, paths)).rejects.toThrow("out_of_time");
+    expect(await classified()).toBe(200);
+    await e.exec("ALTER TABLE documents DROP CONSTRAINT out_of_time");
+    expect(await backfillDocumentSources(e, paths)).toEqual({ updated: 50, unmatched: 0 });
+    expect(await classified()).toBe(250);
+  });
+
   it("backfill propagates to chunks and code edges, and matches a prefix literally", async () => {
     const e = storage.engine();
     await registerSource(e, { id: "code", kind: "code", pathPrefix: "/repo-source/" });
