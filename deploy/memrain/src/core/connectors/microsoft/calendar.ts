@@ -56,11 +56,11 @@
 import type { ConnectorClient, ConnectorResponse } from "../client.ts";
 import { renderCalendarEvent } from "../render.ts";
 import { retentionDays } from "../retention.ts";
-import { syncItemFromPage } from "../sync-item.ts";
-import { ownAddresses, shortHash, type CalendarAttendee, type CalendarEvent, type CalendarOccurrence, type ConnectorContext, type Person } from "../model.ts";
-import type { ItemBudget, PageResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
+import { refetchOutcome, syncItemFromPage } from "../sync-item.ts";
+import { ownAddresses, refScope, shortHash, type CalendarAttendee, type CalendarEvent, type CalendarOccurrence, type ConnectorContext, type Person } from "../model.ts";
+import type { ItemBudget, PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
 import type { AdapterContext } from "../providers.ts";
-import { DEFAULT_HISTORY_DAYS, MAX_HISTORY_DAYS, selectedCalendars, type GoogleCalendarEntry } from "../google/calendar.ts";
+import { calendarOfItem, calendarOrder, DEFAULT_HISTORY_DAYS, MAX_HISTORY_DAYS, selectedCalendars, type GoogleCalendarEntry } from "../google/calendar.ts";
 import { graphGet, graphLinkPath, isGraphPath, isSyncStateLost } from "./graph-client.ts";
 
 /** The account service this adapter syncs. */
@@ -513,6 +513,8 @@ class Adapter implements SyncAdapter {
 
     const items: SyncItem[] = [];
     const deletions = new Set<string>();
+    // Listed but older than what is kept: there all the same, not gone.
+    const seen: string[] = [];
     const touchedSeries = new Set<string>();
     for (const ev of (res.body.value as unknown[]).filter(isRecord)) {
       const id = str(ev.id);
@@ -534,7 +536,10 @@ class Adapter implements SyncAdapter {
         deletions.add(itemKey(calendarId, id));
         continue;
       }
-      if (endsBefore(ev, lo)) continue;
+      if (endsBefore(ev, lo)) {
+        seen.push(itemKey(calendarId, id));
+        continue;
+      }
       items.push(this.renderItem(calendarId, ev, version(ev)));
     }
     for (const seriesId of touchedSeries) {
@@ -542,7 +547,10 @@ class Adapter implements SyncAdapter {
       if (deletions.has(key) || this.seriesDone.has(key)) continue;
       this.seriesDone.add(key);
       const out = await this.reloadSeries(client, calendarId, seriesId, lo, st.timeMax ?? this.horizon());
-      if (out === null) continue;
+      if (out === null) {
+        seen.push(key);
+        continue;
+      }
       if ("response" in out) return { ok: false, response: out.response };
       if ("deleted" in out) deletions.add(out.deleted);
       else items.push(out);
@@ -552,12 +560,16 @@ class Adapter implements SyncAdapter {
     if (nextRaw !== undefined) {
       const next = graphLinkPath(nextRaw);
       if (next === null) return invalid(res, "calendar view delta (next link off Graph or too long)");
-      return { ok: true, items, deletions: [...deletions], checkpoint: JSON.stringify({ ...st, link: next, atRest: false }), done: false };
+      return { ok: true, items, deletions: [...deletions], seen, checkpoint: JSON.stringify({ ...st, link: next, atRest: false }), done: false };
     }
-    const reconcile = full && st.since !== null ? { prefix: `${calendarKey(calendarId)}:`, unseenSince: st.since } : null;
+    // Graph was asked for the window only: an event that ended before it is missing from the list, not from the calendar.
+    const reconcile = full && st.since !== null
+      ? { prefix: `${calendarKey(calendarId)}:`, unseenSince: st.since, activeSince: new Date(lo).toISOString() }
+      : null;
+    const through = { items, deletions: [...deletions], seen, cleared: [`calendar:${calendarKey(calendarId)}`], ...(reconcile ? { reconcile } : {}) };
     if (listed) {
       const rest: PassState = { ...st, link: null, atRest: false, since: null, listedAt: new Date(this.now()).toISOString() };
-      return { ok: true, items, deletions: [...deletions], checkpoint: JSON.stringify(rest), done: true, ...(reconcile ? { reconcile } : {}) };
+      return { ok: true, ...through, checkpoint: JSON.stringify(rest), done: true };
     }
     const delta = graphLinkPath(res.body["@odata.deltaLink"]);
     // Without it the next run could only read this last page again.
@@ -566,7 +578,29 @@ class Adapter implements SyncAdapter {
       v: 1, mode: "delta", timeMin: st.timeMin, timeMax: st.timeMax, link: delta, atRest: true, since: null,
       listedAt: full ? new Date(this.now()).toISOString() : st.listedAt,
     };
-    return { ok: true, items, deletions: [...deletions], checkpoint: JSON.stringify(rest), done: true, ...(reconcile ? { reconcile } : {}) };
+    return { ok: true, ...through, checkpoint: JSON.stringify(rest), done: true };
+  }
+
+  /** An event on several of the account's calendars is written from the first selected one that can be read, the primary before all. */
+  copyOrder(externalId: string, held: ReadonlySet<string>): number | null {
+    return calendarOrder(externalId, [...this.calendars.values()].map(calendarKey), held);
+  }
+
+  /** One held event by its id, judged by the window its calendar's cursor keeps. */
+  async refetch({ client, externalId, cursor }: RefetchContext): Promise<RefetchResult | null> {
+    const named = calendarOfItem(externalId, this.calendars.values(), calendarKey);
+    if (named === null) return { kind: "released" };
+    const st = named.eventId === null ? null : parseOutlookCursor(await cursor(outlookCalendarStream(named.calendarId)));
+    if (named.eventId === null || st === null) return null;
+    const { calendarId, eventId } = named;
+    const lo = this.windowLo(st);
+    const res = await graphGet(client, `${calendarBase(calendarId)}/events/${encodeURIComponent(eventId)}`, { prefer: OUTLOOK_PREFER, maxBytes: GRAPH_MAX_RESPONSE_BYTES });
+    if (res.class !== "ok") return { kind: "failed", response: res };
+    const ev = res.body;
+    if (!isRecord(ev) || str(ev.id) === null) return { kind: "failed", response: { ...res, class: "challenge", body: null, error: "unexpected event response" } };
+    if (ev.isCancelled === true) return { kind: "deleted" };
+    if (ev.type === "seriesMaster") return refetchOutcome(await this.reloadSeries(client, calendarId, eventId, lo, st.timeMax ?? this.horizon()));
+    return refetchOutcome(endsBefore(ev, lo) ? null : this.renderItem(calendarId, ev, version(ev)));
   }
 
   private renderItem(calendarId: string, ev: Json, ver: string | null, occurrences?: { list: CalendarOccurrence[]; truncated: boolean }): SyncItem {
@@ -575,7 +609,7 @@ class Adapter implements SyncAdapter {
     const own = ownAddresses(label, this.account.config);
     const event = normalizeOutlookEvent(calendarId, ev, own, occurrences);
     if (event === null) return { externalId, version: ver, failure: { code: "invalid_event", message: "the event has no start in UTC" } };
-    const ctx: ConnectorContext = { service: OUTLOOK_CALENDAR_SERVICE, accountLabel: label, ownAddresses: own };
+    const ctx: ConnectorContext = { service: OUTLOOK_CALENDAR_SERVICE, accountLabel: label, ownAddresses: own, refScope: refScope(this.account.config) };
     try {
       return syncItemFromPage(renderCalendarEvent(ctx, event), ver, { enrich: true });
     } catch (e) {

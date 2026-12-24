@@ -6,6 +6,7 @@
  * behind the link.
  */
 import type { Engine } from "../engine/interface.ts";
+import { endingSecrets } from "../connectors/oauth-clients.ts";
 import { activeMsBetween, alertConfig, diskFree, failedJobCount, type StatfsFn } from "./health.ts";
 import type { NotificationKind } from "./store.ts";
 import { absoluteNotificationLink } from "./webhook.ts";
@@ -27,6 +28,7 @@ export const KIND_LABELS: Record<NotificationKind, string> = {
   jobs_failing: "Many background jobs are failing",
   disk_low: "Server disk is almost full",
   source_unread: "A source holds documents no chat can read",
+  client_secret_ending: "The client secret of an OAuth app ends soon",
 };
 
 const RECOVERY_LABELS: Record<NotificationKind, string> = {
@@ -45,6 +47,7 @@ const RECOVERY_LABELS: Record<NotificationKind, string> = {
   jobs_failing: "Background jobs run normally again",
   disk_low: "Server disk has room again",
   source_unread: "Every source with documents is readable again",
+  client_secret_ending: "The ending client secret was dealt with",
 };
 
 const PROVIDERS: Record<string, string> = { google: "Google", microsoft: "Microsoft", slack: "Slack", fireflies: "Fireflies", github: "GitHub" };
@@ -181,6 +184,16 @@ export async function notificationSentence(
         return recovery ? `The old OAuth app's ${name} access was marked done` : `End an old OAuth app's ${name} access: Memrain could not do it itself`;
       }
       return recovery ? `The ${name} access was marked done` : `End a ${name} access: Memrain could not do it itself`;
+    }
+    case "client_secret_ending": {
+      const app = `your ${PROVIDERS[n.ref] ?? "own OAuth"} app`;
+      if (recovery) return `The ending client secret of ${app} was dealt with`;
+      const secret = (await endingSecrets(engine, now)).find(s => s.provider === n.ref);
+      if (!secret) return KIND_LABELS.client_secret_ending;
+      const day = new Date(secret.ends_on).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+      return secret.ends_on > now.toISOString().slice(0, 10)
+        ? `The client secret of ${app} ends on ${day}; its accounts stop syncing then`
+        : `The client secret of ${app} ended on ${day}; its accounts cannot sync until you save a new one`;
     }
     default:
       return recovery ? RECOVERY_LABELS[n.kind] : KIND_LABELS[n.kind] ?? n.kind;

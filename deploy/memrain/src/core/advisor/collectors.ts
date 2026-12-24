@@ -9,7 +9,7 @@
  * Sources reused (not rebuilt):
  *   - pending migrations  : discoverMigrations() vs the `migrations` table
  *     (same set apply-migrations.ts applies).
- *   - embedding coverage / stalled+failed jobs : brainHealthMetrics()
+ *   - embedding coverage / stalled+failed jobs : operationalHealth(), sharedBrainHealth()
  *     (the exact primitive doctor.ts + status.ts read).
  *   - version drift       : the version the op passes (package.json) vs the
  *     version the running binary reports — purely local, no network.
@@ -18,7 +18,7 @@
  */
 import { discoverMigrations } from "../migrate.ts";
 import { orphanExclusionSql } from "../orphan-policy.ts";
-import { brainHealthMetrics } from "../source-health.ts";
+import { operationalHealth, sharedBrainHealth } from "../source-health.ts";
 import { latestEvalSnapshot } from "../eval-snapshot.ts";
 import { gradeMinAgeDays } from "../synthesis/takes.ts";
 import { VERSION } from "../../version.ts";
@@ -131,7 +131,7 @@ export const collectVersion: AdvisorCollector = {
  * 'running' + `lock_until`. A running row whose lock lapsed, or whose
  * stall_count has climbed, is wedged and stops
  * backfill/sync from progressing. Failed jobs in the last 24h are the one
- * unambiguous "something broke" signal — read from brainHealthMetrics so the
+ * unambiguous "something broke" signal — read from operationalHealth so the
  * advisor and the doctor agree.
  */
 export const collectStalledJobs: AdvisorCollector = {
@@ -165,7 +165,7 @@ export const collectStalledJobs: AdvisorCollector = {
     }
 
     try {
-      const h = await brainHealthMetrics(ctx.engine);
+      const h = await operationalHealth(ctx.engine);
       if (h.failed_jobs_24h > 0) {
         findings.push({
           id: "failed_jobs_24h",
@@ -195,7 +195,7 @@ export const collectEmbedCoverage: AdvisorCollector = {
   collect: async (ctx) => {
     let h;
     try {
-      h = await brainHealthMetrics(ctx.engine);
+      h = await sharedBrainHealth(ctx.engine);
     } catch {
       return []; // metrics unavailable → nothing to advise
     }

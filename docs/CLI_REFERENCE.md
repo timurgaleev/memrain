@@ -66,7 +66,7 @@ a Docker install). `memrain <command> --help` prints a command's own help where 
 | `member` | `list`, `show`, `add`, `disable`, `enable`, `remove`, `bind`, `unbind`, `owner` | `--all`, `--clear`, `--client`, `--email`, `--enrollment`, `--name`, `--token` |
 | `mentions` | `pass` | `--apply`, `--expect`, `--json`, `--preview`, `--source` |
 | `merge` | free text | `--source`, `--written-by` |
-| `migrate-engine` |  | `--allow-dropped-columns`, `--batch-size`, `--dry-run`, `--from`, `--pglite-path`, `--postgres-url`, `--tables`, `--to`, `--to-pglite-path`, `--verify-only` |
+| `migrate-engine` |  | `--allow-dropped-columns`, `--batch-size`, `--dry-run`, `--from`, `--pglite-path`, `--postgres-url`, `--resume`, `--tables`, `--to`, `--to-pglite-path`, `--verify-only` |
 | `mirror-adopt` |  | `--apply`, `--limit`, `--plan-hash`, `--source` |
 | `models` |  | `--json`, `--max-cost-usd`, `--probe` |
 | `orphans` |  |  |
@@ -315,7 +315,7 @@ Commands:
                                skill tree: resolver coverage, reachability, trigger overlaps and gaps,
                                routing-eval cases, copied shared rules (--fix rewrites the safe copies)
                                check every tool and memrain command the skill pack names exists
-  migrate-engine --from X --to Y [--dry-run|--verify-only] [--allow-dropped-columns] [--tables a,b] [--pglite-path P] [--to-pglite-path P2] [--postgres-url U]
+  migrate-engine --from X --to Y [--dry-run|--verify-only|--resume] [--allow-dropped-columns] [--tables a,b] [--pglite-path P] [--to-pglite-path P2] [--postgres-url U]
                                copy data between Engine adapters
   admin setup-link [--ttl <hours>] [--json]
                                one-time link for the panel owner to create a passkey (default 24h, max 72h)

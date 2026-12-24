@@ -22,6 +22,7 @@
 import { createHash } from "node:crypto";
 import { Storage } from "./storage.ts";
 import { lockPageSlugs } from "./pages.ts";
+import { runWithIsolation } from "./member-isolation.ts";
 import { stripCodeBlocks } from "./links.ts";
 import { addTimelineEvent } from "./timeline.ts";
 import { isCalendarDate } from "./effective-date.ts";
@@ -398,7 +399,8 @@ async function reconcile(
   for (const { ev, key } of keyed) {
     if (present.has(key)) continue;
     try {
-      const r = await addTimelineEvent(storage, {
+      // The write of the page judged its caller; these rows are the page's own text.
+      const r = await runWithIsolation(null, null, () => addTimelineEvent(storage, {
         slug,
         occurred_at: ev.date,
         event: ev.event,
@@ -406,7 +408,7 @@ async function reconcile(
         source_label: "body",
         source_chunk_id: key,
         ...(sourceId ? { source_id: sourceId } : {}),
-      });
+      }));
       if (r.inserted) result.added += 1;
     } catch (e) {
       console.error(`[memrain] body-timeline event on '${slug}' skipped (non-fatal):`, e);

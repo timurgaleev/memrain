@@ -12,8 +12,10 @@
  * Scope: the lookup is confined to the caller's write source (and, for a
  * slug-bound caller, to entities under its prefixes). A fact outside that scope
  * is reported exactly like an unknown or already-retired one, so a scoped
- * caller cannot retire, or even probe for, a sibling tenant's fact. A remote
- * (non-operator) caller reads only world facts, so it may only retire those.
+ * caller cannot retire, or even probe for, a fact of another source; nor one a
+ * folder rule or its lineage closes to the caller. A remote
+ * (non-operator) caller reads only world facts and those of its own private
+ * sources, so it may only retire those.
  *
  * The old fact must be about the same entity as the new one: a correction
  * about one person never retires, or points the supersede chain of, another's.
@@ -22,6 +24,7 @@
  * proposal waits for the owner instead (core/trust-proposals.ts).
  */
 import { ownerOnlyLineageSql } from "./owner-only.ts";
+import { andMemberLineage, worldOrOwnSql } from "./member-isolation.ts";
 import type { Engine } from "./engine/interface.ts";
 import { andSourceScope } from "./source-scope.ts";
 import { supersededValidUntilSql } from "./fact-validity.ts";
@@ -57,10 +60,10 @@ export async function replaceFact(
   const retired = await engine.transaction(async (tx): Promise<ReplaceSkipReason | { proposal_id: number } | null> => {
     const params: unknown[] = [oldId];
     const scope = andSourceScope("source_id", sourceIds, params);
-    const world = opts.worldOnly ? ` AND visibility = 'world' AND ${ownerOnlyLineageSql("fact", "entity_facts.id")}` : "";
+    const world = opts.worldOnly ? ` AND ${worldOrOwnSql("entity_facts")} AND ${ownerOnlyLineageSql("fact", "entity_facts.id")}` : "";
     const locked = await tx.query<{ entity_slug: string }>(
       `SELECT entity_slug FROM entity_facts
-        WHERE id = $1 AND forgotten_at IS NULL${scope}${world}
+        WHERE id = $1 AND forgotten_at IS NULL${scope}${world}${andMemberLineage("fact", "entity_facts.id")}
         FOR UPDATE`,
       params,
     );

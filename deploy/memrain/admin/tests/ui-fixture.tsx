@@ -20,6 +20,7 @@ import { ChangeDialog, CredentialReads } from "../src/components/CollectionChang
 import { OverviewPage } from "../src/pages/Overview.tsx";
 import { StatusPage } from "../src/pages/Status.tsx";
 import { AgentsPage } from "../src/pages/Agents.tsx";
+import { SecurityPage } from "../src/pages/Security.tsx";
 import { App } from "../src/App.tsx";
 import { PublicationsCard } from "../src/pages/ConnectionPublications.tsx";
 import { SearchRankingCard } from "../src/pages/SearchRanking.tsx";
@@ -68,7 +69,7 @@ const VIEWS: Record<string, () => React.ReactElement> = {
   ask: () => <AskFixture />,
   palette: () => <PaletteFixture />,
   grant: () => <ClientGrantEditor clientId="client-1" onClose={() => {}} onSaved={() => {}} />,
-  credentials: () => <CredentialsSection setError={() => {}} />,
+  credentials: () => <CredentialsSection />,
   settings: () => <SettingsPage />,
   settingsfind: () => <SettingsPage param="q=MEMRAIN_RERANK" />,
   features: () => <FeaturesPage />,
@@ -77,6 +78,7 @@ const VIEWS: Record<string, () => React.ReactElement> = {
   overview: () => <OverviewPage />,
   status: () => <StatusPage />,
   agents: () => <AgentsPage />,
+  security: () => <SecurityPage />,
   app: () => <App />,
   change: () => <ChangeFixture />,
   publications: () => <PublicationsCard />,

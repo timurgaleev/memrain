@@ -15,7 +15,7 @@
  * For now the agent writes those types via the explicit `link` MCP
  * tool.
  */
-import { andMemberLineage, sourceIdsLiteral } from "./member-isolation.ts";
+import { andMemberLineage, closedWriteSlugs, sourceIdsLiteral } from "./member-isolation.ts";
 import { posix } from "node:path";
 import type { Storage } from "./storage.ts";
 import type { Engine } from "./engine/interface.ts";
@@ -27,8 +27,9 @@ import { quarantineFilterFragment } from "./quarantine.ts";
 import { lockWantedTargets, reconnectAppearedTargets, replaceWantedLinks } from "./wanted-links.ts";
 import { linkDate, linkValiditySql, linkValidityProjection, type LinkTemporalOptions } from "./link-validity.ts";
 import { linkDiarySql } from "./links-privacy.ts";
-import { OperationError } from "./operation-error.ts";
-import { lockPageSlugsForWrite } from "./pages.ts";
+import { OperationError, PageNotFoundError } from "./operation-error.ts";
+import { bumpDocumentClock } from "./generation.ts";
+import { lockLinkEndsForWrite } from "./pages.ts";
 export type { LinkTemporalOptions } from "./link-validity.ts";
 
 // Catalogue of well-known link types. Not a DB constraint -- extensible
@@ -447,22 +448,25 @@ export async function addLink(
     context, linkKind, originSlug, originField, resolutionType,
   ];
   if (sourceId !== null) params.push(sourceId);
-  const write = (db: Engine, until: string | null, closed?: string) =>
-    upsertManualLink(db, params, sourceCol, sourceVal, {
+  const write = async (db: Engine, until: string | null, closed?: string) => {
+    const created = await upsertManualLink(db, params, sourceCol, sourceVal, {
       from: validFrom, until, fromSet: input.valid_from !== undefined, untilSet: until !== null || input.valid_until !== undefined,
-    }).then((created) => ({
-      source_slug: input.source_slug, target_slug: target, type, created, ...(closed ? { closed } : {}),
-    }));
+    });
+    // Search ranks by backlinks, so a cached ranking ends here. Only for a new
+    // link: the tally does not read the dates or the confidence.
+    if (created) await bumpDocumentClock(db);
+    return { source_slug: input.source_slug, target_slug: target, type, created, ...(closed ? { closed } : {}) };
+  };
   // Both ends' slug locks first, as entity merge takes them before the value lock.
   if (!SINGLE_VALUE_LINK_TYPES.has(type)) {
     return storage.engine().transaction(async (tx) => {
-      await lockPageSlugsForWrite(tx, input.source_slug, target);
+      await lockLinkEndsForWrite(tx, input.source_slug, target, sourceId ?? undefined);
       return write(tx, validUntil);
     });
   }
   const owner = sourceId ?? "default";
   return storage.engine().transaction(async (tx) => {
-    await lockPageSlugsForWrite(tx, input.source_slug, target);
+    await lockLinkEndsForWrite(tx, input.source_slug, target, sourceId ?? undefined);
     // One value lock per call and nothing else taken under it, so writers of one
     // entity's value queue up instead of each closing the same open row.
     await lockSingleValueLink(tx, owner, input.source_slug, type);
@@ -471,40 +475,20 @@ export async function addLink(
          FROM links WHERE source_slug = $1 AND type = $2 AND source_id = $3 AND link_source = 'manual'`,
       [input.source_slug, type, owner],
     );
-    // Re-adding the recorded target keeps the idempotent validity rules. New
-    // dates on it must still fit around the other targets: one row per target
-    // holds one period, so an overlap here is refused, never closed.
-    const mine = rows.find((r) => r.target_slug === target);
-    if (mine) {
-      const changed = (validFrom !== null && validFrom !== mine.valid_from)
-        || (validUntil !== null && validUntil !== mine.valid_until);
-      if (!changed) return write(tx, validUntil);
-      const others = rows.filter((r) => r !== mine);
-      const from = validFrom ?? mine.valid_from;
-      const plan = from === null
-        ? (others.some((r) => overlaps(r, { valid_from: null, valid_until: validUntil })) ? null : { until: validUntil })
-        : planSingleValue(others, from, validUntil);
-      if (plan === null || plan.close !== undefined) {
+    const settle = (seen: typeof rows) => settleSingleValue(seen, { type, source_slug: input.source_slug, target, validFrom, validUntil });
+    const plan = settle(rows);
+    // A value whose target is closed to the caller is neither ended, nor named, nor told by the dates it leaves.
+    const closed = await closedWriteSlugs(tx, rows.map((r) => r.target_slug));
+    if (closed.size > 0) {
+      const shown = settle(rows.filter((r) => !closed.has(r.target_slug)));
+      if (shown instanceof OperationError) throw shown;
+      if (plan instanceof OperationError || plan.until !== shown.until || plan.close !== shown.close) {
         throw new OperationError("link_interval_conflict",
-          `${type} for ${input.source_slug} already records ${target} for one period, and the new dates overlap another value`,
-          "List the recorded intervals with get_links; a target holds one period, so pick dates that fit it or link a different target.");
+          `${type} for ${input.source_slug} cannot be recorded for these dates`,
+          "Choose other dates, or ask the brain owner to record it.");
       }
-      return write(tx, plan.until);
     }
-    // An undated value would span every recorded interval. Undated-only
-    // histories keep the old behaviour; once dates exist, a start is required.
-    if (validFrom === null) {
-      if (rows.every((r) => r.valid_from === null && r.valid_until === null)) return write(tx, validUntil);
-      throw new OperationError("link_interval_conflict",
-        `${type} for ${input.source_slug} has dated values; a new value needs valid_from`,
-        "List the recorded intervals with get_links, then pass a valid_from that does not overlap them.");
-    }
-    const plan = planSingleValue(rows, validFrom, validUntil);
-    if (plan === null) {
-      throw new OperationError("link_interval_conflict",
-        `${type} for ${input.source_slug} already has a different value over that period`,
-        "List the recorded intervals with get_links, then choose dates that do not overlap them.");
-    }
+    if (plan instanceof OperationError) throw plan;
     if (plan.close !== undefined) {
       await tx.query(
         `UPDATE links SET valid_until = $5::date
@@ -515,6 +499,45 @@ export async function addLink(
     }
     return write(tx, plan.until, plan.close);
   });
+}
+
+/** How a new value of a single-value type fits the ones on record: the end date it gets and the target it ends, or the refusal. */
+function settleSingleValue(
+  rows: readonly (LinkInterval & { target_slug: string })[],
+  link: { type: string; source_slug: string; target: string; validFrom: string | null; validUntil: string | null },
+): { until: string | null; close?: string } | OperationError {
+  const { type, source_slug, target, validFrom, validUntil } = link;
+  // Re-adding the recorded target keeps the idempotent validity rules. New
+  // dates on it must still fit around the other targets: one row per target
+  // holds one period, so an overlap here is refused, never closed.
+  const mine = rows.find((r) => r.target_slug === target);
+  if (mine) {
+    const changed = (validFrom !== null && validFrom !== mine.valid_from)
+      || (validUntil !== null && validUntil !== mine.valid_until);
+    if (!changed) return { until: validUntil };
+    const others = rows.filter((r) => r !== mine);
+    const from = validFrom ?? mine.valid_from;
+    const plan = from === null
+      ? (others.some((r) => overlaps(r, { valid_from: null, valid_until: validUntil })) ? null : { until: validUntil })
+      : planSingleValue(others, from, validUntil);
+    if (plan === null || plan.close !== undefined) {
+      return new OperationError("link_interval_conflict",
+        `${type} for ${source_slug} already records ${target} for one period, and the new dates overlap another value`,
+        "List the recorded intervals with get_links; a target holds one period, so pick dates that fit it or link a different target.");
+    }
+    return { until: plan.until };
+  }
+  // An undated value would span every recorded interval. Undated-only
+  // histories keep the old behaviour; once dates exist, a start is required.
+  if (validFrom === null) {
+    if (rows.every((r) => r.valid_from === null && r.valid_until === null)) return { until: validUntil };
+    return new OperationError("link_interval_conflict",
+      `${type} for ${source_slug} has dated values; a new value needs valid_from`,
+      "List the recorded intervals with get_links, then pass a valid_from that does not overlap them.");
+  }
+  return planSingleValue(rows, validFrom, validUntil) ?? new OperationError("link_interval_conflict",
+    `${type} for ${source_slug} already has a different value over that period`,
+    "List the recorded intervals with get_links, then choose dates that do not overlap them.");
 }
 
 async function upsertManualLink(
@@ -593,9 +616,14 @@ export async function removeLink(
     params.push(scope);
     sourceFilter = ` AND source_id = $${params.length}`;
   }
+  // A page closed to the caller answers as a missing one: nothing to remove.
+  const missing = (e: unknown) => {
+    if (e instanceof PageNotFoundError || (e instanceof OperationError && e.code === "permission_denied")) return null;
+    throw e;
+  };
   const r = await storage.engine().transaction(async (tx) => {
-    await lockPageSlugsForWrite(tx, input.source_slug, target);
-    return tx.query<{ removed: number }>(
+    await lockLinkEndsForWrite(tx, input.source_slug, target, scope ?? undefined);
+    const deleted = await tx.query<{ removed: number }>(
       `WITH d AS (
          DELETE FROM links
           WHERE source_slug = $1 AND target_slug = $2 AND type = $3${sourceFilter} AND link_source = 'manual'
@@ -604,7 +632,10 @@ export async function removeLink(
        SELECT COUNT(*)::int AS removed FROM d`,
       params,
     );
-  });
+    if (Number(deleted.rows[0]?.removed ?? 0) > 0) await bumpDocumentClock(tx);
+    return deleted;
+  }).catch(missing);
+  if (r === null) return { removed: 0, derived_from_text: [] };
   const derived = await storage.engine().query<{ type: string; link_source: string }>(
     `SELECT DISTINCT type, link_source FROM links
       WHERE source_slug = $1 AND target_slug = $2 AND type = $3${sourceFilter} AND link_source <> 'manual'
@@ -1200,7 +1231,7 @@ export async function syncWikilinksForPage(
   const wanted = new Map<string, string>();
   for (const name of extractWikilinks(body)) {
     const r = await resolver.resolve(name);
-    if (r.slug === "unknown") continue;
+    if (r.slug === "unknown" || (!r.resolved && notAPageName(name))) continue;
     // Drop a self-loop: a page linking to itself is graph noise. (The
     // resolver already excludes self from fuzzy/tail/prefix matches; this
     // also catches an explicit `[[own-slug]]` resolved exact/slugify.)
@@ -1281,6 +1312,15 @@ export interface WikilinkSyncResult {
 /** A markdown path that a page could answer to: no file extension, no query. */
 function couldNamePage(path: string): boolean {
   return !/\.[a-z0-9]{1,8}$/i.test(path) && !/[?=&@:]/.test(path);
+}
+
+const ASSET_RE = /\.(?:png|jpe?g|gif|webp|svg|bmp|tiff?|heic|avif|pdf|mp3|m4a|wav|ogg|flac|mp4|mov|webm|mkv|zip)$/i;
+/** `[[ -f x ]]`, `[[ $a == b ]]`, `[[ $n -gt 3 ]]`: a shell test outside a code block. */
+const SHELL_TEST_RE = /^(?:! *)?-[a-z] |^"?\$\{?\w+\}?"? = | (?:==|!=|=~|&&|-(?:eq|ne|lt|le|gt|ge|nt|ot|ef)) /i;
+
+/** An embedded file or a shell test, not a page somebody still has to write. */
+function notAPageName(name: string): boolean {
+  return ASSET_RE.test(name) || SHELL_TEST_RE.test(name);
 }
 
 // --- Verb-context typed edges (migration 053, opt-in) ---------------------

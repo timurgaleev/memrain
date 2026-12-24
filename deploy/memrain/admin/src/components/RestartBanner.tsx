@@ -14,6 +14,7 @@ import {
   type RestartWatch,
 } from "../lib/restart.ts";
 import type { SettingsReport } from "../lib/settings.ts";
+import { fmtTime } from "../lib/format.ts";
 
 /**
  * The "Restart Memrain" button with its confirm dialog and the screen shown
@@ -55,8 +56,8 @@ export function RestartBanner({ report }: { report: SettingsReport }) {
         <div className="warning-bar restart-safe" role="alert">
           <strong>Safe boot.</strong> Memrain failed to start twice after the last settings change, so it is running on the
           last settings that worked
-          {report.safe_boot?.known_good_at ? ` (from ${report.safe_boot.known_good_at.slice(0, 16).replace("T", " ")} UTC)` : " (none had worked yet, so the defaults)"}.
-          Security guards, credentials and spend caps keep their stricter value. Change or reset the setting that broke
+          {report.safe_boot?.known_good_at ? ` (from ${fmtTime(report.safe_boot.known_good_at)})` : " (none had worked yet, so the defaults)"}.
+          Security guards, credentials and spending limits keep their stricter value. Change or reset the setting that broke
           the start (any change does), and the next restart tries the stored settings again.
         </div>
       )}

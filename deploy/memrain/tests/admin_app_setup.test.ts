@@ -12,7 +12,7 @@ describe("setup for a new key", () => {
   const tabs = appSetupTabs(URL_, { kind: "token", name: "laptop", token: "mrn_secret" });
 
   test("five tabs in a fixed order", () => {
-    expect(tabs.map((t) => t.label)).toEqual(["Claude Code", "Claude.ai", "ChatGPT", "Cursor", "JSON"]);
+    expect(tabs.map((t) => t.label)).toEqual(["Claude Code", "Claude.ai", "ChatGPT", "Cursor", "Other app"]);
   });
 
   test("Claude Code, Cursor and JSON carry the address and the key", () => {
@@ -42,7 +42,7 @@ describe("setup for a new OAuth app", () => {
     expect(tab(ok, "chatgpt").warning).toBeUndefined();
     // Claude.ai needs both of its callbacks; the warning names the one missing.
     expect(tab(appSetupTabs(URL_, app([CLAUDE_AI_CALLBACKS[1]])), "claude-ai").warning).toBe(
-      `Add ${CLAUDE_AI_CALLBACKS[0]} to this app's redirect addresses first (Manage, then Redirect addresses).`,
+      `Add ${CLAUDE_AI_CALLBACKS[0]} to this app's sign-in addresses first (Manage, then Sign-in addresses).`,
     );
     // ChatGPT's per-connection callback counts as its callback.
     const perConnection = app(["https://chatgpt.com/connector/oauth/abc123"]);
@@ -70,7 +70,7 @@ describe("setup for a new OAuth app", () => {
 
   test("an app with no callback cannot sign in through a browser, and every client tab says so", () => {
     const tabs = appSetupTabs(URL_, app([]));
-    expect(tabs.map((t) => t.label)).toEqual(["Claude Code", "Claude.ai", "ChatGPT", "Cursor", "JSON"]);
+    expect(tabs.map((t) => t.label)).toEqual(["Claude Code", "Claude.ai", "ChatGPT", "Cursor", "Other app"]);
     for (const t of tabs.slice(0, 4)) {
       expect(t.copies).toEqual([]);
       expect(t.warning).toContain("cannot sign in through a browser");
@@ -83,6 +83,8 @@ describe("setup for a new OAuth app", () => {
     expect(firstTab(app([CHATGPT_CALLBACK]))).toBe("chatgpt");
     expect(firstTab(app([CLAUDE_AI_CALLBACKS[0]]))).toBe("claude-ai");
     expect(firstTab(app(["http://localhost:8765/callback"]))).toBe("claude-code");
+    // An app none of the tabs is for opens on the plain details, not on a warning about another app.
+    expect(firstTab(app(["https://example.com/cb"]))).toBe("json");
     expect(firstTab({ kind: "token", name: "x", token: "t" })).toBe("claude-code");
   });
 });

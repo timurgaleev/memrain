@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useId, useState } from "react";
 import { InfoTip } from "./InfoTip.tsx";
+import { errorSentence } from "../lib/error-text.ts";
 import { fmtAgo } from "../lib/format.ts";
 import type { SetAsideItem, SetAsideKind, SetAsidePage } from "../lib/set-aside.ts";
 
@@ -8,7 +9,7 @@ import type { SetAsideItem, SetAsideKind, SetAsidePage } from "../lib/set-aside.
 // Telegram, with Bring back, on the admin's Notifications
 // page; the caller passes the calls.
 
-const TABS: Array<[SetAsideKind, string]> = [["judge", "Set aside by Memrain"], ["not_needed", "Marked not needed by you"], ["done", "Done"]];
+const TABS: Array<[SetAsideKind, string]> = [["judge", "By Memrain"], ["not_needed", "Not needed"], ["done", "Done"]];
 const EMPTY: Record<SetAsideKind, string> = {
   judge: "Memrain has set nothing aside.",
   not_needed: "Nothing marked not needed.",
@@ -35,7 +36,7 @@ export function SetAsideList({ load, bringBack }: {
       setItems((prev) => (cursor === null || prev === null ? page.items : [...prev, ...page.items]));
       setNext(page.next_cursor);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not load the list.");
+      setError(errorSentence(e));
     } finally {
       setBusy(false);
     }
@@ -64,9 +65,9 @@ export function SetAsideList({ load, bringBack }: {
 
   const now = Date.now();
   return (
-    <section className="panel" aria-labelledby={titleId}>
+    <section className="panel mt-4" aria-labelledby={titleId}>
       <div className="panel-head">
-        <h3 className="panel-title" id={titleId}>
+        <h2 className="panel-title" id={titleId}>
           What Memrain set aside{" "}
           <InfoTip label="What Memrain set aside">
             Memrain leaves out of your morning digest the emails and messages it finds need no answer from you, promises and to-dos
@@ -74,7 +75,7 @@ export function SetAsideList({ load, bringBack }: {
             marked Not needed or Done in Telegram. They are listed here, newest first. Bring back puts one on your list again: it
             shows in your next digest, and Memrain does not set it aside again until a newer message arrives in that conversation.
           </InfoTip>
-        </h3>
+        </h2>
         <div className="segmented" role="group" aria-label="Show">
           {TABS.map(([k, label]) => (
             <button key={k} className={kind === k ? "active" : ""} aria-pressed={kind === k} onClick={() => setKind(k)}>{label}</button>
@@ -84,7 +85,7 @@ export function SetAsideList({ load, bringBack }: {
       {message && <p className="hint" role="status">{message}</p>}
       {error && <p className="error-text" role="alert">{error}</p>}
       {items === null ? (
-        !error && <div className="skeleton" aria-busy="true" aria-label="Loading"><span /><span /></div>
+        error ? <button className="btn btn-secondary btn-sm" onClick={() => void fetchPage(kind, null)}>Retry</button> : <div className="skeleton" aria-busy="true" aria-label="Loading"><span /><span /></div>
       ) : items.length === 0 && next === null ? (
         <div className="empty-note">{EMPTY[kind]}</div>
       ) : (

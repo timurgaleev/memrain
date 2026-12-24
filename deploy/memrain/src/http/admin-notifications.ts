@@ -24,6 +24,7 @@ import {
   syncNotifications,
   type NotificationKind,
 } from "../core/notifications/store.ts";
+import { notificationSentence } from "../core/notifications/messages.ts";
 import { loadWebhookConfig } from "../core/notifications/webhook.ts";
 import {
   addChannel,
@@ -49,21 +50,22 @@ const MAX_BODY = 16 * 1024;
 
 /** What the owner can do about each kind, and where; the detail lives in `memrain doctor`. */
 const HINTS: Record<NotificationKind, string> = {
-  needs_reconnect: "The connector account lost its authorization. Reconnect it on the Connections page; stored data is kept and sync resumes from its cursor.",
-  deletions_held: "A sync run wants to delete more than the mass-delete guard allows. Confirm the held deletions or keep the pages on the Connections page; nothing is deleted until then.",
-  items_held: "Some connector items failed repeatedly and are held. See memrain doctor (connector-health) for the cause, then retry them on the Connections page.",
-  spend_path_paused: "A paid call cost more than its hold, so its spend path is paused. Check the price table in memrain doctor, then resume the path on the Autonomy page (or: memrain spend resume <path>).",
-  daemon_auto_paused: "The daemon failed five runs in a row and was paused. Check its failed jobs, then resume it on the Autonomy page (or: memrain daemons resume <daemon>).",
+  needs_reconnect: "The connector account lost its authorization. Reconnect it on the Sources page; stored data is kept and sync resumes from its cursor.",
+  deletions_held: "A sync run wants to delete more than the mass-delete guard allows. Confirm the held deletions or keep the pages on the Sources page; nothing is deleted until then.",
+  items_held: "Some connector items failed repeatedly and are held. See memrain doctor (connector-health) for the cause, then retry them on the Sources page.",
+  spend_path_paused: "A paid call cost more than its hold, so its spend path is paused. Check the price table in memrain doctor, then resume the path on the Background tasks page (or: memrain spend resume <path>).",
+  daemon_auto_paused: "The daemon failed five runs in a row and was paused. Check its failed jobs, then resume it on the Background tasks page (or: memrain daemons resume <daemon>).",
   write_gate_hold: "Writes from this source read as instructions to an AI and are held out of search. Approve or reject them on the Approvals page (or: memrain write-gate list).",
-  oauth_client_rejected: "The provider refused this OAuth app when renewing access: its client secret has expired or is wrong, or the app was deleted. Save a new secret for the same client ID on the Connections page (Use your own OAuth app); the provider's accounts need no reconnect and sync again once it is saved. Until then they try once an hour.",
+  oauth_client_rejected: "The provider refused this OAuth app when renewing access: its client secret has expired or is wrong, or the app was deleted. Save a new secret for the same client ID on the Sources page (Use your own OAuth app); the provider's accounts need no reconnect and sync again once it is saved. Until then they try once an hour.",
   provider_access_open: "Memrain could not end an access at this provider itself: usually an account was reconnected through another OAuth app, and another connected account may still use the old app's access, or the revoke failed for a day (a database brought over from Memrain Pro can also hold rows its offboardings left). memrain connectors revocations lists each one with the OAuth app and the step to take: remove that app in the account's security settings at the provider, then mark it done (memrain connectors revocations clear <id>).",
   email_bouncing: "The receiving mail server refused the morning digest for this address three times in a row, so Memrain stopped sending it there. Check the address under Features, Morning digest, then switch it on again; a typo or a mailbox that no longer exists is the usual cause.",
-  webhook_failing: "The last VoiceNotes recordings sent to Memrain all failed to save. Check the failed webhook_voicenotes jobs on the Jobs page (or: memrain jobs list --kind webhook_voicenotes); the integration's URL is on the Connections page under Webhooks.",
-  connector_stalled: "This connector account has not finished a clean sync for longer than its alert threshold. See memrain doctor (connector-health) for its last run and stop reason, then reconnect or retry it on the Connections page.",
-  telegram_webhook_lost: "Telegram is not delivering the bot's messages to Memrain: its webhook is missing, set to another URL, or failing. Connect the bot again on the Telegram card (Connections, Webhooks). This alert is never sent through Telegram itself.",
+  webhook_failing: "The last VoiceNotes recordings sent to Memrain all failed to save. Check the failed webhook_voicenotes jobs on the Jobs page (or: memrain jobs list --kind webhook_voicenotes); the integration's URL is on the Sources page under Channels.",
+  connector_stalled: "This connector account has not finished a clean sync for longer than its alert threshold. See memrain doctor (connector-health) for its last run and stop reason, then reconnect or retry it on the Sources page.",
+  telegram_webhook_lost: "Telegram is not delivering the bot's messages to Memrain: its webhook is missing, set to another URL, or failing. Connect the bot again on the Telegram card (Sources, Channels). This alert is never sent through Telegram itself.",
   jobs_failing: "Many background jobs failed in the last hour. Open the Jobs page (or: memrain jobs list --status failed) to see which kinds and why.",
   disk_low: "The server's disk is almost full; writes, builds and deploys start failing when it fills. Free space on the host (old docker images and build cache: docker system prune), or grow the volume.",
-  source_unread: "This source holds documents that no live credential reads, so every chat answers as if they were missing. Open it to the credentials that should read it, or mark it private, on the Connections page (or: memrain auth permissions <name> set-read-sources, memrain auth rescope-client).",
+  source_unread: "This source holds documents that no live credential reads, so every chat answers as if they were missing. Open it to the credentials that should read it, or mark it private, on the Sources page (or: memrain auth permissions <name> set-read-sources, memrain auth rescope-client).",
+  client_secret_ending: "Create a new client secret at the provider and save it, with its end date, for the same client ID on the Sources page (Use your own OAuth app). The connected accounts need no reconnect. If the date is wrong, change it there without entering the secret.",
 };
 
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } });
@@ -177,6 +179,12 @@ async function lapsedGrants(engine: Engine, notifications: ReadonlyArray<{ kind:
   return out;
 }
 
+/** The hint for a kind; an open secret reminder says the day first, which the list shows nowhere else. */
+async function hintOf(engine: Engine, n: { kind: NotificationKind; ref: string; resolved_at: string | null }): Promise<string> {
+  if (n.kind !== "client_secret_ending" || n.resolved_at !== null) return HINTS[n.kind];
+  return `${await notificationSentence(engine, n, "alert")}. ${HINTS[n.kind]}`;
+}
+
 export async function handleAdminNotifications(req: Request, url: URL, engine: Engine, deps: { publicUrl?: string | undefined } = {}): Promise<Response | null> {
   const p = url.pathname;
   try {
@@ -192,7 +200,7 @@ export async function handleAdminNotifications(req: Request, url: URL, engine: E
         webhook: { state: webhook },
         external_delivery: external,
         digest: await digestStatus(engine),
-        notifications: notifications.map(n => ({ ...n, hint: (n.kind === "needs_reconnect" ? lapsed.get(n.ref) : undefined) ?? HINTS[n.kind] })),
+        notifications: await Promise.all(notifications.map(async n => ({ ...n, hint: (n.kind === "needs_reconnect" ? lapsed.get(n.ref) : undefined) ?? await hintOf(engine, n) }))),
       });
     }
     if (p === "/admin/api/notifications/summary" && req.method === "GET") {

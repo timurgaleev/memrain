@@ -3,9 +3,10 @@
  * recipient per connection, over implicit TLS (port 465) or STARTTLS
  * (587/25), with AUTH PLAIN or LOGIN. Written here rather than taken from a
  * mail library because the digest needs only this path, and the connection
- * must go to the address that was checked: the host is resolved once, a
+ * must go to an address that was checked: the host is resolved once, a
  * loopback, private or link-local answer is refused (unless a local relay is
- * explicitly allowed), and the socket connects to that address with the
+ * explicitly allowed), and the socket connects to one of those addresses (the
+ * next one when the first does not answer) with the
  * host name kept for SNI and the certificate check, so a name that changes
  * its answer cannot steer the password to another server.
  *
@@ -46,6 +47,8 @@ export type SmtpResult = { ok: true } | { ok: false; code: string; permanent: bo
 const CONNECT_TIMEOUT_MS = 15_000;
 const REPLY_TIMEOUT_MS = 30_000;
 const TOTAL_TIMEOUT_MS = 90_000;
+/** How many of the host's addresses are tried when one does not answer. */
+const MAX_ADDRESSES = 3;
 const MAX_LINE = 4096;
 const MAX_LINES = 200;
 
@@ -58,8 +61,12 @@ class SmtpFailure extends Error {
 const temporary = (code: string) => new SmtpFailure(code, false);
 const permanent = (code: string) => new SmtpFailure(code, true);
 
-/** What a reply at `stage` means: 5xx is a permanent `<stage>_rejected`, 4xx a temporary `deferred`. */
-function refusal(stage: string, reply: number): SmtpFailure {
+/**
+ * What a reply at `stage` means: 5xx is a permanent `<stage>_rejected`, 4xx a temporary `deferred`. A recipient
+ * refused for policy (5.7.x, "relay access denied") says what this account may send, not that the address is bad.
+ */
+function refusal(stage: string, reply: number, text: string): SmtpFailure {
+  if (stage === "recipient" && reply >= 500 && reply < 600 && /^5\.7\.\d|\brelay/i.test(text)) return new SmtpFailure("relay_denied", true, reply);
   if (reply >= 500 && reply < 600) return new SmtpFailure(`${stage}_rejected`, true, reply);
   if (reply >= 400 && reply < 500) return new SmtpFailure("deferred", false, reply);
   return new SmtpFailure("protocol_error", false, reply);
@@ -70,8 +77,8 @@ function isLoopback(address: string): boolean {
   return /^127\./.test(a) || a === "::1" || a === "::ffff:127.0.0.1";
 }
 
-/** The address to connect to, checked; a code when it may not be used. */
-async function resolve(opts: SmtpOptions): Promise<{ address: string; family: number }> {
+/** The addresses to connect to, all checked, in the resolver's order; a code when they may not be used. */
+async function resolve(opts: SmtpOptions): Promise<Array<{ address: string; family: number }>> {
   const bare = opts.host.replace(/^\[|\]$/g, "");
   let answers: Array<{ address: string; family: number }>;
   if (isIP(bare)) answers = [{ address: bare, family: isIP(bare) }];
@@ -86,7 +93,7 @@ async function resolve(opts: SmtpOptions): Promise<{ address: string; family: nu
   const isPrivate = privateHost(bare) || answers.some(a => privateHost(a.address));
   if (isPrivate && !opts.allowPrivate) throw permanent("private_host");
   if (opts.security === "none" && !(opts.allowPrivate && answers.every(a => isLoopback(a.address)))) throw permanent("plaintext_refused");
-  return answers[0]!;
+  return answers.slice(0, MAX_ADDRESSES);
 }
 
 /** Reads CRLF lines off whichever socket is current and hands out whole replies. */
@@ -236,7 +243,7 @@ export async function smtpSend(opts: SmtpOptions, envelope: { from: string; to: 
     throw temporary("timeout");
   };
   const run = async (): Promise<void> => {
-    const target = await resolve(opts);
+    const targets = await resolve(opts);
     stopIfEnded();
     const connectMs = opts.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
     const replyMs = opts.replyTimeoutMs ?? REPLY_TIMEOUT_MS;
@@ -247,19 +254,27 @@ export async function smtpSend(opts: SmtpOptions, envelope: { from: string; to: 
       minVersion: "TLSv1.2",
     };
     const reader = new ReplyReader();
-    if (opts.security === "tls") {
-      sock = await connectTls({ ...tlsBase, host: target.address, port: opts.port }, connectMs);
-    } else {
-      sock = await connectPlain(target.address, target.family, opts.port, connectMs);
+    for (const [i, target] of targets.entries()) {
+      try {
+        sock = opts.security === "tls"
+          ? await connectTls({ ...tlsBase, host: target.address, port: opts.port }, connectMs)
+          : await connectPlain(target.address, target.family, opts.port, connectMs);
+        break;
+      } catch (e) {
+        stopIfEnded();
+        // Only an address that does not answer is passed over; a certificate that fails is an answer.
+        if (i === targets.length - 1 || !(e instanceof SmtpFailure) || e.permanent) throw e;
+      }
     }
     stopIfEnded();
+    if (sock === null) throw temporary("connect_failed");
     reader.attach(sock);
     const send = (line: string) => {
       sock!.write(`${line}\r\n`);
     };
     const expect = async (stage: string, ok: (code: number) => boolean) => {
       const r = await reader.reply(replyMs);
-      if (!ok(r.code)) throw refusal(stage, r.code);
+      if (!ok(r.code)) throw refusal(stage, r.code, r.lines.join(" "));
       return r;
     };
     await expect("greeting", c => c === 220);

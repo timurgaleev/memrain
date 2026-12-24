@@ -4,6 +4,8 @@ import { useAsync, useNow } from "../hooks.ts";
 import type { AsyncState } from "../hooks.ts";
 import { Tile } from "../components/Tile.tsx";
 import { fmtAgo, fmtInt, fmtUsd } from "../lib/format.ts";
+import { advancedHref } from "../lib/features.ts";
+import { workName } from "../lib/work-names.ts";
 import { capUse } from "../admin-types.ts";
 import type {
   AdminTimeseries, AgentSpendRow, AgentUsageRow, FeedEvent, FullStats, HealthBody, HealthIndicators, JobsWatch, SpendReport, Stats,
@@ -71,7 +73,7 @@ export function StatusPage() {
   const corpus = useAsync<FullStats>(() => api.fullStats(), [], { intervalMs: CORPUS_MS });
   const stats = useAsync<Stats>(() => api.stats(), [], { intervalMs: HEALTH_MS });
   const indicators = useAsync<HealthIndicators>(() => api.healthIndicators(), [], { intervalMs: HEALTH_MS });
-  const agents = useAsync<{ agents: AgentUsageRow[] }>(() => api.agents(), [], { intervalMs: HEALTH_MS });
+  const agents = useAsync<{ agents: AgentUsageRow[] }>(() => api.agents(false), [], { intervalMs: HEALTH_MS });
   const spend1 = useAsync<SpendReport>(() => api.spendReport(1), [], { intervalMs: SPEND_MS });
   const spend7 = useAsync<SpendReport>(() => api.spendReport(7), [], { intervalMs: SPEND_MS });
   const caps = useAsync<{ agents: AgentSpendRow[] }>(() => api.agentsSpend(), [], { intervalMs: SPEND_MS });
@@ -90,16 +92,17 @@ export function StatusPage() {
     .sort((a, b) => b.use - a.use);
 
   const chips: Chip[] = [];
-  if (h && h.failed_jobs_24h > 0) chips.push({ label: `${fmtInt(h.failed_jobs_24h)} failed jobs (24h)`, href: "#jobs", tone: "error" });
-  if (indicators.data && indicators.data.error_rate_24h > 2) chips.push({ label: `Error rate ${indicators.data.error_rate_24h}%`, href: "#log", tone: "error" });
-  if (indicators.data && indicators.data.tokens_expiring_24h > 0) {
-    const n = indicators.data.tokens_expiring_24h;
-    chips.push({ label: `${fmtInt(n)} ${n === 1 ? "access token expires" : "access tokens expire"} within 24 h`, href: "#agents", tone: "warning" });
+  if (h && h.failed_jobs_24h > 0) chips.push({ label: `${fmtInt(h.failed_jobs_24h)} failed jobs (24 hours)`, href: "#jobs", tone: "error" });
+  if (indicators.data && indicators.data.error_rate_24h > 2) chips.push({ label: `${indicators.data.error_rate_24h}% of calls failed`, href: "#log", tone: "error" });
+  if (indicators.data && indicators.data.access_ending_7d > 0) {
+    const n = indicators.data.access_ending_7d;
+    chips.push({ label: `${fmtInt(n)} ${n === 1 ? "app loses" : "apps lose"} access within 7 days`, href: "#agents", tone: "warning" });
   }
-  if (h && h.embed_coverage_pct < 0.99) chips.push({ label: `Embed coverage ${pct(h.embed_coverage_pct)}`, href: "#activity", tone: "warning" });
-  if (spend7.data && spend7.data.coverage.unpriced_calls > 0) chips.push({ label: `${fmtInt(spend7.data.coverage.unpriced_calls)} unpriced calls (7d)`, href: "#spend", tone: "warning" });
+  if (h && h.embed_coverage_pct === null) chips.push({ label: "How much text can be searched could not be checked", href: "#activity", tone: "warning" });
+  else if (h && h.embed_coverage_pct !== null && h.embed_coverage_pct < 0.99) chips.push({ label: `${pct(h.embed_coverage_pct)} of the text can be searched`, href: "#activity", tone: "warning" });
+  if (spend7.data && spend7.data.coverage.unpriced_calls > 0) chips.push({ label: `${fmtInt(spend7.data.coverage.unpriced_calls)} calls with no known price (7 days)`, href: "#spend", tone: "warning" });
   for (const c of capRows.filter((c) => c.use > 0.8)) {
-    chips.push({ label: `${c.row.client_name ?? c.row.client_id} at ${Math.round(c.use * 100)}% of cap`, href: "#spend", tone: c.use >= 1 ? "error" : "warning" });
+    chips.push({ label: `${c.row.client_name ?? c.row.client_id} at ${Math.round(c.use * 100)}% of its daily limit`, href: "#spend", tone: c.use >= 1 ? "error" : "warning" });
   }
 
   const lastUpdate = Math.max(...[health, brain, stats, indicators, spend1, jobs].map((s) => s.updatedAt ?? 0));
@@ -138,11 +141,11 @@ export function StatusPage() {
           <h1 className="page-title">
             Status{" "}
             <InfoTip label="Status">
-              Every number has an <span className="info-inline">i</span> that says what it counts and over which time window.
-              Charts use UTC days; tiles use the last 24 hours.
+              Every number has an <span className="info-inline">i</span> that says what it counts. The boxes show the last
+              24 hours; the charts count days in UTC.
             </InfoTip>
           </h1>
-          <PageIntro>How the server is doing: health, traffic, spend and jobs.</PageIntro>
+          <PageIntro>Is everything running, who uses the brain, and what it costs.</PageIntro>
         </div>
         <RangePicker value={range} onChange={pickRange} />
       </div>
@@ -154,9 +157,9 @@ export function StatusPage() {
             if (!x) return null;
             return (
               <>
-                <div className="tile-figure">{pct(x.embed_coverage_pct)}<span className="tile-unit">searchable</span></div>
+                <div className="tile-figure">{x.embed_coverage_pct === null ? "Not known" : pct(x.embed_coverage_pct)}<span className="tile-unit">{x.embed_coverage_pct === null ? "could not check" : "searchable"}</span></div>
                 <dl className="kv">
-                  <dt>Ready to search</dt><dd>{fmtInt(x.embedded_chunks)} / {fmtInt(x.embeddable_chunks)}</dd>
+                  <dt>Ready to search</dt><dd>{x.embedded_chunks === null || x.embeddable_chunks === null ? "not known" : `${fmtInt(x.embedded_chunks)} / ${fmtInt(x.embeddable_chunks)}`}</dd>
                   <dt>Last write</dt><dd>{x.lag_seconds === null ? "n/a" : fmtAgo(new Date(now - x.lag_seconds * 1000).toISOString(), now)}</dd>
                   <dt>Waiting to process</dt><dd>{fmtInt(x.queue_depth)}</dd>
                   <dt>Failed jobs (24 h)</dt><dd className={x.failed_jobs_24h > 0 ? "error-text" : undefined}>{fmtInt(x.failed_jobs_24h)}</dd>
@@ -172,14 +175,14 @@ export function StatusPage() {
               <div className="tile-figure">{fmtInt(d.requests_today ?? 0)}<span className="tile-unit">requests</span></div>
               {trends.data && <><Sparkline values={last7(trends.data.requests.map((r) => r.requests))} tone={1} /><span className="tile-sub spark-caption">7-day trend</span></>}
               <dl className="kv">
-                <dt>Error rate</dt>
+                <dt>Failed calls</dt>
                 <dd className={(indicators.data?.error_rate_24h ?? 0) > 2 ? "error-text" : undefined}>
                   {indicators.data ? `${indicators.data.error_rate_24h}%` : indicators.status === "error" ? "unavailable" : "…"}
                 </dd>
               </dl>
-              <div className="tile-sub">Top agents, today (server day)</div>
+              <div className="tile-sub">Busiest apps today</div>
               {topAgents.length === 0 ? (
-                <div className="tile-empty-inline">{agents.status === "error" ? "Agent usage unavailable." : "No agent calls today."}</div>
+                <div className="tile-empty-inline">{agents.status === "error" ? "App usage did not load." : "No app has called today."}</div>
               ) : (
                 <ol className="rank">
                   {topAgents.map((a) => <li key={a.id}><span className="mono">{a.name}</span><span className="num">{fmtInt(a.usage.requests_today)}</span></li>)}
@@ -196,9 +199,9 @@ export function StatusPage() {
               {trends.data && <><Sparkline values={last7(trends.data.spend.map((r) => r.usd))} tone={2} /><span className="tile-sub spark-caption">7-day trend</span></>}
               <dl className="kv">
                 <dt>Last 7 days</dt><dd>{spend7.data ? fmtUsd(spend7.data.total_usd) : "…"}</dd>
-                <dt>Top model (7d)</dt><dd className="mono ellipsis" title={topModel?.key ?? undefined}>{topModel ? topModel.key ?? "unknown" : "none"}</dd>
-                <dt>Nearest cap, today (UTC)</dt>
-                <dd>{capRows[0] ? `${capRows[0].row.client_name ?? capRows[0].row.client_id} ${Math.round(capRows[0].use * 100)}%` : "no capped agents"}</dd>
+                <dt>Top model (7 days)</dt><dd className="mono ellipsis" title={topModel?.key ?? undefined}>{topModel ? topModel.key ?? "unknown" : "none"}</dd>
+                <dt>Closest to its limit today</dt>
+                <dd>{capRows[0] ? `${capRows[0].row.client_name ?? capRows[0].row.client_id} ${Math.round(capRows[0].use * 100)}%` : "no app has a limit"}</dd>
               </dl>
             </>
           )}
@@ -214,7 +217,7 @@ export function StatusPage() {
                   <dt>Queued</dt><dd>{fmtInt(jobCount("pending"))}</dd>
                   <dt>Failed (all time)</dt><dd className={jobCount("failed") > 0 ? "error-text" : undefined}>{fmtInt(jobCount("failed"))}</dd>
                   <dt>Last failure</dt>
-                  <dd className="mono ellipsis" title={lastFail?.last_error ?? undefined}>{lastFail ? <a href="#jobs">{lastFail.kind}, {fmtAgo(lastFail.finished_at ?? lastFail.created_at, now)}</a> : "none recent"}</dd>
+                  <dd className="ellipsis" title={lastFail?.last_error ?? undefined}>{lastFail ? <a href="#jobs">{workName(lastFail.kind)}, {fmtAgo(lastFail.finished_at ?? lastFail.created_at, now)}</a> : "none recent"}</dd>
                 </dl>
               </>
             );
@@ -243,27 +246,27 @@ export function StatusPage() {
           <h2 className="panel-title">Live activity</h2>
           <label className="toggle">
             <input type="checkbox" checked={showMine} onChange={(e) => setShowMine(e.target.checked)} />
-            show my calls
+            Show my own calls
           </label>
         </header>
         {visibleEvents.length === 0 ? (
           <div className="empty-note">
             {sse === "connected"
-              ? "No calls since this page opened. Tool calls appear here live."
+              ? "Nothing since you opened this page. Calls show up here as they happen."
               : sse === "connecting" ? "Connecting to the live feed…" : "Live feed disconnected. It reconnects on its own."}
           </div>
         ) : (
           <div className="table-wrap">
-            <table>
-              <thead><tr><th>Agent</th><th>Operation</th><th className="num">Latency</th><th>Status</th><th>When</th></tr></thead>
+            <table className="stack-table">
+              <thead><tr><th>App</th><th>What it did</th><th className="num">Took</th><th>Result</th><th>When</th></tr></thead>
               <tbody>
                 {visibleEvents.map((e, i) => (
                   <tr key={`${e.timestamp}:${i}`}>
-                    <td className="mono" title={e.agent}>{agentName(e.agent)}</td>
-                    <td className="mono">{e.operation}</td>
-                    <td className="mono num">{fmtInt(e.latency_ms)} ms</td>
-                    <td><span className={`badge badge-${e.status === "success" ? "success" : "error"}`}>{e.status}</span></td>
-                    <td className="muted">{fmtAgo(e.timestamp, now)}</td>
+                    <th scope="row" title={e.agent}>{agentName(e.agent)}</th>
+                    <td data-label="What it did" title={e.operation}>{workName(e.operation)}</td>
+                    <td data-label="Took" className="num">{fmtInt(e.latency_ms)} ms</td>
+                    <td data-label="Result"><span className={`badge badge-${e.status === "success" ? "success" : "error"}`}>{e.status === "success" ? "Done" : "Failed"}</span></td>
+                    <td data-label="When" className="muted">{fmtAgo(e.timestamp, now)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -274,7 +277,7 @@ export function StatusPage() {
 
       {/* The detail behind spend and caps lives on the Spend page; the tiles and the chips above flag what needs you. */}
       <p className="muted small mt-3">
-        Spend, last 7 days: {spend7.data ? fmtUsd(spend7.data.total_usd) : "…"} · <a href="#spend">Open Spend</a> for models, features and caps.
+        Spend, last 7 days: {spend7.data ? fmtUsd(spend7.data.total_usd) : "…"} · <a href="#spend">Open Spend</a> for details and limits.
       </p>
     </>
   );
@@ -283,19 +286,19 @@ export function StatusPage() {
 function retentionNote(d: AdminTimeseries): React.ReactNode {
   return d.request_log.retention_days === null
     ? null
-    : <> Calls older than {d.request_log.retention_days} days are deleted (<code>MEMRAIN_REQUEST_LOG_RETENTION_DAYS</code>).</>;
+    : <> Calls older than {d.request_log.retention_days} days are deleted.</>;
 }
 
 function activityEmpty(d: AdminTimeseries): React.ReactNode {
   return d.request_log.db_enabled
-    ? <>No agent has called the brain in this range. Connect one from the <a href="#setup">setup guide</a>.{retentionNote(d)}</>
-    : <>No agent calls recorded in this range. Some calls are not logged on this server. <InfoTip label="Which calls are logged">Calls from an app with its own key (an OAuth client or a personal access token) are always logged. Calls with the server's shared key, or from inside the server, are logged only when <code>MEMRAIN_REQUEST_LOG_DB</code> is on.</InfoTip>{retentionNote(d)}</>;
+    ? <>No app has called the brain in this range. Connect one from the <a href="#setup">setup guide</a>.{retentionNote(d)}</>
+    : <>No calls listed in this range. Some calls are not listed on this server. <InfoTip label="Which calls are listed">Calls from an app with its own key or sign-in are always listed. Calls with the server's shared key, or from the server itself, are listed only when <a className="info-link" href={advancedHref("MEMRAIN_REQUEST_LOG_DB")}>this setting</a> is on.</InfoTip>{retentionNote(d)}</>;
 }
 
 function oauthOnly(d: AdminTimeseries): React.ReactNode {
   return d.request_log.db_enabled
     ? null
-    : <>Calls with the server's shared key are not logged here. <InfoTip label="Which calls are logged">Calls from an app with its own key (an OAuth client or a personal access token) are always logged. Calls with the server's shared key, or from inside the server, are logged only when <code>MEMRAIN_REQUEST_LOG_DB</code> is on.</InfoTip></>;
+    : <>Calls with the server's shared key are not listed here. <InfoTip label="Which calls are listed">Calls from an app with its own key or sign-in are always listed. Calls with the server's shared key, or from the server itself, are listed only when <a className="info-link" href={advancedHref("MEMRAIN_REQUEST_LOG_DB")}>this setting</a> is on.</InfoTip></>;
 }
 
 function TrendCharts({ trends, now }: { trends: AsyncState<AdminTimeseries>; now: number }) {
@@ -317,7 +320,7 @@ function TrendCharts({ trends, now }: { trends: AsyncState<AdminTimeseries>; now
         >
           {(d) => (
             <LineChart
-              title="Agent calls per day"
+              title="Calls per day"
               days={d.buckets}
               yFormat={fmtInt}
               series={[
@@ -332,11 +335,11 @@ function TrendCharts({ trends, now }: { trends: AsyncState<AdminTimeseries>; now
           title="Estimated model cost"
           help="chart.spend"
           isEmpty={(d) => d.totals.usd === 0 && d.totals.priced_calls === 0 && d.totals.unpriced_calls === 0}
-          empty="Nothing was spent in this range. Spending starts when an agent searches with paid stages on or writes text that needs embedding."
+          empty="Nothing was spent in this range. Spending starts when an app searches or saves text with a paid model."
           summary={(d) => (
             <>
               {fmtUsdFine(d.totals.usd)} known
-              {d.totals.priced_calls > 0 && <> · {fmtUsdFine(d.totals.usd / d.totals.priced_calls)} per priced call</>}
+              {d.totals.priced_calls > 0 && <> · {fmtUsdFine(d.totals.usd / d.totals.priced_calls)} per call</>}
               {d.totals.unpriced_calls > 0 && <> · <span className="warn-text">{fmtInt(d.totals.unpriced_calls)} calls without a price</span></>}
               {" "}· {fmtPct(pctChange(d.totals.usd, d.previous.usd))} vs {period(d)}
             </>
@@ -354,7 +357,7 @@ function TrendCharts({ trends, now }: { trends: AsyncState<AdminTimeseries>; now
                 tone: i + 1,
               }))}
               {...(d.brain_cap_usd !== null && d.brain_cap_usd > 0
-                ? { refLine: { value: d.brain_cap_usd, label: `Current daily cap ${fmtUsdFine(d.brain_cap_usd)}` } }
+                ? { refLine: { value: d.brain_cap_usd, label: `Current daily limit ${fmtUsdFine(d.brain_cap_usd)}` } }
                 : {})}
             />
           )}
@@ -367,7 +370,7 @@ function TrendCharts({ trends, now }: { trends: AsyncState<AdminTimeseries>; now
           title="New content"
           help="chart.content"
           isEmpty={(d) => d.totals.pages_created + d.totals.page_edits + d.totals.facts_added === 0}
-          empty="Nothing was written in this range. Pages appear when an agent or an import saves a note."
+          empty="Nothing was written in this range. Pages appear when an app or an import saves a note."
           summary={(d) => `Pages now ${fmtInt(d.corpus_now.pages)} (+${fmtInt(d.totals.pages_created)} created in range) · Facts now ${fmtInt(d.corpus_now.facts)}`}
         >
           {(d) => (
@@ -406,14 +409,15 @@ function TrendCharts({ trends, now }: { trends: AsyncState<AdminTimeseries>; now
       </div>
 
       <div className="split split-even chart-row">
-        <ChartFrame {...frame} title="Top tools" help="chart.top_tools" isEmpty={(d) => noCalls(d) || d.top_tools.length === 0} empty={activityEmpty} note={oauthOnly}>
+        <ChartFrame {...frame} title="What apps do most" help="chart.top_tools" isEmpty={(d) => noCalls(d) || d.top_tools.length === 0} empty={activityEmpty} note={oauthOnly}>
           {(d) => (
             <HBarList
-              label="Most called tools"
+              label="What apps do most"
               format={fmtInt}
               rows={d.top_tools.map((t) => ({
                 key: t.operation,
-                label: t.operation,
+                label: workName(t.operation),
+                title: t.operation,
                 value: t.calls,
                 href: "#log",
                 ...(t.errors > 0 ? { note: `${fmtInt(t.errors)} ${t.errors === 1 ? "error" : "errors"}` } : {}),
@@ -427,7 +431,7 @@ function TrendCharts({ trends, now }: { trends: AsyncState<AdminTimeseries>; now
             return (
               <>
                 <HBarList
-                  label="Calls per credential"
+                  label="Calls per app"
                   format={fmtInt}
                   rows={d.top_agents.map((a) => ({ key: a.id, label: a.agent, title: a.id, value: a.calls }))}
                 />
@@ -441,7 +445,13 @@ function TrendCharts({ trends, now }: { trends: AsyncState<AdminTimeseries>; now
   );
 }
 
-export function SpendTable({ rows, label }: { rows: SpendReport["by_model"]; label: string }) {
+export function SpendTable({ rows, label, name = (k) => k, none = "Not recorded" }: {
+  rows: SpendReport["by_model"];
+  label: string;
+  /** The row's plain name; the id stays in its tooltip. */
+  name?: (key: string) => string;
+  none?: string;
+}) {
   const sorted = [...rows].sort((a, b) => b.usd - a.usd);
   const max = Math.max(...sorted.map((r) => r.usd), 0);
   return (
@@ -451,7 +461,7 @@ export function SpendTable({ rows, label }: { rows: SpendReport["by_model"]; lab
         <tbody>
           {sorted.map((r) => (
             <tr key={r.key ?? "(none)"}>
-              <td className="mono ellipsis" title={r.key ?? undefined}>{r.key ?? <span className="muted">(none)</span>}</td>
+              <td className="ellipsis" title={r.key ?? undefined}>{r.key === null ? none : name(r.key)}</td>
               <td className="num mono">{fmtInt(r.calls)}</td>
               <td className="num mono">{fmtUsd(r.usd)}</td>
               <td className="bar-col" aria-hidden="true">
@@ -468,20 +478,20 @@ export function SpendTable({ rows, label }: { rows: SpendReport["by_model"]; lab
 export function CapTable({ rows }: { rows: AgentSpendRow[] }) {
   return (
     <div className="table-wrap">
-      <table>
-        <thead><tr><th>Agent</th><th className="num">Spent</th><th className="num">Pending</th><th className="num">Cap</th><th className="bar-col">Used</th></tr></thead>
+      <table className="stack-table">
+        <thead><tr><th>App</th><th className="num">Spent</th><th className="num">On hold</th><th className="num">Limit</th><th className="bar-col">Used</th></tr></thead>
         <tbody>
           {rows.map((r) => {
             const use = capUse(r);
             const tone = use === null ? "" : use >= 1 ? " bar-error" : use > 0.8 ? " bar-warn" : "";
             return (
               <tr key={r.client_id}>
-                <td className="ellipsis" title={r.client_id}>{r.client_name ?? r.client_id}</td>
-                <td className="num mono">{fmtUsd(Number(r.spent_cents_today) / 100)}</td>
-                <td className="num mono">{fmtUsd(Number(r.pending_cents) / 100)}</td>
-                <td className="num mono">{use === null ? "none" : fmtUsd(Number(r.cap_usd_per_day))}</td>
-                <td className="bar-col">
-                  {use === null ? <span className="muted">uncapped</span> : (
+                <th scope="row" title={r.client_id}>{r.client_name ?? r.client_id}</th>
+                <td data-label="Spent" className="num mono">{fmtUsd(Number(r.spent_cents_today) / 100)}</td>
+                <td data-label="On hold" className="num mono">{fmtUsd(Number(r.pending_cents) / 100)}</td>
+                <td data-label="Limit" className="num mono">{use === null ? "none" : fmtUsd(Number(r.cap_usd_per_day))}</td>
+                <td data-label="Used" className="bar-col">
+                  {use === null ? <span className="muted">no limit</span> : (
                     <span className="bar-with-label">
                       <span className={`bar${tone}`}><span className="bar-fill" style={{ width: `${Math.min(100, use * 100)}%` }} /></span>
                       <span className="mono">{Math.round(use * 100)}%</span>

@@ -28,16 +28,19 @@
  * tenant (core/connectors/admin-consent.ts). An administrator's consent given
  * at Microsoft without a state of ours gets a page that says what happened.
  */
+import { createHash } from "node:crypto";
 import type { Storage } from "../core/storage.ts";
 import type { Engine } from "../core/engine/interface.ts";
 import { OperationError } from "../core/operation-error.ts";
 import type { ConnectorClient, ConnectorResponse, FetchFn } from "../core/connectors/client.ts";
-import { credentialMetas, getAccount, listAccounts, listAccountsPage, setAccountConfig, setAccountEnabled, type ConnectorAccount, type CredentialMeta } from "../core/connectors/accounts.ts";
+import { credentialMeta, credentialMetas, getAccount, listAccounts, listAccountsPage, setAccountConfig, type ConnectorAccount, type CredentialMeta } from "../core/connectors/accounts.ts";
+import { confirmRefusal, isContactsAccount, PLAN_HASH_RE, previewContacts, type ContactsPreview } from "../core/connectors/contacts-preview.ts";
+import { CONTACTS_CONFIRMED } from "../core/connectors/google/contacts.ts";
 import { MAIL_SERVICES, MAIL_TIERS_CONFIG, MAIL_TIERS_SETTINGS, mailTiersSetting } from "../core/connectors/mail-tiers.ts";
 import { writeMemberAudit } from "../core/members.ts";
 import { ApiKeyConnectError, connectApiKey } from "../core/connectors/api-key-connect.ts";
-import { listAccountStatus, type AccountStatus } from "../core/connectors/account-status.ts";
-import { accountRef, ownAddresses } from "../core/connectors/model.ts";
+import { countAccountsNeedingOwner, listAccountsNeedingOwner, listAccountStatus, type AccountStatus } from "../core/connectors/account-status.ts";
+import { accountRef, ownAddresses, refScope } from "../core/connectors/model.ts";
 import {
   DEFAULT_HISTORY_DAYS,
   GOOGLE_CALENDAR_SERVICE,
@@ -84,7 +87,7 @@ import { ReauthRequiredError } from "../core/connectors/types.ts";
 import { githubMaxRepos, listGithubRepos, type GithubRepoList } from "../core/connectors/github-account.ts";
 import { REPO_LIST_DEADLINE_MS, RepoListCache, sharedRepoListCache } from "../core/connectors/repo-list-cache.ts";
 import { parseRepoRef } from "../core/connectors/github.ts";
-import { deleteOAuthClient, listOAuthClients, setOAuthClient } from "../core/connectors/oauth-clients.ts";
+import { deleteOAuthClient, listOAuthClients, readSecretEndsOn, setOAuthClient, setSecretEndsOn } from "../core/connectors/oauth-clients.ts";
 import { clearClientHold, listClientHolds, type ClientHold } from "../core/connectors/client-holds.ts";
 import { deleteAllConnectorData, previewConnectorData } from "../core/connectors/retention.ts";
 import {
@@ -118,7 +121,7 @@ import type { ConnectorProvider, ProviderRegistry, ProviderService } from "../co
 import { builtinProviders, normalizeTenant } from "../core/connectors/providers.ts";
 import { connectorsStatus, connectorsSwitchOn, loadKek, VaultError, type ConnectorsStatus, type Kek } from "../core/connectors/vault.ts";
 import { completeAdminConsent, isAdminConsentState, readAdminConsent, startAdminConsent } from "../core/connectors/admin-consent.ts";
-import { enableRefusal, estimateConnectorFacts, setConnectorFacts, validFactsCap } from "../core/connector-facts-settings.ts";
+import { enableRefusal, estimateConnectorFacts, factsUnavailable, setConnectorFacts, validFactsCap } from "../core/connector-facts-settings.ts";
 import { CONNECTOR_FACTS_MAX_CAP_USD } from "../core/cycle/connector-facts.ts";
 import { factsExtractionEnabled } from "../core/facts-extract.ts";
 import { brainDailyCapUsd } from "../core/budget.ts";
@@ -204,7 +207,6 @@ export function defaultConnectorDeps(
 
 const PROVIDER_RE = /^[a-z][a-z0-9_]{0,31}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const PLAN_HASH_RE = /^[0-9a-f]{16}$/;
 /** Where a finished connect lands: the Connections page, which reads the outcome from the query. */
 const DONE_PATH = "/admin/";
 const DONE_HASH = "#connections";
@@ -279,12 +281,44 @@ const MEMBER_SOURCE = {
 };
 
 /** The sources the admin's connect form may name: every source but those a member holds (startConnect refuses those too). */
-async function connectableSources(engine: Engine, collections: boolean): Promise<Array<{ id: string; kind: string; collection_id?: string | null }>> {
-  return (await engine.query<{ id: string; kind: string; collection_id?: string | null }>(
+async function connectableSources(engine: Engine, collections: boolean): Promise<Array<{ id: string; kind: string; owner_only: boolean; collection_id?: string | null }>> {
+  return (await engine.query<{ id: string; kind: string; owner_only: boolean; collection_id?: string | null }>(
     // scope: operator-only the admin's connect form names sources, leaving out those a member holds
-    `SELECT s.id, s.kind${collections ? ", s.collection_id" : ""} FROM sources s
+    `SELECT s.id, s.kind, s.owner_only${collections ? ", s.collection_id" : ""} FROM sources s
       WHERE NOT EXISTS (SELECT 1 FROM member_sources ms WHERE ms.source_id = s.id) ORDER BY s.path_prefix`,
   )).rows;
+}
+
+/** A source an account saves into: lower case words, never a member's own (`m-…`). */
+const NEW_SOURCE_ID_RE = /^(?!m-)[a-z0-9][a-z0-9-]{0,62}$/;
+
+/**
+ * POST /admin/api/connectors/sources {id, kind, owner_only?}: a new empty
+ * source for the connect form, of a kind some provider saves into. An id that
+ * is taken is refused, never changed. It holds nothing yet, and once access
+ * goes by collections nobody reads it before the connect form places it.
+ */
+async function addSource(req: Request, deps: AdminConnectorDeps): Promise<Response> {
+  const body = await readBody(req);
+  if (!body) return json({ error: "invalid body" }, 400);
+  const { id, kind } = body;
+  if (typeof id !== "string" || !NEW_SOURCE_ID_RE.test(id)) {
+    return json({ error: "invalid_source_id", message: "Use lower case letters, numbers and dashes, up to 63, and do not start with m-." }, 400);
+  }
+  const kinds = [...deps.providers.list(), ...deps.providers.listApiKey()].flatMap((pr) => Object.values(pr.services).flatMap((s) => s.sourceKinds as readonly string[]));
+  if (typeof kind !== "string" || !kinds.includes(kind)) return json({ error: "invalid_kind" }, 400);
+  const ownerOnly = body.owner_only === true;
+  const created = await deps.storage.engine().transaction(async (tx) => {
+    // Not registerSource: its upsert would rewrite a source that already has this id.
+    const r = await tx.query(
+      `INSERT INTO sources (id, kind, path_prefix, sync_policy, indexed_policy, rate_limit_per_minute, respect_quiet_hours, boost_weight, federated, owner_only)
+       VALUES ($1, $2, $3, 'synced', 'verbatim', 60, FALSE, 1.0, TRUE, $4) ON CONFLICT (id) DO NOTHING RETURNING id`,
+      [id, kind, `connector:${id}`, ownerOnly],
+    );
+    if (r.rows.length > 0) await writeConnectorAudit(tx, { action: "source_added", detail: { source_id: id, kind, owner_only: ownerOnly } });
+    return r.rows.length > 0;
+  });
+  return created ? json({ ok: true, id, kind }) : json({ error: "source_exists", message: "That name is taken. Pick another one." }, 409);
 }
 
 /**
@@ -357,6 +391,7 @@ function describeAccount(
     needs_reconnect: status?.needs_reconnect ?? account.status === "needs_reconnect",
     grant_expiry: status?.grant_expiry ?? null,
     ...(account.services.some((s) => MAIL_SERVICES.includes(s)) ? { mail_tiers: mailTiersSetting(account.config) } : {}),
+    ...(isContactsAccount(account) ? { contacts_confirmed: account.config[CONTACTS_CONFIRMED] === true } : {}),
   };
 }
 
@@ -367,11 +402,12 @@ export async function handleAdminConnectors(req: Request, url: URL, deps: AdminC
     const engine = deps.storage.engine();
     const notices = await listOpenNotices(engine);
     // A page of accounts at a time, each page read in a fixed number of statements however many accounts it holds.
-    const page = await listAccountsPage(engine, {
-      limit: pageLimit(url.searchParams.get("limit")),
-      cursor: url.searchParams.get("cursor"),
-      query: url.searchParams.get("q"),
-    });
+    const limit = pageLimit(url.searchParams.get("limit"));
+    const cursor = url.searchParams.get("cursor");
+    const query = url.searchParams.get("q");
+    const page = url.searchParams.get("attention") === "1"
+      ? await listAccountsNeedingOwner(engine, { limit, cursor })
+      : await listAccountsPage(engine, { limit, cursor, query });
     const accounts = page.accounts;
     const ids = accounts.map((a) => a.id);
     const statuses = new Map((await listAccountStatus(engine, Date.now(), accounts)).map((s) => [s.id, s]));
@@ -396,6 +432,7 @@ export async function handleAdminConnectors(req: Request, url: URL, deps: AdminC
           // The tenant a bring-your-own app may name, whether a disconnect can withdraw the grant
           // upstream, and where the owner withdraws it when it cannot.
           tenant_default: pr.tenant?.default ?? null,
+          ...(pr.clientSecretEnds ? { client_secret_ends: true } : {}),
           can_revoke: pr.revoke !== undefined || pr.revokeUrl !== undefined,
           consent_urls: [...(pr.consentUrls ?? [])],
           // The provider refused its OAuth app on a renewal: codes only, until the app is saved again.
@@ -422,6 +459,9 @@ export async function handleAdminConnectors(req: Request, url: URL, deps: AdminC
       sources: await connectableSources(engine, choices !== null),
       accounts: accounts.map((a) => ({ ...describeAccount(a, notices, statuses.get(a.id), owners, creds.get(a.id), held.get(a.id)), ...facts.get(a.id) })),
       next_cursor: page.next_cursor,
+      // How many accounts wait for the owner in the whole list, not on this page; `?attention=1` lists them.
+      // A further page or a search does not change it, so neither counts again.
+      ...(cursor || query ? {} : { attention_total: await countAccountsNeedingOwner(engine) }),
       clients: await listOAuthClients(engine),
       // The organization-wide approval each provider that has one recorded (Microsoft), or null.
       admin_consent: Object.fromEntries(await Promise.all(deps.providers.list().filter((pr) => pr.adminConsent !== undefined)
@@ -432,6 +472,7 @@ export async function handleAdminConnectors(req: Request, url: URL, deps: AdminC
   const consent = /^\/admin\/api\/connectors\/([^/]+)\/admin-consent(\/complete)?$/.exec(p);
   if (consent) return consent[2] ? adminConsentComplete(req, consent[1]!, deps) : adminConsentStart(req, consent[1]!, deps);
 
+  if (p === "/admin/api/connectors/sources" && req.method === "POST") return addSource(req, deps);
   const caps = /^\/admin\/api\/connectors\/([^/]+)\/caps$/.exec(p);
   if (caps) return capsAction(req, caps[1]!, deps);
 
@@ -446,6 +487,9 @@ export async function handleAdminConnectors(req: Request, url: URL, deps: AdminC
 
   const calendars = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/calendars$/.exec(p);
   if (calendars) return calendarsAction(req, calendars[1]!, deps);
+
+  const contacts = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/contacts(\/preview)?$/.exec(p);
+  if (contacts) return contactsAction(req, contacts[1]!, contacts[2] !== undefined, deps);
 
   const channels = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/channels$/.exec(p);
   if (channels) return channelsAction(req, channels[1]!, deps);
@@ -488,6 +532,20 @@ export async function handleAdminConnectors(req: Request, url: URL, deps: AdminC
     return json({ ok: true, deleted });
   }
 
+  // The end date of a saved app's secret, without the secret: `{secret_ends_on: "YYYY-MM-DD" | null}`.
+  const secretEnds = /^\/admin\/api\/connectors\/([^/]+)\/client\/secret-ends$/.exec(p);
+  if (secretEnds && req.method === "POST") {
+    const pr = PROVIDER_RE.test(secretEnds[1]!) ? deps.providers.get(secretEnds[1]!) : null;
+    if (!pr) return json({ error: "unknown_provider" }, 400);
+    if (!pr.clientSecretEnds) return json({ error: "secret_ends_unsupported" }, 400);
+    const body = await readBody(req);
+    // A body without the field is a mistake, not a request to clear the date.
+    const ends = body?.secret_ends_on === undefined ? null : readSecretEndsOn(body.secret_ends_on);
+    if (ends === null) return json({ error: "invalid_secret_ends_on" }, 400);
+    const saved = await setSecretEndsOn(deps.storage.engine(), pr.id, ends.day);
+    return saved ? json({ ok: true, secret_ends_on: ends.day }) : json({ error: "no_client" }, 404);
+  }
+
   const m = /^\/admin\/api\/connectors\/([^/]+)\/(start|complete|client|key)$/.exec(p);
   if (!m || req.method !== "POST") return null;
   const provider = m[1]!;
@@ -511,6 +569,9 @@ export async function handleAdminConnectors(req: Request, url: URL, deps: AdminC
     if (rawTenant !== null && !pr.tenant) return json({ error: "tenant_unsupported" }, 400);
     const tenant = typeof rawTenant === "string" ? normalizeTenant(rawTenant) : null;
     if (rawTenant !== null && tenant === null) return json({ error: "invalid_tenant" }, 400);
+    const ends = readSecretEndsOn(body.secret_ends_on);
+    if (ends === null) return json({ error: "invalid_secret_ends_on" }, 400);
+    if (ends.day !== null && !pr.clientSecretEnds) return json({ error: "secret_ends_unsupported" }, 400);
     // A refresh token renews only with the app that issued it, and only through
     // a tenant its account may sign in to: another app id, or another tenant,
     // strands connected accounts until they reconnect, so either takes a
@@ -527,7 +588,7 @@ export async function handleAdminConnectors(req: Request, url: URL, deps: AdminC
     const clientSecret = body.client_secret;
     try {
       await engine.transaction(async (tx) => {
-        await setOAuthClient(tx, deps.kek()!, provider, clientId, clientSecret, tenant);
+        await setOAuthClient(tx, deps.kek()!, provider, clientId, clientSecret, tenant, ends.day);
         if (change !== null) await parkAccountsForReconnect(tx, provider, change);
         // A new secret (or app) is what a refused app waits for: the provider's syncs try again at once.
         await clearClientHold(tx, provider);
@@ -701,14 +762,16 @@ async function stepUpFresh(req: Request, deps: AdminConnectorDeps): Promise<bool
 }
 
 /** The fact extraction switch and cap of a page of accounts, in one statement. */
-async function factsStates(engine: Engine, ids: readonly string[]): Promise<Map<string, { facts_extraction: boolean; facts_cap_usd_daily: number }>> {
+async function factsStates(engine: Engine, ids: readonly string[]): Promise<Map<string, { facts_extraction: boolean; facts_cap_usd_daily: number; facts_unavailable: string | null }>> {
   if (ids.length === 0) return new Map();
-  const r = await engine.query<{ id: string; on: boolean; cap: string | number }>(
-    // scope: operator-only the listed accounts' facts switches, never what they read
-    `SELECT id::text AS id, facts_extraction AS on, facts_cap_usd_daily AS cap FROM connector_accounts WHERE id = ANY($1::uuid[])`,
+  const r = await engine.query<{ id: string; on: boolean; cap: string | number; source_kind: string | null }>(
+    // scope: operator-only the listed accounts' facts switches and source kinds, never what they read
+    `SELECT a.id::text AS id, a.facts_extraction AS on, a.facts_cap_usd_daily AS cap, s.kind AS source_kind
+       FROM connector_accounts a LEFT JOIN sources s ON s.id = a.source_id WHERE a.id = ANY($1::uuid[])`,
     [[...ids]],
   );
-  return new Map(r.rows.map((row) => [row.id, { facts_extraction: row.on, facts_cap_usd_daily: Number(row.cap) }]));
+  // `facts_unavailable`: why an account never yields facts even while its switch is on.
+  return new Map(r.rows.map((row) => [row.id, { facts_extraction: row.on, facts_cap_usd_daily: Number(row.cap), facts_unavailable: factsUnavailable(row.source_kind) }]));
 }
 
 /** One account's fact extraction switch and cap, as stored. */
@@ -830,7 +893,7 @@ function isDisconnected(account: ConnectorAccount): boolean {
  */
 async function sharesOwner(engine: Engine, account: ConnectorAccount, ref: string): Promise<boolean> {
   return (await listAccounts(engine, { sourceId: account.source_id }))
-    .some((other) => other.id !== account.id && accountRef(other.account_label, other.provider) === ref);
+    .some((other) => other.id !== account.id && accountRef(other.account_label, other.provider, refScope(other.config)) === ref);
 }
 
 const SHARED_OWNER = {
@@ -852,13 +915,24 @@ async function memberOwned(engine: Engine, account: ConnectorAccount): Promise<b
   return r.rows.length > 0;
 }
 
+/** Switch an account's sync. An admin's disable is recorded on it. */
+async function switchSync(tx: Engine, id: string, on: boolean): Promise<void> {
+  // One update: a second one in the transaction would lock the account's member after the account (disconnectLocked).
+  await tx.query(
+    `UPDATE connector_accounts SET enabled = $2, updated_at = NOW(),
+            config = CASE WHEN $2 THEN config - 'admin_disabled' ELSE config || '{"admin_disabled": true}'::jsonb END
+      WHERE id = $1`,
+    [id, on],
+  );
+}
+
 async function accountAction(req: Request, id: string, action: string, deps: AdminConnectorDeps): Promise<Response | null> {
   if (req.method !== (action === "preview" ? "GET" : "POST")) return null;
   if (!UUID_RE.test(id)) return json({ error: "invalid account id" }, 400);
   const engine = deps.storage.engine();
   const account = await getAccount(engine, id);
   if (!account) return json({ error: "account_not_found" }, 404);
-  const scope = { sourceId: account.source_id, accountRef: accountRef(account.account_label, account.provider) };
+  const scope = { sourceId: account.source_id, accountRef: accountRef(account.account_label, account.provider, refScope(account.config)) };
 
   try {
     switch (action) {
@@ -868,16 +942,7 @@ async function accountAction(req: Request, id: string, action: string, deps: Adm
         if (action === "enable" && isDisconnected(account)) {
           return json({ error: "not_connected", message: "Reconnect the account before switching its sync on." }, 409);
         }
-        // An admin's disable is recorded on the account, so its member cannot switch the sync back on.
-        await engine.transaction(async (tx) => {
-          await setAccountEnabled(tx, id, action === "enable");
-          await tx.query(
-            action === "disable"
-              ? `UPDATE connector_accounts SET config = config || '{"admin_disabled": true}'::jsonb WHERE id = $1`
-              : `UPDATE connector_accounts SET config = config - 'admin_disabled' WHERE id = $1`,
-            [id],
-          );
-        });
+        await engine.transaction((tx) => switchSync(tx, id, action === "enable"));
         return json({ ok: true, enabled: action === "enable" });
       case "retry-held":
         return json({ ok: true, retried: await retryHeldItems(engine, id) });
@@ -959,6 +1024,94 @@ async function readableCalendars(account: ConnectorAccount, deps: PickerDeps): P
 function historyDays(account: ConnectorAccount): number {
   const v = account.config["history_days"];
   return typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= MAX_HISTORY_DAYS ? v : DEFAULT_HISTORY_DAYS;
+}
+
+/**
+ * What a look at an account's contacts depends on, as one value: a change to
+ * any of it asks for a new look. Not `updated_at`: renewing the credential for
+ * the look itself records the app and the user on the account. The time of the
+ * consent stands for the access itself: a reconnect sets it anew, a renewal
+ * keeps it (storeCredential, renewCredential).
+ */
+async function contactsRevision(engine: Engine, a: ConnectorAccount): Promise<string> {
+  const granted = (await credentialMeta(engine, a.id))?.granted_at ?? null;
+  const parts = [granted, a.source_id, a.provider, a.account_label, a.member_id, [...a.services].sort(), a.status, a.enabled, a.config[CONTACTS_CONFIRMED] === true];
+  return createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 16);
+}
+
+/** The looks running now, by account and revision: a second click or tab waits for the first one's answer. */
+const contactLooks = new Map<string, Promise<ContactsPreview>>();
+
+function lookAtContacts(account: ConnectorAccount, revision: string, kek: Kek, deps: AdminConnectorDeps): Promise<ContactsPreview> {
+  const key = `${account.id}:${revision}`;
+  const running = contactLooks.get(key);
+  if (running) return running;
+  const look = (async () => {
+    const rt = connectorRuntime(deps.storage, { kek, providers: deps.providers, ...(deps.fetch ? { fetch: deps.fetch } : {}), ...(deps.env ? { env: deps.env } : {}) });
+    const sync = toSyncAccount(account);
+    const d = rt.depsFor(sync);
+    return previewContacts(deps.storage.engine(), d.adapter, d.client(sync, await d.tokenSource(sync, () => {})), sync);
+  })().finally(() => contactLooks.delete(key));
+  contactLooks.set(key, look);
+  return look;
+}
+
+const ACCOUNT_CHANGED = { error: "account_changed", message: "The account changed since you looked. Nothing was switched on; look again." };
+
+/**
+ * The first look a contacts account waits for (`memrain connectors contacts`):
+ * POST …/contacts/preview counts what its first sync would do and writes no
+ * page (it can renew the account's credential, so it is not a GET);
+ * POST …/contacts {plan_hash, revision} counts again and, when the address
+ * book is complete and the account is still the one that was looked at,
+ * confirms it and switches its sync on in one transaction. Contacts added
+ * later sync without another look. Nothing here changes who reads the
+ * contacts: their source is always owner-only.
+ */
+async function contactsAction(req: Request, id: string, look: boolean, deps: AdminConnectorDeps): Promise<Response | null> {
+  if (req.method !== "POST") return null;
+  if (!UUID_RE.test(id)) return json({ error: "invalid account id" }, 400);
+  const kek = deps.kek();
+  if (!deps.status().enabled || kek === null) return disabled(deps);
+  const body = look ? null : await readBody(req);
+  const planHash = body?.plan_hash;
+  const revision = body?.revision;
+  if (!look && (typeof planHash !== "string" || !PLAN_HASH_RE.test(planHash))) return json({ error: "plan_hash is required" }, 400);
+  if (!look && (typeof revision !== "string" || !PLAN_HASH_RE.test(revision))) return json({ error: "revision is required" }, 400);
+  const engine = deps.storage.engine();
+  const account = await getAccount(engine, id);
+  if (!account) return json({ error: "account_not_found" }, 404);
+  if (await memberOwned(engine, account)) return json(MEMBER_SOURCE, 409);
+  if (!isContactsAccount(account)) return json({ error: "no_contacts", message: "Only a Google or Outlook contacts account has contacts to check." }, 400);
+  if (account.status !== "active") return json({ error: "not_connected", message: "Reconnect the account before checking its contacts." }, 409);
+  const isOn = (a: ConnectorAccount) => a.status === "active" && a.enabled && a.config[CONTACTS_CONFIRMED] === true;
+  // The same confirmation again: already done, nothing to list or log.
+  if (!look && isOn(account)) return json({ ok: true, enabled: true });
+  const current = await contactsRevision(engine, account);
+  if (!look && current !== revision) return json(ACCOUNT_CHANGED, 409);
+
+  let preview: ContactsPreview;
+  try {
+    preview = await lookAtContacts(account, current, kek, deps);
+  } catch (e) {
+    if (e instanceof ReauthRequiredError) return json({ error: "not_connected", message: "The provider refused the account's access; reconnect it." }, 409);
+    console.error("[admin-connectors] contacts preview failed:", e instanceof Error ? e.name : "error");
+    return json({ error: "provider_unavailable" }, 502);
+  }
+  if (look) return json({ ok: true, preview, revision: current });
+  const refusal = confirmRefusal(preview, planHash as string);
+  if (refusal) return json({ error: refusal.code, preview, revision }, 409);
+  const done = await engine.transaction(async (tx) => {
+    const now = await lockAccountRow(tx, id);
+    if (now !== null && isOn(now)) return true;
+    // Listing takes a while: the account may have been disconnected, reconnected, paused or changed meanwhile.
+    if (now === null || (await contactsRevision(tx, now)) !== revision) return false;
+    await setAccountConfig(tx, id, { [CONTACTS_CONFIRMED]: true });
+    await switchSync(tx, id, true);
+    await writeConnectorAudit(tx, { accountId: id, action: "contacts_confirmed", detail: { contacts: preview.contacts, linked: preview.would_link } });
+    return true;
+  });
+  return done ? json({ ok: true, enabled: true }) : json(ACCOUNT_CHANGED, 409);
 }
 
 /**
@@ -1657,16 +1810,16 @@ function landingPage(provider: string, url: URL): string {
     ? [
         "Consent not recorded",
         `${name} did not record the consent (${codes}). Nothing was connected. An administrator can try the consent link again; `
-        + `the owner then connects from Memrain's Connections page. You can close this tab.`,
+        + `the owner then connects from Memrain's Sources page. You can close this tab.`,
       ]
     : adminConsent
       ? [
           "Admin consent recorded",
-          `Admin consent recorded at ${name}. The owner can now connect from Memrain's Connections page. You can close this tab.`,
+          `Admin consent recorded at ${name}. The owner can now connect from Memrain's Sources page. You can close this tab.`,
         ]
       : [
           "Nothing to finish",
-          `This page finishes a ${name} sign-in started from Memrain, and there is none to finish here. Start connecting from Memrain's Connections page.`,
+          `This page finishes a ${name} sign-in started from Memrain, and there is none to finish here. Start connecting from Memrain's Sources page.`,
         ];
   return `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(title)}</title></head><body>`
     + `<p>${escapeHtml(text)}</p></body></html>`;

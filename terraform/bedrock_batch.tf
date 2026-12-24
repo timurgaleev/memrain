@@ -105,6 +105,14 @@ data "aws_iam_policy_document" "instance_bedrock_batch" {
     )
   }
 
+  # Finds a sent job whose id was never stored; the list action takes no resource.
+  statement {
+    sid       = "BatchJobList"
+    effect    = "Allow"
+    actions   = ["bedrock:ListModelInvocationJobs"]
+    resources = ["*"]
+  }
+
   statement {
     sid       = "BatchPassRole"
     effect    = "Allow"

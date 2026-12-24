@@ -276,6 +276,28 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
+  // Value: protects=one failed read of the queue costs one wait, not every pending revoke; fails_when=the read is outside
+  // the part that queues the next run, or the next run is due at once and spins; why_new=the test above fails later on.
+  it("queues a later run when the queue cannot be read, and that job may retry", async () => {
+    const { db, e } = await setup();
+    try {
+      await switched(e);
+      await e.query(`DELETE FROM jobs WHERE kind = 'connector_revoke'`);
+      const query = e.query.bind(e);
+      const spy = spyOn(e, "query").mockImplementation(((sql: string, params?: unknown[]) =>
+        sql.includes("SELECT DISTINCT provider") ? Promise.reject(new Error("statement timeout")) : query(sql, params)) as typeof e.query);
+      const at = Date.now() + 1_000;
+      await runRevocations({ engine: e, keys: [kek], providers: builtinProviders(), env: ENV, now: () => at });
+      spy.mockRestore();
+      const jobs = (await e.query<{ next_attempt_at: Date | string; max_retries: number }>(
+        `SELECT next_attempt_at, max_retries FROM jobs WHERE kind = 'connector_revoke' AND status = 'pending'`)).rows;
+      expect(jobs).toHaveLength(1);
+      expect(new Date(jobs[0]!.next_attempt_at).getTime()).toBeGreaterThan(at + 60_000);
+      expect(jobs[0]!.max_retries).toBeGreaterThan(0);
+      expect((await queue(e))[0]).toMatchObject({ state: "pending", sealed: true });
+    } finally { await db.close(); }
+  });
+
   // Value: protects=the job never revokes while a refresh holds the account's lock; fails_when=it revokes a token a
   // refresh is about to rotate away
   it("waits for a refresh that holds the account's lock", async () => {

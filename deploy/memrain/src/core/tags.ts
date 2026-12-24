@@ -20,7 +20,7 @@ import type { Storage } from "./storage.ts";
 import { andSourceScope } from "./source-scope.ts";
 import { PageNotFoundError } from "./operation-error.ts";
 import { guardFields } from "./secret-scan.ts";
-import { lockPageSlugsForWrite } from "./pages.ts";
+import { lockPageSlugForWrite } from "./pages.ts";
 
 /** Upper bound on a single normalized tag (defence vs unbounded writes).
  *  An over-limit tag is REJECTED, not truncated — truncating would collapse
@@ -90,7 +90,7 @@ export async function addTag(
   await storage.engine().transaction(async (tx) => {
     // The slug lock first, as every page writer takes it: rename and merge move
     // tags under it, so a tag cannot land on a slug that is being moved away.
-    await lockPageSlugsForWrite(tx, slug);
+    await lockPageSlugForWrite(tx, slug);
     const live = await tx.query(
       `SELECT 1 FROM pages WHERE slug = $1 AND deleted_at IS NULL AND source_id = $2 FOR KEY SHARE`,
       [slug, owner],
@@ -132,10 +132,15 @@ export async function removeTag(
     params.push(scope);
     sourceFilter = ` AND source_id = $${params.length}`;
   }
-  await storage.engine().transaction(async (tx) => {
-    await lockPageSlugsForWrite(tx, slug);
-    await tx.query(`DELETE FROM tags WHERE slug = $1 AND tag = $2${sourceFilter}`, params);
-  });
+  try {
+    await storage.engine().transaction(async (tx) => {
+      await lockPageSlugForWrite(tx, slug);
+      await tx.query(`DELETE FROM tags WHERE slug = $1 AND tag = $2${sourceFilter}`, params);
+    });
+  } catch (e) {
+    // A page closed to the caller answers as a missing one: nothing to remove.
+    if (!(e instanceof PageNotFoundError)) throw e;
+  }
 }
 
 /**

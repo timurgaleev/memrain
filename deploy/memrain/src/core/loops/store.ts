@@ -15,11 +15,13 @@ import { andFolderPage, andFolderRow, andFolderSlug } from "../folder-access.ts"
 import type { Engine } from "../engine/interface.ts";
 import { andSourceScope, type SourceScope } from "../source-scope.ts";
 import { modelReadablePageSql } from "../model-read-opt-out.ts";
-import { replyCheckKeySql } from "./daemon.ts";
+import { judgeFailedSql, replyNeededSql, replyCheckKeySql } from "./daemon.ts";
 import { holderSql } from "../speaker-owner.ts";
+import { digestTimeZone } from "../digest/daemon.ts";
 import { detectCalendar, detectThread, LOOP_TYPES, type LoopSpec, type LoopSuppressions, type LoopType } from "./detect.ts";
 import { isLoopSignals, mergeThreadSignals, signalsActivityAt, type LoopSignals, type ThreadLoopSignals } from "./signals.ts";
 import { closeStaleExtracted } from "./freshness.ts";
+import { mailTurns, promisedSentence, sameSentence } from "./mail-attribution.ts";
 
 export type LoopStatus = "open" | "done" | "dropped" | "stale";
 export const LOOP_STATUSES: readonly LoopStatus[] = ["open", "done", "dropped", "stale"];
@@ -51,6 +53,15 @@ const toIso = (v: unknown): string | null => {
   return Number.isFinite(t) ? new Date(t).toISOString() : String(v);
 };
 
+/**
+ * SQL: the event of thread `t` (loop_threads, may be NULL) on page `p` is a
+ * date, not a time. A row stored before the signals said so is read off its
+ * page, where the renderer writes an all-day event's "When:" without a time;
+ * midnight UTC alone says nothing, a meeting can start then.
+ */
+export const allDayEventSql = (t: string, p: string): string =>
+  `COALESCE((${t}.signals->>'allDay')::boolean, substring(${p}.markdown_body from '\\nWhen: ([^\\n]*)') ~ '^\\d{4}-\\d{2}-\\d{2}( to |$)', false)`;
+
 /** Thread states with any activity this recent are swept. */
 const SWEEP_WINDOW_DAYS = 17;
 /** Threads one sweep query reads at a time. */
@@ -61,7 +72,9 @@ export const LOOP_STALE_DAYS = 90;
 /**
  * Remember an item's reply state once its page is stored. The row is written
  * only while the page exists in `sourceId`, and its change time moves only
- * when the state itself changed.
+ * when the state itself changed. A series' listed occurrences are stored but
+ * are no such change: its connector relists them as its window rolls, though
+ * the event stayed the same. Nor is `allDay`, which rows from before it existed gain on their next sync.
  */
 export async function recordLoopThread(engine: Engine, input: { sourceId: string; slug: string; signals: LoopSignals }): Promise<boolean> {
   const s = input.signals;
@@ -71,7 +84,8 @@ export async function recordLoopThread(engine: Engine, input: { sourceId: string
       WHERE p.slug = $1 AND p.source_id = $2
      ON CONFLICT (page_slug) DO UPDATE SET
        kind = EXCLUDED.kind, thread_ref = EXCLUDED.thread_ref, signals = EXCLUDED.signals,
-       last_activity_at = EXCLUDED.last_activity_at, updated_at = NOW()
+       last_activity_at = EXCLUDED.last_activity_at,
+       updated_at = CASE WHEN loop_threads.signals - 'occurrences' - 'allDay' IS DISTINCT FROM EXCLUDED.signals - 'occurrences' - 'allDay' THEN NOW() ELSE loop_threads.updated_at END
      WHERE loop_threads.source_id = EXCLUDED.source_id AND loop_threads.signals IS DISTINCT FROM EXCLUDED.signals
      RETURNING page_slug`,
     [input.slug, input.sourceId, s.kind, s.threadRef, JSON.stringify(s), signalsActivityAt(s)],
@@ -94,7 +108,7 @@ export interface SweepResult {
   closed: number;
 }
 
-interface ThreadRow { page_slug: string; kind: string; thread_ref: string; signals: unknown; updated_at: unknown; deleted: boolean }
+interface ThreadRow { page_slug: string; kind: string; thread_ref: string; signals: unknown; updated_at: unknown; deleted: boolean; all_day?: boolean }
 
 /**
  * One sweep of one source: re-judge every thread with recent activity (and
@@ -111,13 +125,14 @@ export async function sweepLoops(engine: Engine, sourceId: string, now: Date = n
     `page_slug IN (SELECT slug FROM pages WHERE source_id = $1 AND deleted_at IS NOT NULL)`, [], "dropped", "page_deleted");
   // Unanswered for months is not answered: it is stale, and says so. An RSVP
   // expires on its own when the meeting starts, however early it was sent.
-  result.closed += await closeWhere(engine, sourceId, `loop_type <> 'rsvp_owed' AND last_activity_at < $2::timestamptz`,
+  result.closed += await closeWhere(engine, sourceId, `loop_type <> 'rsvp_owed' AND last_activity_at < $2::timestamptz AND (kept_at IS NULL OR loop_type <> 'commitment_owed_by_me')`,
     [new Date(now.getTime() - LOOP_STALE_DAYS * 86_400_000).toISOString()], "stale", "staleness");
   // A promise or decision read out of a page is current for days, not months.
   result.closed += (await closeStaleExtracted(engine, sourceId, now)).closed;
 
   const since = new Date(now.getTime() - SWEEP_WINDOW_DAYS * 86_400_000).toISOString();
   const suppress = await loadSuppressions(engine, sourceId);
+  const tz = digestTimeZone();
   let after = "";
   for (;;) {
     const refs = (await engine.query<{ thread_ref: string }>(
@@ -133,19 +148,20 @@ export async function sweepLoops(engine: Engine, sourceId: string, now: Date = n
     if (refs.length === 0) break;
     after = refs.at(-1)!;
     const rows = (await engine.query<ThreadRow>(
-      `SELECT t.page_slug, t.kind, t.thread_ref, t.signals, t.updated_at, (p.deleted_at IS NOT NULL) AS deleted
+      `SELECT t.page_slug, t.kind, t.thread_ref, t.signals, t.updated_at, (p.deleted_at IS NOT NULL) AS deleted,
+              (t.kind = 'calendar' AND ${allDayEventSql("t", "p")}) AS all_day
          FROM loop_threads t JOIN pages p ON p.slug = t.page_slug
         WHERE t.source_id = $1 AND t.thread_ref = ANY($2::text[])
         ORDER BY t.thread_ref, t.last_activity_at`,
       [sourceId, refs],
     )).rows;
-    await judgeThreads(engine, sourceId, rows, now, suppress, result);
+    await judgeThreads(engine, sourceId, rows, now, tz, suppress, result);
   }
   return result;
 }
 
 /** Whole threads of one batch: judge each and apply its verdict. */
-async function judgeThreads(engine: Engine, sourceId: string, rows: readonly ThreadRow[], now: Date, suppress: LoopSuppressions, result: SweepResult): Promise<void> {
+async function judgeThreads(engine: Engine, sourceId: string, rows: readonly ThreadRow[], now: Date, tz: string, suppress: LoopSuppressions, result: SweepResult): Promise<void> {
   const groups = new Map<string, ThreadRow[]>();
   for (const row of rows) {
     if (row.deleted) continue;
@@ -159,7 +175,7 @@ async function judgeThreads(engine: Engine, sourceId: string, rows: readonly Thr
     const first = parsed[0]!;
     if (first.signals.kind === "calendar") {
       const changedAt = toIso(first.row.updated_at) ?? now.toISOString();
-      const v = detectCalendar(first.signals, now, suppress, changedAt);
+      const v = detectCalendar({ ...first.signals, allDay: first.row.all_day === true }, now, suppress, changedAt, tz);
       const closedBy = v.closedBy ?? "reply";
       const status: LoopStatus = closedBy === "expired" ? "stale" : closedBy === "cancelled" ? "dropped" : "done";
       result.closed += await closeThread(engine, sourceId, first.signals.threadRef, v.close, status, closedBy);
@@ -169,9 +185,50 @@ async function judgeThreads(engine: Engine, sourceId: string, rows: readonly Thr
     const { merged, latestPage } = mergeThread(parsed);
     const v = detectThread(merged, now, suppress);
     const desired = new Set(v.open.map(o => o.loopType));
-    result.closed += await closeThread(engine, sourceId, merged.threadRef, v.close.filter(t => !desired.has(t)), "done", "reply");
-    for (const o of v.open) if (await upsertLoop(engine, sourceId, merged.kind, merged.threadRef, latestPage, o)) result.opened++;
+    const flipped = v.close.filter(t => !desired.has(t));
+    result.closed += await closeThread(engine, sourceId, merged.threadRef, flipped.filter(t => t !== "commitment_owed_by_me"), "done", "reply");
+    // A promise the owner put back is not kept by just any later mail of theirs: it leaves on a sentence that
+    // settles it (extract.ts) or on the owner's own word.
+    if (flipped.includes("commitment_owed_by_me")) {
+      result.closed += await closeWhere(engine, sourceId, `thread_ref = $2 AND loop_type = 'commitment_owed_by_me' AND kept_at IS NULL`, [merged.threadRef], "done", "reply");
+    }
+    result.closed += await closeThread(engine, sourceId, merged.threadRef, v.drop ?? [], "dropped", "cancelled");
+    for (const o of v.open) {
+      const page = pageOf(parsed, o.evidenceAt) ?? latestPage;
+      if (merged.kind === "mail" && o.loopType === "commitment_owed_by_me") {
+        const promise = await readPromise(engine, sourceId, parsed.find(p => p.row.page_slug === page)!, o);
+        if (promise.extracted) continue;
+        if (promise.quote !== null) o.quote = promise.quote;
+      }
+      if (await upsertLoop(engine, sourceId, merged.kind, merged.threadRef, page, o)) result.opened++;
+    }
   }
+}
+
+/** The page that holds the message sent `at`: a chat's own day, not its latest one. */
+function pageOf(parsed: readonly ParsedThreadRow[], at: string): string | undefined {
+  return parsed.filter(p => (p.signals as ThreadLoopSignals).messages.some(m => m.at === at)).at(-1)?.row.page_slug;
+}
+
+/**
+ * The sentence a mail promise rests on, and whether the extractor already has
+ * that sentence as a loop of its own: one still open, or one that ended after
+ * the promise was made, whatever ended it. While the detector's own loop is
+ * open it is kept up to date. Without a sentence nothing is known to match.
+ */
+async function readPromise(engine: Engine, sourceId: string, p: ParsedThreadRow, o: LoopSpec): Promise<{ quote: string | null; extracted: boolean }> {
+  const said = Date.parse(o.evidenceAt);
+  const body = (await engine.query<{ body: string | null }>(`SELECT markdown_body AS body FROM pages WHERE slug = $1 AND source_id = $2`, [p.row.page_slug, sourceId])).rows[0]?.body ?? "";
+  const quote = promisedSentence(mailTurns(body, p.signals) ?? [], said);
+  if (quote === null) return { quote, extracted: false };
+  const rows = (await engine.query<{ detector: string; status: string; quote: string | null; closed: number | null }>(
+    `SELECT detector, status, evidence->0->>'quote' AS quote, (extract(epoch FROM closed_at) * 1000)::float8 AS closed FROM open_loops
+      WHERE source_id = $1 AND thread_ref = $2 AND kind = 'mail' AND loop_type = 'commitment_owed_by_me' AND detector IN ('llm_extract', 'deterministic')`,
+    [sourceId, p.signals.threadRef],
+  )).rows;
+  const extracted = !rows.some(r => r.detector === "deterministic" && r.status === "open")
+    && rows.some(r => r.detector === "llm_extract" && r.quote !== null && sameSentence(r.quote, quote) && (r.status === "open" || Number(r.closed) > said));
+  return { quote, extracted };
 }
 
 type ParsedThreadRow = { row: ThreadRow; signals: LoopSignals };
@@ -184,7 +241,7 @@ function parseThreadRows(rows: readonly ThreadRow[]): ParsedThreadRow[] {
 /** One mail or chat conversation from all its pages: the merged signals and the page with the newest activity. */
 function mergeThread(parsed: readonly ParsedThreadRow[]): { merged: ThreadLoopSignals; latestPage: string } {
   const threads = parsed.map(p => p.signals as ThreadLoopSignals);
-  const merged = threads.length === 1 ? threads[0]! : mergeThreadSignals(threads);
+  const merged = mergeThreadSignals(threads);
   const latestPage = parsed.reduce((a, b) => (signalsActivityAt(b.signals) > signalsActivityAt(a.signals) ? b : a)).row.page_slug;
   return { merged, latestPage };
 }
@@ -206,11 +263,17 @@ async function closeThread(engine: Engine, sourceId: string, threadRef: string, 
 /**
  * Open (or keep open) one loop. A loop someone closed reopens only on newer
  * activity, so a re-sync of an unchanged thread never undoes the owner's
- * "done". Nothing is written for a page that is gone, or for a key muted
+ * "done"; a promise only on a newer promise, not on other mail in its thread.
+ * The loop then stands for the new one, and its evidence keeps the ones the
+ * owner or the judge ended, so the extractor does not bring them back
+ * (extract.ts heldPromises). A promise the owner put back stays as it is while
+ * open, whatever else is written in its thread: a newer promise waits until it
+ * is closed, or for the extractor. Nothing is written for a page that is gone, or for a key muted
  * since the sweep read its suppressions (a mute closes loops concurrently).
  * A loop a mute closed is never reopened here, only by its unmute: on
  * Postgres the suppression check above can miss a mute still committing,
  * while the conflict update re-reads the row the mute closed.
+ * An RSVP that expired reopens as soon as a later occurrence is listed.
  * True when the row was inserted or a closed one reopened.
  */
 async function upsertLoop(engine: Engine, sourceId: string, kind: string, threadRef: string, pageSlug: string, o: LoopSpec): Promise<boolean> {
@@ -223,19 +286,25 @@ async function upsertLoop(engine: Engine, sourceId: string, kind: string, thread
         AND NOT EXISTS (SELECT 1 FROM loop_suppressions s WHERE s.source_id = $1
                          AND ((s.kind = 'sender' AND s.value_hash = $7) OR (s.kind = 'thread' AND s.value_hash = $5)))
      ON CONFLICT (source_id, dedup_key) DO UPDATE SET
-       opened_at = CASE WHEN open_loops.status = 'open' THEN LEAST(open_loops.opened_at, EXCLUDED.opened_at) ELSE EXCLUDED.opened_at END,
+       opened_at = CASE WHEN open_loops.status = 'open' AND $3 <> 'commitment_owed_by_me' THEN LEAST(open_loops.opened_at, EXCLUDED.opened_at) ELSE EXCLUDED.opened_at END,
        status = 'open', page_slug = EXCLUDED.page_slug,
        counterparty_label = EXCLUDED.counterparty_label, counterparty_key = EXCLUDED.counterparty_key,
-       summary = EXCLUDED.summary, evidence = EXCLUDED.evidence, due_at = EXCLUDED.due_at,
+       summary = EXCLUDED.summary, due_at = EXCLUDED.due_at,
+       evidence = EXCLUDED.evidence
+         || CASE WHEN $3 = 'commitment_owed_by_me' AND open_loops.closed_by IN ('owner', 'owner_done', 'owner_not_needed', 'not_reply_needed')
+                 THEN jsonb_build_array(COALESCE(open_loops.evidence->0, '{}'::jsonb) || jsonb_build_object('at', open_loops.opened_at, 'closed_at', open_loops.closed_at))
+                 ELSE '[]'::jsonb END
+         || (open_loops.evidence - 0),
        last_activity_at = GREATEST(open_loops.last_activity_at, EXCLUDED.last_activity_at),
+       kept_at = CASE WHEN open_loops.status = 'open' THEN open_loops.kept_at END,
        closed_at = NULL, closed_by = NULL, updated_at = NOW()
-     WHERE open_loops.status = 'open'
-        OR (EXCLUDED.last_activity_at > open_loops.last_activity_at AND open_loops.closed_by IS DISTINCT FROM 'muted')
+     WHERE (open_loops.status = 'open' AND (open_loops.kept_at IS NULL OR $3 <> 'commitment_owed_by_me')) OR open_loops.closed_by = 'expired'
+        OR (CASE WHEN $3 = 'commitment_owed_by_me' THEN EXCLUDED.opened_at ELSE EXCLUDED.last_activity_at END > open_loops.last_activity_at AND open_loops.closed_by IS DISTINCT FROM 'muted')
      RETURNING (SELECT status = 'open' FROM prev) AS was_open`,
     [
       sourceId, `${kind}:${threadRef}:${o.loopType}`, o.loopType, kind, threadRef,
       o.counterpartyLabel === null ? null : o.counterpartyLabel.slice(0, 300), o.counterpartyKey, o.summary,
-      JSON.stringify([{ page_slug: pageSlug, at: o.evidenceAt }]), o.dueAt ?? null, o.openedAt, o.lastActivityAt, pageSlug,
+      JSON.stringify([{ page_slug: pageSlug, at: o.evidenceAt, ...(o.quote ? { quote: o.quote.slice(0, 200) } : {}) }]), o.dueAt ?? null, o.openedAt, o.lastActivityAt, pageSlug,
     ],
   );
   return r.rows.length > 0 && r.rows[0]!.was_open !== true;
@@ -245,6 +314,17 @@ export interface ListLoopsOptions {
   status?: LoopStatus | "all";
   loopType?: LoopType;
   limit?: number;
+}
+
+/**
+ * A loop for a caller limited to some sources, without the judge's own words:
+ * they can rest on a page of a source that caller may not read. What the owner
+ * or a rule left there (an undo, a stale or automated-mail close) stays.
+ */
+function withoutJudgeReason(loop: OpenLoopRow, scope: SourceScope): OpenLoopRow {
+  const plain = loop.reply_check === null || loop.closed_by === "staleness" || loop.closed_by === "transactional"
+    || loop.reply_check_reason === "reopened by the owner" || loop.reply_check_reason === "owner: not needed";
+  return scope === undefined || plain ? loop : { ...loop, reply_check_reason: null };
 }
 
 /** Loops in the caller's sources, most recent activity first. */
@@ -271,7 +351,7 @@ export async function listLoops(engine: Engine, scope: SourceScope, opts: ListLo
       LIMIT ${limit}`,
     params,
   );
-  return r.rows.map(toLoopRow);
+  return r.rows.map((row) => withoutJudgeReason(toLoopRow(row), scope));
 }
 
 export interface DigestLoopRow extends OpenLoopRow {
@@ -281,12 +361,17 @@ export interface DigestLoopRow extends OpenLoopRow {
   /** A promise opened inside one of the reminder windows. */
   remind: boolean;
   /**
-   * The digest may list it: the reply judge found it needed for its current
-   * state, or the judge never decides on it (made by hand, or on a page no
-   * model may read), or the digest does not ask for verdicts. False: not
-   * checked yet, counted on one line, never listed.
+   * The reply judge found it needed for its current state, or never decides
+   * on it (made by hand, or on a page no model may read), or the digest does
+   * not ask for verdicts. False: not checked yet.
    */
   checked: boolean;
+  /** The judge was asked about its current state and could not say. */
+  judgeFailed: boolean;
+  /** The digest's reader is the operator and the judge read as them, so they may see its reason. */
+  judgedForReader: boolean;
+  /** `due_at` is a day (its UTC midnight), the same one in every time zone: the extractor's dates and all-day events. */
+  dueIsDate: boolean;
 }
 
 /** SQL: page `alias` (joined, may be NULL) is not a diary page, which only its own writer reads (chat's fenceDiary). */
@@ -306,8 +391,8 @@ export const DIGEST_WAITING_TYPES: readonly LoopType[] = ["unanswered_inbound", 
  * it ranks. The caller drops what its reader may not see and reads further
  * pages while a section is full, so hidden rows never push visible ones out.
  * `excludeDiary` leaves out loops on diary pages. With `judged` (the reply
- * judge is active) a loop is `checked` only with a `needed` verdict for its
- * current state; checked and unchecked rows rank apart, so unchecked ones
+ * judge is switched on) a loop is `checked` only with a `needed` verdict for
+ * its current state; checked and unchecked rows rank apart, so unchecked ones
  * never push listed ones off a page. One query per page.
  */
 export async function digestLoops(
@@ -341,8 +426,15 @@ export async function digestLoops(
     return ` AND (${conversation} OR ${holderSql("l.source_id")} IS NULL OR ${holderSql("l.source_id")} = $${params.length})`;
   })();
   const checked = opts.judged
-    ? `(l.detector = 'manual' OR p.slug IS NULL OR NOT ${modelReadablePageSql("p")} OR (l.reply_check = 'needed' AND l.reply_check_key = ${replyCheckKeySql("l.")}))`
+    ? `(l.detector = 'manual' OR p.slug IS NULL OR NOT ${modelReadablePageSql("p")} OR ${replyNeededSql("l.")})`
     : "true";
+  // The judge reads as the member holding the loop's source, else as the owner (judge-context.ts judgeReaderFor). Any
+  // other reader gets no reason at all: it can rest on a page that reader can no longer see.
+  const judgedForReader = (() => {
+    if (!opts.reader || opts.reader.member !== null) return "false";
+    params.push(opts.reader.ownerMember);
+    return `(${holderSql("l.source_id")} IS NULL OR ${holderSql("l.source_id")} = $${params.length}::text)`;
+  })();
   const r = await engine.query<Record<string, unknown>>(
     `SELECT * FROM (
        SELECT y.*, row_number() OVER (PARTITION BY y.section, y.checked ORDER BY y.due_at ASC NULLS LAST, y.opened_at ASC, y.id ASC) AS rn
@@ -350,15 +442,16 @@ export async function digestLoops(
        SELECT l.id, l.source_id, l.loop_type, l.status, l.kind, l.summary, l.counterparty_label, l.page_slug,
               l.due_at, l.opened_at, l.last_activity_at, l.closed_at, l.closed_by, l.reply_check, l.reply_check_reason,
               CASE WHEN l.loop_type = ANY($2::text[]) THEN 'promise' ELSE 'waiting' END AS section,
-              ${checked} AS checked,
+              COALESCE(${checked}, false) AS checked, ${judgeFailedSql("l.")} AS judge_failed, ${judgedForReader} AS judged_for_reader,
+              (l.due_at IS NOT NULL AND (l.detector = 'llm_extract' OR (l.kind = 'calendar' AND ${allDayEventSql("t", "p")}))) AS due_is_date,
               (l.loop_type = ANY($2::text[]) AND ${remind.length > 0 ? `(${remind.join(" OR ")})` : "false"}) AS remind
-         FROM open_loops l LEFT JOIN pages p ON p.slug = l.page_slug
+         FROM open_loops l LEFT JOIN pages p ON p.slug = l.page_slug LEFT JOIN loop_threads t ON t.page_slug = l.page_slug
         WHERE l.status = 'open' AND l.loop_type = ANY($1::text[]) AND (l.page_slug IS NULL OR p.deleted_at IS NULL)${opts.excludeDiary ? ` AND ${notDiaryPageSql("p")}` : ""}${andSourceScope("l.source_id", scope, params)}${own}${andFolderSlug("l.source_id", "l.page_slug")}${andFolderPage("l.page_slug")}${andFolderRow("fact", "l.fact_id")}
          ) y
      ) x
      WHERE (x.rn > $3 AND x.rn <= $4) OR (x.remind AND $3 = 0)
      ORDER BY x.section, x.rn
-     LIMIT ${2 * cap + 200}`,
+     LIMIT ${4 * cap + 200}`,
     params,
   );
   return r.rows.map(row => ({
@@ -367,6 +460,9 @@ export async function digestLoops(
     rank: Number(row["rn"]),
     remind: row["remind"] === true,
     checked: row["checked"] === true,
+    judgeFailed: row["judge_failed"] === true,
+    judgedForReader: row["judged_for_reader"] === true,
+    dueIsDate: row["due_is_date"] === true,
   }));
 }
 
@@ -399,10 +495,11 @@ function toLoopRow(row: Record<string, unknown>): OpenLoopRow {
 
 /**
  * Closes a reopen undoes: the reply judge's, the owner's one-tap closes from
- * Telegram, and for a promise or decision read out of a page the freshness
- * close (staleness) and the automated-mail cleanup (transactional).
+ * Telegram, a later message that settled a promise or decision (llm_resolved),
+ * and for one read out of a page the freshness close (staleness) and the
+ * automated-mail cleanup (transactional).
  */
-export const REOPENABLE_CLOSES: readonly string[] = ["not_reply_needed", "owner_not_needed", "owner_done", "staleness", "transactional"];
+export const REOPENABLE_CLOSES: readonly string[] = ["not_reply_needed", "owner_not_needed", "owner_done", "staleness", "transactional", "llm_resolved"];
 
 /** SQL: a closed loop (table alias with its dot, or empty) a reopen may undo; a staleness close only of a read-out loop. */
 const reopenableSql = (a: string, closesParam: string): string =>
@@ -412,8 +509,8 @@ const reopenableSql = (a: string, closesParam: string): string =>
 /**
  * The owner puts back a loop the reply judge closed (closed_by
  * `not_reply_needed`), the owner closed from Telegram (`owner_not_needed`,
- * `owner_done`), or that was set aside as no longer current or as automated
- * mail (`staleness`, `transactional`, read-out loops only). It reopens with
+ * `owner_done`), or that was set aside as no longer current, as automated mail
+ * or as settled (`llm_resolved`; `staleness` and `transactional` for read-out loops only). It reopens with
  * the verdict `needed` stored for its current state, so the judge leaves it
  * alone until a newer message in the thread makes it a new question, and with
  * kept_at, so the freshness close leaves it alone until a newer revision.
@@ -433,7 +530,7 @@ export async function reopenJudgedLoop(engine: Engine, scope: SourceScope, id: n
           ${where} RETURNING ${LOOP_COLUMNS}`,
     params,
   );
-  return r.rows[0] ? toLoopRow(r.rows[0]) : null;
+  return r.rows[0] ? withoutJudgeReason(toLoopRow(r.rows[0]), scope) : null;
 }
 
 /**
@@ -452,7 +549,7 @@ export async function closeLoop(engine: Engine, scope: SourceScope, id: number, 
           ${where} RETURNING ${LOOP_COLUMNS}`,
     opts.dryRun ? params.slice(0, -1) : params,
   );
-  return r.rows[0] ? toLoopRow(r.rows[0]) : null;
+  return r.rows[0] ? withoutJudgeReason(toLoopRow(r.rows[0]), scope) : null;
 }
 
 /**
@@ -678,9 +775,9 @@ async function recheckMutedLoop(tx: Engine, sourceId: string, loop: MutedLoopRow
   if (!spec) {
     // Withheld only by a mute: someone else, still muted, wrote last.
     const owedTo = detectThread(merged, now, { senders: new Set(), threads: new Set() }).open.find(o => o.loopType === "unanswered_inbound");
-    if (owedTo?.counterpartyKey && suppress.senders.has(owedTo.counterpartyKey)) return { outcome: "stayed_muted", page: latestPage, owedTo };
+    if (owedTo?.counterpartyKey && suppress.senders.has(owedTo.counterpartyKey)) return { outcome: "stayed_muted", page: pageOf(parsed, owedTo.evidenceAt) ?? latestPage, owedTo };
   }
-  return { outcome: "reopened", page: latestPage, spec };
+  return { outcome: "reopened", page: (spec && pageOf(parsed, spec.evidenceAt)) ?? latestPage, spec };
 }
 
 async function settleMutedLoop(tx: Engine, id: number, check: Recheck): Promise<void> {

@@ -363,6 +363,34 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       } finally { await db.close(); }
     });
 
+    // Value: protects=a Google account connected while another one of the same user is being disconnected; fails_when=the
+    // disconnect revokes the grant both now hold; why_new=above, the sibling is there before the disconnect starts
+    it("does not revoke when Gmail of the same Google user connects while Calendar is being disconnected", async () => {
+      const db = await open();
+      try {
+        const e = db.storage.engine();
+        const world: GoogleWorld = { calls: [], events: () => "eventsDelta" };
+        const { d, cal } = await withCalendar(e, world);
+        const union = `openid ${EMAIL_URL} ${GOOGLE_CALENDAR_READONLY} ${GOOGLE_GMAIL_READONLY}`;
+        let reads = 0;
+        const engine = new Proxy(e, {
+          get(t, k) {
+            const v = Reflect.get(t, k, t) as unknown;
+            if (k !== "query") return typeof v === "function" ? v.bind(t) : v;
+            return async (sql: string, params?: unknown[]) => {
+              const r = await t.query(sql, params);
+              // The last look at the calendar's own grant, right before the provider would be called.
+              if (sql.includes("created_at::text AS at") && ++reads === 2) await connect(d, "mail", ["gmail"], union, world);
+              return r;
+            };
+          },
+        });
+        expect(await disconnectAccount({ ...d, engine }, cal.id)).toEqual({ revoked: false, credentialKept: false });
+        expect(reads).toBeGreaterThan(2);
+        expect(revokes(world)).toBe(0);
+      } finally { await db.close(); }
+    });
+
     // Value: protects=accounts connected before subs were stored learn theirs without a reconnect; fails_when=the sub is
     // never learned (refused grants stay unrevoked forever) or is learned under another address; why_new=backfill
     it("learns the sub of an older account at its next renewal, only under its own address", async () => {

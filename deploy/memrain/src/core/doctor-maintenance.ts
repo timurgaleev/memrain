@@ -1,8 +1,33 @@
 import type { Engine } from "./engine/interface.ts";
 import type { OpsCheckResult } from "./doctor-ops.ts";
 import { embeddableChunkFragment } from "./embed-skip.ts";
+import { isStatementTimeoutError } from "./retry.ts";
+import { brainHealthMetrics } from "./source-health.ts";
 import { EMBED_GAPS_MAX_FAILURES } from "./cycle/embed-gaps.ts";
 import { GIVE_UP_AFTER } from "./synthesis/synth-failures.ts";
+
+/**
+ * Embed coverage, lag and the job queue, read fresh. It uses the same tables as
+ * `stats`, so an error is a broken brain; a scan the statement timeout cut off
+ * measured nothing and is rethrown for the caller to report as not checked.
+ */
+export async function checkSourceHealth(engine: Engine): Promise<OpsCheckResult> {
+  try {
+    const h = await brainHealthMetrics(engine);
+    return {
+      ok: true, status: h.failed_jobs_24h > 0 ? "warn" : "ok",
+      detail: `embed_coverage=${(h.embed_coverage_pct * 100).toFixed(1)}% ` +
+        `(${h.embedded_chunks}/${h.embeddable_chunks} embeddable` +
+        `${h.code_chunks > 0 ? `, ${h.code_chunks} code not counted` : ""}) ` +
+        `lag=${h.lag_seconds === null ? "n/a" : `${h.lag_seconds}s`} ` +
+        `queue=${h.queue_depth} failed_24h=${h.failed_jobs_24h}` +
+        (h.failed_jobs_24h > 0 ? "; inspect failed jobs and their causes before memrain jobs retry <id>" : ""),
+    };
+  } catch (e) {
+    if (isStatementTimeoutError(e)) throw e;
+    return { ok: false, status: "fail", detail: e instanceof Error ? e.message : String(e) };
+  }
+}
 
 export async function checkCyclePhaseHealth(engine: Engine): Promise<OpsCheckResult> {
   const { rows } = await engine.query<{ phase: string; last_run_at: string; total: number }>(

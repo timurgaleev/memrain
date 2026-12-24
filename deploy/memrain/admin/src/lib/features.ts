@@ -54,6 +54,8 @@ export interface Feature {
   items: readonly FeatureItem[];
   /** A card-level cost line, for a card whose switches carry their own. */
   cost?: (caps: Caps) => string;
+  /** Work that always runs: the card says so and has no switch. */
+  always?: boolean;
   /** A card with no switch here: it opens the page that holds them. */
   link?: { href: string; label: string };
 }
@@ -72,7 +74,7 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
     features: [
       {
         id: "limit", name: "Daily spending limit", purpose: "The most Memrain may spend on AI in a day, for every paid feature together.",
-        help: "Set, it caps every paid call together. Unset, Ask and the paid background tasks refuse to run, and this page lets no other paid feature be switched on. 0 refuses every paid call.",
+        help: "Set, it limits all paid calls together. Unset, Ask and the paid background tasks refuse to run, and this page lets no other paid feature be switched on. 0 refuses every paid call.",
         items: [{ key: LIMIT_KEY, kind: "amount" }],
       },
       {
@@ -83,18 +85,18 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
       },
       {
         id: "daemons", name: "Background tasks", purpose: "Keeps accounts syncing and alerts going after the first connect.",
-        help: "Starts the scheduler that runs each background task on its timetable. Pause or turn single tasks on and off under Autonomy.",
+        help: "Starts the scheduler that runs each background task on its timetable. Pause or turn single tasks on and off under Background tasks.",
         items: [{ key: "MEMRAIN_DAEMONS" }],
       },
       {
-        id: "cycle", name: "Nightly upkeep", purpose: "Tidies the brain and runs the overnight steps on a schedule.",
-        help: "The maintenance cycle. Only the server's own configuration can switch it.",
+        id: "cycle", name: "Regular upkeep", purpose: "Tidies the brain a few times a day, on its own.", always: true,
+        help: "Part of how Memrain works, so there is no switch for it here. The steps that cost money are off until you turn them on under Overnight thinking.",
         items: [{ key: "MEMRAIN_CYCLE" }],
       },
       {
-        id: "embed-gaps", name: "Fill missing search vectors", purpose: "Makes text saved during an outage findable by meaning.",
-        help: "A step of the nightly upkeep that adds the search vector to text stored without one, after an outage or a refused call.",
-        items: [{ key: "MEMRAIN_EMBED_GAPS", cost: () => "Titan embeddings, only for text stored without a vector" }],
+        id: "embed-gaps", name: "Repair missed text", purpose: "Makes text saved during an outage findable by meaning.",
+        help: "A step of the regular upkeep that prepares text for search when that failed the first time, after an outage or a refused call.",
+        items: [{ key: "MEMRAIN_EMBED_GAPS", cost: () => "Paid only for text that was missed" }],
       },
       {
         id: "alerts", name: "Health alerts", purpose: "Warns you when something stops working.",
@@ -102,6 +104,7 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
         link: { href: "#notifications", label: "Choose where alerts go" },
         items: [
           { key: "MEMRAIN_ALERT_CONNECTOR_STALLED", name: "An account stops syncing" },
+          { key: "MEMRAIN_ALERT_CLIENT_SECRET_ENDING", name: "An app's secret ends soon" },
           { key: "MEMRAIN_ALERT_JOBS_FAILING", name: "Background jobs keep failing" },
           { key: "MEMRAIN_ALERT_DISK_LOW", name: "Disk space runs low" },
           { key: "MEMRAIN_ALERT_SOURCE_UNREAD", name: "A source nobody can read" },
@@ -113,6 +116,11 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
         id: "oauth-approval", name: "Approve new app sign-ins", purpose: "An app that signs in waits until you approve it.",
         help: "Every new sign-in by an AI app needs your approval in this admin. Apps already signed in keep working. A security guard: it can be turned on here, and only off on the server.",
         items: [{ key: "MEMRAIN_OAUTH_REQUIRE_LOGIN" }],
+      },
+      {
+        id: "redaction", name: "Hide secrets in answers", purpose: "Passwords and keys found in your notes are blanked out before an app sees them.",
+        help: "Your saved text stays as it is; only what an app reads is blanked. A security guard: it can be turned on here, and only off on the server.",
+        items: [{ key: "MEMRAIN_OUTPUT_REDACTION" }],
       },
     ],
   },
@@ -133,16 +141,17 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
       },
       {
         id: "rerank", name: "Better search order", purpose: "A second look puts the best matches first.",
-        help: "A cheap model reorders the top search results. Skipped when the first result is already a clear match.",
-        items: [{ key: "MEMRAIN_RERANK", cost: () => "About $1–3 a month (Haiku)" }],
+        help: "A model puts the top search results in a better order. Choose which model on the Search page, under Search result ranking.",
+        // The page writes this line from the model in use and its price (rerankCost).
+        items: [{ key: "MEMRAIN_RERANK", cost: () => "Costs a little per search" }],
       },
       {
         id: "search-mode", name: "Search mode", purpose: "How much work each search does.",
-        help: "Conservative runs no optional step. Balanced adds a cheap model's reorder and more signals. Thorough also rewrites the question.",
+        help: "Conservative runs no optional step. Balanced also puts the results in a better order. Thorough also rewrites the question.",
         items: [{
           key: "MEMRAIN_SEARCH_MODE", kind: "choice",
           choices: [{ value: "conservative", label: "Conservative" }, { value: "balanced", label: "Balanced" }, { value: "tokenmax", label: "Thorough" }],
-          cost: () => "Free when Conservative; Balanced and Thorough call Haiku on searches",
+          cost: () => "Free when Conservative; Balanced and Thorough ask an AI model on searches",
         }],
       },
       {
@@ -216,12 +225,12 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
       },
       {
         id: "account-facts", name: "Facts from an account's mail and chats", purpose: "Pulls names, dates and decisions out of one account's messages.",
-        help: "Switched on per account, each with its own daily cap, on the account's card under Connections. The facts are held for your review first.",
+        help: "Switched on per account, each with its own daily limit, on the account's row on Sources, under Manage. The facts are held for your review first.",
         needs: [{ kind: "limit" }, connectors, needSetting("MEMRAIN_FACTS_EXTRACTION", "facts from conversations"),
-          needSetting("MEMRAIN_WRITE_GATE_ROWS", "facts held for review (row write gate: quarantine)", ["quarantine"]),
+          needSetting("MEMRAIN_WRITE_GATE_ROWS", "new facts held for your review", ["quarantine"]),
           // The outside-text gate caps the row gate for mail and chat rows: off or flag lowers quarantine (connectors-facts.ts).
-          needSetting("MEMRAIN_WRITE_GATE_EXTERNAL", "outside text held for review (outside write gate: quarantine)", ["quarantine", "reject"])],
-        cost: () => "Haiku, up to each account's own daily cap",
+          needSetting("MEMRAIN_WRITE_GATE_EXTERNAL", "text from outside held for your review", ["quarantine", "reject"])],
+        cost: () => "Haiku, up to each account's own daily limit",
         link: { href: "#connections", label: "Choose accounts" },
         items: [],
       },
@@ -237,9 +246,9 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
         items: [{ key: "MEMRAIN_FACTS_EXTRACTION", cost: sonnet("MEMRAIN_FACTS_WRITE_BUDGET_USD", "0.25", "a page") }],
       },
       {
-        id: "overnight", name: "Overnight thinking", purpose: "Steps of the nightly upkeep that write new pages from what you have.",
-        help: "Each step spends at most its own cap per run, inside the daily limit when one is set. The timeline step runs when a conversation page is saved; the others run with the maintenance cycle (every 6 hours on a standard install).",
-        cost: () => "Sonnet; each step has its own cap",
+        id: "overnight", name: "Overnight thinking", purpose: "Steps of the regular upkeep that write new pages from what you have.",
+        help: "Each step spends at most its own limit per run, inside the daily limit when one is set. The timeline step runs when a conversation page is saved; the others run with the maintenance cycle (every 6 hours on a standard install).",
+        cost: () => "Sonnet; each step has its own limit",
         items: [
           { key: "MEMRAIN_DEEP_SYNTH", name: "Think through top topics", cost: sonnet("MEMRAIN_DEEP_SYNTH_BUDGET_USD", "1.0", "a run") },
           { key: "MEMRAIN_REFLECTIONS", name: "Reflect on recent conversations", cost: sonnet("MEMRAIN_REFLECTIONS_BUDGET_USD", "1.0", "a run") },
@@ -251,13 +260,43 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
         ],
       },
       {
+        id: "people-pages", name: "Pages about people", purpose: "Writes a private page about someone your mail and chats name, once you say yes.",
+        help: "Memrain lists people named in two or more of your own mails or chats who have no page. You choose on Approvals; the regular upkeep then writes each page from those messages. "
+          + "The pages go into one source that only you read: write its name here.",
+        link: { href: "#approvals/people", label: "Choose people" },
+        items: [
+          { key: "MEMRAIN_PEOPLE_SYNTH", name: "Write them", cost: sonnet("MEMRAIN_PEOPLE_SYNTH_DAILY_USD", "0.20", "a day") },
+          { key: "MEMRAIN_PEOPLE_SYNTH_SOURCE", name: "Save them in", kind: "text", placeholder: "A source only you read" },
+        ],
+      },
+      {
+        id: "links-disagree", name: "Links that disagree", purpose: "Finds links that cannot both be true, such as two employers at once.",
+        help: "A cheap model reads the work and place links of a page that has two or more. What it finds waits on Approvals; nothing is changed for you.",
+        link: { href: "#approvals/links", label: "See what it found" },
+        items: [{ key: "MEMRAIN_EDGE_CONTRADICTIONS", name: "Look for them", cost: (c) => `Haiku, up to ${c("MEMRAIN_EDGE_CONTRADICTIONS_DAILY_USD", "0.25")} a day` }],
+      },
+      {
         id: "agent", name: "Research agent", purpose: "A read-only agent that researches a question across your brain.",
-        help: "Started from the server with memrain agent run. It uses Memrain's read tools and writes nothing.",
+        help: "Whoever runs the server starts each task there. It only reads your brain and changes nothing.",
         items: [{ key: "MEMRAIN_AGENT_ENABLED", cost: sonnet("MEMRAIN_AGENT_MAX_USD", "0.25", "a job") }],
       },
     ],
   },
 ];
+
+/** The search ranking models by name, as the card on Search calls them. */
+export const RERANK_NAMES = { haiku: "Haiku (AI model)", bedrock: "Amazon Rerank" } as const;
+
+export function rerankPrice(usdPer1000: number | null): string {
+  return usdPer1000 === null ? "price unknown" : usdPer1000 === 0 ? "free" : `about $${usdPer1000.toFixed(2)} per 1000 searches`;
+}
+
+/** Better search order's cost line: the model the switch uses, with its own price. */
+export function rerankCost(r: { settings: { provider: SettingView | null }; cost_per_1000: Record<"haiku" | "bedrock", number | null> }): string {
+  const p = r.settings.provider;
+  const id = p && chosen(p) === "bedrock" ? "bedrock" : "haiku";
+  return `${RERANK_NAMES[id]}, ${rerankPrice(r.cost_per_1000[id])}`;
+}
 
 /** The Settings page opened on one row: its search narrowed to the key. */
 export function advancedHref(key: string): string {
@@ -323,13 +362,19 @@ export function validTime(v: string): boolean {
   return DIGEST_TIME_RE.test(v.trim());
 }
 
-/** The zone a time-zone row holds after the next restart: its own, else the brain's MEMRAIN_TIMEZONE, else Europe/Berlin. */
+function validZone(z: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: z });
+    return z !== "";
+  } catch {
+    return false;
+  }
+}
+
+/** The zone a time-zone row holds after the next restart: its own, else the brain's MEMRAIN_TIMEZONE, else Europe/Berlin. A default can be a note, not a zone. */
 export function zoneValue(s: SettingView, settings: readonly SettingView[]): string {
-  const own = (nextValue(s) ?? "").trim();
-  if (own !== "") return own;
   const brain = settings.find((x) => x.key === "MEMRAIN_TIMEZONE");
-  const v = brain ? (nextValue(brain) ?? "").trim() : "";
-  return v !== "" ? v : "Europe/Berlin";
+  return [s, brain].map((r) => (r ? (nextValue(r) ?? "").trim() : "")).find(validZone) ?? "Europe/Berlin";
 }
 
 /** Every IANA zone this browser knows, with `current` kept in the list even when the browser does not know it. */
@@ -401,7 +446,7 @@ export function missingNeeds(f: Feature, ctx: NeedsContext): Missing[] {
       }
     }
     if (n.kind === "connector_key" && ctx.connectors && ctx.connectors.kek_id === null) {
-      out.push({ text: "a connector key on the server", href: "#connections" });
+      out.push({ text: "a key on the server that protects account sign-ins", href: "#connections" });
     }
     if (n.kind === "mailbox" && ctx.connectors) {
       const mail = new Set(ctx.connectors.providers.flatMap((p) => Object.entries(p.service_kinds).filter(([, k]) => k.includes("mailbox")).map(([svc]) => svc)));

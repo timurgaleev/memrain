@@ -4813,12 +4813,14 @@ needs its own spec + careful eval, not a schema-only change. HIGH value.
 
 ## Follow-ups from the batch lane review (2026-12-19)
 
-- **A batch Bedrock created but never confirmed.** When the send succeeds at
-  Bedrock but storing its job id keeps failing for 25 hours, the send is
-  released and the job's cost never reaches the ledger. Before releasing,
-  look the job up by its name (`ListModelInvocationJobs` with the name
-  filter) and book it if it exists (`core/llm/batch/lane.ts`, the released
-  branch).
 - **Pickup books at the price override in force at pickup**, not at send.
   Store the send-time price on the batch row if overrides start to change
   often.
+
+## Follow-ups from the connector audit (2026-12-22)
+
+- **Drive files below an unreadable folder:** after ten tries an unchanged file waits for the owner's retry or a new version, also when the folder can be read again (`core/connectors/google/drive.ts`).
+- **A promise nobody asked for:** the model often leaves out "I will do X on Tuesday" from a mail in a thread the owner never wrote in (seen with the old and the new prompt, `core/loops/extract.ts`).
+- **Outlook, secondary calendars:** the listing covers a window only, and whether an event is older than it is read from the shared page, not per copy, so an old event deleted upstream keeps its page (`core/connectors/microsoft/calendar.ts`).
+- **Gmail and Teams:** a mail thread deleted while the account's history had expired, or an old message deleted in a quiet chat, keeps its text; no later pass compares what is stored with what the provider still has (`core/connectors/google/gmail.ts`, `core/connectors/microsoft/teams-chat.ts`).
+- **Group chats, answered mentions:** any own message after a mention counts as the answer to it, also one on another subject, because people in a group often answer without quoting.

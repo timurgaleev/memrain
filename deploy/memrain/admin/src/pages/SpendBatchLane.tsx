@@ -61,9 +61,9 @@ export function BatchLaneCard() {
                 {d.min_batch_usd !== null && <>, set aside at up to ${d.min_batch_usd.toFixed(2)} against your limits while it runs</>}.
                 {d.open_jobs > 0 && ` ${d.open_jobs} ${d.open_jobs === 1 ? "batch is" : "batches are"} out now.`}
               </p>
-              <dl className="kv">
-                <div><dt>Batch role</dt><dd>{STATUS[d.role]}</dd></div>
-                <div><dt>Storage bucket</dt><dd>{STATUS[d.bucket]}</dd></div>
+              <dl className="kv kv-wide">
+                <dt>Permission to run batches</dt><dd>{STATUS[d.role]}</dd>
+                <dt>Storage bucket</dt><dd>{STATUS[d.bucket]}</dd>
               </dl>
               {d.blockers.length > 0 && (
                 <div className="notice" role="status">
@@ -80,8 +80,8 @@ export function BatchLaneCard() {
                 </div>
               )}
               <PendingRestart version={saves} />
-              <details className="setting-help mt-2">
-                <summary>Role, bucket and run budget</summary>
+              <details className="disclosure mt-2">
+                <summary>Permission, bucket and spending limit</summary>
                 <ul className="setting-list">
                   {rows.map((s) => <SettingRow key={s.key} s={d.database !== "ok" ? { ...s, locked: true } : s} actions={actions} />)}
                 </ul>

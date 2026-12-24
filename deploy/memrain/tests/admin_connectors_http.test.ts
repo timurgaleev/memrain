@@ -251,7 +251,7 @@ describe("connector callback page after an administrator's consent", () => {
     sameHeaders(page);
     const html = await page.text();
     expect(html).toContain("Admin consent recorded at Microsoft");
-    expect(html).toContain("Connections page");
+    expect(html).toContain("Sources page");
     expect(html).toContain("You can close this tab");
     expect(html).not.toContain("<form");
     expect(html).not.toContain("<button");
@@ -280,7 +280,7 @@ describe("connector callback page after an administrator's consent", () => {
       const html = await page.text();
       expect(html).not.toContain("<form");
       expect(html).not.toContain("<b>");
-      expect(html).toContain("Connections page");
+      expect(html).toContain("Sources page");
     }
   });
 

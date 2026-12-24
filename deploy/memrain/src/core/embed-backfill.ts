@@ -938,15 +938,10 @@ async function runEmbedBackfillBody(
 
   // Repairing the vector arm changes what hybrid search returns, so the
   // query cache must be invalidated — otherwise a ranking cached BEFORE the
-  // backfill keeps being served, bypassing the freshly-embedded chunks. Under
-  // the two-layer cache (migration 031) bumping the global clock is NOT
-  // sufficient: backfill adds embeddings WITHOUT bumping any document's
-  // `generation`, so a cached row whose referenced docs are unchanged would
-  // survive Layer 2 and serve a stale ranking. A full clear is the correct,
-  // unambiguous flush for this rare operator-triggered maintenance op (the
-  // cache refills organically). The clock bump is kept as the corpus-changed
-  // signal other observers read. Fire when vectors were inserted OR a stale
-  // signature swap deleted rows (both change what the vector arm returns).
+  // backfill keeps being served, bypassing the freshly-embedded chunks. The
+  // clock bump retires every row by itself; the clear also frees the space. Fire
+  // when vectors were inserted OR a stale signature swap deleted rows (both
+  // change what the vector arm returns).
   if (embedded > 0 || signatureStale > 0 || forceCleared > 0) {
     await bumpDocumentClock(engine);
     await clearCache(engine);

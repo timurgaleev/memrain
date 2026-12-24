@@ -59,18 +59,19 @@
  * removed from the title, every name and every line before the shared
  * renderer secret-scans and neutralizes it.
  */
+import { ownerMemberId } from "../../brain-owner.ts";
 import type { ConnectorClient, ConnectorResponse } from "../client.ts";
 import { redactMeetingCredentials } from "../meeting-redact.ts";
 import { renderMeeting, type RenderedConnectorPage } from "../render.ts";
 import { retentionDays } from "../retention.ts";
-import { syncItemFromPage } from "../sync-item.ts";
-import { DELETION_STATES, getItem, settledItemVersions } from "../sync-store.ts";
-import { accountRef, shortHash, type ConnectorContext, type MeetingSentence, type Person } from "../model.ts";
+import { refetchOutcome, syncItemFromPage } from "../sync-item.ts";
+import { getItem, holdStands, settledItemVersions } from "../sync-store.ts";
+import { accountRef, refScope, shortHash, type ConnectorContext, type MeetingSentence, type Person } from "../model.ts";
 import type { Engine } from "../../engine/interface.ts";
-import type { PageResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
+import type { PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
 import type { AdapterContext } from "../providers.ts";
 import { selectedCalendars } from "../google/calendar.ts";
-import { calendarBase, graphTime } from "./calendar.ts";
+import { calendarBase, graphTime, OUTLOOK_CALENDAR_SERVICE } from "./calendar.ts";
 import { graphGet, graphInnerErrorCode, graphLinkPath } from "./graph-client.ts";
 import { TEAMS_HISTORY_DAYS, TEAMS_MAX_HISTORY_DAYS } from "./teams-chat.ts";
 
@@ -204,20 +205,25 @@ function onlineEvent(ev: Json): OnlineEvent | null {
   };
 }
 
-/** The page the Outlook calendar adapter of this Microsoft account writes for an event (render.ts renderCalendarEvent). */
-export function calendarEventSlug(accountLabel: string, iCalUID: string): string {
-  return `calendar/${accountRef(accountLabel, "microsoft")}/${shortHash(`ical:${iCalUID}`)}`;
+/** The page the Outlook calendar account of `accountLabel`, with its REF_SCOPE, writes for an event (render.ts renderCalendarEvent). */
+export function calendarEventSlug(accountLabel: string, iCalUID: string, scope?: string): string {
+  return `calendar/${accountRef(accountLabel, "microsoft", scope)}/${shortHash(`ical:${iCalUID}`)}`;
 }
 
-/** Name the calendar event page on the meeting page: in its truth, and as a wikilink under its heading. */
-function linkCalendarEvent(page: RenderedConnectorPage, slug: string, iCalUID: string): RenderedConnectorPage {
+/**
+ * Name the calendar event on the meeting page: its key, and its page in the
+ * truth and as a wikilink under the heading. No `slug`, no page to name.
+ */
+function linkCalendarEvent(page: RenderedConnectorPage, slug: string | null, iCalUID: string): RenderedConnectorPage {
+  const event_dedupe_key = shortHash(`ical:${iCalUID}`);
+  if (slug === null) return { ...page, truth: { ...page.truth, event_dedupe_key } };
   const lines = page.body.split("\n");
   const at = lines.findIndex(l => l.startsWith("Meeting · "));
   lines.splice(at + 1, 0, "", `Calendar event: [[${slug}]]`);
   return {
     ...page,
     body: lines.join("\n"),
-    truth: { ...page.truth, calendar_event: slug, event_dedupe_key: shortHash(`ical:${iCalUID}`) },
+    truth: { ...page.truth, calendar_event: slug, event_dedupe_key },
   };
 }
 
@@ -403,6 +409,34 @@ class TranscriptsAdapter implements SyncAdapter {
   }
 
   /**
+   * One held transcript: its meeting is found again through the calendar
+   * around the time in its version, as Graph has no lookup by our hashed id.
+   */
+  async refetch({ client, externalId, version }: RefetchContext): Promise<RefetchResult | null> {
+    const created = Date.parse((version ?? "").split("|")[0]!);
+    if (!externalId.startsWith("transcript:") || !Number.isFinite(created)) return null;
+    if (created < this.floorMs()) return { kind: "released" };
+    const events = await this.onlineEvents(client, created - DAY_MS, created + DAY_MS);
+    if ("response" in events) return { kind: "failed", response: events.response };
+    let refused: ConnectorResponse | null = null;
+    for (const joinUrl of new Set(events.map(e => e.joinUrl))) {
+      const meeting = await this.meetingId(client, joinUrl);
+      const listed = "response" in meeting || meeting.id === null ? meeting : await this.transcripts(client, meeting.id);
+      if ("response" in listed) {
+        if (endsRun(listed.response)) return { kind: "failed", response: listed.response };
+        refused = listed.response;
+        continue;
+      }
+      const t = "list" in listed ? listed.list.find(x => x.externalId === externalId) : undefined;
+      if (t === undefined || "response" in meeting) continue;
+      const ev = occurrenceOf(t, events.filter(e => e.joinUrl === joinUrl));
+      this.fetched++;
+      return refetchOutcome(await this.transcriptItem(client, meeting.id!, t, ev));
+    }
+    return { kind: "failed", response: refused ?? { class: "forbidden", status: 404, body: null, next: null, error: "Graph no longer lists the transcript" } };
+  }
+
+  /**
    * The Teams meetings of every selected calendar that start in [from, to),
    * by start; a meeting on two of them is listed once. A selected calendar
    * that is gone (404) is the Outlook calendar adapter's to report, so the
@@ -464,6 +498,30 @@ class TranscriptsAdapter implements SyncAdapter {
     return out;
   }
 
+  private eventRef: { scope: string | undefined } | null | undefined;
+
+  /**
+   * The REF_SCOPE in the slugs of the Outlook calendar account with the same
+   * address and the same owner; read once per run. Null when there is none and
+   * an account of a different owner writes under the plain ref: those pages are
+   * not this account's. An account with no member id is the owner's, as is one
+   * stored under the owner's member id.
+   */
+  private async calendarRef(): Promise<{ scope: string | undefined } | null> {
+    if (this.engine === undefined) return { scope: undefined };
+    if (this.eventRef !== undefined) return this.eventRef;
+    const found = (await this.engine.query<{ mine: boolean; config: Record<string, unknown> }>(
+      // scope: operator-only the sync worker asks which ref an address's calendar accounts write under, never what they hold
+      `SELECT COALESCE(member_id, $4::text) IS NOT DISTINCT FROM COALESCE($2::text, $4::text) AS mine, config FROM connector_accounts
+        WHERE provider = 'microsoft' AND $3 = ANY(services) AND lower(btrim(account_label)) = lower(btrim($1))
+        ORDER BY status = 'revoked', created_at, id`,
+      [this.account.accountLabel ?? "", this.account.memberId ?? null, OUTLOOK_CALENDAR_SERVICE, await ownerMemberId(this.engine)],
+    )).rows;
+    const mine = found.find(a => a.mine);
+    this.eventRef = mine === undefined && found.some(a => refScope(a.config) === undefined) ? null : { scope: refScope(mine?.config) };
+    return this.eventRef;
+  }
+
   /**
    * Whether the engine holds this item at this version for now: it would skip
    * it, and still count it against the run's items, so it is not sent again.
@@ -471,8 +529,7 @@ class TranscriptsAdapter implements SyncAdapter {
   private async held(externalId: string, version: string | null): Promise<boolean> {
     if (this.engine === undefined) return false;
     const row = await getItem(this.engine, this.account.id, externalId);
-    return row !== null && row.external_version === version && row.held_reason !== null && !DELETION_STATES.includes(row.held_reason)
-      && row.held_until !== null && row.held_until.getTime() > this.runAt;
+    return row !== null && row.external_version === version && holdStands(row, this.runAt);
   }
 
   private async meetingId(client: ConnectorClient, joinUrl: string): Promise<{ id: string | null } | { response: ConnectorResponse }> {
@@ -567,6 +624,7 @@ class TranscriptsAdapter implements SyncAdapter {
     }
     const linked = await this.eventICalUID(client, ev);
     if ("response" in linked) return linked;
+    const eventRef = await this.calendarRef();
     const sentences = parseVtt(got.text).map(s => ({ speaker: redacted(s.speaker), text: redactMeetingCredentials(s.text).text }));
     if (sentences.length === 0 && got.text.trim() !== "") {
       // Not settled on an empty page: the next run reads it again, and repeated failures hold it.
@@ -577,7 +635,7 @@ class TranscriptsAdapter implements SyncAdapter {
     const named = new Set(people.map(p => (p.name ?? "").trim().toLowerCase()));
     const participants = [...people, ...speakers.filter(s => !named.has(s.toLowerCase())).map(name => ({ name, email: null }))].slice(0, MAX_PARTICIPANTS);
     const label = this.account.accountLabel ?? "";
-    const ctx: ConnectorContext = { service: TEAMS_TRANSCRIPTS_SERVICE, accountLabel: label };
+    const ctx: ConnectorContext = { service: TEAMS_TRANSCRIPTS_SERVICE, accountLabel: label, refScope: refScope(this.account.config) };
     const start = Math.abs(t.created - ev.start) < DAY_MS ? ev.start : t.created;
     try {
       let page = renderMeeting(ctx, {
@@ -590,7 +648,7 @@ class TranscriptsAdapter implements SyncAdapter {
         actionItems: [],
         sentences,
       });
-      if (linked.uid !== null) page = linkCalendarEvent(page, calendarEventSlug(label, linked.uid), linked.uid);
+      if (linked.uid !== null) page = linkCalendarEvent(page, eventRef && calendarEventSlug(label, linked.uid, eventRef.scope), linked.uid);
       return syncItemFromPage(page, t.version, { enrich: true });
     } catch (e) {
       // The message can quote transcript text; only the error's kind is kept.

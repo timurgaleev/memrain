@@ -20,6 +20,7 @@ const LABELS: Record<string, string> = {
   jobs_failing: "Many jobs failing",
   disk_low: "Server disk almost full",
   source_unread: "A source no chat sees",
+  client_secret_ending: "App secret ends soon",
 };
 
 export function kindLabel(kind: string): string {
@@ -41,11 +42,13 @@ const ACTION_PAGES: Record<string, RouteName> = {
   telegram_webhook_lost: "connections",
   jobs_failing: "jobs",
   source_unread: "connections",
+  client_secret_ending: "connections",
 };
 
 /** The Connections tab that holds the fix, as the page's route parameter. */
 const ACTION_TABS: Record<string, string> = {
   oauth_client_rejected: "add",
+  client_secret_ending: "add",
   webhook_failing: "hooks",
   telegram_webhook_lost: "hooks",
 };

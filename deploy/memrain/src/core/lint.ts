@@ -144,6 +144,59 @@ function hasUnclosedCitation(line: string): boolean {
   return line.includes("[Source:", line.lastIndexOf("]") + 1);
 }
 
+function stripPreambles(content: string): string {
+  let out = content;
+  for (const pattern of LLM_PREAMBLES) out = out.replace(pattern, "");
+  return out;
+}
+
+/** The fence marker a line starts with, and whether it carries an info string (only an opener may). */
+function fenceOf(line: string): { marker: string; info: boolean } | null {
+  const text = line.trim();
+  const marker = /^(?:`{3,}|~{3,})/.exec(text)?.[0];
+  return marker ? { marker, info: text !== marker } : null;
+}
+
+function closes(fence: { marker: string; info: boolean }, open: string): boolean {
+  return !fence.info && fence.marker[0] === open[0] && fence.marker.length >= open.length;
+}
+
+/**
+ * The page inside a ```markdown fence that wraps all of it, or null. Only the
+ * opening fence's own closer counts, and it must be the last line: a page that
+ * starts with a markdown sample and ends with another code block is not
+ * wrapped. A fence with an info string inside opens a block of its own.
+ */
+function unwrapPage(content: string): string | null {
+  const lines = content.trim().split("\n");
+  const outer = /^(`{3,}|~{3,})(?:markdown|md)\s*$/.exec(lines[0]!);
+  if (!outer) return null;
+  const open = [outer[1]!];
+  for (let i = 1; i < lines.length; i++) {
+    const fence = fenceOf(lines[i]!);
+    if (!fence) continue;
+    if (closes(fence, open.at(-1)!)) open.pop();
+    else if (fence.info) open.push(fence.marker);
+    if (open.length === 0) return i === lines.length - 1 ? lines.slice(1, i).join("\n") : null;
+  }
+  return null;
+}
+
+/** Runs of blank lines become one, except inside a fenced block, which is kept as written. */
+function collapseBlankLines(content: string): string {
+  const out: string[] = [];
+  let open: string | null = null;
+  for (const line of content.split("\n")) {
+    const fence = fenceOf(line);
+    if (open === null && line === "" && out.at(-1) === "") continue;
+    out.push(line);
+    if (!fence) continue;
+    if (open === null) open = fence.marker;
+    else if (closes(fence, open)) open = null;
+  }
+  return out.join("\n");
+}
+
 /** Lint raw markdown content → deterministic issue list (pure). */
 export function lintContent(content: string, filePath: string): ContentLintIssue[] {
   const issues: ContentLintIssue[] = [];
@@ -164,7 +217,7 @@ export function lintContent(content: string, filePath: string): ContentLintIssue
   }
 
   // Whole page wrapped in ```markdown fences (LLM artifact).
-  if (/^```(?:markdown|md)\s*\n/m.test(content) && /\n```\s*$/m.test(content)) {
+  if (unwrapPage(stripPreambles(content)) !== null) {
     issues.push({
       file: filePath,
       line: 1,
@@ -280,19 +333,9 @@ export function lintContent(content: string, filePath: string): ContentLintIssue
 
 /** Auto-repair the fixable issues (LLM preambles, code-fence wrap). Pure. */
 export function fixContent(content: string): string {
-  let fixed = content;
-  for (const pattern of LLM_PREAMBLES) {
-    pattern.lastIndex = 0;
-    fixed = fixed.replace(pattern, "");
-  }
-  // Unwrap a whole page the LLM fenced in ```markdown … ``` — but ONLY as a
-  // matched pair. Stripping the trailing ``` unconditionally would corrupt a
-  // page that legitimately ENDS in a real fenced code block.
-  if (/^```(?:markdown|md)\s*\n/.test(fixed) && /\n```\s*$/.test(fixed)) {
-    fixed = fixed.replace(/^```(?:markdown|md)\s*\n/, "");
-    fixed = fixed.replace(/\n```\s*$/, "");
-  }
+  let fixed = stripPreambles(content);
+  // Until nothing wraps it, so a second run changes nothing.
+  for (let inner = unwrapPage(fixed); inner !== null; inner = unwrapPage(fixed)) fixed = inner;
   // Collapse the blank-line craters the removals leave behind.
-  fixed = fixed.replace(/\n{3,}/g, "\n\n");
-  return fixed.trim() + "\n";
+  return collapseBlankLines(fixed).trim() + "\n";
 }

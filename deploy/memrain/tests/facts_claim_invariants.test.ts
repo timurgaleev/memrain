@@ -180,6 +180,13 @@ describe("restating a claim", () => {
     expect(await listFacts(storage, E)).toHaveLength(2);
   });
 
+  it("two writers of one claim at the same moment leave one row", async () => {
+    const both = await Promise.all([1, 2].map(() => addFact(storage, { entity_slug: E, fact: "chairs the board", written_by: "agent" })));
+    expect(both.map((r) => r.inserted).sort()).toEqual([false, true]);
+    expect(both[0]!.id).toBe(both[1]!.id);
+    expect(await listFacts(storage, E)).toHaveLength(1);
+  });
+
   it("does not resurrect a claim the operator forgot", async () => {
     const first = await addFact(storage, { entity_slug: E, fact: "runs the office" });
     await forgetFact(storage, first.id!, { reason: "wrong" });

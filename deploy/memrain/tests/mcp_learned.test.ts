@@ -111,6 +111,21 @@ describe("MCP learned", () => {
     expect(next.map((i) => i.id)).toContain(dan.id);
   });
 
+  it("a conflict with one side already withdrawn is gone, and undoing it never takes the other side too", async () => {
+    const e = storage.engine();
+    const older = Number((await addFact(storage, { entity_slug: "people/bob-example", fact: "Bob-example works at Acme-example", written_by: "facts-extract" })).id);
+    const newer = Number((await addFact(storage, { entity_slug: "people/bob-example", fact: "Bob-example works at Globex-example", written_by: "facts-extract" })).id);
+    await e.query(`INSERT INTO synth_contradictions (pair_key, a_kind, a_ref, a_text, b_kind, b_ref, b_text, prompt_version, model_id, source_id)
+      VALUES ('pk-gone', 'fact', $1, 'works at Acme-example', 'fact', $2, 'works at Globex-example', 'v1', 'm', 'default')`, [String(older), String(newer)]);
+    const list = async () => (await call({ limit: 100, kinds: ["conflict_found"] })).body.items as Array<Record<string, any>>;
+    const item = (await list()).find((i) => i.target.b_ref === String(newer))!;
+    expect(item).toBeDefined();
+    await e.query(`UPDATE entity_facts SET forgotten_at = now() WHERE id = $1`, [older]);
+    expect((await list()).map((i) => i.id)).not.toContain(item.id);
+    expect((await call({ action: "undo", ids: [item.id] })).body.results[0]).toMatchObject({ outcome: "refused", detail: expect.stringContaining("no conflict left") });
+    expect((await e.query<{ live: boolean }>(`SELECT forgotten_at IS NULL AS live FROM entity_facts WHERE id = $1`, [newer])).rows[0]!.live).toBe(true);
+  });
+
   it("lists likely duplicate people created in the window; undo records them as different", async () => {
     await putPage(storage, { slug: "people/eve-example", type: "person", title: "Eve Example", compiled_truth: { email: "eve@example.com" }, markdown_body: "Eve-example.", written_by: "test" });
     await putPage(storage, { slug: "people/eve-example-2", type: "person", title: "Eve Example", compiled_truth: { email: "eve@example.com" }, markdown_body: "Eve.", written_by: "test" });

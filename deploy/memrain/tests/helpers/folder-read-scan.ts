@@ -23,7 +23,7 @@ const CONTENT_TABLES = [
 export const CONTENT_READ = new RegExp(`\\b(?:FROM|JOIN)\\s+(?:${CONTENT_TABLES.join("|")})\\b`, "g");
 
 /** A folder-aware predicate inside the query: a builder call or one of the read-time SQL functions. */
-export const FOLDER_GUARD = /\b(?:andFolder\w*|folder\w*Where|folderClosed\w*|andMemberLineage|andMemberLinkEnds|visibilityClause|eligiblePageSql|eligibleFactSql|lineageClosedPageSlugs|closedPageSlugs|fenceOwnerOnlyHits|takeOwnerFilterSql)\(|\bmemrain_(?:slug|ref|chunk|folder_row|fact_folder|event_folder)_denied\b/;
+export const FOLDER_GUARD = /\b(?:andFolder\w*|folder\w*Where|folderClosed\w*|andMemberLineage|andMemberLinkEnds|visibilityClause|eligiblePageSql|eligibleFactSql|lineageClosedPageSlugs|closedPageSlugs|fenceOwnerOnlyHits|takeOwnerFilterSql|takePageOpenSql)\(|\bmemrain_(?:slug|ref|chunk|folder_row|fact_folder|event_folder)_denied\b/;
 
 function tsFiles(dir: string): string[] {
   return readdirSync(dir).flatMap((name) => {

@@ -15,8 +15,8 @@
 import type { ConnectorResponse } from "../client.ts";
 import { renderContact } from "../render.ts";
 import { syncItemFromPage } from "../sync-item.ts";
-import type { Contact, ConnectorContext } from "../model.ts";
-import type { ItemBudget, PageResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
+import { refScope, type Contact, type ConnectorContext } from "../model.ts";
+import type { ItemBudget, PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
 import type { AdapterContext } from "../providers.ts";
 import { CONTACTS_CONFIRMED, CONTACTS_STREAM } from "../google/contacts.ts";
 import { graphGet, graphLinkPath, preferHeader } from "./graph-client.ts";
@@ -95,7 +95,7 @@ class OutlookContactsAdapter implements SyncAdapter {
   private readonly ctx: ConnectorContext;
 
   constructor(private readonly account: SyncAccount, private readonly now: () => number) {
-    this.ctx = { service: "outlook_contacts", accountLabel: account.accountLabel ?? "" };
+    this.ctx = { service: "outlook_contacts", accountLabel: account.accountLabel ?? "", refScope: refScope(account.config) };
   }
 
   streams(): string[] {
@@ -114,6 +114,25 @@ class OutlookContactsAdapter implements SyncAdapter {
   private firstPath(budget: ItemBudget | undefined): string {
     const top = Math.max(1, Math.min(PAGE_SIZE, budget?.perRun ?? PAGE_SIZE));
     return `/v1.0/me/contacts?$select=${SELECT}&$top=${top}`;
+  }
+
+  private contactItem(raw: Json, c: Contact, externalId: string, nowIso: string): SyncItem {
+    try {
+      return syncItemFromPage(renderContact(this.ctx, { ...c, id: externalId }, nowIso), str(raw.changeKey), { enrich: true });
+    } catch (e) {
+      return { externalId, version: null, failure: { code: "render_failed", message: `the contact could not be rendered (${e instanceof Error ? e.name : "error"})` } };
+    }
+  }
+
+  /** One held contact by its id. */
+  async refetch({ client, externalId }: RefetchContext): Promise<RefetchResult | null> {
+    if (this.streams().length === 0 || !externalId.startsWith(OUTLOOK_CONTACT_PREFIX)) return null;
+    const id = externalId.slice(OUTLOOK_CONTACT_PREFIX.length);
+    const res = await graphGet(client, `/v1.0/me/contacts/${encodeURIComponent(id)}?$select=${SELECT}`, { prefer: preferHeader({ maxPageSize: PAGE_SIZE }), maxBytes: MAX_RESPONSE_BYTES });
+    if (res.class !== "ok") return { kind: "failed", response: res };
+    const contact = isRecord(res.body) ? contactFromGraph(res.body) : null;
+    if (contact === null) return { kind: "failed", response: { ...res, class: "challenge", body: null, error: "unexpected contact response" } };
+    return { kind: "item", item: this.contactItem(res.body as Json, contact, externalId, new Date(this.now()).toISOString()) };
   }
 
   async page({ client, cursor, budget }: Parameters<SyncAdapter["page"]>[0]): Promise<PageResult> {
@@ -144,11 +163,7 @@ class OutlookContactsAdapter implements SyncAdapter {
         continue;
       }
       const externalId = `${OUTLOOK_CONTACT_PREFIX}${c.id}`;
-      try {
-        items.push(syncItemFromPage(renderContact(this.ctx, { ...c, id: externalId }, nowIso), str((raw as Json).changeKey), { enrich: true }));
-      } catch (e) {
-        items.push({ externalId, version: null, failure: { code: "render_failed", message: `the contact could not be rendered (${e instanceof Error ? e.name : "error"})` } });
-      }
+      items.push(this.contactItem(raw as Json, c, externalId, nowIso));
     }
     const nextRaw = res.body["@odata.nextLink"];
     if (nextRaw !== undefined) {

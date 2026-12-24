@@ -10,9 +10,14 @@
  *   history      other loops with the same counterparty and how they ended: the
  *                owner closed one as not needed, reopened one, replied, muted.
  *   person       the counterparty's person or company page, with a few facts.
- *   mention      pages written after the loop's last activity that name the
+ *   mention      what was said after the loop's last activity and names the
  *                counterparty: meetings, transcripts, voice and Telegram notes,
  *                other mail.
+ *
+ * "After" is when a message was sent, a meeting held or a note made, never
+ * when its page was stored: a re-import of last month's thread is not news. Of
+ * a mail thread or chat day only the messages sent since then are shown, and
+ * a connector page that does not say when it happened is left out.
  *
  * At most CONTEXT_MAX_ITEMS items of CONTEXT_ITEM_CHARS each and
  * CONTEXT_MAX_CHARS in all, each led by the slug of the page it came from, so
@@ -39,6 +44,9 @@ import { modelReadablePageSql } from "../model-read-opt-out.ts";
 import { listFacts } from "../facts.ts";
 import { Storage } from "../storage.ts";
 import { notDiaryPageSql } from "./store.ts";
+import { CHAT_HEAD_RE, truthTs } from "./conversations.ts";
+import { mailTurns } from "./mail-attribution.ts";
+import { resolveEffectiveDate } from "../effective-date.ts";
 
 /** Context items one prompt carries at most. */
 export const CONTEXT_MAX_ITEMS = 6;
@@ -146,6 +154,49 @@ export function snippetAround(body: string, terms: readonly string[], max: numbe
   return `${start > 0 ? "…" : ""}${text.slice(start, start + max - 1)}${start + max - 1 < text.length ? "…" : ""}`;
 }
 
+/** When what a page tells happened, as far as its importer says; a page typed or noted here is as old as its creation. */
+const EVENT_AT_SQL = `COALESCE(${truthTs("p", "last_activity_at")}, ${truthTs("p", "voicenotes_event_at")},
+  CASE WHEN p.compiled_truth->>'origin' = 'connector' THEN NULL ELSE p.created_at END)`;
+
+interface MentionRow {
+  slug: string; title: string | null; markdown_body: string; type: string; compiled_truth: Record<string, unknown> | null; signals: unknown; event_at: unknown;
+}
+
+/** The part of a page said after `since` that names one of `needles`, and when; null when there is none. */
+export function saidSince(row: MentionRow, since: string, needles: readonly string[]): { at: string; text: string } | null {
+  const names = (s: string) => needles.some(n => s.toLowerCase().includes(n));
+  const latest = (parts: Array<{ at: string; text: string }>) => {
+    const later = parts.filter(p => p.at > since);
+    return later.length > 0 && (names(row.title ?? "") || later.some(p => names(p.text)))
+      ? { at: later.at(-1)!.at, text: later.map(p => p.text).join("\n") } : null;
+  };
+  const eventAt = toIso(row.event_at);
+  if (eventAt === null || eventAt <= since) return null;
+  if (row.type === "connector-mail") {
+    const turns = mailTurns(row.markdown_body, row.signals);
+    return turns === null ? null : latest(turns.flatMap(t => {
+      const at = toIso(t.at);
+      return at === null ? [] : [{ at, text: `${t.from}${t.header}: ${t.text}` }];
+    }));
+  }
+  if (row.type === "connector-chat") {
+    const day = toIso(row.compiled_truth?.["occurred_at"])?.slice(0, 10);
+    if (day === undefined) return null;
+    const parts: Array<{ at: string; text: string }> = [];
+    for (const line of row.markdown_body.split("\n")) {
+      const stamp = CHAT_HEAD_RE.test(line) ? /^(?:(\d{4}-\d{2}-\d{2}) )?(\d{2}:\d{2}) /.exec(line) : null;
+      // The page tells the minute only: a message in the very minute of the loop's last activity is not later.
+      if (stamp) parts.push({ at: `${stamp[1] ?? day}T${stamp[2]}:00.000Z`, text: line });
+      else if (parts.length > 0) parts.at(-1)!.text += `\n${line}`;
+    }
+    return latest(parts);
+  }
+  // A page that dates itself earlier than it was stored (an imported note) is as old as it says.
+  const declared = row.compiled_truth?.["origin"] === "connector" ? null : resolveEffectiveDate(row.compiled_truth, row.slug);
+  if (declared !== null && declared.slice(0, 10) < eventAt.slice(0, 10)) return declared > since ? { at: declared, text: row.markdown_body } : null;
+  return { at: eventAt, text: row.markdown_body };
+}
+
 /** Plain words for how another loop with the same person ended. */
 function historyLine(r: { loop_type: string; status: string; closed_by: string | null; reply_check_reason: string | null; summary: string; last_activity_at: unknown }): string {
   const what = r.loop_type === "unanswered_inbound" ? "reply owed" : r.loop_type.replace(/_/g, " ");
@@ -153,7 +204,7 @@ function historyLine(r: { loop_type: string; status: string; closed_by: string |
     ? r.reply_check_reason === "reopened by the owner" ? "the owner reopened it: a reply was needed" : "still open"
     : ({
         owner_not_needed: "the owner said no reply was needed",
-        not_reply_needed: "judged not needed, and the owner did not reopen it",
+        not_reply_needed: "a model judged it not needed, not the owner",
         reply: "the owner replied",
         owner: "the owner closed it",
         muted: "the owner muted this sender or thread",
@@ -178,8 +229,8 @@ export async function gatherJudgeContext(engine: Engine, loop: JudgeLoop, reader
     // The owner wrote to this person after the loop's last activity, elsewhere.
     if (loop.counterparty_key) {
       const params: unknown[] = [since, loop.counterparty_key, loop.page_slug, loop.thread_ref ?? ""];
-      const r = await engine.query<{ slug: string; title: string | null; markdown_body: string; at: unknown }>(
-        `SELECT p.slug, p.title, p.markdown_body, t.last_activity_at AS at
+      const r = await engine.query<{ slug: string; title: string | null; markdown_body: string; signals: unknown; at: unknown }>(
+        `SELECT p.slug, p.title, p.markdown_body, t.signals, t.last_activity_at AS at
            FROM loop_threads t JOIN pages p ON p.slug = t.page_slug AND p.source_id = t.source_id AND p.deleted_at IS NULL
           WHERE t.kind IN ('mail', 'chat') AND t.last_activity_at > $1::timestamptz AND t.page_slug <> $3 AND t.thread_ref <> $4
             AND EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(t.signals->'messages') = 'array' THEN t.signals->'messages' ELSE '[]'::jsonb END) AS m(v)
@@ -190,7 +241,10 @@ export async function gatherJudgeContext(engine: Engine, loop: JudgeLoop, reader
         params,
       );
       for (const row of r.rows) {
-        items.push({ kind: "owner_wrote", slug: row.slug, at: toIso(row.at), text: `the owner wrote to them later: ${flat(row.title ?? "")} — ${snippetAround(row.markdown_body, [], CONTEXT_ITEM_CHARS - 80)}` });
+        // The owner's own message to them, not the thread's end: someone else may have written last.
+        const keys = ((row.signals as { messages?: Array<{ toKey?: unknown }> } | null)?.messages ?? []).map(m => m.toKey);
+        const own = mailTurns(row.markdown_body, row.signals)?.filter((t, i) => t.mine && keys[i] === loop.counterparty_key && (toIso(t.at) ?? "") > since).at(-1);
+        items.push({ kind: "owner_wrote", slug: row.slug, at: toIso(own?.at ?? row.at), text: `the owner wrote to them later: ${flat(row.title ?? "")} — ${snippetAround(own?.text || row.markdown_body, [], CONTEXT_ITEM_CHARS - 80)}` });
       }
     }
 
@@ -236,24 +290,30 @@ export async function gatherJudgeContext(engine: Engine, loop: JudgeLoop, reader
       }
     }
 
-    // Pages written since that name the person: meetings, notes, other mail.
+    // What was said since and names the person: meetings, notes, other mail.
     const needles = [terms.email, terms.name].filter(Boolean);
     if (needles.length > 0) {
       const params: unknown[] = [since, loop.page_slug, needles, loop.thread_ref ?? ""];
-      const r = await engine.query<{ slug: string; title: string | null; markdown_body: string; type: string; updated_at: unknown }>(
-        `SELECT p.slug, p.title, p.markdown_body, p.type, p.updated_at FROM pages p
-          WHERE p.deleted_at IS NULL AND p.updated_at > $1::timestamptz AND p.slug <> $2
+      const r = await engine.query<MentionRow>(
+        `SELECT p.slug, p.title, p.markdown_body, p.type, p.compiled_truth, ${EVENT_AT_SQL} AS event_at,
+                (SELECT t.signals FROM loop_threads t WHERE t.source_id = p.source_id AND t.page_slug = p.slug LIMIT 1) AS signals
+           FROM pages p
+          WHERE p.deleted_at IS NULL AND ${EVENT_AT_SQL} > $1::timestamptz AND ${EVENT_AT_SQL} <= now() AND p.slug <> $2
             AND NOT (p.slug LIKE 'people/%' OR p.slug LIKE 'companies/%')
             AND NOT EXISTS (SELECT 1 FROM loop_threads t WHERE t.source_id = p.source_id AND t.page_slug = p.slug AND t.thread_ref = $4)
             AND EXISTS (SELECT 1 FROM unnest($3::text[]) AS n(term)
                          WHERE strpos(lower(COALESCE(p.title, '')), n.term) > 0 OR strpos(lower(p.markdown_body), n.term) > 0)
             ${pageFence(params)}
-          ORDER BY p.updated_at DESC, p.slug
-          LIMIT 8`,
+          ORDER BY ${EVENT_AT_SQL} DESC, p.slug
+          LIMIT 12`,
         params,
       );
-      for (const row of r.rows) {
-        items.push({ kind: "mention", slug: row.slug, at: toIso(row.updated_at), text: `${row.type} ${flat(row.title ?? "")}: ${snippetAround(row.markdown_body, needles, CONTEXT_ITEM_CHARS - 60)}` });
+      const said = r.rows.flatMap(row => {
+        const part = saidSince(row, since, needles);
+        return part === null ? [] : [{ row, part }];
+      }).sort((a, b) => b.part.at.localeCompare(a.part.at));
+      for (const { row, part } of said) {
+        items.push({ kind: "mention", slug: row.slug, at: part.at, text: `${row.type} ${flat(row.title ?? "")}: ${snippetAround(part.text, needles, CONTEXT_ITEM_CHARS - 60)}` });
       }
     }
 

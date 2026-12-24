@@ -174,9 +174,10 @@ trap 'rm -rf "${WORK}"' EXIT
 
 if [ "${TEST_TEMPLATE}" != "0" ]; then
   if command -v sha256sum >/dev/null 2>&1; then hash_cmd=(sha256sum); else hash_cmd=(shasum -a 256); fi
-  # Key on migration names and contents plus the installed PGLite, so a renamed
-  # migration or an engine upgrade builds a fresh template.
-  mig_hash="$( { ls src/core/migrations; cat src/core/migrate.ts src/core/migrations/*; cat node_modules/@electric-sql/pglite/package.json 2>/dev/null; } | "${hash_cmd[@]}" | cut -c1-16)"
+  # Key on everything the template is made of (migration names and contents, the
+  # runner, the builder, the installed PGLite), so a change to any builds a fresh
+  # one. Startup code is not in it: the template holds no rows a start writes.
+  mig_hash="$( { ls src/core/migrations; cat src/core/migrate.ts scripts/build-test-template.ts src/core/migrations/*; cat node_modules/@electric-sql/pglite/package.json 2>/dev/null; } | "${hash_cmd[@]}" | cut -c1-16)"
   template="${TMPDIR:-/tmp}"
   template="${template%/}/memrain-pglite-tpl-${mig_hash}"
   if ! bun scripts/build-test-template.ts "${template}" >/dev/null; then

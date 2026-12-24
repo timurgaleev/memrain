@@ -23,11 +23,11 @@ export const chatApi = {
   thread: async (id: string, signal?: AbortSignal): Promise<ThreadDetail> => parseThread(await call(thread(id), { signal })),
   deleteThread: (id: string) => call(thread(id), { method: "DELETE" }),
   /** Saves an assistant answer as a page through the normal write path. */
-  save: async (messageId: string): Promise<string> => {
+  save: async (messageId: string): Promise<{ slug: string; note: string }> => {
     const body = await call(`/admin/api/chat/messages/${encodeURIComponent(messageId)}/save`, { method: "POST", body: "{}" });
-    const slug = body && typeof body === "object" ? (body as { slug?: unknown }).slug : undefined;
+    const { slug, note } = (body && typeof body === "object" ? body : {}) as { slug?: unknown; note?: unknown };
     if (typeof slug !== "string" || slug === "") throw new Error("The server did not say which page it saved.");
-    return slug;
+    return { slug, note: typeof note === "string" ? note : "" };
   },
   /** The optional answer actions this server has on; anything but a clear yes reads as off. */
   extras: async (signal?: AbortSignal): Promise<AnswerExtras> => {

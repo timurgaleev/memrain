@@ -44,6 +44,27 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(JSON.stringify(result)).not.toContain("Foreign legacy row");
   });
 
+  it("answers a missing page with not_found, also for the unscoped operator and a page purged mid-write", async () => {
+    const event = { slug: "people/nobody-example", occurred_at: "2026-04-05", event: "Lost" };
+    const result = await dispatchTool(db.storage, { name: "add_timeline_event", arguments: event }, {});
+    expect(result.isError).toBe(true);
+    expect(JSON.parse(result.content[0]!.text)).toMatchObject({ error: "not_found", message: "page not found: people/nobody-example" });
+
+    // The page answers the first check and is gone when the row is written.
+    await putPage(db.storage, { slug: "people/purged-example" });
+    const engine = db.storage.engine();
+    const transaction = engine.transaction.bind(engine);
+    engine.transaction = (async (fn: Parameters<typeof transaction>[0]) => {
+      await engine.query(`DELETE FROM pages WHERE slug = 'people/purged-example'`);
+      return transaction(fn);
+    }) as typeof engine.transaction;
+    try {
+      await expect(addTimelineEvent(db.storage, { ...event, slug: "people/purged-example" })).rejects.toMatchObject({ code: "not_found" });
+    } finally {
+      engine.transaction = transaction as typeof engine.transaction;
+    }
+  });
+
   it("withholds diary rows and public bodies in the write echo", async () => {
     const diary = await write({ slug: "life/diary/event-owner", event: "Private diary event" });
     expect(diary.row).toBeNull();

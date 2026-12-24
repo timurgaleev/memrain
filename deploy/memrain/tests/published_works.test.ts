@@ -3,7 +3,7 @@
  * loopback fake (allowed through the guard's test hook only), one `work` page
  * per entry, no model call and no fact extraction, owner edits kept.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -22,6 +22,10 @@ const fixture = (name: string): string => readFileSync(join(import.meta.dir, "fi
 
 let server: ReturnType<typeof Bun.serve>;
 let base: string;
+/** Feeds a test makes up, by path. */
+const served: Record<string, string> = {};
+const rss = (...items: Array<{ id: string; title: string }>) =>
+  `<rss version="2.0"><channel><title>Notes</title>${items.map((i) => `<item><guid>${i.id}</guid><title>${i.title}</title></item>`).join("")}</channel></rss>`;
 let tmp: string;
 let storage: Storage;
 const embedFn = async (t: string) => deterministicEmbed(t);
@@ -32,6 +36,7 @@ beforeAll(() => {
     hostname: "127.0.0.1",
     fetch(req) {
       const name = new URL(req.url).pathname.slice(1);
+      if (served[name] !== undefined) return new Response(served[name], { headers: { "content-type": "application/xml" } });
       if (["rss.xml", "atom.xml", "youtube.xml"].includes(name)) {
         return new Response(fixture(name), { headers: { "content-type": "application/xml" } });
       }
@@ -174,6 +179,68 @@ describe("syncPublishedWorks", () => {
     await putPage(storage, { slug, markdown_body: "My own notes on this talk.", written_by: "owner" });
     expect((await syncPublishedWorks(storage, { feeds, embedFn }))[0]).toMatchObject({ written: 0, kept: 1 });
     expect((await getPage(storage, slug))?.markdown_body).toBe("My own notes on this talk.");
+  });
+
+  // Value: protects=one page per work through a title edit upstream, and the same entry id in another feed staying a
+  // work of its own; fails_when=the title is part of what finds the page, or the lookup ignores the feed.
+  it("keeps a work's page when its title changes upstream", async () => {
+    served["a.xml"] = rss({ id: "n1", title: "First title" });
+    served["b.xml"] = rss({ id: "n1", title: "Another feed's work" });
+    const feeds = [`${base}/a.xml`, `${base}/b.xml`];
+    await syncPublishedWorks(storage, { feeds, embedFn });
+    served["a.xml"] = rss({ id: "n1", title: "Better title" });
+    const [again] = await syncPublishedWorks(storage, { feeds, embedFn });
+    expect(again).toMatchObject({ ok: true, written: 1 });
+    const pages = (await storage.engine().query<{ slug: string; title: string }>(`SELECT slug, title FROM pages WHERE type = 'work' ORDER BY title`)).rows;
+    expect(pages.map((p) => p.title)).toEqual(["Another feed's work", "Better title"]);
+    expect(pages[1]!.slug).toStartWith("works/first-title-");
+  });
+
+  // Value: protects=one page per work when the job and the command read a feed at the same time and its title changed
+  // between their reads; fails_when=finding a work's page and making it are not one step. no_claim=PGLite runs one
+  // transaction at a time, so the wait on the lock itself is Postgres's.
+  it("two runs at once make one page for a work", async () => {
+    served["a.xml"] = rss({ id: "n1", title: "First title" });
+    const engine = storage.engine();
+    const query = engine.query.bind(engine);
+    let looked = 0;
+    let bothLooked!: () => void;
+    const both = new Promise<void>((resolve) => { bothLooked = resolve; });
+    const spy = spyOn(engine, "query").mockImplementation((async (sql: string, params?: unknown[]) => {
+      const r = await query(sql, params);
+      if (!sql.includes("right(slug, 10)")) return r;
+      looked++;
+      if (looked === 1) served["a.xml"] = rss({ id: "n1", title: "Better title" });
+      if (looked === 2) bothLooked();
+      await both;
+      return r;
+    }) as typeof engine.query);
+    const feeds = [`${base}/a.xml`];
+    const first = syncPublishedWorks(storage, { feeds, embedFn });
+    while (looked < 1) await Bun.sleep(5);
+    const [[a], [b]] = await Promise.all([first, syncPublishedWorks(storage, { feeds, embedFn })]);
+    spy.mockRestore();
+    expect([a!.ok, b!.ok]).toEqual([true, true]);
+    const pages = (await query<{ slug: string }>(`SELECT slug FROM pages WHERE type = 'work'`)).rows;
+    expect(pages).toHaveLength(1);
+  });
+
+  // Value: protects=a work that cannot be stored costs only itself and the feed says so; fails_when=the rest of the
+  // feed is dropped with it, or the feed reports success.
+  it("stores the rest of a feed when one work fails, and reports it", async () => {
+    served["a.xml"] = rss({ id: "n1", title: "Works" }, { id: "n2", title: "Breaks" }, { id: "n3", title: "Works too" });
+    const flaky = async (t: string) => {
+      if (t.includes("Breaks")) throw new Error("embedder down");
+      return deterministicEmbed(t);
+    };
+    const engine = storage.engine();
+    const query = engine.query.bind(engine);
+    const spy = spyOn(engine, "query").mockImplementation(((sql: string, params?: unknown[]) =>
+      params?.some((p) => p === "Breaks") ? Promise.reject(new Error("no room")) : query(sql, params)) as typeof engine.query);
+    const [r] = await syncPublishedWorks(storage, { feeds: [`${base}/a.xml`], embedFn: flaky });
+    spy.mockRestore();
+    expect(r).toMatchObject({ ok: false, works: 3, written: 2 });
+    expect(r!.error).toContain("1 of 3 works could not be stored");
   });
 
   it("a feed that resolves to a private address is refused and writes nothing", async () => {

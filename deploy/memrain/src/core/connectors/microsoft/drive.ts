@@ -61,10 +61,10 @@
 import { extname } from "node:path";
 import type { ConnectorClient, ConnectorResponse } from "../client.ts";
 import { driveFileSlug, renderDriveFile } from "../render.ts";
-import { syncItemFromPage } from "../sync-item.ts";
-import { getItem, oversizeSkipMessage, priorSkip, skipStillHolds } from "../sync-store.ts";
-import { shortHash, type ConnectorContext, type DriveFile } from "../model.ts";
-import { settledOn, type ItemBudget, type PageResult, type StreamDiscovery, type SyncAccount, type SyncAdapter, type SyncItem } from "../sync-engine.ts";
+import { refetchOutcome, syncItemFromPage } from "../sync-item.ts";
+import { getItem, oversizeSkipMessage, priorSkip, skipStillHolds, triesSpent } from "../sync-store.ts";
+import { refScope, shortHash, type ConnectorContext, type DriveFile } from "../model.ts";
+import { settledOn, type ItemBudget, type PageResult, type RefetchContext, type RefetchResult, type StreamDiscovery, type SyncAccount, type SyncAdapter, type SyncItem } from "../sync-engine.ts";
 import type { AdapterContext } from "../providers.ts";
 import type { Engine } from "../../engine/interface.ts";
 import { EXTRACT_FORMATS_REVISION, extractLimitsFromEnv, type ExtractFailureCode, type ExtractLimits, withFormatsRevision } from "../../file-extract.ts";
@@ -161,8 +161,8 @@ const READ_EXTENSIONS: ReadonlySet<string> = new Set([
 
 const MEDIA_PREFIXES = ["image/", "video/", "audio/", "font/"];
 
-/** Fixed text per extraction failure: the extractor's own detail can quote the file. */
-const EXTRACT_MESSAGES: Readonly<Record<ExtractFailureCode, string>> = {
+/** Fixed text per extraction failure: the extractor's own detail can quote the file, except `cut_short`'s, which names its caps. */
+const EXTRACT_MESSAGES: Readonly<Record<Exclude<ExtractFailureCode, "cut_short">, string>> = {
   // Marked with the extractor's formats revision, so a skip under an older one is read again (skipStillHolds).
   unsupported: withFormatsRevision("the file is not in a format the extractor reads"),
   oversize: "the file is larger than the extraction cap",
@@ -404,7 +404,8 @@ class Adapter implements SyncAdapter {
     private readonly engine: Engine | null,
   ) {
     const label = account.accountLabel ?? "";
-    this.ctx = { onedrive: { service: "onedrive", accountLabel: label }, sharepoint: { service: "sharepoint", accountLabel: label } };
+    const scope = refScope(account.config);
+    this.ctx = { onedrive: { service: "onedrive", accountLabel: label, refScope: scope }, sharepoint: { service: "sharepoint", accountLabel: label, refScope: scope } };
     this.limits = extractLimitsFromEnv(env);
   }
 
@@ -473,6 +474,20 @@ class Adapter implements SyncAdapter {
       itemPrefix: sharepointItemPrefix(driveId),
       contentPath: (id) => `${GRAPH_ROOT}/drives/${driveId}/items/${encodeURIComponent(id)}/content`,
     };
+  }
+
+  /** One held file by its id; a library no longer listed is not read any more. */
+  async refetch({ client, externalId }: RefetchContext): Promise<RefetchResult | null> {
+    const stream = externalId.startsWith(ONEDRIVE_ITEM_PREFIX) && this.has(ONEDRIVE_SERVICE)
+      ? ONEDRIVE_STREAM
+      : [...this.libraries].find(([, driveId]) => externalId.startsWith(sharepointItemPrefix(driveId)))?.[0];
+    if (stream === undefined) return { kind: "released" };
+    const t = this.target(stream);
+    const id = externalId.slice(t.itemPrefix.length);
+    const res = await client.get(`${t.contentPath(id).replace(/\/content$/, "")}?$select=${ITEM_FIELDS}`);
+    if (res.class !== "ok") return { kind: "failed", response: res };
+    if (!isRecord(res.body) || str(res.body.id) !== id) return { kind: "failed", response: invalid(res, "file") };
+    return refetchOutcome(await this.fileItem(client, t, externalId, id, res.body));
   }
 
   private startPath(t: DriveTarget, budget: ItemBudget | undefined): string {
@@ -621,12 +636,14 @@ class Adapter implements SyncAdapter {
     if (this.engine !== null) {
       const row = await getItem(this.engine, this.account.id, externalId);
       if (row !== null && row.external_version === version && settledOn(row, slug)) return { externalId, version, slug, unchanged: true };
+      // Tried often enough at this version: named without its body, and the engine leaves its hold as it is.
+      if (row !== null && row.external_version === version && triesSpent(row)) return fail(row.held_reason!, "the file could not be read at this version");
     }
     if (Number.isFinite(size) && size > this.limits.maxBytes) return skip("oversize", oversizeSkipMessage(this.limits.maxBytes));
     // Skipped at this very version for a reason that still holds: skipped again, not downloaded again.
     if (this.engine !== null) {
       const prior = await priorSkip(this.engine, this.account.id, externalId, version);
-      if (prior !== null && skipStillHolds(prior, this.limits.maxBytes)) return skip(prior.code, prior.message);
+      if (prior !== null && skipStillHolds(prior, this.limits)) return skip(prior.code, prior.message);
     }
 
     const res = await client.get(t.contentPath(id), { binary: true, maxBytes: this.limits.maxBytes, followDownload: isDownloadHost });
@@ -645,8 +662,12 @@ class Adapter implements SyncAdapter {
 
     const filename = extname(name) === "" ? `${name || "file"}${plan.ext}` : name;
     const text = await fileText(res.body, filename, this.limits);
-    if (!text.ok && PERMANENT_EXTRACT.has(text.code)) return skip(`extract_${text.code}`, EXTRACT_MESSAGES[text.code]);
-    if (!text.ok) return fail(`extract_${text.code}`, EXTRACT_MESSAGES[text.code], extractFailureIsFinal(text.code));
+    if (!text.ok) {
+      const { code } = text;
+      if (code === "cut_short") return skip("extract_cut_short", text.reason);
+      if (PERMANENT_EXTRACT.has(code)) return skip(`extract_${code}`, EXTRACT_MESSAGES[code]);
+      return fail(`extract_${code}`, EXTRACT_MESSAGES[code], extractFailureIsFinal(code));
+    }
     const driveFile: DriveFile = {
       id: externalId,
       name,

@@ -2,7 +2,7 @@ import type { Storage } from "../storage.ts";
 import { normalizeChangeReason, putPage, VersionConflictError, validateSlug } from "../pages.ts";
 import { OperationError } from "../operation-error.ts";
 import { andSourceScope } from "../source-scope.ts";
-import { takePageEligibleSql } from "./takes-owner.ts";
+import { takePageEligibleSql, takePageOpenSql } from "./takes-owner.ts";
 import { fenceTakeKey, storedTakeRowMax } from "./takes-canon.ts";
 import { prepareTakeMutation, takeMutationSummary, type TakePageMutation } from "./takes-write-plan.ts";
 import { validateTakeMutation, assertTakeMutationHolder } from "./takes-write.ts";
@@ -26,7 +26,7 @@ export async function runTakeMutation(storage: Storage, input: RunTakeMutationIn
       andSourceScope("p.source_id", input.writeSource === undefined ? undefined : [input.writeSource], params);
     const { rows } = await storage.engine().query<{ markdown_body: string; source_id: string; version_n: number }>(
       `SELECT p.markdown_body,p.source_id,(SELECT MAX(version_n) FROM page_versions v WHERE v.slug = p.slug) AS version_n
-       FROM pages p WHERE p.slug = $1 AND ${takePageEligibleSql("p", input.excludeDiary)}${scope}`, params);
+       FROM pages p WHERE p.slug = $1 AND ${takePageEligibleSql("p", input.excludeDiary)}${takePageOpenSql("p", input.excludeDiary)}${scope}`, params);
     const current = rows[0];
     if (!current) throw new OperationError("permission_denied", "Take page is outside the permitted scope");
     assertTakeMutationHolder(current.markdown_body, input.mutation, input.actor);

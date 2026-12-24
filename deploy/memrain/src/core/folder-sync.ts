@@ -43,7 +43,7 @@ import { purgeFenceFactsForPage } from "./facts-reconcile.ts";
 import { logIngest } from "./ingest-log.ts";
 import { OperationError } from "./operation-error.ts";
 import { SecretRejectedError } from "./secret-scan.ts";
-import { extractLimitsFromEnv, unsupportedRefusalIsStale } from "./file-extract.ts";
+import { extractLimitsFromEnv, refusalIsStale } from "./file-extract.ts";
 import { acquireWorkerLock, heartbeatWorkerLock, releaseWorkerLock } from "./jobs/worker-lock.ts";
 import {
   extractFailureIsFinal,
@@ -253,7 +253,7 @@ class FolderRun {
     // An image refused as unsupported before OCR was switched on is read again now.
     // Checked once by content (an image may carry any name): a file refused while OCR was on is marked so.
     const imageNowRead = row?.reason_code === "unsupported" && imageOcrEnabled(this.opts.env) && !(row.reason ?? "").includes(OCR_CHECKED);
-    if (sameStat && row.status === "failed" && !row.retryable && !unsupportedRefusalIsStale(row.reason_code, row.reason) && !imageNowRead) {
+    if (sameStat && row.status === "failed" && !row.retryable && !refusalIsStale(row.reason_code, row.reason) && !imageNowRead) {
       this.result.failed_unchanged++;
       return;
     }

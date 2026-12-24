@@ -18,7 +18,8 @@
  *     I wrote in the thread
  *   - CC-only (or Bcc) inbound owes no reply: I must be in To
  *   - their thanks-only message owes no reply and answers nothing
- *   - their answer to my question that asks nothing back owes no reply
+ *   - their answer to my question owes no reply unless it asks something back:
+ *     a question, or a request in plain words ("Attached. Please sign it.")
  *   - my thanks-only reply to their question is not an answer; it neither
  *     closes nor restarts anything ("Will do" is a promise and does count)
  *   - my message without a question mark outside a link is an FYI, not an ask;
@@ -74,12 +75,16 @@ export interface LoopSpec {
   lastActivityAt: string;
   /** When the message (or event) the loop rests on happened. */
   evidenceAt: string;
+  /** A mail promise's sentence, read off the page by the sweep (store.ts); the signals carry no text. */
+  quote?: string;
   dueAt?: string;
 }
 
 export interface ThreadVerdict {
   open: LoopSpec[];
   close: LoopType[];
+  /** Loops nobody waits on the account for: not answered, never owed. */
+  drop?: LoopType[];
 }
 
 export interface CalendarVerdict extends ThreadVerdict {
@@ -141,9 +146,57 @@ const PROMISE_RES = [
   /(?:^|[^\p{L}])(?:пришлю|отправлю|вышлю|перешлю|посмотрю|проверю|уточню|вернусь|отпишусь|напишу|подготовлю|сделаю)(?:$|[^\p{L}])/iu,
 ];
 
+/** A promise that names what will be done, not a bare "will do". */
+export function namesPromisedAct(text: string): boolean {
+  return PROMISE_RES[0]!.test(text) || PROMISE_RES[2]!.test(text);
+}
+
 /** A first-person promise to do something ("I'll send it tomorrow", "Let me check", "Will do"). */
 export function makesPromise(text: string): boolean {
   return PROMISE_RES.some(re => re.test(text));
+}
+
+/** Phrases that only look like a request; cut before the request rules read the text. */
+const POLITE_RES = [
+  /\b(?:please|kindly)\s+(?:also\s+)?(?:find|see|note|accept|excuse|ignore|disregard|be (?:advised|aware)|feel free|do(?:n['’]t| not) hesitate)\b/giu,
+  /\b(?:let (?:me|us) know|contact (?:me|us)|call (?:me|us)|reach out)\s+(?:if|should)\s+(?:you\s+(?:have|need|require|run into)|there|any|something|that|this)[^.!?\n]*/giu,
+  // eslint-disable-next-line regexp/no-super-linear-move -- the rules read at most 500 characters of a sentence
+  /[^.!?\n]*(?<!\p{L})bei\s+(?:\p{L}+\s+)?(?:rück)?fragen(?!\p{L})[^.!?\n]*/giu,
+  /(?<!\p{L})bitte\s+(?:sehr|schön|beachten|entschuldigen|verzeihen|nicht\s+zögern)(?!\p{L})/giu,
+  // eslint-disable-next-line regexp/no-super-linear-move -- the rules read at most 500 characters of a sentence
+  /[^.!?\n]*(?<!\p{L})если(?!\p{L})[^.!?\n]+(?:вопрос|что-то|что-нибудь|понадоб)[^.!?\n]*/giu,
+  /(?<!\p{L})(?:по)?смотрите[^.!?\n]*вложени\p{L}*/giu,
+  /(?<!\p{L})(?:прошу\s+прощения|прошу\s+извинить)(?!\p{L})/giu,
+];
+/** Characters of one sentence the request rules read: they search a sentence from every word, so a page-long one would take minutes. */
+const REQUEST_SENTENCE_CHARS = 500;
+const SENTENCE_START = String.raw`(?:^|[.!?;:\n])[\s\-*•]*(?:(?:and|then|also|so|und|dann)\s+)?`;
+/** Plain-word requests in English, German and Russian: imperatives, "please ...", and indirect asks. */
+const REQUEST_RES = [
+  /\b(?:please|kindly)\s+\p{L}/iu,
+  // eslint-disable-next-line regexp/no-super-linear-move -- the rules read at most 500 characters of a sentence
+  new RegExp(String.raw`${SENTENCE_START}(?:send|resend|sign|return|confirm|review|approve|reply|respond|fill|complete|provide|share|forward|call|check|tell|give|let|update|upload|pay)\s+(?:me|us|it|them|this|that|the|your|over|out|in|back|to|and|receipt)\b`, "iu"),
+  /\b(?:can|could|would) you\b|\b(?:i|we)(?: still| also| just)? need (?:you|your)\b|\b(?:great|grateful|good|nice|helpful|appreciate(?: it)?) if you\b|\b(?:waiting for|look(?:ing)? forward to) your (?:reply|answer|response|feedback|confirmation|decision)\b/iu,
+  /(?<!\p{L})bitte\s+\p{L}/iu,
+  // eslint-disable-next-line regexp/no-super-linear-move -- the rules read at most 500 characters of a sentence
+  new RegExp(String.raw`${SENTENCE_START}(?:(?:schicken|senden|unterschreiben|unterzeichnen|bestätigen|prüfen|geben|teilen|füllen|leiten|rufen|melden)\s+sie|(?:schicke?|sende?|unterschreibe?|bestätige|prüfe?|gib|rufe?|melde)\s+(?:mir|mich|uns|dich|es|das|den|die))(?!\p{L})`, "iu"),
+  /(?<!\p{L})(?:(?:können|könnten|würden)\s+sie|(?:kannst|könntest|würdest)\s+du|(?:brauchen?|benötigen?)\s+(?:noch\s+)?(?:ihre?n?|deine?n?|von\s+(?:ihnen|dir))|freuen?\s+(?:mich|uns)\s+(?:auf|über)\s+(?:ihre|deine))(?!\p{L})/iu,
+  // "пришли", "вышли" and "перешли" are also past tense ("the papers arrived"), so the short form needs its object.
+  /(?<!\p{L})(?:(?:пришли|вышли|перешли)(?:те|\s+(?:мне|нам))|(?:отправь|подпиши|подтверди|проверь|посмотри|сообщи|напиши|ответь|верни|заполни|позвони|перезвони|скинь|согласуй|укажи|передай|оплати|уточни|выбери)(?:те)?|дай(?:те)?\s+знать|прошу|просим|просьба)(?!\p{L})/iu,
+  /(?<!\p{L})(?:(?:не\s+)?могли\s+бы\s+вы|(?:не\s+)?мог(?:ла)?\s+бы\s+ты|нуж(?:ен|на|но|ны)\s+(?:ваш|твой|твоя|от\s+(?:вас|тебя))\p{L}*|жд(?:у|[её]м)\s+(?:от\s+(?:вас|тебя)|ваш|тво)\p{L}*)/iu,
+];
+
+/**
+ * The sender asks for something without a question mark ("Please sign and
+ * return it"), in the sender's own words (above a forward).
+ * shortcut: fixed word lists in three languages; a request in other words after
+ * an answer to my question stays quiet. Extend the lists with a corpus row.
+ */
+export function makesRequest(text: string): boolean {
+  const bounded = textAboveForward(text).replace(URL_RE, "").split(/(?<=[.!?\n])/u)
+    .filter(s => s.trim() !== "").map(s => s.slice(0, REQUEST_SENTENCE_CHARS)).join("\n");
+  const own = POLITE_RES.reduce((t, re) => t.replace(re, " "), bounded);
+  return REQUEST_RES.some(re => re.test(own));
 }
 
 const ms = (iso: string) => Date.parse(iso);
@@ -210,9 +263,17 @@ export function detectThread(thread: ThreadLoopSignals, now: Date, suppress: Loo
   const promiseKept = promiseIdx !== -1 && substantive.slice(promiseIdx + 1).some(m => m.mine);
   if (promiseKept) close.push("commitment_owed_by_me");
 
+  // Their messages since my last one that ask for me: in a group chat the others talk to each other too. Where one
+  // may be to me or not, a loop there is neither opened nor dropped.
+  const theirs = substantive.slice(findLastIndex(substantive, m => m.mine) + 1);
+  const asked = thread.kind === "chat" ? theirs.filter(m => m.toMe) : theirs;
+  const also: Pick<ThreadVerdict, "drop"> = {
+    ...(theirs.length > 0 && asked.length === 0 && !theirs.some(m => m.toUnknown) ? { drop: ["unanswered_inbound"] } : {}),
+  };
+
   const someoneElse = substantive.some(m => !m.mine || (m.toKey !== undefined));
-  if (!someoneElse) return { open: [], close };
-  if (ageHours(last.at, now) > OPEN_WINDOW_DAYS * 24) return { open: [], close };
+  if (!someoneElse) return { open: [], close, ...also };
+  if (ageHours(last.at, now) > OPEN_WINDOW_DAYS * 24) return { open: [], close, ...also };
   const threadMuted = suppress.threads.has(thread.threadRef);
   const muted = (key: string | null) => threadMuted || (key !== null && suppress.senders.has(key));
   const lastOther = [...substantive].reverse().find(m => !m.mine);
@@ -225,18 +286,19 @@ export function detectThread(thread: ThreadLoopSignals, now: Date, suppress: Loo
   const run = substantive.slice(runStart);
   const open: LoopSpec[] = [];
 
-  if (!lastIsMine) {
-    // Their answer to my question, asking nothing back, is the end of the exchange.
+  const latest = asked.at(-1);
+  if (latest !== undefined) {
+    // Their answer to my question, asking nothing back in either form, is the end of the exchange.
     const before = substantive[runStart - 1];
-    const answersMyAsk = before !== undefined && before.question && !run.some(m => m.question);
-    const owes = !answersMyAsk && !last.bulk && last.toMe
-      && !(last.category && !substantive.some(m => m.mine))
-      && !muted(last.fromKey);
-    const since = run.find(m => m.toMe) ?? last;
+    const answersMyAsk = before !== undefined && before.question && !asked.some(m => m.question || m.request);
+    const owes = !answersMyAsk && !latest.bulk && latest.toMe
+      && !(latest.category && !substantive.some(m => m.mine))
+      && !muted(latest.fromKey);
+    const since = asked.find(m => m.toMe) ?? latest;
     if (owes && ageHours(since.at, now) >= INBOUND_GRACE_HOURS) {
-      open.push(spec("unanswered_inbound", { label: last.from, key: last.fromKey }, "Reply owed to", thread.title, since, last));
+      open.push(spec("unanswered_inbound", { label: latest.from, key: latest.fromKey }, "Reply owed to", thread.title, since, latest));
     }
-  } else if (last.question) {
+  } else if (lastIsMine && last.question) {
     const who = counterpartyOfMine(last);
     const since = run.find(m => m.question) ?? last;
     if (who && !muted(who.key) && ageHours(since.at, now) >= OUTBOUND_GRACE_HOURS) {
@@ -248,26 +310,27 @@ export function detectThread(thread: ThreadLoopSignals, now: Date, suppress: Loo
     const promise = substantive[promiseIdx]!;
     const who = counterpartyOfMine(promise);
     if (who && !muted(who.key) && ageHours(promise.at, now) >= PROMISE_GRACE_HOURS) {
-      open.push(spec("commitment_owed_by_me", who, "You promised", thread.title, promise, last));
+      open.push({ ...spec("commitment_owed_by_me", who, "You promised", thread.title, promise, last), evidenceAt: promise.at });
     }
   }
-  return { open, close };
+  return { open, close, ...also };
 }
 
 /**
  * Pure verdict over a calendar event: an invitation I owe an answer to.
  * `changedAt` is when the event last changed in the brain; it stands for the
  * loop's activity, so a loop the owner closed reopens only after the event
- * itself changes again.
+ * itself changes again (a series' rolling list of occurrences is no change:
+ * store.ts recordLoopThread). `tz` is the owner's time zone: a date without a
+ * time is owed until that day ends there.
  */
-export function detectCalendar(event: CalendarLoopSignals, now: Date, suppress: LoopSuppressions, changedAt: string = now.toISOString()): CalendarVerdict {
-  if (event.myResponse === null) return { open: [], close: [] };
-  if (event.status === "cancelled") return { open: [], close: ["rsvp_owed"], closedBy: "cancelled" };
+export function detectCalendar(event: CalendarLoopSignals, now: Date, suppress: LoopSuppressions, changedAt: string = now.toISOString(), tz = "UTC"): CalendarVerdict {
+  // Taken off the list, or the organiser: nobody waits for an answer, and a loop from before that goes.
+  if (event.status === "cancelled" || event.myResponse === null || event.organizerMine) return { open: [], close: ["rsvp_owed"], closedBy: "cancelled" };
   // A series stays owed while any listed occurrence is still ahead.
-  const next = nextCalendarStart(event, now);
+  const next = nextCalendarStart(event, now, tz);
   if (next === null) return { open: [], close: ["rsvp_owed"], closedBy: "expired" };
   if (event.myResponse !== "needsaction") return { open: [], close: ["rsvp_owed"], closedBy: "reply" };
-  if (event.organizerMine) return { open: [], close: [] };
   if (suppress.threads.has(event.threadRef) || (event.organizerKey !== null && suppress.senders.has(event.organizerKey))) {
     return { open: [], close: [] };
   }

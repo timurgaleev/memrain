@@ -198,8 +198,9 @@ describe("buildSnippets", () => {
     const claudeAi = readFileSync(join(DOCS, "CLAUDE_AI.md"), "utf8");
     for (const cb of CLAUDE_AI_CALLBACKS) expect(claudeAi).toContain(cb);
     expect(readFileSync(join(DOCS, "CHATGPT.md"), "utf8")).toContain(CHATGPT_CALLBACK);
-    expect(s.claudeAi.join("\n")).toContain(CLAUDE_AI_CALLBACKS[0]);
-    expect(s.chatgpt.join("\n")).toContain(CHATGPT_CALLBACK);
+    // The form fills them in from the app chosen, so the guide names the choice, not the address.
+    expect(s.claudeAi[0]).toContain("Add an app and choose Claude");
+    expect(s.chatgpt[0]).toContain("Add an app and choose ChatGPT");
   });
 });
 

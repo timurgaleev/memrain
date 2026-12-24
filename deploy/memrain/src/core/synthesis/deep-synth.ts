@@ -28,7 +28,7 @@ import { resolveModel } from "../llm/resolve-model.ts";
 import { BudgetTracker, BudgetExhausted, runAsPath, type BudgetHold } from "../budget.ts";
 import { runThink, type ThinkSynthesis, type ThinkResult } from "./think.ts";
 import { listConcepts } from "./reads.ts";
-import { persistThinkSynthesis, standingSynthesisSlug } from "./think-persist.ts";
+import { keepsStandingPage, persistThinkSynthesis, readsForPageIn, standingSynthesisSlug } from "./think-persist.ts";
 import { ownerStandingQuestions, pinnedStandingSlugs, refuseIfPinned, StandingAnswerPinned } from "./standing-questions.ts";
 
 export const DEEP_SYNTH_PROMPT_VERSION = "v1-sonnet";
@@ -206,6 +206,8 @@ async function deepSynthRun(
     return resp;
   };
 
+  // An answer that is not saved goes to the operator alone.
+  const reads = opts.persistSourceId === undefined ? { fenceOwnerOnly: false } : await readsForPageIn(storage.engine(), opts.persistSourceId);
   const syntheses: DeepSynthItem[] = [];
   const saved: string[] = [];
   let questionsAsked = 0;
@@ -228,6 +230,7 @@ async function deepSynthRun(
         question,
         sonnetFn: recordingSonnet,
         modelId,
+        ...reads,
         // No reader asked these questions: outside text (connector, GitHub,
         // webhook pages) stays out of an unattended paid prompt.
         minTrust: "agent",
@@ -253,10 +256,10 @@ async function deepSynthRun(
           const slug = standingSynthesisSlug(question);
           // Pinned while the question ran: the owner's answer stays. Asked under the pin lock in the save's own
           // transaction, so a pin cannot land between the check and the write.
-          const page = await persistThinkSynthesis(storage, {
+          const page = (await keepsStandingPage(engine, slug, opts.persistSourceId, res)) ? null : await persistThinkSynthesis(storage, {
             question, result: res, sourceId: opts.persistSourceId, slug, withinWrite: (tx) => refuseIfPinned(tx, slug),
           });
-          if (page.slug) saved.push(page.slug);
+          if (page?.slug) saved.push(page.slug);
         } catch (e) {
           // The synthesis is paid for and still returned; a failed save must not end the run.
           if (!(e instanceof StandingAnswerPinned)) console.warn(`[deep-synth] saving "${question}" failed:`, e instanceof Error ? e.message : e);

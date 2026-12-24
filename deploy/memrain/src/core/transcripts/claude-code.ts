@@ -9,7 +9,8 @@
  * the person's decision and becomes a user turn), thinking and images are dropped, as are sub-agent
  * traffic (`isSidechain`), harness notes (`isMeta`), the compaction summary,
  * the context the harness injects into a prompt (`<system-reminder>`
- * blocks, slash-command bookkeeping), and whole user records the harness
+ * blocks, slash-command bookkeeping; what the person typed after the command
+ * stays, as `/command text`), and whole user records the harness
  * delivered rather than the person typed (see {@link HARNESS_ORIGINS}). One reply is often written as several
  * records sharing an API message id; those are joined back into one turn.
  *
@@ -29,8 +30,9 @@ import {
   type TranscriptMessage,
 } from "./types.ts";
 
-const INJECTED_BLOCK_RE =
-  /<(system-reminder|local-command-stdout|local-command-stderr|local-command-caveat|command-name|command-message|command-args)>[\s\S]*?<\/\1>/g;
+const INJECTED_TAGS_RE = /<(system-reminder|local-command-stdout|local-command-stderr|local-command-caveat)>/g;
+const COMMAND_TAGS_RE = /<(command-name|command-message)>/g;
+const COMMAND_ARGS_RE = /<(command-args)>/g;
 /**
  * `origin.kind` of a user record that is not the person: a background task's
  * notification, another agent's message, an automatic continuation. `human`,
@@ -61,18 +63,49 @@ function isUnreadable(content: unknown): boolean {
   return content.some((b) => !KNOWN_BLOCKS.has(asRecord(b)?.["type"]));
 }
 
-export function cleanClaudeCodeText(text: string): string {
-  const t = text.replace(INJECTED_BLOCK_RE, "").trim();
+/**
+ * `text` with every `<tag>…</tag>` block replaced, each up to its first closing
+ * tag; an opening tag that is never closed is text. The closing tag of a kind
+ * is not looked for again once none is ahead, so a prompt full of opening tags
+ * takes time linear to its length.
+ */
+function replaceBlocks(text: string, openTags: RegExp, replace: (tag: string, inner: string) => string): string {
+  const unclosed = new Set<string>();
+  let out = "";
+  let end = 0;
+  for (const m of text.matchAll(openTags)) {
+    const tag = m[1]!;
+    if (m.index < end || unclosed.has(tag)) continue;
+    const from = m.index + m[0].length;
+    const close = text.indexOf(`</${tag}>`, from);
+    if (close === -1) {
+      unclosed.add(tag);
+      continue;
+    }
+    out += text.slice(end, m.index) + replace(tag, text.slice(from, close));
+    end = close + tag.length + 3;
+  }
+  return out + text.slice(end);
+}
+
+/** The text without what the harness put in. `typed` (a user record) keeps what was written after a slash command, behind the command's name. */
+export function cleanClaudeCodeText(text: string, typed = false): string {
+  let name: string | undefined;
+  const said = replaceBlocks(replaceBlocks(text, INJECTED_TAGS_RE, () => ""), COMMAND_TAGS_RE, (tag, inner) => {
+    if (tag === "command-name") name ??= inner.trim();
+    return "";
+  });
+  const t = replaceBlocks(said, COMMAND_ARGS_RE, (_tag, args) => (typed && args.trim() ? `${name ?? ""} ${args.trim()}`.trim() : "")).trim();
   return INTERRUPTED_RE.test(t) ? "" : t;
 }
 
-function contentText(content: unknown): string {
-  if (typeof content === "string") return cleanClaudeCodeText(content);
+function contentText(content: unknown, typed: boolean): string {
+  if (typeof content === "string") return cleanClaudeCodeText(content, typed);
   if (!Array.isArray(content)) return "";
   return content
     .map(asRecord)
     .filter((b): b is Record<string, unknown> => b !== null && b["type"] === "text" && typeof b["text"] === "string")
-    .map((b) => cleanClaudeCodeText(b["text"] as string))
+    .map((b) => cleanClaudeCodeText(b["text"] as string, typed))
     .filter((t) => t.length > 0)
     .join("\n\n");
 }
@@ -139,7 +172,7 @@ export function parseClaudeCodeSession(records: readonly unknown[]): AdapterResu
     if (type !== "user" && type !== "assistant") continue;
     const message = asRecord(rec["message"]);
     const text =
-      (message ? contentText(message["content"]) : "") ||
+      (message ? contentText(message["content"], type === "user") : "") ||
       (type === "user" ? answersText(asRecord(rec["toolUseResult"])) : "");
     if (
       rec["isSidechain"] === true ||

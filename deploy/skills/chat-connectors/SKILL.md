@@ -112,7 +112,7 @@ unless the user asked for it.
 ### Slack and Teams
 
 These are connectors, not transcript lanes: the brain's operator sets them up
-on the admin Connections page, never through this skill, and they stay off
+on the admin Sources page, never through this skill, and they stay off
 until configured. Point the user to `docs/connectors/SLACK.md` (a Slack app of
 their own, channels the bot was invited to, direct messages never read) or
 `docs/connectors/MICROSOFT.md` Part 4 (Teams chats and meeting transcripts,

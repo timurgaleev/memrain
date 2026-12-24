@@ -210,21 +210,21 @@ describe("read-surface scoping (BATCH 3)", () => {
   it("hydrateByIds (cache arm): a stale cross-source cache row is re-filtered on hydrate", async () => {
     const engine = storage.engine();
     // Grab B's mirrored chunk (source 'b').
-    const bChunk = await engine.query<{ id: string; document_id: string }>(
-      `SELECT c.id, c.document_id FROM chunks c
+    const bChunk = await engine.query<{ id: string }>(
+      `SELECT c.id FROM chunks c
          JOIN documents d ON d.id = c.document_id
         WHERE d.source_id = 'b' AND c.content LIKE '%' || $1 || '%' LIMIT 1`,
       [QB_TOKEN],
     );
     expect(bChunk.rows.length).toBe(1);
-    const { id: bChunkId, document_id: bDocId } = bChunk.rows[0]!;
+    const { id: bChunkId } = bChunk.rows[0]!;
 
     // Poison the 'a'-scoped cache key with B's chunk id, as a re-scope could
     // strand. A scoped hydrate must still filter it out (leak-lock).
     const qLeak = "cacheprobe leak phrase alpha";
     const clockA = await currentDocumentClock(engine);
     const keyA = queryCacheKey(qLeak, 10, ["a"], false);
-    await putCachedQuery(engine, keyA, qLeak, 10, "topic", [bChunkId], clockA, [bDocId]);
+    await putCachedQuery(engine, keyA, qLeak, 10, "topic", [bChunkId], clockA);
     const leaked = JSON.stringify(
       await hybridSearch(storage, qLeak, { k: 10, sourceIds: ["a"], rerank: false, embedQuery: embedFn }),
     );
@@ -235,7 +235,7 @@ describe("read-surface scoping (BATCH 3)", () => {
     const qNeutral = "cacheprobe neutral phrase beta";
     const clockU = await currentDocumentClock(engine);
     const keyU = queryCacheKey(qNeutral, 10, undefined, false);
-    await putCachedQuery(engine, keyU, qNeutral, 10, "topic", [bChunkId], clockU, [bDocId]);
+    await putCachedQuery(engine, keyU, qNeutral, 10, "topic", [bChunkId], clockU);
     const served = JSON.stringify(
       await hybridSearch(storage, qNeutral, { k: 10, rerank: false, embedQuery: embedFn }),
     );

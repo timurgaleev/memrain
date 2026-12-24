@@ -45,7 +45,7 @@ page per recording:
 ### 1. Generate the URL in Memrain
 
 1. Open the admin console (`https://<your host>/admin/`) and sign in.
-2. On the **Connections** page, under **Webhooks → VoiceNotes**, pick the
+2. On the **Sources** page, under **Channels → VoiceNotes**, pick the
    source the notes are written into and select **Generate URL**. Confirm
    with your passkey when asked. Only your own sources (kind `vault`, `memory`
    or `other`) are offered; the one with your notes is preselected. A
@@ -102,7 +102,7 @@ to where you can act on it:
 
 ## Rotate or revoke
 
-- **Rotate** (Connections → Webhooks → VoiceNotes) makes a new URL. The old one
+- **Rotate** (Sources → Channels → VoiceNotes) makes a new URL. The old one
   keeps working for an hour, long enough to paste the new one into VoiceNotes.
 - **Revoke** ends the URL, and an old one still in its hour, at once. A revoked
   or unknown URL answers `404`, the same answer as one that never existed. Use

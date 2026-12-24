@@ -9,6 +9,7 @@ Already on 0.1 or later? Skip to the section for your release, from
 [0.1.x to 0.2](#from-01x-to-02) through [0.21 to 0.22](#from-021-to-022). Moving a
 pre-Lite brain to Memrain Lite 0.26.0? Read [0.26.0](#0260). Moving a 0.26.x
 brain to 0.27.0? Read [0.26.x → 0.27.0](#026x--0270).
+Moving from 0.44.x to 0.45.0? Read [0.44.x → 0.45.0](#044x--0450).
 
 Memrain was called memex before 0.1.0. This guide takes an install of a
 pre-rename release (tags `memex-v1.x`) to Memrain 0.1.x without losing data.
@@ -868,3 +869,22 @@ Restore the backup from step 1 and deploy `v0.26.2`. Down files exist for
 migrations 197 to 223, but they do not bring back the credentials the switch
 revoked.
 
+
+## 0.44.x → 0.45.0
+
+Most installs only deploy the new release: `git pull --ff-only`, then
+`bash deploy/deploy.sh`. The first start applies migration 253 and marks, once,
+older pages that were built from what only you may read. If you start in
+maintenance mode and such a page is still unmarked, the server answers only
+`/health` until a normal start.
+
+If you use the half-price batch lane (`bedrock_batch_enabled = true`), the
+server needs one more permission. It looks up a batch job whose answer was lost
+instead of paying for it twice. Without the permission, that job stays
+unresolved and its requests wait.
+
+- With the Terraform in this repository: run `make plan` and `make apply` once.
+  Expect an in-place update of the instance role's batch policy, and nothing
+  destroyed or replaced.
+- With your own policy for the role: allow `bedrock:ListModelInvocationJobs` on
+  `*`. The action takes no narrower resource.

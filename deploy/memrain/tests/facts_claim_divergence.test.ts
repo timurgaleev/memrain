@@ -13,6 +13,7 @@ for (const [old, next] of [
   ["Alice startet im Januar", "Alice startet im Februar"],
   ["Alice starts in June", "Alice starts in July"],
   ["Launch on 2026-01-01", "Launch on 2026-02-01"],
+  ["Reports to Ana Lee since the reorg", "Reports to Bob Ray since the reorg"],
 ] as const) describe(`claim divergence: ${old}`, () => {
   for (const mode of ["fast", "fallback", "classifier"] as const) it(`preserves disagreement through ${mode}`, async () => {
     const result = await classifyFact({ fact: next, kind: "fact" }, [{ id: 1, fact: old, kind: "fact", cos: mode === "fast" ? 0.99 : 0.94 }], {

@@ -247,8 +247,9 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(calls).toEqual([]);
       expect(await recordEmailOutcome(e, 9, refused)).toEqual({ paused: true });
       expect(calls).toEqual([{ id: 9, reason: "bouncing" }]);
-      // A fourth refusal does not pause again.
+      // A fourth refusal is not a new pause, but it asks the store again: the first request may have failed.
       expect(await recordEmailOutcome(e, 9, refused)).toEqual({ paused: false });
+      expect(calls).toHaveLength(2);
       // Nor when it lands in the same millisecond as the third.
       await clearEmailBounces(e, 9);
       const at = new Date("2026-12-21T06:00:00.000Z");

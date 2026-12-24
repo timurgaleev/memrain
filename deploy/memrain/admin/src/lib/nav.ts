@@ -2,7 +2,7 @@
 // item with more than one page shows them as tabs; its link opens the first.
 // Every page keeps its own hash route, so old links and bookmarks (#jobs,
 // #log, #notifications/<id>, #connections/hooks) land on the right tab
-// unchanged. Kept free of DOM and React so the root test runner can load it.
+// unchanged; pages for developers wait behind More. Kept free of DOM and React so the root test runner can load it.
 
 import type { RouteName } from "./route.ts";
 
@@ -11,6 +11,8 @@ export interface NavTab {
   label: string;
   /** Routes that open under this tab too: a single page under Pages. */
   also?: readonly RouteName[];
+  /** A page few people open: it waits behind More, so the tab row stays short. */
+  more?: true;
 }
 
 export interface NavItem {
@@ -43,11 +45,11 @@ export const NAV: readonly NavItem[] = [
       { name: "notifications", label: "Notifications", also: ["digest"] },
       { name: "approvals", label: "Approvals" },
       { name: "autonomy", label: "Background tasks" },
-      { name: "jobs", label: "Jobs" },
-      { name: "log", label: "Request log" },
-      { name: "calibration", label: "Calibration" },
-      { name: "labelling", label: "Labelling" },
-      { name: "office", label: "Office" },
+      { name: "jobs", label: "Jobs", more: true },
+      { name: "log", label: "Request log", more: true },
+      { name: "calibration", label: "Calibration", more: true },
+      { name: "labelling", label: "Labelling", more: true },
+      { name: "office", label: "Office", more: true },
     ],
   },
   {

@@ -22,8 +22,9 @@
  * outside text reaches it only inside think's external frame, and the trace
  * carries counts and the refs of gathered evidence, never page text.
  */
-import { answerReadable, chatOwnerAccess, recordAnswerEvidence, type AnswerEvidence } from "./chat-access.ts";
+import { answerReadable, answersRepeatedIn, chatOwnerAccess, recordAnswerEvidence, storedEvidence, type AnswerEvidence } from "./chat-access.ts";
 import { takeOwnerFilterSql } from "../synthesis/takes-owner.ts";
+import type { Engine } from "../engine/interface.ts";
 import type { Storage } from "../storage.ts";
 import type { SearchHit, SearchOptions } from "../search/hybrid.ts";
 import { callSonnet, type SonnetFn } from "../llm/sonnet.ts";
@@ -154,6 +155,22 @@ function untilAborted<T>(p: Promise<T>, signal: AbortSignal): Promise<T> {
       (e: unknown) => { signal.removeEventListener("abort", onAbort); reject(e); },
     );
   });
+}
+
+/** What a turn read, with what the answers its question was condensed from had read; undefined when one of them has no record. */
+async function withEvidenceOf(engine: Engine, read: AnswerEvidence, answers: readonly number[]): Promise<AnswerEvidence | undefined> {
+  const all = [read];
+  for (const id of answers) {
+    const ev = await storedEvidence(engine, id);
+    if (ev === null) return undefined;
+    all.push(ev);
+  }
+  return {
+    pages: [...new Set(all.flatMap((e) => e.pages))],
+    takes: [...new Set(all.flatMap((e) => e.takes))],
+    facts: [...new Set(all.flatMap((e) => e.facts))],
+    events: [...new Set(all.flatMap((e) => e.events))],
+  };
 }
 
 /** The slug a cited page ref names, and whether it is a page at all. */
@@ -314,17 +331,20 @@ async function turn(
     }
   };
 
+  const access = await db(() => chatOwnerAccess(engine, owner.key));
   let threadId = input.threadId;
   const history: Array<{ role: "user" | "assistant"; content: string }> = [];
+  // The answers in it: what they drew on, a question condensed from them draws on too.
+  const answers: number[] = [];
   if (threadId !== undefined) {
     const existing = await db(() => getChatThread(engine, owner, threadId!));
     if (!existing) throw new ChatError("invalid_params", "That conversation does not exist.");
     const turns = await db(() => recentTurns(engine, threadId!, CONDENSE_TURNS));
     // An earlier answer reaches the model again only while its owner may still read
     // everything it drew on, as when the thread is shown (core/chat/chat-access.ts).
-    const access = await db(() => chatOwnerAccess(engine, owner.key));
     for (const turn of turns) {
       if (turn.role === "assistant" && !(await db(() => answerReadable(engine, owner.key, turn.id, turn.citations, access)))) continue;
+      if (turn.role === "assistant") answers.push(turn.id);
       history.push({ role: turn.role, content: turn.content });
     }
   } else {
@@ -332,7 +352,16 @@ async function turn(
   }
   await db(() => appendChatMessage(engine, threadId!, { role: "user", content: input.message }));
   // The message replied to is the turn right before the question, for condensing only.
-  if (input.context !== undefined && input.context.trim() !== "") history.push({ role: "assistant", content: input.context.trim().slice(0, CHAT_CONTEXT_MAX_CHARS) });
+  if (input.context !== undefined && input.context.trim() !== "") {
+    const context = input.context.trim().slice(0, CHAT_CONTEXT_MAX_CHARS);
+    const repeated = await db(() => answersRepeatedIn(engine, owner.key, context));
+    let open = true;
+    for (const a of repeated) open &&= await db(() => answerReadable(engine, owner.key, a.id, a.citations, access));
+    if (open) {
+      answers.push(...repeated.map((a) => a.id));
+      history.push({ role: "assistant", content: context });
+    }
+  }
 
   const trace: ChatTraceEvent[] = [];
   const emitTrace = (e: ChatTraceEvent): void => {
@@ -415,6 +444,7 @@ async function turn(
 
   let spentUsd = 0;
   let settled = false;
+  let condensed = false;
   try {
     const run = async (): Promise<ThinkResult | null> => {
       let question = input.message;
@@ -425,6 +455,7 @@ async function turn(
           const usd = priceFor(c.modelId) ? costUsd(c.modelId, c.usage) : 0;
           spentUsd += usd;
           question = c.question;
+          condensed = c.rewritten;
           emitTrace({ step: "condense", ms: Date.now() - t0, usd, note: c.rewritten ? "rewritten" : "unchanged" });
         } catch {
           emitTrace({ step: "condense", ms: Date.now() - t0, note: "failed" });
@@ -444,6 +475,8 @@ async function turn(
         maxBudgetUsd: left,
         ...(owner.readSources !== undefined ? { sourceIds: owner.readSources } : {}),
         ...(owner.fenceDiary ? { fenceDiary: true } : {}),
+        fenceOwnerOnly: access.remote,
+        ...(access.remote ? { takesHolders: ["world"] } : {}),
         embedFn: ctx.embedFn !== undefined ? ctx.embedFn : ctx.sonnetFn ? null : (s: string) => embedText(s),
         ...(ctx.embedQuery ? { embedQuery: ctx.embedQuery } : {}),
         ...(ctx.pagesFn ? { pagesFn: ctx.pagesFn } : {}),
@@ -500,7 +533,9 @@ async function turn(
     }
     const citations = await db(() => numberCitations(ctx.storage, owner, result));
     // The model read every gathered page and take, cited or not; a saved answer keeps their least trusted tier.
-    const evidence = result.evidence ? await db(() => evidenceTier(engine, result.evidence!)) : undefined;
+    const read: AnswerEvidence | undefined = result.evidence && condensed
+      ? await db(() => withEvidenceOf(engine, result.evidence!, answers)) : result.evidence;
+    const evidence = read ? await db(() => evidenceTier(engine, read)) : undefined;
     return await finish({
       status: citations.length > 0 ? "ok" : "refused",
       // Text no citation backs is not shown, stored or fed to the next turn.
@@ -509,7 +544,7 @@ async function turn(
       gaps: result.synthesis.gaps,
       model: result.modelId ?? model,
       cost_usd: spentUsd,
-    }, tokens, evidence, result.evidence);
+    }, tokens, evidence, read);
   } finally {
     clearTimeout(timer);
     ctx.signal?.removeEventListener("abort", onClientAbort);

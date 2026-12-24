@@ -7,7 +7,7 @@ import { Markdown } from "../components/Markdown.tsx";
 import { RadialGraph } from "../components/RadialGraph.tsx";
 import { Toast } from "../components/Toast.tsx";
 import type { ToastSpec } from "../components/Toast.tsx";
-import { fmtAgo } from "../lib/format.ts";
+import { fmtAgo, kindOfLink } from "../lib/format.ts";
 import {
   parseGetLinks, parseGetTags, parseGraphNeighbors, parsePageGet, parsePageVersions, parseTagWrite,
 } from "../lib/tool-result.ts";
@@ -31,7 +31,7 @@ export function PageViewPage({ slug, quote = null }: { slug: string | null; quot
 
 const QUOTE_HIGHLIGHT = "cite-quote";
 /** The rendered elements a markdown line break separates. */
-const QUOTE_BLOCKS = "p, li, h1, h2, h3, h4, h5, h6, pre, blockquote";
+const QUOTE_BLOCKS = "p, li, td, th, h1, h2, h3, h4, h5, h6, pre, blockquote";
 
 /**
  * Marks `quote` in the rendered body with the CSS Custom Highlight API, which
@@ -84,7 +84,7 @@ function PageView({ slug, quote }: { slug: string; quote: string | null }) {
       <div className="page-head">
         <h1 className="page-title">{title}</h1>
         <div className="page-actions">
-          <a className="btn btn-secondary btn-sm" href={buildHash({ name: "entity", param: slug })}>Entity</a>
+          <a className="btn btn-secondary btn-sm" href={buildHash({ name: "entity", param: slug })}>Facts</a>
           <a className="btn btn-secondary btn-sm" href={buildHash({ name: "graph", param: slug })}>Graph</a>
         </div>
       </div>
@@ -105,22 +105,22 @@ function PageView({ slug, quote }: { slug: string; quote: string | null }) {
               <article className="panel">
                 <div className="meta-row">
                   {d.page.type && <span className="badge badge-read">{d.page.type}</span>}
-                  {d.quarantined && <span className="badge badge-admin" title="This page is quarantined">quarantined</span>}
-                  <span className="muted">v{d.version}</span>
+                  {d.quarantined && <span className="badge badge-admin" title="Set aside: search and answers leave this page out">set aside</span>}
+                  <span className="muted">version {d.version}</span>
                   {d.page.updated_at && <span className="muted" title={d.page.updated_at}>updated {fmtAgo(d.page.updated_at, now)}</span>}
-                  {d.page.source_id && <span className="muted mono">source {d.page.source_id}</span>}
+                  {d.page.source_id && <span className="muted">in <span className="mono">{d.page.source_id}</span></span>}
                   <span className="spacer" />
-                  <div className="segmented segmented-sm" role="group" aria-label="Body view">
-                    <button className={!raw ? "active" : ""} aria-pressed={!raw} onClick={() => setRaw(false)}>Rendered</button>
-                    <button className={raw ? "active" : ""} aria-pressed={raw} onClick={() => setRaw(true)}>Raw</button>
+                  <div className="segmented segmented-sm" role="group" aria-label="How to show the text">
+                    <button className={!raw ? "active" : ""} aria-pressed={!raw} onClick={() => setRaw(false)}>Formatted</button>
+                    <button className={raw ? "active" : ""} aria-pressed={raw} onClick={() => setRaw(true)}>As written</button>
                   </div>
                 </div>
-                {raw ? <pre className="raw">{d.page.markdown_body}</pre> : <div ref={body}><Markdown source={d.page.markdown_body} /></div>}
+                {raw ? <pre className="raw">{d.page.markdown_body}</pre> : <div ref={body}><Markdown source={d.page.markdown_body} title={title} /></div>}
               </article>
             )}
           </Section>
 
-          <h2 className="section-title">Versions</h2>
+          <h2 className="section-title">Earlier versions</h2>
           <section className="panel">
             <Section state={versions} isEmpty={(d) => d.length === 0} emptyText="No earlier versions recorded.">
               {(rows) => (
@@ -128,8 +128,8 @@ function PageView({ slug, quote }: { slug: string; quote: string | null }) {
                   {rows.map((v, i) => (
                     <li key={`${v.version_n ?? "x"}:${i}`}>
                       <div className="version-row">
-                        <span className="mono">v{v.version_n ?? "?"}</span>
-                        <span className="mono muted">{v.written_by ?? "unknown"}</span>
+                        <span>Version {v.version_n ?? "?"}</span>
+                        <span className="muted">{v.written_by ? `by ${v.written_by}` : "writer not recorded"}</span>
                         <span className="muted" title={v.written_at ?? undefined}>{fmtAgo(v.written_at, now)}</span>
                         <span className="spacer" />
                         <button className="btn-link" disabled={v.version_n === null} aria-expanded={openVersion === i} onClick={() => setOpenVersion(openVersion === i ? null : i)}>
@@ -146,7 +146,6 @@ function PageView({ slug, quote }: { slug: string; quote: string | null }) {
                 </ul>
               )}
             </Section>
-            <p className="hint">History is read-only here.</p>
           </section>
         </div>
 
@@ -157,7 +156,7 @@ function PageView({ slug, quote }: { slug: string; quote: string | null }) {
           </section>
 
           <section className="panel">
-            <h2 className="panel-title">Neighbors</h2>
+            <h2 className="panel-title">Linked pages</h2>
             <Section state={neighbors} isEmpty={(d) => d.length === 0} emptyText="No links to or from this page.">
               {(edges) => <RadialGraph center={slug} edges={edges} mini />}
             </Section>
@@ -181,7 +180,7 @@ function VersionBody({ slug, version }: { slug: string; version: number }) {
     if (result.kind !== "page") throw new Error("The requested version could not be loaded.");
     return result;
   }, [slug, version]);
-  return <Section state={state}>{(result) => <Markdown source={result.page.markdown_body} />}</Section>;
+  return <Section state={state}>{(result) => <Markdown source={result.page.markdown_body} title="" />}</Section>;
 }
 
 function LinkGroups({ slug, groups }: { slug: string; groups: LinkGroup[] }) {
@@ -192,8 +191,8 @@ function LinkGroups({ slug, groups }: { slug: string; groups: LinkGroup[] }) {
       {sorted.map((g) => (
         <div key={`${g.direction}:${g.type}`} className="link-group">
           <div className="link-group-head">
-            <span className="mono">{g.type}</span>
-            <span className="muted">{g.direction === "outbound" ? "→ out" : "← in"} · {g.links.length}</span>
+            <span>{kindOfLink(g.type)}</span>
+            <span className="muted">{g.direction === "outbound" ? "from this page" : "to this page"} · {g.links.length}</span>
           </div>
           <ul className="link-list compact">
             {g.links.map((l) => {

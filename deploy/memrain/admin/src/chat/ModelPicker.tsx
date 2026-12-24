@@ -1,4 +1,5 @@
 import { useId } from "react";
+import { InfoTip } from "../components/InfoTip.tsx";
 import { fmtCost, overCap } from "./copy.ts";
 import type { ModelsReport } from "./events.ts";
 
@@ -23,16 +24,20 @@ export function ModelPicker({ report, value, onChange, disabled }: {
       <select id={id} value={value ?? ""} onChange={(e) => onChange(e.target.value)} disabled={disabled} aria-describedby={noteId}>
         {report.models.map((m) => (
           <option key={m.id} value={m.id}>
-            {m.label} · {perMillion(m.input_usd_per_m)} in / {perMillion(m.output_usd_per_m)} out per 1M tokens
+            {m.label}{m.estimate_usd == null ? "" : ` · about ${fmtCost(m.estimate_usd)} per answer`}
           </option>
         ))}
       </select>
+      <InfoTip label="the price of an answer">
+        A model charges for the text it reads and the text it writes.
+        {chosen && <> {chosen.label}: {perMillion(chosen.input_usd_per_m)} per million tokens read, {perMillion(chosen.output_usd_per_m)} per million written. A token is about four letters.</>}
+      </InfoTip>
       <span id={noteId} className={warn ? "chat-estimate chat-estimate-warn" : "chat-estimate"}>
         {chosen?.estimate_usd == null
           ? cap !== null ? `Up to ${fmtCost(cap)} per answer` : ""
           : warn
-            ? `This model's estimate, ${fmtCost(chosen.estimate_usd)}, is above the ${fmtCost(cap)} cap per answer.`
-            : `About ${fmtCost(chosen.estimate_usd)} per answer${cap !== null ? `, capped at ${fmtCost(cap)}` : ""}`}
+            ? `This model's estimate, ${fmtCost(chosen.estimate_usd)}, is above your limit of ${fmtCost(cap)} per answer.`
+            : cap !== null ? `Never more than ${fmtCost(cap)} per answer` : ""}
       </span>
     </div>
   );

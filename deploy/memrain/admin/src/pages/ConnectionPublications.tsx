@@ -7,6 +7,7 @@ import { SettingSource } from "../components/SettingSource.tsx";
 import { ApiError } from "../lib/passkey-fetch.ts";
 import { CeremonyError, failureCode, withReauth } from "../lib/passkey-ceremony.ts";
 import { passkeyErrorCopy } from "../lib/passkey.ts";
+import { fmtTime } from "../lib/format.ts";
 
 const KIND: Record<string, string> = { youtube: "YouTube channel", feed: "Feed", invalid: "Not a feed" };
 
@@ -15,7 +16,7 @@ function failureText(e: unknown): string {
   return "That did not work. Try again in a moment.";
 }
 
-const when = (iso: string) => new Date(iso).toLocaleString();
+const when = (iso: string) => fmtTime(iso);
 
 // Your publications (Sources): the owner's own feeds, each a page per post or
 // video in the catalog. A feed's full address never comes back from the
@@ -105,7 +106,7 @@ export function PublicationsCard() {
                 <>
                   {" "}
                   <InfoTip label="Automatic reads">
-                    Background tasks are off on this server (MEMRAIN_DAEMONS), so feeds are read only when you press Read now.
+                    Background work is turned off on this server, so feeds are read only when you press Read now.
                   </InfoTip>
                 </>
               )}

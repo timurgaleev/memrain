@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { tool } from "../api.ts";
-import { useAsync, useDebounced, useNow } from "../hooks.ts";
+import { useDebounced, useNow, usePagedList } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
 import { fmtAgo } from "../lib/format.ts";
 import { parsePageList } from "../lib/tool-result.ts";
@@ -11,7 +11,7 @@ const SORTS = [
   { v: "updated_desc", label: "Recently updated" },
   { v: "updated_asc", label: "Least recently updated" },
   { v: "created_desc", label: "Recently created" },
-  { v: "slug", label: "Slug A–Z" },
+  { v: "slug", label: "Address A–Z" },
 ] as const;
 
 const SINCE = [
@@ -30,20 +30,23 @@ export function PagesPage() {
   const dType = useDebounced(type.trim(), 300);
   const dTag = useDebounced(tag.trim(), 300);
 
-  const list = useAsync(async (signal) => {
-    const args: Record<string, unknown> = { sort, limit: 50 };
+  const list = usePagedList(async (cursor, limit, signal) => {
+    const args: Record<string, unknown> = { sort, limit };
+    if (cursor) args.cursor = cursor;
     if (dType) args.type = dType;
     if (dTag) args.tag = dTag;
     if (since) args.since = new Date(Date.now() - Number(since) * 86_400_000).toISOString();
-    return parsePageList(await tool("page_list", args, signal));
+    const d = await tool("page_list", args, signal ?? undefined);
+    const next = (d as { next_cursor?: unknown } | null)?.next_cursor;
+    return { items: parsePageList(d), next: typeof next === "string" ? next : null };
   }, [dType, dTag, sort, since]);
 
   return (
     <>
       <h1 className="page-title">Pages</h1>
       <PageIntro>
-        Every page in the brain. A page is one note or document that an agent or an import wrote. Filter by type, tag or
-        date, or press <kbd>⌘K</kbd> / <kbd>Ctrl+K</kbd> to jump to a page by name.
+        Everything Memrain has written down, one note or document per page. To open a page by its name,
+        press <kbd>⌘K</kbd> or <kbd>Ctrl+K</kbd>.
       </PageIntro>
       <div className="filter-bar filter-wrap">
         <label className="field">
@@ -67,31 +70,34 @@ export function PagesPage() {
           </select>
         </label>
       </div>
-      <p className="hint">Looking for one slug? Press <kbd>⌘K</kbd>.</p>
 
-      <Section state={list} isEmpty={(d) => d.length === 0} emptyText="No pages match these filters.">
-        {(rows) => (
+      <Section state={list} isEmpty={(d) => d.items.length === 0} emptyText="No pages match these filters.">
+        {({ items: rows }) => (
           <>
             <div className="table-wrap">
-              <table>
+              <table className="stack-table">
                 <thead><tr><th>Page</th><th>Type</th><th>Updated</th></tr></thead>
                 <tbody>
                   {rows.map((r) => (
                     <tr key={r.slug}>
-                      <td>
+                      <th scope="row">
                         <a href={buildHash({ name: "page", param: r.slug })} className="cell-link">
                           <span>{r.title || r.slug}</span>
                           {r.title && <span className="mono muted cell-sub">{r.slug}</span>}
                         </a>
-                      </td>
-                      <td className="mono">{r.type ?? "—"}</td>
-                      <td className="muted" title={r.updated_at ?? undefined}>{fmtAgo(r.updated_at, now)}</td>
+                      </th>
+                      <td data-label="Type">{r.type ?? "—"}</td>
+                      <td data-label="Updated" className="muted" title={r.updated_at ?? undefined}>{fmtAgo(r.updated_at, now)}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
-            {rows.length >= 50 && <p className="hint">Showing the first 50. Narrow the filters to see others.</p>}
+            {list.hasMore && (
+              <button className="btn btn-secondary btn-sm mt-2" disabled={list.loadingMore} onClick={list.loadMore}>
+                {list.loadingMore ? "Loading…" : "Load more"}
+              </button>
+            )}
           </>
         )}
       </Section>

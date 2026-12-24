@@ -31,14 +31,14 @@ import { enrichConnectorPage } from "./enrich-deterministic.ts";
 import { onContactDeleted, resettleContactIdentities, settleContactIdentity } from "./contacts.ts";
 import { recordLoopThread } from "../loops/store.ts";
 import { limiterFor } from "./limiter.ts";
-import { accountRef, OAUTH_CLIENT_ID, ownAddresses, PASTED_TOKEN, PROVIDER_USER_ID, type ConnectorDataKind } from "./model.ts";
+import { accountRef, OAUTH_CLIENT_ID, ownAddresses, PASTED_TOKEN, PROVIDER_USER_ID, refScope, type ConnectorDataKind } from "./model.ts";
 import { clearClientHold, clientHeld, recordClientRejection } from "./client-holds.ts";
 import { renewalApp, resolveClient } from "./oauth-connect.ts";
 import { builtinProviders, oauthEndpoints, type ConnectorProvider, type ProviderRegistry } from "./providers.ts";
 import { softDeleteUpstreamPage, sweepRetention } from "./retention.ts";
-import { openNotice, resolveNotice } from "./sync-store.ts";
+import { openNotice, resolveNotice, RunEnded } from "./sync-store.ts";
 import { queueRenewedUnderOldApp } from "./revocations.ts";
-import type { SyncAccount, SyncDeps } from "./sync-engine.ts";
+import { accountScope, type SyncAccount, type SyncDeps } from "./sync-engine.ts";
 import { registerConnectorSync, type ConnectorSyncRuntime } from "./sync-job.ts";
 import { createTokenProvider, tokenEndpointRefresh, type CredentialStore, type RefreshFn } from "./token-provider.ts";
 import { OAuthClientRejectedError, ProviderCannotSyncError, ReauthRequiredError } from "./types.ts";
@@ -97,6 +97,7 @@ export function toSyncAccount(a: ConnectorAccount): SyncAccount {
     services: a.services,
     config: a.config,
     memberId: a.member_id,
+    scope: accountScope(a),
   };
 }
 
@@ -361,36 +362,43 @@ export function connectorRuntime(storage: Storage, opts: ConnectorRuntimeOptions
     depsFor: (account): SyncDeps => {
       const wiring = providerWiring(account);
       if (!account.accountLabel) throw new Error(`connector account ${account.id} has no label`);
-      const scope = { sourceId: account.sourceId, accountRef: accountRef(account.accountLabel, account.provider) };
+      const scope = { sourceId: account.sourceId, accountRef: accountRef(account.accountLabel, account.provider, refScope(account.config)) };
       return {
         ...wiring,
         accounts: {
-          markNeedsReconnect: async (id, reason) => {
+          markNeedsReconnect: async (id, reason, tx) => {
             // eslint-disable-next-line no-control-regex
             const why = reason.replace(/[\u0000-\u001F\u007F]/g, " ").trim().slice(0, MAX_REASON) || DEFAULT_REASON;
-            await markNeedsReconnect(engine, id, why);
+            await markNeedsReconnect(tx, id, why);
           },
-          recordRun: async (id, result) => {
-            if (result.status === "success" || result.status === "nothing_new") await markAccountSynced(engine, id);
-            await recordAccountRun(engine, id, result, new Date(now()));
+          recordRun: async (id, result, tx = engine) => {
+            if (result.status === "success" || result.status === "nothing_new") await markAccountSynced(tx, id);
+            await recordAccountRun(tx, id, result, new Date(now()));
           },
           // An API key, or a pasted token, has no app to refuse.
           ...(opts.providers.get(account.provider) && !usesPastedToken(opts.providers, account)
             ? { clientHeld: async (a: SyncAccount) => clientHeld(engine, a.provider, (await renewalApp({ engine, env }, a.provider))?.clientId ?? null, new Date(now())) }
             : {}),
         },
-        onUpstreamDelete: async (st, item) => {
+        onUpstreamDelete: async (st, item, fence) => {
           if (item.pageSlug === null) return;
           // A page that is already gone, or was never this account's, is left alone: nothing to delete.
-          const r = await softDeleteUpstreamPage(st, scope, { slug: item.pageSlug, externalId: item.externalId });
-          // A contact's identity link and waiting review go with its page.
-          if (r.deleted) await onContactDeleted(engine, account.sourceId, item.pageSlug);
+          const slug = item.pageSlug;
+          await softDeleteUpstreamPage(st, scope, { slug, externalId: item.externalId }, async (tx) => {
+            // A contact's identity link and waiting review go with its page, or stay with it.
+            await onContactDeleted(tx, account.sourceId, slug);
+            await fence(tx);
+          });
         },
-        sweepRetention: async (st) => {
-          const n = (await sweepRetention(st, scope, { accountId: account.id, kinds: RETENTION_KINDS, env, ...(opts.now ? { now: opts.now } : {}) })).deleted.length;
+        sweepRetention: async (st, fence) => {
+          const swept = await sweepRetention(st, scope, { accountId: account.id, kinds: RETENTION_KINDS, env, fence, ...(opts.now ? { now: opts.now } : {}) });
           // Contacts are never swept for age; their identity links are checked again instead.
-          if ((account.services ?? []).some((s) => CONTACT_SERVICES.has(s))) await resettleContactIdentities(engine, account.sourceId);
-          return n;
+          if (!swept.stopped && (account.services ?? []).some((s) => CONTACT_SERVICES.has(s))) {
+            await resettleContactIdentities(engine, account.sourceId, fence).catch((e: unknown) => {
+              if (!(e instanceof RunEnded)) throw e;
+            });
+          }
+          return swept.deleted.length;
         },
         onItemWritten: async (st, item) => {
           // A contact links to a person page by exact email or phone only, never by its participants.

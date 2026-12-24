@@ -72,6 +72,7 @@ beforeAll(async () => {
   await indexPageIntoSearch(storage, { slug: atomSlug, title: atom.title, markdown_body: atom.markdown_body, source_id: "default" }, { embedFn: embedQuery });
   // An open page the atom links to, so the atom shows up as one of its backlinks.
   await putPage(storage, { slug: "topics/launches", title: "Launches", markdown_body: "Open topic page.", source_id: "default" });
+  await e.query(`INSERT INTO derived_origin_refs (row_kind, row_id, ref_kind, ref_id) VALUES ('page', 'topics/launches', 'none', '')`);
   await addLink(storage, { source_slug: atomSlug, target_slug: "topics/launches", type: "mentions", source_id: "default" });
 
   // alice reads the note's folder; another folder of the same source is carol's alone.
@@ -95,6 +96,7 @@ describe("atom pages under the source note's folder rules", () => {
     expect(await call("page_get", { slug: atomSlug }, closed)).not.toContain(TOKEN);
     expect(await call("page_list", { slug_prefix: "atoms/", limit: 50 }, closed)).not.toContain(atomSlug);
     expect(await call("search", { q: `${TOKEN} launch`, k: 20 }, closed)).not.toContain(atomSlug);
+    expect(await call("page_get", { slug: "topics/launches" }, closed)).toContain("open topic page");
     expect(await call("backlinks", { name: "topics/launches" }, closed)).not.toContain(atomSlug);
   });
 

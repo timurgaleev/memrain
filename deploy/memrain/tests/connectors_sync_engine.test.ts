@@ -9,6 +9,7 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { getPage, putPage } from "../src/core/pages.ts";
+import * as links from "../src/core/links.ts";
 import * as pageIndex from "../src/core/page-index.ts";
 import { pageSourcePath } from "../src/core/page-index.ts";
 import { accountRef } from "../src/core/connectors/model.ts";
@@ -18,12 +19,15 @@ import { checkConnectorHealth } from "../src/core/connectors/health.ts";
 import {
   runConnectorSync,
   type SyncAccount,
+  type RefetchResult,
   type SyncAdapter,
   type SyncDeps,
   type SyncItem,
 } from "../src/core/connectors/sync-engine.ts";
 import {
   confirmHeldDeletes,
+  dueHeldItems,
+  HOLD_RETRY_MAX,
   markUnseenDeletesPending,
   readCursor,
   rejectHeldDeletes,
@@ -32,6 +36,9 @@ import {
   writeCursor,
 } from "../src/core/connectors/sync-store.ts";
 import { ReauthRequiredError } from "../src/core/connectors/types.ts";
+import { getAccount, setAccountConfig, storeCredential } from "../src/core/connectors/accounts.ts";
+import { kekFromBytes } from "../src/core/connectors/vault.ts";
+import { toSyncAccount } from "../src/core/connectors/runtime.ts";
 import { acquireWorkerLock } from "../src/core/jobs/worker-lock.ts";
 import { logSpend } from "../src/core/budget.ts";
 import { deterministicEmbed } from "./det-embed.ts";
@@ -120,6 +127,42 @@ const itemRow = async (storage: Storage, id: string) => (await storage.engine().
   [ACCOUNT_ID, id])).rows[0];
 const openNotices = async (storage: Storage) => (await storage.engine().query<{ kind: string }>(
   `SELECT kind FROM connector_notices WHERE account_id = $1 AND resolved_at IS NULL ORDER BY kind`, [ACCOUNT_ID])).rows.map((r) => r.kind);
+
+/** Two items held at version 2 with the cursor past them: one never stored, one stored at its older text. */
+async function holdTwo(storage: Storage): Promise<void> {
+  await runConnectorSync(storage, account(), harness([wirePage([{ id: "stale", v: "1", body: "Old text." }], "c0")]).deps);
+  const bad = () => wirePage([{ id: "stale", v: "2", broken: "parse_error" }, { id: "missing", v: "2", broken: "parse_error" }], "c1");
+  for (let i = 0; i < 3; i++) await runConnectorSync(storage, account(), harness([bad()]).deps);
+  expect(await readCursor(storage.engine(), ACCOUNT_ID, STREAM)).toBe("c1");
+  expect(await openNotices(storage)).toEqual(["items_held"]);
+}
+
+/** The harness with an adapter that answers a refetch by id, recording the ids asked for. */
+function refetching(h: Harness, asked: string[], answer: NonNullable<SyncAdapter["refetch"]>): SyncDeps {
+  return { ...h.deps, adapter: { ...adapter, refetch: (ctx) => { asked.push(ctx.externalId); return answer(ctx); } } };
+}
+
+/** The storage with `change` happening once, right before the run's first transaction or first statement matching `at`. */
+function changedBeforeWrite(storage: Storage, change: () => Promise<unknown>, at = /INTO connector_cursors|SET deleted_upstream_at/): Storage {
+  const real = storage.engine();
+  let done = false;
+  const once = async () => { if (!done) { done = true; await change(); } };
+  const over = <T extends object>(target: T, own: Record<string, unknown>): T => new Proxy(target, {
+    get: (t, k) => {
+      if (typeof k === "string" && k in own) return own[k];
+      const v = Reflect.get(t, k, t) as unknown;
+      return typeof v === "function" ? v.bind(t) : v;
+    },
+  });
+  const engine = over(real, {
+    query: async (sql: string, params?: unknown[]) => {
+      if (at.test(sql)) await once();
+      return real.query(sql, params);
+    },
+    transaction: async (fn: Parameters<typeof real.transaction>[0]) => { await once(); return real.transaction(fn); },
+  });
+  return over(storage, { engine: () => engine });
+}
 
 for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) describe(`connector sync engine (${name})`, () => {
   it("writes a test provider's items as pages, checkpoints each page, and re-runs for free", async () => {
@@ -225,6 +268,167 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const fourth = await runConnectorSync(db.storage, account(), harness([wirePage([{ id: "bad", broken: "parse_error" }], "c2")]).deps);
       expect(fourth.counts.items_skipped_held).toBe(1);
       expect(await readCursor(db.storage.engine(), ACCOUNT_ID, STREAM)).toBe("c2");
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=settings saved while a run is going (a calendar unticked, a folder left out, sync switched off) end
+  // it before it writes what it read under the old ones, for a refetched item and for a listing page, and the next run
+  // goes on; fails_when=only the status is read again; why_new=the test above changes the status alone.
+  it("ends the run when the account's settings change or its sync is switched off while it reads", async () => {
+    for (const { change, reason } of [
+      { change: `config = config || '{"calendars": ["other"]}'::jsonb`, reason: "settings_changed" },
+      { change: `services = ARRAY['other']`, reason: "settings_changed" },
+      { change: `enabled = FALSE`, reason: "account_disabled" },
+    ]) {
+      const db = await open();
+      try {
+        await setup(db.storage);
+        const e = db.storage.engine();
+        await e.query(`UPDATE connector_accounts SET enabled = TRUE WHERE id = $1`, [ACCOUNT_ID]);
+        await holdTwo(db.storage);
+        await retryHeldItems(e, ACCOUNT_ID);
+        const asked: string[] = [];
+        let save = async () => void await e.query(`UPDATE connector_accounts SET ${change} WHERE id = $1`, [ACCOUNT_ID]);
+        const h = harness([wirePage([], "c2")]);
+        const deps = refetching(h, asked, async ({ externalId, version }) => {
+          await save();
+          return { kind: "item", item: { externalId, version: version!, slug: `test/acct/${externalId}`, type: "note", title: "T", body: "New text." } };
+        });
+        const r = await runConnectorSync(db.storage, account(), deps);
+        expect(r.stop_reason).toBe(reason as typeof r.stop_reason);
+        expect(asked).toEqual(["missing"]);
+        expect(h.urls).toEqual([]);
+        expect(await getPage(db.storage, "test/acct/missing")).toBeNull();
+        expect((await itemRow(db.storage, "missing"))?.held_reason).toBe("parse_error");
+
+        // Under the saved settings the next run reads both.
+        save = async () => {};
+        await runConnectorSync(db.storage, account(), deps);
+        expect(asked).toEqual(["missing", "missing", "stale"]);
+        expect(await readCursor(e, ACCOUNT_ID, STREAM)).toBe("c2");
+
+        await e.query(`UPDATE connector_accounts SET enabled = TRUE, services = '{}', config = '{}'::jsonb WHERE id = $1`, [ACCOUNT_ID]);
+        const listing: SyncAdapter = { streams: () => [STREAM], page: async () => {
+          await e.query(`UPDATE connector_accounts SET ${change} WHERE id = $1`, [ACCOUNT_ID]);
+          return { ok: true, items: [{ externalId: "p", version: "1", slug: "test/acct/p", type: "note", title: "P", body: "Never written." }], deletions: ["stale"], checkpoint: "c3", done: true };
+        } };
+        const listed = await runConnectorSync(db.storage, account(), { ...h.deps, adapter: listing });
+        expect(listed.stop_reason).toBe(reason as typeof r.stop_reason);
+        expect(await getPage(db.storage, "test/acct/p")).toBeNull();
+        expect((await itemRow(db.storage, "stale"))?.deleted_upstream_at).toBeNull();
+        expect(await readCursor(e, ACCOUNT_ID, STREAM)).toBe("c2");
+        expect(h.deleted).toEqual([]);
+      } finally { await db.close(); }
+    }
+  });
+
+  // Value: protects=a run whose settings were saved between loading the account and starting reads nothing under the old
+  // ones; fails_when=the first look at the row is taken as the run's own settings.
+  it("does not start on settings older than the account's row", async () => {
+    const db = await open();
+    try {
+      await setup(db.storage);
+      const e = db.storage.engine();
+      await e.query(`UPDATE connector_accounts SET enabled = TRUE WHERE id = $1`, [ACCOUNT_ID]);
+      const loaded = toSyncAccount((await getAccount(e, ACCOUNT_ID))!);
+      await setAccountConfig(e, ACCOUNT_ID, { calendars: ["other"] });
+      const h = harness([wirePage([{ id: "a" }], "c1")]);
+      expect((await runConnectorSync(db.storage, loaded, h.deps)).stop_reason).toBe("settings_changed");
+      expect(h.urls).toEqual([]);
+      // What a run stores about its own progress is no change of settings.
+      const fresh = toSyncAccount((await getAccount(e, ACCOUNT_ID))!);
+      expect((await runConnectorSync(db.storage, fresh, h.deps)).status).toBe("success");
+      expect((await getAccount(e, ACCOUNT_ID))!.config).toHaveProperty("backfill_done");
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a run that lost its lock or was cancelled while the provider answered records nothing of that answer:
+  // no deletion, no release, no cursor, no retention sweep; fails_when=only the item loop looks at the lock, which a page
+  // of deletions alone never enters; why_new=the lock test above sends an item.
+  it("records nothing of a provider's answer once its lock is gone or its job was cancelled", async () => {
+    for (const reason of ["lock_lost", "cancelled"] as const) {
+      const db = await open();
+      try {
+        await setup(db.storage);
+        const e = db.storage.engine();
+        await holdTwo(db.storage);
+        await runConnectorSync(db.storage, account(), harness([wirePage([{ id: "live" }], "c2")]).deps);
+        const abort = new AbortController();
+        const lose = async () => {
+          if (reason === "cancelled") abort.abort(new Error("job timed out"));
+          else await e.query(`UPDATE worker_lock SET holder = 'thief' WHERE id = $1`, [`connector-sync:${ACCOUNT_ID}`]);
+        };
+        let swept = 0;
+        const h = harness([]);
+        const base = { ...h.deps, ...(reason === "cancelled" ? { signal: abort.signal } : {}), sweepRetention: async () => { swept++; return 0; } };
+        const paging: SyncAdapter = { streams: () => [STREAM], page: async () => { await lose(); return { ok: true, items: [], deletions: ["live"], cleared: ["stale"], checkpoint: "c3", done: true }; } };
+        expect((await runConnectorSync(db.storage, account(), { ...base, adapter: paging })).stop_reason).toBe(reason);
+        expect((await itemRow(db.storage, "live"))?.deleted_upstream_at).toBeNull();
+        expect((await itemRow(db.storage, "stale"))?.held_reason).toBe("parse_error");
+        expect(await readCursor(e, ACCOUNT_ID, STREAM)).toBe("c2");
+
+        await e.query(`DELETE FROM worker_lock WHERE id = $1`, [`connector-sync:${ACCOUNT_ID}`]);
+        await retryHeldItems(e, ACCOUNT_ID);
+        const again = new AbortController();
+        const asked: string[] = [];
+        const deps = refetching(h, asked, async () => {
+          if (reason === "cancelled") again.abort(new Error("job timed out"));
+          else await lose();
+          return { kind: "deleted" };
+        });
+        const r = await runConnectorSync(db.storage, account(), { ...deps, ...(reason === "cancelled" ? { signal: again.signal } : {}), sweepRetention: base.sweepRetention });
+        expect(r.stop_reason).toBe(reason);
+        expect(asked).toEqual(["missing"]);
+        expect((await itemRow(db.storage, "missing"))).toMatchObject({ held_reason: "parse_error", deleted_upstream_at: null });
+        expect(h.deleted).toEqual([]);
+        expect(swept).toBe(0);
+      } finally { await db.close(); }
+    }
+  });
+
+  // Value: protects=an item whose linking fails every run, whatever the error, is held after three runs so later items
+  // go on, and is linked once the cause is gone; fails_when=the settle before the linking drops the count (the cursor
+  // never moves again) or an unexpected error ends the run; why_new=enrichment failures had no test past one run.
+  it("counts an item whose enrichment keeps failing towards its hold, and links it when it works again", async () => {
+    const db = await open();
+    try {
+      await setup(db.storage);
+      const e = db.storage.engine();
+      const enrich = { kind: "mail" as const, occurredAt: null, participants: [], bulk: false } as unknown as NonNullable<Extract<SyncItem, { body: string }>["enrich"]>;
+      const linked: string[] = [];
+      let broken = true;
+      const item = (id: string): SyncItem => ({ externalId: id, version: "1", slug: `test/acct/${id}`, type: "note", title: id, body: id, enrich });
+      const deps = (): SyncDeps => ({
+        ...harness([]).deps,
+        adapter: { streams: () => [STREAM], page: async ({ cursor }) => ({ ok: true, items: cursor === null ? [item("bad"), item("good")] : [], checkpoint: "c1", done: true }),
+          refetch: async ({ externalId }) => ({ kind: "item", item: item(externalId) }) },
+        onItemWritten: async (_s, it) => {
+          if (it.externalId === "bad" && broken) throw new TypeError("boom");
+          linked.push(it.externalId);
+        },
+      });
+      for (const run of [1, 2]) {
+        expect((await runConnectorSync(db.storage, account(), deps())).stop_reason).toBe("items_failed");
+        expect(Number((await itemRow(db.storage, "bad"))?.fail_count)).toBe(run);
+        expect(await readCursor(e, ACCOUNT_ID, STREAM)).toBeNull();
+      }
+      const third = await runConnectorSync(db.storage, account(), deps());
+      expect(third.counts.items_held).toBe(1);
+      expect(await readCursor(e, ACCOUNT_ID, STREAM)).toBe("c1");
+      expect(await itemRow(db.storage, "bad")).toMatchObject({ held_reason: "enrich_failed", page_slug: "test/acct/bad" });
+      expect(await openNotices(db.storage)).toEqual(["items_held"]);
+      // Linked once, not again on every run that reads its page.
+      expect(linked).toEqual(["good"]);
+
+      await retryHeldItems(e, ACCOUNT_ID);
+      await runConnectorSync(db.storage, account(), deps());
+      expect((await itemRow(db.storage, "bad"))?.held_reason).toBe("enrich_failed");
+      broken = false;
+      await retryHeldItems(e, ACCOUNT_ID);
+      await runConnectorSync(db.storage, account(), deps());
+      expect(linked).toEqual(["good", "bad"]);
+      expect(await itemRow(db.storage, "bad")).toMatchObject({ fail_count: 0, held_reason: null });
+      expect(await openNotices(db.storage)).toEqual([]);
     } finally { await db.close(); }
   });
 
@@ -504,7 +708,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
-  it("lets the owner retry held items before their back-off ends", async () => {
+  it("lets the owner retry held items before their back-off ends, and keeps the notice until one is read", async () => {
     const db = await open();
     try {
       await setup(db.storage);
@@ -512,10 +716,347 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       for (let i = 0; i < 3; i++) await runConnectorSync(db.storage, account(), harness([bad()]).deps);
       expect((await itemRow(db.storage, "bad"))?.held_reason).toBe("parse_error");
       expect(await retryHeldItems(db.storage.engine(), ACCOUNT_ID)).toBe(1);
-      expect(await openNotices(db.storage)).toEqual([]);
+      // A click fixes nothing by itself: the item stays held, and a second click changes nothing.
+      expect(await retryHeldItems(db.storage.engine(), ACCOUNT_ID)).toBe(1);
+      expect(await openNotices(db.storage)).toEqual(["items_held"]);
       const fixed = await runConnectorSync(db.storage, account(), harness([wirePage([{ id: "bad" }], "c2")]).deps);
       expect(fixed.counts.pages_written).toBe(1);
       expect(await itemRow(db.storage, "bad")).toMatchObject({ held_reason: null, page_slug: "test/acct/bad" });
+      expect(await openNotices(db.storage)).toEqual([]);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a run suspended after its last check writes no deletion, no cursor and no last run over those of the
+  // run that took its lock, or over a settings save; fails_when=the write itself does not ask who holds the account;
+  // why_new=the test above loses the lock before that check. no_claim=PGLite has one connection, so the row locks
+  // against a takeover in the middle of the write are not exercised.
+  it.each(["deletion", "refetched deletion", "cursor"] as const)("writes no %s once another run or a settings save came in between", async (what) => {
+    for (const by of ["takeover", "save"] as const) {
+      const db = await open();
+      try {
+        await setup(db.storage);
+        const e = db.storage.engine();
+        await e.query(`UPDATE connector_accounts SET enabled = TRUE WHERE id = $1`, [ACCOUNT_ID]);
+        await holdTwo(db.storage);
+        await runConnectorSync(db.storage, account(), harness([wirePage([{ id: "live" }], "c2")]).deps);
+        if (what === "refetched deletion") await retryHeldItems(e, ACCOUNT_ID);
+        const recorded: string[] = [];
+        const h = harness([]);
+        const deps: SyncDeps = {
+          ...h.deps,
+          accounts: { ...h.deps.accounts, recordRun: async (_id, r) => void recorded.push(String(r.stop_reason)) },
+          adapter: {
+            streams: () => [STREAM],
+            page: async () => ({ ok: true, items: [], deletions: what === "deletion" ? ["live"] : [], checkpoint: "c3", done: true }),
+            ...(what === "refetched deletion" ? { refetch: async () => ({ kind: "deleted" as const }) } : {}),
+          },
+        };
+        const storage = changedBeforeWrite(db.storage, () => by === "takeover"
+          ? e.query(`UPDATE worker_lock SET holder = 'successor' WHERE id = $1`, [`connector-sync:${ACCOUNT_ID}`])
+          : e.query(`UPDATE connector_accounts SET config = config || '{"drive_scope_revision": 2}'::jsonb WHERE id = $1`, [ACCOUNT_ID]));
+        expect((await runConnectorSync(storage, account(), deps)).stop_reason).toBe(by === "takeover" ? "lock_lost" : "settings_changed");
+        expect(await readCursor(e, ACCOUNT_ID, STREAM)).toBe("c2");
+        for (const id of ["live", "missing", "stale"]) expect((await itemRow(db.storage, id))?.deleted_upstream_at).toBeNull();
+        expect(recorded).toEqual([]);
+      } finally { await db.close(); }
+    }
+  });
+
+  // Value: protects=a run that lost the account after its check for the item changes nothing of what the run after it
+  // stored: no page, part or item row; fails_when=one of these is written without asking, in its own
+  // transaction, who holds the account; why_new=the test above covers the cursor and the deletion marks only.
+  // no_claim=PGLite has one connection; connector_fence_race_pg.test.ts covers a change in the middle of a write.
+  it.each(["page", "parts", "settlement", "skip", "failure", "release", "refusal"] as const)("leaves the next run's %s alone once it lost the account", async (what) => {
+    for (const by of ["takeover", "save"] as const) {
+      const db = await open();
+      try {
+        const e = db.storage.engine();
+        const label = "owner@example.test";
+        await registerSource(e, { id: SOURCE, kind: "meeting", pathPrefix: "test/acct/" });
+        await e.query(
+          `INSERT INTO connector_accounts (id, source_id, provider, principal_ref, account_label, enabled) VALUES ($1, $2, 'test', 'admin:operator', $3, TRUE)`,
+          [ACCOUNT_ID, SOURCE, label]);
+        const slug = "test/acct/m";
+        const truth = { origin: "connector", trust: "untrusted", account: accountRef(label, "test") };
+        const text = (word: string, lines: number) => Array.from({ length: lines }, (_, i) => `${word} ${i} of a meeting that goes on for quite a while.\n\n`).join("");
+        const rendered = (version: string, body: string): SyncItem =>
+          ({ externalId: "m", version, slug, type: "note", title: "M", body, truth });
+        const base = { ...harness([]).deps, maxPartBytes: 200 };
+        const acct = account({ accountLabel: label });
+        const listing = (item: SyncItem): SyncAdapter => ({ streams: () => [STREAM], page: async () => ({ ok: true, items: [item], checkpoint: "c9", done: true }) });
+        await runConnectorSync(db.storage, acct, { ...base, adapter: listing(rendered("1", text("Old", 8))) });
+        const byId = what === "release" || what === "refusal";
+        if (byId) await e.query(`UPDATE connector_items SET held_reason = 'parse_error', held_until = NOW() - INTERVAL '1 day', fail_count = 3 WHERE external_id = 'm'`);
+        if (what === "skip" || what === "failure") await e.query(`UPDATE connector_items SET page_slug = NULL`);
+
+        const state = async () => JSON.stringify([
+          (await e.query(`SELECT slug, content_hash, deleted_at::text AS gone FROM pages ORDER BY slug`)).rows,
+          (await e.query(`SELECT external_id, external_version, page_slug, content_hash, held_reason, held_until::text AS until, fail_count, last_error FROM connector_items ORDER BY external_id`)).rows,
+        ]);
+        let stored = "";
+        const lose = async () => {
+          if (stored !== "") return;
+          await e.query(by === "takeover"
+            ? `UPDATE worker_lock SET holder = 'successor' WHERE id = $1`
+            : `UPDATE connector_accounts SET config = config || '{"channels": ["other"]}'::jsonb WHERE id::text = replace($1, 'connector-sync:', '')`, [`connector-sync:${ACCOUNT_ID}`]);
+          // What the run after it stored: its own page and item row.
+          if (what === "page") await putPage(db.storage, { slug, title: "M", markdown_body: "The newer text.", source_id: SOURCE, compiled_truth: truth });
+          await e.query(`UPDATE connector_items SET external_version = '9', content_hash = 'newer', last_error = 'newer' WHERE external_id = 'm'`);
+          stored = await state();
+        };
+        const item: SyncItem = what === "skip" ? { externalId: "m", version: "2", skipped: { code: "unsupported_type", message: "not read" } }
+          : what === "failure" ? { externalId: "m", version: "2", failure: { code: "parse_error", message: "cannot read m" } }
+          : rendered("2", text("Stale", what === "parts" ? 4 : 1));
+        const adapter: SyncAdapter = byId
+          ? { streams: () => [], page: async () => { throw new Error("not listed"); }, refetch: async () => what === "release" ? { kind: "released" }
+            : { kind: "failed", response: { class: "forbidden", status: 403, body: null, next: null, error: "HTTP 403" } } }
+          : listing(item);
+        // The page is stored by then; the embedding is what takes time.
+        const embedding = what === "parts" || what === "settlement";
+        let embeds = 0;
+        const embedFn = async (t: string) => {
+          if (embedding && (what === "settlement" || t.includes("part-001"))) { embeds++; await lose(); }
+          return deterministicEmbed(t);
+        };
+        const storage = embedding ? db.storage : changedBeforeWrite(db.storage, lose, /INTO connector_items|UPDATE connector_items/);
+        const recorded: string[] = [];
+        const r = await runConnectorSync(storage, acct, { ...base, adapter, embedFn, accounts: { ...base.accounts, recordRun: async (_id, x) => void recorded.push(String(x.stop_reason)) } });
+        expect(stored).not.toBe("");
+        expect(embeds > 0).toBe(embedding);
+        expect(await state()).toBe(stored);
+        expect(r.stop_reason).toBe(by === "takeover" ? "lock_lost" : "settings_changed");
+        expect(recorded).toEqual([]);
+      } finally { await db.close(); }
+    }
+  });
+
+  // Value: protects=a held item the change feed never lists again is really fetched by its id once due, wherever the
+  // cursor stands, for a page that was never written and for one left at an older text; fails_when=a retry only clears
+  // the hold and waits for the provider to list the item again; why_new=the test above lists it again.
+  it("fetches held items again by their id when the stream lists nothing", async () => {
+    const db = await open();
+    try {
+      await setup(db.storage);
+      await holdTwo(db.storage);
+      const asked: string[] = [];
+      const deps = () => refetching(harness([wirePage([], "c2")]), asked, async ({ externalId, version }) =>
+        ({ kind: "item", item: { externalId, version: version!, slug: `test/acct/${externalId}`, type: "note", title: "T", body: "New text." } }));
+      // Neither due nor clicked: nothing is asked for.
+      await runConnectorSync(db.storage, account(), deps());
+      expect(asked).toEqual([]);
+
+      await retryHeldItems(db.storage.engine(), ACCOUNT_ID);
+      const r = await runConnectorSync(db.storage, account(), deps());
+      expect(asked).toEqual(["missing", "stale"]);
+      expect(r.counts.pages_written).toBe(2);
+      for (const id of asked) {
+        expect((await getPage(db.storage, `test/acct/${id}`))?.markdown_body).toContain("New text.");
+        expect(await itemRow(db.storage, id)).toMatchObject({ fail_count: 0, held_reason: null });
+      }
+      expect(await openNotices(db.storage)).toEqual([]);
+
+      // Nothing is held any more, so nothing is asked for again.
+      await runConnectorSync(db.storage, account(), deps());
+      expect(asked).toHaveLength(2);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a refetched item stays held and due, with its notice, until its links and enrichment are done, so a
+  // process that dies in between, or a link query that fails, is made up for by the next run although no stream lists it;
+  // fails_when=storing the page ends the hold; why_new=the enrichment test above fails only the hook, after the links.
+  it("keeps a refetched item held until its page is linked and enriched", async () => {
+    const db = await open();
+    try {
+      await setup(db.storage);
+      await holdTwo(db.storage);
+      const e = db.storage.engine();
+      const enrich = { kind: "mail" as const, occurredAt: null, participants: [], bulk: false } as unknown as NonNullable<Extract<SyncItem, { body: string }>["enrich"]>;
+      const enriched: string[] = [];
+      const deps = (): SyncDeps => ({
+        ...refetching(harness([wirePage([], "c2")]), [], async ({ externalId, version }) => ({ kind: "item", item: {
+          externalId, version: version!, slug: `test/acct/${externalId}`, type: "note", title: "T", body: "New text.", ...(externalId === "stale" ? { enrich } : {}),
+        } })),
+        onItemWritten: async (_s, it) => void enriched.push(it.externalId),
+      });
+      // What a process started now would find, at the moment the page is stored and its links are not.
+      const atLinking: unknown[] = [];
+      const real = links.syncWikilinksForPage;
+      const linked = spyOn(links, "syncWikilinksForPage").mockImplementation(async (...args) => {
+        atLinking.push([args[1], (await dueHeldItems(e, ACCOUNT_ID, new Date())).map((i) => i.externalId), await openNotices(db.storage)]);
+        if (atLinking.length <= 2) throw new TypeError("connection lost");
+        return real(...args);
+      });
+      try {
+        await retryHeldItems(e, ACCOUNT_ID);
+        const cut = await runConnectorSync(db.storage, account(), deps());
+        expect(cut.counts.pages_written).toBe(2);
+        expect(atLinking).toEqual([
+          ["test/acct/missing", ["missing", "stale"], ["items_held"]],
+          ["test/acct/stale", ["stale"], ["items_held"]],
+        ]);
+        expect(enriched).toEqual([]);
+        for (const id of ["missing", "stale"]) expect((await itemRow(db.storage, id))?.held_reason).toBe("enrich_failed");
+        expect(await openNotices(db.storage)).toEqual(["items_held"]);
+
+        // The page is unchanged now; its links and enrichment still run.
+        await retryHeldItems(e, ACCOUNT_ID);
+        const done = await runConnectorSync(db.storage, account(), deps());
+        expect(done.counts.pages_written).toBe(0);
+        expect(atLinking).toHaveLength(4);
+        expect(enriched).toEqual(["stale"]);
+        for (const id of ["missing", "stale"]) expect(await itemRow(db.storage, id)).toMatchObject({ fail_count: 0, held_reason: null });
+        expect(await openNotices(db.storage)).toEqual([]);
+      } finally { linked.mockRestore(); }
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a refetch that fails keeps the item held with its reason and a longer wait, on its own schedule a
+  // bounded number of times, a refusal (403, 404) only on the owner's click, while a provider outage uses up no try;
+  // fails_when=a failed refetch drops the hold, loops every run, or an outage blames or parks a held item.
+  it("keeps an item held when its refetch fails, tries again later a bounded number of times, and a refusal only on a click", async () => {
+    const db = await open();
+    try {
+      await setup(db.storage);
+      await holdTwo(db.storage);
+      const e = db.storage.engine();
+      const asked: string[] = [];
+      const answer: Record<string, RefetchResult> = {
+        missing: { kind: "failed", response: { class: "forbidden", status: 404, body: null, next: null, error: "HTTP 404" } },
+        stale: { kind: "failed", response: { class: "server_error", status: 503, body: null, next: null, error: "HTTP 503" } },
+      };
+      const run = () => runConnectorSync(db.storage, account(), refetching(harness([wirePage([], "c2")]), asked, async ({ externalId }) => answer[externalId]!));
+      const makeDue = () => e.query(`UPDATE connector_items SET held_until = NOW() - interval '1 minute' WHERE account_id = $1 AND held_reason IS NOT NULL`, [ACCOUNT_ID]);
+
+      await retryHeldItems(e, ACCOUNT_ID);
+      const r = await run();
+      expect(r.status).toBe("nothing_new");
+      expect(asked).toEqual(["missing", "stale"]);
+      expect((await itemRow(db.storage, "missing"))?.held_reason).toBe("http_404");
+      expect((await itemRow(db.storage, "stale"))?.held_reason).toBe("parse_error");
+      expect(await openNotices(db.storage)).toEqual(["items_held"]);
+      await run();
+      expect(asked).toHaveLength(2);
+
+      // Its waits passing, the refusal is not asked for again, and the outage costs the item none of its tries.
+      const waits = async () => { for (let i = 0; i < 12; i++) { await makeDue(); await run(); } };
+      await waits();
+      expect(asked.filter((id) => id === "missing")).toHaveLength(1);
+      expect(asked.filter((id) => id === "stale")).toHaveLength(13);
+      expect(Number((await itemRow(db.storage, "stale"))?.fail_count)).toBe(3);
+      // The item's own failure is tried until the limit.
+      asked.length = 0;
+      answer.stale = { kind: "item", item: { externalId: "stale", version: "2", failure: { code: "parse_error", message: "cannot read stale" } } };
+      await waits();
+      expect(asked).toEqual(Array(HOLD_RETRY_MAX - 3).fill("stale"));
+      expect((await getPage(db.storage, "test/acct/stale"))?.markdown_body).toContain("Old text.");
+
+      asked.length = 0;
+      await retryHeldItems(e, ACCOUNT_ID);
+      answer.missing = { kind: "deleted" };
+      answer.stale = { kind: "released" };
+      await run();
+      expect(asked).toEqual(["missing", "stale"]);
+      // Gone upstream, and no longer read by the account: neither is held; the page of the second one stays.
+      expect((await itemRow(db.storage, "missing"))).toMatchObject({ held_reason: null });
+      expect((await itemRow(db.storage, "stale"))).toMatchObject({ held_reason: null, page_slug: "test/acct/stale" });
+      expect(await openNotices(db.storage)).toEqual([]);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=the same revision is not tried again through the listing either once its tries are spent, and a new
+  // revision or the owner's click opens it; fails_when=a listing after the back-off reads it and counts on;
+  // why_new=the test above reaches the limit through the refetch alone.
+  it("stops trying a listed item once its tries are spent, until it changes or the owner retries", async () => {
+    const db = await open();
+    try {
+      await setup(db.storage);
+      await holdTwo(db.storage);
+      const e = db.storage.engine();
+      const list = (v: string, broken?: string) => runConnectorSync(db.storage, account(),
+        harness([wirePage([{ id: "missing", v, broken, body: "Readable." }, { id: "stale", v, broken, body: "Readable." }], "c1")]).deps);
+      for (let i = 0; i < 12; i++) {
+        await e.query(`UPDATE connector_items SET held_until = NOW() - interval '1 minute' WHERE account_id = $1`, [ACCOUNT_ID]);
+        await list("2", "parse_error");
+      }
+      for (const id of ["missing", "stale"]) expect(Number((await itemRow(db.storage, id))?.fail_count)).toBe(HOLD_RETRY_MAX);
+      const parked = await list("2");
+      expect(parked.counts).toMatchObject({ items_skipped_held: 2, pages_written: 0 });
+      expect(await openNotices(db.storage)).toEqual(["items_held"]);
+
+      await e.query(`UPDATE connector_items SET external_version = '1' WHERE account_id = $1 AND external_id = 'missing'`, [ACCOUNT_ID]);
+      expect((await list("2")).counts).toMatchObject({ items_skipped_held: 1, pages_written: 1 });
+      await retryHeldItems(e, ACCOUNT_ID);
+      expect((await list("2")).counts.pages_written).toBe(1);
+      expect((await getPage(db.storage, "test/acct/stale"))?.markdown_body).toContain("Readable.");
+      expect(await openNotices(db.storage)).toEqual([]);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a database or network failure while the stored page is linked and enriched costs the item none of its
+  // tries: a refetched one stays held and is tried again, a listed one keeps the cursor before it; fails_when=such an
+  // error counts like one the item caused, so ten of them park a healthy item; why_new=the enrichment tests above
+  // throw errors of the item's own.
+  it("spends no try of an item when linking its page fails for want of the database", async () => {
+    const db = await open();
+    try {
+      await setup(db.storage);
+      await holdTwo(db.storage);
+      const e = db.storage.engine();
+      const errors = [
+        Object.assign(new Error("terminating connection due to administrator command"), { code: "57P01" }),
+        Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }),
+        new DOMException("The operation timed out.", "TimeoutError"),
+        Object.assign(new Error("canceling statement due to statement timeout"), { code: "57014" }),
+      ];
+      let n = 0;
+      const deps = () => refetching(harness([wirePage([], "c2")]), [], async ({ externalId, version }) =>
+        ({ kind: "item", item: { externalId, version: version!, slug: `test/acct/${externalId}`, type: "note", title: "T", body: "New text." } }));
+      const linked = spyOn(links, "syncWikilinksForPage").mockImplementation(async () => { throw errors[n++ % errors.length]; });
+      try {
+        for (let i = 0; i < 12; i++) {
+          await e.query(`UPDATE connector_items SET held_until = NOW() - interval '1 minute' WHERE account_id = $1 AND held_reason IS NOT NULL`, [ACCOUNT_ID]);
+          await runConnectorSync(db.storage, account(), deps());
+        }
+        for (const id of ["missing", "stale"]) {
+          expect(await itemRow(db.storage, id)).toMatchObject({ held_reason: "parse_error", fail_count: 3 });
+        }
+        expect(n).toBe(24);
+        const listed = await runConnectorSync(db.storage, account(), harness([wirePage([{ id: "fresh" }], "c3")]).deps);
+        expect(listed).toMatchObject({ status: "partial", counts: { items_held: 0 } });
+        expect(await itemRow(db.storage, "fresh")).toMatchObject({ held_reason: null, fail_count: 0 });
+        expect(await readCursor(e, ACCOUNT_ID, STREAM)).toBe("c2");
+      } finally { linked.mockRestore(); }
+      await retryHeldItems(e, ACCOUNT_ID);
+      await runConnectorSync(db.storage, account(), deps());
+      for (const id of ["missing", "stale"]) expect(await itemRow(db.storage, id)).toMatchObject({ held_reason: null, fail_count: 0 });
+      await runConnectorSync(db.storage, account(), harness([wirePage([{ id: "fresh" }], "c3")]).deps);
+      expect(await readCursor(e, ACCOUNT_ID, STREAM)).toBe("c3");
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a page handed over to its other copy, which was not held, still gets its links when the database
+  // fails right then; fails_when=only an item already held is remembered for a later try, since no stream lists this
+  // one; why_new=the test above refetches held items.
+  it("tries the links of a page handed over to another copy again", async () => {
+    const db = await open();
+    try {
+      await setup(db.storage);
+      const copies = (gone: boolean): SyncAdapter => ({
+        ...adapter,
+        copyOrder: (id) => (id === "a" ? (gone ? null : 0) : 1),
+        refetch: async ({ externalId, version }) => ({ kind: "item", item: { externalId, version: version!, slug: "test/acct/a", type: "note", title: "T", body: "From b.", dedupeKey: "k" } }),
+      });
+      const run = (gone: boolean, page: Recorded) => { const h = harness([page]); return runConnectorSync(db.storage, account(), { ...h.deps, adapter: copies(gone) }); };
+      await run(false, wirePage([{ id: "a", dk: "k" }, { id: "b", dk: "k" }], "c1"));
+      const linked = spyOn(links, "syncWikilinksForPage").mockImplementation(async () => { throw Object.assign(new Error("connect ECONNREFUSED"), { code: "ECONNREFUSED" }); });
+      try {
+        await run(true, wirePage([], "c2"));
+        expect((await getPage(db.storage, "test/acct/a"))?.markdown_body).toContain("From b.");
+        expect((await itemRow(db.storage, "b"))?.held_reason).toBe("enrich_failed");
+      } finally { linked.mockRestore(); }
+      await retryHeldItems(db.storage.engine(), ACCOUNT_ID);
+      await run(true, wirePage([], "c2"));
+      expect(await itemRow(db.storage, "b")).toMatchObject({ held_reason: null, fail_count: 0 });
     } finally { await db.close(); }
   });
 
@@ -540,6 +1081,45 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(skipped.status).toBe("skipped");
       expect(paused.tokenCalls).toBe(0);
     } finally { await db.close(); }
+  });
+
+  // Value: protects=a refusal of the credential a run started with parks nothing once the owner reconnected, saved other
+  // settings or another run took the account; fails_when=the park or its notice asks only whether the account is active;
+  // why_new=the test above changes nothing while the provider answers.
+  it.each([
+    ["reconnect", "settings_changed"], ["save", "settings_changed"], ["takeover", "lock_lost"], ["renewal", "needs_reconnect"],
+  ] as const)("ends a run whose credential was refused after a %s meanwhile with %s", async (by, reason) => {
+    const kek = kekFromBytes(Buffer.alloc(32, 7));
+    for (const opening of [true, false]) {
+      const db = await open();
+      try {
+        await setup(db.storage);
+        const e = db.storage.engine();
+        await e.query(`UPDATE connector_accounts SET enabled = TRUE WHERE id = $1`, [ACCOUNT_ID]);
+        const store = () => storeCredential(e, kek, { id: ACCOUNT_ID, provider: "test" }, { access_token: TOKEN }, { scopes: [], expiresAt: null });
+        await store();
+        await e.query(`UPDATE connector_credentials SET created_at = NOW() - INTERVAL '1 day'`);
+        const refused = async (): Promise<never> => {
+          if (by === "reconnect") await store();
+          else if (by === "renewal") await e.query(`UPDATE connector_credentials SET updated_at = NOW()`);
+          else if (by === "save") await setAccountConfig(e, ACCOUNT_ID, { channels: ["other"] });
+          else await e.query(`UPDATE worker_lock SET holder = 'successor' WHERE id = $1`, [`connector-sync:${ACCOUNT_ID}`]);
+          throw new ReauthRequiredError("invalid_grant");
+        };
+        const h = harness([{ status: 401, headers: {}, body: { error: "invalid_token" } }], { tokenSource: { token: async () => TOKEN, refresh: refused } });
+        const recorded: string[] = [];
+        // With the settings the run starts with, as the runtime hands them over.
+        const r = await runConnectorSync(db.storage, toSyncAccount((await getAccount(e, ACCOUNT_ID))!), {
+          ...h.deps, ...(opening ? { tokenSource: refused } : {}),
+          accounts: { ...h.deps.accounts, recordRun: async (_id, x) => void recorded.push(String(x.stop_reason)) },
+        });
+        const parks = by === "renewal";
+        expect(r.stop_reason).toBe(reason);
+        expect(h.reconnects).toEqual(parks ? [ACCOUNT_ID] : []);
+        expect(await openNotices(db.storage)).toEqual(parks ? ["needs_reconnect"] : []);
+        expect(recorded).toEqual(parks ? ["needs_reconnect"] : []);
+      } finally { await db.close(); }
+    }
   });
 
   it("sweeps the account's pages past their retention window after a run, and not after one that needs a reconnect", async () => {

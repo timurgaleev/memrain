@@ -49,6 +49,7 @@ const MESSAGES: Record<string, string> = {
   protocol_error: "The server answered in a way Memrain does not understand.",
   sender_rejected: "The server refused the From address. Use an address this account may send from.",
   recipient_rejected: "The server refused the recipient address.",
+  relay_denied: "The server does not let this account send to that address. Check the user name, the From address and the relay settings.",
   message_rejected: "The server refused the message.",
   deferred: "The server asked to try again later.",
   bad_address: "The address is not a valid email address.",

@@ -9,7 +9,9 @@
 import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { storageEngines } from "./helpers/storage-engines.ts";
+import { OWNER_MEMBER_KEY } from "../src/core/brain-owner.ts";
 import { registerSource } from "../src/core/sources.ts";
+import type { Storage } from "../src/core/storage.ts";
 import { kekFromBytes } from "../src/core/connectors/vault.ts";
 import { createAccount, setAccountEnabled, storeCredential } from "../src/core/connectors/accounts.ts";
 import { ProviderRegistry } from "../src/core/connectors/providers.ts";
@@ -17,7 +19,7 @@ import { runConnectorSync } from "../src/core/connectors/sync-engine.ts";
 import { connectorRuntime } from "../src/core/connectors/runtime.ts";
 import { microsoftProvider } from "../src/core/connectors/microsoft/provider.ts";
 import { calendarEventSlug } from "../src/core/connectors/microsoft/teams-transcripts.ts";
-import { PROVIDER_USER_ID } from "../src/core/connectors/model.ts";
+import { accountRef, PROVIDER_USER_ID, REF_SCOPE, shortHash } from "../src/core/connectors/model.ts";
 import { _resetLimitersForTesting } from "../src/core/connectors/limiter.ts";
 import type { FetchFn } from "../src/core/connectors/client.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
@@ -73,6 +75,29 @@ function fakeGraph(paths: string[]): FetchFn {
   };
 }
 
+/** Connect Microsoft accounts of OWNER and sync them against the fake Graph; each request's path goes to `paths`. */
+function teamsWorld(storage: Storage, paths: string[]) {
+  const e = storage.engine();
+  const providers = new ProviderRegistry();
+  providers.register(microsoftProvider());
+  const run = async (accountId: string) => {
+    const rt = connectorRuntime(storage, {
+      kek, providers, fetch: fakeGraph(paths), env: ENV, now: () => T0, sleep: async () => {}, embedFn: async (t: string) => deterministicEmbed(t),
+    });
+    const loaded = (await rt.loadAccount(accountId))!;
+    return runConnectorSync(storage, loaded, rt.depsFor(loaded));
+  };
+  const connect = async (sourceId: string, service: string, scopes: string[], config: Record<string, unknown> = {}) => {
+    const account = await createAccount(e, {
+      sourceId, provider: "microsoft", services: [service], principalRef: "admin:operator", accountLabel: OWNER, config: { [PROVIDER_USER_ID]: "user-self", ...config },
+    });
+    await storeCredential(e, kek, account, { access_token: ACCESS, refresh_token: REFRESH }, { scopes: [...scopes, "User.Read", "offline_access"], expiresAt: new Date(T0 + 3_000_000) });
+    await setAccountEnabled(e, account.id, true);
+    return account.id;
+  };
+  return { run, connect };
+}
+
 beforeEach(() => _resetLimitersForTesting());
 afterEach(() => _resetLimitersForTesting());
 
@@ -83,24 +108,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const e: Engine = db.storage.engine();
       await registerSource(e, { id: "work-teams", kind: "chat", pathPrefix: "chat/" });
       await registerSource(e, { id: "work-transcripts", kind: "meeting", pathPrefix: "meeting/" });
-      const providers = new ProviderRegistry();
-      providers.register(microsoftProvider());
       const paths: string[] = [];
-      const run = async (accountId: string) => {
-        const rt = connectorRuntime(db.storage, {
-          kek, providers, fetch: fakeGraph(paths), env: ENV, now: () => T0, sleep: async () => {}, embedFn: async (t: string) => deterministicEmbed(t),
-        });
-        const loaded = (await rt.loadAccount(accountId))!;
-        return runConnectorSync(db.storage, loaded, rt.depsFor(loaded));
-      };
-      const connect = async (sourceId: string, service: string, scopes: string[]) => {
-        const account = await createAccount(e, {
-          sourceId, provider: "microsoft", services: [service], principalRef: "admin:operator", accountLabel: OWNER, config: { [PROVIDER_USER_ID]: "user-self" },
-        });
-        await storeCredential(e, kek, account, { access_token: ACCESS, refresh_token: REFRESH }, { scopes: [...scopes, "User.Read", "offline_access"], expiresAt: new Date(T0 + 3_000_000) });
-        await setAccountEnabled(e, account.id, true);
-        return account.id;
-      };
+      const { run, connect } = teamsWorld(db.storage, paths);
 
       const chatAccount = await connect("work-teams", "teams_chat", ["Chat.Read"]);
       expect((await run(chatAccount)).status).toBe("success");
@@ -131,6 +140,47 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       paths.length = 0;
       expect((await run(txAccount)).status).toBe("nothing_new");
       expect(paths.some(p => p.endsWith("/content"))).toBe(false);
+    } finally { await db.close(); }
+  });
+
+  const TRANSCRIPT_SCOPES = ["Calendars.Read", "OnlineMeetings.Read", "OnlineMeetingTranscript.Read.All"];
+  const PLAIN = calendarEventSlug(OWNER, "ical-e2e");
+  const OWN = `calendar/${accountRef(OWNER, "microsoft", "work-calendar")}/${shortHash("ical:ical-e2e")}`;
+  // Alice's calendar account holds the address's plain ref; `mine` adds the owner's, with a ref of its own;
+  // `asMember` keeps the owner's transcripts account under the owner's member id.
+  const CASES: Array<{ title: string; mine: boolean; asMember?: boolean; link: string | null }> = [
+    { title: "links the event page of a calendar account with a ref of its own, not the one of another owner", mine: true, link: OWN },
+    { title: "links no event page when only a calendar account of another owner writes them", mine: false, link: null },
+    { title: "links the owner's calendar from a transcripts account stored under the owner's member id", mine: true, asMember: true, link: OWN },
+  ];
+  for (const c of CASES) it(c.title, async () => {
+    const db = await open();
+    try {
+      const e: Engine = db.storage.engine();
+      await registerSource(e, { id: "work-transcripts", kind: "meeting", pathPrefix: "meeting/" });
+      await registerSource(e, { id: "m-alice-calendar", kind: "calendar", pathPrefix: "m-alice-calendar/" });
+      await registerSource(e, { id: "work-calendar", kind: "calendar", pathPrefix: "calendar/" });
+      const { run, connect } = teamsWorld(db.storage, []);
+      await e.query(`INSERT INTO members (id, display_name) VALUES ('alice', 'Alice')`);
+      const hers = await connect("m-alice-calendar", "outlook_calendar", ["Calendars.Read"]);
+      await e.query(`UPDATE connector_accounts SET member_id = 'alice' WHERE id = $1`, [hers]);
+      if (c.mine) await connect("work-calendar", "outlook_calendar", ["Calendars.Read"], { [REF_SCOPE]: "work-calendar" });
+      const transcripts = await connect("work-transcripts", "teams_transcripts", TRANSCRIPT_SCOPES);
+      if (c.asMember === true) {
+        await e.query(`INSERT INTO members (id, display_name) VALUES ('olga', 'Olga')`);
+        await e.query(`INSERT INTO config (key, value) VALUES ($1, 'olga')`, [OWNER_MEMBER_KEY]);
+        await e.query(`UPDATE connector_accounts SET member_id = 'olga' WHERE id = $1`, [transcripts]);
+      }
+      expect((await run(transcripts)).status).toBe("success");
+      const page = (await e.query<{ body: string; event: string | null; dedupe: string | null }>(
+        `SELECT markdown_body AS body, compiled_truth->>'calendar_event' AS event, compiled_truth->>'event_dedupe_key' AS dedupe
+           FROM pages WHERE source_id = 'work-transcripts' AND deleted_at IS NULL`,
+      )).rows[0]!;
+      expect(page.event).toBe(c.link);
+      expect(page.body.includes("Calendar event: ")).toBe(c.link !== null);
+      if (c.link !== null) expect(page.body).toContain(`[[${c.link}]]`);
+      expect(page.body).not.toContain(PLAIN);
+      expect(page.dedupe).toBe(shortHash("ical:ical-e2e"));
     } finally { await db.close(); }
   });
 });

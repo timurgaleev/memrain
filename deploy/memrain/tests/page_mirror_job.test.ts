@@ -14,8 +14,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
 import { dispatchTool } from "../src/mcp/dispatch.ts";
-import { putPage } from "../src/core/pages.ts";
-import { mirrorPage } from "../src/core/page-index.ts";
+import { deletePage, putPage, renamePage, restorePage } from "../src/core/pages.ts";
+import { mirrorPage, mirrorPageVerdict, reconcilePageMirrors } from "../src/core/page-index.ts";
 import { Queue } from "../src/core/jobs/queue.ts";
 import { Worker } from "../src/core/jobs/worker.ts";
 import { _resetHandlersForTesting, getHandler } from "../src/core/jobs/handlers.ts";
@@ -352,5 +352,156 @@ describe("deleting a page", () => {
     const r = await dispatchTool(storage, { name: "page_delete", arguments: { slug: "notes/doomed" } });
     expect(r.isError ?? false).toBe(false);
     expect(await mirror("page://tenant-a/notes/doomed")).toBeNull();
+  });
+});
+
+/**
+ * Value: protects=search holds the newest revision when an older mirror finishes
+ * last; fails_when=the revision check inside the index transaction is dropped;
+ * why_new=the cases above only cover a body that moved on before the job starts;
+ * seam=none.
+ */
+describe("a mirror that finishes after a newer edit", () => {
+  const SLUG = "notes/raced";
+  const PATH = `page://${SLUG}`;
+  const row = async () =>
+    (await storage.engine().query<{ title: string | null; markdown_body: string; content_hash: string }>(
+      "SELECT title, markdown_body, content_hash FROM pages WHERE slug = $1", [SLUG])).rows[0]!;
+  /** Mirror the page as it is now, running `edit` while its text is being embedded. */
+  const raced = async (edit: () => Promise<unknown>) => {
+    const page = { slug: SLUG, ...(await row()) };
+    let done = false;
+    return mirrorPageVerdict(storage, page, {
+      remote: false,
+      embedFn: async (t) => {
+        if (!done) {
+          done = true;
+          await edit();
+        }
+        return deterministicEmbed(t);
+      },
+    });
+  };
+  const mirrorNow = async () => mirrorPage(storage, { slug: SLUG, ...(await row()) }, { remote: false, embedFn });
+
+  it("leaves the newer body in search", async () => {
+    await putPage(storage, { slug: SLUG, type: "note", title: "T", markdown_body: body("herons") });
+    const verdict = await raced(async () => {
+      await putPage(storage, { slug: SLUG, type: "note", title: "T", markdown_body: body("magpies") });
+      expect(await mirrorNow()).toBe(true);
+    });
+    expect((await mirror(PATH))!.content).toContain("magpies");
+    expect((await mirror(PATH))!.content).not.toContain("herons");
+    // Not indexed by this call: a write must not report search_indexed for it.
+    expect(verdict).toEqual({ ok: false, superseded: true });
+    const failures = await storage.engine().query("SELECT 1 FROM ingest_log WHERE source_type = 'page-mirror-failed'");
+    expect(failures.rows).toHaveLength(0);
+  });
+
+  it("leaves a newer title in search although the body hash is the same", async () => {
+    await putPage(storage, { slug: SLUG, type: "note", title: "Old name", markdown_body: body("herons") });
+    await raced(async () => {
+      await putPage(storage, { slug: SLUG, type: "note", title: "New name", markdown_body: body("herons") });
+      expect(await mirrorNow()).toBe(true);
+    });
+    expect((await mirror(PATH))!.frontmatter["page_title"]).toBe("New name");
+  });
+
+  it("writes nothing when the newer revision has no mirror yet, and the cycle indexes that one", async () => {
+    await putPage(storage, { slug: SLUG, type: "note", title: "T", markdown_body: body("herons") });
+    await raced(() => putPage(storage, { slug: SLUG, type: "note", title: "T", markdown_body: body("magpies") }));
+    expect(await mirror(PATH)).toBeNull();
+    await reconcilePageMirrors(storage, { embedFn });
+    expect((await mirror(PATH))!.content).toContain("magpies");
+  });
+
+  it("does not bring a page deleted meanwhile back into search", async () => {
+    await putPage(storage, { slug: SLUG, type: "note", title: "T", markdown_body: body("herons") });
+    await raced(() => deletePage(storage, SLUG));
+    expect(await mirror(PATH)).toBeNull();
+  });
+
+  it("indexes the stored title when the title changed before the mirror started", async () => {
+    await putPage(storage, { slug: SLUG, type: "note", title: "Old name", markdown_body: body("herons") });
+    const before = { slug: SLUG, ...(await row()) };
+    await putPage(storage, { slug: SLUG, type: "note", title: "New name", markdown_body: body("herons") });
+    expect(await mirrorNow()).toBe(true);
+    await mirrorPageVerdict(storage, before, { remote: false, embedFn });
+    expect((await mirror(PATH))!.frontmatter["page_title"]).toBe("New name");
+    expect((await mirror(PATH))!.content).not.toContain("Old name");
+  });
+
+  it("does not bring the old address of a renamed page back into search", async () => {
+    await putPage(storage, { slug: SLUG, type: "note", title: "T", markdown_body: body("herons") });
+    const before = { slug: SLUG, ...(await row()) };
+    const verdict = await raced(() => renamePage(storage, SLUG, "notes/new-home"));
+    expect(verdict).toEqual({ ok: false, superseded: true });
+    expect(await mirror(PATH)).toBeNull();
+    // And when the rename landed before the mirror even started.
+    expect(await mirrorPageVerdict(storage, before, { remote: false, embedFn })).toEqual({ ok: false, superseded: true });
+    expect(await mirror(PATH)).toBeNull();
+  });
+
+  it("still mirrors a page whose stored title differs from the caller's", async () => {
+    await putPage(storage, { slug: SLUG, type: "note", title: "Stored", markdown_body: body("herons") });
+    const page = { slug: SLUG, ...(await row()), title: "Caller's spelling" };
+    expect(await mirrorPageVerdict(storage, page, { remote: false, embedFn })).toEqual({ ok: true });
+    expect((await mirror(PATH))!.content).toContain("herons");
+    expect((await mirror(PATH))!.frontmatter["page_title"]).toBe("Stored");
+  });
+});
+
+/**
+ * Value: protects=the mirror backstop reaches every page and removes no live
+ * mirror; fails_when=empty pages use up the run's budget, or an orphan is
+ * dropped without looking at the page again; why_new=no test ran the backstop
+ * at its limit or against a concurrent restore; seam=none.
+ */
+describe("the mirror backstop", () => {
+  it("is not used up by empty pages that have nothing to index", async () => {
+    await putPage(storage, { slug: "notes/waiting", type: "note", title: "Waiting", markdown_body: body("herons") });
+    for (const n of [1, 2]) {
+      await putPage(storage, { slug: `notes/empty-${n}`, type: "note", markdown_body: "", allowEmptyBody: true });
+      await putPage(storage, { slug: `notes/no-truth-${n}`, type: "note", markdown_body: "", allowEmptyBody: true, compiled_truth: { a: null } });
+    }
+    await putPage(storage, { slug: "notes/older-truth", type: "note", title: "O", markdown_body: body("terns"), compiled_truth: { summary: "wading bird" } });
+    await storage.engine().query("UPDATE pages SET updated_at = NOW() - INTERVAL '1 day' WHERE slug IN ('notes/waiting', 'notes/older-truth')");
+    for (let i = 0; i < 2; i++) await reconcilePageMirrors(storage, { embedFn, maxPerRun: 1 });
+    expect(await mirror("page://notes/waiting")).not.toBeNull();
+    expect(await mirror("page-truth://notes/older-truth")).not.toBeNull();
+  });
+
+  it("still removes the old mirror of a page that became empty", async () => {
+    await putPage(storage, { slug: "notes/emptied", type: "note", title: "E", markdown_body: body("herons") });
+    await reconcilePageMirrors(storage, { embedFn });
+    await storage.engine().query("UPDATE pages SET title = NULL, markdown_body = '', content_hash = 'empty' WHERE slug = 'notes/emptied'");
+    await reconcilePageMirrors(storage, { embedFn });
+    expect(await mirror("page://notes/emptied")).toBeNull();
+  });
+
+  it("keeps the mirror of a page restored after it was listed as an orphan", async () => {
+    await putPage(storage, { slug: "notes/back", type: "note", title: "B", markdown_body: body("herons"), compiled_truth: { summary: "wading bird" } });
+    await reconcilePageMirrors(storage, { embedFn });
+    await deletePage(storage, "notes/back");
+    const engine = storage.engine();
+    const query = engine.query.bind(engine);
+    let listed = 0;
+    // The restore lands right after the backstop read its orphan lists.
+    engine.query = (async (sql: string, params?: unknown[]) => {
+      const r = await query(sql, params);
+      if (/LEFT JOIN pages p[\s\S]*p\.slug IS NULL AND d\.source_id IS NOT NULL/.test(sql) && ++listed === 2) {
+        engine.query = query as typeof engine.query;
+        await restorePage(storage, "notes/back", "test");
+      }
+      return r;
+    }) as typeof engine.query;
+    try {
+      await reconcilePageMirrors(storage, { embedFn });
+    } finally {
+      engine.query = query as typeof engine.query;
+    }
+    expect(listed).toBe(2);
+    expect(await mirror("page://notes/back")).not.toBeNull();
+    expect(await mirror("page-truth://notes/back")).not.toBeNull();
   });
 });

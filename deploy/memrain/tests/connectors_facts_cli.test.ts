@@ -117,6 +117,16 @@ describe("connectors facts --enable", () => {
     expect(await accountRow(VAULT)).toEqual({ facts_extraction: false, cap: 0 });
   });
 
+  it("refuses a file account and notes on its dry run that files are not read", async () => {
+    await registerSource(storage.engine(), { id: "files", kind: "drive", pathPrefix: "/files" });
+    await storage.engine().query(`UPDATE connector_accounts SET source_id = 'files' WHERE id = $1`, [B]);
+    expect(await runConnectorFacts({ accountId: B, enable: true, cap: "1", apply: true, storage, env: SAFE_ENV })).toBe(1);
+    expect(out.at(-1)).toContain("not available for files yet");
+    expect(await accountRow(B)).toEqual({ facts_extraction: false, cap: 0 });
+    expect(await runConnectorFacts({ accountId: B, storage, env: SAFE_ENV })).toBe(0);
+    expect(out.at(-1)).toContain("not available for files yet");
+  });
+
   it("refuses a cap outside (0, 20] and an --apply with nothing to apply", async () => {
     for (const cap of ["0", "20.5", "abc"]) {
       expect(await runConnectorFacts({ accountId: A, enable: true, cap, apply: true, storage, env: SAFE_ENV })).toBe(1);

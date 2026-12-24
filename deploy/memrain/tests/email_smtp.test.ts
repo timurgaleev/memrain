@@ -95,6 +95,12 @@ describe("smtp client", () => {
     await withServer({ mode: "starttls", auth: ["PLAIN"], user: "mailer", password: "s3cret-pass", replies: { rcpt: "550 5.1.1 no such user" } }, async (s) => {
       expect(await smtpSend(opts(s.port), env, DATA)).toEqual({ ok: false, code: "recipient_rejected", permanent: true, reply: 550 });
     });
+    // A server that will not relay for this account says nothing about the recipient: it must not count as a bounce.
+    for (const rcpt of ["550 5.7.1 Unable to relay", "554 Relay access denied"]) {
+      await withServer({ mode: "starttls", auth: ["PLAIN"], user: "mailer", password: "s3cret-pass", replies: { rcpt } }, async (s) => {
+        expect(await smtpSend(opts(s.port), env, DATA)).toEqual({ ok: false, code: "relay_denied", permanent: true, reply: Number(rcpt.slice(0, 3)) });
+      });
+    }
     await withServer({ mode: "starttls", auth: ["PLAIN"], user: "mailer", password: "s3cret-pass", replies: { rcpt: "451 4.3.0 try later" } }, async (s) => {
       expect(await smtpSend(opts(s.port), env, DATA)).toEqual({ ok: false, code: "deferred", permanent: false, reply: 451 });
     });
@@ -122,6 +128,23 @@ describe("smtp client", () => {
     await withServer({ mode: "plain" }, async (s) => {
       expect(await smtpSend(opts(s.port, { security: "none", user: null, password: null }), env, DATA)).toEqual({ ok: true });
     });
+  });
+
+  it("goes on to the host's next address when one does not answer, never past a certificate that fails", async () => {
+    // Nothing listens on ::1 at the fake server's port: it binds 127.0.0.1 only.
+    const two = async () => [{ address: "::1", family: 6 }, { address: "127.0.0.1", family: 4 }];
+    await withServer({ mode: "starttls", auth: ["PLAIN"], user: "mailer", password: "s3cret-pass" }, async (s) => {
+      expect(await smtpSend(opts(s.port, { lookup: two }), env, DATA)).toEqual({ ok: true });
+      expect(s.sessions).toHaveLength(1);
+    });
+    await withServer({ mode: "tls" }, async (s) => {
+      const same = async () => [{ address: "127.0.0.1", family: 4 }, { address: "127.0.0.1", family: 4 }];
+      expect(await smtpSend(opts(s.port, { security: "tls", host: "other.example.test", lookup: same }), env, DATA)).toMatchObject({ ok: false, code: "tls_failed" });
+      expect(s.sessions.length).toBeLessThanOrEqual(1);
+    });
+    // One private answer among several still refuses the host.
+    const mixed = async () => [{ address: "93.184.216.34", family: 4 }, { address: "10.0.0.5", family: 4 }];
+    expect(await smtpSend(opts(25, { allowPrivate: false, lookup: mixed }), env, DATA)).toEqual({ ok: false, code: "private_host", permanent: true });
   });
 
   it("sends nothing after its total deadline, even when the DNS answer comes later", async () => {

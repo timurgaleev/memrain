@@ -20,6 +20,11 @@ The values below live as CSS custom properties at the top of
   puts rows that need action at the top.
 - **Every empty list says what to do next.** "No accounts yet. Connect your mail
   on the Add account tab" beats "Nothing here".
+- **Loading, empty and failed look different.** Loading is a skeleton, empty is a
+  sentence, failed says why in plain words and has a Retry button. A failed
+  read is never shown as an empty list or as "off".
+- **Never "run this on the server"** when a safe route exists. What stays on the
+  server (a guard that is off) says so.
 - **Sized for long lists.** Lists page, search and stay one line per row; never
   design a view that only works for two rows.
 - **Dark only, calm.** One accent for action and selection; colour carries state,
@@ -29,12 +34,14 @@ The values below live as CSS custom properties at the top of
 
 Ten sidebar items (`src/lib/nav.ts`): Home, Ask, Library, Sources, Features,
 Spend, Activity, Sharing, Connect an app, Settings. An item with several pages
-shows them as a row of tab links under the sidebar item; each tab is its own
-hash route, so old links keep working.
+shows them as a row of tab links above the page title; each tab is its own
+hash route, so old links keep working. The row wraps on a phone. Pages few people
+open (Jobs, Request log, Calibration, Labelling, Office) wait behind More.
 
 - Page-level tabs are **links** (`nav.subnav`, `aria-current="page"`).
 - In-page tabs that switch a panel without changing the page use the `Tabs`
-  component (ARIA tablist).
+  component (ARIA tablist), below the title and its intro.
+- The frame is `AppShell`: a sidebar on a desktop, a menu button on a phone.
 
 ## Type
 
@@ -64,8 +71,9 @@ cover the common cases.
   `--bg-tertiary` (selected, raised). Borders `--border`, `--border-strong`.
 - Text: `--text-primary`, `--text-secondary`, `--text-muted` (still WCAG AA on
   every surface).
-- Accent `--accent` for primary buttons, the current item and focus. Links use
-  `--link`.
+- Accent `--accent` for the current item and focus. A filled button uses
+  `--accent-fill`, which white text can be read on; `--accent` is too light for
+  that. Links use `--link`.
 - State: `--success`, `--warning`, `--error`, each with `-weak` (resting
   surface), `-soft` (flagged surface) and `-line` (its border) tints, and
   `--warning-text`, `--error-text` for text on dark.
@@ -82,6 +90,23 @@ cover the common cases.
   `.btn-link` for an inline action. Aim for 44px touch targets on a phone.
 - **Badges and chips** carry a state word, never colour alone.
 - **InfoTip**: the (i) button. Glossary terms and long explanations live here.
+- **Confirm** (`useConfirm`): the page's own "are you sure?", never the browser's.
+  The title names the thing, the body says what stops and whether it can be
+  undone, the button repeats the action. Cancel has the focus.
+- **List filter** (`useListFilter`): search and "show more" for any list that can
+  pass a screen; the server pages lists that can pass a few hundred.
+- **Lines** (`.line-list`): name, one muted line under it, one action on the right.
+- **Phone tables** (`.stack-table`): each row becomes a card at 768px. The first
+  cell is `th scope="row"`; every other cell carries `data-label`.
+- **Waiting items** (`DecisionQueue`): a yes or no per item, or for several ticked
+  ones after one confirm. The careful answer is the first button. A failure is
+  named with its reason.
+- **Settings as sentences** (`InlineSetting`): a setting that belongs to a page sits
+  there as "Delete mail pages after 90 days". Settings keeps the full list.
+- **Where a value comes from** has one label, "Set on the server", with the
+  variable name behind its (i).
+- **Work names** (`workName`): a job, a cost row or a request is shown by its plain
+  name; the raw name sits behind the title or an (i).
 - **Toasts** confirm a save; errors stay inline next to what failed.
 - **Turn on** (`TurnOnSetting`): one button that flips a setting in place, with
   the passkey step-up when the setting needs one.

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { errorSentence } from "./lib/error-text.ts";
 import { ToolError, ToolShapeError } from "./lib/tool-result.ts";
 
 export type AsyncStatus = "loading" | "ok" | "error";
@@ -81,8 +82,7 @@ export function describeError(e: unknown): string {
     return e.suggestion ? `${base}. ${e.suggestion}` : base;
   }
   if (e instanceof ToolShapeError) return "The server answered in an unexpected shape.";
-  if (e instanceof Error) return e.message;
-  return String(e);
+  return errorSentence(e);
 }
 
 /** Keeps a value only after it has stopped changing for `ms`. */
@@ -119,10 +119,12 @@ export interface PagedList<T> extends AsyncState<{ items: T[] }> {
  * A list read a page at a time. The first page loads when `deps` change (a new
  * search starts over); `loadMore` appends the next page; `reload` and the poll
  * read again as many rows as are shown (up to PAGE_MAX), so a change made
- * further down the list does not drop the rows below the first page.
+ * further down the list does not drop the rows below the first page. A next
+ * page that is `expired` (the order it continues is gone) reads the whole list
+ * again, with the page asked for, in place of the rows shown.
  */
 export function usePagedList<T>(
-  fetchPage: (cursor: string | null, limit: number, signal: AbortSignal | null) => Promise<{ items: T[]; next: string | null }>,
+  fetchPage: (cursor: string | null, limit: number, signal: AbortSignal | null) => Promise<{ items: T[]; next: string | null; expired?: boolean }>,
   deps: readonly unknown[],
   opts: { pageSize?: number; intervalMs?: number } = {},
 ): PagedList<T> {
@@ -150,6 +152,11 @@ export function usePagedList<T>(
     setLoadingMore(true);
     fetchRef.current(next, pageSize, null).then(
       (page) => {
+        if (page.expired) {
+          shown.current = items.length + pageSize;
+          first.reload();
+          return;
+        }
         setExtra((prev) => {
           const kept = prev !== null && prev.base === base ? prev.items : [];
           shown.current = items.length + page.items.length;
@@ -159,7 +166,7 @@ export function usePagedList<T>(
       // A failed page appends nothing; the button stays for another try.
       () => undefined,
     ).finally(() => setLoadingMore(false));
-  }, [next, items, loadingMore, first.updatedAt, pageSize]);
+  }, [next, items, loadingMore, first.updatedAt, first.reload, pageSize]);
 
   return {
     status: first.status,

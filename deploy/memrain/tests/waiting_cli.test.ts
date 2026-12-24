@@ -78,7 +78,7 @@ describe("memrain waiting", () => {
     expect(r.code).toBe(1);
     expect(r.err).toContain("the newest mail, chat or calendar sync is 30 h old");
     expect(r.err).toContain("mail (google): needs_reconnect");
-    expect(r.err).toContain("Admin → Connections");
+    expect(r.err).toContain("Admin → Sources");
     // --stale shows the list anyway, marked as such.
     const stale = await run({ sub: "sweep" });
     expect(stale.code).toBe(0);

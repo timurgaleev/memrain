@@ -714,6 +714,17 @@ export function memberAccessFrom(bound: readonly unknown[], byId: ReadonlyMap<st
 }
 
 /**
+ * `memberAccess` and `throughMember` as one SQL condition, for a count over many
+ * credentials: false for one the verifier refuses. `bound` lists the SQL
+ * expressions that hold the member ids a credential names.
+ */
+export function membersAllow(...bound: string[]): string {
+  const ids = `unnest(ARRAY[${bound.join(", ")}]) AS named(id)`;
+  return `(NOT EXISTS (SELECT 1 FROM ${ids} JOIN members m ON m.id = named.id WHERE m.status <> 'enabled')` +
+    (memberRequired() ? ` AND EXISTS (SELECT 1 FROM ${ids} WHERE named.id IS NOT NULL))` : ")");
+}
+
+/**
  * The verifier's member step over a resolved access, pure: why the credential
  * is refused (it names no member where one is required, or a member it names
  * may not use it), or its grant with the member it acts as. The grant's reads

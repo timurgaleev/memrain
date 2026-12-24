@@ -1,14 +1,8 @@
 import { settingsApi } from "../api-settings.ts";
 import { useAsync } from "../hooks.ts";
-import { lockText, plainLabel, stateText, type SettingsReport, type SettingView } from "../lib/settings.ts";
+import { lockText, originLabel, plainLabel, stateText, type SettingsReport, type SettingView } from "../lib/settings.ts";
 import { InfoTip } from "./InfoTip.tsx";
 import { RestartButton } from "./RestartBanner.tsx";
-
-/** Where a value comes from, in the owner's words. */
-export function sourceWords(s: SettingView): string {
-  if (s.origin === "env" || s.origin === "env_empty") return "Server environment";
-  return s.origin === "db" ? "Saved here" : "Default";
-}
 
 // A setting's value as a card shows it: the value (or ON/OFF), where it comes
 // from (server environment, saved here, or the default), a waiting restart,
@@ -17,11 +11,11 @@ export function SettingSource({ s, value }: { s: SettingView | null | undefined;
   if (!s) return null;
   const state = stateText(s);
   const lock = lockText(s);
-  const words = sourceWords(s);
+  const words = originLabel(s);
   return (
     <span className="setting-meta setting-source">
       <span className={`setting-state state-${state.tone}`}>{value ?? state.text}</span>
-      <span className={`setting-origin origin-${words === "Saved here" ? "db" : words === "Default" ? "default" : "locked"}`}>{words}</span>
+      <span className={`setting-origin origin-${s.locked ? "locked" : s.origin === "db" ? "db" : "default"}`}>{words}</span>
       {s.pendingRestart && <span className="setting-tag tag-pending">Waiting for a restart</span>}
       <InfoTip label={plainLabel(s.label)}>
         {lock ?? (s.apply === "live" ? "A change saved here applies at once." : "A change saved here applies after Memrain restarts.")}

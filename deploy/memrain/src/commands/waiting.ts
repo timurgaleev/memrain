@@ -95,7 +95,7 @@ function line(l: OpenLoopRow): string {
   return `#${l.id} [${l.source_id}] ${l.summary} (since ${l.opened_at.slice(0, 10)}${due})`;
 }
 
-const FIX = "Reconnect or re-enable the account in Admin → Connections, and check that connector_sync is enabled "
+const FIX = "Reconnect or re-enable the account in Admin → Sources, and check that connector_sync is enabled "
   + "(`bun run src/cli.ts daemons status`; inside the container: `docker exec deploy-memrain-1 bun run src/cli.ts daemons status`). "
   + "Pass --stale to see the list anyway.";
 

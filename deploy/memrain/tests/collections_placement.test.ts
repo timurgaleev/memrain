@@ -446,7 +446,7 @@ describe("place route", () => {
       };
       const listing = await (await handleAdminConnectors(new Request(`${ORIGIN}/admin/api/connectors`), new URL(`${ORIGIN}/admin/api/connectors`), d))!.json() as Record<string, unknown>;
       expect(listing.access_model).toBe("collections");
-      expect((listing.sources as Array<Record<string, unknown>>).find((s) => s.id === "inbox")).toEqual({ id: "inbox", kind: "mailbox", collection_id: null });
+      expect((listing.sources as Array<Record<string, unknown>>).find((s) => s.id === "inbox")).toEqual({ id: "inbox", kind: "mailbox", collection_id: null, owner_only: false });
       expect((listing.collections as Array<{ id: string }>).map((c) => c.id)).toEqual(["personal", "work"]);
 
       const missing = await start({});

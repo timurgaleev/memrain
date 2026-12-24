@@ -7,9 +7,10 @@ import { describe, expect, it } from "bun:test";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { deletePage, putPage } from "../src/core/pages.ts";
-import { renderCalendarEvent, renderMailThread } from "../src/core/connectors/render.ts";
+import { renderCalendarEvent, renderChatDay, renderMailThread } from "../src/core/connectors/render.ts";
 import type { ConnectorContext, MailMessage } from "../src/core/connectors/model.ts";
-import { closeLoop, listLoops, muteLoop, recordLoopThread, sweepLoops, syncFreshness, type OpenLoopRow } from "../src/core/loops/store.ts";
+import { closeLoop, listLoops, muteLoop, ownerCloseLoop, recordLoopThread, sweepLoops, syncFreshness, type OpenLoopRow } from "../src/core/loops/store.ts";
+import { setDaemonEnabled } from "../src/core/daemons/controls.ts";
 import type { Storage } from "../src/core/storage.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
 
@@ -91,6 +92,114 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const [closed] = await listLoops(e, undefined, { status: "all" });
       expect(closed).toMatchObject({ status: "done", closed_by: "reply" });
     } finally { await db.close(); }
+  });
+
+  // Value: protects=a Teams mention listed before the mark; fails_when=the sweep takes a day that does not say whom its
+  // messages are to for one where nobody meant me, and drops it; why_new=the corpus has the verdict, not the row; seam=none
+  it("a chat loop from before messages said whom they are to stays as it is", async () => {
+    const { db, e } = await setup();
+    try {
+      const day = async (key: string, authors: string[]) => {
+        const loop = renderChatDay({ service: "teams_chat", accountLabel: ME }, {
+          workspace: "teams", channelId: key, channelName: key, day: "2026-11-13", direct: true,
+          messages: authors.map((name, i) => ({ id: `${key}${i}`, author: { name, email: null }, ts: `2026-11-13T0${i + 1}:00:00.000Z`, text: "Can you look?", threadId: null, fromSelf: false })),
+        }).loop!;
+        if (loop.kind !== "chat") throw new Error("no chat signals");
+        const { addressed: _mark, ...old } = loop;
+        await putPage(db.storage, { slug: `${SRC}/${key}`, markdown_body: key, source_id: SRC });
+        await recordLoopThread(e, { sourceId: SRC, slug: `${SRC}/${key}`, signals: { ...old, messages: old.messages.map(x => ({ ...x, toMe: true })) } });
+        await e.query(`INSERT INTO open_loops (source_id, dedup_key, loop_type, detector, kind, thread_ref, page_slug, summary, opened_at, last_activity_at)
+                       VALUES ($1, $2, 'unanswered_inbound', 'deterministic', 'chat', $3, $4, $4, '2026-11-13T01:00:00Z', '2026-11-13T02:00:00Z')`,
+          [SRC, `chat:${old.threadRef}:unanswered_inbound`, old.threadRef, `${SRC}/${key}`]);
+      };
+      await day("group", ["Ana", "Bob"]);
+      await day("direct", ["Ana"]);
+      expect(await sweepLoops(e, SRC, new Date(NOW.getTime() + 20 * 24 * H))).toMatchObject({ opened: 0, closed: 0 });
+      expect((await listLoops(e, undefined, { status: "all" })).map(l => [l.page_slug, l.status, l.closed_by]).sort()).toEqual([["mail/direct", "open", null], ["mail/group", "open", null]]);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=the judge reading the day the request was written; fails_when=a reply owed since Monday points at
+  // Tuesday's page, where others only talked to each other; why_new=no test spread one group over two days; seam=none
+  it("a group mention is owed on the page of its own day", async () => {
+    const { db, e } = await setup();
+    try {
+      // The state as the Teams sync writes it: every message says whether it is to the account.
+      const day = async (date: string, ts: string, author: string, text: string, toMe: boolean) => {
+        const loop = renderChatDay({ service: "teams_chat", accountLabel: ME }, {
+          workspace: "teams", channelId: "g1", channelName: "Release", day: date, direct: true,
+          messages: [{ id: date, author: { name: author, email: null }, ts, text, threadId: null, fromSelf: false }],
+        }).loop!;
+        if (loop.kind !== "chat") throw new Error("no chat signals");
+        await putPage(db.storage, { slug: `${SRC}/${date}`, markdown_body: text, source_id: SRC });
+        await recordLoopThread(e, { sourceId: SRC, slug: `${SRC}/${date}`, signals: { ...loop, addressed: true, messages: loop.messages.map(x => ({ ...x, toMe })) } });
+      };
+      await day("2026-11-13", "2026-11-13T09:00:00.000Z", "Ana", "Mark, can you review the plan?", true);
+      await day("2026-11-14", "2026-11-14T10:00:00.000Z", "Bob", "Did the build pass?", false);
+      expect(await sweepLoops(e, SRC, NOW)).toMatchObject({ opened: 1 });
+      expect((await openLoops(e)).map(l => [l.loop_type, l.page_slug, l.counterparty])).toEqual([["unanswered_inbound", `${SRC}/2026-11-13`, "Ana"]]);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=the owner's word on a promise; fails_when=any later mail in the thread reopens a dismissed one, closes
+  // or moves one the owner put back, or age does; why_new=the owner's done was tested on a reply owed; seam=none
+  it("a dismissed promise comes back only with a new promise, and no mail or age closes one the owner put back", async () => {
+    const { db, e } = await setup();
+    try {
+      const thread = [m("bob@example.com", [ME], 60, "Can we meet?"), m(ME, ["bob@example.com"], 50, "I will send you the agenda shortly.")];
+      const next = async (msg: MailMessage) => { thread.push(msg); await storeThread(db.storage, SRC, "prom", thread); return sweepLoops(e, SRC, NOW); };
+      const promise = async () => (await listLoops(e, undefined, { status: "all" })).filter(l => l.loop_type === "commitment_owed_by_me").map(l => [l.status, l.closed_by]);
+      await storeThread(db.storage, SRC, "prom", thread);
+      await sweepLoops(e, SRC, NOW);
+      const id = (await openLoops(e))[0]!.id;
+      await ownerCloseLoop(e, undefined, id, "not_needed");
+      await next(m("bob@example.com", [ME], 40, "The room changed."));
+      expect(await promise()).toEqual([["dropped", "owner_not_needed"]]);
+      await next(m(ME, ["bob@example.com"], 30, "I will send you the budget tomorrow."));
+      expect(await promise()).toEqual([["open", null]]);
+
+      await next(m(ME, ["bob@example.com"], 20, "Lunch is at noon."));
+      expect(await promise()).toEqual([["done", "reply"]]);
+      // Put back by the owner: whatever is written after that, the detector cannot tell whether it is about the promise.
+      await e.query(`UPDATE open_loops SET status = 'open', closed_at = NULL, closed_by = NULL, kept_at = $2 WHERE id = $1`, [id, new Date(NOW.getTime() - 10 * H).toISOString()]);
+      const row = async () => (await e.query(`SELECT status, last_activity_at::text AS at, evidence FROM open_loops WHERE id = $1`, [id])).rows[0]!;
+      const kept = await row();
+      for (const msg of [m("bob@example.com", [ME], 9, "The room is booked."), m(ME, ["bob@example.com"], 5, "Lunch is at one."), m(ME, ["bob@example.com"], 2, "I will call the caterer tomorrow.")]) {
+        await next(msg);
+        expect(await row()).toEqual(kept);
+      }
+      await sweepLoops(e, SRC, new Date(NOW.getTime() + 120 * 24 * H));
+      expect(await row()).toEqual(kept);
+      expect(await ownerCloseLoop(e, undefined, id, "done")).toMatchObject({ status: "done" });
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=an unanswered all-day invitation on its own day; fails_when=a date expires at midnight UTC, the
+  // evening before in New York; why_new=expiry was tested on timed meetings; seam=none
+  it("an all-day invitation is owed until its date ends for the reader, a timed one until it starts", async () => {
+    const { db, e } = await setup();
+    const tz = process.env.MEMRAIN_DIGEST_TIMEZONE;
+    process.env.MEMRAIN_DIGEST_TIMEZONE = "America/New_York";
+    try {
+      await registerSource(e, { id: "cal", kind: "calendar", pathPrefix: "cal/" });
+      for (const allDay of [true, false]) {
+        const page = renderCalendarEvent({ service: "google_calendar", accountLabel: ME }, {
+          id: `d${allDay}`, iCalUID: `d${allDay}@x`, title: allDay ? "Fair" : "Call", description: null, location: null, start: "2026-12-22T00:00:00.000Z", end: null, allDay, status: "confirmed",
+          organizer: { name: "Bob", email: "bob@example.com" }, attendees: [{ name: null, email: ME, response: "needsAction" }], recurrence: null,
+        });
+        await putPage(db.storage, { slug: `cal/${page.slug}`, markdown_body: page.body, source_id: "cal", compiled_truth: page.truth });
+        await recordLoopThread(e, { sourceId: "cal", slug: `cal/${page.slug}`, signals: page.loop! });
+      }
+      const owed = async (now: string) => { await sweepLoops(e, "cal", new Date(now)); return (await openLoops(e, ["cal"])).map(l => l.summary).sort(); };
+      expect(await owed("2026-12-20T12:00:00Z")).toHaveLength(2);
+      const allDayOnly = await owed("2026-12-22T02:00:00Z");
+      expect(allDayOnly).toEqual([expect.stringContaining("Fair")]);
+      expect(await owed("2026-12-23T04:59:00Z")).toEqual(allDayOnly);
+      expect(await owed("2026-12-23T05:01:00Z")).toEqual([]);
+    } finally {
+      if (tz === undefined) delete process.env.MEMRAIN_DIGEST_TIMEZONE; else process.env.MEMRAIN_DIGEST_TIMEZONE = tz;
+      await db.close();
+    }
   });
 
   it("an open loop with no activity for 90 days goes stale and leaves the list; a younger one stays", async () => {
@@ -487,6 +596,80 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect((await openLoops(e, ["cal"]))[0]).toMatchObject({ loop_type: "rsvp_owed", due_at: at(48) });
       await sweepLoops(e, "cal", new Date(NOW.getTime() + 49 * H));
       expect((await listLoops(e, ["cal"], { status: "all" }))[0]).toMatchObject({ status: "stale", closed_by: "expired" });
+    } finally { await db.close(); }
+  });
+
+  it("opens an answer that also asks for something and keeps a bare one quiet, with the reply judge on and off", async () => {
+    // Value: protects=a request inside an answer is stored and opened, whoever judges later; fails_when=the signal is
+    // dropped on the way to loop_threads, or a judge switch changes what the free detector lists; why_new=the detector
+    // corpus never stores a thread; seam=none
+    const { db, e } = await setup();
+    try {
+      const answer = (subject: string, body: string) => [m(ME, ["bob@example.com"], 80, "Can you send me the contract?", subject), m("bob@example.com", [ME], 30, body, subject)];
+      for (const on of [false, true]) {
+        await setDaemonEnabled(e, { daemon: "loops_reply_judge", enabled: on, by: "test" });
+        await storeThread(db.storage, SRC, `asks-${on}`, answer(`Asks ${on}`, "Attached. Please sign and return it."));
+        await storeThread(db.storage, SRC, `bare-${on}`, answer(`Bare ${on}`, "Attached."));
+        expect(await sweepLoops(e, SRC, NOW)).toMatchObject({ opened: 1 });
+      }
+      expect((await openLoops(e, [SRC])).map(l => l.summary).sort()).toEqual([`Reply owed to bob@example.com: "Asks false"`, `Reply owed to bob@example.com: "Asks true"`]);
+    } finally { await db.close(); }
+  });
+
+  it("a series the owner closed stays closed when only its listed window rolls, and reopens when the event changes", async () => {
+    // Value: protects=an owner's "not needed" on a recurring invitation; fails_when=the weekly relist, which moves the
+    // listed occurrences, counts as the event changing; why_new=the RSVP tests re-sweep unchanged signals only; seam=none
+    const { db, e } = await setup();
+    try {
+      await registerSource(e, { id: "cal", kind: "calendar", pathPrefix: "cal/" });
+      const at = (days: number) => new Date(NOW.getTime() + days * 24 * H).toISOString();
+      const store = async (firstDay: number, over: { title?: string; me?: boolean } = {}) => {
+        const page = renderCalendarEvent({ service: "google_calendar", accountLabel: ME }, {
+          id: "roll", iCalUID: "roll@x", title: over.title ?? "Weekly", description: null, location: null, start: at(-60), end: null, allDay: false, status: "confirmed",
+          organizer: { name: "Bob", email: "bob@example.com" }, attendees: over.me === false ? [] : [{ name: null, email: ME, response: "needsAction" }],
+          recurrence: ["RRULE:FREQ=WEEKLY"], occurrences: [0, 7, 14].map(d => ({ start: at(firstDay + d), end: null, status: "confirmed" as const })),
+        });
+        await putPage(db.storage, { slug: `cal/${page.slug}`, markdown_body: page.body, source_id: "cal" });
+        await recordLoopThread(e, { sourceId: "cal", slug: `cal/${page.slug}`, signals: page.loop! });
+        await sweepLoops(e, "cal", NOW);
+        return (await listLoops(e, ["cal"], { status: "all" }))[0]!;
+      };
+      const first = await store(1);
+      expect(first).toMatchObject({ status: "open", due_at: at(1) });
+      await ownerCloseLoop(e, undefined, first.id, "not_needed");
+      // The row is one from before the all-day flag was stored: gaining it is no change either.
+      await e.query(`UPDATE loop_threads SET signals = signals - 'allDay'`);
+      expect(await store(8)).toMatchObject({ status: "dropped", closed_by: "owner_not_needed" });
+      // The rolled window is stored all the same: the next due time is read from it.
+      expect((await e.query<{ first: string }>(`SELECT signals->'occurrences'->>0 AS first FROM loop_threads`)).rows[0]!.first).toBe(at(8));
+      expect(await store(8, { title: "Weekly, new room" })).toMatchObject({ status: "open", due_at: at(8) });
+      // Taken off the invitation: nothing is owed any more.
+      expect(await store(8, { title: "Weekly, new room", me: false })).toMatchObject({ status: "dropped", closed_by: "cancelled" });
+    } finally { await db.close(); }
+  });
+
+  it("an expired series invitation is owed again once a later occurrence is listed", async () => {
+    // Value: protects=a series extended after its listed end; fails_when=an expired loop needs a changed event to
+    // reopen; why_new=occurrences alone no longer count as a change; seam=none
+    const { db, e } = await setup();
+    try {
+      await registerSource(e, { id: "cal", kind: "calendar", pathPrefix: "cal/" });
+      const at = (h: number) => new Date(NOW.getTime() + h * H).toISOString();
+      const store = async (starts: number[], now: Date) => {
+        const page = renderCalendarEvent({ service: "google_calendar", accountLabel: ME }, {
+          id: "ext", iCalUID: "ext@x", title: "Course", description: null, location: null, start: at(-24), end: null, allDay: false, status: "confirmed",
+          organizer: { name: "Bob", email: "bob@example.com" }, attendees: [{ name: null, email: ME, response: "needsAction" }],
+          recurrence: ["RRULE:FREQ=WEEKLY"], occurrences: starts.map(h => ({ start: at(h), end: null, status: "confirmed" as const })),
+        });
+        await putPage(db.storage, { slug: `cal/${page.slug}`, markdown_body: page.body, source_id: "cal" });
+        await recordLoopThread(e, { sourceId: "cal", slug: `cal/${page.slug}`, signals: page.loop! });
+        await sweepLoops(e, "cal", now);
+        return (await listLoops(e, ["cal"], { status: "all" }))[0]!;
+      };
+      await store([24], NOW);
+      const later = new Date(NOW.getTime() + 25 * H);
+      expect(await store([24], later)).toMatchObject({ status: "stale", closed_by: "expired" });
+      expect(await store([24, 72], later)).toMatchObject({ status: "open", due_at: at(72) });
     } finally { await db.close(); }
   });
 

@@ -9,7 +9,7 @@
  * failed reconcile), the mass-delete hold, a vanished secondary calendar,
  * and a refused refresh that parks the account.
  */
-import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, spyOn } from "bun:test";
 import { collect } from "./helpers/collections.ts";
 import { randomBytes } from "node:crypto";
 import { storageEngines } from "./helpers/storage-engines.ts";
@@ -22,7 +22,7 @@ import { setOAuthClient } from "../src/core/connectors/oauth-clients.ts";
 import { completeConnect, ConnectError, connectorCallbackUri, startConnect, type ConnectDeps } from "../src/core/connectors/oauth-connect.ts";
 import { builtinProviders, ProviderRegistry } from "../src/core/connectors/providers.ts";
 import { ConnectorClient } from "../src/core/connectors/client.ts";
-import { readCursor, writeCursor } from "../src/core/connectors/sync-store.ts";
+import { readCursor, retryHeldItems, writeCursor } from "../src/core/connectors/sync-store.ts";
 import { runConnectorSync, type SyncAccount } from "../src/core/connectors/sync-engine.ts";
 import { connectorRuntime } from "../src/core/connectors/runtime.ts";
 import { readAccountRun } from "../src/core/connectors/account-status.ts";
@@ -30,7 +30,8 @@ import { checkDuplicatePages } from "../src/core/doctor-ops.ts";
 import { accountRef, shortHash } from "../src/core/connectors/model.ts";
 import { GOOGLE_CALENDAR_READONLY, googleProvider } from "../src/core/connectors/google/provider.ts";
 import { calendarStream, googleCalendarAdapter, listGoogleCalendars, parsePassCursor, seriesEndedBefore } from "../src/core/connectors/google/calendar.ts";
-import { _resetLimitersForTesting } from "../src/core/connectors/limiter.ts";import type { Engine } from "../src/core/engine/interface.ts";
+import { _resetLimitersForTesting } from "../src/core/connectors/limiter.ts";
+import type { Engine } from "../src/core/engine/interface.ts";
 import type { Storage } from "../src/core/storage.ts";
 import { deterministicEmbed } from "./det-embed.ts";
 
@@ -583,7 +584,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
           return Reflect.get(target, prop, receiver);
         },
       });
-      await expect(run(flaky, world, account.id)).rejects.toThrow("connection reset");
+      expect(await run(flaky, world, account.id)).toMatchObject({ status: "partial", stop_reason: "items_failed", counts: { items_failed: 1 } });
       expect(await storedToken(e, account.id, "primary")).toBeNull();
 
       const result = await run(db.storage, world, account.id, ENV, T0 + 60_000);
@@ -609,8 +610,10 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         return q.get("pageToken") === PAGE_TOKEN ? { status: 200, body: page2 } : "eventsFullPage1";
       };
       let failOnce = true;
-      const failing = new Proxy(e, {
+      // The reconcile commits with the run's own check, so its transaction fails too.
+      const flakyEngine = (db: Engine): Engine => new Proxy(db, {
         get(target, prop, receiver) {
+          if (prop === "transaction") return (fn: (tx: Engine) => Promise<unknown>) => target.transaction((tx) => fn(flakyEngine(tx)));
           if (prop !== "query") return Reflect.get(target, prop, receiver);
           return async (sql: string, params?: unknown[]) => {
             if (failOnce && sql.includes("last_seen_at <")) {
@@ -621,6 +624,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
           };
         },
       });
+      const failing = flakyEngine(e);
       const flaky = new Proxy(db.storage, {
         get(target, prop, receiver) {
           if (prop === "engine") return () => failing;
@@ -932,6 +936,236 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         `SELECT external_id, last_error FROM connector_items WHERE account_id = $1 AND fail_count > 0`, [account.id])).rows;
       expect(failed).toHaveLength(1);
       expect(JSON.stringify(failed)).not.toContain("left0abc");
+    } finally { await db.close(); }
+  });
+
+  const TEAM = "team0abc123@group.calendar.google.com";
+  const timed = (id: string, etag: string, startMs: number, summary: string) => ({
+    id, iCalUID: `${id}@google.com`, status: "confirmed", etag: `"${etag}"`, summary,
+    start: { dateTime: new Date(startMs).toISOString() }, end: { dateTime: new Date(startMs + 1_800_000).toISOString() },
+  });
+  const list = (items: unknown[], token = "next") => ({ status: 200, body: { kind: "calendar#events", nextSyncToken: token, items } as Record<string, unknown> });
+
+  // Value: protects=an event on two of the account's calendars keeps updating from the primary copy, and an older copy
+  // on the other calendar never puts old details back, whichever is listed first; fails_when=both copies settle as
+  // duplicates of each other, or the last one listed wins; why_new=no test changed an event that has two copies.
+  it("keeps an event on two calendars up to date from its primary copy", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const served: Record<string, unknown[]> = {
+        primary: [timed("shared0001", "1", T0 + DAY, "Budget call")],
+        [TEAM]: [timed("shared0001", "1", T0 + DAY, "Budget call")],
+      };
+      const world: GoogleWorld = { calls: [], events: (cal) => list(served[cal] ?? []) };
+      const account = await connect(db.storage, world);
+      await e.query(`UPDATE connector_accounts SET config = $2::text::jsonb WHERE id = $1`, [account.id, JSON.stringify({ calendars: [TEAM] })]);
+      const slug = pageSlug("shared0001@google.com");
+      const title = async () => (await e.query<{ title: string }>(`SELECT title FROM pages WHERE slug = $1 AND deleted_at IS NULL`, [slug])).rows.map(r => r.title);
+      expect((await run(db.storage, world, account.id)).status).toBe("success");
+      expect(await title()).toEqual(["Budget call"]);
+
+      // Moved: the primary says so at once, the other calendar still lists the old details under a new version.
+      served.primary = [timed("shared0001", "3", T0 + 5 * DAY, "Budget call MOVED")];
+      served[TEAM] = [timed("shared0001", "2", T0 + DAY, "Budget call")];
+      expect((await run(db.storage, world, account.id, ENV, T1)).counts.pages_written).toBe(1);
+      expect(await title()).toEqual(["Budget call MOVED"]);
+      // Only the stale copy is listed: nothing changes.
+      served.primary = [];
+      served[TEAM] = [timed("shared0001", "2b", T0 + DAY, "Budget call")];
+      expect((await run(db.storage, world, account.id, ENV, T1 + DAY)).counts.pages_written).toBe(0);
+      expect(await title()).toEqual(["Budget call MOVED"]);
+      expect(await count(e, `SELECT count(*)::int AS n FROM pages WHERE slug LIKE 'calendar/%'`)).toBe(1);
+      expect(await count(e, `SELECT count(*)::int AS n FROM connector_items WHERE account_id = $1 AND deleted_upstream_at IS NULL`, [account.id])).toBe(2);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=an event taken off the primary calendar but still on the other one stays, and is written from the
+  // copy that is left from then on; fails_when=the page is deleted with its first copy or freezes at its last text.
+  it("writes an event from its remaining calendar once the primary copy is gone", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const served: Record<string, unknown[]> = {
+        primary: [timed("shared0002", "1", T0 + DAY, "Planning")],
+        [TEAM]: [timed("shared0002", "1", T0 + DAY, "Planning")],
+      };
+      const world: GoogleWorld = { calls: [], events: (cal) => list(served[cal] ?? []) };
+      const account = await connect(db.storage, world);
+      await e.query(`UPDATE connector_accounts SET config = $2::text::jsonb WHERE id = $1`, [account.id, JSON.stringify({ calendars: [TEAM] })]);
+      await run(db.storage, world, account.id);
+      served.primary = [{ id: "shared0002", status: "cancelled" }];
+      served[TEAM] = [];
+      await run(db.storage, world, account.id, ENV, T1);
+      served.primary = [];
+      served[TEAM] = [timed("shared0002", "2", T0 + 3 * DAY, "Planning, new room")];
+      await run(db.storage, world, account.id, ENV, T1 + DAY);
+      expect((await e.query<{ title: string }>(`SELECT title FROM pages WHERE slug = $1 AND deleted_at IS NULL`, [pageSlug("shared0002@google.com")])).rows.map(r => r.title))
+        .toEqual(["Planning, new room"]);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a page two calendars share follows the copy that writes it: once that copy is deleted, or its
+  // calendar is deselected or can no longer be read, the page takes the other copy's details although that calendar
+  // lists nothing new; fails_when=a former writer still counts as the writer, a lost calendar keeps its turn, or the
+  // page waits for the other copy to change; why_new=the test above changes the remaining copy itself.
+  it.each(["deleted", "deselected", "unreadable"] as const)("rewrites a shared page from the copy that is left when the writing one is %s", async (lost) => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const OTHER = "other0abc12@group.calendar.google.com";
+      const mine = timed("shared0003", "1", T0 + 9 * DAY, "Offsite, other calendar");
+      const served: Record<string, unknown[] | null> = { [OTHER]: [mine] };
+      const world: GoogleWorld = {
+        calls: [],
+        events: (cal) => {
+          const items = served[cal];
+          return items === null ? { status: 404, body: { error: { code: 404, errors: [{ reason: "notFound" }] } } } : list(items ?? []);
+        },
+        event: (cal, id) => (cal === OTHER && id === "shared0003" ? { status: 200, body: mine } : { status: 404, body: { error: { code: 404 } } }),
+      };
+      const account = await connect(db.storage, world);
+      const select = (calendars: string[]) => e.query(`UPDATE connector_accounts SET config = $2::text::jsonb WHERE id = $1`, [account.id, JSON.stringify({ calendars })]);
+      const title = async () => (await e.query<{ title: string }>(`SELECT title FROM pages WHERE slug = $1 AND deleted_at IS NULL`, [pageSlug("shared0003@google.com")])).rows.map(r => r.title);
+      const asked = () => world.calls.filter(c => c.url.pathname.endsWith("/events/shared0003")).length;
+      await select([TEAM, OTHER]);
+      // The other calendar's copy writes the page first, then the team calendar's, which goes before it, takes over.
+      await run(db.storage, world, account.id);
+      expect(await title()).toEqual(["Offsite, other calendar"]);
+      served[OTHER] = [];
+      served[TEAM] = [timed("shared0003", "1", T0 + 9 * DAY, "Offsite, team calendar")];
+      await run(db.storage, world, account.id, ENV, T0 + DAY);
+      expect(await title()).toEqual(["Offsite, team calendar"]);
+      expect(asked()).toBe(0);
+
+      served[TEAM] = lost === "deleted" ? [{ id: "shared0003", status: "cancelled" }] : lost === "unreadable" ? null : [];
+      if (lost === "deselected") await select([OTHER]);
+      // A calendar counts as unreadable once its failure is held, not on its first refusal.
+      for (let day = 2; day < 2 + (lost === "unreadable" ? 3 : 1); day++) await run(db.storage, world, account.id, ENV, T0 + day * DAY);
+      expect(await title()).toEqual(["Offsite, other calendar"]);
+      expect(asked()).toBe(1);
+      // Settled: later runs ask for nothing.
+      if (lost === "deleted") served[TEAM] = [];
+      await run(db.storage, world, account.id, ENV, T0 + 6 * DAY);
+      expect(asked()).toBe(1);
+      expect(await title()).toEqual(["Offsite, other calendar"]);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a shared page whose remaining copy is refused, or lies outside the window, still knows which copy wrote
+  // it, so the page takes the other copy's details once that one can be read; fails_when=the attempt itself counts as
+  // the handover; why_new=the test above hands over at the first try.
+  it.each(["refused", "released"] as const)("still rewrites a shared page later when its remaining copy is %s at first", async (answer) => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const OTHER = "other0abc12@group.calendar.google.com";
+      const mine = timed("shared0004", "1", T0 + 9 * DAY, "Offsite, other calendar");
+      const served: Record<string, unknown[]> = { [OTHER]: [mine] };
+      let event: ReturnType<NonNullable<GoogleWorld["event"]>> = answer === "refused"
+        ? { status: 403, body: { error: { code: 403, errors: [{ reason: "forbidden" }] } } }
+        : { status: 200, body: timed("shared0004", "1", T0 - 400 * DAY, "Offsite, other calendar") };
+      const world: GoogleWorld = { calls: [], events: (cal) => list(served[cal] ?? []), event: () => event };
+      const account = await connect(db.storage, world);
+      const select = (calendars: string[]) => e.query(`UPDATE connector_accounts SET config = $2::text::jsonb WHERE id = $1`, [account.id, JSON.stringify({ calendars })]);
+      const title = async () => (await e.query<{ title: string }>(`SELECT title FROM pages WHERE slug = $1 AND deleted_at IS NULL`, [pageSlug("shared0004@google.com")])).rows.map(r => r.title);
+      const writers = async () => (await e.query<{ id: string }>(`SELECT external_id AS id FROM connector_items WHERE account_id = $1 AND content_hash IS NOT NULL`, [account.id])).rows.map(r => r.id);
+      await select([TEAM, OTHER]);
+      await run(db.storage, world, account.id);
+      served[OTHER] = [];
+      served[TEAM] = [timed("shared0004", "1", T0 + 9 * DAY, "Offsite, team calendar")];
+      await run(db.storage, world, account.id, ENV, T0 + DAY);
+      const before = await writers();
+      expect(before).toHaveLength(1);
+
+      served[TEAM] = [];
+      await select([OTHER]);
+      await run(db.storage, world, account.id, ENV, T0 + 2 * DAY);
+      expect(await title()).toEqual(["Offsite, team calendar"]);
+      expect(await writers()).toEqual(before);
+
+      event = { status: 200, body: mine };
+      if (answer === "refused") await retryHeldItems(e, account.id, new Date(T0 + 3 * DAY));
+      await run(db.storage, world, account.id, ENV, T0 + 3 * DAY);
+      expect(await title()).toEqual(["Offsite, other calendar"]);
+      const after = await writers();
+      expect(after).toHaveLength(1);
+      expect(after).not.toEqual(before);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a first import of events nobody shares costs no statement for other copies, and a run reads the
+  // unreadable calendars once however many shared events change; fails_when=each event clears the marks of copies it
+  // does not have, or asks again; why_new=no test counted the statements.
+  it("asks nothing extra for an event without another copy, and for the unreadable calendars once a run", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const events = (v: string, what: string) => [1, 2, 3].map((i) => timed(`shared001${i}`, v, T0 + i * DAY, `${what} ${i}`));
+      const served: Record<string, unknown[]> = { primary: events("1", "Review") };
+      const world: GoogleWorld = { calls: [], events: (cal) => list(served[cal] ?? []) };
+      const account = await connect(db.storage, world);
+      await e.query(`UPDATE connector_accounts SET config = $2::text::jsonb WHERE id = $1`, [account.id, JSON.stringify({ calendars: [TEAM] })]);
+      const asked = spyOn(e, "query");
+      const statements = (re: RegExp) => asked.mock.calls.filter(([sql]) => re.test(sql)).length;
+      try {
+        await run(db.storage, world, account.id);
+        expect(statements(/^\s*UPDATE connector_items SET content_hash = NULL/)).toBe(0);
+        served[TEAM] = events("1", "Review");
+        await run(db.storage, world, account.id, ENV, T0 + 3_600_000);
+        asked.mockClear();
+        served.primary = events("2", "Moved review");
+        served[TEAM] = events("2", "Moved review");
+        expect((await run(db.storage, world, account.id, ENV, T0 + 7_200_000)).counts.items).toBe(6);
+        expect(statements(/held_reason IS NOT NULL AND page_slug IS NULL/)).toBe(1);
+      } finally { asked.mockRestore(); }
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a past event the owner chose to keep outlives the weekly relist, whose window it left, while an
+  // event of the same age that the calendar no longer has goes; fails_when=older than the window counts as deleted, or
+  // nothing old is ever deleted; why_new=the relist test above has no event older than its window.
+  it("does not take a kept event that left the window for a deleted one", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const kept = timed("old00001", "1", T0 - 25 * DAY, "Kept meeting");
+      const gone = timed("old00002", "1", T0 - 24 * DAY, "Removed meeting");
+      let items: unknown[] = [kept, gone, timed("new00001", "1", T0 + 20 * DAY, "Next")];
+      const world: GoogleWorld = { calls: [], events: (_c, q) => list(q.get("syncToken") ? [] : items) };
+      const account = await connect(db.storage, world);
+      await e.query(`UPDATE connector_accounts SET config = config || '{"retention_days":30}'::jsonb WHERE id = $1`, [account.id]);
+      await run(db.storage, world, account.id);
+      // What "Keep" leaves on a page past its window (rejectHeldDeletes).
+      await e.query(`UPDATE connector_items SET held_reason = 'retention_kept' WHERE account_id = $1 AND external_id LIKE '%:old0000_'`, [account.id]);
+      items = items.filter(i => i !== gone);
+      await run(db.storage, world, account.id, ENV, T0 + 9 * DAY);
+      const live = (uid: string) => count(e, `SELECT count(*)::int AS n FROM pages WHERE slug = $1 AND deleted_at IS NULL`, [pageSlug(`${uid}@google.com`)]);
+      expect(await live("old00001")).toBe(1);
+      expect(await live("old00002")).toBe(0);
+      expect(await live("new00001")).toBe(1);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=the notice on a calendar that answered 404 closes when the calendar reads again; fails_when=its hold
+  // stays open for good because no event ever carries the calendar's own id.
+  it("closes a calendar's failure once the calendar lists again", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      let shared = false;
+      const world: GoogleWorld = {
+        calls: [],
+        events: (cal) => (cal === TEAM && !shared ? { status: 404, body: { error: { code: 404, errors: [{ reason: "notFound" }] } } } : list([])),
+      };
+      const account = await connect(db.storage, world);
+      await e.query(`UPDATE connector_accounts SET config = $2::text::jsonb WHERE id = $1`, [account.id, JSON.stringify({ calendars: [TEAM] })]);
+      await run(db.storage, world, account.id);
+      const failing = () => count(e, `SELECT count(*)::int AS n FROM connector_items WHERE account_id = $1 AND (fail_count > 0 OR held_reason IS NOT NULL)`, [account.id]);
+      expect(await failing()).toBe(1);
+      shared = true;
+      await run(db.storage, world, account.id, ENV, T1);
+      expect(await failing()).toBe(0);
     } finally { await db.close(); }
   });
 });

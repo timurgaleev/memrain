@@ -130,6 +130,8 @@ export interface ConnectorProvider {
    * tenant, else `default`.
    */
   tenant?: { default: string };
+  /** The provider's client secrets end on a date it shows when one is created (Microsoft Entra: 24 months at most). */
+  clientSecretEnds?: true;
   /**
    * Scopes the provider may leave out of a grant, or add to it, without
    * changing what the grant allows (Microsoft's OpenID Connect scopes). The

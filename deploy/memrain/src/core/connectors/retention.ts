@@ -76,6 +76,7 @@ import {
   RETENTION_CONFIRMED,
   RETENTION_HELD,
   RETENTION_KEPT,
+  RunEnded,
 } from "./sync-store.ts";
 
 export const CONNECTOR_DELETE_SOURCE_TYPE = "connector-delete";
@@ -392,6 +393,7 @@ async function deleteOwnedPage(
  * Hard-delete one connector page of this account, with a text-free receipt.
  * A page that is not this account's connector page is refused untouched. For
  * retention, a page a person edited is detached instead (see the header).
+ * `fence` runs last, as in deleteStaleParts.
  */
 export async function hardDeleteConnectorPage(
   storage: Storage,
@@ -405,6 +407,7 @@ export async function hardDeleteConnectorPage(
     /** The page's parts by slug, as the caller saw them; any difference refuses the delete. */
     expectedPartHashes?: ReadonlyMap<string, string>;
   },
+  fence?: (tx: Engine) => Promise<void>,
 ): Promise<HardDeleteResult> {
   const engine = storage.engine();
   await assertConnectorSource(engine, scope.sourceId);
@@ -423,6 +426,7 @@ export async function hardDeleteConnectorPage(
         pages_updated: [],
         summary: JSON.stringify({ reason: item.reason, account: scope.accountRef, page: hash(`slug:${item.slug}`) }),
       });
+      await fence?.(tx);
       return { deleted: false, refused: "human_edited", detached: true, counts: { ...EMPTY_COUNTS } };
     }
     await logIngest(tx, {
@@ -438,6 +442,7 @@ export async function hardDeleteConnectorPage(
         counts,
       }),
     });
+    await fence?.(tx);
     return { deleted: true, counts };
   });
 }
@@ -449,13 +454,15 @@ export async function hardDeleteConnectorPage(
  * page are written, so nothing still links to what goes; a later write that
  * needs a part again revives it. Fenced like every connector delete: only this
  * account's connector pages in a connector source; on any other source it does
- * nothing.
+ * nothing. `fence` runs last in the transaction, after its page locks: it
+ * throws when the caller may no longer write.
  */
 export async function deleteStaleParts(
   storage: Storage,
   scope: ConnectorScope,
   parentSlug: string,
   keep: readonly string[],
+  fence?: (tx: Engine) => Promise<void>,
 ): Promise<{ parts: number }> {
   const engine = storage.engine();
   const none = { parts: 0 };
@@ -486,6 +493,7 @@ export async function deleteStaleParts(
       pages_updated: [],
       summary: JSON.stringify({ reason: "part_superseded", account: scope.accountRef, page: hash(`slug:${parentSlug}`), parts, soft_deleted: { pages, counts } }),
     });
+    await fence?.(tx);
     return { parts };
   });
 }
@@ -624,9 +632,15 @@ async function softDeletePages(tx: Engine, slugs: readonly string[], sourceId: s
  * text-free receipt. The page stays restorable with page_restore until the
  * purge hard-deletes it once it has been deleted longer than
  * PAGE_SOFT_DELETE_TTL_HOURS, retiring the facts written on it then. A page
- * that is not this account's connector page is refused untouched.
+ * that is not this account's connector page is refused untouched. `fence` runs
+ * last, as in deleteStaleParts.
  */
-export async function softDeleteUpstreamPage(storage: Storage, scope: ConnectorScope, item: { slug: string; externalId?: string }): Promise<UpstreamDeleteResult> {
+export async function softDeleteUpstreamPage(
+  storage: Storage,
+  scope: ConnectorScope,
+  item: { slug: string; externalId?: string },
+  fence?: (tx: Engine) => Promise<void>,
+): Promise<UpstreamDeleteResult> {
   const engine = storage.engine();
   await assertConnectorSource(engine, scope.sourceId);
   return deadlockSafeTransaction(engine, async (tx) => {
@@ -649,6 +663,7 @@ export async function softDeleteUpstreamPage(storage: Storage, scope: ConnectorS
         }),
       });
     }
+    await fence?.(tx);
     return { deleted: true, pages };
   });
 }
@@ -728,6 +743,8 @@ export interface RetentionSweepResult {
   held: number;
   /** More pages could have gone than this run's limit. */
   more: boolean;
+  /** The sync run ended in the middle (RunEnded): what was not deleted by then stays. */
+  stopped: boolean;
 }
 
 export interface RetentionSweepOptions {
@@ -739,6 +756,8 @@ export interface RetentionSweepOptions {
   env?: NodeJS.ProcessEnv;
   now?: () => number;
   limit?: number;
+  /** The sync run's fence, checked in the transaction of every write: it throws RunEnded once the run is over. */
+  fence?: (tx: Engine) => Promise<void>;
 }
 
 type DueState = "fresh" | "orphan" | "upstream" | "held" | "confirmed" | "kept";
@@ -759,6 +778,9 @@ type DueState = "fresh" | "orphan" | "upstream" | "held" | "confirmed" | "kept";
  * (holdOrphanRetentionDeletes), so it is never deleted past the guard and
  * never waits without a notice. A held or confirmed item whose page is no
  * longer due, because the window grew, is released.
+ *
+ * Every write commits under `fence`, so a pause or a disconnect in the middle
+ * stops the sweep there, and what went before it is still reported.
  */
 export async function sweepRetention(storage: Storage, scope: ConnectorScope, opts: RetentionSweepOptions): Promise<RetentionSweepResult> {
   const engine = storage.engine();
@@ -792,7 +814,6 @@ export async function sweepRetention(storage: Storage, scope: ConnectorScope, op
       [scope.sourceId, scope.accountRef, kind, cutoff, opts.accountId, [...DELETION_STATES]],
     )).rows);
   }
-  await releaseRetentionHolds(engine, opts.accountId, due.filter(d => d.state === "held" || d.state === "confirmed").map(d => d.slug));
   const slugsIn = (state: DueState) => due.filter(d => d.state === state).map(d => d.slug);
   const fresh = slugsIn("fresh");
   // A page no item maps to (its sync state was forgotten) counts toward the
@@ -806,27 +827,37 @@ export async function sweepRetention(storage: Storage, scope: ConnectorScope, op
     : massDeleteVerdict(newlyDue, await count(engine,
       `SELECT count(*)::int AS n FROM pages p WHERE ${ownedPageScope} AND p.compiled_truth->>'part_of' IS NULL AND p.deleted_at IS NULL`,
       [scope.sourceId, scope.accountRef]), env);
-  if (verdict.held) {
-    await holdRetentionDeletes(engine, opts.accountId, fresh);
-    await holdOrphanRetentionDeletes(engine, opts.accountId, orphans, new Date(now));
-    held += fresh.length + orphans.length;
-  } else {
-    toDelete.push(...fresh, ...orphans);
-  }
-  if (held > 0) {
-    await openNotice(engine, opts.accountId, "mass_delete_held",
-      `${held} page(s) past the retention window are held for confirmation; they are not deleted until you choose`, new Date(now));
-  } else if (await heldDeleteCount(engine, opts.accountId) === 0) {
-    await resolveNotice(engine, opts.accountId, "mass_delete_held", new Date(now));
-  }
+  if (verdict.held) held += newlyDue;
+  else toDelete.push(...fresh, ...orphans);
   const deleted: string[] = [];
   const detached: string[] = [];
-  for (const slug of toDelete.slice(0, limit)) {
-    const r = await hardDeleteConnectorPage(storage, scope, { slug, reason: "retention" });
-    if (r.deleted) deleted.push(slug);
-    else if (r.detached === true) detached.push(slug);
+  const result = (stopped: boolean): RetentionSweepResult => ({ deleted, detached, held, more: toDelete.length > limit, stopped });
+  try {
+    await engine.transaction(async (tx) => {
+      // Items and notices come after the account's row in the run's lock order, so the fence goes first here.
+      await opts.fence?.(tx);
+      await releaseRetentionHolds(tx, opts.accountId, due.filter(d => d.state === "held" || d.state === "confirmed").map(d => d.slug));
+      if (verdict.held) {
+        await holdRetentionDeletes(tx, opts.accountId, fresh);
+        await holdOrphanRetentionDeletes(tx, opts.accountId, orphans, new Date(now));
+      }
+      if (held > 0) {
+        await openNotice(tx, opts.accountId, "mass_delete_held",
+          `${held} page(s) past the retention window are held for confirmation; they are not deleted until you choose`, new Date(now));
+      } else if (await heldDeleteCount(tx, opts.accountId) === 0) {
+        await resolveNotice(tx, opts.accountId, "mass_delete_held", new Date(now));
+      }
+    });
+    for (const slug of toDelete.slice(0, limit)) {
+      const r = await hardDeleteConnectorPage(storage, scope, { slug, reason: "retention" }, opts.fence);
+      if (r.deleted) deleted.push(slug);
+      else if (r.detached === true) detached.push(slug);
+    }
+  } catch (e) {
+    if (!(e instanceof RunEnded)) throw e;
+    return result(true);
   }
-  return { deleted, detached, held, more: toDelete.length > limit };
+  return result(false);
 }
 
 // ---------------------------------------------------------------------------

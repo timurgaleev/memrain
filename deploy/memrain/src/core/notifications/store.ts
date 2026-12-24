@@ -46,6 +46,8 @@ export interface Problem {
   ref: string;
   /** The source the problem is about; brain-wide problems belong to `default`. */
   source_id: string;
+  /** ISO time from which the problem, still open, is told once more (client_secret_ending). */
+  remind_at?: string;
 }
 
 /** One channel's delivery of the notification's current incident. */
@@ -221,6 +223,35 @@ export function channelCarries(channel: { type: ChannelType; kinds: "all" | "hea
   return channel.kinds === "all" || HEALTH.has(kind);
 }
 
+/** Tell an open problem again, unless its current incident already began at or after `remindAt`. */
+async function remindOnce(tx: Engine, p: Problem, remindAt: string, now: string, channelIds: readonly number[]): Promise<boolean> {
+  // scope: operator-only the reconciler's own bookkeeping on the open notification of this problem
+  const r = await tx.query<{ id: number | string; generation: number | string }>(
+    `UPDATE notifications SET reopened_at = $3, read_at = NULL, generation = generation + 1
+      WHERE kind = $1 AND ref = $2 AND resolved_at IS NULL AND COALESCE(reopened_at, created_at) < $4
+      RETURNING id, generation`,
+    [p.kind, p.ref, now, remindAt],
+  );
+  const row = r.rows[0];
+  if (!row) return false;
+  await tx.query(
+    `UPDATE notification_deliveries SET state = 'cancelled', next_at = NULL, lease_until = NULL WHERE notification_id = $1 AND state = 'pending'`,
+    [Number(row.id)],
+  );
+  await queueAlert(tx, Number(row.id), Number(row.generation), channelIds, now);
+  return true;
+}
+
+async function queueAlert(tx: Engine, id: number, generation: number, channelIds: readonly number[], now: string): Promise<void> {
+  if (channelIds.length === 0) return;
+  await tx.query(
+    `INSERT INTO notification_deliveries (notification_id, channel_id, generation, event, state, next_at, created_at)
+     SELECT $1, c.id, $2, 'alert', 'pending', $4, $4 FROM unnest($3::bigint[]) AS c(id)
+     ON CONFLICT DO NOTHING`,
+    [id, generation, [...channelIds], now],
+  );
+}
+
 /**
  * Reconcile open notifications with the problems open right now, and queue
  * each channel's delivery. One sync at a time per database (a
@@ -234,7 +265,9 @@ export function channelCarries(channel: { type: ChannelType; kinds: "all" | "hea
  *     delivered (and not when its kind was switched off);
  *   - a relapse is a new incident. A channel that got the last alert and no
  *     recovery is not told twice; one that heard it was fixed, or never heard,
- *     gets a new alert.
+ *     gets a new alert;
+ *   - a problem with a `remind_at` that is still open then is told once more, as a
+ *     new incident of the same notification: unread again, no recovery message.
  * A channel added later gets incidents from then on; a removed one takes its
  * deliveries with it; a narrowed filter cancels what it no longer carries.
  */
@@ -292,8 +325,11 @@ export async function syncNotifications(engine: Engine, opts: SyncOptions = {}):
 
     const already = new Set(openRows.map(r => key(r.kind, r.ref)));
     for (const p of problems) {
-      if (already.has(key(p.kind, p.ref))) continue;
       const to = firstRun.has(p.kind) ? [] : channels.filter(c => channelCarries(c, p.kind));
+      if (already.has(key(p.kind, p.ref))) {
+        if (p.remind_at !== undefined && p.remind_at <= now && await remindOnce(tx, p, p.remind_at, now, to.map(c => c.id))) result.reopened++;
+        continue;
+      }
       // scope: operator-only reopening is the reconciler's own bookkeeping; the row must belong to the problem's source
       const reopened = await tx.query<{ id: number | string; generation: number | string }>(
         `UPDATE notifications
@@ -346,14 +382,7 @@ export async function syncNotifications(engine: Engine, opts: SyncOptions = {}):
       const fresh = inserted.rows[0];
       if (!fresh) continue;
       result.opened++;
-      if (to.length > 0) {
-        await tx.query(
-          `INSERT INTO notification_deliveries (notification_id, channel_id, generation, event, state, next_at, created_at)
-           SELECT $1, c.id, 1, 'alert', 'pending', $3, $3 FROM unnest($2::bigint[]) AS c(id)
-           ON CONFLICT DO NOTHING`,
-          [Number(fresh.id), to.map(c => c.id), now],
-        );
-      }
+      await queueAlert(tx, Number(fresh.id), 1, to.map(c => c.id), now);
     }
     const fresh = all.filter(c => !c.baselined);
     await recordBaseline(tx, fresh, now);

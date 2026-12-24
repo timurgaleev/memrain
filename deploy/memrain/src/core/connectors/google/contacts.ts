@@ -26,8 +26,8 @@
 import type { ConnectorResponse } from "../client.ts";
 import { renderContact } from "../render.ts";
 import { syncItemFromPage } from "../sync-item.ts";
-import type { Contact, ConnectorContext } from "../model.ts";
-import type { ItemBudget, PageResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
+import { refScope, type Contact, type ConnectorContext } from "../model.ts";
+import type { ItemBudget, PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
 import type { AdapterContext } from "../providers.ts";
 
 export const GOOGLE_CONTACTS_SERVICE = "contacts";
@@ -144,7 +144,7 @@ class GoogleContactsAdapter implements SyncAdapter {
   private readonly ctx: ConnectorContext;
 
   constructor(private readonly account: SyncAccount, private readonly now: () => number) {
-    this.ctx = { service: "google_contacts", accountLabel: account.accountLabel ?? "" };
+    this.ctx = { service: "google_contacts", accountLabel: account.accountLabel ?? "", refScope: refScope(account.config) };
   }
 
   streams(): string[] {
@@ -168,6 +168,26 @@ class GoogleContactsAdapter implements SyncAdapter {
     if (st.mode === "sync") q.set("syncToken", st.token!);
     if (st.pageToken !== null) q.set("pageToken", st.pageToken);
     return `/v1/people/me/connections?${q.toString()}`;
+  }
+
+  private contactItem(p: Json, contact: Contact, externalId: string, nowIso: string): SyncItem {
+    try {
+      return syncItemFromPage(renderContact(this.ctx, { ...contact, id: externalId }, nowIso), str(p.etag), { enrich: true });
+    } catch (e) {
+      return { externalId, version: str(p.etag), failure: { code: "render_failed", message: `the contact could not be rendered (${e instanceof Error ? e.name : "error"})` } };
+    }
+  }
+
+  /** One held contact by its resource name. */
+  async refetch({ client, externalId }: RefetchContext): Promise<RefetchResult | null> {
+    const name = externalId.slice(GOOGLE_CONTACT_PREFIX.length);
+    if (this.streams().length === 0 || !externalId.startsWith(GOOGLE_CONTACT_PREFIX) || !RESOURCE_RE.test(name)) return null;
+    const res = await client.get(`/v1/${name}?${new URLSearchParams({ personFields: PERSON_FIELDS }).toString()}`);
+    if (res.class !== "ok") return { kind: "failed", response: res };
+    if (isRecord(res.body) && isRecord(res.body.metadata) && res.body.metadata.deleted === true) return { kind: "deleted" };
+    const contact = isRecord(res.body) ? contactFromPerson(res.body) : null;
+    if (contact === null) return { kind: "failed", response: { ...res, class: "challenge", body: null, error: "unexpected contact response" } };
+    return { kind: "item", item: this.contactItem(res.body as Json, contact, externalId, new Date(this.now()).toISOString()) };
   }
 
   async page({ client, cursor, budget }: Parameters<SyncAdapter["page"]>[0]): Promise<PageResult> {
@@ -214,12 +234,7 @@ class GoogleContactsAdapter implements SyncAdapter {
       }
       const contact = contactFromPerson(p);
       if (contact === null) continue;
-      try {
-        const page = renderContact(this.ctx, { ...contact, id: externalId }, nowIso);
-        items.push(syncItemFromPage(page, str(p.etag), { enrich: true }));
-      } catch (e) {
-        items.push({ externalId, version: str(p.etag), failure: { code: "render_failed", message: `the contact could not be rendered (${e instanceof Error ? e.name : "error"})` } });
-      }
+      items.push(this.contactItem(p, contact, externalId, nowIso));
     }
 
     const next = str(body.nextPageToken);

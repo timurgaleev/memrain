@@ -19,13 +19,17 @@ import { unverifiedQuotesFrontmatter } from "./quote-verify.ts";
 import type { Storage } from "../storage.ts";
 import type { Engine } from "../engine/interface.ts";
 import { putPage } from "../pages.ts";
+import { pageSourcePath, pageTruthSourcePath } from "../page-index.ts";
 import { contentHash16 } from "./atoms.ts";
 import { takeKey } from "./takes.ts";
 import { flagRowAt, holdIfQuarantined, type RowHeld } from "../write-gate-rows.ts";
-import { stripGapsSection, type ThinkResult } from "./think.ts";
+import { stripGapsSection, type ThinkOptions, type ThinkResult } from "./think.ts";
 import { MODEL_DERIVED_TIER, evidenceTier, lowerPageTier, type DerivationEvidence } from "../trust-derived.ts";
 import { lowerTier, principalTier, type TrustTier } from "../trust-tier.ts";
-import { recordDerivationOrigins } from "../owner-only.ts";
+import { narrowOwnerOnlyScope, recordDerivationOrigins } from "../owner-only.ts";
+import { readByOthers } from "../source-readers.ts";
+import { readBrainAccess } from "../caller-access.ts";
+import { isolationFor, narrowMemberScope, readMemberSources } from "../member-isolation.ts";
 import { recordLineageRefs } from "../folder-rules.ts";
 import { verifySynthesisText } from "./synthesis-verify.ts";
 
@@ -89,6 +93,51 @@ export function standingSynthesisSlug(question: string): string {
 
 
 /**
+ * How a scheduled run reads for a page it stores in `sourceId`. The page is
+ * read by whoever reads that source: while that is the owner alone it may draw
+ * on everything. Otherwise the model gets what a caller bound to no member
+ * gets: world facts and takes, no diary, no owner-only or member's private
+ * source.
+ */
+export async function readsForPageIn(
+  engine: Engine, sourceId: string,
+): Promise<Pick<ThinkOptions, "sourceIds" | "fenceOwnerOnly" | "fenceDiary" | "takesHolders">> {
+  if (!(await readByOthers(engine, sourceId))) return { fenceOwnerOnly: false };
+  const brain = await readBrainAccess(engine);
+  const anyone = isolationFor(await readMemberSources(engine, brain.serves.several), { member: null, owner: false }, undefined, brain.allSources);
+  const sourceIds = narrowOwnerOnlyScope(narrowMemberScope(undefined, anyone, brain.allSources), brain, true);
+  return { fenceOwnerOnly: true, fenceDiary: true, takesHolders: ["world"], ...(sourceIds !== undefined ? { sourceIds } : {}) };
+}
+
+/**
+ * Whether a scheduled answer rests on nothing (no page but its own earlier text,
+ * no take, fact or timeline row read; what it cites is among those) while a page
+ * already stands at `slug`: that page then stays.
+ */
+export async function keepsStandingPage(engine: Engine, slug: string, sourceId: string, result: ThinkResult): Promise<boolean> {
+  const { pages, takes, facts, events } = result.evidence ?? { pages: [], takes: [], facts: [], events: [] };
+  const own = [pageSourcePath(slug, sourceId), pageTruthSourcePath(slug, sourceId)];
+  if ([pages.filter((p) => !own.includes(p)), takes, facts, events].some((read) => read.length > 0)) return false;
+  const r = await engine.query(`SELECT 1 FROM pages WHERE slug = $1 AND source_id = $2 AND deleted_at IS NULL`, [slug, sourceId]);
+  return r.rows.length > 0;
+}
+
+/**
+ * What a page a model wrote carries from its inputs, stored in the page's own
+ * transaction (putPage withinWrite): the page never exists without it.
+ */
+export async function recordPageDerivation(tx: Engine, slug: string, sourceId: string, evidence: DerivationEvidence | undefined): Promise<void> {
+  // Model output, so at most an agent's, and no more trusted than what the model read.
+  await lowerPageTier(tx, slug, sourceId, await derivedTier(tx, evidence));
+  if (!evidence) return;
+  // It also carries where its inputs came from, so an answer built on an
+  // owner-only source stays closed with it.
+  await recordDerivationOrigins(tx, "page", slug, sourceId, evidence);
+  // And what it read, so it follows the folder rules of its inputs (core/folder-rules.ts).
+  await recordLineageRefs(tx, "page", slug, evidence);
+}
+
+/**
  * Persist a think result as a synthesis page + citation evidence rows.
  * An empty/missing answer is never persisted (returns slug="" + warning).
  */
@@ -128,17 +177,21 @@ export async function persistThinkSynthesis(
   // listed in frontmatter so a reviewer can find them without rereading.
   const body = `${unverifiedQuotesFrontmatter(opts.result.unverified_quotes)}# ${opts.question}\n${renderAnswerWithGaps(answer.text, gaps.map((g) => g.text))}`;
 
+  const sourceId = opts.sourceId ?? "default";
   const pageWrite = await putPage(storage, {
     slug,
     type: "synthesis",
     allowAdHocType: true,
     title: opts.question.slice(0, 200),
     markdown_body: body,
-    source_id: opts.sourceId ?? "default",
+    source_id: sourceId,
     written_by: "think",
         written_by_principal: "operator",
     onlyOverwriteWriter: "think",
-    ...(opts.withinWrite ? { withinWrite: async (tx: Engine) => opts.withinWrite!(tx) } : {}),
+    withinWrite: async (tx, written) => {
+      await opts.withinWrite?.(tx);
+      if (!written.held) await recordPageDerivation(tx, slug, sourceId, opts.result.evidence);
+    },
   });
 
   if (pageWrite.held) {
@@ -146,16 +199,6 @@ export async function persistThinkSynthesis(
   }
 
   const engine = storage.engine();
-  const sourceId = opts.sourceId ?? "default";
-  // Model output, so at most an agent's, and no more trusted than what the model read.
-  await lowerPageTier(engine, slug, sourceId, await derivedTier(engine, opts.result.evidence));
-  // It also carries where its inputs came from, so an answer built on an
-  // owner-only source stays closed with it.
-  if (opts.result.evidence) {
-    await recordDerivationOrigins(engine, "page", slug, sourceId, opts.result.evidence);
-    // And what it read, so it follows the folder rules of its inputs (core/folder-rules.ts).
-    await recordLineageRefs(engine, "page", slug, opts.result.evidence);
-  }
   let inserted = 0;
   for (let i = 0; i < s.citations.length; i++) {
     const c = s.citations[i]!;

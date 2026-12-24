@@ -21,6 +21,7 @@
  * Sonnet injected via `sonnetFn`; NO live Bedrock in tests.
  */
 import { fenceOwnerOnlyHits } from "../owner-only.ts";
+import { takeOwnerFilterSql } from "./takes-owner.ts";
 import { gatherDiagnostics, type GatherFailure, type OnGatherFailure } from "../gather-degraded.ts";
 import { publicSearchMeta } from "../search/search-meta.ts";
 import { resolveModel } from "../llm/resolve-model.ts";
@@ -190,10 +191,13 @@ export interface ThinkOptions {
    */
   fenceDiary?: boolean;
   /**
-   * A non-owner remote caller: leave out pages, facts and timeline rows derived
-   * from an owner-only source (core/owner-only.ts).
+   * A non-owner remote caller: leave out private facts, and pages, facts and
+   * timeline rows derived from an owner-only source (core/owner-only.ts).
+   * Required, so that no caller opens them by forgetting to say who asks.
    */
-  fenceOwnerOnly?: boolean;
+  fenceOwnerOnly: boolean;
+  /** The take holders this caller may read (effectiveTakesHolders); undefined reads every holder. */
+  takesHolders?: string[];
   /**
    * A run no reader asked for (auto-think, deep-synth): drop pages that opt
    * out of model reads (core/model-read-opt-out.ts) from every page stream.
@@ -853,6 +857,19 @@ function takeWindowSql(window: { since?: string; until?: string } | undefined, p
   return sql;
 }
 
+type TakeReader = Pick<ThinkOptions, "sourceIds" | "fenceOwnerOnly" | "takesHolders">;
+
+/** The takes list_takes would show this reader: source, folder rules, lineage, diary and holder. */
+function takeReaderSql(params: unknown[], reader: TakeReader): string {
+  const owner = takeOwnerFilterSql("synth_takes", params, {
+    ...(reader.sourceIds !== undefined ? { sourceIds: reader.sourceIds } : {}),
+    excludeDiary: reader.fenceOwnerOnly,
+  });
+  if (reader.takesHolders === undefined) return owner;
+  params.push(reader.takesHolders);
+  return `${owner} AND holder = ANY($${params.length}::text[])`;
+}
+
 /**
  * Gather take evidence — a keyword scan of synth_takes whose claim matches the
  * question. Deterministic, no LLM. Failures are reported through the gather diagnostics.
@@ -862,20 +879,13 @@ async function gatherTakes(
   engine: Engine,
   question: string,
   maxTakes: number,
-  sourceIds?: readonly string[],
+  reader: TakeReader,
   onDegraded?: OnGatherFailure,
   window?: { since?: string; until?: string },
 ): Promise<TakeGatherRow[]> {
   const needle = question.slice(0, 80).replace(/[\\%_]/g, "\\$&");
   const params: unknown[] = [needle, maxTakes];
-  // synth_takes carries no source_id (mig045); scope by joining source_ref to
-  // documents.source_id, same as the tenant-scoped take reads.
-  let scope = "";
-  if (sourceIds !== undefined) {
-    params.push(sourceIds);
-    scope = ` AND EXISTS (SELECT 1 FROM documents d WHERE d.id = synth_takes.source_ref AND d.source_id = ANY($${params.length}::text[]))`;
-  }
-  scope += takeWindowSql(window, params);
+  const scope = takeReaderSql(params, reader) + takeWindowSql(window, params);
   try {
     const { rows } = await engine.query<TakeGatherRow>(
       `SELECT take_key, claim_text, kind, weight, domain
@@ -901,17 +911,12 @@ async function gatherTakesVector(
   engine: Engine,
   embedding: number[],
   maxTakes: number,
-  sourceIds?: readonly string[],
+  reader: TakeReader,
   onDegraded?: OnGatherFailure,
   window?: { since?: string; until?: string },
 ): Promise<TakeGatherRow[]> {
   const params: unknown[] = [JSON.stringify(embedding), maxTakes];
-  let scope = "";
-  if (sourceIds !== undefined) {
-    params.push(sourceIds);
-    scope = ` AND EXISTS (SELECT 1 FROM documents d WHERE d.id = synth_takes.source_ref AND d.source_id = ANY($${params.length}::text[]))`;
-  }
-  scope += takeWindowSql(window, params);
+  const scope = takeReaderSql(params, reader) + takeWindowSql(window, params);
   try {
     const { rows } = await engine.query<TakeGatherRow>(
       `SELECT take_key, claim_text, kind, weight, domain
@@ -1509,7 +1514,7 @@ async function runThinkSteps(
   // its own narrower graph rule.
   const explicitWindow = questionWindow ? undefined : window;
   const fence = async (hits: SearchHit[]): Promise<SearchHit[]> => {
-    const kept = await fenceOwnerOnlyHits(engine, opts.fenceDiary ? hits.filter((h) => !isDiarySourcePath(h.sourcePath)) : hits, opts.fenceOwnerOnly === true);
+    const kept = await fenceOwnerOnlyHits(engine, opts.fenceDiary ? hits.filter((h) => !isDiarySourcePath(h.sourcePath)) : hits, opts.fenceOwnerOnly);
     return opts.fenceModelOptOut === true ? dropOptedOutHits(engine, kept) : kept;
   };
   const rawPagesFn = opts.pagesFn ?? ((q, kk) => gatherPages(storage, q, kk, scopeIds, window, opts.embedQuery, diagnostics.note, opts.minTrust));
@@ -1518,9 +1523,9 @@ async function runThinkSteps(
   const gatherStarted = Date.now();
   const [hybridPages, takesKw, takesVec] = await Promise.all([
     pagesFn(question, k),
-    gatherTakes(engine, question, maxTakes, scopeIds, diagnostics.note, explicitWindow),
+    gatherTakes(engine, question, maxTakes, opts, diagnostics.note, explicitWindow),
     questionEmbedding
-      ? gatherTakesVector(engine, questionEmbedding, maxTakes, scopeIds, diagnostics.note, explicitWindow)
+      ? gatherTakesVector(engine, questionEmbedding, maxTakes, opts, diagnostics.note, explicitWindow)
       : Promise.resolve<TakeGatherRow[]>([]),
   ]);
   // Fuse the keyword + vector take streams (RRF, dedup by take_key).
@@ -1539,7 +1544,7 @@ async function runThinkSteps(
   }
   const trajectories =
     intent !== "other" && anchors.length > 0
-      ? await gatherTrajectories(storage, anchors, opts.sourceIds, diagnostics.note, opts.fenceOwnerOnly === true, explicitWindow)
+      ? await gatherTrajectories(storage, anchors, opts.sourceIds, diagnostics.note, opts.fenceOwnerOnly, explicitWindow)
       : [];
   const trajectoryBlock = renderTrajectoryBlock(trajectories);
   const shownPoints = trajectoryBlock === "" ? [] : trajectories.flatMap((t) => t.points);

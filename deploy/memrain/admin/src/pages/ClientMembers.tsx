@@ -1,189 +1,156 @@
-import { useState, useEffect } from "react";
+import { useId, useState } from "react";
 import { api } from "../api";
+import { useAsync } from "../hooks.ts";
+import { errorSentence } from "../lib/error-text.ts";
+import { fmtAgo, fmtTime } from "../lib/format.ts";
 import { withReauth } from "../lib/passkey-ceremony.ts";
+import type { SourceChoice } from "../components/AddCredential.tsx";
+import { useConfirm } from "../components/Confirm.tsx";
+import { CopyField } from "../components/CopyField.tsx";
+import { Dialog } from "../components/Dialog.tsx";
+import { useListFilter } from "../components/ListFilter.tsx";
+import { Section } from "../components/Tile.tsx";
 
-// The people on one connector: each enrollment code pinned to the client (or
-// open to any enrollment-mode client), whether it was redeemed, whether it was
-// revoked, and when a token was last minted under it. Unused codes are killed
-// with revoke-enrollment; a redeemed member is cut off with revoke-grant, which
-// also deletes every token issued to her. Codes are shown ONCE, at issue.
+// The people who sign in to one app with a one-time code: who used theirs,
+// whose is still open, a new code for a new or returning person, and cutting
+// someone off, which also ends their open sign-ins. A code is shown once.
 
 interface Member {
   id: string;
   label: string | null;
   source_id: string;
-  federated_read: string[];
-  client_id: string | null;
   expires_at: string;
   used_at: string | null;
   revoked_at: string | null;
-  created_at: string;
-  spend_id: string;
   replaces_id: string | null;
-  budget_usd_per_day: number | null;
   last_token_at: string | null;
 }
 
 interface Issued {
-  enrollment_id: string;
   code: string;
-  source_id: string;
   expires_at: string;
   replaces: string | null;
 }
 
-const ts = (v: string | null) => (v ? v.slice(0, 19) : "—");
-
 function state(m: Member): string {
-  if (m.revoked_at) return m.used_at ? "revoked" : "code revoked";
-  if (m.used_at) return "redeemed";
-  if (new Date(m.expires_at).getTime() < Date.now()) return "expired";
-  return "pending";
+  if (m.revoked_at) return m.used_at ? "Cut off" : "Code cancelled";
+  if (m.used_at) return "Signed in";
+  if (new Date(m.expires_at).getTime() < Date.now()) return "Code ran out";
+  return "Waiting for them to use the code";
 }
 
-export function ClientMembers({
-  clientId,
-  clientName,
-  tenantMode,
-  onClose,
-  setError,
-}: {
+export function ClientMembers({ clientId, clientName, tenantMode, sources, onClose }: {
   clientId: string;
   clientName: string;
   tenantMode: string | null;
+  sources: readonly SourceChoice[];
   onClose: () => void;
-  setError: (s: string) => void;
 }) {
-  const [rows, setRows] = useState<Member[]>([]);
+  const id = useId();
+  const list = useAsync<{ enrollments: Member[] }>(() => api.enrollments(clientId), [clientId]);
   const [issued, setIssued] = useState<Issued | null>(null);
   const [source, setSource] = useState("");
   const [label, setLabel] = useState("");
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [confirmUi, ask] = useConfirm();
+  const sourceName = (s: string) => sources.find((x) => x.id === s)?.name ?? s;
+  const who = (m: Member) => m.label ?? m.id;
+  const { shown, search, more } = useListFilter(list.data?.enrollments ?? [], "Find a person", (m) => `${who(m)} ${sourceName(m.source_id)}`);
 
-  const load = () =>
-    api.enrollments(clientId)
-      .then((r: { enrollments: Member[] }) => setRows(r.enrollments))
-      .catch((e) => setError(String((e as Error).message ?? e)));
-
-  useEffect(() => { load(); }, [clientId]);
-
-  const issue = async (payload: Record<string, unknown>) => {
+  const run = async (change: () => Promise<unknown>) => {
     setBusy(true);
+    setError("");
     try {
-      setIssued((await withReauth(() => api.issueEnrollment(payload))) as Issued);
-      setSource("");
-      setLabel("");
-      await load();
+      await change();
+      list.reload();
     } catch (e) {
-      setError(String((e as Error).message ?? e));
+      setError(errorSentence(e));
     } finally {
       setBusy(false);
     }
   };
-
+  const issue = (payload: Record<string, unknown>) => run(async () => {
+    setIssued((await withReauth(() => api.issueEnrollment(payload))) as Issued);
+    setLabel("");
+  });
   const revoke = async (m: Member) => {
-    const who = m.label ?? m.id;
-    const what = m.used_at
-      ? `Cut off "${who}"? Every token issued to them is deleted now.`
-      : `Revoke the unused code for "${who}"?`;
-    if (!confirm(what)) return;
-    try {
-      if (m.used_at) await api.revokeGrant(m.id);
-      else await api.revokeEnrollment(m.id);
-      await load();
-    } catch (e) {
-      setError(String((e as Error).message ?? e));
-    }
+    if (!await ask(m.used_at
+      ? { title: `Cut off ${who(m)}?`, body: "They are signed out of this app at once. You can give them a new code later.", action: "Cut off", danger: true }
+      : { title: `Cancel the code for ${who(m)}?`, body: "The code stops working. You can make a new one.", action: "Cancel the code", danger: true })) return;
+    await run(() => (m.used_at ? api.revokeGrant(m.id) : api.revokeEnrollment(m.id)));
   };
-
-  const replace = (m: Member) => {
-    if (!confirm(`Issue a new code for "${m.label ?? m.id}"? Redeeming it revokes the current grant; spend keeps counting under the same key.`)) return;
-    issue({ replaces: m.id });
+  const replace = async (m: Member) => {
+    if (!await ask({ title: `New code for ${who(m)}?`, body: "Their sign-in now keeps working until they use the new code.", action: "Make a code" })) return;
+    await issue({ replaces: m.id });
   };
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
-      <div className="modal modal-lg" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-title">Members — {clientName}</div>
-
-        {issued && (
-          <div className="mb-4">
-            <div className="text-sm mb-1">
-              Give this code to the person — it works once and is not shown again
-              {issued.replaces ? `; redeeming it revokes ${issued.replaces}` : ""}.
-            </div>
-            <pre className="mono code-block code-out">
-              {issued.code}
-            </pre>
-            <div className="text-xs mt-1">
-              source {issued.source_id} · expires {ts(issued.expires_at)}
-            </div>
-          </div>
-        )}
-
-        {rows.length === 0 ? (
-          <div className="feed-empty">No enrollment codes for this client yet.</div>
-        ) : (
-          <table>
-            <thead>
-              <tr>
-                <th>Member</th><th>Source</th><th>State</th><th>Redeemed</th><th>Last token</th><th></th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((m) => (
-                <tr key={m.id}>
-                  <td className="mono" title={`${m.id}\nspend key: ${m.spend_id}${m.replaces_id ? `\nreplaces: ${m.replaces_id}` : ""}`}>
-                    {m.label ?? m.id}
-                  </td>
-                  <td className="mono">{m.source_id}</td>
-                  <td>{state(m)}</td>
-                  <td>{ts(m.used_at)}</td>
-                  <td>{ts(m.last_token_at)}</td>
-                  <td className="text-end nowrap">
-                    {m.used_at && (
-                      <button className="btn btn-secondary text-xs mr-2" disabled={busy} onClick={() => replace(m)}>
-                        New code
-                      </button>
-                    )}
-                    {!m.revoked_at && (
-                      <button className="btn btn-danger text-xs" onClick={() => revoke(m)}>
-                        {m.used_at ? "Revoke grant" : "Revoke code"}
-                      </button>
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-
-        {tenantMode === "enrollment" && (
-        <div className="row row-bottom mt-4">
-          <div className="grow">
-            <label>Source id</label>
-            <input value={source} onChange={(e) => setSource(e.target.value)} placeholder="tina" />
-          </div>
-          <div className="grow">
-            <label>Label (optional)</label>
-            <input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Tina" />
-          </div>
-          <button
-            className="btn btn-primary"
-            disabled={busy || source.trim() === ""}
-            onClick={() =>
-              issue({ client_id: clientId, source: source.trim(), ...(label.trim() ? { label: label.trim() } : {}) })
-            }
-          >
-            {busy ? "Issuing..." : "Issue code"}
-          </button>
+    <Dialog title={`Who signs in to ${clientName}`} onClose={onClose} wide keepOpen={issued !== null}>
+      {confirmUi}
+      {issued && (
+        <div className="mb-4">
+          <p className="dialog-text">
+            Give this code to the person. It works once, until {fmtTime(issued.expires_at)}, and is shown only now.
+            {issued.replaces && " Their old sign-in ends when they use it."}
+          </p>
+          <CopyField label="Sign-in code" value={issued.code} />
         </div>
-        )}
+      )}
+      <Section state={list} isEmpty={(d) => d.enrollments.length === 0}
+        emptyText={tenantMode === "enrollment"
+          ? "No one yet. Make a code below and give it to the person."
+          : "This app has one shared sign-in for everyone who uses it, so there is no list of people."}>
+        {() => (<>
+          {search}
+          <div className="table-wrap">
+            <table className="stack-table">
+              <thead><tr><th>Person</th><th>Saves into</th><th>State</th><th>Last sign-in</th><th><span className="sr-only">Actions</span></th></tr></thead>
+              <tbody>
+                {shown.map((m) => (
+                  <tr key={m.id}>
+                    <th scope="row" title={m.id}>{who(m)}</th>
+                    <td data-label="Saves into">{sourceName(m.source_id)}</td>
+                    <td data-label="State">{state(m)}</td>
+                    <td data-label="Last sign-in">{m.last_token_at ? fmtAgo(m.last_token_at, Date.now()) : "Never"}</td>
+                    <td className="row-actions">
+                      {m.used_at && <button type="button" className="btn btn-secondary btn-sm" disabled={busy} aria-label={`New code for ${who(m)}`} onClick={() => void replace(m)}>New code</button>}
+                      {!m.revoked_at && (
+                        <button type="button" className="btn btn-danger btn-sm" disabled={busy} aria-label={`${m.used_at ? "Cut off" : "Cancel the code for"} ${who(m)}`} onClick={() => void revoke(m)}>
+                          {m.used_at ? "Cut off" : "Cancel code"}
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          {more}
+        </>)}
+      </Section>
 
-        <div className="row-end mt-4">
-          <button className="btn btn-secondary" onClick={onClose}>Close</button>
-        </div>
-      </div>
-    </div>
+      {tenantMode === "enrollment" && (
+        <form className="row row-bottom mt-4" onSubmit={(e) => {
+          e.preventDefault();
+          void issue({ client_id: clientId, source, ...(label.trim() ? { label: label.trim() } : {}) });
+        }}>
+          <div className="field field-wide">
+            <label className="field-label" htmlFor={`${id}-label`}>Name of the person</label>
+            <input id={`${id}-label`} value={label} autoComplete="off" onChange={(e) => setLabel(e.target.value)} />
+          </div>
+          <div className="field field-wide">
+            <label className="field-label" htmlFor={`${id}-source`}>Saves notes into</label>
+            <select id={`${id}-source`} value={source} onChange={(e) => setSource(e.target.value)}>
+              <option value="">Choose a source</option>
+              {sources.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+            </select>
+          </div>
+          <button type="submit" className="btn btn-primary" disabled={busy || source === ""}>{busy ? "Working…" : "Make a code"}</button>
+        </form>
+      )}
+      {error && <p className="error-text dialog-error" role="alert">{error}</p>}
+      <div className="dialog-actions"><button type="button" className="btn btn-secondary" onClick={onClose}>{issued ? "Done" : "Close"}</button></div>
+    </Dialog>
   );
 }

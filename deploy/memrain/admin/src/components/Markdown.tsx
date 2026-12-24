@@ -39,10 +39,10 @@ function renderInline(nodes: Inline[], keyPrefix: string): React.ReactNode[] {
   });
 }
 
-function renderBlock(b: Block, key: string): React.ReactNode {
+function renderBlock(b: Block, key: string, shift: number): React.ReactNode {
   switch (b.t) {
     case "heading": {
-      const Tag = `h${b.level}` as "h1" | "h2" | "h3" | "h4" | "h5" | "h6";
+      const Tag = `h${Math.min(6, b.level + shift)}` as "h1" | "h2" | "h3" | "h4" | "h5" | "h6";
       return <Tag key={key}>{renderInline(b.c, key)}</Tag>;
     }
     case "para":
@@ -54,19 +54,39 @@ function renderBlock(b: Block, key: string): React.ReactNode {
       return b.ordered ? <ol key={key}>{items}</ol> : <ul key={key}>{items}</ul>;
     }
     case "quote":
-      return <blockquote key={key}>{b.c.map((c, i) => renderBlock(c, `${key}.${i}`))}</blockquote>;
+      return <blockquote key={key}>{b.c.map((c, i) => renderBlock(c, `${key}.${i}`, shift))}</blockquote>;
+    case "table":
+      return (
+        <div key={key} className="table-wrap">
+          <table>
+            <thead><tr>{b.head.map((c, i) => <th key={i}>{renderInline(c, `${key}.h${i}`)}</th>)}</tr></thead>
+            <tbody>
+              {b.rows.map((r, i) => <tr key={i}>{r.map((c, j) => <td key={j}>{renderInline(c, `${key}.${i}.${j}`)}</td>)}</tr>)}
+            </tbody>
+          </table>
+        </div>
+      );
     case "hr":
       return <hr key={key} />;
   }
 }
 
-export function Markdown({ source }: { source: string }) {
-  const parsed = useMemo(() => parseMarkdown(source), [source]);
-  if (parsed.blocks.length === 0) return <div className="empty-note">This page has no body.</div>;
+const plain = (nodes: Inline[]): string => nodes.map((n) => (n.t === "text" || n.t === "code" ? n.v : n.t === "wikilink" ? n.label : n.t === "image" ? "" : plain(n.c))).join("");
+
+/** `title`: the heading the page already shows. The body then starts one level below it and does not repeat it. */
+export function Markdown({ source, title }: { source: string; title?: string }) {
+  const parsed = useMemo(() => {
+    const p = parseMarkdown(source);
+    const first = p.blocks[0];
+    const repeats = title !== undefined && first?.t === "heading" && plain(first.c).trim().toLowerCase() === title.trim().toLowerCase();
+    return repeats ? { ...p, blocks: p.blocks.slice(1) } : p;
+  }, [source, title]);
+  const shift = title === undefined ? 0 : 1;
+  if (parsed.blocks.length === 0) return <div className="empty-note">This page has no text.</div>;
   return (
     <div className="md">
-      {parsed.blocks.map((b, i) => renderBlock(b, String(i)))}
-      {parsed.truncated && <div className="notice">Body truncated for display. Use “Raw” for the full text.</div>}
+      {parsed.blocks.map((b, i) => renderBlock(b, String(i), shift))}
+      {parsed.truncated && <div className="notice">This page is long, so only its first part is shown. “As written” has all of it.</div>}
     </div>
   );
 }

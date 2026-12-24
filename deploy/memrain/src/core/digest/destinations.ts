@@ -30,6 +30,7 @@
 import { randomBytes } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
 import { clearEmailBounces, type EmailPauseReason, type RecipientCheck } from "../email/destinations.ts";
+import { checkAddress } from "../email/message.ts";
 import { CHAT_TYPES, type ChatType } from "../notifications/channels.ts";
 import { OPERATOR_RECIPIENT, recipientKey } from "./daemon.ts";
 
@@ -61,8 +62,6 @@ export interface DestinationView {
 
 /** Permanent failures in a row that mark a destination `failing`. */
 export const FAILURES_TO_FAIL = 3;
-const MAX_EMAIL = 254;
-const EMAIL_RE = /^[^@\s<>",;]+@[^@\s<>",;]+\.[^@\s<>",;]+$/;
 const REF_RE = /^[A-Za-z0-9_-]{16}$/;
 
 export class DestinationError extends Error {
@@ -84,11 +83,15 @@ const toDestination = (r: Row): Destination => ({
 
 const COLUMNS = "id, recipient, type, chat_id::text AS chat_id, channel_id, email, state, failures, last_error";
 
-/** An address that can only be one address: no spaces, line breaks, quotes, commas or angle brackets. */
+/** One plain address, by the check the message itself is built with: an address saved here is one that can be sent to. */
 export function cleanEmail(raw: unknown): string {
   if (typeof raw !== "string") throw new DestinationError("bad_email", "the address must be text");
   const text = raw.trim();
-  if (text.length > MAX_EMAIL || !EMAIL_RE.test(text)) throw new DestinationError("bad_email", "that is not one email address");
+  try {
+    checkAddress(text);
+  } catch {
+    throw new DestinationError("bad_email", "that is not one email address");
+  }
   return text;
 }
 
@@ -235,8 +238,9 @@ export async function pauseEmailDestinationRow(
 /**
  * A send's outcome on its destination: a success clears the failures; a
  * permanent failure counts, and FAILURES_TO_FAIL in a row mark it failing.
- * A temporary or uncertain one changes nothing. Email failures are not
- * counted here: the email transport counts them (recordEmailOutcome).
+ * A temporary or uncertain one only leaves its code for the person to see.
+ * Email failures are not counted here: the email transport counts them
+ * (recordEmailOutcome).
  */
 export async function recordDestinationOutcome(
   engine: Pick<Engine, "query">, id: number, outcome: { ok: true } | { ok: false; code: string; permanent: boolean },
@@ -245,12 +249,16 @@ export async function recordDestinationOutcome(
     await engine.query(`UPDATE digest_destinations SET failures = 0, last_error = NULL, updated_at = now() WHERE id = $1 AND (failures > 0 OR last_error IS NOT NULL)`, [id]);
     return;
   }
-  if (!outcome.permanent) return;
+  const code = /^[a-z0-9_]{1,40}$/.test(outcome.code) ? outcome.code : "send_failed";
+  if (!outcome.permanent) {
+    await engine.query(`UPDATE digest_destinations SET last_error = $2, updated_at = now() WHERE id = $1 AND state = 'active'`, [id, code]);
+    return;
+  }
   await engine.query(
     `UPDATE digest_destinations SET failures = failures + 1, last_error = $2,
             state = CASE WHEN state = 'active' AND failures + 1 >= $3 THEN 'failing' ELSE state END, updated_at = now()
       WHERE id = $1 AND type <> 'email'`,
-    [id, /^[a-z0-9_]{1,40}$/.test(outcome.code) ? outcome.code : "send_failed", FAILURES_TO_FAIL],
+    [id, code, FAILURES_TO_FAIL],
   );
 }
 
@@ -288,9 +296,10 @@ export function itemUrl(base: string | null, ref: string): string | null {
 export async function findItemRef(engine: Pick<Engine, "query">, ref: string): Promise<{ recipient: string; loopId: number; n: number } | null> {
   if (!REF_RE.test(ref)) return null;
   const r = await engine.query<{ recipient: string; loop_ids: unknown; item_refs: unknown }>(
+    // An uncertain send may have arrived: its links work.
     // scope: operator-only the delivery that listed this reference; the caller matches its person to the session
     `SELECT recipient, loop_ids, item_refs FROM digest_deliveries
-      WHERE $1 = ANY(item_refs) AND state IN ('sent', 'sending') ORDER BY day DESC LIMIT 1`,
+      WHERE $1 = ANY(item_refs) AND (state IN ('sent', 'sending') OR error = 'uncertain') ORDER BY day DESC LIMIT 1`,
     [ref],
   );
   const row = r.rows[0];

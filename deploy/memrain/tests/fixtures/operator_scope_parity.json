@@ -13,10 +13,10 @@
         "params": null
       },
       {
-        "text": "SELECT qc.intent, qc.result_ids FROM query_cache qc WHERE qc.cache_key = $1 AND ( qc.clock_value = $2 OR ( qc.doc_generations <> '{}'::jsonb AND NOT EXISTS ( SELECT 1 FROM jsonb_each_text(qc.doc_generations) AS g(doc_id, stored_gen) LEFT JOIN documents d ON d.id = g.doc_id -- Compare as TEXT, not via (stored_gen)::bigint: a malformed snapshot -- value (only reachable by manual DB tampering — writes go through -- jsonb_object_agg of a BIGINT) would otherwise abort the read/prune/ -- stats query. As text, garbage simply fails to match → invalidate. WHERE d.id IS NULL -- document deleted → invalidate OR d.generation::text <> g.stored_gen -- document bumped → invalidate ) ) )",
+        "text": "SELECT qc.intent, qc.result_ids FROM query_cache qc WHERE qc.cache_key = $1 AND (qc.clock_value = $2 AND qc.created_at > NOW() - INTERVAL '3600 seconds')",
         "params": [
-          "a7b88a7bf4747a4794d4ddf1565c2e6b55877aa5ab499bfa24599b4a4cc513a0",
-          2
+          "e50ca68a670c2bcee4c93ecf43690c2dbe8d9a573ca6744833b182192076e091",
+          14
         ]
       },
       {
@@ -151,6 +151,16 @@
             "doc_9a6d8dae4a32247f_c0"
           ]
         ]
+      },
+      {
+        "text": "SELECT l.target_slug AS old, l.source_slug AS replacement, l.source_id FROM links l JOIN pages o ON o.slug = l.target_slug AND o.source_id = l.source_id AND o.deleted_at IS NULL JOIN pages n ON n.slug = l.source_slug AND n.source_id = l.source_id AND n.deleted_at IS NULL WHERE l.target_slug = ANY($1::text[]) AND l.type = 'supersedes' AND l.link_source = 'manual' AND l.source_slug <> l.target_slug AND (l.valid_from IS NULL OR l.valid_from <= $2::date) AND (l.valid_until IS NULL OR l.valid_until > $2::date) ORDER BY l.valid_from DESC NULLS LAST, l.id DESC",
+        "params": [
+          [
+            "search-a/kanga",
+            "search-b/kanga"
+          ],
+          "<date>"
+        ]
       }
     ],
     "result": {
@@ -184,10 +194,10 @@
         "params": null
       },
       {
-        "text": "SELECT qc.intent, qc.result_ids FROM query_cache qc WHERE qc.cache_key = $1 AND ( qc.clock_value = $2 OR ( qc.doc_generations <> '{}'::jsonb AND NOT EXISTS ( SELECT 1 FROM jsonb_each_text(qc.doc_generations) AS g(doc_id, stored_gen) LEFT JOIN documents d ON d.id = g.doc_id -- Compare as TEXT, not via (stored_gen)::bigint: a malformed snapshot -- value (only reachable by manual DB tampering — writes go through -- jsonb_object_agg of a BIGINT) would otherwise abort the read/prune/ -- stats query. As text, garbage simply fails to match → invalidate. WHERE d.id IS NULL -- document deleted → invalidate OR d.generation::text <> g.stored_gen -- document bumped → invalidate ) ) )",
+        "text": "SELECT qc.intent, qc.result_ids FROM query_cache qc WHERE qc.cache_key = $1 AND (qc.clock_value = $2 AND qc.created_at > NOW() - INTERVAL '3600 seconds')",
         "params": [
-          "a0c61f62d2411a8efeac80a6948804b22c3295769c60ffc78d0d16d6da56d0c4",
-          2
+          "e61db478cd4f37a1cb8ee5a9d26e30edfd24f119f2fd471496558158487aa362",
+          14
         ]
       },
       {
@@ -322,10 +332,10 @@
         "params": null
       },
       {
-        "text": "SELECT qc.intent, qc.result_ids FROM query_cache qc WHERE qc.cache_key = $1 AND ( qc.clock_value = $2 OR ( qc.doc_generations <> '{}'::jsonb AND NOT EXISTS ( SELECT 1 FROM jsonb_each_text(qc.doc_generations) AS g(doc_id, stored_gen) LEFT JOIN documents d ON d.id = g.doc_id -- Compare as TEXT, not via (stored_gen)::bigint: a malformed snapshot -- value (only reachable by manual DB tampering — writes go through -- jsonb_object_agg of a BIGINT) would otherwise abort the read/prune/ -- stats query. As text, garbage simply fails to match → invalidate. WHERE d.id IS NULL -- document deleted → invalidate OR d.generation::text <> g.stored_gen -- document bumped → invalidate ) ) )",
+        "text": "SELECT qc.intent, qc.result_ids FROM query_cache qc WHERE qc.cache_key = $1 AND (qc.clock_value = $2 AND qc.created_at > NOW() - INTERVAL '3600 seconds')",
         "params": [
-          "a7b88a7bf4747a4794d4ddf1565c2e6b55877aa5ab499bfa24599b4a4cc513a0",
-          2
+          "e50ca68a670c2bcee4c93ecf43690c2dbe8d9a573ca6744833b182192076e091",
+          14
         ]
       },
       {
@@ -474,6 +484,16 @@
             "kangaroo"
           ],
           1
+        ]
+      },
+      {
+        "text": "SELECT l.target_slug AS old, l.source_slug AS replacement, l.source_id FROM links l JOIN pages o ON o.slug = l.target_slug AND o.source_id = l.source_id AND o.deleted_at IS NULL JOIN pages n ON n.slug = l.source_slug AND n.source_id = l.source_id AND n.deleted_at IS NULL WHERE l.target_slug = ANY($1::text[]) AND l.type = 'supersedes' AND l.link_source = 'manual' AND l.source_slug <> l.target_slug AND (l.valid_from IS NULL OR l.valid_from <= $2::date) AND (l.valid_until IS NULL OR l.valid_until > $2::date) ORDER BY l.valid_from DESC NULLS LAST, l.id DESC",
+        "params": [
+          [
+            "search-a/kanga",
+            "search-b/kanga"
+          ],
+          "<date>"
         ]
       }
     ],
@@ -1562,11 +1582,11 @@
         "params": []
       },
       {
-        "text": "SELECT COALESCE(d.source_id, '(unclassified)') AS source_id, COUNT(DISTINCT c.id)::int AS chunk_count, COUNT(DISTINCT c.id) FILTER ( WHERE d.deleted_at IS NULL AND NOT d.archived AND COALESCE(d.frontmatter->>'kind','') <> 'code' AND NOT (COALESCE(d.frontmatter, '{}'::jsonb) ? 'embed_skip') AND length(btrim(c.content)) > 0 )::int AS embeddable, COUNT(DISTINCT c.id) FILTER ( WHERE d.deleted_at IS NULL AND NOT d.archived AND COALESCE(d.frontmatter->>'kind','') <> 'code' AND NOT (COALESCE(d.frontmatter, '{}'::jsonb) ? 'embed_skip') AND length(btrim(c.content)) > 0 AND em.chunk_id IS NOT NULL )::int AS embedded, COUNT(DISTINCT c.id) FILTER (WHERE COALESCE(d.frontmatter->>'kind','') = 'code')::int AS code FROM chunks c JOIN documents d ON d.id = c.document_id LEFT JOIN embeddings em ON em.chunk_id = c.id WHERE d.deleted_at IS NULL AND NOT d.archived GROUP BY COALESCE(d.source_id, '(unclassified)')",
+        "text": "SELECT x.source_id, COUNT(*)::int AS chunk_count, COUNT(*) FILTER (WHERE x.embeddable)::int AS embeddable, COUNT(*) FILTER (WHERE x.embeddable AND x.embedded)::int AS embedded, COUNT(*) FILTER (WHERE x.code)::int AS code FROM ( SELECT COALESCE(d.source_id, '(unclassified)') AS source_id, (d.deleted_at IS NULL AND NOT d.archived AND COALESCE(d.frontmatter->>'kind','') <> 'code' AND NOT (COALESCE(d.frontmatter, '{}'::jsonb) ? 'embed_skip') AND CASE WHEN octet_length(c.content) > 256 THEN true ELSE length(btrim(c.content)) > 0 END) AS embeddable, EXISTS (SELECT 1 FROM embeddings em WHERE em.chunk_id = c.id) AS embedded, COALESCE(d.frontmatter->>'kind','') = 'code' AS code FROM chunks c JOIN documents d ON d.id = c.document_id WHERE d.deleted_at IS NULL AND NOT d.archived ) x GROUP BY x.source_id",
         "params": []
       },
       {
-        "text": "SELECT COUNT(*) FILTER (WHERE x.embeddable)::int AS embeddable, COUNT(*) FILTER (WHERE x.embeddable AND x.embedded)::int AS embedded, COUNT(*) FILTER (WHERE x.code)::int AS code FROM ( SELECT (d.deleted_at IS NULL AND NOT d.archived AND COALESCE(d.frontmatter->>'kind','') <> 'code' AND NOT (COALESCE(d.frontmatter, '{}'::jsonb) ? 'embed_skip') AND length(btrim(c.content)) > 0) AS embeddable, EXISTS (SELECT 1 FROM embeddings em WHERE em.chunk_id = c.id) AS embedded, COALESCE(d.frontmatter->>'kind','') = 'code' AS code FROM chunks c JOIN documents d ON d.id = c.document_id WHERE d.deleted_at IS NULL AND NOT d.archived ) x",
+        "text": "SELECT COUNT(*) FILTER (WHERE x.embeddable)::int AS embeddable, COUNT(*) FILTER (WHERE x.embeddable AND x.embedded)::int AS embedded, COUNT(*) FILTER (WHERE x.code)::int AS code FROM ( SELECT (d.deleted_at IS NULL AND NOT d.archived AND COALESCE(d.frontmatter->>'kind','') <> 'code' AND NOT (COALESCE(d.frontmatter, '{}'::jsonb) ? 'embed_skip') AND CASE WHEN octet_length(c.content) > 256 THEN true ELSE length(btrim(c.content)) > 0 END) AS embeddable, EXISTS (SELECT 1 FROM embeddings em WHERE em.chunk_id = c.id) AS embedded, COALESCE(d.frontmatter->>'kind','') = 'code' AS code FROM chunks c JOIN documents d ON d.id = c.document_id WHERE d.deleted_at IS NULL AND NOT d.archived ) x",
         "params": null
       },
       {

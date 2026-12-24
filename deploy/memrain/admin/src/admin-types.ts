@@ -4,9 +4,10 @@
 
 export interface FullStats {
   health: {
-    embed_coverage_pct: number;
-    embeddable_chunks: number;
-    embedded_chunks: number;
+    /** The three chunk figures are null when the scan failed: not checked, not zero. */
+    embed_coverage_pct: number | null;
+    embeddable_chunks: number | null;
+    embedded_chunks: number | null;
     lag_seconds: number | null;
     queue_depth: number;
     failed_jobs_24h: number;
@@ -36,7 +37,7 @@ export interface Stats {
 }
 
 export interface HealthIndicators {
-  tokens_expiring_24h: number;
+  access_ending_7d: number;
   error_rate_24h: number;
 }
 

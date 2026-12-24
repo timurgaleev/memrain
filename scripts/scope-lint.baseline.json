@@ -62,7 +62,6 @@
   "core/search/content-flag.ts": 1,
   "core/search/filters.ts": 1,
   "core/search/page-fusion.ts": 1,
-  "core/search/query-cache.ts": 2,
   "core/search/salience.ts": 1,
   "core/search/structural-expand.ts": 3,
   "core/search/title-arm.ts": 1,

@@ -34,6 +34,7 @@ import { factSourceEligibleSql } from "../quarantine.ts";
 import { claimsDiverge } from "../fact-divergence.ts";
 import { holdIfQuarantined } from "../write-gate-rows.ts";
 import { minFactTier } from "../trust-derived.ts";
+import { rowPagesSql } from "../member-isolation.ts";
 
 /** Author stamped on a promoted take — also half its claim identity. */
 const CONSOLIDATE_WRITER = "facts-consolidate";
@@ -381,6 +382,8 @@ async function promoteCluster(
         `INSERT INTO derived_origins (row_kind, row_id, origin_source_id)
          SELECT DISTINCT 'fact', $1::text, d.origin_source_id FROM derived_origins d
           WHERE d.row_kind = 'fact' AND d.row_id = ANY($2::text[])
+         UNION SELECT 'fact', $1::text, d.origin_source_id FROM derived_origins d
+          WHERE d.row_kind = 'page' AND d.row_id IN (${rowPagesSql("fact", "drow.id = ANY($2::text[]::bigint[])")})
          ON CONFLICT DO NOTHING`,
         [String(takeId), ids.map(String)],
       );

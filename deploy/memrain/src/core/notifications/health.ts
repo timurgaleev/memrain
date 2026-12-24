@@ -15,7 +15,8 @@
  *                          account with a stream still in its first backfill (backfill.ts markers:
  *                          started, not done) is left alone while it is verifiably progressing: its
  *                          last run inside that window took items, or deferred the backfill under
- *                          backpressure. Past the first backfill, nothing but a clean run counts.
+ *                          backpressure, and did not report a stalled listing. Past the first
+ *                          backfill, nothing but a clean run counts.
  *   telegram_webhook_lost  the connected bot's webhook, as Telegram last reported it, is missing,
  *                          set elsewhere, or failing (a delivery error in the last 30 minutes with
  *                          updates waiting). Checked by the notifications daemon at most every 15
@@ -34,9 +35,13 @@
  *                          opened to it or the owner marks it private. Its first run on a brain is
  *                          baseline of its own (store.ts KIND_BASELINE_KEYS), so an upgrade does not
  *                          page for sources that were already unread.
+ *   client_secret_ending   the client secret of a saved OAuth app ends within 30 days, or has ended,
+ *                          by the date the owner gave (connector_oauth_clients.secret_ends_on). Told
+ *                          once more 7 days before. Clears when a later date or a new secret is saved.
  *
  * Every one of these stays open at least MEMRAIN_ALERT_MIN_OPEN_MINUTES (30)
- * once opened, so a flapping check does not page twice in a few minutes.
+ * once opened, so a flapping check does not page twice in a few minutes;
+ * client_secret_ending follows the owner's own entry and closes at once.
  * Each kind has its own switch (MEMRAIN_ALERT_<KIND>=0 turns it off).
  */
 import { statfs as fsStatfs } from "node:fs/promises";
@@ -45,6 +50,7 @@ import type { FetchFn } from "../connectors/client.ts";
 import { connectorsSwitchOn } from "../connectors/vault.ts";
 import { readAccountRuns } from "../connectors/account-status.ts";
 import { BACKFILL_DONE_KEY, BACKFILL_STARTED_KEY, backfillStreams } from "../connectors/backfill.ts";
+import { endingSecrets, SECRET_REMIND_DAYS } from "../connectors/oauth-clients.ts";
 import { CONNECTOR_SYNC_DAEMON } from "../connectors/sync-daemon.ts";
 import { envSwitches, readControls, resolveControl } from "../daemons/controls.ts";
 import { inQuietHours } from "../jobs/quiet-hours.ts";
@@ -55,13 +61,15 @@ import { HOOKS_PREFIX } from "../../http/hooks.ts";
 import { NOTIFICATIONS_JOB_KIND } from "./daemon.ts";
 import { unreadSources } from "../unread-sources.ts";
 
-export const HEALTH_KINDS = ["webhook_failing", "connector_stalled", "telegram_webhook_lost", "jobs_failing", "disk_low", "source_unread"] as const;
+export const HEALTH_KINDS = ["webhook_failing", "connector_stalled", "telegram_webhook_lost", "jobs_failing", "disk_low", "source_unread", "client_secret_ending"] as const;
 export type HealthKind = (typeof HEALTH_KINDS)[number];
 
 export interface HealthProblem {
   kind: HealthKind;
   ref: string;
   source_id: string;
+  /** ISO time from which a problem still open is told once more. */
+  remind_at?: string;
 }
 
 export interface AlertConfig {
@@ -97,6 +105,7 @@ const SWITCH_ENV: Record<HealthKind, string> = {
   jobs_failing: "MEMRAIN_ALERT_JOBS_FAILING",
   disk_low: "MEMRAIN_ALERT_DISK_LOW",
   source_unread: "MEMRAIN_ALERT_SOURCE_UNREAD",
+  client_secret_ending: "MEMRAIN_ALERT_CLIENT_SECRET_ENDING",
 };
 const GB = 1024 ** 3;
 
@@ -252,6 +261,17 @@ export function stallHoursFor(c: AlertConfig, sourceKind: string): number {
   return MAIL_KINDS.has(sourceKind) ? c.stallHoursMail : c.stallHours;
 }
 
+/** When any stream of the account last moved its cursor (ms); 0 when none has one. */
+async function cursorMovedAt(engine: Engine, accountId: string): Promise<number> {
+  const r = await engine.query<{ at: string | Date | null }>(
+    // scope: operator-only one account's cursors, by its id
+    `SELECT MAX(updated_at) AS at FROM connector_cursors WHERE account_id = $1`,
+    [accountId],
+  );
+  const at = r.rows[0]?.at;
+  return at == null ? 0 : new Date(at).getTime();
+}
+
 async function connectorStalled(engine: Engine, c: AlertConfig, now: Date, env: NodeJS.ProcessEnv): Promise<HealthProblem[]> {
   // Nothing syncs with connectors or the scheduler off: a stall there is the owner's setting, not an outage.
   const daemons = envSwitches(env);
@@ -276,8 +296,11 @@ async function connectorStalled(engine: Engine, c: AlertConfig, now: Date, env: 
     if (backfill) {
       const run = runs.get(a.id) ?? null;
       const runAt = run === null ? Number.NaN : Date.parse(run.at);
-      const progressing = run !== null && Number.isFinite(runAt) && now.getTime() - runAt <= limit
-        && (run.items > 0 || run.stop_reason === "backfill_deferred");
+      // A listing that starts over at the same place takes the same items again: no progress.
+      const progressing = run !== null && run.stop_reason !== "listing_stalled" && Number.isFinite(runAt) && now.getTime() - runAt <= limit
+        && (run.items > 0 || run.stop_reason === "backfill_deferred"
+          // The day's cap is spent, by design; a listing that moved no cursor since the day before is stuck all the same.
+          || (run.stop_reason === "item_cap_reached" && now.getTime() - await cursorMovedAt(engine, a.id) <= 36 * HOUR_MS));
       if (progressing) continue;
     }
     out.push({ kind: "connector_stalled", ref: a.id, source_id: a.source_id });
@@ -344,6 +367,13 @@ async function sourceUnread(engine: Engine): Promise<HealthProblem[]> {
   return ((await unreadSources(engine)) ?? []).map(s => ({ kind: "source_unread" as const, ref: s.id, source_id: s.id }));
 }
 
+async function clientSecretEnding(engine: Engine, now: Date): Promise<HealthProblem[]> {
+  return (await endingSecrets(engine, now)).map(s => ({
+    kind: "client_secret_ending" as const, ref: s.provider, source_id: "default",
+    remind_at: new Date(Date.parse(s.ends_on) - SECRET_REMIND_DAYS * 24 * HOUR_MS).toISOString(),
+  }));
+}
+
 export interface HealthOptions {
   now?: Date;
   env?: NodeJS.ProcessEnv;
@@ -370,11 +400,12 @@ export async function healthProblems(engine: Engine, opts: HealthOptions = {}): 
     ...(c.switches.jobs_failing ? await jobsFailing(engine, c, now, open) : []),
     ...(c.switches.disk_low ? await diskLow(c, open, opts.statfs ?? systemStatfs) : []),
     ...(c.switches.source_unread ? await sourceUnread(engine) : []),
+    ...(c.switches.client_secret_ending ? await clientSecretEnding(engine, now) : []),
   ];
   const seen = new Set(found.map(p => key(p.kind, p.ref)));
   const minOpenMs = c.minOpenMinutes * MINUTE_MS;
   for (const row of openRows) {
-    if (seen.has(key(row.kind, row.ref)) || !c.switches[row.kind]) continue;
+    if (seen.has(key(row.kind, row.ref)) || !c.switches[row.kind] || row.kind === "client_secret_ending") continue;
     if (now.getTime() - Date.parse(row.since) < minOpenMs) {
       found.push({ kind: row.kind, ref: row.ref, source_id: row.source_id });
     }

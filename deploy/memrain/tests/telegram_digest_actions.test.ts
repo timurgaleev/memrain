@@ -21,7 +21,7 @@ import { putPage } from "../src/core/pages.ts";
 import { setOwnerReadsMembers } from "../src/core/member-isolation.ts";
 import { markConnected, newHookSecrets, saveBotToken, setBotSwitches } from "../src/core/telegram/store.ts";
 import { runTelegramUpdateJob } from "../src/core/telegram/job.ts";
-import { parseIntent } from "../src/core/telegram/intent.ts";
+import { itemsMeant, parseIntent } from "../src/core/telegram/intent.ts";
 import { actorFor, cleanEntities, digestMarkup, parseCallbackData, spliceEntities, visibleItems, type MessageEntity } from "../src/core/telegram/actions.ts";
 import { listLoops } from "../src/core/loops/store.ts";
 import { runDigestJob, SendPacer } from "../src/core/digest/job.ts";
@@ -303,6 +303,178 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(String(undone.text).endsWith("\n\n↩ Back on the list.")).toBe(true);
     expect(undone.entities).toEqual(bold);
     expect(undone.parse_mode).toBeUndefined();
+  });
+
+  // Value: protects=only the items a reply speaks of closing; fails_when=a reply that names nothing closes everything, a
+  // sentence about emails closes a promise or a decision, or the question back cannot be answered; why_new=the case
+  // above has mails only and says "all"; seam=none
+  it("asks which items a vague reply means, and closes only mails on a sentence about emails", async () => {
+    await e.query(`UPDATE open_loops SET loop_type = 'commitment_owed_by_me' WHERE id = $1`, [ids.ORA_C]);
+    const open = async () => (await Promise.all(["ORA_A", "ORA_B", "ORA_C"].map(async (k) => (await state(k)).status))).join();
+    const say = async (text: string, items: unknown, reply: { message_id: number; text: string } = { message_id: digestMessage, text: digestText }) => {
+      const tg = fakeTelegram();
+      const model = intentModel({ intent: "digest_feedback", action: "done", items, lang: "en" });
+      const u = update;
+      await job("11", null, { text, reply_to: reply }, tg, model.llm);
+      return { u, text: String(tg.sent()[0]!.body.text), markup: tg.sent()[0]!.body.reply_markup, prompt: model.prompts[0]! };
+    };
+    try {
+      // The model names nothing, or says "all" for a message that does not.
+      for (const items of [null, "all", [1, 2, 3]]) {
+        const asked = await say("done", items);
+        expect(asked.text.split("\n").slice(0, 2)).toEqual(["Which ones do you mean? Nothing is changed yet.", "1. Reply owed: ORA_A"]);
+        expect(asked.markup).toBeUndefined();
+        expect(asked.prompt).toContain("3. Reply owed: ORA_C [promise]");
+        expect(await open()).toBe("open,open,open");
+      }
+      expect((await say("all done except 2", "all")).text).toStartWith("Which ones");
+      const question = await say("done", null);
+      // The same question about another day's digest: its numbers are not this digest's.
+      await say("done 1", [1], { message_id: 901, text: question.text.replaceAll("ORA_", "OLD_") });
+      expect(await open()).toBe("open,open,open");
+      const answered = await say("done 1", [1], { message_id: 901, text: question.text });
+      expect(answered.text).toStartWith("Got it — marked done: 1.");
+      expect(await open()).toBe("done,open,open");
+      await job("11", null, { callback: { id: "cb7", data: `u:${answered.u}`, message_id: 777, text: "x" } }, fakeTelegram());
+
+      expect((await say("I answered all these emails", "all")).text).toStartWith("Got it — marked done: 1, 2.");
+      expect(await open()).toBe("done,done,open");
+      // Only the promise is left: a sentence about emails does not reach it.
+      expect((await say("I answered all these emails", "all")).text).toStartWith("Which ones");
+      expect(await open()).toBe("done,done,open");
+      expect((await say("done", "all")).text).toStartWith("Got it — marked done: 3.");
+    } finally {
+      await e.query(`UPDATE open_loops SET status = 'open', closed_at = NULL, closed_by = NULL WHERE id = ANY($1::bigint[])`, [ownerItems]);
+      await e.query(`UPDATE open_loops SET loop_type = 'unanswered_inbound' WHERE id = $1`, [ids.ORA_C]);
+    }
+  });
+
+  // Value: protects=what counts as naming items, in three languages; fails_when=a plain "done" or "all but 2" is every item,
+  // or a bulk phrase in German or Russian is not understood; why_new=the case above runs in English; seam=none
+  it("reads which items a message means", () => {
+    const list = [["unanswered_inbound", 'Reply owed to Ana: "Contract"'], ["unanswered_inbound", 'Reply owed to Bob: "Invoice"'], ["commitment_owed_by_me", 'You promised Ana: "Send the deck"']]
+      .map(([loop_type, summary], i) => ({ n: i + 1, loop: { loop_type: loop_type!, summary: summary! } }));
+    const meant = (text: string, items: number[] | "all" | "unclear" = "all") => itemsMeant(items, list, text)?.map((i) => i.n) ?? null;
+    for (const mails of ["I don't need to answer these emails", "Auf diese Mails muss ich nicht antworten", "Мне не нужно отвечать на все эти имейлы", "На эти письма отвечать не надо"]) {
+      expect([mails, meant(mails)]).toEqual([mails, [1, 2]]);
+    }
+    for (const all of ["all done", "alles erledigt", "всё сделано", "erledigt: alle 3"]) expect([all, meant(all)]).toEqual([all, [1, 2, 3]]);
+    for (const vague of ["done", "erledigt", "сделано", "all but 2", "alle außer 2", "все кроме 2"]) expect([vague, meant(vague)]).toEqual([vague, null]);
+    expect(meant("paid the invoice", [2])).toEqual([2]);
+    expect(meant("1, 2 and 3 are done", [1, 2, 3])).toEqual([1, 2, 3]);
+    expect(meant("I answered all 2 emails", [1, 2, 3])).toEqual([1, 2]);
+    expect(meant("done", "unclear")).toBeNull();
+  });
+
+  // Value: protects=an item nobody spoke of staying open; fails_when=the model's "all" or its own numbers close items
+  // outside the scope the message names, or one only the model can tell; why_new=only mails had a scope, and a
+  // chosen subset had none; seam=none
+  it("closes several items only for a scope the message itself bears out", () => {
+    const list = [["unanswered_inbound", 'Reply owed to Ana: "Contract"'], ["rsvp_owed", 'Invitation from Bob: "Review"'], ["rsvp_owed", 'Invitation from Ana: "Lunch"'], ["commitment_owed_by_me", 'You promised Bob: "Send the deck"'], ["decision_pending", "Pick the vendor"]]
+      .map(([loop_type, summary], i) => ({ n: i + 1, loop: { loop_type: loop_type!, summary: summary! } }));
+    const meant = (text: string, items: number[] | "all" | "unclear" = "all") => itemsMeant(items, list, text)?.map((i) => i.n) ?? null;
+    for (const [text, ns] of [
+      ["All invitations are done", [2, 3]], ["alle Einladungen sind erledigt", [2, 3]], ["все приглашения уже приняты", [2, 3]],
+      ["I kept all my promises", [4]], ["alle Entscheidungen sind getroffen", [5]], ["все решения приняты", [5]], ["all invitations and promises are done", [2, 3, 4]],
+    ] as Array<[string, number[]]>) {
+      expect([text, meant(text)]).toEqual([text, ns]);
+      // Numbers the model picked outside the scope change nothing about it.
+      expect([text, meant(text, [1, 2, 3, 4, 5])]).toEqual([text, ns]);
+    }
+    for (const text of ["everything from Ana is done", "all the old ones are done", "alles von Ana ist erledigt", "всё от Аны сделано", "not all done", "nicht alle erledigt", "all 3 are done"]) {
+      expect([text, meant(text)]).toEqual([text, null]);
+    }
+    expect(meant("all done")).toEqual([1, 2, 3, 4, 5]);
+    // A number stands when the message writes it, or its words point at that item more than at any other.
+    expect(meant("2 and 4 are done", [2, 4])).toEqual([2, 4]);
+    expect(meant("2-4 done", [2, 3, 4])).toEqual([2, 3, 4]);
+    expect(meant("the deck went out", [4])).toEqual([4]);
+    expect(meant("the vendor thing is handled", [1])).toBeNull();
+    expect(meant("Ana is sorted", [1])).toBeNull();
+    expect(meant("answered the email from Ana", [3])).toBeNull();
+    expect(meant("handled the urgent ones", [1, 2])).toBeNull();
+    expect(meant("all except 2 are done", [1, 3, 4, 5])).toEqual([1, 3, 4, 5]);
+    expect(meant("all except 2 are done", [2])).toBeNull();
+    // The one item left is not whatever the message is about.
+    const last = [list[3]!];
+    expect(itemsMeant("all", last, "done")).toEqual(last);
+    expect(itemsMeant("all", last, "the invoice for Carl is paid")).toBeNull();
+    expect(itemsMeant([4], last, "all invitations are done")).toBeNull();
+  });
+
+  // Value: protects=an item the message says is not meant; fails_when=the model picks a number the message writes only to
+  // rule it out, or part of the numbers it names; why_new=the cases above name no number they exclude; seam=none
+  it("asks when the model's items are not exactly the numbers the message leaves in", () => {
+    const list = ["Contract", "Invoice", "Review", "Lunch", "Vendor"].map((summary, i) => ({ n: i + 1, loop: { loop_type: i < 2 ? "unanswered_inbound" : "rsvp_owed", summary } }));
+    const meant = (text: string, items: number[] | "all" | "unclear") => itemsMeant(items, list, text)?.map((i) => i.n) ?? null;
+    for (const text of ["Only 1, not 2", "nur 1, nicht 2", "только 1, не 2", "1 but not number 2", "ответил на 1, не на 2"]) {
+      expect([text, meant(text, [1])]).toEqual([text, [1]]);
+      for (const wrong of [[2], [1, 2], [3], "all" as const, "unclear" as const]) expect([text, wrong, meant(text, wrong)]).toEqual([text, wrong, null]);
+    }
+    for (const text of ["1, not 2 and 3", "1, nicht 2 und 3", "1, не 2 и 3", "1, not 2-3", "neither 2 nor 3, only 1"]) {
+      expect([text, meant(text, [1])]).toEqual([text, [1]]);
+      expect([text, meant(text, [1, 3])]).toEqual([text, null]);
+    }
+    // Any other "not" beside several numbers, or beside "all", may be about one of them: which one is asked, not worked out.
+    for (const text of ["Done 1, 2 isn't done", "Erledigt 1, 2 noch nicht", "Готово 1, 2 ещё нет", "1 is done, 2 is not", "1 is done, 2 isn\u2019t", "1, 2 not yet", "1 fertig, 2 keine Ahnung", "1 сделал, 2 не готово", "all done, 2 is not"]) {
+      for (const items of [[1], [2], [1, 2], [1, 2, 3, 4, 5], "all" as const]) expect([text, items, meant(text, items)]).toEqual([text, items, null]);
+    }
+    expect(itemsMeant([1, 2], list.slice(0, 2), "all done, 2 is not")).toBeNull();
+    // The words of an item the message rules out do not bring it back, and neither does "all".
+    expect(meant("not 2, the invoice", [2])).toBeNull();
+    expect(meant("all emails are done, not 2", "all")).toBeNull();
+    expect(meant("all done, not 2", [1, 3, 4, 5])).toEqual([1, 3, 4, 5]);
+    // Part of the numbers is not the message either.
+    expect(meant("1 and 3 are done", [1])).toBeNull();
+    for (const text of ["1 and 3", "1 und 3 sind erledigt", "1 и 3 сделаны", "not 2 but 1 and 3", "не 2, а 1 и 3", "1-3 except 2", "1 and 3 on 12.11.2025"]) {
+      expect([text, meant(text, [1, 3])]).toEqual([text, [1, 3]]);
+    }
+    for (const text of ["all except 2", "alle außer 2", "все кроме 2"]) expect([text, meant(text, [1, 3, 4, 5])]).toEqual([text, [1, 3, 4, 5]]);
+    // A "not" that is about the action, or about the only number there is, rules nothing out.
+    for (const text of ["I do not need to answer 2", "2 is not needed", "2 brauche ich nicht", "мне не нужно отвечать на 2", "2 не нужно", "2 is not done yet"]) {
+      expect([text, meant(text, [2])]).toEqual([text, [2]]);
+    }
+  });
+
+  // Value: protects=an item whose number only stands in a time, a date or a sum; fails_when=such a number reads as item 2, or
+  // stripping it takes a real item list along; why_new=the cases above write item numbers only; seam=none
+  it("reads no item number out of a time, a date, a decimal or an amount", () => {
+    const list = ["Contract", "Invoice", "Review", "Lunch", "Vendor"].map((summary, i) => ({ n: i + 1, loop: { loop_type: "unanswered_inbound", summary } }));
+    const meant = (text: string, items: number[] | "all") => itemsMeant(items, list, text)?.map((i) => i.n) ?? null;
+    for (const text of [
+      "Finished at 2:30", "done at 2 pm", "Finished at 2 a.m.", "done at 2 p.m.", "Finished on 2/12", "done 2–3 pm", "um 2 Uhr erledigt", "готово в 2 часа",
+      "Am 2.12. erledigt", "done on 2.12.2025", "done 2025-02-03", "done 2/12/2025", "done on 2 December", "done on December 2", "am 2. Dezember erledigt", "готово 2 декабря",
+      "Оплачено 2,50 €", "paid 2.5", "paid $2", "paid 2 EUR", "bezahlt 2,5 Euro", "оплачено 2 рубля", "2 % done", "2 Prozent erledigt", "paid 2 500 €",
+    ]) {
+      expect([text, meant(text, [2])]).toEqual([text, null]);
+      expect([`1, ${text}`, meant(`1, ${text}`, [1])]).toEqual([`1, ${text}`, [1]]);
+    }
+    for (const [text, items] of [
+      ["1,2 done", [1, 2]], ["1,2,3 done", [1, 2, 3]], ["1, 2 and 3", [1, 2, 3]], ["2-4", [2, 3, 4]], ["done: 2.", [2]], ["1 and 2.", [1, 2]], ["1. 2. done", [1, 2]], ["1/2 done", [1, 2]], ["done with 1/2", [1, 2]],
+      ["mark 2 as done", [2]], ["2 may be closed", [2]],
+    ] as Array<[string, number[]]>) expect([text, meant(text, items)]).toEqual([text, items]);
+    // A date beside "all" narrows it down to items the code cannot tell.
+    for (const text of ["all mails from 2.12. are done", "all emails from 2 December are done"]) expect([text, meant(text, "all")]).toEqual([text, null]);
+    // "Not all" says of no item which, whatever number stands beside it.
+    for (const text of ["Not all but 2", "not all except 2", "nicht alle außer 2", "не все кроме 2"]) {
+      for (const items of [[2], [1, 3, 4, 5], "all" as const]) expect([text, meant(text, items)]).toEqual([text, null]);
+    }
+  });
+
+  // Value: protects=an item the owner did not count; fails_when=a message that says how many closes more or fewer;
+  // why_new=the case above gives a count only for the whole list; seam=none
+  it("closes several items only when a count in the message is their number", () => {
+    const list = ["unanswered_inbound", "rsvp_owed", "rsvp_owed"].map((loop_type, i) => ({ n: i + 1, loop: { loop_type, summary: `Subject ${i}` } }));
+    const meant = (text: string, items: number[] | "all" = "all") => itemsMeant(items, list, text)?.map((i) => i.n) ?? null;
+    for (const text of ["all 3 invitations are done", "all three invitations are done", "alle drei Einladungen sind erledigt", "все три приглашения приняты", "both are done", "beide sind erledigt", "оба закрыто", "both emails are done", "all 4 are done"]) {
+      expect([text, meant(text)]).toEqual([text, null]);
+      expect([text, meant(text, [1, 2, 3])]).toEqual([text, null]);
+    }
+    for (const text of ["both invitations are done", "all 2 invitations are done", "beide Einladungen sind erledigt", "оба приглашения приняты"]) {
+      expect([text, meant(text)]).toEqual([text, [2, 3]]);
+    }
+    for (const text of ["all 3 are done", "all three are done", "alle drei sind erledigt", "все три закрыто"]) expect([text, meant(text)]).toEqual([text, [1, 2, 3]]);
+    expect(meant("3 is done", [3])).toEqual([3]);
   });
 
   // Value: protects=a button acting on its own digest item, the digest redrawn, and a second press on a closed item

@@ -19,7 +19,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
   ]) it(`bounds only an unambiguous day: ${question}`, async () => {
     const search = spyOn(hybrid, "hybridSearch").mockResolvedValue([]);
     try {
-      const result = await runThink(db.storage, { question: question!, sonnetFn: model });
+      const result = await runThink(db.storage, { fenceOwnerOnly: false, question: question!, sonnetFn: model });
       const opts = search.mock.calls[0]![2]!;
       if (typeof opts === "number") throw new Error("Expected structured search options");
       expect([opts.since, opts.until]).toEqual([day, day]);
@@ -31,7 +31,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
       chunkId: "chunk", documentId: "doc", sourcePath: "notes/long.md", title: "Long", content: "Evidence. ".repeat(1500), score: 1, intent: "topic",
     }]);
     try {
-      const result = await runThink(db.storage, { question: "What happened 2026-02-28?", since: "2026-01-01", until: "2026-12-31", sonnetFn: model });
+      const result = await runThink(db.storage, { fenceOwnerOnly: false, question: "What happened 2026-02-28?", since: "2026-01-01", until: "2026-12-31", sonnetFn: model });
       expect(search.mock.calls[0]![2]).toMatchObject({ since: "2026-01-01", until: "2026-12-31" });
       expect(result).toMatchObject({ window_source: "explicit", evidence_truncated: true });
     } finally { search.mockRestore(); }
@@ -41,7 +41,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
       await putPage(db.storage, { slug: `notes/${name}`, markdown_body: `${name} evidence. `.repeat(200), compiled_truth: date ? { date } : {} });
     }
     let prompt = "";
-    const result = await runThink(db.storage, { question: "What happened 2026-02-28?", anchors: ["notes/matching", "notes/later", "notes/undated"], pagesFn: async () => [], sonnetFn: async req => { prompt = req.user; return model(req); } });
+    const result = await runThink(db.storage, { fenceOwnerOnly: false, question: "What happened 2026-02-28?", anchors: ["notes/matching", "notes/later", "notes/undated"], pagesFn: async () => [], sonnetFn: async req => { prompt = req.user; return model(req); } });
     expect(prompt).toContain("matching evidence");
     expect(prompt).not.toContain("later evidence");
     expect(prompt).not.toContain("undated evidence");
@@ -60,7 +60,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     await e.query("UPDATE pages SET updated_at = '2025-06-01T00:00:00Z' WHERE slug = 'notes/zeta-old'");
     await e.query("UPDATE synth_takes SET generated_at = '2025-06-01T00:00:00Z' WHERE claim_text = 'zeta take early'");
     let prompt = "";
-    await runThink(db.storage, { question: "zeta take", until: "2025-12-31", anchors: ["notes/zeta-old", "notes/zeta-new"], pagesFn: async () => [],
+    await runThink(db.storage, { fenceOwnerOnly: false, question: "zeta take", until: "2025-12-31", anchors: ["notes/zeta-old", "notes/zeta-new"], pagesFn: async () => [],
       sonnetFn: async req => { prompt = req.user; return model(req); } });
     expect(prompt).toContain("notes/zeta-old graph evidence");
     expect(prompt).toContain("zeta take early");
@@ -79,7 +79,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     await e.query(`INSERT INTO documents (id, source_path, source_id, frontmatter, effective_date)
                    VALUES ('doc-eta-backdated', 'page://notes/eta-backdated', 'default', '{}'::jsonb, '2025-03-01T00:00:00Z')`);
     let prompt = "";
-    await runThink(db.storage, { question: "eta", until: "2025-12-31", anchors: ["notes/eta-backdated", "notes/eta-old"], pagesFn: async () => [],
+    await runThink(db.storage, { fenceOwnerOnly: false, question: "eta", until: "2025-12-31", anchors: ["notes/eta-backdated", "notes/eta-old"], pagesFn: async () => [],
       sonnetFn: async req => { prompt = req.user; return model(req); } });
     expect(prompt).toContain("eta old graph evidence");
     expect(prompt).not.toContain("eta backdated graph evidence");

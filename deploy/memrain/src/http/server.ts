@@ -465,6 +465,13 @@ export function startServer(opts: ServerOptions): ServerHandle {
     idleTimeout: 120,
     fetch: async (req, server) => {
       const url = new URL(req.url);
+      if (opts.storage.marksPending() && url.pathname !== "/health") {
+        return Response.json(
+          { ok: false, error: "maintenance: this version has not marked the private pages yet; start it once without maintenance" },
+          { status: 503 },
+        );
+      }
+
       // CORS preflight — answered BEFORE auth: preflights carry no
       // credentials by design, so the bearer guard would 401 every browser
       // client. 204 either way; grant headers only for allowlisted origins.

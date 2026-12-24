@@ -26,7 +26,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { extractLimitsFromEnv, unsupportedRefusalIsStale } from "./file-extract.ts";
+import { extractLimitsFromEnv, refusalIsStale } from "./file-extract.ts";
 import {
   extractFailureIsFinal,
   fileText,
@@ -216,7 +216,7 @@ export async function pushFolder(opts: FolderPushOptions): Promise<FolderPushRes
         result.unchanged++;
         continue;
       }
-      if (sameStat && prev.status === "failed" && prev.final && !unsupportedRefusalIsStale(prev.code, prev.reason)) {
+      if (sameStat && prev.status === "failed" && prev.final && !refusalIsStale(prev.code, prev.reason)) {
         result.failed_unchanged++;
         continue;
       }

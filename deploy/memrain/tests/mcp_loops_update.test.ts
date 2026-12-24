@@ -141,8 +141,8 @@ describe("MCP loops_update", () => {
 
     const preview = await call({ id: ids["a1"], action: "reopen", dry_run: true }, writer("mail-a"));
     expect(preview.body).toMatchObject({ ok: true, dry_run: true, loop: { status: "dropped", closed_by: "not_reply_needed", reply_check: "not_needed" } });
-    expect(preview.body.loop.reply_check_reason).toContain("automated notice");
-    expect(preview.body.loop.reply_check_reason).not.toBe("automated notice");
+    // The judge's own words stay with the owner: it may have read a page this caller cannot.
+    expect(preview.body.loop.reply_check_reason).toBeNull();
     expect(await rowOf(ids["a1"]!)).toEqual({ status: "dropped", closed_by: "not_reply_needed" });
 
     const done = await call({ id: ids["a1"], action: "reopen" }, writer("mail-a"));

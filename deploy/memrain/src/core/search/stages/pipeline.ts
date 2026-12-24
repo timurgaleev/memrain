@@ -31,7 +31,7 @@ import { hitPageKey, pinRelationalRows, relationalPinMax } from "../relational-p
 import { rerankConfident, rerankGateMode } from "../confidence-grade.ts";
 import { promoteExactLookup } from "../exact-lookup.ts";
 import { rankPriorFactors } from "../rank-priors.ts";
-import { feedbackRankStage } from "../feedback-boost.ts";
+import { applyFeedbackStage, feedbackRankStage } from "../feedback-boost.ts";
 import { mergeExplain, recordStageFactor, snapshotScores, type SearchExplain } from "../explain.ts";
 import type { SearchOptions } from "../hybrid.ts";
 import type { Hit, RankStage, StageContext, StageInput } from "./types.ts";
@@ -383,21 +383,42 @@ const typeDiversity: RankStage = {
   apply: async (hits, ctx) => enforceTypeDiversity(hits, getMaxTypeRatio(), ctx.typeDiversityBasis),
 };
 
+/**
+ * The model judges text only, so its order drops what the earlier stages knew
+ * about the source, the rank priors and the readers' votes. Weigh its relevance
+ * scores with those factors once: a mail that answers the query clearly better
+ * keeps its place, one that is as good as a note goes below it. Rows without a
+ * relevance score keep their place behind the scored ones. The Haiku rerank
+ * returns an order and no scores; a factor on bare positions would push a
+ * clearly best mail many places down, so its order is left as it is.
+ */
+async function weighReranked(window: Hit[], ctx: StageContext): Promise<Hit[]> {
+  const scored = window.filter((h) => h.relevance !== undefined);
+  if (scored.length === 0) return window;
+  const priors = rankPriorFactors(scored, ctx.query);
+  const weighed = applySourceBoost(scored.map((h) => ({ ...h, score: Math.max(0, h.relevance!) })))
+    .map((h, i) => ({ ...h, score: h.score * priors[i]! }))
+    .sort((a, b) => b.score - a.score);
+  const order = [...(await applyFeedbackStage(ctx.engine, weighed)), ...window.filter((h) => h.relevance === undefined)];
+  return order.map((h, i) => ({ ...h, score: order.length - i }));
+}
+
 // 8. Two-pass rerank (opt-in) — runs BEFORE near-dup so the reranker sees
 //    both near-identical twins and decides their order; near-dup then drops
 //    the now-lower-ranked one. It reranks a candidate window wider than the
 //    return size (MEMRAIN_RERANK_WINDOW, default 30, clamped to at least k and
 //    to the candidates available) so a hit fused below the cutoff can still be
 //    promoted; the un-reranked tail keeps its fused order behind the window.
-//    The relational arm's pages go back to the head of the window afterwards
-//    (relational-pin.ts). With MEMRAIN_RERANK_GATE=shadow the head is graded
-//    first (rerankConfident) and the outcome says whether the call would have
-//    been skipped; it always runs.
+//    The source, rank-prior and feedback factors are applied to the model's
+//    relevance scores (weighReranked), then the relational arm's pages go back
+//    to the head of the window (relational-pin.ts). With
+//    MEMRAIN_RERANK_GATE=shadow the head is graded first (rerankConfident) and
+//    the outcome says whether the call would have been skipped; it always runs.
 export async function rerankWindow(
   hits: Hit[],
   ctx: StageContext,
-  rerankFn: (query: string, window: Hit[]) => Promise<Hit[]> = (q, w) =>
-    rerankProvider() === "bedrock" ? bedrockRerank(q, w) : rerank(q, w),
+  rerankFn: (query: string, window: Hit[], onFailure: () => void) => Promise<Hit[]> = (q, w, onFailure) =>
+    rerankProvider() === "bedrock" ? bedrockRerank(q, w, { onFailure }) : rerank(q, w, { onFailure }),
 ): Promise<Hit[]> {
   const gate = ctx.rerankGate;
   const top = hits[0];
@@ -415,9 +436,12 @@ export async function rerankWindow(
       }
     : null;
   const window = hits.slice(0, size);
-  const pin = pinRelationalRows(await rerankFn(ctx.query, window), window, gate?.relationalPages ?? new Set(), relationalPinMax());
+  let failed = false;
+  const answer = await rerankFn(ctx.query, window, () => { failed = true; });
+  const ordered = failed ? answer : await weighReranked(answer, ctx);
+  const pin = pinRelationalRows(ordered, window, gate?.relationalPages ?? new Set(), relationalPinMax());
   ctx.onRerank?.({
-    outcome: "ran",
+    outcome: failed ? "failed" : size < 2 ? "no_work" : "ran",
     pinned: pin.pinned,
     ...(graded ? { would_skip: graded.reason !== null, ...(graded.reason ? { gate_reason: graded.reason } : {}) } : {}),
   });

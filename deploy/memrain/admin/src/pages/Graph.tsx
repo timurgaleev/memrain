@@ -1,15 +1,16 @@
-import { useCallback, useState } from "react";
+import { useCallback } from "react";
 import { api, tool } from "../api.ts";
 import { useAsync } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
 import { RadialGraph } from "../components/RadialGraph.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
+import { PageFinder } from "../components/PageFinder.tsx";
 import { HBarList } from "../components/charts/HBarList.tsx";
 import { parseGraphNeighbors } from "../lib/tool-result.ts";
 import type { NeighborEdge } from "../lib/tool-result.ts";
 import { buildHash } from "../lib/route.ts";
-import { fmtInt, lastSegment } from "../lib/format.ts";
+import { fmtInt, kindOfLink, lastSegment } from "../lib/format.ts";
 import { GRAPH_VIEW_LIMIT, graphTruncated } from "../lib/ring-layout.ts";
 import type { GraphHubs } from "../admin-types.ts";
 
@@ -26,23 +27,6 @@ export function GraphPage({ slug }: { slug: string | null }) {
   return <GraphView key={slug} slug={slug} />;
 }
 
-function CentreForm() {
-  const [draft, setDraft] = useState("");
-  return (
-    <>
-      <h2 className="section-title">Or centre on any page</h2>
-      <form
-        className="search-form"
-        onSubmit={(e) => { e.preventDefault(); if (draft.trim()) window.location.hash = buildHash({ name: "graph", param: draft.trim() }); }}
-      >
-        <input value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="Centre on a slug, e.g. people/alice" aria-label="Centre slug" maxLength={512} />
-        <button className="btn btn-primary" type="submit" disabled={draft.trim() === ""}>Show graph</button>
-      </form>
-      <p className="hint">Or open any page and choose “Graph”.</p>
-    </>
-  );
-}
-
 function GraphHome() {
   const hubs = useAsync<GraphHubs>((s) => api.graphHubs(HUBS, s), []);
   const top = hubs.data?.hubs[0]?.slug ?? null;
@@ -56,11 +40,14 @@ function GraphHome() {
     <>
       <div className="page-head">
         <div className="page-head-text">
-          <h1 className="page-title">Graph</h1>
-          <PageIntro>
-            Pages point to each other through <code>[[wikilinks]]</code> in their text and through links agents add with
-            the <code>link</code> tool. The graph starts at your most connected pages; click any page to centre on it.
-          </PageIntro>
+          <h1 className="page-title">
+            Graph{" "}
+            <InfoTip label="Graph">
+              A page links to another when its text names it as <code>[[other-page]]</code>, or when an app adds the link. The
+              graph starts at the pages with the most links.
+            </InfoTip>
+          </h1>
+          <PageIntro>How your pages link to each other. Pick a page to put it in the middle.</PageIntro>
         </div>
         <button className="btn btn-secondary btn-sm" onClick={hubs.reload}>Reload</button>
       </div>
@@ -72,8 +59,7 @@ function GraphHome() {
             return (
               <div className="panel graph-empty">
                 <p>
-                  No links yet. A link is created when a page mentions another with <code>[[other-page]]</code>, or when an
-                  agent uses the <code>link</code> tool. Once pages link to each other, the most connected ones appear here.
+                  No links yet. A link appears when a page names another as <code>[[other-page]]</code>, or when an app adds one.
                 </p>
               </div>
             );
@@ -89,10 +75,7 @@ function GraphHome() {
                 <InfoTip id="graph.linked" />
               </p>
               {share < 0.25 && (
-                <p className="hint">
-                  Most pages have no links yet, so the graph stays small. Links appear as your notes reference each other
-                  with <code>[[wikilinks]]</code>.
-                </p>
+                <p className="hint">Most pages have no links yet, so the graph stays small.</p>
               )}
               <div className="graph-layout graph-home">
                 <section className="panel">
@@ -106,7 +89,7 @@ function GraphHome() {
                       title: h.slug,
                       value: h.degree,
                       href: buildHash({ name: "graph", param: h.slug }),
-                      note: `${fmtInt(h.in_degree)} in · ${fmtInt(h.out_degree)} out`,
+                      note: `${fmtInt(h.in_degree)} to it · ${fmtInt(h.out_degree)} from it`,
                     }))}
                   />
                 </section>
@@ -124,7 +107,8 @@ function GraphHome() {
           );
         }}
       </Section>
-      <CentreForm />
+      <h2 className="section-title">Or start from any page</h2>
+      <PageFinder view="graph" label="Find a page by name" />
     </>
   );
 }
@@ -135,7 +119,7 @@ function NoLinks({ slug }: { slug: string }) {
   return (
     <div className="panel graph-empty">
       <p>
-        <span className="mono">{slug}</span> has no links yet. Add <code>[[other-page]]</code> to its text, or ask an agent
+        <span className="mono">{slug}</span> has no links yet. Add <code>[[other-page]]</code> to its text, or ask an app
         to link it.{others.length > 0 && " Try a connected page:"}
       </p>
       {others.length > 0 && (
@@ -167,7 +151,7 @@ function GraphView({ slug }: { slug: string }) {
         <h1 className="page-title">Links around {slug}</h1>
         <div className="page-actions">
           <a className="btn btn-secondary btn-sm" href={buildHash({ name: "page", param: slug })}>Page</a>
-          <a className="btn btn-secondary btn-sm" href={buildHash({ name: "entity", param: slug })}>Entity</a>
+          <a className="btn btn-secondary btn-sm" href={buildHash({ name: "entity", param: slug })}>Facts</a>
         </div>
       </div>
       <Section state={edges}>
@@ -185,28 +169,29 @@ function GraphView({ slug }: { slug: string }) {
               <div className="graph-layout">
                 <section className="panel graph-panel">
                   <RadialGraph center={slug} edges={d} onExpand={expand} />
-                  <p className="hint graph-caption">
-                    Colour shows the link type. An arrow points from the page that contains the link to the page it names; a
-                    two-headed line means both pages link to each other with the same type.
-                  </p>
                 </section>
                 <section className="panel">
-                  <h2 className="panel-title">Neighbours ({fmtInt(pages)} pages, {fmtInt(d.length)} links)</h2>
+                  <h2 className="panel-title">
+                    {fmtInt(pages)} {pages === 1 ? "page" : "pages"}, {fmtInt(d.length)} {d.length === 1 ? "link" : "links"}{" "}
+                    <InfoTip label="How to read the graph">
+                      The colour shows the kind of link. An arrow goes from the page that holds the link to the page it names; a line
+                      with two heads means both pages link to each other.
+                    </InfoTip>
+                  </h2>
                   <div className="table-wrap">
-                    <table>
-                      <thead><tr><th>Type</th><th>Dir.</th><th>Other end</th><th className="num">Conf.</th></tr></thead>
+                    <table className="stack-table">
+                      <thead><tr><th>Page</th><th>Kind of link</th><th>Direction</th></tr></thead>
                       <tbody>
                         {[...d].sort((a, b) => a.type.localeCompare(b.type)).map((e) => {
                           const other = e.source_slug === slug ? e.target_slug : e.source_slug;
                           return (
                             <tr key={`${e.id}:${e.type}:${e.source_slug}:${e.target_slug}`}>
-                              <td className="mono">{e.type}</td>
-                              <td className="muted">{e.source_slug === slug ? "→ out" : "← in"}</td>
-                              <td>
+                              <th scope="row">
                                 <a href={buildHash({ name: "graph", param: other })} className="mono">{other}</a>
-                                {" "}<a href={buildHash({ name: "page", param: other })} className="muted small">page</a>
-                              </td>
-                              <td className="num mono">{e.confidence === null ? "—" : e.confidence.toFixed(2)}</td>
+                                {" "}<a href={buildHash({ name: "page", param: other })} className="muted small">open page</a>
+                              </th>
+                              <td data-label="Kind of link">{kindOfLink(e.type)}</td>
+                              <td data-label="Direction" className="muted">{e.source_slug === slug ? "from this page" : "to this page"}</td>
                             </tr>
                           );
                         })}

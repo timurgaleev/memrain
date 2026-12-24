@@ -52,8 +52,9 @@
  * DM after the others in it; each message says whether the person wrote it,
  * so her turns carry the speaker-owner marker with her member id.
  *
- * Coverage limits: a reply to a thread that started before the lookback is not
- * seen unless it was also sent to the channel; a channel day longer than 25
+ * Coverage limits: an edit or deletion of a message older than the lookback is
+ * not seen, nor is a reply to a thread that started before it unless it was
+ * also sent to the channel; a channel day longer than 25
  * listing pages (5,000 messages) is stored with its newest 5,000, and a
  * thread that long with its first 5,000 replies.
  */
@@ -61,10 +62,10 @@ import type { Engine } from "../../engine/interface.ts";
 import { getAccount } from "../accounts.ts";
 import type { ConnectorClient, ConnectorResponse } from "../client.ts";
 import { renderChatDay } from "../render.ts";
-import { syncItemFromPage } from "../sync-item.ts";
+import { refetchOutcome, syncItemFromPage } from "../sync-item.ts";
 import { settledItemVersions } from "../sync-store.ts";
-import type { ItemBudget, PageResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
-import { PROVIDER_USER_ID } from "../model.ts";
+import type { ItemBudget, PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
+import { PROVIDER_USER_ID, refScope } from "../model.ts";
 import { ownerOnlySource } from "../../owner-only.ts";
 import type { StreamDiscovery } from "../sync-engine.ts";
 import {
@@ -199,6 +200,8 @@ class Adapter implements SyncAdapter {
   private readonly found = new Map<string, SlackConversation>();
   /** When this run's conversation list was asked for. */
   private listedAt = Number.POSITIVE_INFINITY;
+  /** Per conversation, the last day this run read; behind the cursor while a run is inside the lookback. */
+  private readonly readThrough = new Map<string, string>();
   /** Conversations whose page in progress was read from a shared window. */
   private readonly sharedTaken = new Set<string>();
 
@@ -267,7 +270,7 @@ class Adapter implements SyncAdapter {
     const through = parsed === null ? null : parsed.through > today ? today : parsed.through;
     const start = through === null
       ? addDays(today, 1 - slackHistoryDays(this.account))
-      : ctx.page === 0 ? addDays(through, -SLACK_LOOKBACK_DAYS) : addDays(through, 1);
+      : ctx.page === 0 ? addDays(through, -SLACK_LOOKBACK_DAYS) : addDays(this.readThrough.get(channelId) ?? through, 1);
     const days: string[] = [];
     const perPage = this.user ? USER_DAYS_PER_PAGE : DAYS_PER_PAGE;
     for (let d = start; d <= today && days.length < perPage; d = addDays(d, 1)) days.push(d);
@@ -279,10 +282,15 @@ class Adapter implements SyncAdapter {
     const items: SyncItem[] = [...restamped];
     const deletions: string[] = [];
     let last: string | null = null;
+    // A page that stops inside the lookback leaves the cursor where it was, never on an earlier day.
+    const checkpoint = (at: string): string => {
+      this.readThrough.set(channelId, at);
+      return JSON.stringify({ v: 1, through: through !== null && through > at ? through : at });
+    };
     // Stops at the last whole day when the run's request allowance runs out, so the next run goes on from there.
     const cut = (failure: PageResult): PageResult =>
       !failure.ok && failure.response.allowanceSpent === true && last !== null
-        ? { ok: true, items, deletions, checkpoint: JSON.stringify({ v: 1, through: last }), done: false, spent: true }
+        ? { ok: true, items, deletions, checkpoint: checkpoint(last), done: false, spent: true }
         : failure;
     const window = this.user ? await this.windowMessages(ctx.client, channelId, days, share) : null;
     if (window !== null && "failure" in window) return window.failure;
@@ -317,9 +325,35 @@ class Adapter implements SyncAdapter {
       ok: true,
       items,
       deletions,
-      checkpoint: last === null ? null : JSON.stringify({ v: 1, through: last }),
+      checkpoint: last === null ? null : checkpoint(last),
       done: last === today,
+      // A channel that reads again lets go of the hold its earlier failure left.
+      cleared: [channelAccessItemId(channelId)],
     };
+  }
+
+  /** One held channel day read again; the hold of a channel itself ends with its next good read, or once unticked. */
+  async refetch({ client, externalId }: RefetchContext): Promise<RefetchResult | null> {
+    const at = externalId.lastIndexOf(":");
+    const channelId = externalId.slice(0, at);
+    const day = externalId.slice(at + 1);
+    if (at < 1 || !(await this.stillSelected(channelId))) return { kind: "released" };
+    // A conversation the person has left is not theirs to read any more.
+    if (!isDay(day)) return this.user && !this.found.has(channelId) ? { kind: "released" } : null;
+    const refused = (failure: PageResult): RefetchResult => {
+      if (!failure.ok) return { kind: "failed", response: failure.response };
+      return { kind: "failed", response: { class: "forbidden", status: 403, body: null, next: null, error: failure.items[0]?.failure?.message ?? "Slack does not show this channel" } };
+    };
+    if (this.user && !this.found.has(channelId)) return refused(this.unavailable(channelId, "channel_not_found"));
+    const info = await this.channel(client, channelId);
+    if ("failure" in info) return refused(info.failure);
+    let read = await this.dayMessages(client, channelId, day);
+    // As in a listing, one blank answer is not enough to call the day empty.
+    if (!("failure" in read) && read.messages.length === 0) read = await this.dayMessages(client, channelId, day);
+    if ("failure" in read) return refused(read.failure);
+    if (read.messages.length === 0) return { kind: "deleted" };
+    const version = `${dayFingerprint(info, read.messages)}${read.capped ? ":capped" : ""}@${utcDay(this.now())}`;
+    return refetchOutcome(await this.renderDay(client, info, day, read.messages, version, read.capped));
   }
 
   /**
@@ -405,7 +439,6 @@ class Adapter implements SyncAdapter {
       this.privateChannels.add(channelId);
       return { failure: this.unavailable(channelId, "not_in_channel") };
     }
-    await this.clearAccessHold(channelId);
     this.infos.set(channelId, info);
     return info;
   }
@@ -443,15 +476,6 @@ class Adapter implements SyncAdapter {
     };
   }
 
-  /** A channel that reads again lets go of the hold its earlier failure left. */
-  private async clearAccessHold(channelId: string): Promise<void> {
-    if (this.engine === null) return;
-    await this.engine.query(
-      `DELETE FROM connector_items WHERE account_id = $1 AND external_id = $2 AND page_slug IS NULL`,
-      [this.account.id, channelAccessItemId(channelId)],
-    );
-  }
-
   private async renderDay(client: ConnectorClient, info: SlackChannelInfo, day: string, messages: SlackApiMessage[], version: string, capped: boolean): Promise<SyncItem | { ok: false; response: ConnectorResponse }> {
     const replies = new Map<string, SlackApiMessage[]>();
     let truncated = capped;
@@ -467,7 +491,7 @@ class Adapter implements SyncAdapter {
     const id = dayItemId(info.id, day);
     try {
       const page = renderChatDay(
-        { service: "slack", accountLabel: this.account.accountLabel ?? "", member: this.account.memberId ?? null },
+        { service: "slack", accountLabel: this.account.accountLabel ?? "", member: this.account.memberId ?? null, refScope: refScope(this.account.config) },
         {
           ...toChatDay(this.account.accountLabel ?? "", info, day, messages, replies, users.body, this.user ? selfUserId(this.account) : null),
           ...(truncated ? { truncated: true } : {}),

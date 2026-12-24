@@ -250,7 +250,7 @@ build_templates() {
   local hash_cmd mig_hash
   if command -v sha256sum >/dev/null 2>&1; then hash_cmd=(sha256sum); else hash_cmd=(shasum -a 256); fi
   # Same key as test-sharded.sh, so both runners share one template directory.
-  mig_hash="$( { cd "$PKG" || exit 1; ls src/core/migrations; cat src/core/migrate.ts src/core/migrations/*; cat node_modules/@electric-sql/pglite/package.json 2>/dev/null; } | "${hash_cmd[@]}" | cut -c1-16)"
+  mig_hash="$( { cd "$PKG" || exit 1; ls src/core/migrations; cat src/core/migrate.ts scripts/build-test-template.ts src/core/migrations/*; cat node_modules/@electric-sql/pglite/package.json 2>/dev/null; } | "${hash_cmd[@]}" | cut -c1-16)"
   local tmp="${TMPDIR:-/tmp}"
   export MEMRAIN_TEST_PGLITE_TEMPLATE="${tmp%/}/memrain-pglite-tpl-${mig_hash}"
   (cd "$PKG" && bun scripts/build-test-template.ts "$MEMRAIN_TEST_PGLITE_TEMPLATE" >/dev/null) \
@@ -273,14 +273,15 @@ build_templates() {
   # shellcheck disable=SC2016 # the TypeScript is meant to reach bun unexpanded
   (cd "$PKG" && PG_TEMPLATE_DB="$name" bun -e '
     import { PostgresEngine } from "./src/core/engine/postgres.ts";
-    import { Storage } from "./src/core/storage.ts";
+    import { runMigrations } from "./src/core/migrate.ts";
     const url = new URL(process.env.MEMRAIN_TEST_POSTGRES_URL!);
     url.pathname = `/${process.env.PG_TEMPLATE_DB}`;
-    const storage = new Storage(new PostgresEngine({ url: url.toString(), max: 2 }));
+    const engine = new PostgresEngine({ url: url.toString(), max: 2 });
     try {
-      await storage.init();
+      await engine.ready();
+      await runMigrations(engine);
     } finally {
-      await storage.close();
+      await engine.close();
     }
   ' >/dev/null) || die "could not migrate the Postgres test template $name"
   export MEMRAIN_TEST_POSTGRES_TEMPLATE_DB="$PG_TEMPLATE_DB"

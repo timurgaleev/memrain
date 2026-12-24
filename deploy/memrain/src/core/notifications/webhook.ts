@@ -10,14 +10,15 @@
  * The receiver follows the link into the admin, behind its session. With
  * recovery messages switched on for this channel (off by default), a resolved
  * problem also sends `{version, id, kind, event: "resolved", link, created_at,
- * resolved_at}` with `x-memrain-event: resolved`; a receiver that dedupes on
- * the notification id must then dedupe on id and event.
+ * resolved_at}` with `x-memrain-event: resolved`. A second reminder, or a
+ * problem that comes back soon, is told again under the same id and event with
+ * a higher `x-memrain-generation`.
  *
  * Signature: `x-memrain-signature: sha256=<hex>` is HMAC-SHA256 with the
  * secret over `<x-memrain-timestamp>.<raw body>`, so a receiver can refuse a
- * stale timestamp (a replay) and dedupe on `x-memrain-notification-id`.
- * Delivery is at least once: a crash between the POST and the bookkeeping
- * sends the same id again.
+ * stale timestamp (a replay). Delivery is at least once: a crash between the
+ * POST and the bookkeeping sends the same one again, so a receiver dedupes on
+ * `x-memrain-notification-id`, `x-memrain-event` and `x-memrain-generation`.
  *
  * The URL is refused unless it is https to a host that is not a loopback,
  * private, link-local or metadata address literal (or `localhost`), carries no
@@ -169,7 +170,7 @@ export interface DeliverOptions {
   deadline?: number;
 }
 
-async function post(fetchFn: FetchFn, config: WebhookConfig, body: string, id: number, event: Due["event"], sentAt: Date, timeoutMs: number): Promise<string | null> {
+async function post(fetchFn: FetchFn, config: WebhookConfig, body: string, due: Due, sentAt: Date, timeoutMs: number): Promise<string | null> {
   // A drain sends up to a batch in a row, each up to its timeout; signing with
   // the drain's start time would hand a late receiver a stale timestamp.
   const timestamp = String(Math.floor(sentAt.getTime() / 1000));
@@ -183,8 +184,9 @@ async function post(fetchFn: FetchFn, config: WebhookConfig, body: string, id: n
         "user-agent": "memrain-notify/1",
         "x-memrain-timestamp": timestamp,
         "x-memrain-signature": signWebhookBody(config.secret, timestamp, body),
-        "x-memrain-notification-id": String(id),
-        "x-memrain-event": event === "recovery" ? "resolved" : "opened",
+        "x-memrain-notification-id": String(due.notification_id),
+        "x-memrain-event": due.event === "recovery" ? "resolved" : "opened",
+        "x-memrain-generation": String(due.generation),
       },
       body,
     });
@@ -220,6 +222,6 @@ export async function deliverPendingWebhooks(engine: Engine, config: WebhookConf
       created_at: new Date(due.created_at).toISOString(),
       ...(due.event === "recovery" && due.resolved_at ? { resolved_at: new Date(due.resolved_at).toISOString() } : {}),
     });
-    return post(fetchFn, config, body, due.notification_id, due.event, clock(), timeoutMs);
+    return post(fetchFn, config, body, due, clock(), timeoutMs);
   }, { now, batch, leaseMs: batch * timeoutMs + 60_000, ...(opts.deadline !== undefined ? { deadline: opts.deadline } : {}) });
 }

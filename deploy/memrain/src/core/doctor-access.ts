@@ -247,14 +247,14 @@ export async function checkUnreadSources(engine: Engine): Promise<TenancyCheck> 
       }
       return {
         name, ok: true, status: "warn",
-        detail: `${problems.join("; ")}. Place each on the admin Connections page or with memrain collections place <source> <collection>, ` +
+        detail: `${problems.join("; ")}. Place each on the admin Sources page or with memrain collections place <source> <collection>, ` +
           "grant a collection no chat holds with memrain collections grant, or mark a source private there.",
       };
     }
     return {
       name, ok: true, status: "warn",
       detail: `${found.length} source(s) hold pages that no live credential reads, so no chat finds them: ${listed(found)}. ` +
-        "Open each to the credentials that should read it on the admin Connections page, or with memrain auth permissions <name> set-read-sources " +
+        "Open each to the credentials that should read it on the admin Sources page, or with memrain auth permissions <name> set-read-sources " +
         "(a token) or memrain auth rescope-client (an OAuth client); or mark it private there.",
     };
   } catch (e) {

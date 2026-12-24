@@ -33,6 +33,8 @@ import { logIngest } from "./ingest-log.ts";
 import type { QuarantineVerdict } from "./quarantine.ts";
 import { reconcileUnownedMirrors } from "./page-mirror-adoption.ts";
 import { mirrorPageSlugSql } from "./model-read-opt-out.ts";
+import { lockPageSlugs } from "./pages.ts";
+import type { Engine } from "./engine/interface.ts";
 
 const SYNTHESIZED_SLUG_PATTERN = "^(?:atoms|concepts|patterns|reflections|synthesis|drafts/think|drift-reports)/";
 const SYNTHESIZED_SLUG = new RegExp(SYNTHESIZED_SLUG_PATTERN);
@@ -159,7 +161,9 @@ export interface PageIndexInput {
   /**
    * Page content hash — stamped onto the mirror document's frontmatter as
    * `page_content_hash` so {@link reconcilePageMirrors} can detect a stale
-   * mirror (page changed but a write-time embed failed).
+   * mirror (page changed but a write-time embed failed). It also says this is a
+   * revision of a stored page: the mirror is written only while that page still
+   * exists under this slug with this body. Text without a page row omits it.
    */
   content_hash?: string;
   /**
@@ -179,16 +183,83 @@ export interface PageIndexInput {
 }
 
 /**
+ * The page moved on while this mirror was being built. Nothing was written: the
+ * newer write mirrors its own text, and `reconcilePageMirrors` is the backstop.
+ */
+export class MirrorSupersededError extends Error {
+  constructor(slug: string) {
+    super(`mirror of ${slug} skipped: the page has a newer revision or is gone`);
+    this.name = "MirrorSupersededError";
+  }
+}
+
+interface PageRevision {
+  content_hash: string;
+  title: string | null;
+  compiled_truth: unknown;
+  deleted: boolean;
+}
+
+/** The page row as it is now, or null when the slug has no row in that source. */
+async function pageRevision(engine: Engine, slug: string, sourceId?: string | null): Promise<PageRevision | null> {
+  const r = await engine.query<PageRevision>(
+    `SELECT content_hash, title, compiled_truth, deleted_at IS NOT NULL AS deleted
+       FROM pages WHERE source_id = $1 AND slug = $2`,
+    [sourceId || "default", slug],
+  );
+  return r.rows[0] ?? null;
+}
+
+/** compiled_truth as an object; some older rows hold it as a JSON string. */
+function parseTruth(truth: unknown): unknown {
+  if (typeof truth !== "string") return truth;
+  try {
+    return JSON.parse(truth);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A `beforeCommit` check that refuses to publish a revision the page no longer
+ * has. It takes the lock every page writer holds, so an edit is either visible
+ * here or commits after this mirror, and that edit's own mirror runs later.
+ * With a `content_hash` a missing row (renamed or erased page) is refused too.
+ */
+function refuseStale(
+  page: Pick<PageIndexInput, "slug" | "source_id" | "content_hash">,
+  isStale: (now: PageRevision) => boolean,
+): (tx: Engine) => Promise<void> {
+  return async (tx) => {
+    await lockPageSlugs(tx, page.slug);
+    const now = await pageRevision(tx, page.slug, page.source_id);
+    if (now === null ? page.content_hash : now.deleted || isStale(now)) throw new MirrorSupersededError(page.slug);
+  };
+}
+
+/**
  * Mirror a page into the search store. A page with an empty/whitespace title
  * AND body has nothing to index — its mirror is removed instead of writing an
  * empty husk. (A title-only page IS indexed: the title is searchable.)
- * Returns the index result, or `null` when the page was removed.
+ * Returns the index result, or `null` when the page was removed. With a
+ * `content_hash`, throws {@link MirrorSupersededError} when the page has moved on.
  */
 export async function indexPageIntoSearch(
   storage: Storage,
-  page: PageIndexInput,
+  input: PageIndexInput,
   opts: IndexFileOptions = {},
 ): Promise<IndexResult | null> {
+  let page = input;
+  let beforeCommit: ((tx: Engine) => Promise<void>) | undefined;
+  if (input.content_hash) {
+    const start = await pageRevision(storage.engine(), input.slug, input.source_id);
+    if (start === null || start.deleted || start.content_hash !== input.content_hash) throw new MirrorSupersededError(input.slug);
+    // The stored title is indexed, not the caller's: page writes may clean a
+    // title, a title edit leaves content_hash alone, and the caller's copy may
+    // already be old. Body and title then belong to one revision of the row.
+    page = { ...input, title: start.title };
+    beforeCommit = refuseStale(page, (now) => now.content_hash !== start.content_hash || now.title !== start.title);
+  }
   // Compiled-truth mirror — synced only when the caller passed the field
   // (undefined = leave to the reconcile backstop). Best-effort relative to the
   // body mirror: a truth-mirror failure must not lose the body write, so it is
@@ -201,13 +272,13 @@ export async function indexPageIntoSearch(
     // Body mirror only — a body-less page can still carry compiled truth
     // (handled above / by the backstop); full removal is page-delete's job
     // via removePageFromSearch.
-    await removeDocument(storage, pageSourcePath(page.slug, page.source_id));
+    await removeDocument(storage, pageSourcePath(page.slug, page.source_id), beforeCommit);
     return null;
   }
   // A page mirror is a page BODY (its title is already folded into `text` by
   // pageText), not a raw markdown file — skip path-based frontmatter inference
   // so a slug like `daily/2026-03-20` doesn't gain a synthesized type/date header.
-  const indexOpts: IndexFileOptions = { ...opts, inferFrontmatter: false };
+  const indexOpts: IndexFileOptions = { ...opts, inferFrontmatter: false, ...(beforeCommit ? { beforeCommit } : {}) };
   return indexDocument(
     storage,
     {
@@ -239,7 +310,7 @@ export async function indexPageIntoSearch(
  */
 export async function indexPageTruthIntoSearch(
   storage: Storage,
-  page: Pick<PageIndexInput, "slug" | "title" | "source_id" | "compiled_truth">,
+  page: Pick<PageIndexInput, "slug" | "title" | "source_id" | "compiled_truth" | "content_hash">,
   opts: IndexFileOptions = {},
 ): Promise<IndexResult | null> {
   const serialized = serializeCompiledTruth(
@@ -248,11 +319,13 @@ export async function indexPageTruthIntoSearch(
     page.compiled_truth ?? null,
   );
   const path = pageTruthSourcePath(page.slug, page.source_id);
+  const beforeCommit = refuseStale(page, (now) =>
+    serializeCompiledTruth(now.title, page.slug, parseTruth(now.compiled_truth)) !== serialized);
   if (serialized.length === 0) {
-    await removeDocument(storage, path);
+    await removeDocument(storage, path, beforeCommit);
     return null;
   }
-  const indexOpts: IndexFileOptions = { ...opts, inferFrontmatter: false };
+  const indexOpts: IndexFileOptions = { ...opts, inferFrontmatter: false, beforeCommit };
   return indexDocument(
     storage,
     {
@@ -265,6 +338,12 @@ export async function indexPageTruthIntoSearch(
     },
     indexOpts,
   );
+}
+
+interface OrphanMirror {
+  source_path: string;
+  source_id: string;
+  slug: string;
 }
 
 export interface ReconcilePageMirrorsResult {
@@ -315,6 +394,8 @@ export async function reconcilePageMirrors(
   // chunking-behavior change: the vault rechunk-sweep reads `source_path` off
   // disk and skips `page://` docs (no file), so DB-canonical pages would
   // otherwise never pick up a new chunker (e.g. the v2 takes-fence strip).
+  // A page with no text and no mirror has nothing to do here; it would come
+  // back every run and use up the limit.
   const stale = await engine.query<{
     slug: string;
     title: string | null;
@@ -327,6 +408,7 @@ export async function reconcilePageMirrors(
        LEFT JOIN documents d ON d.source_path = ${PAGE_MIRROR_PATH_SQL}
       WHERE p.deleted_at IS NULL
         AND (d.id IS NULL OR d.source_id = p.source_id)
+        AND (d.id IS NOT NULL OR COALESCE(p.title, '') <> '' OR p.markdown_body ~ '\\S')
         AND (d.id IS NULL
              OR COALESCE(d.frontmatter->>'page_content_hash', '') <> p.content_hash
              OR COALESCE(d.frontmatter->>'page_title', '') <> COALESCE(p.title, '')
@@ -352,6 +434,7 @@ export async function reconcilePageMirrors(
       if (r === null) result.removed++;
       else result.mirrored++;
     } catch (e) {
+      if (e instanceof MirrorSupersededError) continue;
       result.errors.push(
         `${p.slug}: ${e instanceof Error ? e.message : String(e)}`,
       );
@@ -368,13 +451,14 @@ export async function reconcilePageMirrors(
     slug: string;
     title: string | null;
     compiled_truth: unknown;
+    content_hash: string;
     source_id: string;
     doc_source_id: string | null;
     doc_id: string | null;
     stamp: string | null;
     doc_chunker_version: number | null;
   }>(
-    `SELECT p.slug, p.title, p.compiled_truth, p.source_id, d.id AS doc_id,
+    `SELECT p.slug, p.title, p.compiled_truth, p.content_hash, p.source_id, d.id AS doc_id,
             d.source_id AS doc_source_id,
             d.frontmatter->>'page_truth_hash' AS stamp,
             d.chunker_version AS doc_chunker_version
@@ -389,19 +473,13 @@ export async function reconcilePageMirrors(
   for (const p of truthRows.rows) {
     if (truthBudget <= 0) break;
     if (p.doc_id !== null && p.doc_source_id !== p.source_id) continue;
-    let truth: unknown = p.compiled_truth;
-    if (typeof truth === "string") {
-      try {
-        truth = JSON.parse(truth);
-      } catch {
-        truth = null;
-      }
-    }
+    const truth = parseTruth(p.compiled_truth);
     const serialized = serializeCompiledTruth(
       p.title,
       p.slug,
       truth,
     );
+    if (serialized.length === 0 && p.doc_id === null) continue;
     // Freshness mirrors Pass 1: hash + tenant + chunker version. The version
     // arm is the ONLY way a truth mirror re-chunks on a chunking-behavior
     // change — without it a MARKDOWN_CHUNKER_VERSION bump drained body
@@ -420,6 +498,7 @@ export async function reconcilePageMirrors(
         {
           slug: p.slug,
           title: p.title,
+          content_hash: p.content_hash,
           source_id: p.source_id,
           compiled_truth: (truth ?? null) as Record<string, unknown> | null,
         },
@@ -428,6 +507,7 @@ export async function reconcilePageMirrors(
       if (r === null) result.removed++;
       else result.mirrored++;
     } catch (e) {
+      if (e instanceof MirrorSupersededError) continue;
       result.errors.push(
         `${p.slug} (truth): ${e instanceof Error ? e.message : String(e)}`,
       );
@@ -437,8 +517,8 @@ export async function reconcilePageMirrors(
   // Pass 2 — orphan mirrors (page soft-deleted or gone). Two sweeps, one per
   // mirror namespace: body mirrors joined on their path, truth mirrors joined
   // on theirs AND requiring the page still carries non-empty truth.
-  const orphans = await engine.query<{ source_path: string }>(
-    `SELECT d.source_path
+  const orphans = await engine.query<OrphanMirror>(
+    `SELECT d.source_path, d.source_id, ${mirrorPageSlugSql("d")} AS slug
        FROM documents d
        LEFT JOIN pages p
          ON ${PAGE_MIRROR_PATH_SQL} = d.source_path AND p.deleted_at IS NULL
@@ -446,8 +526,8 @@ export async function reconcilePageMirrors(
       LIMIT $1`,
     [limit],
   );
-  const truthOrphans = await engine.query<{ source_path: string }>(
-    `SELECT d.source_path
+  const truthOrphans = await engine.query<OrphanMirror>(
+    `SELECT d.source_path, d.source_id, ${mirrorPageSlugSql("d")} AS slug
        FROM documents d
        LEFT JOIN pages p
          ON ${PAGE_TRUTH_PATH_SQL} = d.source_path
@@ -460,9 +540,19 @@ export async function reconcilePageMirrors(
   );
   for (const o of [...orphans.rows, ...truthOrphans.rows]) {
     try {
-      const r = await removeDocument(storage, o.source_path);
+      const r = await removeDocument(storage, o.source_path, async (tx) => {
+        // The page may be back since the list was read (restored, or written again).
+        await lockPageSlugs(tx, o.slug);
+        const now = await pageRevision(tx, o.slug, o.source_id);
+        if (now === null || now.deleted) return;
+        const truth = o.source_path.startsWith("page-truth://");
+        if (!truth || serializeCompiledTruth(now.title, o.slug, parseTruth(now.compiled_truth)) !== "") {
+          throw new MirrorSupersededError(o.slug);
+        }
+      });
       if (r.removed) result.removed++;
     } catch (e) {
+      if (e instanceof MirrorSupersededError) continue;
       result.errors.push(
         `${o.source_path}: ${e instanceof Error ? e.message : String(e)}`,
       );
@@ -511,14 +601,17 @@ export interface MirrorPageOptions {
  * `false` instead of throwing — and records a `page-mirror-failed` ingest row,
  * because otherwise nothing outlives the request and a page that silently
  * stayed unsearchable leaves no trace anyone can find. Used by the write path
- * directly and by the `page_mirror` job.
+ * directly and by the `page_mirror` job. A superseded mirror is no failure
+ * (nothing to retry), so it returns `true`; {@link mirrorPageVerdict} tells the
+ * two apart.
  */
 export async function mirrorPage(
   storage: Storage,
   page: MirrorPageInput,
   opts: MirrorPageOptions,
 ): Promise<boolean> {
-  return (await mirrorPageVerdict(storage, page, opts)).ok;
+  const verdict = await mirrorPageVerdict(storage, page, opts);
+  return verdict.ok || verdict.superseded === true;
 }
 
 export interface MirrorPageInput {
@@ -532,6 +625,8 @@ export interface MirrorPageInput {
 export interface MirrorPageVerdict {
   /** The mirror was written (or removed for an empty page). */
   ok: boolean;
+  /** Nothing was written and nothing failed: a newer revision owns the mirror, or the page is gone. */
+  superseded?: true;
   /** Set when the content-sanity gate hid the mirrored page from search. */
   quarantined?: QuarantineVerdict;
   /** Chunks mirrored without a vector because embedding was deferred. */
@@ -574,6 +669,7 @@ export async function mirrorPageVerdict(
       ...(deferred > 0 ? { embeddingDeferred: deferred } : {}),
     };
   } catch (e) {
+    if (e instanceof MirrorSupersededError) return { ok: false, superseded: true };
     const label = opts.logLabel ?? page.slug;
     // An error message can echo the slug it failed on.
     const reason = (e instanceof Error ? e.message : String(e)).split(page.slug).join(label);

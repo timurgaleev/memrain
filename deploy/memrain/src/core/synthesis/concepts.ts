@@ -410,11 +410,13 @@ export async function synthesizeConceptsPhase(
           written_by: CONCEPT_WRITER,
           written_by_principal: "operator",
           onlyOverwriteWriter: CONCEPT_WRITER,
+          withinWrite: async (tx, written) => {
+            if (!written.held) await recordConceptPageOrigins(tx, group.slug, pageSlug);
+          },
         });
         if (pageWrite.held) result.pagesHeld += 1;
         else {
           result.pagesWritten += 1;
-          await recordConceptPageOrigins(engine, group.slug, pageSlug);
           await recordConceptPageRefs(engine, group.slug, pageSlug);
           await lowerConceptPageTier(engine, group.slug, pageSlug);
         }

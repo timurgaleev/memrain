@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ApiError, grantApi } from "../api";
 import { withReauth } from "../lib/passkey-ceremony.ts";
+import { errorSentence } from "../lib/error-text.ts";
 import { Dialog } from "./Dialog.tsx";
 import { InfoTip } from "./InfoTip.tsx";
 import { CredentialReads } from "./CollectionChange.tsx";
@@ -43,10 +44,23 @@ interface GrantDraft {
   floor: string;
 }
 
-const SCOPES = ["read", "write", "admin"];
-const SCOPE_WORDS: Record<string, string> = { read: "look things up", write: "save notes", admin: "change settings" };
-const SURFACES = ["full", "starter", "verbs"];
-const FLOORS = ["", "owner", "member", "agent", "external"];
+// The same words as "Add an app": what an app may do, how many tools it is shown, and whose text it reads.
+const SCOPES = [
+  { id: "read", name: "Read", about: "answers from your notes" },
+  { id: "write", name: "Save", about: "adds to your notes" },
+  { id: "admin", name: "Change settings", about: "only for an app you fully trust" },
+];
+const SURFACES: Record<string, string> = { full: "All tools", starter: "Everyday tools", verbs: "Fewest tools" };
+const WRITERS: Record<string, string> = {
+  "": "Anyone",
+  owner: "Only you",
+  member: "You and people who sign in",
+  agent: "You, people who sign in and apps",
+  external: "Anyone, also mail and web pages",
+};
+export const toolSetWords = (surface: string | null) => SURFACES[surface ?? "full"] ?? surface;
+export const writerWords = (floor: string | null) => WRITERS[floor ?? ""] ?? floor;
+const scopeWords = (scope: string) => SCOPES.find((s) => s.id === scope)?.name ?? scope;
 const split = (text: string) => text.split(/[\s,]+/).filter(Boolean);
 const sameSet = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((x) => b.includes(x));
 
@@ -74,13 +88,13 @@ export function grantChange(g: ClientGrant, d: GrantDraft): Record<string, unkno
   const prefixes = split(d.prefixes);
   if (!sameSet(prefixes, g.bound_slug_prefixes ?? [])) change.bound_slug_prefixes = prefixes.length > 0 ? prefixes : null;
   if (!sameSet(d.scopes, g.scopes)) {
-    if (d.scopes.length === 0) return "Keep at least one scope.";
+    if (d.scopes.length === 0) return "Keep at least one of the things it may do.";
     change.scopes = d.scopes;
   }
   if (d.surface !== g.tool_surface) change.tool_surface = d.surface;
   const budgetText = d.budget.trim().toLowerCase();
   const budget = budgetText === "" || budgetText === "unlimited" ? null : Number(budgetText);
-  if (budget !== null && (!Number.isFinite(budget) || budget < 0)) return "Daily budget is an amount such as 2.50, or unlimited.";
+  if (budget !== null && (!Number.isFinite(budget) || budget < 0)) return "The daily limit is an amount such as 2.50, or unlimited.";
   if (budget !== g.budget_usd_per_day) change.budget_usd_per_day = budget;
   const floor = d.floor === "" ? null : d.floor;
   if (floor !== g.min_trust) change.min_trust = floor;
@@ -91,14 +105,17 @@ const LABELS: [keyof ClientGrant, string][] = [
   ["source_id", "Saves new notes into"],
   ["federated_read", "Sources it reads"],
   ["bound_slug_prefixes", "Only under these folders"],
-  ["tenant_mode", "Tenant mode"],
-  ["scopes", "It may"],
+  ["tenant_mode", "How people sign in"],
+  ["scopes", "What it may do"],
   ["tool_surface", "Tool set"],
-  ["budget_usd_per_day", "Daily budget (USD)"],
-  ["min_trust", "Lowest trust it reads"],
+  ["budget_usd_per_day", "Daily limit (USD)"],
+  ["min_trust", "Reads text written by"],
 ];
 
 function show(key: keyof ClientGrant, value: unknown): string {
+  if (key === "tool_surface") return toolSetWords(value as string | null) ?? "";
+  if (key === "min_trust") return writerWords(value as string | null) ?? "";
+  if (key === "scopes") return (value as string[]).map(scopeWords).join(", ") || "Nothing";
   if (value === null) {
     if (key === "budget_usd_per_day") return "unlimited";
     if (key === "bound_slug_prefixes") return "whole source";
@@ -112,25 +129,25 @@ function implications(p: GrantPreview): string[] {
   const out: string[] = [];
   const u = p.revoked_unbound;
   if (u.access_tokens + u.refresh_tokens + u.codes > 0) {
-    out.push(`Deletes ${u.access_tokens} access token(s), ${u.refresh_tokens} refresh token(s) and ${u.codes} code(s) not bound to an enrollment, because the write source or tenant mode moves.`);
+    out.push("Everyone who uses this app without an account of their own has to sign in again, because where it saves or how people sign in changes.");
   }
   if (p.changed.includes("scopes")) {
     out.push(p.widens.includes("scopes")
-      ? "Added scopes reach only tokens issued after the change; removed scopes leave issued tokens at their next request."
-      : "Removed scopes leave issued tokens at their next request.");
+      ? "New permissions work after the app signs in again. Permissions you take away stop at its next call."
+      : "Permissions you take away stop at its next call.");
   }
   if (p.changed.some((f) => f === "tool_surface" || f === "min_trust")) {
-    out.push("The tool set and the lowest trust apply to every token at its next request.");
+    out.push("The tool set and whose text it reads apply from its next call.");
   }
   if (p.changed.includes("budget_usd_per_day")) {
     out.push(p.after.tenant_mode === "enrollment"
-      ? "The daily budget applies at the next paid call; a person enrolled with a budget of their own keeps that one."
-      : "The daily budget applies at the next paid call.");
+      ? "The daily limit applies from the next paid call. A person with a limit of their own keeps it."
+      : "The daily limit applies from the next paid call.");
   }
   if (p.changed.some((f) => f === "source_id" || f === "federated_read" || f === "bound_slug_prefixes")) {
     out.push(p.after.tenant_mode === "enrollment"
-      ? "Sources and the write fence apply to the client's own tokens at their next request; tokens issued from an enrollment keep their enrollment's sources."
-      : "Sources and the write fence apply to issued tokens at their next request.");
+      ? "The sources and folders apply from its next call. A person who signed in with their own code keeps the sources that code gave them."
+      : "The sources and folders apply from its next call.");
   }
   return out;
 }
@@ -159,7 +176,7 @@ export function ClientGrantEditor({ clientId, onClose, onSaved }: { clientId: st
       setNeedsReload(false);
       setError("");
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errorSentence(e));
     } finally {
       setBusy(false);
     }
@@ -185,7 +202,7 @@ export function ClientGrantEditor({ clientId, onClose, onSaved }: { clientId: st
         setStale(e.body.current as ClientGrant);
         setError("These permissions changed since you opened them.");
       } else {
-        setError(e instanceof ApiError ? describe(e) : e instanceof Error ? e.message : String(e));
+        setError(e instanceof ApiError ? describe(e) : errorSentence(e));
       }
     } finally {
       setBusy(false);
@@ -221,7 +238,7 @@ export function ClientGrantEditor({ clientId, onClose, onSaved }: { clientId: st
         setNeedsReload(true);
         setError("The change may have gone through. Reload the permissions before editing again.");
       } else {
-        setError(e instanceof ApiError ? describe(e) : e instanceof Error ? e.message : String(e));
+        setError(e instanceof ApiError ? describe(e) : errorSentence(e));
       }
     } finally {
       setBusy(false);
@@ -235,7 +252,7 @@ export function ClientGrantEditor({ clientId, onClose, onSaved }: { clientId: st
       {grant && (
         <p className="text-xs mt-0">
           What this app may see and do.{" "}
-          <InfoTip label="these permissions">Most people only need “What this chat can see”; the fields below are for advanced setups.</InfoTip>
+          <InfoTip label="these permissions">Most people only need “What it can see”; the fields below are for advanced setups.</InfoTip>
         </p>
       )}
       <CredentialReads kind="client" id={clientId} onModel={(m) => setCollectionsMode(m === "collections")} />
@@ -270,49 +287,48 @@ export function ClientGrantEditor({ clientId, onClose, onSaved }: { clientId: st
             <div className="mb-3">
               <span className="label-row">
                 <label htmlFor="grant-fence">Only under these folders</label>
-                <InfoTip label="Only under these folders">Page address prefixes it may write under, one per line (empty = anywhere in the source it saves into).</InfoTip>
+                <InfoTip label="Only under these folders">How the addresses of the pages it may write must begin, one per line.</InfoTip>
               </span>
               <textarea id="grant-fence" rows={2} disabled={locked} value={draft.prefixes} onChange={(e) => edit({ ...draft, prefixes: e.target.value })} placeholder="projects/acme" />
               <p className="text-xs mt-1 mb-0">Empty: it may write anywhere in the source it saves into.</p>
             </div>
             {/* The (i) sits in the first legend, which a disabled fieldset leaves enabled. */}
             <fieldset className="plain-fieldset" disabled={locked}>
-              <legend>It may <InfoTip label="It may">read: look things up; write: save pages; admin: change settings.</InfoTip></legend>
+              <legend>What may it do? <InfoTip label="What may it do">Reading is enough to ask questions. An app that may change settings can change how Memrain works for everybody.</InfoTip></legend>
               {SCOPES.map((s) => (
-                <label className="checkbox-label" key={s}>
+                <label className="checkbox-label" key={s.id}>
                   <input
                     type="checkbox"
-                    checked={draft.scopes.includes(s)}
-                    onChange={(e) => edit({ ...draft, scopes: e.target.checked ? [...draft.scopes, s] : draft.scopes.filter((x) => x !== s) })}
+                    checked={draft.scopes.includes(s.id)}
+                    onChange={(e) => edit({ ...draft, scopes: e.target.checked ? [...draft.scopes, s.id] : draft.scopes.filter((x) => x !== s.id) })}
                   />
-                  {s}<span className="muted small"> ({SCOPE_WORDS[s]})</span>
+                  <span>{s.name}<span className="muted small"> ({s.about})</span></span>
                 </label>
               ))}
-              <p className="text-xs mt-1 mb-0">admin lets it change settings.</p>
             </fieldset>
             <div className="mb-3">
               <span className="label-row">
                 <label htmlFor="grant-surface">Tool set</label>
-                <InfoTip label="which tools it is shown">Which tools the agent is shown. A narrower surface hides tools; full grants no authority beyond the scopes.</InfoTip>
+                <InfoTip label="which tools it is shown">How many of Memrain's tools the app sees. A bigger set never lets it do more than you allowed above.</InfoTip>
               </span>
               <select id="grant-surface" disabled={locked} value={draft.surface} onChange={(e) => edit({ ...draft, surface: e.target.value })}>
-                {SURFACES.map((s) => <option key={s} value={s}>{s}</option>)}
+                {Object.entries(SURFACES).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
               </select>
             </div>
             <div className="mb-3">
               <span className="label-row">
-                <label htmlFor="grant-budget">Daily budget (USD)</label>
-                <InfoTip label="the budget">Most it may spend on AI calls per day, or unlimited.</InfoTip>
+                <label htmlFor="grant-budget">Daily limit (USD)</label>
+                <InfoTip label="the daily limit">Most it may spend on AI calls per day, or unlimited.</InfoTip>
               </span>
               <input id="grant-budget" disabled={locked} value={draft.budget} onChange={(e) => edit({ ...draft, budget: e.target.value })} placeholder="unlimited" />
             </div>
             <div className="mb-3">
               <span className="label-row">
-                <label htmlFor="grant-floor">Lowest trust it reads</label>
-                <InfoTip label="Lowest trust it reads">The least trusted content it may read (owner is the strictest).</InfoTip>
+                <label htmlFor="grant-floor">Reads text written by</label>
+                <InfoTip label="Reads text written by">Memrain remembers who wrote each text. Pick fewer writers to keep what others wrote away from this app.</InfoTip>
               </span>
               <select id="grant-floor" disabled={locked} value={draft.floor} onChange={(e) => edit({ ...draft, floor: e.target.value })}>
-                {FLOORS.map((f) => <option key={f} value={f}>{f === "" ? "none" : f}</option>)}
+                {Object.entries(WRITERS).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
               </select>
             </div>
           </>
@@ -339,8 +355,8 @@ export function ClientGrantEditor({ clientId, onClose, onSaved }: { clientId: st
                 {LABELS.filter(([key]) => preview.changed.includes(key)).map(([key, label]) => (
                   <tr key={key}>
                     <th>{label}</th>
-                    <td className="mono wrap-anywhere">{show(key, preview.before[key])}</td>
-                    <td className="mono wrap-anywhere">{show(key, preview.after[key])}</td>
+                    <td className="wrap-anywhere">{show(key, preview.before[key])}</td>
+                    <td className="wrap-anywhere">{show(key, preview.after[key])}</td>
                   </tr>
                 ))}
               </tbody>
@@ -376,5 +392,5 @@ function describe(e: ApiError): string {
     return (e.body.reasons as { detail?: string }[]).map((r) => r.detail ?? "").filter(Boolean).join("; ");
   }
   if (e.code === "reauth_required") return "This change gives more access, so confirm it with your passkey.";
-  return e.code;
+  return errorSentence(e);
 }

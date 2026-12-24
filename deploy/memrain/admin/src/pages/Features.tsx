@@ -1,7 +1,9 @@
 import { useCallback, useRef, useState } from "react";
+import { cardsApi } from "../api-cards.ts";
 import { settingsApi } from "../api-settings.ts";
 import { automationApi } from "../api-automation.ts";
 import { useAsync } from "../hooks.ts";
+import { factsLine, factsUnavailable } from "../lib/automation.ts";
 import { Section } from "../components/Tile.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
@@ -9,7 +11,7 @@ import { DigestSendTo } from "../components/DigestSendTo.tsx";
 import { RestartBanner } from "../components/RestartBanner.tsx";
 import { Toast, type ToastSpec } from "../components/Toast.tsx";
 import { saveSetting } from "../components/TurnOnSetting.tsx";
-import { lockText, originLabel, plainLabel, type SettingsReport, type SettingView } from "../lib/settings.ts";
+import { SETTINGS_OFF, lockText, originLabel, plainLabel, type SettingsReport, type SettingView } from "../lib/settings.ts";
 import {
   FEATURE_GROUPS,
   LIMIT_KEY,
@@ -21,6 +23,7 @@ import {
   isOn,
   missingNeeds,
   ownAccounts,
+  rerankCost,
   switchBlock,
   textValue,
   daysValue,
@@ -43,6 +46,8 @@ type Save = (s: SettingView, value: string | null, what: string) => Promise<void
 interface CardState {
   ctx: NeedsContext;
   limit: number | null;
+  /** The search ranking model in use with its price; null until read. */
+  rerank: string | null;
   /** A save is running or its reload has not landed yet: controls ignore clicks until then. */
   busy: string | null;
   failures: Record<string, string>;
@@ -57,6 +62,7 @@ export function FeaturesPage() {
   const connectors = useAsync(() => automationApi.connectors({ limit: 50 }), []);
   const telegram = useAsync(() => automationApi.telegram(), []);
   const daemons = useAsync(() => automationApi.daemons(), []);
+  const rerank = useAsync((signal) => cardsApi.rerank(signal), []);
   const [busy, setBusy] = useState<string | null>(null);
   // The report a save left behind: until a newer one loads, rows still carry the old revision.
   const [settleFrom, setSettleFrom] = useState<SettingsReport | null>(null);
@@ -90,7 +96,7 @@ export function FeaturesPage() {
           <h1 className="page-title">
             Features{" "}
             <InfoTip label="Features">
-              Each switch saves the same setting as its row under Settings, with the same passkey check and Change history.
+              Each switch is also a row under Settings, where its change history is.
               Paid features spend only inside the daily spending limit.
             </InfoTip>
           </h1>
@@ -107,6 +113,7 @@ export function FeaturesPage() {
           const state: CardState = {
             ctx: { settings, connectors: connectors.data, telegram: telegram.data, daemons: daemons.data },
             limit: dailyLimit(settings),
+            rerank: rerank.data ? rerankCost(rerank.data) : null,
             busy: busy ?? (settling ? "settling" : null),
             failures,
             save,
@@ -121,7 +128,7 @@ export function FeaturesPage() {
               )}
               {r.database === "disabled" && (
                 <div className="warning-bar" role="status">
-                  The server environment turns stored settings off (MEMRAIN_NO_DB_CONFIG=1), so a change saved here is not applied.
+                  {SETTINGS_OFF}
                 </div>
               )}
               <RestartBanner report={r} />
@@ -165,10 +172,10 @@ function FeatureCard({ f, st }: { f: Feature; st: CardState }) {
       : st.limit === 0 ? "Every paid call is refused"
       : `About ${usd(String(st.limit * 30))} a month at most`
     : single
-    ? single.s.paid ? single.item.cost?.(caps) ?? "Costs money" : "Free"
+    ? single.s.paid ? (f.id === "rerank" ? st.rerank : null) ?? single.item.cost?.(caps) ?? "Costs money" : "Free"
     : f.cost?.(caps) ?? (rows.some((r) => r.s.paid) ? "Costs money" : "Free");
   const paid = rows.some((r) => r.s.paid) || Boolean(f.cost);
-  const facts = f.id === "account-facts" && st.ctx.connectors ? ownAccounts(st.ctx.connectors) : undefined;
+  const facts = f.id === "account-facts" && st.ctx.connectors ? ownAccounts(st.ctx.connectors).filter((a) => factsUnavailable(a) === null) : undefined;
 
   return (
     <li className="panel feature-card" aria-labelledby={`feature-${f.id}`}>
@@ -184,7 +191,9 @@ function FeatureCard({ f, st }: { f: Feature; st: CardState }) {
             ))}
           </InfoTip>
         </div>
-        {single && <Control row={single} name={f.name} st={st} />}
+        {single && (f.always
+          ? <span className="setting-state state-value">{isOn(single.s) ? "Always on" : "Off on this server"}</span>
+          : <Control row={single} name={f.name} st={st} />)}
       </div>
       <p className="feature-purpose">{f.purpose}</p>
       {!single && rows.length > 0 && (
@@ -206,7 +215,7 @@ function FeatureCard({ f, st }: { f: Feature; st: CardState }) {
         <span className={`feature-cost${paid ? " is-paid" : ""}`}>{cost}</span>
         {facts && (
           <span>
-            {facts.filter((a) => a.facts_extraction).length} of {facts.length} {facts.length === 1 ? "account" : "accounts"} on
+            {facts.length === 0 ? "No account to read yet" : `${facts.filter((a) => factsLine(a).on).length} of ${facts.length} ${facts.length === 1 ? "account" : "accounts"} on`}
           </span>
         )}
         {(needsLimit || missing.length > 0) && (
@@ -221,6 +230,7 @@ function FeatureCard({ f, st }: { f: Feature; st: CardState }) {
             ))}
           </div>
         )}
+        {f.id === "rerank" && <a href="#search" className="feature-link">Choose the model</a>}
         {f.link && <a href={f.link.href} className="feature-link">{f.link.label}</a>}
       </div>
       {rows.map(({ s }) => st.failures[s.key] && (
@@ -249,7 +259,7 @@ function LimitNeed({ st }: { st: CardState }) {
 function Locked({ s }: { s: SettingView }) {
   return (
     <span className="feature-locked">
-      <span className="setting-origin origin-locked">{s.lockReason ? originLabel(s) : "Locked"}</span>
+      <span className="setting-origin origin-locked">{s.lockReason ? originLabel(s) : "Cannot be changed now"}</span>
       <InfoTip label={`Why ${plainLabel(s.label)} is locked`}>{lockText(s) ?? "It cannot be changed here."}</InfoTip>
     </span>
   );
@@ -355,12 +365,12 @@ function Control({ row, name, st }: { row: Row; name: string; st: CardState }) {
     <div className="feature-control">
       {pending}
       {block === "locked" && <Locked s={s} />}
-      {block === "guard" && on && <span className="feature-guard">Off on the server only</span>}
       <button type="button" className={`switch-btn${on ? " on" : ""}`} aria-pressed={on} aria-label={name}
         disabled={block !== null} aria-disabled={st.busy !== null || undefined}
         onClick={() => { if (st.busy === null) void st.save(s, to, `${name} turned ${on ? "off" : "on"}`); }}>
         {busy ? "Saving…" : on ? "On" : "Off"}
       </button>
+      {block === "guard" && on && <InfoTip label={`Turning ${name} off`}>It protects your data, so it can be turned on here but turned off only on the server.</InfoTip>}
     </div>
   );
 }

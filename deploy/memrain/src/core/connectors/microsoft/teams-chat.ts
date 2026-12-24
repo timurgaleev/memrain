@@ -55,8 +55,8 @@ import { redactMeetingCredentials } from "../meeting-redact.ts";
 import { htmlToText, renderChatDay } from "../render.ts";
 import { retentionDays } from "../retention.ts";
 import { syncItemFromPage } from "../sync-item.ts";
-import { PROVIDER_USER_ID, shortHash, type ChatMessage, type ConnectorContext } from "../model.ts";
-import type { ItemBudget, PageResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
+import { PROVIDER_USER_ID, refScope, shortHash, type ChatMessage, type ConnectorContext } from "../model.ts";
+import type { ItemBudget, PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
 import type { AdapterContext } from "../providers.ts";
 import { graphGet, graphLinkPath, isGraphPath } from "./graph-client.ts";
 
@@ -247,6 +247,39 @@ type Walked =
   | { items: SyncItem[]; deletions: string[]; finished: boolean; hi: string | null }
   | { response: ConnectorResponse };
 
+/** A chat as Graph describes it, not looked into yet. */
+function queuedChat(id: string, c: Json): QueuedChat {
+  // The topic is outside text that reaches the page's title: its meeting credentials go too.
+  const topic = str(c.topic) === null ? null : str(redactMeetingCredentials(c.topic as string).text.trim());
+  return {
+    id, type: (str(c.chatType) ?? "unknown").slice(0, 32), topic: topic === null ? null : topic.slice(0, MAX_TOPIC_CHARS),
+    detected: false, mark: null, days: null, lo: null, hi: null,
+  };
+}
+
+/** The id a chat Graph refuses is held under; the chat's days have ids of their own. */
+function chatItemId(chatId: string): string {
+  return `chat:${chatKey(chatId)}`;
+}
+
+/** Whether a message names the owner (an @mention) or answers one of their own (a quoted reply). */
+function addressesOwner(m: Json, self: string): boolean {
+  const userId = (v: unknown): string | null => (isRecord(v) && isRecord(v.user) ? str(v.user.id) : null);
+  if (Array.isArray(m.mentions) && m.mentions.some(x => isRecord(x) && userId(x.mentioned) === self)) return true;
+  return Array.isArray(m.attachments) && m.attachments.some((a) => {
+    if (!isRecord(a) || a.contentType !== "messageReference" || typeof a.content !== "string") return false;
+    try {
+      const quoted: unknown = JSON.parse(a.content);
+      return isRecord(quoted) && userId(quoted.messageSender) === self;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/** A chat day's item id: the chat's id (which holds colons itself) and the day. */
+const CHAT_DAY_RE = /^(.+):(\d{4}-\d{2}-\d{2})$/;
+
 class ChatAdapter implements SyncAdapter {
   constructor(private readonly account: SyncAccount, private readonly now: () => number, private readonly env: NodeJS.ProcessEnv) {}
 
@@ -289,7 +322,11 @@ class ChatAdapter implements SyncAdapter {
     const through = (chat: QueuedChat, items: SyncItem[], deletions: string[] = []): PageResult => {
       const marks = { ...state.marks };
       if (chat.mark !== null) marks[chatKey(chat.id)] = chat.mark;
-      return { ok: true, items, deletions, checkpoint: JSON.stringify({ ...state, marks, queue: rest }), done: rest.length === 0 && state.listing === null };
+      return {
+        ok: true, items, deletions, checkpoint: JSON.stringify({ ...state, marks, queue: rest }), done: rest.length === 0 && state.listing === null,
+        // A chat that reads again settles the failure held for it.
+        ...(items.some(i => i.externalId === chatItemId(chat.id)) ? {} : { cleared: [chatItemId(chat.id)] }),
+      };
     };
 
     let chat = head;
@@ -314,12 +351,12 @@ class ChatAdapter implements SyncAdapter {
   private chatFailed(res: ConnectorResponse, chat: QueuedChat, through: (c: QueuedChat, items: SyncItem[]) => PageResult): PageResult {
     if (res.class !== "forbidden" || res.status === 0) return res.class === "ok" ? invalid(res, "chat messages") : { ok: false, response: res };
     const item: SyncItem = {
-      externalId: `chat:${chatKey(chat.id)}`,
+      externalId: chatItemId(chat.id),
       version: null,
       failure: { code: "chat_unavailable", message: `Graph did not show the chat's messages (HTTP ${res.status})`, holdNow: true },
     };
-    // Asked again once the chat has a newer message, or by an edit round while its last message is recent.
-    return through({ ...chat, mark: isoOf(this.now()) }, [item]);
+    // The watermark stays where it was, so what the chat holds since then is read once Graph shows it again.
+    return through({ ...chat, mark: null }, [item]);
   }
 
   /**
@@ -359,12 +396,7 @@ class ChatAdapter implements SyncAdapter {
         if (!Number.isFinite(last) || last < floor) continue;
         const mark = marks[chatKey(id)];
         if (mark !== undefined && last <= Date.parse(mark) && !(editRound && last >= recent)) continue;
-        // The topic is outside text that reaches the page's title: its meeting credentials go too.
-        const topic = str(c.topic) === null ? null : str(redactMeetingCredentials(c.topic as string).text.trim());
-        queue.push({
-          id, type: (str(c.chatType) ?? "unknown").slice(0, 32), topic: topic === null ? null : topic.slice(0, MAX_TOPIC_CHARS),
-          detected: false, mark: null, days: null, lo: null, hi: null,
-        });
+        queue.push(queuedChat(id, c));
         queued.add(id);
         if (queue.length >= MAX_QUEUE) break;
       }
@@ -379,6 +411,21 @@ class ChatAdapter implements SyncAdapter {
       ...rest, marks, queue, listing,
       ...(editsAt !== undefined ? { editsAt } : {}), ...(editRound && listing !== null ? { editRound: true } : {}),
     };
+  }
+
+  /** One held chat day: that day of the chat is read again whole. */
+  async refetch({ client, externalId, cursor }: RefetchContext): Promise<RefetchResult | null> {
+    const [, chatId, day] = CHAT_DAY_RE.exec(externalId) ?? [];
+    const state = parseTeamsChatCursor(await cursor(TEAMS_CHAT_STREAM));
+    if (chatId === undefined || day === undefined || state === null) return null;
+    const lo = dayStartMs(day);
+    if (lo < dayStartMs(dayOf(this.floorMs(state)))) return { kind: "released" };
+    const res = await graphGet(client, `/v1.0/chats/${enc(chatId)}`, { maxBytes: GRAPH_MAX_RESPONSE_BYTES });
+    if (res.class !== "ok") return { kind: "failed", response: res };
+    if (!isRecord(res.body)) return { kind: "failed", response: { ...res, class: "challenge", body: null, error: "unexpected chat response" } };
+    const walked = await this.walk(client, { ...queuedChat(chatId, res.body), detected: true, days: [day], lo: isoOf(lo), hi: isoOf(lo + DAY_MS) }, undefined);
+    if ("response" in walked) return { kind: "failed", response: walked.response };
+    return walked.items[0] === undefined ? { kind: "deleted" } : { kind: "item", item: walked.items[0] };
   }
 
   /** Which days of a chat changed since its watermark, and the watermark to commit after. */
@@ -519,11 +566,17 @@ class ChatAdapter implements SyncAdapter {
     const others = [...new Set(messages.filter(m => m.fromSelf !== true && m.author.name !== null).map(m => m.author.name!))].sort();
     const name = chat.topic ?? (others.length > 0 ? others.slice(0, 3).join(", ") : "Teams chat");
     const version = shortHash([chat.topic ?? "", ...raw.map(m => `${str(m.id) ?? ""}@${str(m.lastModifiedDateTime) ?? ""}`).sort()].join("|"));
-    const ctx: ConnectorContext = { service: TEAMS_CHAT_SERVICE, accountLabel: this.account.accountLabel ?? "", member: this.account.memberId ?? null };
+    const ctx: ConnectorContext = { service: TEAMS_CHAT_SERVICE, accountLabel: this.account.accountLabel ?? "", member: this.account.memberId ?? null, refScope: refScope(this.account.config) };
     try {
       const page = renderChatDay(ctx, {
         workspace: "teams", channelId: chat.id, channelName: name, day, messages, direct: chat.type === "oneOnOne" || chat.type === "group",
       });
+      if (page.loop?.kind === "chat" && chat.type !== "oneOnOne" && self !== null) {
+        // In a group nobody waits on the owner in particular: only a message that names or answers them is to them.
+        const toOwner = new Map(raw.map(m => [str(m.id), addressesOwner(m, self)]));
+        const inOrder = [...messages].sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts));
+        page.loop.messages.forEach((m, i) => { m.toMe = m.mine || toOwner.get(inOrder[i]!.id) === true; });
+      }
       return syncItemFromPage(page, version, { enrich: true });
     } catch (e) {
       // The message can quote chat text; only the error's kind is kept.

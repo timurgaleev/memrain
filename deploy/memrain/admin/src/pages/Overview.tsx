@@ -4,7 +4,7 @@ import { describeError, useAsync, useNow } from "../hooks.ts";
 import type { AsyncState } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
-import { Fragment, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { readDismissed, SetupChecklist } from "../components/SetupChecklist.tsx";
 import { browserStorage } from "../lib/range.ts";
 import { fmtAgo, fmtInt, fmtUsd } from "../lib/format.ts";
@@ -61,7 +61,7 @@ function needsFrom(c: {
     });
   }
   if (c.expiring !== null && c.expiring > 0) {
-    out.push({ key: "tokens", text: `${plural(c.expiring, "app sign-in expires", "app sign-ins expire")} within 24 hours`, href: "#agents", action: "Open Connect an app", tone: "warning" });
+    out.push({ key: "tokens", text: `${plural(c.expiring, "app loses", "apps lose")} access within 7 days`, href: "#agents", action: "Open Connect an app", tone: "warning" });
   }
   if (c.setupLeft !== null && c.setupLeft > 0) {
     out.push({ key: "setup", text: `${plural(c.setupLeft, "setup step", "setup steps")} left`, href: "#setup", action: "Open the setup guide", tone: "info" });
@@ -115,7 +115,7 @@ export function OverviewPage() {
     summary: summary.data,
     // The checklist below lists the steps itself; once dismissed, this row keeps them in view.
     setupLeft: progress && readDismissed() ? progress.total - progress.done : null,
-    expiring: indicators.data?.tokens_expiring_24h ?? null,
+    expiring: indicators.data?.access_ending_7d ?? null,
     caps: caps.data?.agents ?? null,
   });
 
@@ -169,46 +169,61 @@ export function OverviewPage() {
 interface ValueRow { id: string; label: string; status: "measured" | "unavailable"; value?: Record<string, unknown>; cause?: string }
 interface ValueCardData { window_days: number; state: "complete" | "degraded"; rows: ValueRow[] }
 
-/** One line per measured row; a row that could not be read says so instead of showing 0. */
-function valueLine(r: ValueRow): string {
-  if (r.status !== "measured" || !r.value) return "could not be read";
+const VALUE_LABEL: Record<string, string> = {
+  lookups_served: "Searches answered",
+  loops_closed: "Promises and to-dos closed",
+  learned_items: "Learned on its own",
+  agent_actions: "Actions your apps reported",
+  model_spend: "Spent on AI",
+};
+const PERIOD: Record<string, string> = { once: "once", monthly: "a month", yearly: "a year" };
+const BASIS: Record<string, string> = { evidenced: "with proof" };
+
+/** The figure of a measured row and what stands under it; a row that could not be read says so instead of showing 0. */
+function valueLines(r: ValueRow): [string, ...string[]] {
+  if (r.status !== "measured" || !r.value) return ["Could not be read"];
   const v = r.value as Record<string, any>;
   switch (r.id) {
-    case "pages": return `${fmtInt(v.total)} (${fmtInt(v.new_in_window)} new)`;
-    case "facts": return `${fmtInt(v.active)} active (${fmtInt(v.new_in_window)} new)`;
-    case "lookups_served": return fmtInt(v.searches);
-    case "loops_closed": return `${fmtInt(v.closed_in_window)} (${fmtInt(v.open_now)} open now)`;
-    case "learned_items": return `${fmtInt(v.kept)} kept, ${fmtInt(v.undone)} undone, ${fmtInt(v.pending)} waiting`;
+    case "pages": return [fmtInt(v.total), `${fmtInt(v.new_in_window)} new`];
+    case "facts": return [fmtInt(v.active), `${fmtInt(v.new_in_window)} new`];
+    case "lookups_served": return [fmtInt(v.searches)];
+    case "loops_closed": return [fmtInt(v.closed_in_window), `${fmtInt(v.open_now)} still open`];
+    case "learned_items": return [fmtInt(v.kept), `${fmtInt(v.undone)} undone, ${fmtInt(v.pending)} waiting`];
     case "agent_actions": {
       const money = ((v.money ?? []) as Array<{ currency: string; spent: Record<string, number>; saved: Record<string, Record<string, number>> }>)
         .map((m) => {
-          const spent = Object.entries(m.spent).map(([basis, n]) => `${n} ${basis}`).join(", ");
-          const saved = Object.entries(m.saved).flatMap(([period, by]) => Object.entries(by).map(([basis, n]) => `${n}/${period} ${basis}`)).join(", ");
-          return `${m.currency}: spent ${spent || "0"}, saved ${saved || "0"}`;
-        });
-      return [`${fmtInt(v.done)}; minutes saved ${fmtInt(v.minutes_saved?.confirmed ?? 0)} confirmed, ${fmtInt(v.minutes_saved?.estimated ?? 0)} estimated`, ...money].join("; ");
+          const spent = Object.entries(m.spent).map(([basis, n]) => `${fmtInt(n)} ${m.currency} spent (${BASIS[basis] ?? basis})`);
+          const saved = Object.entries(m.saved).flatMap(([period, by]) => Object.entries(by).map(([basis, n]) => `${fmtInt(n)} ${m.currency} saved ${PERIOD[period] ?? period} (${BASIS[basis] ?? basis})`));
+          return [...spent, ...saved];
+        }).flat();
+      const minutes = Object.entries((v.minutes_saved ?? {}) as Record<string, number>).filter(([, n]) => n > 0).map(([basis, n]) => `${plural(n, "minute", "minutes")} saved (${basis})`);
+      return [fmtInt(v.done), ...minutes, ...money];
     }
-    case "model_spend": return `${fmtUsd(v.usd)} over ${plural(v.calls, "call", "calls")}`;
-    default: return "";
+    case "model_spend": return [fmtUsd(v.usd), plural(v.calls, "call", "calls")];
+    default: return [""];
   }
 }
 
 function ValueCard() {
   const card = useAsync<ValueCardData>(() => api.valueCard(), [], { intervalMs: SPEND_MS });
   return (
-    <section className="panel" aria-labelledby="value-title">
+    <section className="panel mt-4" aria-labelledby="value-title">
       <header className="panel-head">
         <h2 id="value-title" className="panel-title">What your brain did in 30 days</h2>
       </header>
       <Section state={card}>
         {(c) => (
-          <dl className="kv">
-            {c.rows.map((r) => (
-              <Fragment key={r.id}>
-                <dt>{r.label}</dt>
-                <dd className={r.status === "measured" ? undefined : "muted"}>{valueLine(r)}</dd>
-              </Fragment>
-            ))}
+          <dl className="value-grid">
+            {c.rows.map((r) => {
+              const [figure, ...notes] = valueLines(r);
+              return (
+                <div key={r.id}>
+                  <dt>{VALUE_LABEL[r.id] ?? r.label}</dt>
+                  <dd className={r.status === "measured" ? "value-figure" : "muted"}>{figure}</dd>
+                  {notes.map((n) => <dd key={n} className="muted small">{n}</dd>)}
+                </div>
+              );
+            })}
           </dl>
         )}
       </Section>

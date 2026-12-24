@@ -7,7 +7,7 @@
  * gets a page, the page lands in a shared source, or the model is called while off, without a private source, or
  * past the day cap.
  */
-import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, setSystemTime } from "bun:test";
 import type { Storage } from "../src/core/storage.ts";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { getPage, putPage } from "../src/core/pages.ts";
@@ -16,10 +16,12 @@ import { setOwner } from "../src/core/brain-owner.ts";
 import { setSourceOwnerOnly } from "../src/core/owner-only.ts";
 import { logSpend } from "../src/core/budget.ts";
 import { dispatchTool } from "../src/mcp/dispatch.ts";
+import { handleAdminApprovals } from "../src/http/admin-approvals.ts";
 import type { AuthInfo } from "../src/core/auth-info.ts";
 import type { SonnetFn } from "../src/core/llm/sonnet.ts";
 import {
   approvePeopleCandidates,
+  decidePeopleCandidate,
   listPeopleCandidates,
   listPeopleDecisions,
   PEOPLE_SYNTH_ROLE,
@@ -38,6 +40,15 @@ const sonnet: SonnetFn = async () => {
   return { text: JSON.stringify({ markdown: "Dana Fox runs procurement at the supplier [[mail-o/t1]]." }), modelId: "eu.anthropic.claude-sonnet-4-6", usage: { inputTokens: 300, outputTokens: 80 } };
 };
 const ENV = { MEMRAIN_PEOPLE_SYNTH_SOURCE: "private-people" };
+
+/** Sets the two settings the admin route reads from the process, and puts them back. */
+async function withEnv(vars: { MEMRAIN_PEOPLE_SYNTH?: string; MEMRAIN_PEOPLE_SYNTH_SOURCE?: string }, run: () => Promise<void>): Promise<void> {
+  const keys = ["MEMRAIN_PEOPLE_SYNTH", "MEMRAIN_PEOPLE_SYNTH_SOURCE"] as const;
+  const before = keys.map((k) => process.env[k]);
+  const set = (k: string, v: string | undefined) => { if (v === undefined) delete process.env[k]; else process.env[k] = v; };
+  keys.forEach((k) => set(k, vars[k]));
+  try { await run(); } finally { keys.forEach((k, i) => set(k, before[i])); }
+}
 
 async function thread(source: string, slug: string, names: Array<[string, string]>): Promise<void> {
   await putPage(storage, { slug, type: "note", title: slug, markdown_body: `Thread with ${names.map((n) => n[1]).join(", ")} about the supplier order.`, source_id: source });
@@ -71,6 +82,121 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
 
   afterEach(async () => {
     await db.close();
+  });
+
+  it("the admin lists the owner's candidates only while the step is on, takes a yes or no, and refuses anyone else", async () => {
+    const call = async (path: string, body?: unknown) => {
+      const url = new URL(`http://brain/admin/api/review/${path}`);
+      const r = await handleAdminApprovals(new Request(url.href, body === undefined ? {} : { method: "POST", body: JSON.stringify(body) }), url, storage);
+      return { status: r!.status, body: await r!.json() as Record<string, unknown> };
+    };
+    await withEnv({}, async () => {
+      expect((await call("people")).body).toEqual({ enabled: false, blocked: null, people: [], next_cursor: null });
+    });
+    await withEnv({ MEMRAIN_PEOPLE_SYNTH: "1", ...ENV }, async () => {
+      expect((await call("people")).body).toEqual({ enabled: true, blocked: null, people: [{ slug: "people/dana-fox", name: "Dana Fox", mentions: 2 }], next_cursor: null });
+      // Zed is named only in a member's mailbox: never offered, never approved.
+      expect((await call("people/decide", { slug: "people/zed", decision: "approve" })).status).toBe(404);
+      expect((await call("people/decide", { slug: "companies/x", decision: "reject" })).status).toBe(400);
+      expect((await call("people/decide", { slug: "people/dana-fox", decision: "maybe" })).status).toBe(400);
+      expect(await listPeopleDecisions(storage.engine())).toEqual([]);
+      expect((await call("people/decide", { slug: "people/dana-fox", decision: "approve" })).body).toEqual({ status: "approved", blocked: null });
+      expect((await call("people")).body.people).toEqual([]);
+    });
+    expect((await call("links")).body).toEqual({ enabled: false, links: [] });
+    expect((await call("links/9999999999999999/dismiss", {})).status).toBe(400);
+    expect((await call("links/1/dismiss", {})).status).toBe(404);
+    // The ids are 64-bit: one past the 32-bit range is a number like any other.
+    for (const slug of ["people/ann", "companies/a", "companies/b"]) await putPage(storage, { slug, type: "note", title: slug, markdown_body: "Works.", source_id: "private-people" });
+    await storage.engine().query(`INSERT INTO edge_contradiction_proposals (id, subject_slug, link_type, a_slug, b_slug, evidence_hash, verdict, model_id)
+      VALUES (3000000000, 'people/ann', 'works_at', 'companies/a', 'companies/b', 'h', 'conflict', 'm')`);
+    expect(await call("links/3000000000/dismiss", {})).toEqual({ status: 200, body: { status: "dismissed" } });
+  });
+
+  it("the admin's list pages, searches and polls over one count, and an old list cannot turn a decision around", async () => {
+    const call = async (path: string, body?: unknown) => {
+      const url = new URL(`http://brain/admin/api/review/${path}`);
+      const r = await handleAdminApprovals(new Request(url.href, body === undefined ? {} : { method: "POST", body: JSON.stringify(body) }), url, storage);
+      return { status: r!.status, body: await r!.json() as Record<string, unknown> };
+    };
+    // 230 people: the first ten named in three threads, the rest in two.
+    const e = storage.engine();
+    for (let t = 1; t <= 3; t++) {
+      await putPage(storage, { slug: `mail-o/many${t}`, type: "note", title: "many", markdown_body: "A long thread.", source_id: "mail-o" });
+      await e.query(`INSERT INTO wanted_links (source_id, from_slug, target_slug, surface)
+        SELECT 'mail-o', $1, 'people/guest-' || lpad(n::text, 3, '0'), 'Guest ' || n FROM generate_series(1, $2::int) n`, [`mail-o/many${t}`, t === 3 ? 10 : 230]);
+    }
+    let counts = 0;
+    const query = e.query.bind(e);
+    e.query = ((sql: string, params?: unknown[]) => { if (sql.includes("GROUP BY w.target_slug HAVING") && sql.includes("ORDER BY")) counts++; return query(sql, params); }) as typeof e.query;
+    try {
+      await withEnv({ MEMRAIN_PEOPLE_SYNTH: "1", ...ENV }, async () => {
+        type Row = { slug: string; mentions: number };
+        const seen: Row[] = [];
+        let cursor: unknown = null;
+        do {
+          const { body } = await call(`people?limit=100${cursor === null ? "" : `&cursor=${String(cursor)}`}`);
+          seen.push(...body.people as Row[]);
+          cursor = body.next_cursor;
+        } while (typeof cursor === "string");
+        expect(new Set(seen.map((p) => p.slug)).size).toBe(231);
+        expect(seen.length).toBe(231);
+        expect(seen.map((p) => p.mentions)).toEqual(seen.map((p) => p.mentions).sort((a, b) => b - a));
+        expect((await call("people?q=guest%20217")).body.people).toEqual([{ slug: "people/guest-217", name: "Guest 217", mentions: 2 }]);
+        expect(counts).toBe(1);
+        expect((await call("people?limit=0")).status).toBe(400);
+
+        // Two open lists: the second answer does not undo the first, and nobody outside the list is recorded.
+        expect((await call("people/decide", { slug: "people/guest-001", decision: "reject" })).body).toEqual({ status: "rejected" });
+        expect(await call("people/decide", { slug: "people/guest-001", decision: "approve" })).toEqual({ status: 409, body: { status: "already_decided" } });
+        expect(await call("people/decide", { slug: "people/nobody", decision: "reject" })).toEqual({ status: 404, body: { status: "not_found" } });
+        await putPage(storage, { slug: "people/guest-002", type: "person", title: "Guest 2", markdown_body: "Known.", source_id: "private-people" });
+        expect(await call("people/decide", { slug: "people/guest-002", decision: "approve" })).toEqual({ status: 409, body: { status: "has_page" } });
+        expect((await listPeopleDecisions(e)).map((d) => [d.slug, d.status])).toEqual([["people/guest-001", "rejected"]]);
+        const left = (await call("people?limit=500")).body.people as Row[];
+        expect(left.some((p) => ["people/guest-001", "people/guest-002"].includes(p.slug))).toBe(false);
+        expect(counts).toBe(1);
+
+        await logSpend(e, { operation: "people", costUsd: 0.2, role: PEOPLE_SYNTH_ROLE, outcome: "ok" });
+        expect((await call("people")).body.blocked).toBe("daily_limit");
+      });
+      await withEnv({ MEMRAIN_PEOPLE_SYNTH: "1", MEMRAIN_PEOPLE_SYNTH_SOURCE: "shared" }, async () => {
+        expect((await call("people/decide", { slug: "people/guest-003", decision: "approve" })).body).toEqual({ status: "approved", blocked: "no_source" });
+      });
+    } finally {
+      e.query = query;
+    }
+  });
+
+  it("a page of an older count is refused, not read from the new one", async () => {
+    // Value: protects=nobody is skipped or shown twice when new mail moves people between two pages; fails_when=a cursor
+    // is applied to another count than its own; why_new=the paging test above stays within one count; seam=none
+    const e = storage.engine();
+    for (const t of [1, 2]) await thread("mail-o", `mail-o/more${t}`, [["people/amy", "Amy"], ["people/ben", "Ben"], ["people/cal", "Cal"]]);
+    const call = async (query: string) => {
+      const url = new URL(`http://brain/admin/api/review/people?${query}`);
+      return await (await handleAdminApprovals(new Request(url.href), url, storage))!.json() as { people: Array<{ slug: string }>; next_cursor: string | null; expired?: boolean };
+    };
+    try {
+      await withEnv({ MEMRAIN_PEOPLE_SYNTH: "1", ...ENV }, async () => {
+        const first = await call("limit=2");
+        expect(first.people.map((p) => p.slug)).toEqual(["people/amy", "people/ben"]);
+        // A decision does not make a new count.
+        await decidePeopleCandidate(e, "people/amy", "rejected");
+        expect((await call(`limit=1&cursor=${first.next_cursor}`)).people.map((p) => p.slug)).toEqual(["people/cal"]);
+        // New mail names Dana Fox, who was below the first page, and the minute of the old count is over.
+        await thread("mail-o", "mail-o/new", [["people/dana-fox", "Dana Fox"]]);
+        setSystemTime(new Date(Date.now() + 61_000));
+        expect(await call(`limit=2&cursor=${first.next_cursor}`)).toMatchObject({ people: [], next_cursor: null, expired: true });
+        const again = await call("limit=2");
+        expect(again.people.map((p) => p.slug)).toEqual(["people/dana-fox", "people/ben"]);
+        expect(again.expired).toBeUndefined();
+        expect((await call(`limit=2&cursor=${again.next_cursor}`)).people.map((p) => p.slug)).toEqual(["people/cal"]);
+        expect((await call("cursor=nope")).expired).toBe(true);
+      });
+    } finally {
+      setSystemTime();
+    }
   });
 
   describe("people candidates", () => {

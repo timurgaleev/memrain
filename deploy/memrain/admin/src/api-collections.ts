@@ -1,3 +1,4 @@
+import { errorSentence } from "./lib/error-text.ts";
 import { ApiError, expectOk, passkeyFetch } from "./lib/passkey-fetch.ts";
 
 // Calls behind the Collections page, a credential's "Reads" section, a
@@ -146,10 +147,8 @@ export function collectionsErrorText(e: unknown): string {
     if (e.code === "cooldown") return "A passkey added in the last 24 hours cannot change access yet.";
     if (e.code === "access_model_legacy") return "Memrain could not read how this brain shares sources, so nothing was changed.";
     if (e.code === "preview_unknown") return "Memrain could not check who this affects, so nothing was changed. Try again.";
-    const message = e.body["message"];
-    return typeof message === "string" && message !== "" ? message : e.code;
   }
-  return e instanceof Error ? e.message : String(e);
+  return errorSentence(e);
 }
 
 export const isMoved = (e: unknown) => e instanceof ApiError && e.status === 409 && e.code === "revision_conflict";

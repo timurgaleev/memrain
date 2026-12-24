@@ -67,11 +67,11 @@ afterAll(async () => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
-async function admin(method: string, path: string, fresh = true, opts: { publicBearer?: boolean } = {}): Promise<Response> {
+async function admin(method: string, path: string, fresh = true, opts: { publicBearer?: boolean } = {}, body: unknown = {}): Promise<Response> {
   const req = new Request(`${ORIGIN}${path}`, {
     method,
     headers: { origin: ORIGIN, "content-type": "application/json" },
-    ...(method === "POST" ? { body: "{}" } : {}),
+    ...(method === "POST" ? { body: JSON.stringify(body) } : {}),
   });
   const res = await handleAdminApi(req, new URL(req.url), {
     storage, publicUrl: ORIGIN, adminSessionId: () => "sess-1", requireAdmin: () => true, sessionFresh: async () => fresh, ...opts,
@@ -80,12 +80,18 @@ async function admin(method: string, path: string, fresh = true, opts: { publicB
   return res;
 }
 
-type Preview = { known: boolean; unchanged: boolean; gain: Array<{ name: string }>; lose: Array<{ name: string }> };
+type Preview = { fingerprint: string; known: boolean; unchanged: boolean; gain: Array<{ name: string }>; lose: Array<{ name: string }> };
 const names = (xs: Array<{ name: string }>) => xs.map((x) => x.name).sort();
 async function preview(source: string, flag: string, on: boolean): Promise<Preview> {
   const res = await admin("GET", `/admin/api/sources/${source}/readers?flag=${flag}&on=${on}`);
   expect(res.status).toBe(200);
   return await res.json() as Preview;
+}
+
+/** Previews a flag change and saves what the preview showed, as the Access page does. */
+async function save(source: string, flag: "owner-only" | "federated", on: boolean, fresh = true): Promise<Response> {
+  const { fingerprint } = await preview(source, flag === "owner-only" ? "owner_only" : flag, on);
+  return admin("POST", `/admin/api/sources/${source}/${flag}/${on ? "on" : "off"}`, fresh, {}, { expected_preview: fingerprint });
 }
 
 async function flags(id: string): Promise<{ owner_only: boolean; federated: boolean }> {
@@ -110,13 +116,13 @@ describe("source flags from the admin", () => {
   });
 
   it("federates only with a fresh passkey, unfederates without one, and audits both", async () => {
-    expect((await admin("POST", "/admin/api/sources/notes/federated/on", false)).status).toBe(403);
+    expect((await save("notes", "federated", true, false)).status).toBe(403);
     expect((await flags("notes")).federated).toBe(false);
-    const on = await admin("POST", "/admin/api/sources/notes/federated/on");
+    const on = await save("notes", "federated", true);
     expect(on.status).toBe(200);
     expect(await on.json()).toMatchObject({ source_id: "notes", federated: true });
     expect(names((await preview("notes", "federated", false)).lose)).toEqual(["agent"]);
-    expect((await admin("POST", "/admin/api/sources/notes/federated/off", false)).status).toBe(200);
+    expect((await save("notes", "federated", false, false)).status).toBe(200);
     expect((await flags("notes")).federated).toBe(false);
     expect(await audit("notes")).toEqual([
       { via: "admin_api", setting: "federated", from: false, to: true },
@@ -132,12 +138,12 @@ describe("source flags from the admin", () => {
   });
 
   it("turns owner-only on without a step-up and off only with one", async () => {
-    expect((await admin("POST", "/admin/api/sources/mail/owner-only/on", false)).status).toBe(200);
+    expect((await save("mail", "owner-only", true, false)).status).toBe(200);
     expect((await flags("mail")).owner_only).toBe(true);
     expect(names((await preview("mail", "owner_only", false)).gain)).toEqual(["work"]);
-    expect((await admin("POST", "/admin/api/sources/mail/owner-only/off", false)).status).toBe(403);
+    expect((await save("mail", "owner-only", false, false)).status).toBe(403);
     expect((await flags("mail")).owner_only).toBe(true);
-    const off = await admin("POST", "/admin/api/sources/mail/owner-only/off");
+    const off = await save("mail", "owner-only", false);
     expect(off.status).toBe(200);
     expect(await off.json()).toMatchObject({ source_id: "mail", owner_only: false });
     expect(await audit("mail")).toEqual([
@@ -182,11 +188,48 @@ describe("source flags from the admin", () => {
       `INSERT INTO connector_accounts (id, source_id, provider, services, principal_ref, account_label, enabled)
        VALUES (gen_random_uuid(), 'dm', 'slack', ARRAY['slack_user'], 'admin:operator', 'me@example.test', true)`,
     );
-    const res = await admin("POST", "/admin/api/sources/dm/owner-only/off");
+    const res = await save("dm", "owner-only", false);
     expect(res.status).toBe(409);
     expect((await flags("dm")).owner_only).toBe(true);
     const rows = await e.query<{ outcome: string }>(`SELECT outcome FROM access_rule_audit WHERE action = 'flag' AND source_id = 'dm'`);
     expect(rows.rows.map((r) => r.outcome)).toEqual(["refused"]);
+  });
+
+  // Value: protects=a flag is saved only as the change its preview showed; fails_when=a save without a preview, or one
+  // whose list moved since (a new key, the other flag, the public bearer), is applied anyway.
+  it("refuses a save without its preview or with one that no longer holds, in both directions", async () => {
+    const e = storage.engine();
+    const post = (path: string, body: unknown, opts: { publicBearer?: boolean } = {}) => admin("POST", `/admin/api/sources/notes/${path}`, true, opts, body);
+    const refused = async (res: Response) => {
+      expect(res.status).toBe(409);
+      expect(await res.json()).toEqual({ error: "revision_conflict", message: "The list changed. Check it again." });
+    };
+    const start = await flags("notes");
+    const audited = (await audit("notes")).length;
+    for (const path of ["federated/on", "owner-only/on"]) {
+      await refused(await post(path, {}));
+      await refused(await post(path, { expected_preview: 1 }));
+    }
+    const seen = await preview("notes", "federated", true);
+    expect(seen.fingerprint).toMatch(/^[0-9a-f]{32}$/);
+    // The preview for one flag does not save the other.
+    await refused(await post("owner-only/on", { expected_preview: seen.fingerprint }));
+    // A key made after the preview, with no source list: federating notes would open it to that key too.
+    await e.query(`INSERT INTO oauth_clients (client_id, client_name, grant_types, scope, source_id, federated_read)
+                   SELECT client_id || '-late', 'late', grant_types, scope, NULL, '{}' FROM oauth_clients WHERE client_name = 'agent'`);
+    await refused(await post("federated/on", { expected_preview: seen.fingerprint }));
+    const next = await preview("notes", "federated", true);
+    expect(names(next.gain)).toEqual(["agent", "late"]);
+    await refused(await post("federated/on", { expected_preview: next.fingerprint }, { publicBearer: true }));
+    await e.query(`UPDATE sources SET owner_only = true WHERE id = 'notes'`);
+    await refused(await post("federated/on", { expected_preview: next.fingerprint }));
+    await e.query(`UPDATE sources SET owner_only = false WHERE id = 'notes'`);
+    expect(await flags("notes")).toEqual(start);
+    expect((await audit("notes")).length).toBe(audited);
+    expect((await post("federated/on", { expected_preview: next.fingerprint })).status).toBe(200);
+    expect((await flags("notes")).federated).toBe(true);
+    await e.query(`UPDATE sources SET federated = false WHERE id = 'notes'`);
+    await e.query(`DELETE FROM oauth_clients WHERE client_name = 'late'`);
   });
 
   it("asks for a step-up only in the widening direction", () => {

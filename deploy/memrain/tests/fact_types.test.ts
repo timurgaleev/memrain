@@ -104,16 +104,24 @@ describe("slot history (N28)", () => {
 });
 
 describe("dedup veto (N32)", () => {
-  it("keeps facts apart that differ in a name, version or path only with the setting on", () => {
+  it("keeps facts apart that differ in a name, version or path, whatever the setting", () => {
     const pairs: Array<[string, string]> = [
       ["Alice met Bob in Lisbon", "Alice met Carol in Lisbon"],
       ["The service reads config from src/core/a.ts", "The service reads config from src/core/b.ts"],
       ["Deploys need node v20.1", "Deploys need node v22.4"],
+      ["Reports to Ana Lee since the reorg", "Reports to Bob Ray since the reorg"],
+      ["Uses Postgres", "Uses SQLite"],
     ];
-    for (const [a, b] of pairs) expect(claimsDiverge(a, b)).toBe(a.includes("node"));
-    on();
-    for (const [a, b] of pairs) expect(claimsDiverge(a, b)).toBe(true);
-    expect(claimsDiverge("Alice met Bob in Lisbon", "Alice met Bob in Lisbon.")).toBe(false);
+    const same: Array<[string, string]> = [
+      ["Alice met Bob in Lisbon", "Alice met Bob in Lisbon."],
+      ["Alice likes green tea", "alice really likes green tea"],
+      ["Alice moved to Lisbon", "ALICE MOVED TO LISBON"],
+    ];
+    for (const set of [off, on]) {
+      set();
+      for (const [a, b] of pairs) expect(claimsDiverge(a, b)).toBe(true);
+      for (const [a, b] of same) expect(claimsDiverge(a, b)).toBe(false);
+    }
   });
 });
 

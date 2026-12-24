@@ -232,6 +232,7 @@ describe("query-relevant page excerpts", () => {
           };
     };
     const r = await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "q?",
       sonnetFn: spy,
       pagesFn: fakePages(planPage),
@@ -254,6 +255,7 @@ describe("query-relevant page excerpts", () => {
       };
     };
     const r = await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "q?",
       sonnetFn: spy,
       pagesFn: fakePages(planPage),
@@ -272,6 +274,7 @@ describe("query-relevant page excerpts", () => {
       return { text: okResponse, modelId: "eu.anthropic.claude-sonnet-4-6", usage: { inputTokens: 10, outputTokens: 5 } };
     };
     await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "what is the rollback budget?",
       sonnetFn: spy,
       pagesFn: fakePages(longPage()),
@@ -391,7 +394,7 @@ describe("gaps render once on every surface", () => {
       seenSystem = input.system;
       return { text: okResponse, modelId: "eu.anthropic.claude-sonnet-4-6", usage: { inputTokens: 10, outputTokens: 5 } };
     };
-    await runThink(storage, { question: "q?", sonnetFn: spy, pagesFn: fakePages(), embedFn: null });
+    await runThink(storage, { fenceOwnerOnly: false, question: "q?", sonnetFn: spy, pagesFn: fakePages(), embedFn: null });
     expect(seenSystem).toContain('structured "gaps" array');
     expect(seenSystem).toContain("Do NOT add a Gaps section here");
     expect(seenSystem).not.toContain("Conflicts (optional), Gaps");
@@ -404,7 +407,7 @@ describe("runThink", () => {
     const prev = process.env.MEMRAIN_THINK;
     delete process.env.MEMRAIN_THINK;
     try {
-      const r = await runThink(storage, { question: "what is the plan?" });
+      const r = await runThink(storage, { fenceOwnerOnly: false, question: "what is the plan?" });
       expect(r.ran).toBe(false);
       expect(r.reason).toContain("MEMRAIN_THINK");
       expect(r.synthesis).toBeNull();
@@ -415,6 +418,7 @@ describe("runThink", () => {
 
   it("an injected sonnetFn bypasses the gate and synthesizes", async () => {
     const r = await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "what is the plan?",
       sonnetFn: fakeSonnet(okResponse),
       pagesFn: fakePages([{ sourcePath: "notes/plan.md", content: "the plan is to migrate" }]),
@@ -433,7 +437,7 @@ describe("runThink", () => {
       seenUser = input.user;
       return { text: okResponse, modelId: "eu.anthropic.claude-sonnet-4-6", usage: { inputTokens: 10, outputTokens: 5 } };
     };
-    const r = await runThink(storage, { question: "migration", sonnetFn: spy, pagesFn: fakePages() });
+    const r = await runThink(storage, { fenceOwnerOnly: false, question: "migration", sonnetFn: spy, pagesFn: fakePages() });
     expect(r.takesGathered).toBe(1);
     expect(seenUser).toContain('<take ref="tk1"');
   });
@@ -448,13 +452,13 @@ describe("runThink", () => {
       seenUser = input.user;
       return { text: okResponse, modelId: "eu.anthropic.claude-sonnet-4-6", usage: { inputTokens: 10, outputTokens: 5 } };
     };
-    const r = await runThink(storage, { question: "migration", sonnetFn: spy, pagesFn: fakePages() });
+    const r = await runThink(storage, { fenceOwnerOnly: false, question: "migration", sonnetFn: spy, pagesFn: fakePages() });
     expect(r.takesGathered).toBe(0);
     expect(seenUser).not.toContain('<take ref="tk1"');
   });
 
   it("rejects an empty question", async () => {
-    const r = await runThink(storage, { question: "   ", sonnetFn: fakeSonnet(okResponse) });
+    const r = await runThink(storage, { fenceOwnerOnly: false, question: "   ", sonnetFn: fakeSonnet(okResponse) });
     expect(r.ran).toBe(false);
     expect(r.reason).toContain("empty");
   });
@@ -466,6 +470,7 @@ describe("runThink", () => {
       return { text: okResponse, modelId: "eu.anthropic.claude-sonnet-4-6", usage: { inputTokens: 1, outputTokens: 1 } };
     };
     const r = await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "what is the plan?",
       sonnetFn: spy,
       pagesFn: fakePages(),
@@ -479,6 +484,7 @@ describe("runThink", () => {
 
   it("reports null synthesis on unparseable model output (a real spend is kept)", async () => {
     const r = await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "what is the plan?",
       sonnetFn: fakeSonnet("sorry, I cannot help"),
       pagesFn: fakePages(),
@@ -492,7 +498,7 @@ describe("runThink", () => {
     const boom: SonnetFn = async () => {
       throw new Error("bedrock exploded");
     };
-    const r = await runThink(storage, { question: "what is the plan?", sonnetFn: boom, pagesFn: fakePages() });
+    const r = await runThink(storage, { fenceOwnerOnly: false, question: "what is the plan?", sonnetFn: boom, pagesFn: fakePages() });
     expect(r.ran).toBe(true);
     expect(r.synthesis).toBeNull();
     expect(r.reason).toContain("bedrock exploded");
@@ -561,6 +567,7 @@ describe("think synthesis status and extractive fallback", () => {
 
   it("a throttled compose reports llm_error with a cited extractive digest", async () => {
     const r = await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "what is the plan?",
       sonnetFn: throwing("ThrottlingException"),
       pagesFn: fakePages(planPages),
@@ -582,6 +589,7 @@ describe("think synthesis status and extractive fallback", () => {
 
   it("an access-denied compose reports model_unusable", async () => {
     const r = await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "what is the plan?",
       sonnetFn: throwing("AccessDeniedException"),
       pagesFn: fakePages(planPages),
@@ -599,7 +607,7 @@ describe("think synthesis status and extractive fallback", () => {
       calls++;
       return { text: "sorry, I cannot help", modelId: "eu.anthropic.claude-sonnet-4-6", usage };
     };
-    const r = await runThink(storage, { question: "what is the plan?", sonnetFn: spy, pagesFn: fakePages(planPages), embedFn: null });
+    const r = await runThink(storage, { fenceOwnerOnly: false, question: "what is the plan?", sonnetFn: spy, pagesFn: fakePages(planPages), embedFn: null });
     expect(r.synthesis).toBeNull();
     expect(r.synthesisStatus).toBe("not_json");
     expect(r.reason).toContain("not_json");
@@ -610,6 +618,7 @@ describe("think synthesis status and extractive fallback", () => {
 
   it("a blank answer reports empty_answer", async () => {
     const r = await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "what is the plan?",
       sonnetFn: fakeSonnet(JSON.stringify({ answer: "" })),
       pagesFn: fakePages(planPages),
@@ -630,7 +639,7 @@ describe("think synthesis status and extractive fallback", () => {
         stopReason: "max_tokens",
       };
     };
-    const r = await runThink(storage, { question: "what is the plan?", sonnetFn: cut, pagesFn: fakePages(planPages), embedFn: null });
+    const r = await runThink(storage, { fenceOwnerOnly: false, question: "what is the plan?", sonnetFn: cut, pagesFn: fakePages(planPages), embedFn: null });
     expect(calls).toBe(2);
     expect(r.synthesisStatus).toBe("output_truncated");
     expect(r.fallback?.kind).toBe("extractive");
@@ -643,6 +652,7 @@ describe("think synthesis status and extractive fallback", () => {
       return { text: okResponse, modelId: "x", usage: { inputTokens: 1, outputTokens: 1 } };
     };
     const r = await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "what is the plan?",
       sonnetFn: spy,
       modelId: "eu.anthropic.claude-not-a-model",
@@ -657,6 +667,7 @@ describe("think synthesis status and extractive fallback", () => {
 
   it("a budget that cannot fit one call reports no_llm", async () => {
     const r = await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "what is the plan?",
       sonnetFn: fakeSonnet(okResponse),
       pagesFn: fakePages(planPages),
@@ -672,7 +683,7 @@ describe("think synthesis status and extractive fallback", () => {
     const prev = process.env.MEMRAIN_THINK;
     delete process.env.MEMRAIN_THINK;
     try {
-      const r = await runThink(storage, { question: "what is the plan?", pagesFn: fakePages(planPages) });
+      const r = await runThink(storage, { fenceOwnerOnly: false, question: "what is the plan?", pagesFn: fakePages(planPages) });
       expect(r.synthesisStatus).toBe("no_llm");
       expect(r.fallback).toBeUndefined();
     } finally {
@@ -682,6 +693,7 @@ describe("think synthesis status and extractive fallback", () => {
 
   it("a successful run reports ok with no fallback", async () => {
     const r = await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "what is the plan?",
       sonnetFn: fakeSonnet(okResponse),
       pagesFn: fakePages(planPages),
@@ -694,6 +706,7 @@ describe("think synthesis status and extractive fallback", () => {
 
   it("a failure with no gathered pages carries the status and no fallback", async () => {
     const r = await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "what is the plan?",
       sonnetFn: throwing("ThrottlingException"),
       pagesFn: fakePages(),
@@ -706,6 +719,7 @@ describe("think synthesis status and extractive fallback", () => {
   it("a scoped run quotes only the pages its scoped retriever returned", async () => {
     const scoped = [planPages[1]!];
     const r = await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "what is the plan?",
       sonnetFn: throwing("ThrottlingException"),
       pagesFn: async () => scoped as SearchHit[],
@@ -728,6 +742,7 @@ describe("think synthesis status and extractive fallback", () => {
       throw Object.assign(new Error("x"), { name: "ThrottlingException" });
     };
     const fenced = await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "what is the plan?",
       sonnetFn: recording,
       pagesFn: fakePages(pages),
@@ -741,6 +756,7 @@ describe("think synthesis status and extractive fallback", () => {
     expect(prompts.join("\n")).not.toContain(diaryText);
 
     const open = await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "what is the plan?",
       sonnetFn: throwing("ThrottlingException"),
       pagesFn: fakePages(pages),
@@ -784,6 +800,7 @@ describe("think date frame", () => {
     let user = "";
     let system = "";
     const result = await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "what happened last week?",
       sonnetFn: async (input) => {
         user = input.user;
@@ -824,6 +841,7 @@ describe("think date frame", () => {
     let called = false;
     await expect(
       runThink(storage, {
+      fenceOwnerOnly: false,
         question: "q",
         referenceDate: "2999-01-01",
         sonnetFn: async () => {
@@ -850,6 +868,7 @@ describe("think quote check", () => {
 
   it("marks a quote found in no evidence and keeps what the model wrote", async () => {
     const r = await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "what is the plan?",
       sonnetFn: fakeSonnet(quoting),
       pagesFn: fakePages(pages),
@@ -873,6 +892,7 @@ describe("think quote check", () => {
       gaps: [],
     });
     const r = await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "why was the billing service was shut down last week?",
       sonnetFn: fakeSonnet(premise),
       pagesFn: fakePages(pages),
@@ -886,6 +906,7 @@ describe("think quote check", () => {
     process.env.MEMRAIN_THINK_QUOTE_VERIFY = "0";
     try {
       const r = await runThink(storage, {
+      fenceOwnerOnly: false,
         question: "what is the plan?",
         sonnetFn: fakeSonnet(quoting),
         pagesFn: fakePages(pages),

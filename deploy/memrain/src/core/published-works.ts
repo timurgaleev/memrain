@@ -192,11 +192,26 @@ function kebab(text: string): string {
   return text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60).replace(/-+$/, "");
 }
 
-/** `works/<title>-<hash of the feed and the work's key>`: one page per work, stable across title edits upstream. */
+function workHash(feedUrl: string, work: Work): string {
+  return createHash("sha256").update(`${feedUrl}\n${work.key}`).digest("hex").slice(0, 10);
+}
+
+/** `works/<title>-<hash of the feed and the work's key>`: the address a work seen for the first time gets. */
 export function workSlug(feedUrl: string, work: Work): string {
-  const hash = createHash("sha256").update(`${feedUrl}\n${work.key}`).digest("hex").slice(0, 10);
   const words = kebab(work.title);
-  return `works/${words ? `${words}-` : ""}${hash}`;
+  return `works/${words ? `${words}-` : ""}${workHash(feedUrl, work)}`;
+}
+
+/** The page a work already has, whatever its title was then; its first one when an earlier version made more. */
+async function pageOfWork(engine: Pick<Engine, "query">, feedUrl: string, work: Work): Promise<string | null> {
+  const r = await engine.query<{ slug: string }>(
+    // scope: operator-only the catalog this job writes, in the owner's default source
+    `SELECT slug FROM pages
+      WHERE source_id = 'default' AND type = $1 AND slug LIKE 'works/%' AND right(slug, 10) = $2
+      ORDER BY deleted_at IS NOT NULL, created_at, slug LIMIT 1`,
+    [WORK_PAGE_TYPE, workHash(feedUrl, work)],
+  );
+  return r.rows[0]?.slug ?? null;
 }
 
 /** A URL in a page: brackets encoded, so it cannot open a wikilink. */
@@ -239,6 +254,56 @@ export interface SyncDeps {
   embedFn?: MirrorPageOptions["embedFn"];
 }
 
+/** Another run stored the work between this run's lookup and its write. */
+class WorkStoredMeanwhile extends Error {
+  constructor(readonly slug: string) {
+    super(`the work was stored meanwhile as ${slug}`);
+  }
+}
+
+async function syncWork(storage: Storage, feed: string, feedTitle: string | null, work: Work, r: FeedResult, deps: SyncDeps): Promise<void> {
+  let slug = (await pageOfWork(storage.engine(), feed, work)) ?? workSlug(feed, work);
+  const title = defuse(work.title);
+  const body = renderWork(feed, feedTitle, work);
+  const write = () => putPage(storage, {
+    slug,
+    type: WORK_PAGE_TYPE,
+    allowAdHocType: true,
+    title,
+    markdown_body: body,
+    written_by: WORKS_WRITER,
+    onlyOverwriteWriter: WORKS_WRITER,
+    source_id: "default",
+    sealSecrets: false,
+    outsideText: true,
+    // One work, one page: the job and the command may read a feed at the same time, on either side of a title change.
+    beforeWrite: async (tx) => {
+      await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`memrain:published-work:${workHash(feed, work)}`]);
+      const stored = await pageOfWork(tx, feed, work);
+      if (stored !== null && stored !== slug) throw new WorkStoredMeanwhile(stored);
+    },
+  });
+  const put = await write().catch((e: unknown) => {
+    if (!(e instanceof WorkStoredMeanwhile)) throw e;
+    slug = e.slug;
+    return write();
+  });
+  if (put.held) {
+    r.kept++;
+    return;
+  }
+  if (!put.changed && !put.created) {
+    r.unchanged++;
+    return;
+  }
+  r.written++;
+  await mirrorPage(
+    storage,
+    { slug, title, markdown_body: put.outside_body ?? body, content_hash: put.content_hash, source_id: "default" },
+    { remote: true, timingLabel: "published_works", ...(deps.embedFn ? { embedFn: deps.embedFn } : {}) },
+  );
+}
+
 export async function syncPublishedWorks(storage: Storage, deps: SyncDeps = {}): Promise<FeedResult[]> {
   const results: FeedResult[] = [];
   for (const feed of deps.feeds ?? publishedFeeds()) {
@@ -254,37 +319,16 @@ export async function syncPublishedWorks(storage: Storage, deps: SyncDeps = {}):
       if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
       const parsed = parseFeed(res.body.toString("utf8"));
       r.works = parsed.works.length;
+      const failed: string[] = [];
       for (const work of parsed.works) {
-        const slug = workSlug(feed, work);
-        const title = defuse(work.title);
-        const body = renderWork(feed, parsed.title, work);
-        const put = await putPage(storage, {
-          slug,
-          type: WORK_PAGE_TYPE,
-          allowAdHocType: true,
-          title,
-          markdown_body: body,
-          written_by: WORKS_WRITER,
-          onlyOverwriteWriter: WORKS_WRITER,
-          source_id: "default",
-          sealSecrets: false,
-          outsideText: true,
-        });
-        if (put.held) {
-          r.kept++;
-          continue;
+        try {
+          await syncWork(storage, feed, parsed.title, work, r, deps);
+        } catch (e) {
+          // One work that cannot be stored does not keep the rest of its feed out.
+          failed.push(e instanceof Error ? e.message : String(e));
         }
-        if (!put.changed && !put.created) {
-          r.unchanged++;
-          continue;
-        }
-        r.written++;
-        await mirrorPage(
-          storage,
-          { slug, title, markdown_body: put.outside_body ?? body, content_hash: put.content_hash, source_id: "default" },
-          { remote: true, timingLabel: "published_works", ...(deps.embedFn ? { embedFn: deps.embedFn } : {}) },
-        );
       }
+      if (failed.length > 0) throw new Error(`${failed.length} of ${parsed.works.length} works could not be stored: ${failed[0]}`);
       r.ok = true;
     } catch (e) {
       r.error = e instanceof Error ? e.message : String(e);
@@ -302,6 +346,7 @@ export function registerPublishedWorksDaemon(storage: Storage, opts: { env?: Nod
     return {
       feeds: results.length,
       failed: results.filter((r) => !r.ok).length,
+      errors: results.filter((r) => !r.ok).map((r) => ({ feed: r.feed, error: r.error ?? "failed" })),
       written: results.reduce((n, r) => n + r.written, 0),
     };
   }, opts.env ? { env: opts.env } : {});

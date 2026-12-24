@@ -39,7 +39,7 @@ and `bun run src/cli.ts` in a checkout.
 |---|---|---|
 | Reply owed (`unanswered_inbound`) | Their last message is to you (in To), 24 h old or more | You reply |
 | Waiting on them (`unanswered_outbound`) | Your last message asks a question, 72 h old or more | They reply |
-| Your promise (`commitment_owed_by_me`) | Your message says "I'll send…", "Let me check…", "Will do", 24 h old or more | You write again in the thread |
+| Your promise (`commitment_owed_by_me`) | Your message says "I'll send…", "Let me check…", "Will do", 24 h old or more | You write again in the thread; one you put back closes only as described under [Promises and decisions read by a model](#promises-and-decisions-read-by-a-model-optional) or by you |
 | RSVP owed (`rsvp_owed`) | You are invited, have not answered, and the meeting (or a listed occurrence of a series) is ahead | You answer, the last listed occurrence starts, or it is cancelled |
 
 A reply, waiting or promise loop with no activity for 90 days closes as
@@ -95,10 +95,19 @@ it states in words: promises you made (`commitment_owed_by_me`), promises made
 to you (`commitment_owed_to_me`) and questions or choices nobody has settled
 (`decision_pending`). Each such loop (`detector: llm_extract`) carries the
 sentence that proves it; an item whose sentence is not in the thread is
-dropped. A thread the header rules already hold a loop of the same type for
-gets no second one, and a later message that settles an item closes its loop
-(`closed_by: llm_resolved`). Mail that opts out of model reads, and muted
-senders and threads, are never sent. It spends at most
+dropped. A promise the header rules already hold (the same sentence of the same
+message) gets no second one; a sentence with two promises ("I will send the
+deck and I will book the room") gives two. A loop closes
+(`closed_by: llm_resolved`) only when the model quotes a sentence that settles
+or withdraws it and the code agrees: the sentence stands in exactly one later
+message, someone who can settle the promise wrote it (whoever made it, or the
+other person saying it arrived or is no longer needed), and it names what was
+promised, or is a plain "I have sent it" or "no longer needed" while nothing
+else is open in the thread. English, German and Russian are understood. When in
+doubt the loop stays open until it is settled, closed by you, or too old
+(`MEMRAIN_LOOPS_FRESH_DAYS`). A promise you put back closes only on such a
+sentence written after that, or by you. Mail that opts out of model reads, and
+muted senders and threads, are never sent. It spends at most
 `MEMRAIN_DAEMON_LOOPS_EXTRACT_MAX_USD_PER_DAY` (default $0.50; about $0.0003
 a thread):
 
@@ -268,13 +277,20 @@ was shown, then the spend (each question is a paid model call).
 `--include-closed N` also asks about the N loops closed last as not needed,
 `--source` and `--limit` narrow it. While the judge runs, the morning digest
 lists only what it found needed, with the reason, and counts the loops it has
-not checked yet on one line. **What Memrain set aside** lists what it closed,
+not checked yet on one line. When it cannot ask about an account's loops (the
+daemon is disabled or paused, or a daily cap is used up), or its last question
+there failed or got an answer it could not read, the digest lists the unchecked
+ones after the others, marked "not checked", so an open loop is never hidden.
+The judge's reason can rest on a page outside a caller's sources, so a caller
+limited to some sources (`loops_list` with a scoped token, `waiting --source`)
+gets no reason. **What Memrain set aside** lists what it closed,
 with its reason, the promises set aside as too old or as automated mail, and
 what you marked Not needed or Done in Telegram, in the
 admin under Activity → Notifications. Its **Bring back** button (or `waiting reopen <id>`,
 or `loops_update` with `reopen`) puts back a loop, and the judge leaves it until
-a newer message arrives. Disabling the daemon or the switch makes
-the digest list every open loop again.
+a newer message arrives; a promise of yours that you put back stays open
+whatever else is written in the thread. With the switch off the digest lists every
+open loop, unmarked.
 
 ## Read the list
 

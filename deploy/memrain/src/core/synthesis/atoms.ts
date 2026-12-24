@@ -26,6 +26,7 @@ import { phaseFenceCheck, PhaseStoppedError } from "../cycle/phase-context.ts";
 import { lockAtomSource } from "./atoms-source.ts";
 import { MODEL_DERIVED_TIER, lowerModelPageTier } from "../trust-derived.ts";
 import { recordLineageRefs } from "../folder-rules.ts";
+import { recordDerivationOrigins } from "../owner-only.ts";
 import { slugifyTitle } from "./slugify-title.ts";
 import { readAtomCompletion, readCurrentAtomPage, retireCompletedAtomPages, validateCompletedPages,
   type AtomPageSnapshot } from "./atoms-lifecycle.ts";
@@ -431,6 +432,10 @@ async function writeAtomPage(storage: Storage, doc: SourceDoc, atom: StagedAtom)
     expectedOriginDocument: { id: doc.id, sourceId: doc.sourceId, contentHash: doc.contentHash16 },
     ...(current ? { expectedAtomPage: { sourceRef: doc.id, sourceHash: current.origin!.source_hash!,
       atomKey: current.origin!.atom_key!, contentHash: current.hash } } : {}),
+    // It restates the note, so it is closed wherever the note is.
+    withinWrite: async (tx, written) => {
+      if (!written.held) await recordDerivationOrigins(tx, "page", atom.slug, doc.sourceId, { pages: [doc.id], takes: [], facts: [], events: [] });
+    },
   });
   if (result.held === "source_busy") throw new Error("atom page publication held: source_busy");
   if (result.held) return { held: result.held };

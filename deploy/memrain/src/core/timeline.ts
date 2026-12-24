@@ -19,7 +19,7 @@ import { memberLineageWhere } from "./member-isolation.ts";
 import { ownerOnlyLineageSql } from "./owner-only.ts";
 import { quarantineFilterFragment } from "./quarantine.ts";
 import type { Storage } from "./storage.ts";
-import { lockPageSlugsForWrite, validateSlug } from "./pages.ts";
+import { lockPageSlugForWrite, validateSlug } from "./pages.ts";
 import { guardFields } from "./secret-scan.ts";
 import { stripNul } from "./well-form.ts";
 import { OperationError, PageNotFoundError } from "./operation-error.ts";
@@ -186,20 +186,16 @@ export async function addTimelineEvent(
 
   // Ownership guard: a scoped caller may only append to a page
   // its OWN source owns. The FK slug->pages only asserts the slug exists somewhere
-  // (a global PK), so without this a tenant could write timeline events onto
-  // another tenant's page. Unscoped callers (source_id absent -> the DEFAULT
-  // 'default' tenant) keep the prior behavior.
-  if (sourceId !== null) {
-    const owns = await storage
-      .engine()
-      .query(`SELECT 1 FROM pages WHERE slug = $1 AND source_id = $2`, [
-        input.slug,
-        sourceId,
-      ]);
-    if (owns.rows.length === 0) {
-      throw new PageNotFoundError(input.slug);
-    }
-  }
+  // (a global PK), so without this a scoped caller could write timeline events
+  // onto a page of another source. An unscoped caller (source_id absent -> the
+  // DEFAULT 'default') may append to any page, but the page must exist.
+  const page = await storage
+    .engine()
+    .query(`SELECT 1 FROM pages WHERE slug = $1 AND ($2::text IS NULL OR source_id = $2)`, [
+      input.slug,
+      sourceId,
+    ]);
+  if (page.rows.length === 0) throw new PageNotFoundError(input.slug);
   const principal =
     typeof input.written_by_principal === "string" && input.written_by_principal.length > 0
       ? input.written_by_principal
@@ -218,7 +214,7 @@ export async function addTimelineEvent(
   // The slug lock, as every page writer takes it: the member write fence is
   // judged under it, against the page the event lands on.
   const stored = await storage.engine().transaction(async (tx): Promise<{ held: Awaited<ReturnType<typeof holdIfQuarantined>>; row?: TimelineEventRow }> => {
-    await lockPageSlugsForWrite(tx, input.slug);
+    await lockPageSlugForWrite(tx, input.slug);
     const held = await holdIfQuarantined(tx, {
       table: "timeline_events",
       fields: [{ field: "event", text: event! }, { field: "detail", text: detail! }],
@@ -264,6 +260,12 @@ export async function addTimelineEvent(
       params,
     );
     return { held: null, row: r.rows[0] };
+  }).catch((err: unknown) => {
+    // The page was purged after the check above: the same answer, not the constraint's text.
+    if ((err as { code?: string })?.code === "23503" && /timeline_events_slug_fkey/.test(String((err as Error).message))) {
+      throw new PageNotFoundError(input.slug);
+    }
+    throw err;
   });
   if (stored.held !== null) return { id: null, slug: input.slug, occurred_at: occurred, inserted: false, held: stored.held, ...(input.includeRow ? { row: null } : {}) };
   await flagTimelineRow(storage, stored.row?.id, event!, detail!, gateOrigin);

@@ -60,7 +60,7 @@ function mine(to: { name: string | null; email: string }, ageHours: number, body
 async function storeThread(storage: Storage, source: string, threadId: string, messages: MailMessage[], ctx: ConnectorContext = CTX): Promise<string> {
   const page = renderMailThread(ctx, { threadId, messages });
   const slug = `${source}/${page.slug}`;
-  await putPage(storage, { slug, title: page.title, markdown_body: page.body, source_id: source, compiled_truth: page.truth });
+  await putPage(storage, { slug, title: page.title, markdown_body: page.body, source_id: source, type: "connector-mail", compiled_truth: page.truth, allowAdHocType: true });
   await recordLoopThread(storage.engine(), { sourceId: source, slug, signals: page.loop! });
   return slug;
 }
@@ -296,6 +296,47 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       ]);
       expect(r.loops![0]!.contextSlugs).toContain(answered);
       expect((await e.query(`SELECT id, status, reply_check, reply_check_key, reply_check_reason FROM open_loops ORDER BY id`)).rows).toEqual(before);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a loop closed only on what was said after it: a page's storage date is not an event, and a thread's
+  // last message does not date an older one; fails_when=an old thread or meeting stored again today, an old message in a
+  // thread that moved, or a connector page without a time reaches the prompt as later evidence, or a real later note or
+  // message does not; why_new=the other cases store every page at its event time; seam=none
+  it("shows as later only what was said after the loop's last message, dated by when it was said", async () => {
+    const { db, e } = await setup();
+    try {
+      await storeThread(db.storage, SRC, "t-ask", [inbound(CLIENT, 30, "Can you review the contract?", "Contract review")]);
+      const BOB = { name: "Bob Partner", email: "bob@partner.example" };
+      await storeThread(db.storage, SRC, "t-old", [mine(BOB, 900, "OLD_THREAD Cora Client has the contract already.", "Old")]);
+      const moved = await storeThread(db.storage, SRC, "t-moved", [
+        mine(BOB, 800, "OLD_MESSAGE Cora Client has the contract already.", "Moved"),
+        inbound(BOB, 10, "NEW_MESSAGE I spoke to Cora Client about the venue.", "Re: Moved"),
+      ]);
+      const meeting = (slug: string, when: string | null, text: string) => putPage(db.storage, {
+        slug, title: "Weekly", source_id: SRC, type: "connector-meeting", markdown_body: `# Weekly\n\n${text} with Cora Client`,
+        compiled_truth: { origin: "connector", kind: "meeting", ...(when ? { occurred_at: when, last_activity_at: when } : {}) }, allowAdHocType: true,
+      });
+      await meeting("meeting/acc/old", at(700), "OLD_MEETING");
+      await meeting("meeting/acc/undated", null, "UNDATED_MEETING");
+      await meeting("meeting/acc/ahead", "2099-01-01T10:00:00.000Z", "FUTURE_MEETING");
+      await meeting("meeting/acc/new", at(8), "NEW_MEETING");
+      const chatDay = at(30).slice(0, 10);
+      const clock = (h: number) => at(h).slice(11, 16);
+      await putPage(db.storage, {
+        slug: `chat/acc/x/${chatDay}`, title: `#team · ${chatDay}`, source_id: SRC, type: "connector-chat",
+        markdown_body: `# #team\n\nChat channel day\n\n${clock(32)} Bob\nOLD_CHAT Cora Client is fine\n\n${clock(28)} Bob\nNEW_CHAT Cora Client called`,
+        compiled_truth: { origin: "connector", kind: "chat", occurred_at: `${chatDay}T00:00:00.000Z`, last_activity_at: at(28) }, allowAdHocType: true,
+      });
+      await putPage(db.storage, { slug: "notes/imported", title: "Imported", source_id: SRC, markdown_body: "OLD_NOTE Cora Client", compiled_truth: { date: "2026-10-02" } });
+      await putPage(db.storage, { slug: "notes/today", title: "Today", source_id: SRC, markdown_body: "NEW_NOTE Cora Client" });
+      await sweepLoops(e, SRC, NOW);
+      const model = rulesStub();
+      await judgeReplyLoops(e, SRC, { llmFn: model.fn });
+      const asked = model.calls.find(c => c.user.includes("Subject: Contract review"))!.user;
+      expect(asked.match(/(?:OLD|NEW|UNDATED|FUTURE)_[A-Z]+/g)!.sort()).toEqual(["NEW_CHAT", "NEW_MEETING", "NEW_MESSAGE", "NEW_NOTE"]);
+      expect(asked).toContain(`[mention] ${moved} (${at(10).slice(0, 10)})`);
+      expect(asked).toContain(`[mention] meeting/acc/new (${at(8).slice(0, 10)})`);
     } finally { await db.close(); }
   });
 

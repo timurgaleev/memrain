@@ -88,6 +88,51 @@ describe("paste-only turns", () => {
   });
 });
 
+/** A session log: what the person typed after /ship, an answer, and a later plain turn. */
+const slashLog = (id: string, at: string, args: string) => [
+  { type: "user", uuid: `${id}-1`, message: { role: "user", content: `<command-message>ship</command-message>\n<command-name>/ship</command-name>\n<command-args>${args}</command-args>` } },
+  { type: "assistant", uuid: `${id}-2`, message: { id: "m1", role: "assistant", content: [{ type: "text", text: "Noted." }] } },
+  { type: "user", uuid: `${id}-3`, message: { role: "user", content: "Thanks a lot." } },
+].map((r) => JSON.stringify({ ...r, sessionId: id, timestamp: at })).join("\n") + "\n";
+
+describe("text after a slash command", () => {
+  const texts = (content: unknown, extra: Record<string, unknown> = {}) =>
+    parseClaudeCodeSession([{ type: "user", sessionId: "s", uuid: "u", message: { role: "user", content }, ...extra }]).sessions.flatMap((s) => s.messages.map((m) => m.text));
+
+  // Value: protects=words typed after a slash command reaching the transcript; fails_when=the arguments are dropped with the
+  // command's bookkeeping, or that bookkeeping comes in with them; why_new=the fixture has only an empty command; seam=none
+  it("stays as a turn behind the command's name, without the command's bookkeeping", () => {
+    const command = "<command-name>/ship</command-name>\n<command-message>ship</command-message>\n<command-args>We decided to move the launch to 14 March</command-args>";
+    expect(texts(command)).toEqual(["/ship We decided to move the launch to 14 March"]);
+    expect(texts([
+      { type: "text", text: "<system-reminder>quotes <command-args>NOT-SAID</command-args></system-reminder>" },
+      { type: "text", text: `${command}<local-command-stdout>OUTPUT-ONLY</local-command-stdout>` },
+      { type: "text", text: "Tell Ana." },
+    ])).toEqual(["/ship We decided to move the launch to 14 March\n\nTell Ana."]);
+    expect(texts("<command-name>/clear</command-name><command-args> </command-args>")).toEqual([]);
+    expect(texts(command, { isMeta: true })).toEqual([]);
+  });
+
+  // Value: protects=an import finishing on a prompt full of tags nobody closed, and what stands between them; fails_when=
+  // every opening tag looks for its closing one to the end of the prompt, or an unclosed one swallows the text after it;
+  // why_new=the pasted-content test covers another parser; seam=none
+  it("a prompt of unclosed tags stays as written, in time linear to its length", () => {
+    const tags = ["system-reminder", "local-command-stdout", "local-command-stderr", "local-command-caveat", "command-name", "command-message", "command-args"];
+    const prompt = tags.map((t) => `<${t}> `).join("").repeat(2_000) + "Tell Ana.";
+    const start = performance.now();
+    const said = texts(prompt);
+    const ms = performance.now() - start;
+    expect(said).toEqual([prompt]);
+    expect(ms).toBeLessThan(1_000);
+    expect(texts("<command-args>open <command-name>/ship</command-name><system-reminder>GONE</system-reminder> Tell Ana.")).toEqual(["<command-args>open  Tell Ana."]);
+  });
+
+  it("is not read out of a reply that quotes the tags", () => {
+    const s = parseClaudeCodeSession(parseJsonlRecords(slashLog("q", "2026-09-01T10:00:00.000Z", "").replace("Noted.", "Noted.<command-args>QUOTED</command-args>")).records).sessions[0]!;
+    expect(s.messages.map((m) => m.text)).toEqual(["Noted.", "Thanks a lot."]);
+  });
+});
+
 describe("memrain transcripts ingest run controls", () => {
   const tmp = mkdtempSync(join(tmpdir(), "memrain-transcripts-fidelity-"));
   const cfgPath = join(tmp, ".memex", "config.json");

@@ -350,10 +350,11 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
-  // Value: protects=what a shared window carries beyond message text: a message edited after the reader's list is not
-  // copied in its edited form, and a thread's replies are read with the reader's own token (Slack checks her access);
-  // fails_when=an edit made after she listed reaches her copy, or replies come from another person's read.
-  it("skips messages edited after the reader's list and reads threads with her own token", async () => {
+  // Value: protects=what a shared window carries beyond message text: a window with a message edited after the reader's
+  // list is not used, so Slack answers her own token for it and the message is never missing from her day, and a
+  // thread's replies are read with her own token too; fails_when=the edit is copied from another person's read, or the
+  // message is left out and lost once its day is past the lookback.
+  it("reads a window with a message edited after the reader's list, and threads, with her own token", async () => {
     const db = await open();
     const e = db.storage.engine();
     try {
@@ -372,10 +373,10 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const before = w.calls.length;
       const page = await bobRun.read(T0 + 20_000, `slack:${GENERAL}`);
       const mine = w.calls.slice(before);
-      expect(mine.filter((c) => c.method === "conversations.history")).toEqual([]);
+      expect(mine.filter((c) => c.method === "conversations.history").map((c) => c.authorization)).toEqual([`Bearer ${slackUserToken(BOB)}`]);
       expect(mine.filter((c) => c.method === "conversations.replies").map((c) => c.authorization)).toEqual([`Bearer ${slackUserToken(BOB)}`]);
       expect(bodies(page)).toContain("reply in thread");
-      expect(bodies(page)).not.toContain("plan v2 after bob listed");
+      expect(bodies(page)).toContain("plan v2 after bob listed");
     } finally { await db.close(); }
   });
 
@@ -453,6 +454,43 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(runs).toBeGreaterThan(0);
       expect((await pages(e, "m-alice-chat")).map((p) => p.title).sort()).toEqual(["#Ben Okafor · 2026-11-15", "#ben, bob · 2026-11-15", "#general · 2026-11-15"]);
       expect(slackCalls(w, "conversations.history").filter((p) => p.get("channel") === SECRET)).toEqual([]);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a run cut inside the lookback leaves the cursor on the day it had reached, and a conversation that
+  // reads again closes the failure held for it; fails_when=the cursor steps back to the last day the cut run finished,
+  // or the hold of a person's conversation stays open for good.
+  it("never moves a cursor back when a run is cut in the lookback, and closes a conversation's hold once it reads", async () => {
+    const db = await open();
+    const e = db.storage.engine();
+    try {
+      await team(e);
+      const w = world();
+      w.people![ALICE]!.conversations = [GENERAL];
+      const early = slackTs("2026-11-13T09:00:00Z", 1);
+      const parent = slackTs("2026-11-14T09:00:00Z", 2);
+      w.messages[GENERAL] = [
+        { ts: early, user: BOB, text: "monday" },
+        { ts: parent, user: BOB, text: "thread start", reply_count: 1, latest_reply: slackTs("2026-11-14T09:05:00Z", 3) },
+      ];
+      w.replies = { [`${GENERAL}:${parent}`]: [{ ts: slackTs("2026-11-14T09:05:00Z", 3), user: BOB, text: "reply", thread_ts: parent }] };
+      const alice = await memberConnect(e, w, "alice", ALICE);
+      expect((await sync(db.storage, w, alice.id)).status).toBe("success");
+      const through = async () => (JSON.parse((await e.query<{ cursor: string }>(`SELECT cursor FROM connector_cursors WHERE account_id = $1`, [alice.id])).rows[0]!.cursor) as { through: string }).through;
+      expect(await through()).toBe("2026-11-16");
+
+      // A new reply rebuilds the 14th; the allowance (the list, one history window) is spent before its thread is read.
+      w.messages[GENERAL]![1] = { ...w.messages[GENERAL]![1]!, reply_count: 2, latest_reply: slackTs("2026-11-14T09:06:00Z", 4) };
+      await sync(db.storage, w, alice.id, { ...ENV, MEMRAIN_SLACK_REQUESTS_PER_RUN: "2" }, T0 + 3_600_000);
+      expect(await through()).toBe("2026-11-16");
+
+      await e.query(
+        `INSERT INTO connector_items (account_id, external_id, external_version, fail_count, held_reason, held_until, last_error)
+         VALUES ($1, $2, 'not_in_channel', 1, 'slack_not_in_channel', $3, 'slack_not_in_channel: x')`,
+        [alice.id, `${GENERAL}:access`, new Date(T0 + 30 * 86_400_000).toISOString()]);
+      expect((await sync(db.storage, w, alice.id, ENV, T0 + 7_200_000)).status).toBe("success");
+      expect((await e.query(`SELECT 1 FROM connector_items WHERE account_id = $1 AND external_id = $2`, [alice.id, `${GENERAL}:access`])).rows).toEqual([]);
+      expect((await pages(e, "m-alice-chat")).map((p) => p.title)).toEqual(["#general · 2026-11-13", "#general · 2026-11-14"]);
     } finally { await db.close(); }
   });
 

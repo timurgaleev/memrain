@@ -1,17 +1,22 @@
 import React, { useEffect, useId, useRef } from "react";
 
+const FOCUSABLE = "a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), summary";
+
 // A modal dialog: labelled by its title, closed by Escape or the backdrop,
-// focus moved inside on open and handed back to the opener on close.
-export function Dialog({ title, onClose, children, wide = false }: {
+// focus moved inside on open, kept inside while open and handed back to the
+// opener on close. `keepOpen` is for a dialog that shows a secret once: only
+// its own button closes it, so a stray tap or key loses nothing.
+export function Dialog({ title, onClose, children, wide = false, keepOpen = false }: {
   title: string;
   onClose: () => void;
   children: React.ReactNode;
   wide?: boolean;
+  keepOpen?: boolean;
 }) {
   const titleId = useId();
   const box = useRef<HTMLDivElement>(null);
-  const close = useRef(onClose);
-  close.current = onClose;
+  const close = useRef<(() => void) | null>(onClose);
+  close.current = keepOpen ? null : onClose;
 
   useEffect(() => {
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -19,9 +24,19 @@ export function Dialog({ title, onClose, children, wide = false }: {
     const first = box.current?.querySelector<HTMLElement>("input, select, textarea, button:not([disabled]):not(.info-tip)");
     (first ?? box.current)?.focus();
     const onKey = (e: KeyboardEvent) => {
+      // A question asked from this dialog opens above it: only the top one answers the keyboard.
+      if ([...document.querySelectorAll(".modal")].at(-1) !== box.current) return;
       if (e.key === "Escape") {
         e.stopPropagation();
-        close.current();
+        close.current?.();
+      } else if (e.key === "Tab") {
+        const all = [...box.current!.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((el) => el.offsetParent !== null);
+        const edge = e.shiftKey ? all[0] : all.at(-1);
+        const inside = box.current!.contains(document.activeElement);
+        if (all.length > 0 && (!inside || document.activeElement === edge || document.activeElement === box.current && e.shiftKey)) {
+          e.preventDefault();
+          (e.shiftKey ? all.at(-1) : all[0])!.focus();
+        }
       }
     };
     document.addEventListener("keydown", onKey);
@@ -32,7 +47,7 @@ export function Dialog({ title, onClose, children, wide = false }: {
   }, []);
 
   return (
-    <div className="modal-overlay" onClick={onClose}>
+    <div className="modal-overlay" onClick={(e) => { if (e.target === e.currentTarget) close.current?.(); }}>
       <div
         ref={box}
         className={`modal${wide ? " modal-wide" : ""}`}

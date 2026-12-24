@@ -71,8 +71,8 @@ export async function cardsRoute(request: Request): Promise<Response | null> {
       database: "ok", requested: false, role: "unset", bucket: "unset", model: "sonnet", rate: 0.5, min_records: 100,
       min_batch_usd: 4.8, open_jobs: 0,
       blockers: [
-        { code: "no_role_bucket", text: "The batch role and storage bucket are not set. Create them with the hosting stack (bedrock_batch_enabled = true), then enter both below." },
-        { code: "cap_too_small", text: "One fact-extraction run may spend $1.00, but the smallest batch (100 pages) is held at up to $4.80 at once. Raise MEMRAIN_FACTS_BACKFILL_BUDGET_USD to at least $4.80, or the pages go the normal way at the full price." },
+        { code: "no_role_bucket", text: "The batch role and storage bucket are not set. Whoever runs the server creates them first; then enter both below." },
+        { code: "cap_too_small", text: "One fact-extraction run may spend $1.00, but the smallest batch (100 pages) is held at up to $4.80 at once. Raise that limit to at least $4.80, or the pages go the normal way at the full price." },
       ],
     });
   }

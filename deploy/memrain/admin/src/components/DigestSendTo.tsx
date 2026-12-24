@@ -1,17 +1,18 @@
 import { useEffect, useId, useState } from "react";
 import { api } from "../api.ts";
 import type { DigestDestinations, DigestDestinationState } from "../admin-types.ts";
+import { sendError } from "../lib/error-text.ts";
 import { InfoTip } from "./InfoTip.tsx";
 
 // Features → Morning digest → Send to: where the owner's own digest goes.
-// Telegram chats, the Slack, Teams and Google Chat channels set up under
-// Sources → Channels, and email to an address of the owner's choosing.
+// Telegram chats, the Slack, Teams and Google Chat channels set up on
+// Notifications, and email to an address of the owner's choosing.
 
 const TYPE: Record<string, string> = { telegram: "Telegram", slack: "Slack", teams: "Teams", google_chat: "Google Chat", email: "Email" };
 
 function stateNote(state: DigestDestinationState, error: string | null): string | null {
-  if (state === "failing") return `stopped after repeated errors${error ? ` (${error})` : ""}; tick it again to retry`;
-  if (state === "paused" && error) return `paused (${error})`;
+  if (state === "failing") return `stopped after repeated errors${error ? ` (${sendError(error)})` : ""}; tick it again to retry`;
+  if (state === "paused" && error) return `paused (${sendError(error)})`;
   return null;
 }
 
@@ -50,10 +51,10 @@ export function DigestSendTo() {
         <InfoTip label="Send to">
           Where your own digest goes. Telegram gets Done and Not needed buttons. Slack, Teams, Google Chat and email get a link per item
           that opens it here, after you sign in, with the same buttons. A Slack, Teams or Google Chat channel shows your whole digest to
-          everyone in it. Add channels under Sources → Channels.
+          everyone in it. Add a Slack, Teams or Google Chat channel on Notifications.
         </InfoTip>
       </legend>
-      {none && <p className="muted small">No chat or channel yet: link Telegram or add a channel under <a href="#connections/hooks">Sources → Channels</a>.</p>}
+      {none && <p className="muted small">No chat or channel yet: link Telegram under <a href="#connections/hooks">Sources → Channels</a>, or add a channel on <a href="#notifications">Notifications</a>.</p>}
       {data.destinations.map((d) => (
         <label key={`t${d.id}`} className="checkbox-label">
           <input type="checkbox" checked={d.state === "active"} disabled={busy} onChange={(e) => void run(() => api.setDigestDestination(d.id, e.target.checked))} />

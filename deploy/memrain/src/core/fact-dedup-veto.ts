@@ -3,7 +3,7 @@
  * a technical identifier (path, version, dotted key, camelCase, acronym), an
  * operator triple (`x > 5` vs `x < 5`), a negative number, a paired label
  * ("phase A" vs "phase B") or a mid-sentence proper noun stay two facts, even
- * when their vectors sit close. Used by claimsDiverge when typed facts are on.
+ * when their vectors sit close. Used by claimsDiverge.
  */
 /* eslint-disable regexp/no-super-linear-move, regexp/prefer-d, regexp/use-ignore-case, regexp/no-useless-assertions, regexp/prefer-character-class, no-cond-assign -- the quadratic patterns read one whitespace-split token or a claim capped at VETO_TEXT_CHARS */
 

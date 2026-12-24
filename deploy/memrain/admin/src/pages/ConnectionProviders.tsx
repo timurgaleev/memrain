@@ -3,6 +3,8 @@ import { automationApi } from "../api-automation.ts";
 import { CopyField } from "../components/CopyField.tsx";
 import { Dialog } from "../components/Dialog.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
+import { PublicAddressTip } from "../components/PublicAddressTip.tsx";
+import { SecretEnds, SecretEndsField, secretEndsSoon } from "../components/SecretEnds.tsx";
 import {
   adminConsentErrorCopy,
   adminConsentLine,
@@ -39,6 +41,8 @@ import { passkeyErrorCopy } from "../lib/passkey.ts";
 import { describeError } from "../hooks.ts";
 import { goToConsent } from "./connection-actions.ts";
 import { PlacementField } from "./ConnectionPlacement.tsx";
+import { NewSource } from "./ConnectionNewSource.tsx";
+import { fmtDate } from "../lib/format.ts";
 
 interface Props {
   provider: ConnectorProviderView;
@@ -49,6 +53,8 @@ interface Props {
   /** The organization approval: undefined when the provider has none, null until it is given. */
   adminConsent?: AdminConsentView | null;
   connectorsOn: boolean;
+  /** The list the sources came from: its last failure and how to read it again. */
+  refresh: { error: unknown; reload: () => void };
   /** Collections mode only: where a source in no collection may go. Undefined before the switch: nothing is asked. */
   collections?: CollectionChoiceView[];
   onDone: (message: string) => void;
@@ -61,12 +67,17 @@ export function providerKeyFieldId(provider: string): string {
 }
 
 /** One provider: what to read and where to put it, then connect; plus its own-app settings. */
-export function ProviderPanel({ provider: p, sources, accounts, client, adminConsent, connectorsOn, collections, onDone, onError }: Props) {
+export function ProviderPanel({ provider: p, sources, accounts, client, adminConsent, connectorsOn, refresh, collections, onDone, onError }: Props) {
   const name = providerLabel(p.id);
   const [services, setServices] = useState<string[]>(() => initialServices(p));
-  const fitting = sourcesFor(p.service_kinds, services, sources);
+  const fitting = sourcesFor(p.service_kinds, services, sources, soloChosen(p, services));
   const [sourceId, setSourceId] = useState("");
-  const chosen = fitting.some((s) => s.id === sourceId) ? sourceId : fitting[0]?.id ?? "";
+  const [adding, setAdding] = useState(false);
+  // A source just added stays the choice until the refreshed list holds it, so no other one takes its place unseen.
+  const [added, setAdded] = useState<{ id: string; kind: string } | null>(null);
+  const awaited = added !== null && sourceId === added.id && services.some((s) => (p.service_kinds[s] ?? []).includes(added.kind))
+    && !sources.some((s) => s.id === added.id) ? added.id : null;
+  const chosen = awaited ?? (fitting.some((s) => s.id === sourceId) ? sourceId : fitting[0]?.id ?? "");
   const [busy, setBusy] = useState(false);
   const sourceFieldId = useId();
   const kinds = [...new Set(services.flatMap((s) => p.service_kinds[s] ?? []))];
@@ -88,7 +99,7 @@ export function ProviderPanel({ provider: p, sources, accounts, client, adminCon
   const keyView = keyPanelView(p);
   // An opt-in service (Slack's private channels) adds to another one and never connects alone.
   const optIn = p.opt_in_services ?? [];
-  const ready = connectorsOn && chosen !== "" && services.some((s) => !optIn.includes(s)) && (p.auth === "oauth" || key.trim() !== "")
+  const ready = connectorsOn && chosen !== "" && awaited === null && services.some((s) => !optIn.includes(s)) && (p.auth === "oauth" || key.trim() !== "")
     && (!unplaced || placement !== null);
   // A provider that also takes a pasted token connects with it when one is given, else through its consent page.
   // A person's own Slack always signs in: a pasted token is the workspace bot's.
@@ -142,16 +153,38 @@ export function ProviderPanel({ provider: p, sources, accounts, client, adminCon
           </fieldset>
         ))}
         {driveNote !== null && <p className="hint connect-drive-note">{driveNote}</p>}
+        {services.length > 0 && (fitting.length > 0 || awaited !== null) && (
         <div className="field connect-source">
-          <label htmlFor={sourceFieldId}>Save into</label>
-          <select id={sourceFieldId} value={chosen} disabled={fitting.length === 0} onChange={(e) => setSourceId(e.target.value)}>
-            {fitting.length === 0 && <option value="">No source fits</option>}
+          <span className="label-row">
+            <label htmlFor={sourceFieldId}>Save into</label>
+            {!adding && <button type="button" className="btn-link" onClick={() => setAdding(true)}>New source</button>}
+          </span>
+          <select id={sourceFieldId} value={chosen} onChange={(e) => setSourceId(e.target.value)}>
+            {awaited !== null && <option value={awaited}>{awaited}</option>}
             {fitting.map((s) => {
               const inColl = s.collection_id ? collections?.find((c) => c.id === s.collection_id)?.display_name ?? s.collection_id : null;
               return <option key={s.id} value={s.id}>{inColl ? `${s.id} (${inColl})` : s.id}</option>;
             })}
           </select>
         </div>
+        )}
+        {services.length > 0 && kinds[0] !== undefined && (adding || (fitting.length === 0 && awaited === null)) && (
+          <NewSource
+            key={`${kinds[0]}:${sources.length}`}
+            kind={kinds[0]}
+            ownerOnly={soloChosen(p, services)}
+            disabled={busy || !connectorsOn}
+            onAdded={(id) => { setAdded({ id, kind: kinds[0]! }); setSourceId(id); setAdding(false); onDone(`Source ${id} is added. Now connect the account.`); }}
+          />
+        )}
+        {awaited !== null && (refresh.error === null ? (
+          <p className="hint" role="status">Getting {awaited} ready…</p>
+        ) : (
+          <p className="error-text" role="alert">
+            {awaited} is added, but the list of sources could not be read again: {describeError(refresh.error)}{" "}
+            <button type="button" className="btn-link" onClick={refresh.reload}>Try again</button>
+          </p>
+        ))}
         {mergeNote !== null && <p className="hint connect-merge-note">{mergeNote}</p>}
         {placedIn !== null && (
           <p className="hint connect-collection-note">Goes into <strong>{placedIn}</strong>: every chat that reads {placedIn} reads what this account brings in.</p>
@@ -217,24 +250,12 @@ export function ProviderPanel({ provider: p, sources, accounts, client, adminCon
       </form>
       {soloChosen(p, services) && (
         <p className="hint">
-          It reads every channel, group message and direct message you are in, private ones included. Save it into an owner-only chat
-          source (<code>memrain sources owner-only &lt;source&gt; on</code>), so nobody else reads your messages.{" "}
+          It reads every channel, group message and direct message you are in, private ones included, so it is saved only into a source
+          nobody but you can read. <a href="#access">See or change which sources are only for you</a>.{" "}
           <InfoTip label={`your own ${name}`}>
             Signs you in to {name} as yourself and reads into the chat source you pick. Each person connects their own from their own page.
           </InfoTip>
         </p>
-      )}
-      {services.length > 0 && fitting.length === 0 && (
-        <p className="hint">
-          No source can hold {kinds.join(" or ")} data yet. Whoever runs the server adds one; then reload this page.
-        </p>
-      )}
-      {services.length > 0 && fitting.length === 0 && (
-        <details className="hint">
-          <summary>How to add one</summary>
-          <code>memrain sources register &lt;id&gt; --kind {kinds[0] ?? "calendar"} --path-prefix &lt;prefix&gt;/</code>, then add it to the read
-          sources of the agents that should see it.
-        </details>
       )}
 
       {adminConsent !== undefined && <OrganizationApproval provider={p.id} consent={adminConsent} connectorsOn={connectorsOn} />}
@@ -377,6 +398,9 @@ function OwnAppSettings({ provider: p, client, onDone, onError }: {
   const [clientId, setClientId] = useState("");
   const [secret, setSecret] = useState("");
   const [busy, setBusy] = useState(false);
+  const [endsOn, setEndsOn] = useState("");
+  // A reminder links here: the saved app and its form are open when the secret is about to end.
+  const [startOpen] = useState(() => secretEndsSoon(client?.secret_ends_on));
   const [askRemove, setAskRemove] = useState(false);
   const [askReplace, setAskReplace] = useState<ReplaceAsk | null>(null);
   const idField = useId();
@@ -391,9 +415,10 @@ function OwnAppSettings({ provider: p, client, onDone, onError }: {
     setAskReplace(null);
     setBusy(true);
     try {
-      await automationApi.saveClient(p.id, clientId.trim(), secret, tenants ? tenant ?? undefined : undefined, confirmReplace);
+      await automationApi.saveClient(p.id, clientId.trim(), secret, tenants ? tenant ?? undefined : undefined, endsOn, confirmReplace);
       setClientId("");
       setSecret("");
+      setEndsOn("");
       onDone(confirmReplace
         ? `Saved your ${name} app. Reconnect every ${name} account so it keeps syncing.`
         : `Saved your ${name} app. New connections and renewals use it.`);
@@ -404,6 +429,20 @@ function OwnAppSettings({ provider: p, client, onDone, onError }: {
       } else {
         onError(e);
       }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const saveEnds = async (day: string | null) => {
+    setBusy(true);
+    try {
+      await automationApi.setSecretEnds(p.id, day);
+      onDone(day === null ? "End date removed." : "End date saved.");
+      return true;
+    } catch (e) {
+      onError(e);
+      return false;
     } finally {
       setBusy(false);
     }
@@ -424,16 +463,17 @@ function OwnAppSettings({ provider: p, client, onDone, onError }: {
   };
 
   return (
-    <details className="own-app">
+    <details className="own-app" open={startOpen}>
       <summary>Use your own OAuth app</summary>
       <div className="own-app-body">
         {client && (
-          <p className="dialog-text">
+          <p className="dialog-text m-0">
             Using <span className="mono">{client.client_id}</span>
-            {tenants && <>, {tenantSummary(client.tenant, p.tenant_default ?? "common")}</>}, saved {new Date(client.updated_at).toLocaleDateString()}.{" "}
+            {tenants && <>, {tenantSummary(client.tenant, p.tenant_default ?? "common")}</>}, saved {fmtDate(client.updated_at)}.{" "}
             <button className="btn-link" disabled={busy} onClick={() => setAskRemove(true)}>Remove</button>
           </p>
         )}
+        {client && p.client_secret_ends && <SecretEnds day={client.secret_ends_on ?? null} disabled={busy} onSave={saveEnds} />}
         {p.callback_uri ? (
           <div className="own-app-callback">
             <span className="field-label">
@@ -442,7 +482,7 @@ function OwnAppSettings({ provider: p, client, onDone, onError }: {
             <CopyField value={p.callback_uri} label={`Callback URL for ${name}`} />
           </div>
         ) : (
-          <p className="hint">Set <code>MEMRAIN_PUBLIC_URL</code> to the brain's https address first; the redirect URL is built from it.</p>
+          <p className="hint">This brain has no web address set yet, and the app needs one to send people back here. <PublicAddressTip /></p>
         )}
         <form className="own-app-form" onSubmit={(e) => { e.preventDefault(); void save(); }}>
           <div className="field">
@@ -461,6 +501,13 @@ function OwnAppSettings({ provider: p, client, onDone, onError }: {
             <label htmlFor={secretField}>Client secret</label>
             <input id={secretField} type="password" value={secret} autoComplete="new-password" onChange={(e) => setSecret(e.target.value)} />
           </div>
+          {p.client_secret_ends && (
+            <SecretEndsField
+              value={endsOn}
+              help={<>The Expires column beside the secret, under Certificates &amp; secrets. Every {name} account stops syncing on that day.</>}
+              onChange={setEndsOn}
+            />
+          )}
           {tenants && (
             <TenantFields
               choice={choice}

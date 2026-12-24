@@ -52,6 +52,11 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     expect(r.isError).toBe(true);
     expect(r.body.error).toBe("permission_denied");
   };
+  /** The answer on the member's page is the one a page that was never written gives. */
+  const asMissing = async (name: string, args: (slug: string) => Record<string, unknown>, opts: Opts) => {
+    const answer = async (slug: string) => JSON.stringify(await call(name, args(slug), opts)).replaceAll(slug, "<page>");
+    expect(await answer(SLUG)).toBe(await answer("notes/never-written"));
+  };
 
   beforeEach(async () => {
     db = await engine.open();
@@ -71,38 +76,46 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
 
   it("refuses an unbound key's put, append, edit, delete, rename on a member's page", async () => {
     refused(await call("page_put", { slug: SLUG, markdown_body: "OVERWRITTEN" }, { authInfo: unbound }));
-    refused(await call("page_append", { slug: SLUG, content: "APPENDED" }, { authInfo: unbound }));
-    refused(await call("page_edit", { slug: SLUG, expected_version: 1, edits: [{ old_text: "ORIGINAL", new_text: "EDITED" }] }, { authInfo: unbound }));
-    refused(await call("page_delete", { slug: SLUG }, { authInfo: unbound }));
-    refused(await call("page_rename", { from: SLUG, to: "notes/stolen", expected_version: 1 }, { authInfo: unbound }));
+    await asMissing("page_append", (slug) => ({ slug, content: "APPENDED" }), { authInfo: unbound });
+    await asMissing("page_edit", (slug) => ({ slug, expected_version: 1, edits: [{ old_text: "ORIGINAL", new_text: "EDITED" }] }), { authInfo: unbound });
+    await asMissing("page_delete", (slug) => ({ slug }), { authInfo: unbound });
+    await asMissing("page_rename", (from) => ({ from, to: "notes/stolen", expected_version: 1 }), { authInfo: unbound });
     expect(await row()).toEqual({ source_id: "person-zoe", markdown_body: "ORIGINAL", deleted: false });
     expect(await row("notes/stolen")).toBeUndefined();
   });
 
   it("refuses an unbound key's restore and revert of a member's page", async () => {
     await putPage(db.storage, { slug: SLUG, markdown_body: "SECOND", source_id: "person-zoe" });
-    refused(await call("page_revert", { slug: SLUG, version: 1 }, { authInfo: unbound }));
+    await asMissing("page_revert", (slug) => ({ slug, version: 1 }), { authInfo: unbound });
     expect((await row())?.markdown_body).toBe("SECOND");
     await deletePage(db.storage, SLUG, "ops", "person-zoe");
-    refused(await call("page_restore", { slug: SLUG }, { authInfo: unbound }));
+    await asMissing("page_restore", (slug) => ({ slug }), { authInfo: unbound });
     expect((await row())?.deleted).toBe(true);
   });
 
   it("refuses a connector source page too, and the tags, links, timeline and raw data on it", async () => {
     refused(await call("page_put", { slug: CONNECTOR_SLUG, markdown_body: "OVERWRITTEN" }, { authInfo: unbound }));
-    refused(await call("add_tag", { slug: SLUG, tag: "pwned" }, { authInfo: unbound }));
-    refused(await call("add_timeline_event", { slug: SLUG, occurred_at: "2026-12-01", event: "pwned" }, { authInfo: unbound }));
-    refused(await call("put_raw_data", { slug: SLUG, source: "x", data: { a: 1 } }, { authInfo: unbound }));
-    refused(await call("link", { source_slug: SLUG, target_slug: CONNECTOR_SLUG, type: "mentions" }, { authInfo: unbound }));
+    await asMissing("add_tag", (slug) => ({ slug, tag: "pwned" }), { authInfo: unbound });
+    await asMissing("add_timeline_event", (slug) => ({ slug, occurred_at: "2026-12-01", event: "pwned" }), { authInfo: unbound });
+    await asMissing("put_raw_data", (slug) => ({ slug, source: "x", data: { a: 1 } }), { authInfo: unbound });
+    await asMissing("link", (source_slug) => ({ source_slug, target_slug: CONNECTOR_SLUG, type: "mentions" }), { authInfo: unbound });
     expect((await row(CONNECTOR_SLUG))?.markdown_body).toBe("INBOX");
+    const hung = await db.storage.engine().query(
+      `SELECT slug FROM tags WHERE slug = $1 UNION ALL SELECT slug FROM timeline_events WHERE slug = $1
+       UNION ALL SELECT slug FROM raw_data WHERE slug = $1 UNION ALL SELECT source_slug FROM links WHERE source_slug = $1`, [SLUG]);
+    expect(hung.rows).toHaveLength(0);
   });
 
   it("refuses a link whose target slugifies into a member's page", async () => {
     await putPage(db.storage, { slug: "notes/shared", markdown_body: "SHARED" });
     refused(await call("link", { source_slug: "notes/shared", target_slug: "Notes/Zoe Secret", type: "mentions" }, { authInfo: unbound }));
-    refused(await call("unlink", { source_slug: "notes/shared", target_slug: "Notes/Zoe Secret", type: "mentions" }, { authInfo: unbound }));
-    const links = await db.storage.engine().query(`SELECT 1 FROM links WHERE target_slug = $1`, [SLUG]);
-    expect(links.rows).toHaveLength(0);
+    const links = async () => (await db.storage.engine().query(`SELECT 1 FROM links WHERE target_slug = $1`, [SLUG])).rows;
+    expect(await links()).toHaveLength(0);
+    // One the operator made stays, and unlink says no more than that it removed nothing.
+    await addLink(db.storage, { source_slug: "notes/shared", target_slug: SLUG, type: "mentions" });
+    const un = await call("unlink", { source_slug: "notes/shared", target_slug: "Notes/Zoe Secret", type: "mentions" }, { authInfo: unbound });
+    expect(un).toMatchObject({ isError: false, body: { removed: 0 } });
+    expect(await links()).toHaveLength(1);
   });
 
   it("refuses page-row writes in the write path itself, not only at dispatch", async () => {
@@ -112,16 +125,20 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
       setWriteFence({ member: null, holders });
       return fn();
     });
-    const denied = async (p: Promise<unknown>) => {
+    const denied = async (p: Promise<unknown>, code = "not_found") => {
       const e = await p.then(() => null, (err: unknown) => err as { code?: string });
-      expect(e?.code).toBe("permission_denied");
+      expect(e?.code).toBe(code);
     };
     await denied(fenced(() => addTag(db.storage, SLUG, "pwned")));
-    await denied(fenced(() => removeTag(db.storage, SLUG, "pwned")));
+    // Removing a tag from a missing page is a quiet no-op, so here too; the tag stays.
+    await addTag(db.storage, SLUG, "kept");
+    await fenced(() => removeTag(db.storage, SLUG, "kept"));
+    expect((await db.storage.engine().query(`SELECT 1 FROM tags WHERE slug = $1 AND tag = 'kept'`, [SLUG])).rows).toHaveLength(1);
     await denied(fenced(() => addTimelineEvent(db.storage, { slug: SLUG, occurred_at: "2026-12-01", event: "pwned" })));
     await denied(fenced(() => putRawData(db.storage, SLUG, "x", { a: 1 })));
-    await denied(fenced(() => addLink(db.storage, { source_slug: "notes/shared", target_slug: "Notes/Zoe Secret", type: "mentions" })));
-    await denied(fenced(() => removeLink(db.storage, { source_slug: SLUG, target_slug: "notes/shared", type: "mentions" })));
+    await denied(fenced(() => addLink(db.storage, { source_slug: "notes/shared", target_slug: "Notes/Zoe Secret", type: "mentions" })), "permission_denied");
+    await addLink(db.storage, { source_slug: SLUG, target_slug: "notes/shared", type: "mentions" });
+    expect(await fenced(() => removeLink(db.storage, { source_slug: SLUG, target_slug: "notes/shared", type: "mentions" }))).toMatchObject({ removed: 0 });
     // Bound to the holder, the same writes go through.
     const own = <T>(fn: () => Promise<T>) => withIsolationScope(() => {
       setWriteFence({ member: "zoe", holders });
@@ -136,7 +153,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
 
   it("refuses the owner's unscoped and default-scoped keys", async () => {
     refused(await call("page_put", { slug: SLUG, markdown_body: "BY-OWNER" }, { authInfo: ownerUnscoped }));
-    refused(await call("page_append", { slug: SLUG, content: "BY-OWNER" }, { authInfo: ownerUnscoped }));
+    await asMissing("page_append", (slug) => ({ slug, content: "BY-OWNER" }), { authInfo: ownerUnscoped });
     refused(await call("page_put", { slug: SLUG, markdown_body: "BY-OWNER" }, { authInfo: ownerDefault }));
     expect((await row())?.markdown_body).toBe("ORIGINAL");
   });

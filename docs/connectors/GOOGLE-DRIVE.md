@@ -30,13 +30,16 @@ shares or deletes a file. Every request it sends to Drive is a read.
   file (`extract_encrypted`, `extract_empty`; a scanned PDF has no text
   layer). Such a file cannot be read until it changes: it is not downloaded
   again while it stays the same, and is read again as soon as it changes.
+  A file whose text starts past an extraction cap (`extract_cut_short`) is
+  read again once the cap is raised and the listing names it, like an
+  `oversize` one.
   When an update teaches Memrain new file types, the drive is listed again
   on its next run, at the pace of a first sync (`MEMRAIN_CONNECTOR_BACKFILL_*`),
   and files skipped as `unsupported_type` or `extract_unsupported` are read
   then, unchanged.
   Each run counts them as `skipped`, and the reason stays on the account's
   item (`skipped: <code>: <reason>`).
-- **Held with a reason**, one held item each on the account (the Connections
+- **Held with a reason**, one held item each on the account (the Sources
   page counts them): a damaged file, an extraction that ran out of time, and
   a refusal by Google; these are tried again. A file that had a page and
   turns unreadable for one of the reasons above is held too, and keeps its
@@ -122,7 +125,7 @@ so Drive has nowhere to go without one. The `drive` kind needs migration 203.
 
 ### 4. Connect and turn sync on
 
-1. On the **Connections** page, pick the drive source under **Into source**,
+1. On the **Sources** page, pick the drive source under **Into source**,
    tick **drive** and choose **Connect Google**.
 2. Sign in with the test user and allow read access to Drive.
 3. Choose **Finish connecting**, then **Turn sync on**. Nothing is read
@@ -141,13 +144,16 @@ than 300 jobs are queued (`MEMRAIN_CONNECTOR_BACKPRESSURE_QUEUE`). A
 5,000-file drive takes about three days. After that, changes sync at the
 normal caps: `MEMRAIN_CONNECTOR_MAX_ITEMS_PER_RUN` files (500) per run and the
 account's daily item cap (5,000). Each run carries on from the page the last
-one stopped at.
+one stopped at. When Google no longer takes the listing's page token, the
+listing starts over; files stored before count toward no cap then. If it
+starts over three times in a row without getting further, the run ends with
+`listing_stalled` and the account shows it with the reason.
 
 ### Limit shared drives (optional)
 
 By default the account reads every shared drive it is a member of, including
 ones added later. To read only some, choose **Shared drives** on the Drive
-account on the **Connections** page. The list is what Google's `drives.list`
+account on the **Sources** page. The list is what Google's `drives.list`
 returns with the account's own access, up to 200 drives. Pick **Only the
 ticked shared drives**, tick the ones to read and choose **Save shared
 drives**:
@@ -174,7 +180,10 @@ at the next weekly relist, behind the mass-delete guard.
 Choose **Folders** on the Drive account to browse the folder tree from My
 Drive and tick **Don't index** on up to 200 folders (setting
 `drive_excluded_folders`). A file is left out when every folder it sits in lies
-under a ticked one; a file also placed in a folder that is read stays. Saving a
+under a ticked one; a file also placed in a folder that is read stays. While
+folders are ticked, a new or changed file whose folders Google does not let
+Memrain read is not fetched: it is held until they can be read, and the page it
+already had stays. Saving a
 changed set lists the drive again. The files that listing no longer shows are
 held, nothing is deleted, and the picker shows their count with a **Delete**
 button that confirms only that change. Held files stay in search until you

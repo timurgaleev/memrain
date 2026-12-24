@@ -1,5 +1,6 @@
 import { useEffect, useId, useState, type InputHTMLAttributes, type ReactNode } from "react";
 import { InfoTip } from "../components/InfoTip.tsx";
+import { PublicAddressTip } from "../components/PublicAddressTip.tsx";
 import { saveSettings } from "../components/TurnOnSetting.tsx";
 import { automationApi } from "../api-automation.ts";
 import { settingsApi } from "../api-settings.ts";
@@ -14,6 +15,9 @@ type Field = (typeof FIELDS)[number];
 type Values = Record<Field, string>;
 
 const empty: Values = { MEMRAIN_SMTP_HOST: "", MEMRAIN_SMTP_PORT: "", MEMRAIN_SMTP_SECURITY: "", MEMRAIN_SMTP_USER: "", MEMRAIN_SMTP_FROM: "" };
+
+/** What the server says is not filled in, as the form names it. */
+const EMPTY_FIELD: Record<string, string> = { "no SMTP server is set": "Mail server", "no From address is set": "From address" };
 
 /** The server's own sentence for a refused call, else a short fallback. */
 function errorText(e: unknown, fallback: string): string {
@@ -47,7 +51,15 @@ export function EmailCard({ onDone, onError }: { onDone: (message: string) => vo
   }, [settings.data]);
 
   if ((report.error && !report.data) || (settings.error && !settings.data)) {
-    return <section className="panel"><p className="error-text" role="alert">Email settings could not be loaded.</p></section>;
+    return (
+      <section className="panel" aria-label="Email">
+        <h3 className="panel-title">Email</h3>
+        <div className="tile-error" role="alert">
+          <span>The email settings did not load.</span>
+          <button type="button" className="btn-link" onClick={() => { report.reload(); settings.reload(); }}>Retry</button>
+        </div>
+      </section>
+    );
   }
   if (!report.data || !settings.data) return <section className="panel"><div className="empty-note">Loading…</div></section>;
   const r = report.data;
@@ -129,6 +141,11 @@ export function EmailCard({ onDone, onError }: { onDone: (message: string) => vo
     />
   );
   const pw = r.password;
+  const empties = r.problems.flatMap((p) => EMPTY_FIELD[p] ?? []);
+  const wrong = r.problems.filter((p) => EMPTY_FIELD[p] === undefined);
+  const testWaits = !r.ready
+    ? "You can send a test once the form above is filled in and saved."
+    : changed.length > 0 ? "Save your changes first, then send a test." : null;
 
   return (
     <section className="panel provider-panel" aria-labelledby={`${id}-title`}>
@@ -137,10 +154,9 @@ export function EmailCard({ onDone, onError }: { onDone: (message: string) => vo
         {r.ready ? <span className="badge badge-read">Ready</span> : <span className="badge">Not set up</span>}
       </div>
       <p className="hint">
-        Send the morning digest by email through your own mail server or relay. Each email has an unsubscribe link, and no
-        tracking.{" "}
+        Send the morning digest by email, through your own mail provider.{" "}
         <InfoTip label="Which mail server to use">
-          Use an address on your own domain as the From address, and set up SPF and DKIM for that domain at your mail
+          Every email has a link to stop them, and nothing tracks the reader. Use an address on your own domain as the From address, and set up SPF and DKIM for that domain at your mail
           provider, or digests land in spam. Microsoft 365 and Google Workspace restrict plain SMTP sign-in: create an app
           password for the account (Google: Security, App passwords; Microsoft: Security info, App password, where your
           admin allows it) and use it as the password here. A sending relay is more reliable for automated mail: Amazon SES
@@ -149,13 +165,14 @@ export function EmailCard({ onDone, onError }: { onDone: (message: string) => vo
           certificate is checked.
         </InfoTip>
       </p>
-      {!r.vault.ready && <p className="error-text" role="alert">The connector key is not set, so a password cannot be stored. {r.vault.reason}</p>}
-      {!r.unsubscribe_links && <p className="hint">The brain needs its https address set before digest emails can carry an unsubscribe link.</p>}
-      {r.problems.length > 0 && <p className="hint">Still missing: {r.problems.join("; ")}.</p>}
+      {!r.vault.ready && <p className="error-text" role="alert">A password cannot be saved here yet. {r.vault.reason}</p>}
+      {!r.unsubscribe_links && <p className="hint">Emails need this brain's web address for the link that stops them, and none is set yet. <PublicAddressTip /></p>}
+      {empties.length > 0 && <p className="hint">Still to fill in: {empties.join(", ")}.</p>}
+      {wrong.length > 0 && <p className="error-text" role="alert">Please check: {wrong.join("; ")}.</p>}
       {pw.stale && <p className="error-text" role="alert">The server or user name changed since the password was saved. Enter the password again.</p>}
 
-      <form className="connect-form" onSubmit={(e) => { e.preventDefault(); void save(); }}>
-        {field("MEMRAIN_SMTP_HOST", "SMTP server", text("MEMRAIN_SMTP_HOST", { placeholder: "smtp.example.com" }))}
+      <form className="connect-form email-form" onSubmit={(e) => { e.preventDefault(); void save(); }}>
+        {field("MEMRAIN_SMTP_HOST", "Mail server", text("MEMRAIN_SMTP_HOST", { placeholder: "smtp.example.com" }))}
         {field("MEMRAIN_SMTP_PORT", "Port", text("MEMRAIN_SMTP_PORT", { placeholder: "587", inputMode: "numeric" }))}
         {field("MEMRAIN_SMTP_SECURITY", "Connection security", (
           <select
@@ -164,9 +181,9 @@ export function EmailCard({ onDone, onError }: { onDone: (message: string) => vo
             disabled={busy || defs.get("MEMRAIN_SMTP_SECURITY")?.locked}
             onChange={(e) => setValues((v) => ({ ...v, MEMRAIN_SMTP_SECURITY: e.target.value }))}
           >
-            <option value="">Automatic (TLS on port 465, else STARTTLS)</option>
-            <option value="starttls">STARTTLS</option>
-            <option value="tls">TLS</option>
+            <option value="">Automatic (best for most)</option>
+            <option value="starttls">STARTTLS (port 587)</option>
+            <option value="tls">TLS (port 465)</option>
           </select>
         ))}
         {field("MEMRAIN_SMTP_USER", "User name", text("MEMRAIN_SMTP_USER", { placeholder: "digest@example.com" }))}
@@ -182,27 +199,30 @@ export function EmailCard({ onDone, onError }: { onDone: (message: string) => vo
             onChange={(e) => setPassword(e.target.value)}
           />
         </div>
-        {field("MEMRAIN_SMTP_FROM", "From", text("MEMRAIN_SMTP_FROM", { placeholder: "Memrain <digest@example.com>" }))}
+        {field("MEMRAIN_SMTP_FROM", "From address", text("MEMRAIN_SMTP_FROM", { placeholder: "Memrain <digest@example.com>" }))}
         <div className="attention-actions">
           <button className="btn btn-primary" type="submit" disabled={busy || (changed.length === 0 && password === "")}>{busy ? "Saving…" : "Save"}</button>
           {pw.set && <button className="btn btn-danger" type="button" disabled={busy} onClick={() => void removePassword()}>Delete password</button>}
         </div>
       </form>
 
-      <div className="attention-actions">
+      <form className="connect-form" onSubmit={(e) => { e.preventDefault(); void test(); }}>
         {r.owner_email === null && (
-          <input aria-label="Send the test to" type="email" placeholder="you@example.com" value={testTo} disabled={busy} onChange={(e) => setTestTo(e.target.value)} />
+          <div className="field">
+            <label htmlFor={`${id}-to`}>Send a test to</label>
+            <input id={`${id}-to`} type="email" placeholder="you@example.com" value={testTo} disabled={busy} onChange={(e) => setTestTo(e.target.value)} />
+          </div>
         )}
         <button
-          className="btn"
-          type="button"
-          disabled={busy || !r.ready || changed.length > 0 || (r.owner_email === null && testTo.trim() === "")}
-          onClick={() => void test()}
+          className="btn btn-secondary"
+          type="submit"
+          disabled={busy || testWaits !== null || (r.owner_email === null && testTo.trim() === "")}
         >
           Send test email
         </button>
         {r.owner_email !== null && <span className="muted small">to {r.owner_email}</span>}
-      </div>
+      </form>
+      {testWaits && <p className="hint">{testWaits}</p>}
       {status && <p className={status.ok ? "hint" : "error-text"} role={status.ok ? "status" : "alert"}>{status.text}</p>}
     </section>
   );

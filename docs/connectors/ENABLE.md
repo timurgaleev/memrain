@@ -73,7 +73,7 @@ every bootstrap run does, and it is read at start-up, hence the restart.
 `deploy.sh` is not enough here: it leaves an unchanged container running, so the
 process would never read the new setting. It
 is deliberately not in the compose `environment:` allowlist: an entry there,
-even an empty one, would hide the stored setting. With it on, the Connections
+even an empty one, would hide the stored setting. With it on, the Sources
 page in the admin console opens and you can store OAuth clients and connect
 accounts. Nothing syncs yet.
 

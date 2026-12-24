@@ -1,8 +1,9 @@
 /**
  * "What Memrain set aside": the loops closed without the owner's answer (the
  * reply judge's `not_reply_needed`; for a promise or decision read out of a
- * page, `staleness` when it was no longer current and `transactional` when it
- * came from automated mail) or by a tap or reply in Telegram
+ * page, `staleness` when it was no longer current, `transactional` when it
+ * came from automated mail and `llm_resolved` when a later message settled
+ * it) or by a tap or reply in Telegram
  * (`owner_not_needed`, `owner_done`), listed for the owner and brought back.
  *
  * The owner sees and changes only loops in their write scope (telegram/actions.ts
@@ -22,9 +23,11 @@ import { closedLoops, loopsById, type ClosedLoopRow } from "./store.ts";
 export type SetAsideKind = "judge" | "not_needed" | "done";
 export const SET_ASIDE_KINDS: readonly SetAsideKind[] = ["judge", "not_needed", "done"];
 const CLOSED_BY: Record<SetAsideKind, readonly string[]> = {
-  judge: ["not_reply_needed", "staleness", "transactional"], not_needed: ["owner_not_needed"], done: ["owner_done"],
+  judge: ["not_reply_needed", "staleness", "transactional", "llm_resolved"], not_needed: ["owner_not_needed"], done: ["owner_done"],
 };
 export const SET_ASIDE_PAGE = 25;
+/** Such a loop may still carry the judge's reason for keeping it, so its own is given here. */
+const SETTLED_REASON = "looks settled by a later message";
 
 export interface SetAsideItem {
   id: number;
@@ -34,7 +37,7 @@ export interface SetAsideItem {
   /** The subject, or the loop's summary without addresses when it has no subject. */
   subject: string;
   closed_at: string;
-  /** The judge's reason without its evidence slug; null for a close from Telegram. */
+  /** The judge's reason without its evidence slug, for the owner only; null for a close from Telegram. */
   reason: string | null;
   /** Who closed it: Memrain's judge, or the person from Telegram. */
   closed_by: "memrain" | "you";
@@ -51,7 +54,7 @@ export function isSetAsideKind(v: unknown): v is SetAsideKind {
 
 const ADDRESS = /\s*<[^<>\s@]+@[^<>\s]+>|\b[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+/g;
 
-function toItem(l: ClosedLoopRow): SetAsideItem {
+function toItem(l: ClosedLoopRow, operator: boolean): SetAsideItem {
   const kind = (Object.keys(CLOSED_BY) as SetAsideKind[]).find((k) => CLOSED_BY[k].includes(l.closed_by ?? "")) ?? "judge";
   const parts = itemParts(l);
   return {
@@ -60,7 +63,7 @@ function toItem(l: ClosedLoopRow): SetAsideItem {
     name: parts?.name ?? null,
     subject: parts?.subject ?? l.summary.replace(ADDRESS, "").trim(),
     closed_at: l.closed_at!,
-    reason: kind === "judge" ? shownReason(l.reply_check_reason) : null,
+    reason: l.closed_by === "llm_resolved" ? SETTLED_REASON : kind === "judge" && (operator || l.closed_by !== "not_reply_needed") ? shownReason(l.reply_check_reason) : null,
     closed_by: kind === "judge" ? "memrain" : "you",
   };
 }
@@ -91,7 +94,7 @@ export async function listSetAside(
     });
     const page = rows.slice(0, limit);
     // The cursor follows the last row read, so a hidden row never stops the paging.
-    return { items: (await visible(engine, actor, page)).map(toItem), next_cursor: rows.length > limit ? page[page.length - 1]!.cursor : null };
+    return { items: (await visible(engine, actor, page)).map((l) => toItem(l, actor.recipient === "operator")), next_cursor: rows.length > limit ? page[page.length - 1]!.cursor : null };
   });
 }
 

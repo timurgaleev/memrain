@@ -1,16 +1,19 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useId, useState } from "react";
 import { ApiError, api, passkeyApi } from "../api";
 import type { AuthEvent, PasskeyList, PasskeyRow } from "../api";
 import { CopyField } from "../components/CopyField.tsx";
+import { useConfirm } from "../components/Confirm.tsx";
+import { Dialog } from "../components/Dialog.tsx";
+import { InfoTip } from "../components/InfoTip.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
 import { RecoveryCodes } from "../components/RecoveryCodes.tsx";
+import { fmtTime } from "../lib/format.ts";
 import { eventLabel, errorCodeOf, listOf, passkeyErrorCopy } from "../lib/passkey.ts";
 import { failureCode, register, withReauth } from "../lib/passkey-ceremony.ts";
 
 function fmtWhen(iso: string | null | undefined): string {
   if (!iso) return "never";
-  const t = Date.parse(iso);
-  return Number.isFinite(t) ? new Date(t).toLocaleString() : iso;
+  return fmtTime(iso);
 }
 
 // The cooldown refusal carries its end time; the copy names it.
@@ -26,8 +29,13 @@ function describeFailure(e: unknown): string {
 
 export function SecurityPage() {
   const [data, setData] = useState<PasskeyList | null>(null);
-  const [events, setEvents] = useState<AuthEvent[]>([]);
+  const [events, setEvents] = useState<AuthEvent[] | null>(null);
   const [error, setError] = useState("");
+  // What the page itself could not load, apart from an action that failed, so it can offer Retry.
+  const [loadError, setLoadError] = useState("");
+  const [confirmUi, confirm] = useConfirm();
+  const [naming, setNaming] = useState<string | null>(null);
+  const nameField = useId();
   const [busy, setBusy] = useState("");
   const [codes, setCodes] = useState<string[] | null>(null);
   const [link, setLink] = useState<{ url: string; expires_at: string } | null>(null);
@@ -38,8 +46,9 @@ export function SecurityPage() {
       const [list, ev] = await Promise.all([passkeyApi.passkeys(), passkeyApi.events(20)]);
       setData(list);
       setEvents(listOf<AuthEvent>(ev, "events"));
+      setLoadError("");
     } catch (e) {
-      if (!(e instanceof ApiError && e.code === "unauthorized")) setError(describeFailure(e));
+      if (!(e instanceof ApiError && e.code === "unauthorized")) setLoadError(describeFailure(e));
     }
   }, []);
 
@@ -59,12 +68,12 @@ export function SecurityPage() {
   };
 
   const revoke = (row: PasskeyRow) => run(`revoke:${row.id}`, async () => {
-    if (!confirm(`Remove the passkey "${row.label}"? Every session signed in with it ends now.`)) return;
+    if (!(await confirm({ title: `Remove the passkey “${row.label}”?`, body: "It can no longer sign in, and every session signed in with it ends now.", action: "Remove passkey", danger: true }))) return;
     try {
       await withReauth(() => passkeyApi.revoke(row.id));
     } catch (e) {
       if (!(e instanceof ApiError && e.code === "last_passkey")) throw e;
-      if (!confirm(`${passkeyErrorCopy("last_passkey")} Remove it anyway?`)) return;
+      if (!(await confirm({ title: `Remove your only passkey “${row.label}”?`, body: passkeyErrorCopy("last_passkey"), action: "Remove it anyway", danger: true }))) return;
       await withReauth(() => passkeyApi.revoke(row.id, true));
     }
   });
@@ -79,10 +88,7 @@ export function SecurityPage() {
     });
   };
 
-  const addPasskey = () => run("add", async () => {
-    const named = prompt("Name for the new passkey:", "Another device");
-    if (named === null) return;
-    const label = named.trim() || "Another device";
+  const addPasskey = (label: string) => run("add", async () => {
     const { optionsJSON } = await withReauth(() => passkeyApi.sessionRegisterOptions());
     const response = await register(optionsJSON);
     const r = await passkeyApi.registerVerify(response, label);
@@ -91,7 +97,7 @@ export function SecurityPage() {
   });
 
   const regenerate = () => run("codes", async () => {
-    if (!confirm("Replace your recovery codes? The old codes stop working immediately.")) return;
+    if (!(await confirm({ title: "Replace your recovery codes?", body: "You get 10 new codes, shown once. The old codes stop working at once.", action: "Replace codes", danger: true }))) return;
     const r = await withReauth(() => passkeyApi.regenerateCodes());
     setCodes(r.recovery_codes);
   });
@@ -101,7 +107,7 @@ export function SecurityPage() {
   });
 
   const signOutEverywhere = async () => {
-    if (!confirm("Sign out every admin session, including this one, and cancel unused setup links?")) return;
+    if (!(await confirm({ title: "Sign out everywhere?", body: "Every admin session ends, including this one, and unused setup links stop working. Passkeys keep working: you sign in again with yours.", action: "Sign out everywhere", danger: true }))) return;
     try {
       await api.signOutEverywhere();
     } catch (e) {
@@ -127,18 +133,45 @@ export function SecurityPage() {
 
   const passkeys = data?.passkeys ?? [];
   const inCooldown = data?.session_in_cooldown === true;
+  // The server refuses all of these to a new passkey, so none is offered.
+  const waits = inCooldown ? "Not available until this session's passkey is a day old" : undefined;
 
   return (
     <>
       <h1 className="page-title">Security</h1>
       <PageIntro>The passkeys that can sign in to this panel, your recovery codes, and recent sign-in activity.</PageIntro>
 
+      {confirmUi}
+      {naming !== null && (
+        <Dialog title="Add another passkey" onClose={() => setNaming(null)}>
+          <form onSubmit={(e) => { e.preventDefault(); const label = naming.trim() || "Another device"; setNaming(null); void addPasskey(label); }}>
+            <div className="field field-wide">
+              <label htmlFor={nameField}>Name it after the device</label>
+              <input id={nameField} maxLength={64} value={naming} placeholder="Work laptop" autoComplete="off" onChange={(e) => setNaming(e.target.value)} />
+            </div>
+            <div className="dialog-actions">
+              <button type="button" className="btn btn-secondary" onClick={() => setNaming(null)}>Cancel</button>
+              <button type="submit" className="btn btn-primary">Continue</button>
+            </div>
+          </form>
+        </Dialog>
+      )}
       {error && <div className="warning-bar" role="alert">{error}</div>}
+      {loadError && (
+        <div className="tile-error" role="alert">
+          <span>This page did not load fully. {loadError}</span>
+          <button type="button" className="btn-link" onClick={() => void load()}>Retry</button>
+        </div>
+      )}
       {data?.session_in_cooldown && (
         <div className="notice">
-          This session's passkey was added in the last 24 hours. Until {fmtWhen(data.cooldown_until)} it cannot add or
-          remove passkeys, replace recovery codes, create setup links, sign out everywhere, dismiss security notices,
-          approve app connections or change API keys, OAuth apps or enrollments. An older passkey or the operator can.
+          <span>
+            This session's passkey is new. Until {fmtWhen(data.cooldown_until)} it cannot change who gets in.{" "}
+            <InfoTip label="a new passkey">
+              For its first 24 hours a passkey cannot add or remove passkeys, replace recovery codes, create setup links, sign out
+              everywhere, dismiss security notices, or change keys and apps. Sign in with an older passkey to do it now.
+            </InfoTip>
+          </span>
         </div>
       )}
       {data?.single_device_only_warning && (
@@ -150,19 +183,19 @@ export function SecurityPage() {
 
       <div className="section-title">Passkeys</div>
       {data === null ? (
-        <div className="empty-note">Loading...</div>
+        loadError === "" ? <div className="skeleton" aria-busy="true" aria-label="Loading"><span /><span /></div> : <div className="empty-note">Not loaded.</div>
       ) : passkeys.length === 0 ? (
-        <div className="empty-note">No passkeys yet. You are signed in with operator access.</div>
+        <div className="empty-note">No passkeys yet. Add one so you can sign in without the server’s token.</div>
       ) : (
         <div className="table-wrap">
-          <table>
+          <table className="stack-table">
             <thead>
               <tr><th>Name</th><th>Kind</th><th>Added</th><th>Last used</th><th></th></tr>
             </thead>
             <tbody>
               {passkeys.map((p) => (
                 <tr key={p.id}>
-                  <td>
+                  <th scope="row">
                     {editing?.id === p.id ? (
                       <form className="security-rename" onSubmit={(e) => { e.preventDefault(); saveRename(); }}>
                         <input
@@ -176,17 +209,19 @@ export function SecurityPage() {
                         <button className="btn btn-secondary btn-sm" disabled={busy !== ""}>Save</button>
                       </form>
                     ) : (
-                      <button className="btn-link" title="Rename" onClick={() => setEditing({ id: p.id, label: p.label })}>
-                        {p.label}
-                      </button>
+                      p.label
                     )}
                     {p.in_cooldown && <span className="badge badge-write ml-2">new</span>}
-                  </td>
-                  <td>{p.device_type === "multiDevice" ? "synced" : "this device only"}</td>
-                  <td title={p.created_via}>{fmtWhen(p.created_at)}</td>
-                  <td>{fmtWhen(p.last_used_at)}</td>
-                  <td className="text-end">
-                    <button className="btn btn-danger btn-sm" onClick={() => revoke(p)} disabled={busy !== ""}>Remove</button>
+                  </th>
+                  <td data-label="Kind">{p.device_type === "multiDevice" ? "synced between your devices" : "only on this device"}</td>
+                  <td data-label="Added" title={p.created_via}>{fmtWhen(p.created_at)}</td>
+                  <td data-label="Last used">{fmtWhen(p.last_used_at)}</td>
+                  <td className="row-actions">
+                    {editing?.id !== p.id && (
+                      <button className="btn btn-secondary btn-sm" aria-label={`Rename ${p.label}`} disabled={busy !== ""}
+                        onClick={() => setEditing({ id: p.id, label: p.label })}>Rename</button>
+                    )}
+                    <button className="btn btn-danger btn-sm" aria-label={`Remove ${p.label}`} title={waits} onClick={() => void revoke(p)} disabled={busy !== "" || inCooldown}>Remove</button>
                   </td>
                 </tr>
               ))}
@@ -195,15 +230,15 @@ export function SecurityPage() {
         </div>
       )}
       <div className="filter-bar mt-3">
-        <button className="btn btn-primary" onClick={addPasskey} disabled={busy !== "" || inCooldown}>
-          {busy === "add" ? "Waiting for your device..." : "Add another passkey"}
+        <button className="btn btn-primary" title={waits} onClick={() => setNaming("")} disabled={busy !== "" || inCooldown}>
+          {busy === "add" ? "Waiting for your device…" : "Add another passkey"}
         </button>
       </div>
 
       <div className="section-title">Recovery codes</div>
       <div className="filter-bar">
         <span className="small">{data ? `${data.recovery_codes_left} of 10 left` : "—"}</span>
-        <button className="btn btn-secondary btn-sm" onClick={regenerate} disabled={busy !== ""}>Regenerate</button>
+        <button className="btn btn-secondary btn-sm" title={waits} onClick={() => void regenerate()} disabled={busy !== "" || inCooldown}>Replace codes</button>
       </div>
       <p className="hint">A code is used up once the new passkey it unlocks is created.</p>
 
@@ -218,36 +253,38 @@ export function SecurityPage() {
           <div className="hint">Expires {fmtWhen(link.expires_at)}. Send it over a private channel.</div>
         </div>
       ) : (
-        <button className="btn btn-secondary" onClick={mintLink} disabled={busy !== ""}>Create setup link</button>
+        <button className="btn btn-secondary" title={waits} onClick={() => void mintLink()} disabled={busy !== "" || inCooldown}>Create setup link</button>
       )}
 
       <div className="section-title">Sessions</div>
-      <button className="btn btn-secondary" onClick={signOutEverywhere} disabled={inCooldown}>Sign out everywhere</button>
+      <button className="btn btn-secondary" title={waits} onClick={() => void signOutEverywhere()} disabled={inCooldown}>Sign out everywhere</button>
       <p className="hint">Ends every admin session, including this one, and cancels unused setup links.</p>
 
       <div className="section-title">Recent sign-in activity</div>
-      {events.length === 0 ? (
+      {events === null ? (
+        loadError === "" ? <div className="skeleton" aria-busy="true" aria-label="Loading"><span /><span /></div> : <div className="empty-note">Not loaded.</div>
+      ) : events.length === 0 ? (
         <div className="empty-note">No activity recorded yet.</div>
       ) : (
         <div className="table-wrap">
-          <table>
+          <table className="stack-table">
             <thead>
               <tr><th>When</th><th>What</th><th>Result</th><th>From</th></tr>
             </thead>
             <tbody>
               {events.map((ev) => (
                 <tr key={String(ev.id)}>
-                  <td className="num">{fmtWhen(ev.at)}</td>
-                  <td>
+                  <th scope="row">{fmtWhen(ev.at)}</th>
+                  <td data-label="What">
                     {eventLabel(ev.event)}
-                    {ev.via ? <span className="muted"> · {ev.via.replace("_", " ")}</span> : null}
+                    {ev.via ? <span className="muted"> · {ev.via.replaceAll("_", " ")}</span> : null}
                   </td>
-                  <td>
+                  <td data-label="Result">
                     <span className={ev.outcome === "ok" ? "badge badge-success" : "badge badge-error"}>
-                      {ev.outcome === "ok" ? "ok" : (ev.reason ?? "failed")}
+                      {ev.outcome === "ok" ? "ok" : (ev.reason ?? "failed").replaceAll("_", " ")}
                     </span>
                   </td>
-                  <td className="ellipsis small" title={ev.user_agent ?? undefined}>{ev.client_key ?? "—"}</td>
+                  <td data-label="From" className="ellipsis small" title={ev.user_agent ?? undefined}>{ev.client_key?.replace(/^ip:/, "") ?? "—"}</td>
                 </tr>
               ))}
             </tbody>

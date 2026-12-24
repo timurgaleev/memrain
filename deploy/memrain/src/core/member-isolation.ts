@@ -19,6 +19,14 @@
  * longer exists is outside every read set, so its rows stay hidden (fail
  * closed); a transferred source still exists and is its recipient's.
  *
+ * A page or take written from something a caller bound to no member could not
+ * read (a private fact, a take of another holder than "world", a diary page)
+ * also carries a private origin (privateOrigin), stored with it and copied to
+ * whatever is derived from it. It names no source, so it closes the row to
+ * everybody but the owner, and for a private fact the member whose own source
+ * holds it, whatever later happens to the input. A row read out of a page (a
+ * fact, a timeline row, a take) is closed while that page is.
+ *
  * A remote member reads the `private` facts of its own personal source and of
  * its connector sources, and of no other. `access.owner_reads_members = 1`
  * (set only by the local CLI; the admin panel may only clear it) lets the
@@ -32,14 +40,14 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Engine } from "./engine/interface.ts";
 import type { DerivedRowKind } from "./owner-only.ts";
-import { andFolderLinkEnds, andFolderRow, folderClosedPageSlugs, type FolderAccess } from "./folder-access.ts";
+import { andFolderLinkEnds, andFolderRow, folderClosedPageSlugs, folderClosedPlaces, type FolderAccess } from "./folder-access.ts";
 import { assertSqlAlias } from "./quarantine.ts";
 import { OperationError } from "./operation-error.ts";
 
 export const OWNER_READS_MEMBERS_KEY = "access.owner_reads_members";
 
 /** The owner's own brain: never a member's private source (core/groups.ts OWNER_SOURCE_ID). */
-const OWNER_BRAIN_SOURCE = "default";
+export const OWNER_BRAIN_SOURCE = "default";
 
 export const OWNER_READS_MEMBERS_NOTE =
   "The brain owner's credentials and the admin panel read every member's personal source on this brain, this " +
@@ -79,6 +87,8 @@ export interface MemberIsolation {
   readSet: readonly string[];
   /** The caller reads as the owner (its credential or the admin panel). */
   owner?: boolean;
+  /** On a one-person brain: the caller is that person's own tool, so rows with a private origin stay open to it. */
+  onePerson?: boolean;
   /**
    * Older derived rows may have no recorded origin yet: a derived row with none
    * is hidden (fail closed) until `memrain sources provenance --apply` ran.
@@ -312,7 +322,47 @@ export function andMemberLineage(kind: DerivedRowKind, idExpr: string): string {
   const iso = currentIsolation();
   if (iso === null) return folder;
   for (const part of idExpr.split(".")) assertSqlAlias(part);
-  return ` AND NOT memrain_origin_unreadable('${kind}', (${idExpr})::text, ${sourceArrayLiteral(iso.readSet)})${unrecordedSql(iso, kind, `(${idExpr})::text`)}${folder}`;
+  return ` AND NOT memrain_origin_unreadable('${kind}', (${idExpr})::text, ${sourceArrayLiteral(originReadSet(iso))})${closedPageRowSql(iso, kind, idExpr)}${unrecordedSql(iso, kind, `(${idExpr})::text`)}${folder}`;
+}
+
+/** The start of every private origin; registerSource refuses a source id that has it. */
+const PRIVATE_ORIGIN = "private:";
+
+/** The origin of a row built from the private facts of `source`; of a restricted take or a diary page, with none. */
+export function privateOrigin(source = ""): string {
+  return `${PRIVATE_ORIGIN}${source}`;
+}
+
+/** Every origin the caller may read: its sources, and the private origins open to it. */
+function originReadSet(iso: MemberIsolation): string[] {
+  const own = iso.owner === true || iso.onePerson === true ? ["", ...iso.readSet] : iso.ownSources;
+  return [...iso.readSet, ...own.map((s) => privateOrigin(s))];
+}
+
+/** The slugs of the pages the rows of `kind` matching `where` (over the alias `drow`) were read out of; null for a kind that records none. */
+export function rowPagesSql(kind: DerivedRowKind, where: string): string | null {
+  // scope: upstream names the pages behind rows the caller's scoped read already selected
+  if (kind === "fact") return `SELECT x.slug FROM entity_facts drow CROSS JOIN LATERAL (SELECT memrain_ref_pages(drow.source_slug)
+      UNION ALL SELECT memrain_ref_pages(drow.source_markdown_slug) UNION ALL SELECT memrain_chunk_pages(drow.source_chunk_id)) AS x(slug) WHERE ${where}`;
+  // scope: upstream names the pages behind rows the caller's scoped read already selected
+  if (kind === "timeline") return `SELECT x.slug FROM timeline_events drow CROSS JOIN LATERAL (SELECT memrain_ref_pages(drow.event_slug)
+      UNION ALL SELECT memrain_chunk_pages(drow.source_chunk_id)) AS x(slug) WHERE ${where}`;
+  // scope: upstream names the pages behind rows the caller's scoped read already selected
+  if (kind === "take") return `SELECT x.slug FROM synth_takes drow CROSS JOIN LATERAL memrain_ref_pages(drow.source_ref) AS x(slug) WHERE ${where}`;
+  return null;
+}
+
+/**
+ * ` AND` no page the row was read out of is closed to the caller: the row
+ * holds that page's text. Whether any page is closed to it is asked once per
+ * statement, so a brain with none pays nothing per row.
+ */
+function closedPageRowSql(iso: MemberIsolation, kind: DerivedRowKind, idExpr: string): string {
+  const pages = rowPagesSql(kind, `drow.id = ${idExpr}`);
+  if (pages === null) return "";
+  const set = sourceArrayLiteral(originReadSet(iso));
+  return ` AND NOT ((SELECT EXISTS (SELECT 1 FROM derived_origins dany WHERE dany.row_kind = 'page' AND NOT (dany.origin_source_id = ANY(${set}))))
+      AND EXISTS (SELECT 1 FROM (${pages}) AS dpage(slug) WHERE memrain_origin_unreadable('page', dpage.slug, ${set})))`;
 }
 
 /**
@@ -338,7 +388,7 @@ export function andMemberLinkEnds(alias: string): string {
   const closed = iso.closed.length === 0 ? "" : `mp.source_id = ANY(${sourceArrayLiteral(iso.closed)}) OR `;
   // scope: upstream a fence over the ends of edges the caller's scoped read already selected
   return ` AND NOT EXISTS (SELECT 1 FROM pages mp WHERE mp.slug IN (${alias}.source_slug, ${alias}.target_slug)
-      AND (${closed}memrain_origin_unreadable('page', mp.slug, ${sourceArrayLiteral(iso.readSet)})))${folder}`;
+      AND (${closed}memrain_origin_unreadable('page', mp.slug, ${sourceArrayLiteral(originReadSet(iso))})))${folder}`;
 }
 
 /** The same test as a WHERE term, or null when no isolation applies. */
@@ -370,9 +420,36 @@ export async function lineageClosedPageSlugs(engine: Pick<Engine, "query">, slug
     // scope: operator-only lineage test over slugs the caller's read already returned
     `SELECT s.slug FROM unnest($1::text[]) AS s(slug)
       WHERE memrain_origin_unreadable('page', s.slug, $2::text[])${iso.unrecorded === true ? ` OR NOT (TRUE${unrecordedSql(iso, "page", "s.slug")})` : ""}`,
-    [unique, [...iso.readSet]],
+    [unique, originReadSet(iso)],
   );
   return new Set([...folder, ...r.rows.map((x) => x.slug)]);
+}
+
+/**
+ * Of these addresses, the ones the caller may not write to: closed by place
+ * (page or not), or holding a page the caller may not see or that sits in
+ * another member's source (MemberWriteFence). A closed page answers a write as
+ * a missing one does.
+ */
+export async function closedWriteSlugs(engine: Pick<Engine, "query">, slugs: readonly string[], sourceId?: string): Promise<Set<string>> {
+  return new Set([
+    ...await folderClosedPlaces(engine, slugs, sourceId), ...await lineageClosedPageSlugs(engine, slugs), ...await foreignMemberPages(engine, slugs),
+  ]);
+}
+
+/** Of these page slugs, the ones in a private source of a member the caller is not bound to. */
+async function foreignMemberPages(engine: Pick<Engine, "query">, slugs: readonly string[]): Promise<string[]> {
+  const fence = currentWriteFence();
+  if (fence === null || slugs.length === 0) return [];
+  const foreign = [...fence.holders].filter(([, holder]) => holder !== fence.member).map(([source]) => source);
+  // scope: upstream the member write fence reads only which of the named pages sit in a member source
+  const r = await engine.query<{ slug: string }>(`SELECT slug FROM pages WHERE slug = ANY($1::text[]) AND source_id = ANY($2::text[])`, [[...slugs], foreign]);
+  return r.rows.map((x) => x.slug);
+}
+
+/** Whether what this caller may see or write is narrowed; the operator's own runs are not. */
+export function writerRestricted(): boolean {
+  return currentFolderAccess() !== null || currentIsolation() !== null || currentWriteFence() !== null;
 }
 
 /** What whoami and /app add for a member while the owner opt-in is on. */

@@ -8,8 +8,8 @@
  *   POST /admin/api/team/owner                   {member}  name the owner, only while none is named
  *   GET  /admin/api/sharing                      every source with its flags and holders; every group
  *   GET  /admin/api/sources/:id/readers?flag=owner_only|federated&on=true|false   who would gain or lose the source
- *   POST /admin/api/sources/:id/owner-only/(on|off)
- *   POST /admin/api/sources/:id/federated/(on|off)
+ *   POST /admin/api/sources/:id/owner-only/(on|off)   {expected_preview}  the readers preview's fingerprint
+ *   POST /admin/api/sources/:id/federated/(on|off)    {expected_preview}
  *   GET  /admin/api/access                       rules, held changes, plan hash, switch, coverage gaps
  *   GET  /admin/api/access/who-can-read?slug=&source=
  *   switch-preview, switch, rollback             410 legacy_removed (migration 221)
@@ -128,16 +128,19 @@ async function teamView(engine: Engine): Promise<Record<string, unknown>> {
 }
 
 
-async function flagRoute(req: Request, m: RegExpExecArray, engine: Engine): Promise<Response | null> {
+async function flagRoute(req: Request, m: RegExpExecArray, engine: Engine, opts: { publicBearer?: boolean }): Promise<Response | null> {
   if (req.method !== "POST") return null;
   const id = decodeURIComponent(m[1]!);
   const flag: SourceFlag = m[2] === "owner-only" ? "owner_only" : "federated";
-  const set = await setSourceFlag(engine, id, flag, m[3] === "on", RULE_WHO);
+  const fingerprint = str((await body(req))?.expected_preview);
+  const set = await setSourceFlag(engine, id, flag, m[3] === "on", RULE_WHO, { fingerprint, publicBearer: opts.publicBearer });
   if (set.ok) {
     const { ok: _ok, ...view } = set;
     return json(view);
   }
   if (set.code === "owner_slack") return json({ error: "owner_slack", message: set.message }, 409);
+  // The code a stale collection preview answers with, so the panel handles both alike.
+  if (set.code === "preview_changed") return json({ error: "revision_conflict", message: set.message }, 409);
   return json({ error: "not_found", message: `unknown source "${id}"` }, 404);
 }
 
@@ -184,7 +187,7 @@ export async function handleAdminAccess(req: Request, url: URL, storage: Storage
       return json({ error: "legacy_removed", message: "Switching to and from the per-credential lists was removed in 0.55.0: every brain reads through collections." }, 410);
     }
     const flag = FLAG_RE.exec(p);
-    if (flag) return await flagRoute(req, flag, engine);
+    if (flag) return await flagRoute(req, flag, engine, opts);
     const readers = READERS_RE.exec(p);
     if (readers) return await readersRoute(req, url, readers, engine, opts);
     if (p === "/admin/api/access") return req.method === "GET" ? json(await accessView(engine)) : null;

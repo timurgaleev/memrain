@@ -1,40 +1,22 @@
 /**
- * Exact-match query cache (migration 026) with two-layer invalidation
- * (migration 031).
+ * Query cache (migration 026): an exact-match arm and an opt-in semantic arm
+ * (migration 065).
  *
- * A cache hit returns a previously-computed ranking for an identical query,
- * letting the caller skip embedding + intent classification + retrieval +
- * fusion entirely. Validity is gated by two layers:
+ * A cache hit returns a previously-computed ranking for the same query (or, on
+ * the semantic arm, a close paraphrase), letting the caller skip intent
+ * classification + retrieval + fusion.
  *
- *   Layer 1 (cheap bookmark): the live-model `document_generation_clock`.
- *     A row whose stored `clock_value` equals the current clock is fresh
- *     corpus-wide — nothing has written since it stored (migration 025). The
- *     clock is monotonic, so `clock_value = current` IS the bookmark.
+ * One freshness rule for both arms ({@link cacheFreshClause}): a row serves
+ * while nothing has been written since it was stored (its `clock_value` equals
+ * the live `document_generation_clock`, migration 025) and it is younger than
+ * the TTL. The clock is bumped by every writer that changes what a search can
+ * return, so a new page shows up in a repeated query at once. The TTL bounds
+ * what no write announces: recency boosts that age with the wall clock.
  *
- *   Layer 2 (per-document snapshot, migration 031): when the bookmark fails
- *     (some write happened), fall through to the `doc_generations` snapshot —
- *     `{document_id: generation}` for every document the cached result chunks
- *     belong to. The row still serves iff every recorded document still EXISTS
- *     and its `documents.generation` is unchanged. So a write to an UNRELATED
- *     document no longer evicts this query (the old global-clock gate did).
- *
- * Empty snapshot (`{}`) does NOT pass Layer 2: an empty map has no per-doc
- * signal to disprove staleness, so it relies on Layer 1 exclusively. This
- * covers empty-result queries and pre-migration-031 rows (which default to
- * `{}`) — they invalidate on the first post-write lookup, then refill.
- *
- * Accepted tradeoff: the snapshot records only the documents in the cached
- * RESULT set. Any document NOT in that set —
- * whether brand-new or an existing one edited into relevance for this query —
- * does NOT invalidate the row, so it can serve a result that omits a now-
- * relevant document until one of its referenced docs changes or it is pruned.
- * Higher hit rate, bounded staleness — acceptable for a low-write personal
- * brain. Writers that need a hard corpus-wide flush (e.g. embedding backfill,
- * which re-embeds many docs WITHOUT bumping their generation) call
- * `clearCache()` explicitly. Every writer that changes a ranking-relevant field
- * of a document (content, frontmatter/salience, source assignment) bumps that
- * document's `generation` AND the global clock, so a cached row that DID return
- * the changed document is correctly invalidated.
+ * `doc_generations` (migration 031) is no longer read or filled. It let a row
+ * outlive writes to documents outside its own result, which is exactly the
+ * case of a new, better page. Rows are stored with the empty default, which the
+ * release that did read it treats as "clock only".
  *
  * The cache stores ordered chunk ids, NOT content — on a hit the caller
  * re-hydrates from the live tables, so returned text is always current.
@@ -56,6 +38,8 @@ import { collapseEnabled } from "./collapse.ts";
 import { entityAnchorEnabled } from "./entity-anchor.ts";
 import { relationalChainEnabled } from "./relational-plan.ts";
 import { resolveSearchMode } from "./mode.ts";
+import { bedrockRerankModel, rerankProvider } from "./bedrock-rerank.ts";
+import { resolveModel } from "../llm/resolve-model.ts";
 
 export interface CachedQuery {
   intent: string | null;
@@ -70,13 +54,14 @@ export interface SemanticCachedQuery extends CachedQuery {
 
 /** Default cosine-similarity floor for a semantic cache hit. */
 export const DEFAULT_SEMANTIC_SIMILARITY = 0.92;
-/** Default TTL (seconds) bounding how old a semantic hit may be. */
-export const DEFAULT_SEMANTIC_TTL_SECONDS = 3600;
+/** Default age limit (seconds) of a cached row, on both arms. */
+export const DEFAULT_CACHE_TTL_SECONDS = 3600;
+/** Upper bound of the age limit (ten years), so the interval always fits. */
+const MAX_CACHE_TTL_SECONDS = 315_360_000;
 
 export interface SemanticCacheConfig {
   enabled: boolean;
   similarity: number;
-  ttlSeconds: number;
 }
 
 /**
@@ -84,9 +69,7 @@ export interface SemanticCacheConfig {
  * is a pure optimization):
  *   - `MEMRAIN_QUERY_CACHE_SEMANTIC=1` turns the arm ON (default OFF);
  *   - `MEMRAIN_QUERY_CACHE_SIM` sets the cosine floor (default 0.92), clamped to
- *     (0, 1] — a non-positive / >1 / garbage value falls back to the default;
- *   - `MEMRAIN_QUERY_CACHE_TTL` sets the TTL seconds (default 3600), floored to a
- *     positive integer (garbage → default).
+ *     (0, 1] — a non-positive / >1 / garbage value falls back to the default.
  */
 export function resolveSemanticCacheConfig(
   env: NodeJS.ProcessEnv = process.env,
@@ -97,12 +80,13 @@ export function resolveSemanticCacheConfig(
     Number.isFinite(simRaw) && simRaw > 0 && simRaw <= 1
       ? simRaw
       : DEFAULT_SEMANTIC_SIMILARITY;
-  const ttlRaw = Number(env["MEMRAIN_QUERY_CACHE_TTL"]);
-  const ttlSeconds =
-    Number.isFinite(ttlRaw) && ttlRaw > 0
-      ? Math.floor(ttlRaw)
-      : DEFAULT_SEMANTIC_TTL_SECONDS;
-  return { enabled, similarity, ttlSeconds };
+  return { enabled, similarity };
+}
+
+/** `MEMRAIN_QUERY_CACHE_TTL`: whole seconds, at least 1; anything else is the default. */
+export function cacheTtlSeconds(env: NodeJS.ProcessEnv = process.env): number {
+  const n = Math.floor(Number(env["MEMRAIN_QUERY_CACHE_TTL"]));
+  return n >= 1 ? Math.min(n, MAX_CACHE_TTL_SECONDS) : DEFAULT_CACHE_TTL_SECONDS;
 }
 
 /**
@@ -131,9 +115,11 @@ export function resolveSemanticCacheConfig(
  * (rolling windows, dates, months), redirect and twin folding, and chain hops
  * read by page type and weighted by hub degree; `12` = page-grain fusion, the
  * keyword-arm confidence downweight, exact lookup and the rank priors as the
- * default ranking.
+ * default ranking; `13` = source, rank-prior and feedback factors on the
+ * reranked window, and no row stored after a failed rerank (rows of `12` may
+ * hold one).
  */
-const RANKING_VERSION = "12";
+const RANKING_VERSION = "13";
 
 /**
  * Signature of the ranking inputs that are NOT function arguments, so a change
@@ -163,7 +149,8 @@ const RANKING_VERSION = "12";
  *     env-level signature;
  *   - the entity anchor (`:ea=1`, only when on) and multi-hop relational chains
  *     (`:rc=0`, only when turned off): either flip changes which pages fuse,
- *     and the default keys stay those of the rows already stored.
+ *     and the default keys stay those of the rows already stored;
+ *   - the rerank provider's model (`:rm=`), Bedrock or Haiku.
  * NOTE: time-based recency (a hit ages between writes) still drifts the true
  * order within a cache lifetime — that is inherent to caching a wall-clock
  * ranking and is accepted by design (the cache is gated on the document
@@ -177,6 +164,11 @@ function pinSig(): string {
 function fanoutMaxSig(): string {
   const n = aliasFanoutMax();
   return n === DEFAULT_ALIAS_FANOUT_MAX ? "" : `:afm=${n}`;
+}
+
+/** The reranker that would order the window: another model is another order. */
+function rerankModelSig(): string {
+  return `:rm=${rerankProvider() === "bedrock" ? bedrockRerankModel() : resolveModel("utility", undefined, "rerank")}`;
 }
 
 export function rankingSignature(): string {
@@ -194,19 +186,14 @@ export function rankingSignature(): string {
     `mt=${getMaxTypeRatio()}`,
     `rw=${env["MEMRAIN_RERANK_WINDOW"] ?? ""}`,
   ].join(":");
-  return `${RANKING_VERSION}:tb=${getTitleBoost()}:rd=${recency}:nd=${getNearDupThreshold()}:gsf=${getGraphSignalsFloorRatio()}:ah=${aliasHopEnabled() ? 1 : 0}:af=${aliasFanoutEnabled() ? 1 : 0}:${knobs}${entityAnchorEnabled() ? ":ea=1" : ""}${relationalChainEnabled() ? "" : ":rc=0"}${pinSig()}${fanoutMaxSig()}${collapseEnabled() ? "" : ":co=0"}${env["MEMRAIN_RERANK_PROVIDER"]?.trim().toLowerCase() === "bedrock" ? ":rp=bedrock" : ""}`;
+  return `${RANKING_VERSION}:tb=${getTitleBoost()}:rd=${recency}:nd=${getNearDupThreshold()}:gsf=${getGraphSignalsFloorRatio()}:ah=${aliasHopEnabled() ? 1 : 0}:af=${aliasFanoutEnabled() ? 1 : 0}:${knobs}${rerankModelSig()}${entityAnchorEnabled() ? ":ea=1" : ""}${relationalChainEnabled() ? "" : ":rc=0"}${pinSig()}${fanoutMaxSig()}${collapseEnabled() ? "" : ":co=0"}`;
 }
 
 /**
- * The two-layer freshness predicate as a SQL boolean, parameterised on the
- * placeholder that carries the current clock value. Shared by `getCachedQuery`
- * (serve iff fresh), `pruneCache` (delete iff NOT fresh) and `cacheStats`
- * (count fresh/stale) so all three agree on what "servable" means — a single
- * source of truth for the gate.
- *
- * Requires the `query_cache` row aliased as `qc`. Layer 1 is the cheap
- * single-row clock equality; Layer 2 is the per-document snapshot check
- * (non-empty snapshot AND no referenced document deleted or generation-bumped).
+ * The freshness rule as a SQL boolean over the `query_cache` row aliased `qc`,
+ * parameterised on the placeholder that carries the current clock value.
+ * Shared by both read arms (serve iff fresh), `pruneCache` (delete iff NOT
+ * fresh) and `cacheStats`, so all of them agree on what "servable" means.
  */
 export function cacheFreshClause(clockParam: string): string {
   // Defence-in-depth: the only callers pass a module-internal positional
@@ -217,47 +204,7 @@ export function cacheFreshClause(clockParam: string): string {
       `cacheFreshClause: clockParam must be a positional placeholder like "$1", got ${JSON.stringify(clockParam)}`,
     );
   }
-  return `(
-    qc.clock_value = ${clockParam}
-    OR (
-      qc.doc_generations <> '{}'::jsonb
-      AND NOT EXISTS (
-        SELECT 1
-        FROM jsonb_each_text(qc.doc_generations) AS g(doc_id, stored_gen)
-        LEFT JOIN documents d ON d.id = g.doc_id
-        -- Compare as TEXT, not via (stored_gen)::bigint: a malformed snapshot
-        -- value (only reachable by manual DB tampering — writes go through
-        -- jsonb_object_agg of a BIGINT) would otherwise abort the read/prune/
-        -- stats query. As text, garbage simply fails to match → invalidate.
-        WHERE d.id IS NULL                         -- document deleted → invalidate
-           OR d.generation::text <> g.stored_gen   -- document bumped  → invalidate
-      )
-    )
-  )`;
-}
-
-/**
- * Pure mirror of {@link cacheFreshClause} for unit testing the two-layer gate
- * without a database. Given a cache row's stored snapshot and the current brain
- * state, return whether the row would still serve.
- *
- * `current.docGenerations[id] === undefined` means the document no longer
- * exists (deleted). An empty stored snapshot returns false unless Layer 1
- * already matched — empty maps cannot disprove staleness.
- */
-export function validateCacheRow(
-  stored: { clockValue: number; docGenerations: Record<string, number> },
-  current: { clock: number; docGenerations: Record<string, number | undefined> },
-): boolean {
-  if (stored.clockValue === current.clock) return true; // Layer 1: bookmark.
-  const ids = Object.keys(stored.docGenerations);
-  if (ids.length === 0) return false; // Empty snapshot → Layer 1 only.
-  for (const id of ids) {
-    const cur = current.docGenerations[id];
-    if (cur === undefined) return false; // Document deleted.
-    if (cur !== stored.docGenerations[id]) return false; // Document bumped.
-  }
-  return true; // Layer 2: every referenced document unchanged.
+  return `(qc.clock_value = ${clockParam} AND qc.created_at > NOW() - INTERVAL '${cacheTtlSeconds()} seconds')`;
 }
 
 /**
@@ -329,8 +276,7 @@ export function queryCacheBucketKey(
 }
 
 /**
- * Return the cached ranking iff it exists AND passes the two-layer freshness
- * gate (Layer 1 clock bookmark OR Layer 2 per-document snapshot).
+ * Return the cached ranking iff it exists AND is fresh ({@link cacheFreshClause}).
  */
 export async function getCachedQuery(
   engine: Engine,
@@ -359,8 +305,7 @@ export async function getCachedQuery(
  * skip this path). Matches the nearest stored query embedding that:
  *   - shares the same `bucket_key` (identical k / scope / rerank / ranking sig);
  *   - has a non-NULL stored embedding;
- *   - is within the TTL window (`created_at > now - ttlSeconds`);
- *   - passes the SAME two-layer freshness gate as the exact path
+ *   - passes the SAME freshness rule as the exact path
  *     ({@link cacheFreshClause}); and
  *   - is within `similarity` cosine of the probe (distance < 1 - similarity).
  *
@@ -373,7 +318,7 @@ export async function getSemanticCachedQuery(
   bucketKey: string,
   queryVector: readonly number[],
   clockValue: number,
-  cfg: { similarity: number; ttlSeconds: number },
+  cfg: { similarity: number },
 ): Promise<SemanticCachedQuery | null> {
   if (queryVector.length === 0) return null;
   const distanceThreshold = 1 - cfg.similarity;
@@ -388,12 +333,11 @@ export async function getSemanticCachedQuery(
        FROM query_cache qc
       WHERE qc.bucket_key = $2
         AND qc.query_embedding IS NOT NULL
-        AND qc.created_at > NOW() - ($5 || ' seconds')::interval
         AND (qc.query_embedding <=> $1::vector) < $4
         AND ${cacheFreshClause("$3")}
       ORDER BY qc.query_embedding <=> $1::vector ASC
       LIMIT 1`,
-    [vec, bucketKey, clockValue, distanceThreshold, String(cfg.ttlSeconds)],
+    [vec, bucketKey, clockValue, distanceThreshold],
   );
   const row = r.rows[0];
   if (!row) return null;
@@ -408,9 +352,9 @@ export async function getSemanticCachedQuery(
 export interface CacheStats {
   /** Total cached rows. */
   total: number;
-  /** Rows still servable under the two-layer gate (Layer 1 OR Layer 2). */
+  /** Rows a read would still serve. */
   fresh: number;
-  /** Rows invalidated under BOTH layers (clock advanced AND a referenced doc changed/deleted, or an empty snapshot behind an advanced clock). */
+  /** Rows no read serves any more: something was written since, or they are past the TTL. */
   stale: number;
   /** The current document-generation clock the stats were taken against. */
   current_clock: number;
@@ -468,12 +412,7 @@ export async function clearCache(engine: Engine): Promise<number> {
   return typeof n === "number" ? n : Number(n) || 0;
 }
 
-/**
- * Delete only rows invalidated under the two-layer gate (NOT fresh). Frees
- * space without dropping rows that are still servable via Layer 2 (a row whose
- * clock is stale but whose referenced documents are all unchanged stays).
- * Returns the number removed.
- */
+/** Delete only the rows no read would serve any more. Returns the number removed. */
 export async function pruneCache(
   engine: Engine,
   currentClock: number,
@@ -489,26 +428,12 @@ export async function pruneCache(
 }
 
 /**
- * Upsert a ranking into the cache, stamped with the current clock AND a
- * per-document generation snapshot (Layer 2, migration 031).
- *
- * `documentIds` are the documents the result chunks belong to (pass the
- * distinct `documentId` of each ranked hit). The snapshot
- * `{document_id: generation}` is built in the same statement via a subquery
- * over `documents`, so it is a consistent read of each doc's current
- * generation. An empty `documentIds` (e.g. an empty-result query) stores `{}`,
- * which relies on Layer 1 exclusively (see module docs).
+ * Upsert a ranking into the cache, stamped with the current clock.
  *
  * Race guard: the row is persisted ONLY when the live document clock still
- * equals `clockValue` (the value the caller read before ranking). `clockValue`,
- * the clock re-check, and the generation snapshot are all evaluated in ONE
- * statement under a single MVCC snapshot, so they are mutually consistent. If
- * any document write committed between the caller's clock read and this write,
- * the live clock has advanced past `clockValue` and the INSERT writes nothing —
- * we must not stamp a ranking computed against the old corpus with a snapshot
- * of the new corpus (which Layer 2 could then wrongly accept as fresh). This
- * preserves the pre-two-layer guarantee that a mid-search write never produces
- * a servable-but-stale cache row.
+ * equals `clockValue` (the value the caller read before ranking), checked in
+ * the same statement. If any document write committed in between, the INSERT
+ * writes nothing: a ranking computed against the old corpus is not worth a row.
  */
 export async function putCachedQuery(
   engine: Engine,
@@ -518,7 +443,6 @@ export async function putCachedQuery(
   intent: string | null,
   resultIds: readonly string[],
   clockValue: number,
-  documentIds: readonly string[] = [],
   semantic?: { bucketKey: string; queryEmbedding?: readonly number[] },
 ): Promise<void> {
   // Semantic-arm columns (migration 065). `bucket_key` is cheap and always
@@ -531,13 +455,8 @@ export async function putCachedQuery(
       ? JSON.stringify([...semantic.queryEmbedding])
       : null;
   await engine.query(
-    `INSERT INTO query_cache (cache_key, query, k, intent, result_ids, clock_value, doc_generations, bucket_key, query_embedding)
-     SELECT $1, $2, $3, $4, $5::text::jsonb, $6,
-       COALESCE(
-         (SELECT jsonb_object_agg(d.id, d.generation)
-            FROM documents d WHERE d.id = ANY($7::text[])),
-         '{}'::jsonb),
-       $8, $9::vector
+    `INSERT INTO query_cache (cache_key, query, k, intent, result_ids, clock_value, bucket_key, query_embedding)
+     SELECT $1, $2, $3, $4, $5::text::jsonb, $6, $7, $8::vector
      WHERE COALESCE((SELECT value FROM document_generation_clock WHERE id = 1), 0) = $6
      ON CONFLICT (cache_key) DO UPDATE SET
        intent          = EXCLUDED.intent,
@@ -554,7 +473,6 @@ export async function putCachedQuery(
       intent,
       JSON.stringify([...resultIds]),
       clockValue,
-      [...documentIds],
       bucketKey,
       queryEmbedding,
     ],

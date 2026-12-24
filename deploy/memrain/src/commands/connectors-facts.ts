@@ -37,7 +37,7 @@ import { Storage } from "../core/storage.ts";
 import { factsExtractionEnabled } from "../core/facts-extract.ts";
 import { forgetFact } from "../core/facts-recall.ts";
 import { CONNECTOR_FACTS_MAX_CAP_USD, connectorFactsWriter } from "../core/cycle/connector-facts.ts";
-import { enableRefusal, estimateConnectorFacts, setConnectorFacts, type ConnectorFactsEstimate } from "../core/connector-facts-settings.ts";
+import { enableRefusal, estimateConnectorFacts, factsUnavailable, setConnectorFacts, type ConnectorFactsEstimate } from "../core/connector-facts-settings.ts";
 import { cliActor } from "./auth.ts";
 import { withStorage } from "./with-storage.ts";
 
@@ -142,8 +142,12 @@ export async function runConnectorFacts(opts: ConnectorFactsCmdOptions): Promise
       return 0;
     }
     const estimate = await estimateConnectorFacts(storage, account, env, opts.now?.());
-    if (opts.json) console.log(JSON.stringify({ ok: true, ...estimate }));
-    else printEstimate(estimate);
+    const unavailable = factsUnavailable(account.source_kind);
+    if (opts.json) console.log(JSON.stringify({ ok: true, ...estimate, unavailable }));
+    else {
+      printEstimate(estimate);
+      if (unavailable !== null) console.log(`note: ${unavailable}`);
+    }
     return 0;
   }, { owned: opts.storage === undefined });
 }

@@ -105,7 +105,7 @@ Reload the Sources page after registering, so it lists the new source.
 
 ### 4. Connect Gmail
 
-1. On the **Connections** page, in the **Google** panel, choose **Gmail**
+1. On the **Sources** page, in the **Google** panel, choose **Gmail**
    under **Read**. **Google Calendar** and **Gmail** are a single choice: the
    two go into sources of different kinds and are connected one at a time.
 2. Pick `me-mail` under **Into source** and choose **Connect Google**.

@@ -253,6 +253,8 @@ export function microsoftProvider(): ConnectorProvider {
     authorizeUrl: "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize",
     tokenUrl: "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token",
     tenant: { default: MICROSOFT_DEFAULT_TENANT },
+    // learn.microsoft.com/entra/msidweb/authentication/client-secrets: 24 months at most, under 12 recommended.
+    clientSecretEnds: true,
     baseScopes: ["openid", "email", "offline_access", "User.Read"],
     services: {
       [OUTLOOK_MAIL_SERVICE]: outlookMailService,

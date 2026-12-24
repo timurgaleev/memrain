@@ -8,12 +8,14 @@ import { SettingRow, type SettingRowActions } from "../components/SettingRow.tsx
 import { RestartBanner } from "../components/RestartBanner.tsx";
 import { SystemBlock } from "../components/SystemBlock.tsx";
 import { Toast, type ToastSpec } from "../components/Toast.tsx";
+import { fmtTime } from "../lib/format.ts";
 import { buildHash } from "../lib/route.ts";
 import {
   auditChange,
   filterSettings,
   groupSettings,
   relatedHits,
+  SETTINGS_OFF,
   type SettingsAuditEntry,
   type SettingsFilter,
   type SettingsReport,
@@ -56,8 +58,7 @@ export function SettingsPage({ param = null }: { param?: string | null }) {
           <h1 className="page-title">
             Settings{" "}
             <InfoTip label="Settings">
-              Change one here or with <code>memrain config set</code> on the server; most changes apply when Memrain restarts.
-              Security guards can only be tightened here.
+              Most changes apply after a restart. Security settings can only be made stricter here.
             </InfoTip>
           </h1>
           <PageIntro>Every setting Memrain reads, what it is set to now and where that value comes from.</PageIntro>
@@ -101,8 +102,7 @@ function SettingsBody({ report, actions, initialQuery }: { report: SettingsRepor
       )}
       {report.database === "disabled" && (
         <div className="warning-bar" role="status">
-          The server environment turns stored settings off (MEMRAIN_NO_DB_CONFIG=1), so database values below are
-          shown but not applied.
+          {SETTINGS_OFF}
         </div>
       )}
       <RestartBanner report={report} />
@@ -221,12 +221,12 @@ function SettingsHistory({ keyFilter, onKeyFilter, settings }: { keyFilter: stri
     <section className="settings-history" aria-label="Change history">
       <div className="settings-tools">
         <div className="settings-search">
-          <label htmlFor={filterId}>Setting key</label>
+          <label htmlFor={filterId}>Find a setting</label>
           <input
             id={filterId}
             type="search"
             value={keyFilter}
-            placeholder="All settings, or a key such as MEMRAIN_RERANK"
+            placeholder="Its short name, such as MEMRAIN_RERANK"
             autoComplete="off"
             spellCheck={false}
             onChange={(e) => onKeyFilter(e.target.value)}
@@ -255,7 +255,7 @@ function SettingsHistory({ keyFilter, onKeyFilter, settings }: { keyFilter: stri
               </div>
               <div className="audit-change">{e.action === "set" || e.action === "unset" ? auditChange(e) : e.action.replace(/_/g, " ")}</div>
               <div className="audit-meta">
-                <time dateTime={e.at}>{e.at.slice(0, 16).replace("T", " ")} UTC</time>
+                <time dateTime={e.at}>{fmtTime(e.at)}</time>
                 <span>{e.actor} · {VIA[e.via] ?? e.via}</span>
               </div>
             </li>

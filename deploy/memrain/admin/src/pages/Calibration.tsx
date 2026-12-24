@@ -1,7 +1,9 @@
-import { useState, useEffect } from "react";
 import { api } from "../api";
+import { useAsync } from "../hooks.ts";
+import { Section } from "../components/Tile.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
+import { fmtTime } from "../lib/format.ts";
 
 interface Profile {
   generated_at: string;
@@ -17,72 +19,61 @@ interface Profile {
 }
 
 export function CalibrationPage() {
-  const [profile, setProfile] = useState<Profile | null>(null);
-  const [loaded, setLoaded] = useState(false);
-  const [error, setError] = useState("");
-
-  useEffect(() => {
-    api.calibrationProfile()
-      .then((r: { profile: Profile | null }) => { setProfile(r.profile); setLoaded(true); })
-      .catch((e) => setError(String(e.message ?? e)));
-  }, []);
-
-  const pct = (n: number | null) => (n == null ? "—" : `${Math.round(n * 100)}%`);
-
+  const state = useAsync<{ profile: Profile | null }>(() => api.calibrationProfile(), []);
   return (
     <>
       <h1 className="page-title">
         Calibration{" "}
         <InfoTip label="Calibration">
-          How well the brain's predictions held up once their outcome was known. A well-calibrated brain that says 70% is
-          right about 70% of the time. The profile is computed by the synthesis calibration phase of the nightly upkeep once
-          graded takes exist.
+          When the brain says it is 70% sure, it should be right about 70 times in 100. This page checks that, using
+          predictions whose outcome is known. The regular upkeep does the counting.
         </InfoTip>
       </h1>
       <PageIntro>How often the brain's predictions came true.</PageIntro>
-      {error && <div className="warning-bar">{error}</div>}
+      <Section
+        state={state}
+        isEmpty={(d) => d.profile === null}
+        emptyText={<>Nothing to show yet. It appears once some predictions have a known outcome. <a href="#autonomy">See background tasks</a></>}
+      >
+        {(d) => d.profile && <CalibrationResult profile={d.profile} />}
+      </Section>
+    </>
+  );
+}
 
-      {loaded && !profile ? (
-        <div className="feed-empty">
-          No calibration yet. It appears after the nightly upkeep has graded predictions whose outcome is known.{" "}
-          <a href="#autonomy">See background tasks</a>
-        </div>
-      ) : !profile ? (
-        <div className="feed-empty">Loading…</div>
-      ) : (
+function CalibrationResult({ profile }: { profile: Profile }) {
+  return (
+    <>
+      <div className="metrics">
+        <div className="metric"><div className="metric-value">{profile.accuracy === null ? "—" : `${Math.round(profile.accuracy * 100)}%`}</div><div className="metric-label">Right</div></div>
+        <div className="metric"><div className="metric-value">{profile.total_graded}</div><div className="metric-label">Checked</div></div>
+        <div className="metric"><div className="metric-value">{profile.correct}</div><div className="metric-label">Came true</div></div>
+        <div className="metric"><div className="metric-value">{profile.incorrect}</div><div className="metric-label">Did not</div></div>
+      </div>
+
+      {profile.pattern_statements.length > 0 && (
         <>
-          <div className="metrics">
-            <div className="metric"><div className="metric-value">{pct(profile.accuracy)}</div><div className="metric-label">Accuracy</div></div>
-            <div className="metric"><div className="metric-value">{profile.total_graded}</div><div className="metric-label">Graded</div></div>
-            <div className="metric"><div className="metric-value">{profile.correct}</div><div className="metric-label">Correct</div></div>
-            <div className="metric"><div className="metric-value">{profile.incorrect}</div><div className="metric-label">Incorrect</div></div>
-          </div>
-
-          <h2 className="section-title">Breakdown</h2>
-          <div className="health-panel measure-sm">
-            <div className="health-row"><span>Partial</span><span className="mono">{profile.partial}</span></div>
-            <div className="health-row"><span>Unresolvable</span><span className="mono">{profile.unresolvable}</span></div>
-            <div className="health-row"><span>Model</span><span className="mono">{profile.model_id}</span></div>
-            <div className="health-row"><span>Generated</span><span className="mono">{new Date(profile.generated_at).toLocaleString()}</span></div>
-          </div>
-
-          {profile.bias_tags.length > 0 && (
-            <>
-              <h2 className="section-title">Bias tags</h2>
-              <div>{profile.bias_tags.map((t, i) => <span key={`${t}:${i}`} className="badge badge-admin mr-2">{t}</span>)}</div>
-            </>
-          )}
-
-          {profile.pattern_statements.length > 0 && (
-            <>
-              <h2 className="section-title">Pattern statements</h2>
-              <ul className="list-plain text-secondary text-sm">
-                {profile.pattern_statements.map((s, i) => <li key={i} className="mb-2">{s}</li>)}
-              </ul>
-            </>
-          )}
+          <h2 className="section-title">What we noticed</h2>
+          <ul className="list-plain text-secondary text-sm">
+            {profile.pattern_statements.map((s, i) => <li key={i} className="mb-2">{s}</li>)}
+          </ul>
         </>
       )}
+
+      {profile.bias_tags.length > 0 && (
+        <>
+          <h2 className="section-title">Common mistakes</h2>
+          <div>{profile.bias_tags.map((t, i) => <span key={`${t}:${i}`} className="badge badge-admin mr-2">{t}</span>)}</div>
+        </>
+      )}
+
+      <h2 className="section-title">Details</h2>
+      <div className="health-panel measure-sm">
+        <div className="health-row"><span>Partly true</span><span className="mono">{profile.partial}</span></div>
+        <div className="health-row"><span>Could not be decided</span><span className="mono">{profile.unresolvable}</span></div>
+        <div className="health-row"><span>Model</span><span className="mono">{profile.model_id}</span></div>
+        <div className="health-row"><span>Counted</span><span className="mono">{fmtTime(profile.generated_at)}</span></div>
+      </div>
     </>
   );
 }

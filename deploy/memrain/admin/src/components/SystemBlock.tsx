@@ -1,8 +1,7 @@
 import { useNow } from "../hooks.ts";
 import { uptimeText, versionParts, type SettingsReport } from "../lib/settings.ts";
 import { RestartButton } from "./RestartBanner.tsx";
-
-const utc = (iso: string) => `${iso.slice(0, 16).replace("T", " ")} UTC`;
+import { fmtTime } from "../lib/format.ts";
 
 function Fact({ label, value, note }: { label: string; value: string; note: string }) {
   return (
@@ -48,7 +47,7 @@ export function SystemBlock({ report }: { report: SettingsReport }) {
         <Fact label="Version" value={v.version} note={versionNote} />
         <Fact
           label="Running since"
-          value={utc(report.process.started_at)}
+          value={fmtTime(report.process.started_at)}
           note={`Up ${uptimeText(report.process.started_at, now)}.`}
         />
         <Fact
@@ -67,7 +66,7 @@ export function SystemBlock({ report }: { report: SettingsReport }) {
           {safe !== null && !safe.safe_mode && <Fact label="Safe boot" value="Off" note="Running the saved settings." />}
           <Fact
             label="Last settings that worked"
-            value={safe?.known_good_at ? utc(safe.known_good_at) : "None yet"}
+            value={safe?.known_good_at ? fmtTime(safe.known_good_at) : "None yet"}
             note={safe?.known_good_at ? "Confirmed a minute after a clean start." : "Recorded a minute after a clean start."}
           />
         </dl>

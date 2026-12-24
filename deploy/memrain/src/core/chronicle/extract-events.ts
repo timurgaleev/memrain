@@ -13,6 +13,7 @@ import { createHash } from "node:crypto";
 import type { Storage } from "../storage.ts";
 import { isSynthesizedPageSlug } from "../page-index.ts";
 import { modelReadOptedOut } from "../model-read-opt-out.ts";
+import { recordDerivationOrigins } from "../owner-only.ts";
 import { getPage, putPage } from "../pages.ts";
 import { upsertEventProjection } from "../chronicle.ts";
 import { sanitizeForPrompt } from "../llm/sanitize.ts";
@@ -478,6 +479,10 @@ export async function runChronicleExtract(
       },
       markdown_body: `${ev.what} — see [[${opts.slug}]].`,
       source_id: sourceId,
+      // It restates the page, so it is closed wherever the page is.
+      withinWrite: async (tx, written) => {
+        if (!written.held) await recordDerivationOrigins(tx, "page", eventSlug, sourceId, { pages: [opts.slug], takes: [], facts: [], events: [] });
+      },
     });
     if (pageWrite.held) {
       pagesHeld += 1;

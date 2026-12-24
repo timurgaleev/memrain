@@ -4,7 +4,8 @@
  * that registers it.
  */
 import type { RenderedConnectorPage } from "./render.ts";
-import type { RenderedSyncItem } from "./sync-engine.ts";
+import type { ConnectorResponse } from "./client.ts";
+import type { RefetchResult, RenderedSyncItem, SyncItem } from "./sync-engine.ts";
 
 /**
  * `version` is the provider's item version. With `enrich`, its participants
@@ -26,4 +27,11 @@ export function syncItemFromPage(page: RenderedConnectorPage, version: string | 
       ? { enrich: { kind: page.kind, occurredAt: page.occurredAt, participants: page.participants, bulk: page.bulk, ...(page.loop ? { loop: page.loop } : {}) } }
       : {}),
   };
+}
+
+/** What an adapter made of one item it read, as the result of a refetch; null for one it leaves out. */
+export function refetchOutcome(out: SyncItem | { deleted: string } | { response: ConnectorResponse } | null): RefetchResult {
+  if (out === null) return { kind: "released" };
+  if ("deleted" in out) return { kind: "deleted" };
+  return "response" in out ? { kind: "failed", response: out.response } : { kind: "item", item: out };
 }

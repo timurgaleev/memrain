@@ -3,7 +3,9 @@
  * documents the gate held and approve or reject one; list the facts, takes and
  * timeline entries it held and release or drop one; list the trust proposals
  * (a lower-tier write that would replace a more trusted fact) and accept or
- * reject one.
+ * reject one; list the people found in the owner's mail and chats and say yes
+ * or no to a page about each; list links that cannot both hold and mark one
+ * as reviewed.
  *
  * Dispatched from handleAdminApi after its gates (admin session, same-origin
  * on writes, post-enroll cooldown). A hold's excerpt is outside text: it goes
@@ -15,12 +17,16 @@ import type { Engine } from "../core/engine/interface.ts";
 import type { Storage } from "../core/storage.ts";
 import { decideWriteGateHold, listWriteGateHolds, type WriteGateDecisionStatus } from "../core/write-gate-holds.ts";
 import { dropRowHold, listRowHolds, releaseRowHold, type RowHoldDecisionStatus } from "../core/write-gate-row-holds.ts";
+import { dismissEdgeContradiction, edgeContradictionsEnabled, listEdgeContradictions } from "../core/synthesis/edge-contradictions.ts";
+import { decidePeopleCandidate, peopleCandidatesPage, peopleSynthBlocked, peopleSynthEnabled, type PersonDecisionStatus } from "../core/synthesis/people.ts";
 import { decideTrustProposal, listTrustProposals, type TrustDecisionStatus } from "../core/trust-proposals.ts";
 
 /** The hold family of a member's request to share one of its private facts (made in Pro; a Pro database may still hold some). */
 const MEMBER_SHARE_FAMILY = "member_share";
 
 const DECIDED_BY = "admin";
+/** As many as the other lists on this page send at once. */
+const REVIEW_LIMIT = 200;
 const STATUS_HTTP: Record<WriteGateDecisionStatus, number> = {
   approved: 200,
   rejected: 200,
@@ -41,6 +47,14 @@ const TRUST_STATUS_HTTP: Record<TrustDecisionStatus, number> = {
   rejected: 200,
   stale: 200,
   already_decided: 409,
+  not_found: 404,
+};
+
+const PERSON_STATUS_HTTP: Record<PersonDecisionStatus, number> = {
+  approved: 200,
+  rejected: 200,
+  already_decided: 409,
+  has_page: 409,
   not_found: 404,
 };
 
@@ -108,6 +122,34 @@ export async function handleAdminApprovals(req: Request, url: URL, storage: Stor
     if (decision !== "release" && decision !== "drop") return json({ error: "decision must be release or drop" }, 400);
     const r = decision === "release" ? await releaseRowHold(storage, id, DECIDED_BY) : await dropRowHold(engine, id, DECIDED_BY);
     return json(r, ROW_STATUS_HTTP[r.status]);
+  }
+
+  // Both lists read only the owner's own sources (ownerSourceSql in core/synthesis).
+  if (p === "/admin/api/review/people" && req.method === "GET") {
+    if (!peopleSynthEnabled()) return json({ enabled: false, blocked: null, people: [], next_cursor: null });
+    const limit = Number(url.searchParams.get("limit") ?? 50);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) return json({ error: "limit must be a whole number from 1 to 500" }, 400);
+    const page = await peopleCandidatesPage(engine, {
+      limit, cursor: url.searchParams.get("cursor"), query: url.searchParams.get("q")?.slice(0, 200),
+    });
+    return json({ enabled: true, blocked: await peopleSynthBlocked(engine), ...page });
+  }
+  if (p === "/admin/api/review/people/decide" && req.method === "POST") {
+    const body = await req.json().catch(() => null) as { slug?: unknown; decision?: unknown } | null;
+    const slug = body?.slug;
+    if (typeof slug !== "string" || !/^people\/./.test(slug) || slug.length > 200) return json({ error: "slug must name a person" }, 400);
+    if (body?.decision !== "approve" && body?.decision !== "reject") return json({ error: "decision must be approve or reject" }, 400);
+    const status = await decidePeopleCandidate(engine, slug, body.decision === "approve" ? "approved" : "rejected");
+    return json({ status, ...(status === "approved" ? { blocked: await peopleSynthBlocked(engine) } : {}) }, PERSON_STATUS_HTTP[status]);
+  }
+  if (p === "/admin/api/review/links" && req.method === "GET") {
+    return json({ enabled: edgeContradictionsEnabled(), links: await listEdgeContradictions(engine, REVIEW_LIMIT) });
+  }
+  const link = /^\/admin\/api\/review\/links\/([^/]+)\/dismiss$/.exec(p);
+  if (link && req.method === "POST") {
+    const id = Number(link[1]);
+    if (!/^\d{1,15}$/.test(link[1]!)) return json({ error: "invalid link id" }, 400);
+    return await dismissEdgeContradiction(engine, id) ? json({ status: "dismissed" }) : json({ status: "not_found" }, 404);
   }
 
   const m = /^\/admin\/api\/write-gate\/holds\/([^/]+)\/decide$/.exec(p);

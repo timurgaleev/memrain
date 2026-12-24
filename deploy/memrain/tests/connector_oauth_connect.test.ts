@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { createHash, randomBytes } from "node:crypto";
 import { collect } from "./helpers/collections.ts";
 import { storageEngines } from "./helpers/storage-engines.ts";
+import { plainRefTwin } from "./helpers/ref-twin.ts";
 import { fakeProvider, TEST_ACCESS_TOKEN, TEST_REFRESH_TOKEN, testProvider } from "./helpers/connector-test-provider.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { kekFromBytes } from "../src/core/connectors/vault.ts";
@@ -293,6 +294,13 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(re.account.id).toBe(created.account.id);
       expect(re.account).toMatchObject({ status: "active", status_reason: null, enabled: true });
       expect(await rowCount(e, "connector_accounts")).toBe(1);
+
+      // It has no page yet and another source holds its ref: the reconnect gives it one of its own.
+      expect(re.account.config.ref_scope).toBeUndefined();
+      await plainRefTwin(e, re.account);
+      const third = await begin(e, d);
+      const freed = await completeConnect(d, { provider: "test", state: third.state, code: "c", session: { kind: "admin", id: SESSION } });
+      expect(freed.account.config.ref_scope).toBe("inbox");
     } finally { await db.close(); }
   });
 
@@ -421,6 +429,119 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(await disconnectAccount(d, done.account.id)).toEqual({ revoked: false, credentialKept: true });
       expect(await credentialMeta(e, done.account.id)).not.toBeNull();
       expect(await getAccount(e, done.account.id)).toMatchObject({ status: "error", status_reason: "revoke_failed", enabled: false });
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a grant stored by a reconnect while the old one is being revoked; fails_when=the disconnect deletes
+  // whatever credential is there, leaving the new grant live at the provider with no copy to end it; seam=none
+  it("ends the grant a reconnect stored while the old one was being revoked, too", async () => {
+    const db = await open();
+    const e = db.storage.engine();
+    try {
+      await registerSource(e, { id: "inbox", kind: "mailbox", pathPrefix: "/inbox" });
+      await collect(e, "personal", ["inbox"]);
+      const fake = fakeProvider();
+      const providers = new ProviderRegistry();
+      let reconnect: (() => Promise<unknown>) | null = null;
+      let revokes = 0;
+      providers.register({
+        ...testProvider("test"),
+        revoke: async () => {
+          const once = reconnect;
+          reconnect = null;
+          revokes++;
+          await once?.();
+          return true;
+        },
+      });
+      const d = deps(e, fake.fetch, { providers });
+      const connect = async () => {
+        const { state } = await begin(e, d);
+        return completeConnect(d, { provider: "test", state, code: "c", session: { kind: "admin", id: SESSION } });
+      };
+      const { account } = await connect();
+      reconnect = connect;
+      expect(await disconnectAccount(d, account.id)).toEqual({ revoked: true, credentialKept: false });
+      expect(revokes).toBe(2);
+      expect(await credentialMeta(e, account.id)).toBeNull();
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=another account's access at the provider; fails_when=a disconnect decides who shares the old grant and
+  // then sends the token of the one a reconnect stored meanwhile; why_new=above, the reconnect comes after the read; seam=none
+  it("sends nothing to the provider for a grant that was replaced while the disconnect read it", async () => {
+    const db = await open();
+    const e = db.storage.engine();
+    try {
+      await registerSource(e, { id: "inbox", kind: "mailbox", pathPrefix: "/inbox" });
+      await collect(e, "personal", ["inbox"]);
+      const fake = fakeProvider();
+      const d = deps(e, fake.fetch);
+      const connect = async () => {
+        const { state } = await begin(e, d);
+        return completeConnect(d, { provider: "test", state, code: "c", session: { kind: "admin", id: SESSION } });
+      };
+      const { account } = await connect();
+      let reads = 0;
+      const engine = new Proxy(e, {
+        get(t, k) {
+          const v = Reflect.get(t, k, t) as unknown;
+          if (k !== "query") return typeof v === "function" ? v.bind(t) : v;
+          return async (sql: string, params?: unknown[]) => {
+            const r = await t.query(sql, params);
+            if (sql.includes("created_at::text AS at") && reads++ === 0) await connect();
+            return r;
+          };
+        },
+      });
+      expect(await disconnectAccount({ ...d, engine }, account.id)).toEqual({ revoked: true, credentialKept: false });
+      expect(fake.calls.filter((c) => c.url.endsWith("/revoke"))).toHaveLength(1);
+      expect(await credentialMeta(e, account.id)).toBeNull();
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=the grant another worker now looks after; fails_when=a disconnect that lost its lock starts over and
+  // revokes again; why_new=the cases above keep the lock; seam=none
+  it("does not start over once it lost the account's lock", async () => {
+    const db = await open();
+    const e = db.storage.engine();
+    try {
+      await registerSource(e, { id: "inbox", kind: "mailbox", pathPrefix: "/inbox" });
+      await collect(e, "personal", ["inbox"]);
+      const providers = new ProviderRegistry();
+      let then: (() => Promise<unknown>) | null = null;
+      let revokes = 0;
+      providers.register({ ...testProvider("test"), revoke: async () => { revokes++; await then?.(); return true; } });
+      const d = deps(e, fakeProvider().fetch, { providers });
+      const connect = async () => {
+        const { state } = await begin(e, d);
+        return completeConnect(d, { provider: "test", state, code: "c", session: { kind: "admin", id: SESSION } });
+      };
+      const { account } = await connect();
+      then = async () => {
+        await connect();
+        await e.query(`UPDATE worker_lock SET holder = 'another worker' WHERE id = $1`, [refreshLockId(account.id)]);
+      };
+      expect(await code(disconnectAccount(d, account.id))).toBe("refresh_in_progress");
+      expect(revokes).toBe(1);
+      expect(await credentialMeta(e, account.id)).not.toBeNull();
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=disconnecting an account whose access already ended at the provider; fails_when=its dead token keeps it
+  // on "revoke failed" for good; why_new=the failed revoke above is an outage; seam=none
+  it("drops the credential when the provider says the refresh token is already dead", async () => {
+    const db = await open();
+    const e = db.storage.engine();
+    try {
+      await registerSource(e, { id: "inbox", kind: "mailbox", pathPrefix: "/inbox" });
+      await collect(e, "personal", ["inbox"]);
+      const fake = fakeProvider({ revokeStatus: 400, revokeError: "invalid_token" });
+      const d = deps(e, fake.fetch);
+      const { state } = await begin(e, d);
+      const done = await completeConnect(d, { provider: "test", state, code: "c", session: { kind: "admin", id: SESSION } });
+      expect(await disconnectAccount(d, done.account.id)).toEqual({ revoked: true, credentialKept: false });
+      expect(await getAccount(e, done.account.id)).toMatchObject({ status: "revoked", status_reason: null });
     } finally { await db.close(); }
   });
 

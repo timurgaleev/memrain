@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 import { CopyField } from "../components/CopyField.tsx";
 import { chatApi, actionErrorText } from "./chat-api.ts";
+import { fmtDate } from "../lib/format.ts";
 
 const MIN = 8;
 
@@ -91,7 +92,7 @@ export function ShareButton({ messageId }: { messageId: string }) {
     <div className="chat-share chat-share-done">
       <CopyField value={phase.url} label="Share link" />
       <span className="chat-share-hint">
-        Works until {new Date(phase.expiresAt).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })}. This is the only time the link is shown.
+        Works until {fmtDate(phase.expiresAt)}. This is the only time the link is shown.
       </span>
       <button type="button" className="btn-link" disabled={busy} onClick={() => void end()}>End link</button>
       {error && <span className="error-text small" role="alert">{error}</span>}

@@ -66,13 +66,13 @@ describe("hybridSearch with no grant", () => {
     const hits = await hybridSearch(storage, q, { k: 10, sourceIds: [], rerank: false, embedQuery: embedFn });
     expect(hits).toEqual([]);
 
-    const chunk = await engine.query<{ id: string; document_id: string }>(
-      `SELECT id, document_id FROM chunks WHERE content LIKE '%' || $1 || '%' LIMIT 1`,
+    const chunk = await engine.query<{ id: string }>(
+      `SELECT id FROM chunks WHERE content LIKE '%' || $1 || '%' LIMIT 1`,
       [TOKEN],
     );
-    const { id, document_id } = chunk.rows[0]!;
+    const { id } = chunk.rows[0]!;
     const poisoned = "wombat poisoned probe";
-    await putCachedQuery(engine, queryCacheKey(poisoned, 10, [], false), poisoned, 10, "topic", [id], await currentDocumentClock(engine), [document_id]);
+    await putCachedQuery(engine, queryCacheKey(poisoned, 10, [], false), poisoned, 10, "topic", [id], await currentDocumentClock(engine));
     const served = await hybridSearch(storage, poisoned, { k: 10, sourceIds: [], rerank: false, embedQuery: embedFn });
     expect(JSON.stringify(served)).not.toContain(TOKEN);
   });

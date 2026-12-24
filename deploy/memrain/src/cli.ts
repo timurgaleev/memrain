@@ -341,7 +341,7 @@ function printUsage(): void {
   console.log("                               skill tree: resolver coverage, reachability, trigger overlaps and gaps,");
   console.log("                               routing-eval cases, copied shared rules (--fix rewrites the safe copies)");
   console.log("                               check every tool and memrain command the skill pack names exists");
-  console.log("  migrate-engine --from X --to Y [--dry-run|--verify-only] [--allow-dropped-columns] [--tables a,b] [--pglite-path P] [--to-pglite-path P2] [--postgres-url U]");
+  console.log("  migrate-engine --from X --to Y [--dry-run|--verify-only|--resume] [--allow-dropped-columns] [--tables a,b] [--pglite-path P] [--to-pglite-path P2] [--postgres-url U]");
   console.log("                               copy data between Engine adapters");
   console.log("  admin setup-link [--ttl <hours>] [--json]");
   console.log("                               one-time link for the panel owner to create a passkey (default 24h, max 72h)");
@@ -1876,8 +1876,9 @@ async function dispatch(parsed: ParsedArgs, argv: readonly string[]): Promise<nu
     case "agent": {
       const opts: Parameters<typeof runAgentCli>[0] = { sub: positional[0] };
       if (positional[0] === "run") {
-        const task = positional[1];
-        if (task !== undefined) opts.task = task;
+        // Every word, so an unquoted task is not cut to its first one.
+        const task = positional.slice(1).join(" ");
+        if (task !== "") opts.task = task;
         const maxUsdStr = values.get("--max-usd");
         if (maxUsdStr !== undefined) {
           const n = Number(maxUsdStr);
@@ -1963,6 +1964,7 @@ async function dispatch(parsed: ParsedArgs, argv: readonly string[]): Promise<nu
       if (batch) opts.batchSize = Number(batch);
       if (flags.has("--verify-only")) opts.verifyOnly = true;
       if (flags.has("--allow-dropped-columns")) opts.allowDroppedColumns = true;
+      if (flags.has("--resume")) opts.resume = true;
       const tables = values.get("--tables");
       if (tables) opts.tables = tables.split(",").map((t) => t.trim()).filter(Boolean);
       const summary = await runMigrateEngine(opts);

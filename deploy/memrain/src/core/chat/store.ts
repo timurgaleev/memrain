@@ -5,6 +5,9 @@
  */
 import { randomUUID } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
+import { escapeLike } from "../links.ts";
+import { OperationError } from "../operation-error.ts";
+import { decodePageListCursor, encodePageListCursor } from "../page-list-cursor.ts";
 
 /** The operator's owner key: its chat reads the whole brain. */
 export const OPERATOR_CHAT_OWNER = "operator";
@@ -159,17 +162,43 @@ export async function getChatThread(engine: Engine, owner: ChatOwner, id: string
 }
 
 export async function listChatThreads(engine: Engine, owner: ChatOwner, limit = 100): Promise<ChatThreadSummary[]> {
+  return (await chatThreadsPage(engine, owner, { limit })).threads;
+}
+
+/**
+ * One page of the owner's threads, last used first, or last started first
+ * with `order` "created": that order never changes, so a thread continued
+ * between two pages is neither lost nor repeated. `next_cursor` is null on the
+ * last page. `query` keeps those whose title contains it. A cursor this list
+ * did not make throws `invalid_params`.
+ */
+export async function chatThreadsPage(
+  engine: Engine,
+  owner: ChatOwner,
+  opts: { limit: number; cursor?: string | null; query?: string; order?: "updated" | "created" },
+): Promise<{ threads: ChatThreadSummary[]; next_cursor: string | null }> {
+  const limit = Math.max(1, Math.min(500, Math.trunc(opts.limit)));
+  const [at, list] = opts.order === "created" ? ["t.created_at", "chat_threads_created"] : ["t.updated_at", "chat_threads"];
+  const after = opts.cursor ? decodePageListCursor(opts.cursor, list, true) : null;
+  if (after && !isThreadId(after.slug)) throw new OperationError("invalid_params", "Invalid conversation list cursor.");
   // scope: upstream a thread is keyed by owner_key and read only by that owner; its source_id is where it lives, not a read grant
-  const r = await engine.query<{ id: string; title: string | null; updated_at: unknown; message_count: number | string }>(
-    `SELECT t.id::text AS id, t.title, t.updated_at,
+  const r = await engine.query<{ id: string; title: string | null; updated_at: unknown; at: string; message_count: number | string }>(
+    `SELECT t.id::text AS id, t.title, t.updated_at, ${at}::text AS at,
             (SELECT count(*) FROM chat_messages m WHERE m.thread_id = t.id)::int AS message_count
        FROM chat_threads t
       WHERE t.owner_key = $1
-      ORDER BY t.updated_at DESC, t.id
+        AND ($3::text IS NULL OR ${at} < $3::timestamptz OR (${at} = $3::timestamptz AND t.id > $4::uuid))
+        AND ($5 = '' OR t.title ILIKE '%' || $5 || '%')
+      ORDER BY ${at} DESC, t.id
       LIMIT $2`,
-    [owner.key, Math.max(1, Math.min(500, Math.trunc(limit)))],
+    [owner.key, limit + 1, after?.key ?? null, after?.slug ?? null, escapeLike(opts.query ?? "")],
   );
-  return r.rows.map((row) => ({ id: row.id, title: row.title, updated_at: iso(row.updated_at), message_count: Number(row.message_count) }));
+  const rows = r.rows.slice(0, limit);
+  const last = rows.at(-1);
+  return {
+    threads: rows.map((row) => ({ id: row.id, title: row.title, updated_at: iso(row.updated_at), message_count: Number(row.message_count) })),
+    next_cursor: r.rows.length > limit && last ? encodePageListCursor(list, { slug: last.id, key: last.at }) : null,
+  };
 }
 
 interface MessageRow {

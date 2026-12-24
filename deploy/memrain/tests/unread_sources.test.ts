@@ -272,13 +272,15 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         return out;
       };
       const sorted = (xs: Array<{ kind: string; id: string; reads: string[] | undefined }>) =>
-        xs.map((x) => ({ ...x, reads: x.reads === undefined ? undefined : [...x.reads].sort() })).sort((a, b) => `${a.kind}:${a.id}`.localeCompare(`${b.kind}:${b.id}`));
+        xs.map((x) => ({ kind: x.kind, id: x.id, reads: x.reads === undefined ? undefined : [...x.reads].sort() })).sort((a, b) => `${a.kind}:${a.id}`.localeCompare(`${b.kind}:${b.id}`));
 
       const batch = await countQueries(e, () => credentialReadSets(e));
       expect(sorted(batch.result!)).toEqual(sorted(await oneByOne()));
       // carol's key is refused (disabled member) and the revoked key is not live; the rest are read.
       expect(batch.result!.filter((c) => c.kind === "token")).toHaveLength(5);
       expect(batch.result!.find((c) => c.id === bobKey)?.reads).toContain("team");
+      expect(batch.result!.find((c) => c.id === bobKey)?.member).toBe("bob");
+      expect(batch.result!.find((c) => c.id === unbound)?.member).toBeNull();
       expect(batch.result!.filter((c) => c.kind === "enrollment")).toHaveLength(2);
       expect(batch.count).toBe(2);
 

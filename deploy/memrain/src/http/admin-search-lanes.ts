@@ -107,20 +107,20 @@ async function batchOverview(engine: Engine): Promise<Response> {
   const blockers: Array<{ code: string; text: string }> = [];
   if (!backfillEnabled()) blockers.push({ code: "no_backfill", text: "Fact extraction is off, so there is nothing to send in a batch. Turn on fact extraction first." });
   if (role !== "set" || bucket !== "set" || !cfg.ok) {
-    blockers.push({ code: "no_role_bucket", text: "The batch role and storage bucket are not set. Create them with the hosting stack (bedrock_batch_enabled = true), then enter both below." });
+    blockers.push({ code: "no_role_bucket", text: "The batch role and storage bucket are not set. Whoever runs the server creates them first; then enter both below." });
   }
   if (!priced) blockers.push({ code: "no_price", text: `The facts model (${model}) has no price, so a batch cannot be held against your spending limits.` });
-  const caps: Array<[string, number | null, string]> = [
-    ["MEMRAIN_FACTS_BACKFILL_BUDGET_USD", usdCap(env.MEMRAIN_FACTS_BACKFILL_BUDGET_USD) ?? 1, "One fact-extraction run may spend"],
-    ["MEMRAIN_CYCLE_MAX_USD_PER_DAY", configuredCycleDailyCapUsd(env), "The background cycle may spend per day"],
-    [spendPathCapKey(BACKFILL_SPEND_PATH), usdCap(env[spendPathCapKey(BACKFILL_SPEND_PATH)]), "Fact extraction from older pages may spend per day"],
-    ["MEMRAIN_DAILY_BUDGET_USD", brainDailyCapUsd(env), "The whole brain may spend per day"],
+  const caps: Array<[number | null, string]> = [
+    [usdCap(env.MEMRAIN_FACTS_BACKFILL_BUDGET_USD) ?? 1, "One fact-extraction run may spend"],
+    [configuredCycleDailyCapUsd(env), "The background cycle may spend per day"],
+    [usdCap(env[spendPathCapKey(BACKFILL_SPEND_PATH)]), "Fact extraction from older pages may spend per day"],
+    [brainDailyCapUsd(env), "The whole brain may spend per day"],
   ];
-  const tooSmall = priced ? caps.filter(([, cap]) => cap !== null && cap < minBatchUsd) : [];
-  for (const [key, cap, what] of tooSmall) {
+  const tooSmall = priced ? caps.filter(([cap]) => cap !== null && cap < minBatchUsd) : [];
+  for (const [cap, what] of tooSmall) {
     blockers.push({
       code: "cap_too_small",
-      text: `${what} ${money(cap!)}, but the smallest batch (${BATCH_MIN_RECORDS} pages) is held at up to ${money(minBatchUsd)} at once. Raise ${key} to at least ${money(Math.ceil(minBatchUsd * 100) / 100)}, or the pages go the normal way at the full price.`,
+      text: `${what} ${money(cap!)}, but the smallest batch (${BATCH_MIN_RECORDS} pages) is held at up to ${money(minBatchUsd)} at once. Raise that limit to at least ${money(Math.ceil(minBatchUsd * 100) / 100)}, or the pages go the normal way at the full price.`,
     });
   }
   return json({

@@ -161,11 +161,7 @@ describe("embed backfill", () => {
     expect(after).toBeGreaterThan(before);
   });
 
-  it("clears the query cache after embedding — Layer 2 cannot cover a re-embed", async () => {
-    // Seed a cache row whose Layer 2 snapshot references a doc that the
-    // backfill does NOT re-write (so its generation is unchanged). Under the
-    // two-layer gate that row would survive a bare clock bump and serve a
-    // ranking blind to the freshly-embedded chunks — backfill must clearCache.
+  it("clears the query cache after embedding", async () => {
     const { putCachedQuery, getCachedQuery, queryCacheKey } = await import(
       "../src/core/search/query-cache.ts"
     );
@@ -179,7 +175,6 @@ describe("embed backfill", () => {
       "topic",
       ["doc_md_done_c0"],
       clock,
-      ["doc_md_done"], // unchanged by the backfill → Layer 2 would keep it
     );
     expect(await getCachedQuery(storage.engine(), key, clock)).not.toBeNull();
 

@@ -153,9 +153,10 @@ letter for letter, so copy it rather than typing it.
    **Secret ID** next to it is **not** the secret.
 4. Put the value in your password manager, never in a file on the server or
    in the repository.
-5. Put a reminder in your calendar two weeks before the expiry date: when the
-   secret expires, every Microsoft account stops syncing until you save a new
-   one (see [Renewing the secret](#renewing-the-secret)).
+5. Note the date in the **Expires** column. You enter it in
+   [step 6](#6-save-the-app-in-memrain), and Memrain reminds you before it:
+   when the secret expires, every Microsoft account stops syncing until you
+   save a new one (see [Renewing the secret](#renewing-the-secret)).
 
 An app of this type holds **at most two secrets** at a time
 ([validation differences by account type](https://learn.microsoft.com/entra/identity-platform/supported-accounts-validation)).
@@ -196,13 +197,18 @@ does not use them, and they cost you twice:
 ### 6. Save the app in Memrain
 
 1. Open the admin console (`https://<your host>/admin/`) and sign in.
-2. On the **Connections** page, in the **Microsoft** panel, open
+2. On the **Sources** page, in the **Microsoft** panel, open
    **Use your own OAuth app**.
 3. Paste the **Application (client) ID** under **Client ID** and the secret
    **Value** under **Client secret**.
-4. Under **Who can sign in**, choose **Work, school and personal accounts
+4. Under **Secret ends on**, enter the date from the **Expires** column.
+5. Under **Who can sign in**, choose **Work, school and personal accounts
    (common)**.
-5. Choose **Save app**. The panel shows the saved client and who can sign in.
+6. Choose **Save app**. The panel shows the saved client, who can sign in and
+   the day the secret ends.
+
+For an app you saved without a date, choose **Add the day its secret ends**
+next to it. That does not ask for the secret again.
 
 Why `common` and nothing else, when a personal and a work account share the
 app:
@@ -301,7 +307,7 @@ the app works before you involve your IT administrator.
 
 ### 10. Connect your personal account
 
-1. On the **Connections** page, in the **Microsoft** panel, choose
+1. On the **Sources** page, in the **Microsoft** panel, choose
    **Outlook mail** under **Read** and `outlook-mail` under **Into source**,
    then choose **Connect Microsoft**.
 2. Microsoft asks which account to use. Pick your personal account. If the
@@ -474,7 +480,7 @@ sources added.
 
 On your work computer, signed in to the Memrain admin console:
 
-1. On the **Connections** page, in the **Microsoft** panel, choose **Teams
+1. On the **Sources** page, in the **Microsoft** panel, choose **Teams
    chats** under **Read** and `work-teams` under **Into source**. The button
    reads **Add Teams**: choose it.
 2. Pick your work account. After the admin consent of step 15 Microsoft
@@ -549,7 +555,7 @@ personal accounts have no administrator.
 
 ### 20. Approve from the admin console
 
-1. Sign in to Memrain's admin console. On the **Connections** page, in the
+1. Sign in to Memrain's admin console. On the **Sources** page, in the
    **Microsoft** panel, choose **Approve for my organization** and confirm
    with your passkey.
 2. Memrain sends you to Microsoft's admin consent page
@@ -750,7 +756,14 @@ The client secret expires (12 months in [step 4](#4-create-the-client-secret)).
 When it does, Microsoft refuses the app, every Microsoft account stops
 syncing, and Memrain shows one notification, **OAuth app refused by its
 provider**. Nothing needs reconnecting: save a new secret and syncing resumes.
-Better, renew it before the date:
+
+Better, renew it before the date. If you entered it, Memrain opens the
+notification **App secret ends soon** 30 days before, sends it once more 7 days
+before if you have not acted, and names the secret in `memrain doctor`
+(`connector-health`). Notifications reach Telegram and other channels as
+described in [NOTIFICATIONS.md](../NOTIFICATIONS.md). Memrain cannot read the
+date from Microsoft: without one it cannot remind you, and neither can it for an
+app set only in the server environment. To renew:
 
 1. Create the new secret, **added** to the old one. In the admin center:
    **Certificates & secrets > New client secret**. Or with the Azure CLI on
@@ -764,8 +777,9 @@ Better, renew it before the date:
    else. If the app already holds two secrets, delete the older one first
    (step 3).
 2. In Memrain, under **Use your own OAuth app**, save the **same client ID**
-   with the new secret and the same **Who can sign in**. No confirmation, no
-   reconnect.
+   with the new secret, its own end date and the same **Who can sign in**. No
+   confirmation, no reconnect. The reminder closes. A new secret saved without
+   a date has none: the old date is not kept.
 3. Delete the old secret: in the admin center, or with
 
    ```bash

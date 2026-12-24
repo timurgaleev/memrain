@@ -1,5 +1,6 @@
 import { useId, useState } from "react";
 import { InfoTip } from "../components/InfoTip.tsx";
+import { PublicAddressTip } from "../components/PublicAddressTip.tsx";
 import { automationApi } from "../api-automation.ts";
 import { useAsync, useNow } from "../hooks.ts";
 import { fmtAgo } from "../lib/format.ts";
@@ -141,10 +142,11 @@ export function TelegramCard({ onDone, onError }: { onDone: (message: string) =>
         {connection === "not_connected" && <span className="badge">Not connected</span>}
       </div>
       <p className="hint">
-        Ask your brain and save notes from Telegram. Each person links their own chat: a confirmed chat gets answers from what
-        its holder may read, with their own spend caps, and anything that is not a question is kept as a note in their own
-        space. Only your own confirmed chats get a short message when a notification opens.{" "}
+        Ask your brain and save notes from Telegram.{" "}
         <InfoTip label="Telegram buttons and replies">
+          Each person links their own chat. It answers from what that person may read, within their own spending limit, and
+          keeps anything that is not a question as a note in their own space. Only your own chats get a short message when a
+          notification opens.{" "}
           A short model call reads each plain message and decides whether it is a question, a note, or about the morning
           digest; /ask and /note always do what they say. The digest has Not needed and Done buttons under each promise and
           each item waiting on you. A reply to the digest such as "I don't need to answer these" closes the items it names,
@@ -154,7 +156,7 @@ export function TelegramCard({ onDone, onError }: { onDone: (message: string) =>
         </InfoTip>
       </p>
       {!r.vault.ready && <p className="error-text" role="alert">The connector key is not set, so a bot token cannot be stored. {r.vault.reason}</p>}
-      {!r.public_url && <p className="hint">Set <code>MEMRAIN_PUBLIC_URL</code> to the brain's https address before connecting.</p>}
+      {!r.public_url && <p className="hint">Telegram needs this brain's web address, and none is set yet. <PublicAddressTip /></p>}
 
       {bot.configured && (
         <p className="hint">
@@ -223,7 +225,7 @@ export function TelegramCard({ onDone, onError }: { onDone: (message: string) =>
           <div className="attention-actions">
             {drifted && <button className="btn btn-primary" type="button" disabled={busy || !r.public_url} onClick={() => void connect()}>Reconnect</button>}
             {bot.connected
-              ? <button className="btn" type="button" disabled={busy} onClick={() => void disconnect()}>Disconnect</button>
+              ? <button className="btn btn-secondary" type="button" disabled={busy} onClick={() => void disconnect()}>Disconnect</button>
               : <button className="btn btn-primary" type="button" disabled={busy || !r.public_url} onClick={() => void connect()}>Connect</button>}
             <label className="checkbox-label">
               <input type="checkbox" checked={bot.enabled} disabled={busy} onChange={(e) => void toggle({ enabled: e.target.checked })} />
@@ -233,7 +235,7 @@ export function TelegramCard({ onDone, onError }: { onDone: (message: string) =>
               <input type="checkbox" checked={bot.notify} disabled={busy} onChange={(e) => void toggle({ notify: e.target.checked })} />
               Send notifications
             </label>
-            <button className="btn" type="button" disabled={busy || !bot.connected || !ownConfirmed} onClick={() => void test()}>Test notification</button>
+            <button className="btn btn-secondary" type="button" disabled={busy || !bot.connected || !ownConfirmed} onClick={() => void test()}>Test notification</button>
             {confirmForget ? (
               <>
                 <button className="btn btn-danger" type="button" disabled={busy} onClick={() => void forget()}>Delete token now</button>

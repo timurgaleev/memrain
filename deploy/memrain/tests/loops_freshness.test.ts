@@ -84,7 +84,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect((await state(id)).status).toBe("open");
     // A newer revision names it again, 10 days later than the owner's Bring back, and nothing follows it up.
     await e.query(`UPDATE open_loops SET last_activity_at = kept_at + interval '1 second' WHERE id = $1`, [id]);
-    await sweepLoops(e, SRC, new Date(NOW.getTime() + 10 * DAY));
+    await sweepLoops(e, SRC, new Date(Date.now() + 10 * DAY));
     expect((await state(id)).status).toBe("stale");
   });
 

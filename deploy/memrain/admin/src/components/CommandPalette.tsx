@@ -210,7 +210,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
         />
         <ul id="cmdk-list" role="listbox" className="cmdk-list" aria-label="Results">
           {typed === "" ? (
-            <li className="cmdk-hint">Type a slug or a phrase. Search starts at three characters.</li>
+            <li className="cmdk-hint">Type a page name or a phrase. Search starts at three characters.</li>
           ) : (
             <>
               <li className="cmdk-group" role="presentation">
@@ -218,7 +218,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
                 {pages.status === "loading" && <span className="cmdk-status">searching…</span>}
               </li>
               {pages.status === "error" && <li className="cmdk-error" role="presentation">{pages.error}</li>}
-              {pages.status === "ok" && pageRows.length === 0 && <li className="cmdk-none" role="presentation">No matching slugs.</li>}
+              {pages.status === "ok" && pageRows.length === 0 && <li className="cmdk-none" role="presentation">No matching pages.</li>}
               {pageRows.map((r) => renderRow(r, rows.indexOf(r)))}
               <li className="cmdk-group" role="presentation">
                 Search

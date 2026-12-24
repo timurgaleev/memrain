@@ -33,6 +33,7 @@ for (const { name, open } of ENGINES) {
       // points the spend ledger at this database.
       delete process.env.MEMEX_A;
       delete process.env.MEMRAIN_A;
+      delete process.env[MAINTENANCE_ENV];
       setSpendLedgerEngine(null);
       await db.close();
     });
@@ -60,8 +61,9 @@ for (const { name, open } of ENGINES) {
       const up = await db.manifest();
 
       const storage = new Storage(db.engine);
+      process.env[MAINTENANCE_ENV] = "1";
       await storage.init();
-      const q = resolveQuiescence({ [MAINTENANCE_ENV]: "1" });
+      const q = resolveQuiescence();
       const provider = new OAuthProvider({ engine: db.engine });
       const sweep = mock(() => provider.sweepExpiredTokens());
       await bootTokenSweep({ sweepExpiredTokens: sweep }, q);

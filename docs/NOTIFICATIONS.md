@@ -21,13 +21,15 @@ carry page text, a transcript, a mail subject, an address or an error body.
 | `jobs_failing` | 12 background jobs failed in the last hour | More than 10 jobs ended failed in the last hour (`MEMRAIN_ALERT_JOBS_FAILING_COUNT`), not counting notification runs or VoiceNotes ingest. | 3 or fewer in the last hour (`MEMRAIN_ALERT_JOBS_FAILING_CLEAR`). |
 | `disk_low` | Server disk is almost full: 1.8 GB free | Under 15 % or 2 GB free on the filesystem holding `/` (`MEMRAIN_ALERT_DISK_*`). The container shares the host disk, so a full docker build cache shows here. | Over 20 % and 2 GB free. |
 | `source_unread` | No chat can read source me-drive | A source holds live pages that no live credential reads (`MEMRAIN_ALERT_SOURCE_UNREAD`); the code corpus and sources marked private are left out. Its first run is baseline. | A credential is opened to it on the Sources page, or it is marked private. |
+| `client_secret_ending` | The client secret of your Microsoft app ends on 16 Nov 2028; its accounts stop syncing then | The end date you saved with your own OAuth app is 30 days away or less, or has passed (`MEMRAIN_ALERT_CLIENT_SECRET_ENDING`). Sent once more 7 days before if it is still open. An app without a date never alerts. | A new secret or a later date is saved, or the app is removed. |
 | `needs_reconnect` | A connector needs to be reconnected | An account lost its authorization. | It is reconnected. |
 | `deletions_held`, `items_held` | A sync wants to delete pages and is held | A sync hit the mass-delete guard, or items failed repeatedly. | The owner confirms or retries. |
 | `spend_path_paused`, `daemon_auto_paused`, `write_gate_hold`, `oauth_client_rejected` | (one sentence each) | As before: a spend path paused, a daemon auto-paused, writes held, an OAuth app refused. | The problem is resolved. |
 
 Health alerts stay open for at least 30 minutes once opened
 (`MEMRAIN_ALERT_MIN_OPEN_MINUTES`), so a check that flaps does not page and
-then say "works again" minutes later. Each kind has its own switch:
+then say "works again" minutes later. `client_secret_ending` closes at once,
+because you end it yourself. Each kind has its own switch:
 `MEMRAIN_ALERT_<KIND>=0` turns it off, and its open notification closes
 without a recovery message. docs/CONFIGURATION.md lists every setting.
 
@@ -52,7 +54,7 @@ others.
 
 ## Channels
 
-The **Channels** card under **Sources → Channels** lists every channel and
+The **Channels** card on the **Notifications** page lists every channel and
 whether it is sending. For each channel you can:
 
 - choose **Health alerts only**, to skip the other kinds;
@@ -96,7 +98,7 @@ anywhere.
 
 1. In Slack, create an app with **Incoming Webhooks** on, add a webhook to the
    channel, and copy its URL (`https://hooks.slack.com/services/...`).
-2. Under **Sources → Channels**, select **Add a channel**, pick Slack, paste the
+2. On **Notifications**, select **Add a channel**, pick Slack, paste the
    URL, name it, and select **Add channel**. The admin asks for your passkey
    when the session needs a step-up.
 3. Select **Send test**.
@@ -130,8 +132,14 @@ The signed webhook is set with `MEMRAIN_NOTIFY_WEBHOOK_URL` and its secret
 (docs/CONFIGURATION.md). It sends `{version, id, kind, link, created_at}`
 signed with HMAC-SHA256. Recovery messages are off for it by default. When
 switched on, a resolved problem sends the same id with `event: "resolved"` and
-`x-memrain-event: resolved`, so a receiver that dedupes on the id must dedupe
-on the id and the event.
+`x-memrain-event: resolved`.
+
+Delivery is at least once, so drop a POST you already have. Compare three
+headers together: `x-memrain-notification-id`, `x-memrain-event` (`opened` or
+`resolved`) and `x-memrain-generation`. The generation starts at 1 and goes up
+when the same notification is told again: the second reminder before a client
+secret ends, or a problem that comes back soon after it was resolved. A
+receiver that compares only the id, or the id and the event, misses those.
 
 It is sent like a Slack or Teams message (below): the host is resolved once
 and refused when any answer is loopback, private or link-local, the

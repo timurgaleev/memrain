@@ -280,7 +280,7 @@ describe("addFact insert-time dedup (3)", () => {
     // -> fallback cosine 0.93 >= 0.92 -> duplicate.
     const dup = await addFact(storage, {
       entity_slug: E,
-      fact: "nearfall gotham-ish",
+      fact: "nearfall Gotham",
       dedup: { embed: stubEmbed, llmFn: throwingHaiku },
     });
     expect(dup.inserted).toBe(false);

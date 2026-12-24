@@ -59,6 +59,21 @@ describe("gmail message reading", () => {
     expect(extractBody(root)).toEqual({ text: "first part\n\nsecond part", isHtml: false });
   });
 
+  // Value: protects=a message whose plain version is blank is read from its html one; fails_when=the blank part stands
+  // for the html and the message is stored without its words.
+  it("reads the html version when the plain one is blank", () => {
+    for (const blank of ["", " \r\n\t"]) {
+      const root: GmailMimePart = {
+        mimeType: "multipart/alternative",
+        parts: [
+          { mimeType: "text/plain", body: { data: b64(blank) } },
+          { mimeType: "text/html", body: { data: b64("<p>Moved to Friday</p>") } },
+        ],
+      };
+      expect(extractBody(root)).toEqual({ text: "<p>Moved to Friday</p>", isHtml: true });
+    }
+  });
+
   it("keeps an html-only segment of a mixed message next to its plain one, as text", () => {
     const root: GmailMimePart = {
       mimeType: "multipart/mixed",

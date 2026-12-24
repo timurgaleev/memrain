@@ -48,6 +48,81 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.45.0] — 2026-12-24
+
+### Added
+
+- A reminder before the client secret of your own Microsoft app ends. Enter the end date when you save the app, or later without the secret. Memrain tells you 30 days before and once more 7 days before, through the same channels as other alerts, and `doctor` names it. Turn it off with `MEMRAIN_ALERT_CLIENT_SECRET_ENDING=0`.
+- The signed notification webhook sends `x-memrain-generation`, so a receiver can tell a second reminder, or a problem that came back, from a repeated POST. Compare the id, the event and the generation. The body is unchanged.
+
+### Security
+
+- An answer from `think` or the Ask chat leaves out facts and takes that the caller may not list itself. A chat answer is saved to a source only where every reader of that source may see all of its evidence.
+- A page built from a private fact, a restricted take or a diary page stays closed to everybody but you, also when its source is shared later or the fact is deleted. The same holds for its backlinks, facts, timeline rows and everything derived from it. Pages stored before this release are marked private once, at the first start, from the inputs they recorded: a private fact, a diary page, a take that is not held by `world`, or a fact or take that is gone. Pages built from such a page are marked with it. A page whose recorded inputs name nothing private, or that recorded none, is not marked. If that start is in maintenance and a page still waits for its mark, the server answers only `/health` until a normal start.
+- The public address no longer returns the title or slug of a page built from what only you may read, also when it does not return page text.
+- Scheduled synthesis and saved chat answers use private facts only while nobody but you can read the source they are written to.
+- A write to a page a credential may not see gives the same answer as a write to a page that does not exist.
+- Pages are merged automatically only when their readers are provably the same.
+- A passkey revoked while a sign-in is under way no longer completes it.
+- An action rule asks when the merchant or recipient is missing and a stricter rule could apply.
+- Whole-brain health counts need an operator credential.
+- Turning "Only you" or "Open to keys with no list" on or off is saved only for the list of keys and apps the page showed. If that list changed in the meantime, nothing is saved and the page shows the new one. `POST /admin/api/sources/:id/owner-only/(on|off)` and `federated/(on|off)` now need the `fingerprint` of the readers preview as `expected_preview`.
+
+### Changed
+
+- When you link one page to another as `supersedes` with the `link` tool, search shows the newer page above the one it replaces if both are among the results. The old page's result names the newer one in `superseded_by`, and a newer page that was not found is not added. A `supersedes:` line in the frontmatter does not count. Both pages must be in the same source and visible to the caller. A page that the query names, or that was found through a relation, keeps its place, and a search limited to a time range ignores these links.
+- Indexing a page again keeps the chunks that did not change with their vectors, so a small edit no longer pays for the whole page.
+- A promise is settled only by a quoted sentence about that promise. When in doubt it stays open, and one you brought back stays open.
+- The digest lists loops the reply judge could not check as "not checked", and says in one line what the brain learned since yesterday.
+- Held connector items are read again without a click once their waiting time is over: at most 50 per account and run, and at most ten tries for one version of an item. An outage of the provider, the database or the network counts as no try. On a Drive account with folders left out, a new or changed file whose folders Google does not let Memrain read is held until they can be read, and a page it already had stays.
+- A connector run ends as soon as its account is paused, switched off, given other settings or connected again, and what the provider answered after that is not written. The next run starts with the current settings.
+- A drive listing that Google makes start over again and again at the same place ends its run with `listing_stalled`. `connectors status` and `doctor` show it, and it counts for the `connector_stalled` alert.
+- Checking contacts before the first import takes at most about 20 database queries for an address book of any size.
+- `memrain status` and `doctor` count chunks to embed without reading their text.
+- The admin does more that needed a server command: add a source while connecting an account, look through imported contacts and confirm them, decide about pages about people and links that disagree, rename an app and edit its sign-in addresses, and set how long mail, chats, calendars, files and meetings are kept.
+- Two new cards on Features: Pages about people, and Links that disagree. Approvals has a tab for each, next to what waits for you.
+- Search and paging on Access, Approvals, Connect an app and Collections. Sources counts the accounts that need you across the whole list.
+- The admin uses plain words: settings, alerts, background tasks and spending are named by what they do, and details sit behind the (i) next to them. Slack, Teams and Google Chat channels are added on Notifications.
+- "Add an app" asks which app it is and what it may do; an error stays in the dialog. The screen that lets an app in shows its address first.
+- An admin page that is loading, empty or failed says which, and a failed one offers Retry. Questions before a change use the admin's own dialog instead of the browser's.
+- Notifications, `doctor`, the command line, the connect pages and the docs name admin pages as the menu does: Sources, Background tasks and the Channels tab.
+- On a phone a row in the admin shows its name with its buttons beside it and its facts below, so lists are much shorter.
+- The Status page says "Not known" when it could not check how much text is ready to search, instead of a percentage.
+
+### Fixed
+
+- A mailbox, calendar, drive or workspace connected into a second source now writes pages at its own addresses there. Before, the pages of the first source stood in the way and the second source stayed without them. The same holds when both are connected before the first sync. A second source that is already blocked and has no pages yet is repaired when you reconnect it: it reads the blocked items again. Pages that are already stored stay where they are.
+- Pausing or disconnecting an account now also stops a cleanup of old pages, or the step that links contacts to people, that is already running. The next sync goes on where it stopped.
+- Connecting, reconnecting, pausing or disconnecting an account no longer fails now and then with a database deadlock when the same account is changed at the same moment.
+- Disconnecting an account at the moment it is being reconnected now ends the new access at the provider too. Before, Memrain only deleted its own copy of it. When another account of the same Google user is connected at that moment, the access both share is kept.
+- Disconnecting an account whose access had already ended at Google or Slack now finishes. Before, it stayed on "revoke failed" however often it was tried.
+- A new Teams transcript links the event page that your Outlook calendar account really wrote, also when that account has page addresses of its own.
+- Google accounts no longer warn that access ends about 7 days after a reconnect once an account of the same Google app has kept syncing past that limit. Access that does end after about 7 days still names the likely cause, and the warning then comes back until a later sign-in lasts longer. A refusal found more than two days after the limit, for example on an account that was paused for weeks, is not put down to the limit and does not bring the warning back.
+- Home and Status no longer say that an app sign-in is about to expire whenever Claude or ChatGPT is simply in use. They count apps whose access really ends within 7 days: a sign-in left unused for almost its whole lifetime, or a key with an end date. Access that was issued for 7 days or less, such as a worker token, is left out. `GET /admin/api/health-indicators` returns this as `access_ending_7d` in place of `tokens_expiring_24h`.
+- On a phone a long account address wraps inside a dialog, for example Disconnect, instead of making it scroll sideways.
+- A scheduled answer that rests on nothing no longer replaces the page that stands.
+- An event on several calendars follows the first calendar that is still selected and readable, and its page is written again when that calendar changes.
+- Two runs at the same time no longer make two pages for one publication.
+- A PDF or document cut off by the page or size cap before its first text is reported as cut short, not as having no text, and is read again once the cap is raised.
+- Cached search results end at the next document write and when a link is made or removed by hand. A failed rerank is reported and never cached, and a rerank keeps source weights and votes.
+- An unconfirmed Bedrock batch job is looked up before its requests are sent again, so they are not paid for twice. With `bedrock_batch_enabled = true`, run `make plan` and `make apply` once: the instance role gets the permission to list batch jobs. If you keep the role's policy yourself, add `bedrock:ListModelInvocationJobs` on `*` (UPGRADING.md).
+- Facts that differ in a name, version, path or sign are no longer merged as duplicates; the check reads the first 2,000 characters of each. It guards merging only. With `MEMRAIN_FACTS_DEDUP` and the paid classifier `MEMRAIN_FACTS_DEDUP_LLM` on (both are off by default), the classifier can still decide that a new fact replaces an older one. A new fact from a less trusted writer does not replace a more trusted one by itself: both stay until you decide.
+- The same claim added twice at the same moment leaves one row if entity, source, text, writer and speaker are the same.
+- Merging or renaming a page moves the source page of its facts.
+- A promise found by both the detector and the extractor is one row. Promises written without an "I", before a question mark, in German or in Russian are found. A group chat message owes a reply only when it is meant for you, and invitations nobody waits for close.
+- An all-day event or due date stays on its own day in every time zone.
+- A digest email refused for a temporary reason is tried again the same morning; one with an unknown outcome is not sent twice. Only addresses that can be sent to are accepted.
+- A vague Telegram reply asks which digest items it means, also when it names a number that does not match. "Only 1, not 2" can no longer close item 2, "Done 1, 2 isn't done" is asked about, and the 2 in "at 2:30", "at 2 p.m.", "on 2.12.", "on 2/12" or "2,50 €" is not read as item 2.
+- Session transcripts keep what you type after a slash command, and a session that could not be stored is tried again. To add it to sessions you imported before, run `transcripts ingest` once without `--since`; it writes over edited and deleted transcript pages of that path. A log that was pushed before no longer gets a second job for the same bytes; push it again once the session went on.
+- `lint --fix` leaves code blocks alone, and an unquoted `agent run` task keeps every word.
+- `deploy/deploy.sh` moves the code index checkout to the deployed commit, but only a checkout of this same project.
+- `memrain migrate-engine` refuses a destination that any Memrain command has already started on, before it copies anything. It also refuses a destination that already holds pages, or a record of deleted ones: a second copy would undo every change and deletion made there. To go on with a copy that stopped halfway, or that left tables out, add `--resume`.
+- The README, SECURITY.md and docs/HOW-IT-WORKS.md say that a new install starts with the Ask chat and the reply judge on under a $1.00 daily cap, and the install guides name Bun as a prerequisite.
+
+### Migrations
+
+- Migration 253 adds the day a client secret ends to a saved OAuth app and the `client_secret_ending` notification. No stored row changes. It has a down file.
+
 ## [0.44.0] — 2026-12-22
 
 ### Added

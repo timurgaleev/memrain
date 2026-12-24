@@ -119,13 +119,22 @@ export async function embedStalePhase(
           continue;
         }
         attempted++;
-        await indexDocument(storage, {
+        const indexed = await indexDocument(storage, {
           sourcePath: row.source_path,
           text: file.text,
           // Keeps the local-read mark the guard relies on for an unowned row.
           mtimeMs: file.mtimeMs,
           expectOwner: row.source_id,
         });
+        // An unchanged chunk keeps its row, so its verified vector is dated here;
+        // otherwise the same document would be picked again on every tick.
+        await engine.query(
+          `UPDATE embeddings e SET created_at = NOW()
+             FROM chunks c
+            WHERE c.id = e.chunk_id AND c.document_id = $1
+              AND e.created_at < NOW() - ($2 || ' days')::interval`,
+          [indexed.documentId, String(staleDays)],
+        );
         result.reembedded++;
       } catch (e) {
         // Another source owns the row the write lands on: nothing this phase

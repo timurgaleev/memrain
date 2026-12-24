@@ -107,6 +107,8 @@ export function extractBody(root: GmailMimePart | undefined): { text: string; is
     if (p.mimeType === "multipart/alternative") alternatives.push(path);
     const data = typeof p.body?.data === "string" ? p.body.data : null;
     if (data === null) continue;
+    // A blank plain version says nothing its html twin could be left out for.
+    if (p.mimeType === "text/plain" && partText(p, data).trim() === "") continue;
     if (p.mimeType === "text/plain" || p.mimeType === "text/html") texts.push({ path, html: p.mimeType === "text/html", data, part: p });
   }
   const within = (path: string, alt: string) => path.startsWith(`${alt}.`);

@@ -36,6 +36,7 @@ import type { Engine } from "./engine/interface.ts";
 import type { Storage } from "./storage.ts";
 import { mergePage } from "./entity-merge.ts";
 import { ownerOnlyPageSlugs } from "./owner-only.ts";
+import { lockAccessRules } from "./folder-rules.ts";
 import {
   entityPageOf, findDuplicateGroups, readRejections, scanEntityNeighborhood, scanEntityPages, strictNameFold,
   type DuplicateClass, type DuplicateGroup, type DuplicateResult, type EntityKind, type EntityScan, type Rejection,
@@ -120,7 +121,7 @@ export async function planAutoMerges(engine: Engine, opts: { sourceId?: string }
   const { setAside, result } = all;
   const eligible: EligiblePair[] = [];
   for (const e of all.eligible) {
-    if (await readersDiffer(engine, e.g.members[0]!, e.g.members[1]!)) setAside.push({ source_id: e.g.source_id, group: e.g.id, members: e.g.members, reason: "readers_differ" });
+    if (await readersDiffer(engine, e.g.source_id, e.g.members[0]!, e.g.members[1]!)) setAside.push({ source_id: e.g.source_id, group: e.g.id, members: e.g.members, reason: "readers_differ" });
     else eligible.push(e);
   }
   const born = await createdAt(engine, eligible.flatMap(({ g }) => g.members.map((slug) => ({ source_id: g.source_id, slug }))));
@@ -143,15 +144,44 @@ export async function planAutoMerges(engine: Engine, opts: { sourceId?: string }
 /**
  * Why the two pages' readers could differ, or null. A merge moves the folded
  * page's facts and links to the kept page, under the kept page's visibility:
- * a different parent folder (folder rules) or a different owner-only lineage
- * could widen who reads them. A quarantined page never reaches here: the scan
- * reads live endpoints only (liveEndpointSql), under the merge's locks too.
+ * a different parent folder, a rule that covers one page only, a source shared
+ * with meeting participants, or a different lineage (owner-only, origins, what
+ * a model read to write the page) could widen who reads them. Rules count even
+ * while they are not enforced: they can be switched on later. A quarantined
+ * page never reaches here: the scan reads live endpoints only (liveEndpointSql), under the merge's locks too.
  */
-async function readersDiffer(engine: Engine, a: string, b: string): Promise<string | null> {
+async function readersDiffer(engine: Engine, sourceId: string, a: string, b: string): Promise<string | null> {
   const folder = (slug: string) => slug.slice(0, Math.max(0, slug.lastIndexOf("/")));
   if (folder(a) !== folder(b)) return "the pages sit in different folders";
   const closed = await ownerOnlyPageSlugs(engine, [a, b]);
   if (closed.has(a) !== closed.has(b)) return "the pages differ in owner-only lineage";
+  const r = await engine.query<{ participants: boolean; rules: boolean; origins: boolean; inputs: boolean }>(
+    // scope: operator-only compares who may read the two pages of a trusted dedupe pair, never what they hold
+    `WITH s(slug) AS (SELECT unnest(ARRAY[$2::text, $3::text])),
+     held AS (
+       SELECT s.slug,
+              (SELECT array_agg(r.rule_id ORDER BY r.rule_id) FROM access_rules r
+                WHERE r.source_id = $1
+                  AND CASE WHEN right(r.prefix, 1) = '/' THEN starts_with(lower(s.slug), r.prefix) OR lower(s.slug) = left(r.prefix, -1)
+                           ELSE lower(s.slug) = r.prefix END) AS rules,
+              (SELECT array_agg(o.origin_source_id ORDER BY o.origin_source_id) FROM derived_origins o
+                WHERE o.row_kind = 'page' AND o.row_id = s.slug) AS origins,
+              (SELECT array_agg(f.ref_kind || ':' || f.ref_id ORDER BY f.ref_kind, f.ref_id) FROM derived_origin_refs f
+                WHERE f.row_kind = 'page' AND f.row_id = s.slug) AS refs,
+              memrain_model_page_unvouched(s.slug, '{}') AS unvouched
+         FROM s)
+     SELECT EXISTS (SELECT 1 FROM meeting_participant_sources WHERE source_id = $1) AS participants,
+            x.rules IS DISTINCT FROM y.rules AS rules,
+            x.origins IS DISTINCT FROM y.origins AS origins,
+            (x.refs IS DISTINCT FROM y.refs OR x.unvouched <> y.unvouched)
+              AND (EXISTS (SELECT 1 FROM access_rules) OR EXISTS (SELECT 1 FROM meeting_participant_sources)) AS inputs
+       FROM held x, held y WHERE x.slug = $2 AND y.slug = $3`,
+    [sourceId, a, b],
+  );
+  const d = r.rows[0]!;
+  if (d.participants) return "the source is shared with meeting participants";
+  if (d.rules) return "a folder rule covers one of the pages only";
+  if (d.origins || d.inputs) return "the pages were built from different inputs";
   return null;
 }
 
@@ -185,7 +215,9 @@ async function recheckPair(tx: Engine, p: AutoMergePair): Promise<string | null>
   if (!now) return "the evidence changed since the plan: the pair no longer merges by itself";
   if (JSON.stringify(now.keys) !== JSON.stringify(p.keys) || now.strict !== strictNameFold(p.name)) return "the evidence changed since the plan";
   if (now.revisions[p.from] !== p.revisions.from || now.revisions[p.to] !== p.revisions.to) return "a page changed since the plan";
-  return readersDiffer(tx, p.from, p.to);
+  // Held to the merge's commit: a rule or a participant share lands before the check reads it, or after the merge.
+  await lockAccessRules(tx);
+  return readersDiffer(tx, p.source_id, p.from, p.to);
 }
 
 async function createdAt(engine: Engine, pages: Array<{ source_id: string; slug: string }>): Promise<Map<string, string>> {

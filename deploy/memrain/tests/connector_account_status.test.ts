@@ -19,6 +19,7 @@ import {
   createAccount,
   credentialMeta,
   deleteAccount,
+  listAccounts,
   markAccountSynced,
   markNeedsReconnect,
   setAccountEnabled,
@@ -30,7 +31,7 @@ import {
   readAccountRun,
   recordAccountRun,
 } from "../src/core/connectors/account-status.ts";
-import { openNotice } from "../src/core/connectors/sync-store.ts";
+import { openNotice, resolveNotice } from "../src/core/connectors/sync-store.ts";
 import { checkConnectorHealth } from "../src/core/connectors/health.ts";
 import { builtinProviders } from "../src/core/connectors/providers.ts";
 import { connectorRuntime } from "../src/core/connectors/runtime.ts";
@@ -273,6 +274,157 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(lapsed.detail).toContain("needs a reconnect");
       expect(lapsed.detail).toContain("likely the 7-day Testing-mode limit");
     } finally { await db.close(); }
+  });
+
+  // Value: protects=a published app's fresh grant is not dated as a Testing one; fails_when=the reading goes back to
+  // one account's own grant, or forgets the proof when the proving account goes; why_new=the other cases read one account;
+  // seam=none
+  describe("a grant of the same app that outlived the limit", () => {
+    const APP = "app-1.example.test";
+    const at = (iso: string) => Date.parse(iso);
+
+    async function seedGrant(e: Engine, label: string, consent: string, over: { app?: string | null; lastSuccess?: string } = {}) {
+      const a = await seedAccount(e, label);
+      const app = over.app === undefined ? APP : over.app;
+      await e.query(
+        `UPDATE connector_accounts SET enabled = true, last_success_at = $2::timestamptz, config = $3::text::jsonb WHERE id = $1`,
+        [a.id, over.lastSuccess ?? null, JSON.stringify(app === null ? {} : { oauth_client_id: app })],
+      );
+      await e.query(`UPDATE connector_credentials SET created_at = $2::timestamptz WHERE account_id = $1`, [a.id, consent]);
+      return a;
+    }
+    /** A sync that found the grant refused, as the engine and the runtime record it. */
+    async function refused(e: Engine, id: string, when: string) {
+      await markNeedsReconnect(e, id, "invalid_grant");
+      await openNotice(e, id, "needs_reconnect", "google account for source 'cal' needs a reconnect", new Date(when));
+      await recordAccountRun(e, id, result({ status: "auth_required", stop_reason: "needs_reconnect", http_status: 400 }), new Date(when));
+    }
+    async function reconnected(e: Engine, id: string, consent: string, lastSuccess: string) {
+      await resolveNotice(e, id, "needs_reconnect");
+      await e.query(`UPDATE connector_accounts SET status = 'active', status_reason = NULL, last_success_at = $2::timestamptz WHERE id = $1`, [id, lastSuccess]);
+      await e.query(`UPDATE connector_credentials SET created_at = $2::timestamptz WHERE account_id = $1`, [id, consent]);
+    }
+    const reading = async (e: Engine, id: string, now: string) => (await listAccountStatus(e, at(now))).find((r) => r.id === id)!.grant_expiry;
+
+    it("clears later grants of that app and keeps the reading of an earlier one", async () => {
+      const db = await open();
+      try {
+        const e = db.storage.engine();
+        const NOW = "2026-12-23T09:00:00Z";
+        // Consented before the app was published, and refused seven days later.
+        const drive = await seedGrant(e, "drive@example.test", "2026-12-07T14:30:00Z", { lastSuccess: "2026-12-14T14:00:00Z" });
+        await refused(e, drive.id, "2026-12-14T15:00:00Z");
+        // Consented after it, and still syncing.
+        const mail = await seedGrant(e, "mail@example.test", "2026-12-07T15:44:00Z", { lastSuccess: "2026-12-23T08:00:00Z" });
+        await seedGrant(e, "calendar@example.test", "2026-12-07T15:44:00Z", { lastSuccess: "2026-12-23T08:00:00Z" });
+        expect(await reading(e, drive.id, NOW)).toMatchObject({ state: "lapsed", expires_at: "2026-12-14T14:30:00.000Z" });
+        expect(await reading(e, mail.id, NOW)).toBeNull();
+
+        // Drive is connected again, on the published app.
+        await reconnected(e, drive.id, "2026-12-20T10:00:00Z", "2026-12-23T08:00:00Z");
+        expect(await reading(e, drive.id, NOW)).toBeNull();
+        expect(await reading(e, drive.id, "2026-12-25T12:00:00Z")).toBeNull();
+        // One page of the list reads the proof of an account that is not on it.
+        const page = (await listAccounts(e)).filter((a) => a.id === drive.id);
+        expect((await listAccountStatus(e, at(NOW), page)).map((r) => r.grant_expiry)).toEqual([null]);
+      } finally { await db.close(); }
+    });
+
+    it("explains a real lapse whatever the app proved, and warns again until a later grant outlives the limit", async () => {
+      const db = await open();
+      try {
+        const e = db.storage.engine();
+        // A person inside the organization that trusts the app: this grant keeps working.
+        const inside = await seedGrant(e, "inside@example.test", "2026-12-07T15:44:00Z", { lastSuccess: "2026-12-23T08:00:00Z" });
+        await recordAccountRun(e, inside.id, result(), new Date("2026-12-23T08:00:00Z"));
+        // One outside it: silent up to the end, then refused at seven days.
+        const outside = await seedGrant(e, "outside@example.test", "2026-12-20T10:00:00Z", { lastSuccess: "2026-12-27T09:00:00Z" });
+        expect(await reading(e, outside.id, "2026-12-25T12:00:00Z")).toBeNull();
+        await refused(e, outside.id, "2026-12-27T11:00:00Z");
+        expect(await reading(e, outside.id, "2026-12-27T12:00:00Z")).toMatchObject({ state: "lapsed", expires_at: "2026-12-27T10:00:00.000Z" });
+
+        // The grant that keeps working proves nothing more, however often it syncs.
+        await reconnected(e, outside.id, "2026-12-28T10:00:00Z", "2027-01-02T09:00:00Z");
+        await e.query(`UPDATE connector_accounts SET last_success_at = '2027-01-02T09:00:00Z' WHERE id = $1`, [inside.id]);
+        await recordAccountRun(e, inside.id, result(), new Date("2027-01-02T09:00:00Z"));
+        expect(await reading(e, inside.id, "2027-01-02T12:00:00Z")).toBeNull();
+        expect(await reading(e, outside.id, "2027-01-02T12:00:00Z")).toMatchObject({ state: "upcoming", due_soon: true });
+
+        // Only a grant issued after the lapse does, and that proof is kept over the older grant's next run.
+        await e.query(`UPDATE connector_accounts SET last_success_at = '2027-01-05T09:00:00Z' WHERE id = ANY($1::uuid[])`, [[inside.id, outside.id]]);
+        await recordAccountRun(e, outside.id, result(), new Date("2027-01-05T09:00:00Z"));
+        await recordAccountRun(e, inside.id, result(), new Date("2027-01-05T09:00:00Z"));
+        await deleteAccount(e, outside.id);
+        const next = await seedGrant(e, "next@example.test", "2027-01-05T10:00:00Z");
+        expect(await reading(e, next.id, "2027-01-10T12:00:00Z")).toBeNull();
+      } finally { await db.close(); }
+    });
+
+    it("keeps the proof when a grant is refused early, or after it outlived the limit itself", async () => {
+      const db = await open();
+      try {
+        const e = db.storage.engine();
+        await seedGrant(e, "mail@example.test", "2026-12-07T15:44:00Z", { lastSuccess: "2026-12-23T08:00:00Z" });
+        const early = await seedGrant(e, "early@example.test", "2026-12-20T10:00:00Z", { lastSuccess: "2026-12-22T09:00:00Z" });
+        await refused(e, early.id, "2026-12-22T11:00:00Z");
+        const late = await seedGrant(e, "late@example.test", "2026-12-08T10:00:00Z", { lastSuccess: "2026-12-22T09:00:00Z" });
+        await refused(e, late.id, "2026-12-22T11:00:00Z");
+        // Out of sync for weeks and found refused then: that says nothing about the seven days.
+        const idle = await seedGrant(e, "idle@example.test", "2026-12-08T10:00:00Z", { lastSuccess: "2026-12-08T11:00:00Z" });
+        await refused(e, idle.id, "2026-12-22T11:00:00Z");
+        const fresh = await seedGrant(e, "fresh@example.test", "2026-12-20T10:00:00Z");
+        for (const a of [early, late, idle, fresh]) expect(await reading(e, a.id, "2026-12-25T12:00:00Z")).toBeNull();
+      } finally { await db.close(); }
+    });
+
+    it("says nothing about another app, or an account that never stored its app", async () => {
+      const db = await open();
+      try {
+        const e = db.storage.engine();
+        await seedGrant(e, "mail@example.test", "2026-12-07T15:44:00Z", { lastSuccess: "2026-12-23T08:00:00Z" });
+        await seedGrant(e, "old@example.test", "2026-12-01T10:00:00Z", { app: null, lastSuccess: "2026-12-23T08:00:00Z" });
+        const other = await seedGrant(e, "other@example.test", "2026-12-20T10:00:00Z", { app: "app-2.example.test" });
+        const unknown = await seedGrant(e, "unknown@example.test", "2026-12-20T10:00:00Z", { app: null });
+        for (const a of [other, unknown]) {
+          expect(await reading(e, a.id, "2026-12-25T12:00:00Z")).toMatchObject({ state: "upcoming", due_soon: true });
+        }
+      } finally { await db.close(); }
+    });
+
+    it("keeps the proof after the account that gave it is reconnected or deleted", async () => {
+      const db = await open();
+      try {
+        const e = db.storage.engine();
+        const mail = await seedGrant(e, "mail@example.test", "2026-12-07T15:44:00Z", { lastSuccess: "2026-12-23T08:00:00Z" });
+        await recordAccountRun(e, mail.id, result(), new Date("2026-12-23T08:00:00Z"));
+        // Reconnected: its own grant is new, and nothing else has outlived the limit.
+        await e.query(`UPDATE connector_credentials SET created_at = '2026-12-23T09:00:00Z' WHERE account_id = $1`, [mail.id]);
+        expect(await reading(e, mail.id, "2026-12-28T10:00:00Z")).toBeNull();
+        // A later proof does not move the earliest one.
+        await e.query(`UPDATE connector_accounts SET last_success_at = '2027-01-10T08:00:00Z' WHERE id = $1`, [mail.id]);
+        await recordAccountRun(e, mail.id, result(), new Date("2027-01-10T08:00:00Z"));
+        await deleteAccount(e, mail.id);
+        const drive = await seedGrant(e, "drive@example.test", "2026-12-20T10:00:00Z");
+        expect(await reading(e, drive.id, "2026-12-25T12:00:00Z")).toBeNull();
+        const other = await seedGrant(e, "other@example.test", "2026-12-20T10:00:00Z", { app: "app-2.example.test" });
+        expect(await reading(e, other.id, "2026-12-25T12:00:00Z")).toMatchObject({ state: "upcoming" });
+      } finally { await db.close(); }
+    });
+
+    it("keeps doctor and the CLI line quiet too", async () => {
+      const db = await open();
+      try {
+        const e = db.storage.engine();
+        const ago = (days: number) => new Date(Date.now() - days * DAY).toISOString();
+        await seedGrant(e, "mail@example.test", ago(16), { lastSuccess: ago(0) });
+        const drive = await seedGrant(e, "drive@example.test", ago(5.5), { lastSuccess: ago(0) });
+        const doctor = await checkConnectorHealth(e);
+        expect(doctor.status).toBe("ok");
+        expect(doctor.detail).not.toContain("Testing");
+        const row = (await listAccountStatus(e)).find((r) => r.id === drive.id)!;
+        expect(accountStatusLine(row).join("\n")).not.toContain("Testing");
+      } finally { await db.close(); }
+    });
   });
 
   it("records a run stopped by the account's cap, so status does not keep showing the last good run", async () => {

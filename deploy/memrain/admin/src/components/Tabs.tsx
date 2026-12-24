@@ -7,11 +7,13 @@ import { nextTab } from "../lib/tabs.ts";
  * points at it with aria-controls. Arrow keys, Home and End
  * move between tabs, as the WAI-ARIA tabs pattern expects.
  */
-export function Tabs({ label, titles, selected, onSelect, children }: {
+export function Tabs({ label, titles, selected, onSelect, page = false, children }: {
   label: string;
   titles: readonly string[];
   selected: number;
   onSelect: (i: number) => void;
+  /** The tabs split a whole page: they stand above its title, where the links between pages stand. */
+  page?: boolean;
   children: ReactNode;
 }) {
   const base = useId();
@@ -25,7 +27,7 @@ export function Tabs({ label, titles, selected, onSelect, children }: {
   };
   return (
     <>
-      <div className="tabs" role="tablist" aria-label={label} onKeyDown={onKeyDown}>
+      <div className={`tabs${page ? " tabs-page" : ""}`} role="tablist" aria-label={label} onKeyDown={onKeyDown}>
         {titles.map((t, i) => (
           <button
             key={t}
@@ -43,7 +45,7 @@ export function Tabs({ label, titles, selected, onSelect, children }: {
           </button>
         ))}
       </div>
-      <div role="tabpanel" id={`${base}-panel`} aria-labelledby={`${base}-tab-${selected}`} className="tab-panel">
+      <div role="tabpanel" id={`${base}-panel`} aria-labelledby={`${base}-tab-${selected}`} className={page ? undefined : "tab-panel"}>
         {children}
       </div>
     </>

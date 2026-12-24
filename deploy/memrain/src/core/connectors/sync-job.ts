@@ -48,7 +48,7 @@ export function connectorSyncJobId(accountId: string, now: number, intervalMinut
 }
 
 export function connectorSyncHandler(storage: Storage, runtime: ConnectorSyncRuntime): JobHandler {
-  return async (payload: Record<string, unknown>, _ctx: { job: JobRow }) => {
+  return async (payload: Record<string, unknown>, ctx: { job: JobRow; signal?: AbortSignal }) => {
     const { accountId, sourceId } = payload;
     if (accountId !== undefined) {
       if (typeof accountId !== "string" || !UUID_RE.test(accountId)) {
@@ -61,24 +61,31 @@ export function connectorSyncHandler(storage: Storage, runtime: ConnectorSyncRun
       if (sourceId !== account.sourceId) {
         throw new UnrecoverableJobError(`connector_sync payload must name the source of account ${accountId}`);
       }
-      return { ...await runConnectorSync(storage, account, runtime.depsFor(account)) };
+      const result = await runConnectorSync(storage, account, { ...runtime.depsFor(account), signal: ctx.signal });
+      ctx.signal?.throwIfAborted();
+      return { ...result };
     }
     if (typeof sourceId !== "string" || sourceId === "") {
       throw new UnrecoverableJobError("connector_sync payload needs an accountId (uuid) or a sourceId");
     }
     const accounts: Array<Record<string, unknown>> = [];
     for (const account of await runtime.runnableAccounts(sourceId)) {
-      let deps: SyncDeps;
+      // One account's failure must not stop the source's others; its run record says it failed (runConnectorSync).
       try {
-        deps = runtime.depsFor(account);
+        accounts.push({ ...await runConnectorSync(storage, account, { ...runtime.depsFor(account), signal: ctx.signal }) });
+        ctx.signal?.throwIfAborted();
       } catch (e) {
-        if (!(e instanceof ProviderCannotSyncError)) throw e;
-        // One account this build cannot sync must not stop the source's others.
-        console.warn(`[connector_sync] skipping account ${account.id} of source '${sourceId}': ${e.message}`);
-        accounts.push({ account_id: account.id, provider: account.provider, status: "skipped", stop_reason: "provider_cannot_sync", error: e.message });
-        continue;
+        if (ctx.signal?.aborted) throw e;
+        const base = { account_id: account.id, provider: account.provider };
+        if (e instanceof ProviderCannotSyncError) {
+          console.warn(`[connector_sync] skipping account ${account.id} of source '${sourceId}': ${e.message}`);
+          accounts.push({ ...base, status: "skipped", stop_reason: "provider_cannot_sync", error: e.message });
+          continue;
+        }
+        const name = e instanceof Error ? e.name : "error";
+        console.warn(`[connector_sync] account ${account.id} of source '${sourceId}' failed (${name}); the source's other accounts still run`);
+        accounts.push({ ...base, status: "partial", stop_reason: "run_failed", error: name });
       }
-      accounts.push({ ...await runConnectorSync(storage, account, deps) });
     }
     return { source_id: sourceId, accounts };
   };

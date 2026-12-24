@@ -88,6 +88,7 @@ describe("markdown walks", () => {
     try {
       await runIntegrity({ vault: root });
     } finally {
+      process.exitCode = 0; // runIntegrity reports its findings through it; this file reads the log
       console.log = origLog;
       if (saved === undefined) delete process.env.MEMRAIN_CONFIG_PATH;
       else process.env.MEMRAIN_CONFIG_PATH = saved;

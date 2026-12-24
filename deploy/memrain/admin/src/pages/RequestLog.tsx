@@ -3,6 +3,10 @@ import { api } from "../api";
 import { useDebounced } from "../hooks.ts";
 import { PageIntro } from "../components/PageIntro.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
+import { errorSentence } from "../lib/error-text.ts";
+import { fmtInt, fmtTime } from "../lib/format.ts";
+import { advancedHref } from "../lib/features.ts";
+import { workName } from "../lib/work-names.ts";
 
 interface Row {
   id: number;
@@ -27,7 +31,7 @@ export function RequestLogPage() {
     setLoading(true);
     return api.requests(page, agentFilter || undefined)
       .then((d: Data) => { setData(d); setError(""); })
-      .catch((e) => setError(String(e.message ?? e)))
+      .catch((e) => setError(errorSentence(e)))
       .finally(() => setLoading(false));
   };
 
@@ -35,68 +39,73 @@ export function RequestLogPage() {
 
   const pages = data ? Math.max(1, Math.ceil(data.total / data.per_page)) : 1;
 
+  const keep = <>{" "}<a href={advancedHref("MEMRAIN_REQUEST_LOG_RETENTION_DAYS")}>Change</a></>;
+
   return (
     <>
       <h1 className="page-title">Request log</h1>
       <PageIntro>
         Every call an app made to the brain, and whether it worked.{" "}
         <InfoTip label="Request log">
-          Each row is one tool call: who called, which tool, how long it took and whether it worked. Your own clicks in
-          this panel are not counted.
+          Each row is one call: which app made it, what it asked for, how long the answer took and whether it worked.
+          Your own clicks in this panel are not counted.
         </InfoTip>
         {data?.db_enabled === false && (
-          <> Some calls are not logged on this server. <InfoTip label="Which calls are logged">Calls from an app with its own key (an OAuth client or a personal access token) are always logged. Calls with the server's shared key, or from inside the server, are logged only when <code>MEMRAIN_REQUEST_LOG_DB</code> is on.</InfoTip></>
+          <> Some calls are not logged on this server. <InfoTip label="Which calls are logged">Calls from an app with its own key or sign-in are always logged. Calls with the server's shared key, or from inside the server, are logged only when the setting <a href={advancedHref("MEMRAIN_REQUEST_LOG_DB")}>Request log</a> is on.</InfoTip></>
         )}
         {data && data.retention_days !== undefined && (
           data.retention_days === null
-            ? <> Rows are kept forever (<code>MEMRAIN_REQUEST_LOG_RETENTION_DAYS=0</code>).</>
-            : <> Rows older than {data.retention_days} days are deleted (<code>MEMRAIN_REQUEST_LOG_RETENTION_DAYS</code>).</>
+            ? <> Calls are kept forever.{keep}</>
+            : <> Calls older than {data.retention_days} days are deleted.{keep}</>
         )}
       </PageIntro>
       <div className="filter-bar filter-wrap">
         <label className="field">
-          <span>Agent</span>
+          <span>App</span>
           <input
             value={agent}
             onChange={(e) => setAgent(e.target.value)}
-            placeholder="all agents"
+            placeholder="all apps"
             list="known-agents"
-            aria-label="Filter by agent name"
+            aria-label="Filter by app name"
           />
           <datalist id="known-agents"><option value="admin-panel" /></datalist>
         </label>
         {agent && <button className="btn-link" onClick={() => setAgent("")}>Clear</button>}
       </div>
-      {error && <div className="warning-bar">{error}</div>}
+      {error && <div className="tile-error" role="alert"><span>{error}</span><button className="btn-link" onClick={() => void load(data?.page ?? 1)}>Retry</button></div>}
 
       {data === null ? (
         loading ? <div className="skeleton" aria-busy="true" aria-label="Loading"><span /><span /><span /></div> : null
       ) : data.rows.length === 0 ? (
-        <div className="feed-empty">{agentFilter ? `No requests from “${agentFilter}”.` : <>No calls yet. They appear once an app connects. <a href="#agents">Connect an app</a></>}</div>
+        <div className="feed-empty">{agentFilter ? `No calls from “${agentFilter}”.` : <>No calls yet. They appear once an app connects. <a href="#agents">Connect an app</a></>}</div>
       ) : (
         <div className={loading ? "is-loading" : undefined}>
           <div className="table-wrap">
-            <table>
+            <table className="stack-table">
               <thead>
-                <tr><th>Time</th><th>Agent</th><th>Operation</th><th className="num">Latency</th><th>Status</th></tr>
+                <tr><th>App</th><th>Asked for</th><th>Result</th><th className="num">Took</th><th>When</th></tr>
               </thead>
               <tbody>
                 {data.rows.map((r) => (
-                  <tr key={r.id} title={r.error_message ?? undefined}>
-                    <td className="text-secondary">{new Date(r.created_at).toLocaleString()}</td>
-                    <td className="mono">{r.agent_name ?? "—"}</td>
-                    <td className="mono">{r.operation}</td>
-                    <td className="mono num">{r.latency_ms == null ? "—" : `${r.latency_ms} ms`}</td>
-                    <td><span className={`badge badge-${r.status === "success" ? "success" : "error"}`}>{r.status}</span></td>
+                  <tr key={r.id}>
+                    <th scope="row">{r.agent_name ?? "No name"}</th>
+                    <td data-label="Asked for" title={r.operation}>{workName(r.operation)}</td>
+                    <td data-label="Result">
+                      <span className={`badge badge-${r.status === "success" ? "success" : "error"}`}>{r.status === "success" ? "Worked" : "Failed"}</span>
+                      {r.error_message && <div className="muted small">{r.error_message.replace(/^[a-z]+(_[a-z]+)+$/, (code) => code.replaceAll("_", " "))}</div>}
+                    </td>
+                    <td data-label="Took" className="num">{r.latency_ms == null ? "—" : r.latency_ms < 1000 ? `${fmtInt(r.latency_ms)} ms` : `${(r.latency_ms / 1000).toFixed(1)} s`}</td>
+                    <td data-label="When" className="text-secondary">{fmtTime(r.created_at)}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
           <div className="pagination">
-            <button disabled={loading || data.page <= 1} onClick={() => load(data.page - 1)}>← Prev</button>
-            <span>Page {data.page} / {pages} · {data.total} total</span>
-            <button disabled={loading || data.page >= pages} onClick={() => load(data.page + 1)}>Next →</button>
+            <button disabled={loading || data.page <= 1} onClick={() => load(data.page - 1)}>← Newer</button>
+            <span>Page {data.page} of {pages}, {fmtInt(data.total)} calls</span>
+            <button disabled={loading || data.page >= pages} onClick={() => load(data.page + 1)}>Older →</button>
           </div>
         </div>
       )}

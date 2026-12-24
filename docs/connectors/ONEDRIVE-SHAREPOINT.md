@@ -34,14 +34,17 @@ shares or deletes a file. Every request it sends to Microsoft Graph is a read.
   flagged as malware (`malware`), and a password-protected or textless file
   (`extract_encrypted`, `extract_empty`; a scanned PDF has no text layer).
   Such a file cannot be read until it changes: it is not downloaded again
-  while it stays the same, and is read again as soon as it changes. When an
+  while it stays the same, and is read again as soon as it changes. A file
+  whose text starts past an extraction cap (`extract_cut_short`) is read again
+  once the cap is raised and the listing names it, like an `oversize` one.
+  When an
   update teaches Memrain new file types, the drive is listed again on its
   next run, at the pace of a first sync (`MEMRAIN_CONNECTOR_BACKFILL_*`), and
   files skipped as `unsupported_type` or `extract_unsupported` are read then,
   unchanged. Each run
   counts them as `skipped`, and the reason stays on the account's item
   (`skipped: <code>: <reason>`).
-- **Held with a reason**, one held item each on the account (the Connections
+- **Held with a reason**, one held item each on the account (the Sources
   page counts them): a damaged file, an extraction that ran out of time, and
   one Graph refuses to read; these are tried again. A file that had a page
   and turns unreadable for one of the reasons above is held too, and keeps
@@ -147,7 +150,7 @@ company's sites, which you choose after connecting ([step 5](#5-choose-the-share
 
 ### 4. Connect and turn sync on
 
-1. On the **Connections** page, under **Files**, tick **OneDrive**,
+1. On the **Sources** page, under **Files**, tick **OneDrive**,
    **SharePoint libraries** or both, pick the drive source under **Into
    source**, and choose the button, which names what will be read (**Connect
    OneDrive**, **Connect SharePoint** or **Connect OneDrive and SharePoint**).
@@ -178,7 +181,7 @@ again with the service ticked: an earlier grant does not carry them.
 
 ### 5. Choose the SharePoint sites
 
-On the **Connections** page, choose **SharePoint sites** on the account. The
+On the **Sources** page, choose **SharePoint sites** on the account. The
 list is what Microsoft's site search (`GET /sites?search=*`) finds with the
 account's own access, up to 200 sites. Tick the sites whose document libraries
 should be read and choose **Save sites**: only the sites you tick are read, at
@@ -234,7 +237,7 @@ To stop them, choose **Turn sync off** on the account.
 `MEMRAIN_CONNECTORS_ENABLED=0` stops every connector. Disconnecting deletes the
 stored token; withdraw the consent itself at Microsoft
 ([MICROSOFT.md](./MICROSOFT.md#withdrawing-access)). Pages already synced stay
-in the brain unless you also delete the account's data from the Connections
+in the brain unless you also delete the account's data from the Sources
 page.
 
 ## Verification

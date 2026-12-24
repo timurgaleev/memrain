@@ -19,9 +19,11 @@ Your notes, decisions, mail, meetings and code, searchable from Claude, ChatGPT,
 **Memrain Lite is one person's memory for their AI agents.** It is free and
 open source (MIT) and runs in your own AWS account, so you pay only your AWS
 bill: about $52 a month for the server and database, plus embedding calls and,
-if you switch them on, Claude model calls on Bedrock. Every feature that calls
-a Claude model is off until you turn it on, and the background ones wait for a
-daily cap you set. **To start, follow
+Claude model calls on Bedrock. Every feature that calls a Claude model is off
+until you turn it on, and the background ones wait for a daily cap you set. One
+exception: a brand-new install starts with a $1.00 daily cap, the Ask chat and
+the reply judge switched on (with connected accounts and background tasks), and
+each of these can be switched off in Settings. **To start, follow
 [docs/QUICKSTART.md](./docs/QUICKSTART.md).**
 
 ## Editions
@@ -75,7 +77,7 @@ search them. Each result points to the exact page it came from.
   ([docs/connectors/ENABLE.md](./docs/connectors/ENABLE.md)). PDF, Word, Excel,
   PowerPoint and Outlook files become text.
 - **Open loops.** Replies you owe, replies you wait for and promises, found in
-  your mail, chats and calendars without a model call
+  your mail, chats and calendars
   ([docs/connectors/LOOPS.md](./docs/connectors/LOOPS.md)).
 - **Code index.** Definitions, callers, references and blast radius for
   TypeScript, Python and Go.
@@ -128,9 +130,10 @@ chat-model call. The full pipeline is in
 ## Get started
 
 **Self-host (free software; you pay your AWS bill).** You need an AWS account
-with Bedrock access, Terraform, the AWS CLI, an S3 bucket for Terraform state,
-and a domain on Cloudflare (or on Route53, with the Caddy option). Fork the repo
-to your GitHub account, then:
+with Bedrock access, Terraform, the AWS CLI, [Bun](https://bun.sh) (the audit
+that `make plan` runs first needs it), an S3 bucket for Terraform state, and a
+domain on Cloudflare (or on Route53, with the Caddy option). Fork the repo to
+your GitHub account, then:
 
 ```bash
 git clone https://github.com/<your-github-username>/memrain.git && cd memrain

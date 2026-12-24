@@ -29,6 +29,45 @@ export function fmtAgo(iso: string | null, now: number): string {
   return `${Math.floor(s / 86400)}d ago`;
 }
 
+/** A moment in a list, short enough for a table: "9 Nov, 12:30"; another year is named. */
+export function fmtTime(iso: string, now = new Date()): string {
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return "—";
+  const year = d.getFullYear() === now.getFullYear() ? {} : { year: "numeric" as const };
+  return d.toLocaleString("en-GB", { day: "numeric", month: "short", ...year, hour: "2-digit", minute: "2-digit" });
+}
+
+/** A day on screen, the same everywhere: "4 Nov"; another year is named. */
+export function fmtDate(iso: string, now = new Date(), timeZone?: "UTC"): string {
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return "—";
+  const same = timeZone === undefined ? d.getFullYear() === now.getFullYear() : d.getUTCFullYear() === now.getUTCFullYear();
+  const year = same ? {} : { year: "numeric" as const };
+  return d.toLocaleDateString("en-GB", { day: "numeric", month: "short", ...year, timeZone });
+}
+
+/** What an account is and what it brings in; a provider with one service of the same name is said once. */
+export function accountKind(provider: string, services: readonly string[]): string {
+  const brings = services.join(", ");
+  return brings === "" || brings.toLowerCase() === provider.toLowerCase() ? provider : `${provider} · ${brings}`;
+}
+
+/** "works_at" as "works at"; a wikilink as what it is. */
+export const kindOfLink = (type: string) => (type === "wikilink" ? "link in the text" : type.replace(/[_-]+/g, " "));
+
+/** A scheduled run's window ("2026-11-10", "2026-11-10T07:00") in the schedule's own zone, so it is read as written. */
+export function fmtWindow(w: string): string {
+  const m = /^(\d{4}-\d\d-\d\d)(?:T(\d\d)(?::(\d\d))?)?/.exec(w);
+  if (!m) return w;
+  const day = new Date(`${m[1]}T00:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" });
+  return m[2] ? `${day}, ${m[2]}:${m[3] ?? "00"}` : day;
+}
+
+/** A due date: a value with no time (UTC midnight) is that calendar day for every reader, one with a time is local. */
+export function fmtDue(iso: string, now = new Date()): string {
+  return fmtDate(iso, now, new Date(iso).getTime() % 86_400_000 === 0 ? "UTC" : undefined);
+}
+
 export function lastSegment(slug: string, max = 18): string {
   const parts = slug.split("/").filter((p) => p !== "");
   const seg = parts[parts.length - 1] ?? slug;

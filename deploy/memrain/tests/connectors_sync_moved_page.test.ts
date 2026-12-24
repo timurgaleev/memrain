@@ -12,6 +12,8 @@ import { OperationError } from "../src/core/operation-error.ts";
 import { runConnectorSync, type SyncAccount, type SyncAdapter, type SyncDeps, type UpstreamDeletion } from "../src/core/connectors/sync-engine.ts";
 import { deterministicEmbed } from "./det-embed.ts";
 import { fakeClock } from "./github-recorded.ts";
+import type { Engine } from "../src/core/engine/interface.ts";
+import { acquireWorkerLock } from "../src/core/jobs/worker-lock.ts";
 import type { Storage } from "../src/core/storage.ts";
 
 const ORIGIN = ["https://api", "provider", "test"].join(".");
@@ -29,7 +31,7 @@ function adapter(slug: () => string, version: () => string): SyncAdapter {
   };
 }
 
-function deps(a: SyncAdapter, onDelete: (item: UpstreamDeletion) => Promise<void>): SyncDeps {
+function deps(a: SyncAdapter, onDelete: (item: UpstreamDeletion, fence: (tx: Engine) => Promise<void>) => Promise<void>): SyncDeps {
   const clock = fakeClock();
   return {
     adapter: a,
@@ -38,7 +40,7 @@ function deps(a: SyncAdapter, onDelete: (item: UpstreamDeletion) => Promise<void
       origin: ORIGIN, tokenSource, fetch: async () => Response.json({}), now: clock.now, sleep: clock.sleep, maxRetries: 0,
     }),
     accounts: { markNeedsReconnect: async () => {} },
-    onUpstreamDelete: async (_s: Storage, item) => onDelete(item),
+    onUpstreamDelete: async (_s: Storage, item, fence) => onDelete(item, fence),
     embedFn: async (t: string) => deterministicEmbed(t),
     env: { MEMRAIN_CONNECTORS_ENABLED: "1" },
   };
@@ -71,6 +73,31 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(ok.counts.items_failed).toBe(0);
       expect(retired).toEqual(["mail/acct/2026-09/t1"]);
       expect((await row()).page_slug).toBe("mail/acct/2026-11/t1");
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=the page a newer run made current again from the run it replaced; fails_when=the old page's delete
+  // commits without asking whether the run still holds the account; why_new=the checks before it can all pass first.
+  it("a run that lost the account while retiring the old page takes the delete back and settles nothing", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      await registerSource(e, { id: SOURCE, kind: "mailbox", pathPrefix: "mail/" });
+      await e.query(`INSERT INTO connector_accounts (id, source_id, provider, principal_ref, account_label) VALUES ($1, $2, 'test', 'admin:operator', 'owner@example.test')`, [ACCOUNT_ID, SOURCE]);
+      const old = "mail/acct/2026-09/t1";
+      await runConnectorSync(db.storage, account, deps(adapter(() => old, () => "1"), async () => {}));
+      const lock = `connector-sync:${ACCOUNT_ID}`;
+      const res = await runConnectorSync(db.storage, account, deps(adapter(() => "mail/acct/2026-11/t1", () => "2"), async (item, fence) => {
+        await e.query(`UPDATE worker_lock SET heartbeat_at = NOW() - INTERVAL '1 day' WHERE id = $1`, [lock]);
+        expect(await acquireWorkerLock(e, lock, "next-run", 900)).toBe(true);
+        await e.transaction(async (tx) => {
+          await tx.query(`UPDATE pages SET deleted_at = NOW() WHERE slug = $1`, [item.pageSlug]);
+          await fence(tx);
+        });
+      }));
+      expect(res.stop_reason).toBe("lock_lost");
+      expect((await e.query(`SELECT 1 FROM pages WHERE slug = $1 AND deleted_at IS NULL`, [old])).rows).toHaveLength(1);
+      expect((await e.query(`SELECT page_slug, external_version FROM connector_items WHERE account_id = $1`, [ACCOUNT_ID])).rows).toEqual([{ page_slug: old, external_version: "1" }]);
     } finally { await db.close(); }
   });
 });

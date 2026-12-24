@@ -81,6 +81,11 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const open = await listEdgeContradictions(storage.engine());
       expect(open.map((o) => [o.subject_slug, o.link_type, o.a_slug, o.b_slug])).toEqual([["people/ann", "works_at", "companies/acme", "companies/beta"]]);
 
+      // One of the two links ended: the pair leaves the list by itself, and comes back only if the link does.
+      await storage.engine().query(`UPDATE links SET valid_until = CURRENT_DATE WHERE target_slug = 'companies/beta'`);
+      expect(await listEdgeContradictions(storage.engine())).toEqual([]);
+      await storage.engine().query(`UPDATE links SET valid_until = NULL WHERE target_slug = 'companies/beta'`);
+
       const again = await runEdgeContradictionsPhase(storage.engine(), { llmFn: judge(CONFLICT), env: {} });
       expect(again.skippedKnown).toBe(1);
       expect(calls).toBe(1);
@@ -185,6 +190,29 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const r = await runEdgeContradictionsPhase(e, { llmFn: judge(CONFLICT), env: {} });
       expect(calls).toBe(0);
       expect(r.subjects).toBe(0);
+    });
+
+    it("the list drops a pair the phase would no longer read: a deleted, held or opted-out page, or links left in two sources", async () => {
+      // Value: protects=the owner is never asked about a pair whose page or link is gone; fails_when=the list and the
+      // phase disagree on which links are live; why_new=only an ended link was covered; seam=none
+      const e = storage.engine();
+      await runEdgeContradictionsPhase(e, { llmFn: judge(CONFLICT), env: {} });
+      const open = async () => (await listEdgeContradictions(e)).length;
+      expect(await open()).toBe(1);
+      for (const [gone, back] of [
+        [`UPDATE pages SET deleted_at = now() WHERE slug = 'companies/beta'`, `UPDATE pages SET deleted_at = NULL WHERE slug = 'companies/beta'`],
+        [`UPDATE pages SET deleted_at = now() WHERE slug = 'people/ann'`, `UPDATE pages SET deleted_at = NULL WHERE slug = 'people/ann'`],
+        [`INSERT INTO documents (id, source_path, source_id, frontmatter) VALUES ('beta-held', 'page://companies/beta', 'default', '{"quarantine": {"reason": "x"}}'::jsonb)`, `DELETE FROM documents WHERE id = 'beta-held'`],
+        [`UPDATE pages SET markdown_body = E'---\nfacts_extraction: false\n---\nBeta' WHERE slug = 'companies/beta'`, `UPDATE pages SET markdown_body = 'Beta' WHERE slug = 'companies/beta'`],
+      ] as const) {
+        await e.query(gone);
+        expect([gone, await open()]).toEqual([gone, 0]);
+        await e.query(back);
+        expect([back, await open()]).toEqual([back, 1]);
+      }
+      await e.query(`INSERT INTO sources (id, kind, path_prefix) VALUES ('work', 'other', 'work/')`);
+      await e.query(`UPDATE links SET source_id = 'work' WHERE target_slug = 'companies/beta'`);
+      expect(await open()).toBe(0);
     });
 
     it("makes no call once the day's spend reached its cap", async () => {

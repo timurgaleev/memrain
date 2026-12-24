@@ -201,7 +201,7 @@ describe("chat turn (P5-C1)", () => {
     expect(user.slice(open, at)).not.toContain("</external_content>");
 
     const plain = stub(() => answer([]));
-    await runThink(storage, { question: "anything", sonnetFn: plain.fn, embedFn: null, embedQuery: deterministicEmbedQuery });
+    await runThink(storage, { fenceOwnerOnly: false, question: "anything", sonnetFn: plain.fn, embedFn: null, embedQuery: deterministicEmbedQuery });
     expect(s.calls[0]!.system).toBe(plain.calls[0]!.system);
   });
 
@@ -428,7 +428,7 @@ describe("chat turn (P5-C1)", () => {
     await page("people/acme", "Acme is a vendor.", "mail");
     const ev = await addTimelineEvent(storage, { slug: "people/acme", occurred_at: "2026-10-01T00:00:00Z", event: "Acme moved to a new bank", source_id: "mail" });
     const s = stub(() => answer(["page://mail/people/acme"]));
-    const r = await runThink(storage, { question: "when did acme change banks?", anchors: ["people/acme"], sonnetFn: s.fn, embedFn: null, embedQuery: deterministicEmbedQuery });
+    const r = await runThink(storage, { fenceOwnerOnly: false, question: "when did acme change banks?", anchors: ["people/acme"], sonnetFn: s.fn, embedFn: null, embedQuery: deterministicEmbedQuery });
     expect(s.calls[0]!.user).toContain("<trajectory>");
     expect(r.evidence?.events).toContain(ev.id!);
   });

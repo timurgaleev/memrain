@@ -41,7 +41,6 @@ import {
 } from "../core/doctor-categories.ts";
 import { rankIssues, type RankedIssue } from "../core/doctor-cause-rank.ts";
 import {
-  brainHealthMetrics,
   collectPerSourceHealth,
   UNCLASSIFIED_BUCKET,
   type PerSourceHealth,
@@ -75,7 +74,7 @@ import { checkConnectorHealth } from "../core/connectors/health.ts";
 import { checkMixedScriptTargets } from "../core/mixed-script-targets.ts";
 import { checkDbBackends, checkJsonbIntegrity, checkPageVersionStorage } from "../core/doctor-storage.ts";
 import { checkTrustTiers, checkUnpricedDerivedModels, checkWriteGateHoldsStranded } from "../core/doctor-trust.ts";
-import { checkCyclePhaseHealth, checkMaintenanceHeld, checkSynthesisBreaker } from "../core/doctor-maintenance.ts";
+import { checkCyclePhaseHealth, checkMaintenanceHeld, checkSourceHealth, checkSynthesisBreaker } from "../core/doctor-maintenance.ts";
 import { checkContextualCoverage, checkEmbedBacklog } from "../core/doctor-embed.ts";
 import { checkSecretExposure, checkSecretStore } from "../core/doctor-secrets.ts";
 import { checkConnectorAccounts } from "../core/connectors/doctor.ts";
@@ -380,21 +379,9 @@ export async function runDoctor(opts: DoctorOptions = {}): Promise<void> {
     // Coverage and recent job failures are operational signals. A past refusal
     // does not make a currently serving source unhealthy.
     try {
-      const h = await brainHealthMetrics(storage.raw());
-      checks.push({
-        name: "source-health", ok: true, status: h.failed_jobs_24h > 0 ? "warn" : "ok",
-        detail: `embed_coverage=${(h.embed_coverage_pct * 100).toFixed(1)}% ` +
-          `(${h.embedded_chunks}/${h.embeddable_chunks} embeddable` +
-          `${h.code_chunks > 0 ? `, ${h.code_chunks} code not counted` : ""}) ` +
-          `lag=${h.lag_seconds === null ? "n/a" : `${h.lag_seconds}s`} ` +
-          `queue=${h.queue_depth} failed_24h=${h.failed_jobs_24h}` +
-          (h.failed_jobs_24h > 0 ? "; inspect failed jobs and their causes before memrain jobs retry <id>" : ""),
-      });
+      checks.push({ name: "source-health", ...(await checkSourceHealth(storage.raw())) });
     } catch (e) {
-      // Same substrate as `stats` — if this cannot answer, the brain is broken.
-      checks.push(
-        verdict("source-health", false, e instanceof Error ? e.message : String(e)),
-      );
+      checks.push(couldNotCheck("source-health", e));
     }
 
     // Link-extraction lag (migration 051). Informational by design (ok:true):

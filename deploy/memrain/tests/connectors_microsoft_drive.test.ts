@@ -26,7 +26,7 @@ import { completeConnect, ConnectError, connectorCallbackUri, startConnect, type
 import { builtinProviders, ProviderRegistry } from "../src/core/connectors/providers.ts";
 import { ConnectorClient, type FetchFn } from "../src/core/connectors/client.ts";
 import { priorSkip, readCursor, skipStillHolds, writeCursor } from "../src/core/connectors/sync-store.ts";
-import { EXTRACT_FORMATS_REVISION, withFormatsRevision } from "../src/core/file-extract.ts";
+import { EXTRACT_FORMATS_REVISION, extractLimitsFromEnv, withFormatsRevision } from "../src/core/file-extract.ts";
 import { runConnectorSync, type SyncAccount } from "../src/core/connectors/sync-engine.ts";
 import { connectorRuntime } from "../src/core/connectors/runtime.ts";
 import { FILES_READ_ALL, microsoftProvider, SITES_READ_ALL } from "../src/core/connectors/microsoft/provider.ts";
@@ -247,8 +247,8 @@ describe("microsoft drive adapter units", () => {
     expect(graphDrivePlan("application/vnd.ms-outlook", "untitled")).toEqual({ how: "download", ext: ".msg" });
     expect(graphDrivePlan("application/octet-stream", "Budget.XLS")).toEqual({ how: "download", ext: ".xls" });
     expect(graphDrivePlan("application/x-msdownload", "setup.exe").how).toBe("refuse");
-    expect(skipStillHolds({ code: "extract_unsupported", message: withFormatsRevision("x") }, 1)).toBe(true);
-    expect(skipStillHolds({ code: "extract_unsupported", message: "the file is not in a format the extractor reads" }, 1)).toBe(false);
+    expect(skipStillHolds({ code: "extract_unsupported", message: withFormatsRevision("x") }, extractLimitsFromEnv({}))).toBe(true);
+    expect(skipStillHolds({ code: "extract_unsupported", message: "the file is not in a format the extractor reads" }, extractLimitsFromEnv({}))).toBe(false);
   });
 
   it("reads a stored cursor, and anything malformed or off Graph as none", () => {
@@ -918,6 +918,22 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
+  // Value: protects=a file whose tries are spent at this revision is not downloaded when Graph lists it again;
+  // fails_when=the adapter fetches the body before it looks at the hold; why_new=the engine test has no download.
+  it("does not download a file again whose tries are spent", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const { world, account } = await syncedThenResync(db.storage);
+      await e.query(`UPDATE connector_items SET fail_count = 10, held_reason = 'extract_corrupt', held_until = $2 WHERE account_id = $1 AND external_id = 'onedrive:a'`,
+        [account.id, new Date(T0).toISOString()]);
+      world.calls.length = 0;
+      expect((await run(db.storage, world, account.id, T0 + DAY)).status).toBe("success");
+      expect(contentIds(world.calls)).toEqual([]);
+      expect(await live(e, "onedrive:a")).toBe(true);
+    } finally { await db.close(); }
+  });
+
   // Value: protects=only a successful download whose body passes the cap is a permanently oversized file; a large
   // rate-limit or server-error body from the storage host stays a transient failure; fails_when=a capped 403 or
   // 503 body is skipped as oversize and that version is never read again.
@@ -943,19 +959,24 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
-  // Value: protects=an oversize skip is read again once the extraction cap is raised, the file version unchanged;
-  // fails_when=the stored skip is reused and the file is never read.
-  it("reads an oversize-skipped file again when the cap is raised", async () => {
+  // Value: protects=a file skipped because of an extraction cap (too large, or no text before the row cap) is read
+  // again once the cap is raised, the file version unchanged; fails_when=the stored skip is reused and the file is never read.
+  it.each([
+    { name: "report.pdf", mime: "application/pdf", bytes: () => fixture("quarterly.pdf"), cap: { MEMRAIN_FILE_EXTRACT_MAX_BYTES: "1000" }, why: "oversize" },
+    { name: "late.csv", mime: "text/csv", bytes: () => new TextEncoder().encode("\n\n\ntotal,12\n"), cap: { MEMRAIN_FILE_EXTRACT_MAX_ROWS: "2" }, why: "extract_cut_short" },
+  ])("reads a file skipped as $why again when the cap is raised", async ({ name, mime, bytes, cap, why }) => {
     const db = await open();
     try {
       const e = db.storage.engine();
       const world = oneDriveWorld();
-      world.drives[ME_DRIVE]!.items = [fileItem("p1", "report.pdf", "application/pdf", { size: 25853 })];
-      world.content = { p1: fixture("quarterly.pdf") };
+      world.drives[ME_DRIVE]!.items = [fileItem("p1", name, mime, { size: bytes().length })];
+      world.content = { p1: bytes() };
       world.drives[ME_DRIVE]!.changes.t1 = { next: "t1", value: [world.drives[ME_DRIVE]!.items[0]!] };
       const { account } = await connect(db.storage, world, ["onedrive"]);
-      expect((await run(db.storage, world, account.id, T0, { ...ENV, MEMRAIN_FILE_EXTRACT_MAX_BYTES: "1000" })).status).toBe("success");
+      expect((await run(db.storage, world, account.id, T0, { ...ENV, ...cap })).status).toBe("success");
       expect(await live(e, "onedrive:p1")).toBe(false);
+      expect((await e.query<{ last_error: string }>(`SELECT last_error FROM connector_items WHERE external_id = 'onedrive:p1'`)).rows[0]!.last_error)
+        .toStartWith(`skipped: ${why}: `);
       expect((await run(db.storage, world, account.id, T0 + DAY, ENV)).status).toBe("success");
       expect(await live(e, "onedrive:p1")).toBe(true);
     } finally { await db.close(); }

@@ -78,6 +78,38 @@ env_value() {
   printf '%s' "$v"
 }
 
+# sync_code_checkout -> move the checkout the code index reads (EFS_REPO) to
+# the commit being deployed, so agents do not get old code as current. Fetched
+# from this checkout: no network, no credentials. Only a clean checkout of this
+# same project moves: one standing on a commit this checkout has. Anything
+# else, and any failure, warns and leaves it.
+sync_code_checkout() {
+  local dir here head old
+  dir="$(env_value EFS_REPO)"
+  [ -n "$dir" ] && [ -d "$dir/.git" ] && [ -f "$dir/deploy/deploy.sh" ] || return 0
+  here="$(cd "${SCRIPT_DIR}/.." && pwd)"
+  [ "$(cd "$dir" && pwd -P)" != "$(cd "$here" && pwd -P)" ] || return 0
+  head="$(git rev-parse HEAD)" || return 0
+  # The checkout may belong to another user than the one deploying.
+  local g=(git -c "safe.directory=*" -C "$dir")
+  old="$("${g[@]}" rev-parse -q --verify HEAD 2>/dev/null)" || old=""
+  # A shared first commit is not enough: a fork or a sister project has that too.
+  if [ -z "$old" ] || ! git cat-file -e "${old}^{commit}" 2>/dev/null; then
+    echo "WARN: ${dir} is not a checkout of this project, or stands on a commit this one does not have; it is left as it is" >&2
+    return 0
+  fi
+  if [ -n "$("${g[@]}" status --porcelain 2>&1)" ]; then
+    echo "WARN: ${dir} has local changes; the code index stays on its old commit" >&2
+    return 0
+  fi
+  if "${g[@]}" fetch -q --no-tags "$here" HEAD && "${g[@]}" checkout -q --detach "$head"; then
+    echo "==> code index checkout moved to ${head:0:12}"
+  else
+    echo "WARN: could not move ${dir} to ${head:0:12}; the code index stays on its old commit" >&2
+  fi
+  chown -R --reference="$dir" "$dir" 2>/dev/null || true
+}
+
 # app_status -> the `status` JSON of the running app. The object starts at the
 # first line that opens with `{`; a stray log line before it cannot break jq.
 app_status() {
@@ -233,6 +265,8 @@ fi
 
 # From here a failure stops the new app and leaves the ingress down (gate_fail).
 trap - EXIT
+# Before the start: the app reads this checkout once, when it boots.
+sync_code_checkout
 compose up -d --no-build --no-deps "$SERVICE"
 
 echo "==> waiting for ${CONTAINER} to report healthy (max ${HEALTH_TIMEOUT_S}s)"

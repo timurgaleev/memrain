@@ -20,17 +20,28 @@
  * the day being the local day in the digest time zone:
  * `sending` before the Telegram call, `sent` or `failed` after it. A chat
  * recorded `sent` is never sent the day's digest again, so a retried or
- * caught-up run sends only what is missing. A run that stops between the call
- * and its record (a crash), or a call of unknown outcome (a timeout, a 5xx),
- * leaves `sending`: Telegram may have delivered it. The run itself never
- * calls again for that chat (an unknown outcome ends the chat's turn and the
- * job still succeeds); only a later run of the same day (the job retried
- * after a crash, or a second window) may, once. So a digest reaches a chat
- * twice in the worst case, never more. The same rules hold for a webhook or an
- * email: a timeout or a dropped connection may have reached the service, so
- * it is recorded `sending` and never sent again by the same run. A permanent
- * failure (a URL refused, a 4xx, a rejected address) counts on the
+ * caught-up run sends only what is missing. A call of unknown outcome (a
+ * timeout, a 5xx, a mail server that went silent after the message) may have
+ * delivered it: it ends as `failed` with the code `uncertain`, which no run of
+ * that day sends again, on any destination.
+ *
+ * shortcut: a run that stops between the call and its record (a crash) leaves
+ * `sending`, and a later run of the same day (the job retried, or a second
+ * window) sends to a Telegram chat once more, so after a crash a chat can get
+ * the same digest twice, never three times: a repeated digest is better than a
+ * lost one. Revisit if Telegram ever takes a key that makes a send idempotent.
+ * A webhook or email is not sent again even then: its row is closed as
+ * `uncertain` by the person's next run.
+ *
+ * A permanent failure (a URL refused, a 4xx, a rejected address) counts on the
  * destination, which turns `failing` after three in a row (destinations.ts).
+ *
+ * A refusal known to be temporary and to have delivered nothing (RETRY_CODES:
+ * a 503, a 429, a greylisted mail, no connection, a mail server that timed out
+ * before it was given the message) puts the job back in the
+ * queue once every destination was tried: after 5 minutes, then as long again
+ * as the outage has lasted. Once the next try would come more than RETRY_FOR_MS
+ * after the first, the job fails and names what got no digest.
  *
  * Every send takes the chat's send lease first (core/telegram/store.ts), whose
  * check is made right then, and builds the text again from the person's
@@ -77,6 +88,18 @@ const DEFAULT_RETRY_DELAYS_MS = [1_000, 3_000];
 /** A 429 waited out in the worker slot; a longer one puts the job back in the queue. */
 const MAX_SLEEP_MS = 30_000;
 const MAX_RATE_LIMIT_WAIT_MS = 10 * 60_000;
+
+/** Waited at least before a temporary refusal is tried again by the queue. */
+const RETRY_MIN_MS = 5 * 60_000;
+/** A morning digest is not worth sending later than this after its first try. */
+const RETRY_FOR_MS = 3 * 60 * 60_000;
+/** The recorded code of a send that may have arrived; claimDelivery never claims its row again. */
+const UNCERTAIN = "uncertain";
+/** Recorded codes of a send that reached nobody and may work later. `timeout` is an email's only (smtp.ts: before the message was written). */
+const RETRY_CODES: ReadonlySet<string> = new Set([
+  "telegram_unreachable", "telegram_rate_limited", "http_408", "http_429", "http_503",
+  "dns_failed", "timeout", "connect_failed", "connection_closed", "network", "deferred",
+]);
 
 const realSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -142,6 +165,8 @@ const keyOf = (d: Delivery): [string, string | number | null] =>
 
 /** A `sending` row younger than this may be a call still in flight (the send timeout is 10 s), so it is not claimed again. */
 const IN_FLIGHT_S = 60;
+/** A webhook's or email's `sending` row this old belongs to a run that died (an email send takes 90 s at most). */
+const STRANDED_S = 120;
 
 /**
  * Record `sending` before a call. Refused when the chat got the day's digest,
@@ -150,6 +175,7 @@ const IN_FLIGHT_S = 60;
  * another run's call still in flight (two runs of one local day: a time or
  * zone changed while the first was sending; or this job retried at once after
  * a failure) is "in_flight": the caller comes back once it no longer can be.
+ * A delivery that ended `uncertain` is "done".
  * A Slack, Teams, Google Chat or email delivery left `sending` is never claimed
  * again ("done"): a webhook or a mail server gives no message to check, and
  * a second send would also void the item links of a first one that arrived.
@@ -167,6 +193,7 @@ async function claimDelivery(engine: Engine, d: Delivery): Promise<"claimed" | "
      WHERE digest_deliveries.state <> 'sent'${d.chatId ? "" : " AND digest_deliveries.state <> 'sending'"}
        AND NOT (digest_deliveries.state = 'sending' AND digest_deliveries.updated_at > now() - make_interval(secs => ${IN_FLIGHT_S}))
        AND digest_deliveries.unsure + CASE WHEN digest_deliveries.state = 'sending' THEN 1 ELSE 0 END < 2
+       AND digest_deliveries.error IS DISTINCT FROM '${UNCERTAIN}'
      RETURNING attempts`,
     [d.recipient, d.day, d.chatId ?? null, d.items, [...(d.loopIds ?? [])], d.destinationId ?? null, [...(d.itemRefs ?? [])]],
   );
@@ -196,7 +223,7 @@ export async function settleDelivery(
   );
 }
 
-export type ChatOutcome = "sent" | "already" | "revoked" | "unsure" | "failed" | "not_configured";
+export type ChatOutcome = "sent" | "already" | "revoked" | "unsure" | "retry" | "failed" | "not_configured";
 
 /** The digest as the person may read it right now; null when the person may no longer read. An empty day is a short message. */
 type BuildDigest = () => Promise<{ text: string; items: number; loopIds: number[]; markup: InlineKeyboard | null } | null>;
@@ -248,7 +275,8 @@ async function sendToChat(
     const code = telegramErrorCode(failure);
     const kind = sendFailure(failure);
     if (kind === "uncertain") {
-      // It may still arrive: the row stays `sending` and the lease runs out on its own.
+      // It may still arrive: never sent again, and the lease runs out on its own.
+      await settleDelivery(engine, delivery, "failed", UNCERTAIN);
       await recordBotError(engine, code);
       return "unsure";
     }
@@ -267,7 +295,7 @@ async function sendToChat(
       continue;
     }
     await recordBotError(engine, code);
-    return "failed";
+    return RETRY_CODES.has(code) ? "retry" : "failed";
   }
 }
 
@@ -322,14 +350,11 @@ async function telegramToken(engine: Engine, env: NodeJS.ProcessEnv): Promise<st
 /** The view and item list one non-Telegram send renders, from the person's access now; null when they may no longer read. */
 type BuildView = () => Promise<{ view: DigestView; items: number; numbered: Array<{ n: number; id: number }> } | null>;
 
-/** Codes of a Slack, Teams or Google Chat send that may have reached the service: never sent again by this run. */
-const UNCERTAIN_CHAT_CODES = new Set(["timeout", "network"]);
+/** Codes of a Slack, Teams or Google Chat send that may have reached the service (a gateway's 5xx too): never sent again. */
+const uncertainChatCode = (code: string) => code === "timeout" || code === "network" || (/^http_5\d\d$/.test(code) && code !== "http_503");
 /** Codes that will fail the same way tomorrow: they count toward `failing`. */
 const permanentChatCode = (code: string) =>
   code === "bad_url" || code === "private_address" || code === "vault_unreadable" || (/^http_4\d\d$/.test(code) && code !== "http_429" && code !== "http_408");
-/** Email results the transport could not settle (the message may have gone). */
-const UNCERTAIN_EMAIL_CODES = new Set(["timeout", "uncertain"]);
-
 /**
  * One digest to one Slack, Teams, Google Chat or email destination: the same
  * claim and record as a Telegram chat, without buttons; its items link to
@@ -374,13 +399,13 @@ async function sendToDestination(
     } else {
       const mail = emailDigest(built.view, links);
       const r = await email.send(engine, { to: to!, subject: mail.subject, html: mail.html, text: mail.text, unsubscribeUrl: unsubscribe });
-      result = r.ok ? r : { ...r, uncertain: UNCERTAIN_EMAIL_CODES.has(r.code) };
+      result = r.ok ? r : { ...r, uncertain: r.code === UNCERTAIN };
     }
   } else {
     const payload = dest.type === "slack" ? slackDigest(built.view, links)
       : dest.type === "teams" ? teamsDigest(built.view, links) : googleChatDigest(built.view, links);
     const code = await sendPayloadToChannel(channel!, payload, { env, ...deps.chat });
-    result = code === null ? { ok: true } : { ok: false, code, permanent: permanentChatCode(code), uncertain: UNCERTAIN_CHAT_CODES.has(code) };
+    result = code === null ? { ok: true } : { ok: false, code, permanent: permanentChatCode(code), uncertain: uncertainChatCode(code) };
   }
   // Email refusals are counted by the email transport alone (email_bounces); webhook failures here (failing).
   if (result.ok) {
@@ -389,12 +414,26 @@ async function sendToDestination(
     if (dest.type === "email") await recordEmailOutcome(engine, dest.id, { ok: true });
     return "sent";
   }
-  // It may still arrive: the row stays `sending`, and no run sends it again (claimDelivery).
-  if (result.uncertain) return "unsure";
+  if (result.uncertain) {
+    // It may still arrive: no run sends it again (claimDelivery), and the person sees why.
+    await settleDelivery(engine, delivery, "failed", UNCERTAIN);
+    await recordDestinationOutcome(engine, dest.id, { ok: false, code: UNCERTAIN, permanent: false });
+    return "unsure";
+  }
   await settleDelivery(engine, delivery, "failed", result.code);
   if (dest.type === "email") await recordEmailOutcome(engine, dest.id, result);
-  else await recordDestinationOutcome(engine, dest.id, result);
-  return "failed";
+  if (dest.type !== "email" || !result.permanent) await recordDestinationOutcome(engine, dest.id, result);
+  return !result.permanent && RETRY_CODES.has(result.code) ? "retry" : "failed";
+}
+
+/** The day's failed deliveries of one person: destination, code and how long ago the first try was, on the database's clock. */
+async function failedDeliveries(engine: Engine, recipient: string, day: string): Promise<Array<{ dest: number; error: string; ageMs: number }>> {
+  const r = await engine.query<{ dest: number | string; error: string | null; age_ms: number | string }>(
+    `SELECT destination_id AS dest, error, floor(extract(epoch FROM now() - created_at) * 1000) AS age_ms
+       FROM digest_deliveries WHERE recipient = $1 AND day = $2::date AND state = 'failed' AND destination_id IS NOT NULL ORDER BY destination_id`,
+    [recipient, day],
+  );
+  return r.rows.map(x => ({ dest: Number(x.dest), error: x.error ?? "", ageMs: Number(x.age_ms) }));
 }
 
 /** One person's digest for the run's day. */
@@ -447,18 +486,58 @@ export async function runDigestJob(
   }
 
   await engine.query(`DELETE FROM digest_deliveries WHERE recipient = $1 AND day < $2::date`, [recipient, addDays(date, -KEEP_DAYS)]);
+  // What a crash left `sending` and no run will claim: a webhook or an email, or any chat of an earlier day.
+  await engine.query(
+    `UPDATE digest_deliveries SET state = 'failed', error = '${UNCERTAIN}', updated_at = now()
+      WHERE recipient = $1 AND state = 'sending' AND (chat_id IS NULL OR day < $2::date) AND updated_at < now() - make_interval(secs => ${STRANDED_S})`,
+    [recipient, date],
+  );
+  // A run that comes back for a temporary refusal leaves today's final ones alone: asked again they would count twice.
+  const before = await failedDeliveries(engine, recipient, date);
+  const final = new Set(before.some(f => RETRY_CODES.has(f.error)) ? before.filter(f => !RETRY_CODES.has(f.error)).map(f => f.dest) : []);
+  const retry = new Set<number>();
+  let later: DeferJobError | null = null;
   const outcomes: Record<string, ChatOutcome> = {};
   for (const { chatId, destinationId } of chats) {
     // Stopped (a shutdown): the queue runs the job again, and chats recorded `sent` are skipped then.
     if (signal?.aborted) throw new Error("digest: stopped before every chat was sent");
-    outcomes[chatId] = await sendToChat(engine, { recipient, day: date, chatId, destinationId }, token!, build,
-      (tx) => mayReceive(tx, chatId, destinationId, memberId, token!, env), deps);
+    if (final.has(destinationId)) {
+      outcomes[chatId] = "failed";
+      continue;
+    }
+    try {
+      outcomes[chatId] = await sendToChat(engine, { recipient, day: date, chatId, destinationId }, token!, build,
+        (tx) => mayReceive(tx, chatId, destinationId, memberId, token!, env), deps);
+    } catch (e) {
+      // Telegram asks to wait, or an earlier call may be in flight: the other destinations still get theirs now.
+      if (!(e instanceof DeferJobError)) throw e;
+      if (later === null || e.until > later.until) later = e;
+      if (e.message === "telegram_rate_limited") break;
+      continue;
+    }
+    if (outcomes[chatId] === "retry") retry.add(destinationId);
   }
   const elsewhere: Record<string, ChatOutcome> = {};
   for (const dest of others) {
     if (signal?.aborted) throw new Error("digest: stopped before every destination was sent");
-    elsewhere[`${dest.type}:${dest.id}`] = await sendToDestination(engine, dest, { recipient, day: date }, memberId, buildView, env, deps);
+    const outcome = final.has(dest.id) ? "failed"
+      : await sendToDestination(engine, dest, { recipient, day: date }, memberId, buildView, env, deps);
+    elsewhere[`${dest.type}:${dest.id}`] = outcome;
+    if (outcome === "retry") retry.add(dest.id);
   }
+  const waiting = retry.size === 0 ? [] : (await failedDeliveries(engine, recipient, date)).filter(f => retry.has(f.dest));
+  if (waiting.length > 0) {
+    const elapsed = Math.max(...waiting.map(f => f.ageMs));
+    const wait = Math.max(RETRY_MIN_MS, elapsed);
+    if (elapsed + wait <= RETRY_FOR_MS) {
+      const until = new Date((deps.now?.() ?? new Date()).getTime() + wait);
+      later = new DeferJobError(later !== null && later.until > until ? later.until : until, "digest_retry");
+    } else if (later === null) {
+      const typeOf = new Map(others.map(d => [d.id, d.type]));
+      throw new UnrecoverableJobError(`digest: not delivered: ${waiting.map(f => `${typeOf.get(f.dest) ?? "telegram"}:${f.dest} ${f.error}`).join(", ")}`);
+    }
+  }
+  if (later !== null) throw later;
   return { recipient, day: date, items: first.items, chats: outcomes, ...(others.length > 0 ? { destinations: elsewhere } : {}) };
 }
 

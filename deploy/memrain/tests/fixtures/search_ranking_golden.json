@@ -3458,7 +3458,7 @@
     ]
   },
   "__cache__": {
-    "rankingSignature": "12:tb=1.25:rd=:nd=0.85:gsf=undefined:ah=1:af=1:mode=conservative:gs=:cr=:bb=:xp=:rb=:cb=:sx=:mt=0.6:rw=",
-    "key": "34951e03a9b6869dcfbd5f131aef1a61834fd14be3d9530f69190a5208a837e1"
+    "rankingSignature": "13:tb=1.25:rd=:nd=0.85:gsf=undefined:ah=1:af=1:mode=conservative:gs=:cr=:bb=:xp=:rb=:cb=:sx=:mt=0.6:rw=:rm=eu.anthropic.claude-haiku-5-5",
+    "key": "572072b8ed54d704c7bf38039cc31285a8e6623c66fd5f678dcd4ed3260164a1"
   }
 }

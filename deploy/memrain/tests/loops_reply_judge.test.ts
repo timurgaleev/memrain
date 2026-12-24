@@ -201,7 +201,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(await judgeReplyLoops(e, SRC, { llmFn: model.fn })).toEqual({ candidates: 2, judged: 2, closed: 1, kept: 1, errors: 0 });
       expect(await loopState(e, "Order shipped")).toMatchObject({ status: "dropped", closed_by: "not_reply_needed", reply_check: "not_needed", reply_check_reason: "automated notice" });
       expect(await loopState(e, "Budget")).toMatchObject({ status: "open", closed_by: null, reply_check: "needed", reply_check_reason: "a person asks" });
-      expect(String((await loopState(e, "Budget"))!["reply_check_key"])).toMatch(/^v4:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/);
+      expect(String((await loopState(e, "Budget"))!["reply_check_key"])).toMatch(/^v5:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/);
 
       // The next run pays for nothing: both loops have a verdict for their current state.
       expect(await judgeReplyLoops(e, SRC, { llmFn: model.fn })).toEqual({ candidates: 0, judged: 0, closed: 0, kept: 0, errors: 0 });
@@ -257,6 +257,10 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(await loopState(e, "Order shipped")).toMatchObject({ status: "open", reply_check: "needed" });
       expect(model.prompts).toHaveLength(1);
 
+      // A newer judge version asks about every loop again, but not about one the owner put back.
+      await e.query(`UPDATE open_loops SET reply_check_key = 'v1:' || substr(reply_check_key, strpos(reply_check_key, ':') + 1)`);
+      expect((await judgeReplyLoops(e, SRC, { llmFn: model.fn })).candidates).toBe(0);
+
       await storeThread(db.storage, SRC, "t-order", [
         m("orders@shop.example.com", 30, "Your parcel has shipped.", "Order shipped"),
         m("orders@shop.example.com", 2, "Your parcel has shipped, tracking updated.", "Order shipped"),
@@ -266,15 +270,43 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
-  it("a failed call or an unreadable answer keeps the loop open with no verdict, and the next run asks again", async () => {
+  it("a failed call or an unreadable answer keeps the loop open with no verdict; the first is asked again next run, the second hours later", async () => {
+    // Value: protects=a loop whose answer cannot be read is not paid for every half hour; fails_when=the next run asks it
+    // again at once, it is never asked again, or it reads as judged; why_new=extends the case that asked every run; seam=none
     const { db, e } = await setup();
     try {
       await storeThread(db.storage, SRC, "t-order", [m("orders@shop.example.com", 30, "Your parcel has shipped.", "Order shipped")]);
       await sweepLoops(e, SRC, NOW);
       expect(await judgeReplyLoops(e, SRC, { llmFn: stub(() => new Error("throttled")).fn })).toMatchObject({ candidates: 1, judged: 0, errors: 1 });
       expect(await judgeReplyLoops(e, SRC, { llmFn: stub(() => "no idea").fn })).toMatchObject({ candidates: 1, judged: 0, errors: 1 });
-      expect(await loopState(e, "Order shipped")).toMatchObject({ status: "open", reply_check: null, reply_check_key: null });
+      expect(await loopState(e, "Order shipped")).toMatchObject({ status: "open", reply_check: null });
+      const again = stub(byContent);
+      expect(await judgeReplyLoops(e, SRC, { llmFn: again.fn })).toMatchObject({ candidates: 0 });
+      expect(await loopsReplyJudgeTargets(e, { MEMRAIN_LOOPS_REPLY_JUDGE: "1" })).toEqual([]);
+      expect(again.prompts).toHaveLength(0);
+      await e.query(`UPDATE open_loops SET reply_checked_at = now() - interval '7 hours'`);
       expect(await judgeReplyLoops(e, SRC, { llmFn: stub(byContent).fn })).toMatchObject({ candidates: 1, closed: 1 });
+    } finally { await db.close(); }
+  });
+
+  it("an unreadable answer keeps an older judge's verdict for the same state and drops one for an older state", async () => {
+    // Value: protects=a checked loop staying in the digest while the new judge version fails on it; fails_when=the verdict
+    // for the current state is lost, or one about an older message passes for a current one; why_new=no case had an
+    // earlier verdict; seam=none
+    const { db, e } = await setup();
+    try {
+      await storeThread(db.storage, SRC, "t-call", [m("ann@example.com", 30, "Can you call me?", "Call")]);
+      await sweepLoops(e, SRC, NOW);
+      const verdict = (shift: string) => e.query(
+        `UPDATE open_loops SET reply_check = 'needed', reply_check_reason = 'asks for a call', reply_checked_at = now() - interval '7 hours',
+                reply_check_key = 'v1:' || to_char((last_activity_at - interval '${shift}') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`);
+      const stored = async () => (await e.query<{ reply_check: string | null }>(`SELECT reply_check FROM open_loops`)).rows[0]!.reply_check;
+      await verdict("0 hours");
+      expect(await judgeReplyLoops(e, SRC, { llmFn: stub(() => "no idea").fn })).toMatchObject({ candidates: 1, errors: 1 });
+      expect(await stored()).toBe("needed");
+      await verdict("1 hour");
+      expect(await judgeReplyLoops(e, SRC, { llmFn: stub(() => "no idea").fn })).toMatchObject({ candidates: 1, errors: 1 });
+      expect(await stored()).toBeNull();
     } finally { await db.close(); }
   });
 

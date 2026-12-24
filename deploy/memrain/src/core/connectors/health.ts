@@ -4,7 +4,8 @@
  * Google grant near or past its Testing-mode limit), the recipe connectors (a
  * credential the provider stopped honouring, a last clean run that is too
  * old, items refused for a reason a retry cannot fix), and the sync engine's
- * other open notices (deletions or items held).
+ * other open notices (deletions or items held). A saved OAuth app whose client
+ * secret ends within 30 days is named too, whether or not its alert is on.
  *
  * Accounts are named by provider, id prefix and source, never by mailbox
  * address: doctor output can reach an MCP client.
@@ -17,6 +18,7 @@ import type { OpsCheckResult } from "../doctor-ops.ts";
 import { needsReauth } from "./types.ts";
 import { CONNECTOR_RECIPE_PREFIX, listConnectorStates } from "./watermark.ts";
 import { listOpenNotices, type OpenNotice } from "./sync-store.ts";
+import { endingSecrets } from "./oauth-clients.ts";
 import { grantExpiryText, listAccountStatus, runCountsText, type AccountStatus } from "./account-status.ts";
 
 const DEFAULT_STALL_DAYS = 7;
@@ -66,6 +68,7 @@ function accountLine(a: AccountStatus, stallDays: number, now: number): { text: 
   const text = `${ref}: ${a.state}${clean}${lastRun}`;
   if (a.status !== "active" || !a.enabled) return { text, problem: false };
   if (run && (run.status === "forbidden" || run.status === "auth_required")) return { text, problem: true };
+  if (run?.stop_reason === "listing_stalled") return { text: `${text}; stalled, ${run.error}`, problem: true };
   if (a.grant_expiry?.state === "upcoming" && a.grant_expiry.due_soon) {
     return { text: `${text}; ${grantExpiryText(a.grant_expiry)}`, problem: true };
   }
@@ -80,7 +83,10 @@ function accountLine(a: AccountStatus, stallDays: number, now: number): { text: 
 export async function checkConnectorHealth(engine: Engine, now: number = Date.now()): Promise<OpsCheckResult> {
   const states = await listConnectorStates(engine);
   const runs = states.filter((s) => s.last_run !== null || s.refused.length > 0);
-  const notices = noticeProblems(await listOpenNotices(engine));
+  const today = new Date(now).toISOString().slice(0, 10);
+  const secrets = (await endingSecrets(engine, new Date(now))).map((s) =>
+    `${s.provider}: the OAuth app's client secret ${s.ends_on > today ? "ends" : "ended"} on ${s.ends_on}; save a new one on the Sources page`);
+  const notices = [...secrets, ...noticeProblems(await listOpenNotices(engine))];
   const accounts = await listAccountStatus(engine, now);
   if (runs.length === 0 && notices.length === 0 && accounts.length === 0) {
     return { ok: true, status: "ok", detail: "no connector account and no connector has run" };

@@ -50,9 +50,8 @@ export function SearchPage({ query }: { query: string | null }) {
     <>
       <h1 className="page-title">Search</h1>
       <PageIntro>
-        Search the brain the way an agent does. Results are passages from your pages, ranked by meaning and by keywords.
-        Paid search stages are off here, so a search costs a tiny fraction of a cent.{" "}
-        <InfoTip label="Cost of a search">Each search turns your words into an embedding once: a list of numbers that captures their meaning. That is the only paid step here.</InfoTip>
+        Find anything in your pages by its meaning or its exact words. A search costs a tiny fraction of a cent.{" "}
+        <InfoTip label="Cost of a search">A small AI model reads your words once to work out their meaning. That is the only paid step here.</InfoTip>
       </PageIntro>
       <form className="search-form" onSubmit={submit} role="search">
         <input
@@ -68,7 +67,7 @@ export function SearchPage({ query }: { query: string | null }) {
       </form>
 
       {q === "" ? (
-        <div className="empty-note">Enter a query to search the brain.</div>
+        <div className="empty-note">Type a word, a name or a question.</div>
       ) : (
         <Section state={first} isEmpty={(d) => d.hits.length === 0} emptyText={`No results for “${q}”.`}>
           {(d) => (
@@ -83,7 +82,6 @@ export function SearchPage({ query }: { query: string | null }) {
                       ) : (
                         <span className="hit-title">{h.title || "Untitled source"}</span>
                       )}
-                      <span className="hit-score mono" title="Score">{h.score === null ? "—" : h.score.toFixed(3)}</span>
                     </div>
                     <div className="hit-path mono">{h.slug ?? h.sourcePath}</div>
                     <p className="hit-snippet"><Highlight text={h.content.replace(/\s+/g, " ").slice(0, 400)} query={q} /></p>

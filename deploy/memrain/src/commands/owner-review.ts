@@ -1,6 +1,7 @@
 /**
  * The owner's review lists and decisions for three opt-in synthesis steps.
- * Local CLI only; every answer is one JSON object.
+ * Every answer is one JSON object. The admin's Approvals page has the first
+ * and the last list too; standing questions are managed here only.
  *
  *   edge-contradictions list [--limit N]   relationships of one page that cannot both hold (review only)
  *   edge-contradictions dismiss <id>       mark one reviewed

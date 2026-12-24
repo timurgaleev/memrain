@@ -1,0 +1,141 @@
+/**
+ * A connector run's page write racing what takes the account from it, on a
+ * real Postgres where the two transactions do run at once (PGLite serializes
+ * them). The run passed its check for the item; the write itself checks again
+ * right before it commits (core/connectors/sync-engine.ts Run.fenced), after
+ * its page locks, so it waits for an open save of the account's settings, and
+ * a run that waited for the page itself sees that another one took over.
+ * Skipped unless MEMRAIN_TEST_POSTGRES_URL points at a scratch database.
+ */
+import { describe, expect, it, setDefaultTimeout } from "bun:test";
+import type { PostgresEngine } from "../src/core/engine/postgres.ts";
+import { pgTestEngine } from "./helpers/pg-test-engine.ts";
+import { waitFor } from "./helpers/wait-for.ts";
+import { deterministicEmbed } from "./det-embed.ts";
+import { registerSource } from "../src/core/sources.ts";
+import { getPage, putPage } from "../src/core/pages.ts";
+import { Storage } from "../src/core/storage.ts";
+import { acquireWorkerLock } from "../src/core/jobs/worker-lock.ts";
+import { setAccountConfig } from "../src/core/connectors/accounts.ts";
+import { ConnectorClient } from "../src/core/connectors/client.ts";
+import { runConnectorSync, type SyncRunResult } from "../src/core/connectors/sync-engine.ts";
+
+setDefaultTimeout(120_000);
+
+const URL_ = process.env.MEMRAIN_TEST_POSTGRES_URL;
+const ACCOUNT_ID = "6d2f0c1a-3b4e-4f5a-8b6c-7d8e9f0a1b2c";
+const LOCK_ID = `connector-sync:${ACCOUNT_ID}`;
+const SOURCE = "conn-test";
+const SLUG = "test/acct/a";
+
+interface Db { a: Storage; b: Storage; eb: PostgresEngine; close: () => Promise<void> }
+
+async function fresh(): Promise<Db> {
+  const name = `connector_fence_${process.pid}_${Math.floor(Math.random() * 1e9)}`;
+  const admin = pgTestEngine({ url: URL_!, max: 1 });
+  await admin.exec(`CREATE DATABASE ${name}`);
+  await admin.close();
+  const u = new URL(URL_!);
+  u.pathname = `/${name}`;
+  const ea = pgTestEngine({ url: u.toString(), max: 2 });
+  const eb = pgTestEngine({ url: u.toString(), max: 2 });
+  const a = new Storage(ea);
+  await a.init();
+  await registerSource(ea, { id: SOURCE, kind: "other", pathPrefix: "test/acct/" });
+  await ea.query(
+    `INSERT INTO connector_accounts (id, source_id, provider, principal_ref, account_label, enabled) VALUES ($1, $2, 'test', 'admin:operator', 'owner@example.test', TRUE)`,
+    [ACCOUNT_ID, SOURCE]);
+  return {
+    a, b: new Storage(eb), eb,
+    close: async () => {
+      await ea.close();
+      await eb.close();
+      const x = pgTestEngine({ url: URL_!, max: 1 });
+      try {
+        await x.exec(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+      } finally {
+        await x.close();
+      }
+    },
+  };
+}
+
+/** A transaction on engine `b` that holds what it locked until opened. */
+function gate() {
+  let entered = false;
+  let open!: () => void;
+  const opened = new Promise<void>((r) => { open = r; });
+  return { open, hold: async () => { entered = true; await opened; }, entered: () => waitFor(() => entered, { label: "the other transaction holds its lock" }) };
+}
+
+/** Run the account on engine `a`: one item, listed once `listed` returned. */
+function run(db: Db, listed: () => Promise<void>): { done: Promise<SyncRunResult>; waits: () => Promise<void> } {
+  let over = false;
+  const done = runConnectorSync(db.a, {
+    id: ACCOUNT_ID, sourceId: SOURCE, provider: "test", enabled: true, status: "active", itemCapDaily: 100, spendCapUsdDaily: 1,
+  }, {
+    adapter: {
+      streams: () => ["items"],
+      page: async () => {
+        await listed();
+        return { ok: true, items: [{ externalId: "a", version: "1", slug: SLUG, type: "note", title: "A", body: "The stale text." }], checkpoint: "c1", done: true };
+      },
+    },
+    tokenSource: async () => ({ token: async () => "t", refresh: async () => "t" }),
+    client: (_a, tokenSource) => new ConnectorClient({ origin: "https://provider.example.test", tokenSource, fetch: async () => new Response(null, { status: 500 }) }),
+    accounts: { markNeedsReconnect: async () => {} },
+    embedFn: async (t: string) => deterministicEmbed(t),
+    env: { MEMRAIN_CONNECTORS_ENABLED: "1" },
+    holder: "first-run",
+  }).finally(() => { over = true; });
+  // A run that never waits has written; the assertions below say what.
+  const waits = () => waitFor(async () => over || (await db.eb.query(
+    `SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`)).rows.length > 0, { label: "the run waits for a lock", timeoutMs: 20_000 });
+  return { done, waits };
+}
+
+describe.skipIf(!URL_)("connector run against what takes its account (postgres)", () => {
+  // Value: protects=a page write waiting for an open save of the account's settings and leaving nothing once it commits;
+  // fails_when=the write's own check does not lock the account's row, or does not run in the page's transaction;
+  // why_new=connectors_sync_engine changes the account between two statements, never while one is uncommitted.
+  it("writes no page when a settings save that was open during the write commits", async () => {
+    const db = await fresh();
+    try {
+      const g = gate();
+      let saved: Promise<unknown> = Promise.resolve();
+      const { done, waits } = run(db, async () => {
+        saved = db.eb.transaction(async (tx) => { await setAccountConfig(tx, ACCOUNT_ID, { channels: ["other"] }); await g.hold(); });
+        await g.entered();
+      });
+      await g.entered();
+      await waits();
+      g.open();
+      await saved;
+      expect((await done).stop_reason).toBe("settings_changed");
+      expect(await getPage(db.a, SLUG)).toBeNull();
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a run that waited for the page while the next run took its lock not writing over that run's newer
+  // text, and the two ending without a deadlock; fails_when=the write checks before it has the page's lock, or not at
+  // all; why_new=as above, one connection cannot wait for another.
+  it("leaves the newer text of the run that took over while it waited for the page", async () => {
+    const db = await fresh();
+    try {
+      const g = gate();
+      let newer: Promise<unknown> = Promise.resolve();
+      const { done, waits } = run(db, async () => {
+        newer = putPage(db.b, { slug: SLUG, title: "A", markdown_body: "The newer text.", source_id: SOURCE, withinWrite: () => g.hold() });
+        await g.entered();
+      });
+      await g.entered();
+      await waits();
+      await db.eb.query(`UPDATE worker_lock SET heartbeat_at = NOW() - INTERVAL '1 day' WHERE id = $1`, [LOCK_ID]);
+      expect(await acquireWorkerLock(db.eb, LOCK_ID, "next-run", 900)).toBe(true);
+      g.open();
+      await newer;
+      expect((await done).stop_reason).toBe("lock_lost");
+      expect((await getPage(db.a, SLUG))!.markdown_body).toContain("The newer text.");
+    } finally { await db.close(); }
+  });
+});

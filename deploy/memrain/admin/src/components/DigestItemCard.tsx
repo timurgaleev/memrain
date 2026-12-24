@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { fmtAgo } from "../lib/format.ts";
+import { fmtAgo, fmtDue } from "../lib/format.ts";
 import type { DigestItem } from "../admin-types.ts";
 
 // One morning digest item, opened from a link in a Slack, Teams, Google Chat
@@ -58,7 +58,7 @@ export function DigestItemCard({ refId, load, act }: {
             {item.n}. {item.name !== null ? <><b>{item.name}</b>{item.title ? ` — ${item.title}` : ""}</> : item.title}
           </h3>
           <p className="muted small">
-            Opened {fmtAgo(item.opened_at, Date.now())}{item.due_at ? ` · due ${new Date(item.due_at).toLocaleDateString()}` : ""} · {STATUS[item.status] ?? item.status}
+            Opened {fmtAgo(item.opened_at, Date.now())}{item.due_at ? ` · due ${fmtDue(item.due_at)}` : ""} · {STATUS[item.status] ?? item.status}
           </p>
           {message && <p className="hint" role="status">{message}</p>}
           {!item.can_change && <p className="muted small">This item can be read here, but not changed.</p>}

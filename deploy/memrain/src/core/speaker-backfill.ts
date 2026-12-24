@@ -39,7 +39,7 @@ import type { Engine } from "./engine/interface.ts";
 import { lockPageSlugs } from "./pages.ts";
 import { bumpPageGeneration } from "./generation.ts";
 import { previewHash } from "./preview-hash.ts";
-import { accountRef, ownAddresses } from "./connectors/model.ts";
+import { accountRef, ownAddresses, refScope } from "./connectors/model.ts";
 import { CONNECTOR_PAGE_TYPES } from "./connectors/render.ts";
 import {
   SPEAKER_OWNER_KEY, sourceHolder, speakerOwnerFromTurns, speakerOwnerMemberHonored, speakerOwnerWriterTrusted,
@@ -169,7 +169,7 @@ async function proveMail(engine: Engine, page: StoredPage, truth: Record<string,
   );
   if (accounts.rows.length !== 1) return { kind, reason: accounts.rows.length === 0 ? "no_account" : "several_accounts" };
   const account = accounts.rows[0]!;
-  if (account.provider !== "google" || accountRef(account.account_label, "google") !== truth["account"]) {
+  if (account.provider !== "google" || accountRef(account.account_label, "google", refScope(account.config)) !== truth["account"]) {
     return { kind, reason: "account_mismatch" };
   }
   const labels = truth["labels"];

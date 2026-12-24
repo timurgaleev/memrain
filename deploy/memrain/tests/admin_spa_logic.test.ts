@@ -27,7 +27,7 @@ import {
   parseSearch,
   parseTagWrite,
 } from "../admin/src/lib/tool-result.ts";
-import { fmtAgo, fmtInt, fmtUsd, lastSegment } from "../admin/src/lib/format.ts";
+import { fmtAgo, fmtDue, fmtInt, fmtUsd, lastSegment } from "../admin/src/lib/format.ts";
 import { capUse } from "../admin/src/admin-types.ts";
 
 describe("route", () => {
@@ -105,6 +105,7 @@ function inlines(blocks: Block[]): Inline[] {
       if (b.t === "heading" || b.t === "para") walkInline(b.c);
       else if (b.t === "list") for (const item of b.items) walkInline(item);
       else if (b.t === "quote") walkBlock(b.c);
+      else if (b.t === "table") for (const cell of [...b.head, ...b.rows.flat()]) walkInline(cell);
     }
   };
   walkBlock(blocks);
@@ -150,6 +151,7 @@ describe("parseMarkdown", () => {
       "[x](\\\\evil.example)",
       "[x](https://example.test/a\"b)",
       "# heading <script>alert(1)</script>\n\n- item <script>x</script>",
+      "| a | b |\n|---|---|\n| [x](javascript:alert(1)) | <img src=x onerror=alert(1)> |",
     ]) {
       expectInert(body);
     }
@@ -179,6 +181,35 @@ describe("parseMarkdown", () => {
     expect(nodes.some((n) => n.t === "strong")).toBe(true);
     expect(nodes.some((n) => n.t === "em")).toBe(true);
     expect(nodes.find((n) => n.t === "wikilink")).toEqual({ t: "wikilink", slug: "people/alice", label: "Alice" });
+  });
+
+  it("reads a table, keeping a bar in code or in a page link inside its cell", () => {
+    const { blocks } = parseMarkdown("Costs:\n| Item | Price |\n|:---|---:|\n| `a|b` | 3 |\n| [[people/alice|Alice]] |\n\nAfter");
+    expect(blocks.map((b) => b.t)).toEqual(["para", "table", "para"]);
+    const table = blocks[1];
+    if (table?.t !== "table") throw new Error("no table");
+    expect(table.head).toHaveLength(2);
+    expect(table.rows.map((r) => r.length)).toEqual([2, 1]);
+    expect(table.rows[0]?.[0]).toEqual([{ t: "code", v: "a|b" }]);
+    expect(table.rows[1]?.[0]).toEqual([{ t: "wikilink", slug: "people/alice", label: "Alice" }]);
+    expect(parseMarkdown("a | b\nplain").blocks.map((b) => b.t)).toEqual(["para"]);
+  });
+
+  it("hides the settings block some imports put on top, and only that", () => {
+    expect(allText(parseMarkdown("---\ntitle: X\ntags: [a]\n---\nHello").blocks)).toBe("Hello");
+    expect(parseMarkdown("---\n\nHello\n\n---\n").blocks.map((b) => b.t)).toEqual(["hr", "para", "hr"]);
+  });
+
+  it("stays linear on hostile tables", () => {
+    for (const src of [
+      `${"|a".repeat(20_000)}|\n${"|-".repeat(20_000)}|\n${"|\n".repeat(50_000)}`,
+      `a|b\n|-${" ".repeat(150_000)}x`,
+      "|-\n".repeat(60_000),
+    ]) {
+      const t0 = performance.now();
+      parseMarkdown(src);
+      expect(performance.now() - t0).toBeLessThan(500);
+    }
   });
 
   it("renders images as alt text only", () => {
@@ -384,5 +415,22 @@ describe("capUse", () => {
   });
   it("is null for an uncapped agent", () => {
     expect(capUse({ ...row, cap_usd_per_day: null, spent_cents_today: "40", pending_cents: "0" })).toBeNull();
+  });
+});
+
+describe("a due date on screen", () => {
+  it("a date-only value is that calendar day everywhere; a value with a time follows the reader's clock", () => {
+    const tz = process.env.TZ;
+    try {
+      process.env.TZ = "America/New_York";
+      expect(new Date("2026-11-30T00:00:00Z").getDate()).toBe(29); // the reader is west of UTC
+      const now = new Date("2026-11-09T12:00:00Z");
+      expect(fmtDue("2026-11-30T00:00:00.000Z", now)).toBe("30 Nov");
+      expect(fmtDue("2026-11-30", now)).toBe("30 Nov");
+      expect(fmtDue("2026-11-30T02:30:00Z", now)).toBe("29 Nov");
+      expect(fmtDue("2027-01-04", now)).toBe("4 Jan 2027");
+    } finally {
+      if (tz === undefined) delete process.env.TZ; else process.env.TZ = tz;
+    }
   });
 });

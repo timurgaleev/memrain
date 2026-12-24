@@ -39,6 +39,7 @@ beforeAll(async () => {
   const e = storage.engine();
   await registerSource(e, { id: "mail", kind: "mailbox", pathPrefix: "/mail" });
   await registerSource(e, { id: "cal", kind: "calendar", pathPrefix: "/cal" });
+  await registerSource(e, { id: "files", kind: "drive", pathPrefix: "/files" });
 });
 afterAll(async () => {
   await storage.close();
@@ -156,6 +157,25 @@ describe("fact extraction on a connector account", () => {
     expect(((await res.json()) as { refusal: string }).refusal).toContain("calendar");
     expect(await row(id)).toMatchObject({ on: false, cap: 0 });
     expect(await row(cal)).toMatchObject({ on: false, cap: 0 });
+  });
+
+  // Value: protects=a file account cannot be switched on for facts nothing would read, and one switched on before says
+  // the same; fails_when=the switch is saved, or the panel and the list keep showing a working extraction.
+  it("says facts are not available for files, on and off", async () => {
+    const id = await account("files");
+    const res = await admin("POST", facts(id), { enable: true, cap_usd: 1 });
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { refusal: string }).refusal).toContain("not available for files yet");
+    expect(await row(id)).toMatchObject({ on: false, cap: 0 });
+
+    await storage.engine().query(`UPDATE connector_accounts SET facts_extraction = true, facts_cap_usd_daily = 1 WHERE id = $1`, [id]);
+    const view = await (await admin("GET", facts(id))).json() as { refusal: string; facts_extraction: boolean };
+    expect(view.facts_extraction).toBe(true);
+    expect(view.refusal).toContain("not available for files yet");
+    const list = await (await admin("GET", "/admin/api/connectors?q=facts-")).json() as { accounts: Array<{ id: string; facts_unavailable: string | null }> };
+    expect(list.accounts.find((a) => a.id === id)!.facts_unavailable).toBe(view.refusal);
+    expect((await admin("POST", facts(id), { enable: false })).status).toBe(200);
+    expect(await row(id)).toMatchObject({ on: false });
   });
 
   it("turns on with a cap, audits it, and turns off without a step-up", async () => {

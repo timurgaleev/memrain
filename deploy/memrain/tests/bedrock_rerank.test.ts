@@ -70,6 +70,8 @@ describe("bedrockRerank", () => {
     const out = await bedrockRerank("q", hits, { client });
     expect(out.map((h) => h.chunkId)).toEqual(["c", "b", "a"]);
     expect(out.map((h) => h.score)).toEqual([3, 2, 1]);
+    // The model's own scores stay readable for the stage that weighs them.
+    expect(out.map((h) => h.relevance)).toEqual([0.9, 0.5, 0.1]);
     const rows = await ledger();
     expect(rows).toHaveLength(1);
     expect(rows[0]!.operation).toBe("rerank-bedrock");
@@ -134,6 +136,15 @@ describe("bedrockRerank", () => {
     expect(auditLines()[0]).toMatchObject({ reason: "timeout" });
   });
 
+  // Value: protects=a paid call that ranked nothing is told apart from a reranked window;
+  // fails_when=an empty answer counts as a success and its search is cached.
+  it("an answer without results is a failure and keeps the hits as they were", async () => {
+    const reasons: string[] = [];
+    const out = await bedrockRerank("q", hits, { client: stub(async () => ({ results: [] })), onFailure: (r) => { reasons.push(String(r)); } });
+    expect(out).toEqual(hits);
+    expect(reasons).toHaveLength(1);
+  });
+
   it("one hit makes no call", async () => {
     const client = stub(async () => ({ results: [] }));
     await bedrockRerank("q", hits.slice(0, 1), { client });
@@ -167,18 +178,32 @@ describe("rerank provider setting", () => {
     expect(rerankProvider({ MEMRAIN_RERANK_PROVIDER: "cohere" })).toBe("haiku");
   });
 
-  it("keys the query cache apart only when bedrock is chosen", () => {
-    const prev = process.env.MEMRAIN_RERANK_PROVIDER;
+  // Value: protects=an order one model made is never served after another was chosen;
+  // fails_when=the cache key names the provider and not its model.
+  it("keys the query cache by the model that ranks", () => {
+    const NAMES = ["MEMRAIN_RERANK_PROVIDER", "MEMRAIN_RERANK_MODEL", "MEMRAIN_RERANK_BEDROCK_MODEL"] as const;
+    const prev = NAMES.map((n) => process.env[n]);
+    const signature = (env: Partial<Record<(typeof NAMES)[number], string>>) => {
+      for (const n of NAMES) {
+        if (env[n] === undefined) delete process.env[n];
+        else process.env[n] = env[n];
+      }
+      return rankingSignature();
+    };
     try {
-      delete process.env.MEMRAIN_RERANK_PROVIDER;
-      const base = rankingSignature();
-      process.env.MEMRAIN_RERANK_PROVIDER = "haiku";
-      expect(rankingSignature()).toBe(base);
-      process.env.MEMRAIN_RERANK_PROVIDER = "bedrock";
-      expect(rankingSignature()).toBe(`${base}:rp=bedrock`);
+      const base = signature({});
+      expect(signature({ MEMRAIN_RERANK_PROVIDER: "haiku" })).toBe(base);
+      const others = [
+        signature({ MEMRAIN_RERANK_MODEL: "eu.anthropic.other-haiku" }),
+        signature({ MEMRAIN_RERANK_PROVIDER: "bedrock" }),
+        signature({ MEMRAIN_RERANK_PROVIDER: "bedrock", MEMRAIN_RERANK_BEDROCK_MODEL: "cohere.rerank-v3-5:0" }),
+      ];
+      expect(new Set([base, ...others]).size).toBe(4);
     } finally {
-      if (prev === undefined) delete process.env.MEMRAIN_RERANK_PROVIDER;
-      else process.env.MEMRAIN_RERANK_PROVIDER = prev;
+      NAMES.forEach((n, i) => {
+        if (prev[i] === undefined) delete process.env[n];
+        else process.env[n] = prev[i];
+      });
     }
   });
 

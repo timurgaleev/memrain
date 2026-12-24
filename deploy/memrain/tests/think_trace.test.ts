@@ -38,6 +38,7 @@ describe("runThink onTrace", () => {
   it("reports intent, gather, reserve, model, citations, quote check and settle in that order", async () => {
     const events: ThinkTraceEvent[] = [];
     const r = await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "what is the plan?", modelId: MODEL, embedFn: null,
       sonnetFn: model(answer(["page://notes/plan", "page://notes/invented"])),
       pagesFn: pages(["page://notes/plan"]),
@@ -56,6 +57,7 @@ describe("runThink onTrace", () => {
 
   it("a hook that throws never breaks the run", async () => {
     const r = await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "what is the plan?", modelId: MODEL, embedFn: null,
       sonnetFn: model(answer(["page://notes/plan"])), pagesFn: pages(["page://notes/plan"]),
       onTrace: () => { throw new Error("listener gone"); },
@@ -66,6 +68,7 @@ describe("runThink onTrace", () => {
   it("reports a failed model call as model_end with a failure note", async () => {
     const events: ThinkTraceEvent[] = [];
     await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "what is the plan?", modelId: MODEL, embedFn: null,
       sonnetFn: async () => { throw new Error("boom"); }, pagesFn: pages(["page://notes/plan"]),
       onTrace: e => events.push(e),

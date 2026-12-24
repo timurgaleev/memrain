@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "
 import { collect } from "./helpers/collections.ts";
 import { randomBytes } from "node:crypto";
 import { storageEngines } from "./helpers/storage-engines.ts";
+import { plainRefTwin } from "./helpers/ref-twin.ts";
 import { SLACK_BOT_TOKEN, SLACK_PUBLIC_SCOPE, SLACK_TEAM, slackCalls, slackFetch, slackTs, type SlackWorld } from "./helpers/slack-fake.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { kekFromBytes } from "../src/core/connectors/vault.ts";
@@ -388,6 +389,10 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(again.account.id).toBe(account.id);
       expect(again.account.account_label).toBe(SLACK_TEAM.name);
       expect(await count(e, "SELECT count(*)::int AS n FROM connector_accounts")).toBe(1);
+      // It has no page yet and another source holds its ref: the next token gives it one of its own.
+      expect(again.account.config.ref_scope).toBeUndefined();
+      await plainRefTwin(e, again.account);
+      expect((await connectApiKey(deps, { provider: "slack", sourceId: SOURCE, apiKey: SLACK_BOT_TOKEN, principalRef: "admin:operator" })).account.config.ref_scope).toBe(SOURCE);
     } finally { await db.close(); }
   });
 
@@ -515,7 +520,10 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       });
       const started = (await rt.loadAccount(account.id))!;
       await setAccountConfig(e, account.id, { channels: [GENERAL] });
-      await runConnectorSync(db.storage, started, rt.depsFor(started));
+      // The run started on the old allowlist ends; the next one reads the channels of the new one.
+      expect((await runConnectorSync(db.storage, started, rt.depsFor(started))).stop_reason).toBe("settings_changed");
+      expect(slackCalls(w, "conversations.history")).toHaveLength(0);
+      await run(db.storage, w, account.id);
       expect(slackCalls(w, "conversations.history").filter(p => p.get("channel") === RANDOM)).toHaveLength(0);
       expect(await body(e, daySlug(RANDOM, "2026-11-15"))).toBeNull();
       expect(await body(e, daySlug(GENERAL, "2026-11-15"))).toContain("Deploy done");

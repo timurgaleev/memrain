@@ -96,9 +96,12 @@ the first holds its lock. Otherwise PGLite is genuinely fine: say so.
    memrain migrate-engine --from pglite --to postgres --pglite-path <dir>
    ```
 
-   Migrations are applied on the destination first. A re-run resumes and
-   converges (keyed tables upsert). `--allow-dropped-columns` only when the
-   dry run listed the dropped columns and the user agreed.
+   Migrations are applied on the destination first. A destination that
+   already holds pages, or a record of deleted ones, is refused. Add
+   `--resume` only to go on with a copy that stopped before it finished, and
+   only when Memrain has not started on the destination since: it writes the
+   source's version over every row there. `--allow-dropped-columns` only when
+   the dry run listed the dropped columns and the user agreed.
 5. **Verify:**
 
    ```bash
@@ -137,7 +140,7 @@ credential.
 
 - The probe on the target fails: route to `db-repair` with the status.
 - `migrate-engine` reports a mismatch: the run failed. Do not switch; re-run
-  (it converges) and verify again, or report the table.
+  with `--resume` (it converges) and verify again, or report the table.
 - The source schema is behind: upgrade and restart the source build, then
   repeat the dry run.
 

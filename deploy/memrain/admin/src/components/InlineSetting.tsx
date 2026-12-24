@@ -1,0 +1,138 @@
+import { useState, type ReactNode } from "react";
+import { settingsApi } from "../api-settings.ts";
+import { useAsync, type AsyncState } from "../hooks.ts";
+import { nextValue } from "../lib/features.ts";
+import { SETTINGS_OFF, defaultText, editMode, lockText, originLabel, type SettingsReport, type SettingView } from "../lib/settings.ts";
+import { InfoTip } from "./InfoTip.tsx";
+import { PendingRestart } from "./SettingSource.tsx";
+import { Section } from "./Tile.tsx";
+import { saveSetting } from "./TurnOnSetting.tsx";
+
+// Settings as plain sentences on the page they belong to: "Delete mail pages
+// after 90 days". Same keys and save path as their rows under Settings.
+
+export interface InlineSettings {
+  report: AsyncState<SettingsReport>;
+  busy: boolean;
+  message: { ok: boolean; text: string } | null;
+  saves: number;
+  /** The setting by its key, locked while the database cannot be read. */
+  row: (key: string) => SettingView | undefined;
+  save: (s: SettingView, value: string | null, said: string) => Promise<void>;
+}
+
+export function useInlineSettings(): InlineSettings {
+  const report = useAsync<SettingsReport>((signal) => settingsApi.list(signal), []);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<InlineSettings["message"]>(null);
+  const [saves, setSaves] = useState(0);
+  const { reload } = report;
+  return {
+    report, busy, message, saves,
+    row: (key) => {
+      const s = report.data?.settings.find((x) => x.key === key);
+      return s && report.data?.database === "unavailable" ? { ...s, locked: true } : s;
+    },
+    save: async (s, value, said) => {
+      setBusy(true);
+      setMessage(null);
+      const out = await saveSetting(s, value);
+      setBusy(false);
+      setMessage(out.ok ? { ok: true, text: out.applied === "restart" ? `${said} It applies after Memrain restarts.` : said } : { ok: false, text: out.text });
+      if (out.ok) setSaves((n) => n + 1);
+      // After a refusal too: a conflict is fixed by the fresh revision.
+      reload();
+    },
+  };
+}
+
+/** A panel of inline settings: loading, failed and empty states, the note when saves have no effect, the last result, a waiting restart. */
+export function InlineSettingsPanel({ id, title, help, settings, keys, empty, children }: {
+  id: string;
+  title: string;
+  help: ReactNode;
+  settings: InlineSettings;
+  keys: readonly string[];
+  empty: string;
+  children: () => ReactNode;
+}) {
+  const { report, message, saves } = settings;
+  return (
+    <section className="panel mt-4" aria-labelledby={id}>
+      <header className="panel-head">
+        <h2 className="panel-title" id={id}>{title} <InfoTip label={title}>{help}</InfoTip></h2>
+      </header>
+      <Section state={report} isEmpty={(r) => !r.settings.some((s) => keys.includes(s.key))} emptyText={empty}>
+        {(r) => (
+          <>
+            {r.database === "disabled" && <div className="warning-bar" role="status">{SETTINGS_OFF}</div>}
+            {children()}
+            {message && <p className={message.ok ? "setting-ok" : "setting-error"} role={message.ok ? "status" : "alert"}>{message.text}</p>}
+            <PendingRestart version={saves} />
+          </>
+        )}
+      </Section>
+    </section>
+  );
+}
+
+export function LockedSetting({ s }: { s: SettingView }) {
+  return (
+    <span className="feature-locked">
+      <span className="setting-origin origin-locked">{s.lockReason ? originLabel(s) : "Cannot be changed now"}</span>
+      <InfoTip label="Why it cannot be changed here">{lockText(s) ?? "It cannot be changed right now."}</InfoTip>
+    </span>
+  );
+}
+
+export interface Level {
+  key: string;
+  before: string;
+  after: string;
+  /** A dollar amount: cents allowed. */
+  money?: boolean;
+}
+
+/** A number inside its sentence, saved when the field is left or Enter is pressed, only when it changed and is a number. */
+export function LevelField({ level, settings, onCommit }: {
+  level: Level;
+  settings: InlineSettings;
+  /** Asked before the save, for a change that needs a confirmation; false leaves the old number. */
+  onCommit?: (value: number, now: string) => Promise<boolean>;
+}) {
+  const s = settings.row(level.key);
+  if (!s) return null;
+  const now = defaultText(nextValue(s));
+  return <LevelInput key={`${now}:${settings.saves}`} level={level} s={s} now={/^[\d.]+$/.test(now) ? now : ""} settings={settings} onCommit={onCommit} />;
+}
+
+function LevelInput({ level, s, now, settings, onCommit }: {
+  level: Level; s: SettingView; now: string; settings: InlineSettings; onCommit: ((value: number, now: string) => Promise<boolean>) | undefined;
+}) {
+  const [draft, setDraft] = useState(now);
+  const text = draft.trim();
+  const good = level.money ? /^\d{1,6}(?:\.\d{1,2})?$/.test(text) : /^\d{1,6}$/.test(text);
+  const locked = editMode(s) === "none";
+  const commit = async () => {
+    if (settings.busy || locked || !good || Number(text) === Number(now || NaN)) return;
+    const value = String(Number(text));
+    if (onCommit && !(await onCommit(Number(value), now))) { setDraft(now); return; }
+    await settings.save(s, value, `Saved: ${level.before.charAt(0).toLowerCase()}${level.before.slice(1)} ${value} ${level.after}.`);
+  };
+  return (
+    <span className="level-row">
+      <label className="alert-level">
+        <span>{level.before}</span>
+        <input
+          type="number" inputMode={level.money ? "decimal" : "numeric"} min={0} step={level.money ? 0.01 : 1} value={draft}
+          disabled={settings.busy || locked} aria-invalid={(text !== "" && !good) || undefined}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={() => void commit()}
+          onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+        />
+        <span>{level.after}</span>
+      </label>
+      {locked && <LockedSetting s={s} />}
+    </span>
+  );
+}

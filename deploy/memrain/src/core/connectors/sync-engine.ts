@@ -9,6 +9,12 @@
  *     (MEMRAIN_CONNECTORS_ENABLED=1, off by default), the account being
  *     enabled and active, its daily item cap and its daily dollar cap, and a
  *     per-account run lock;
+ *   - one fence (Run.holds) around every provider call and before every write
+ *     of what it answered: the job not cancelled, the lock still this run's,
+ *     the account still active and its settings those the run started with.
+ *     Past it the run ends, and the next one starts with the current settings.
+ *     Pages, item rows, deletion marks, cursors and a reconnect are written in
+ *     one short transaction with that check;
  *   - writing: live connector tokens are swept out of the text, then each item
  *     goes through putPage as outside text (secret scan under the redact
  *     disposition whatever the operator set, gate keys stripped)
@@ -25,7 +31,11 @@
  *     held with a back-off and stops blocking its stream; a refusal no retry
  *     can change is held at once; when at least SOURCE_OUTAGE_MIN items of a
  *     page fail and half of them share one error, it is the source failing,
- *     and no item is blamed;
+ *     and no item is blamed. Once its back-off ends, or the owner asks for a
+ *     retry, a held item is fetched again by its id (SyncAdapter.refetch), as
+ *     its stream's cursor is past it; it stays held until that worked. After
+ *     HOLD_RETRY_MAX tries neither that nor a listing reads the same version
+ *     again;
  *   - deletions: each upstream deletion is recorded as pending; at the end of
  *     the run, past the mass-delete guard (retention.ts massDeleteVerdict:
  *     more than 200 items, or at least 10 that are more than 5% of the
@@ -39,12 +49,13 @@
  *     `<slug>/part-NNN` pages carrying the item's truth and `part_of`, so a
  *     long transcript is stored whole and deleted whole; when it shrinks,
  *     the parts the new split lacks are soft-deleted (deleteStaleParts);
- *   - enrichment: an item that carries its participants (enrich) is handed
- *     to `onItemWritten` once its page is written and before its checkpoint
- *     commits, which links the people pages the brain already has and, for an
- *     event or meeting, writes one chronicle row (enrich-deterministic.ts);
- *     an enrichment failure is recorded as an item failure, so the item is
- *     not settled and the next run writes and enriches it again;
+ *   - links and enrichment: once an item's page is written and before its
+ *     checkpoint commits, its wikilinks are synced, and an item that carries
+ *     its participants (enrich) is handed to `onItemWritten`, which links the
+ *     people pages the brain already has and, for an event or meeting, writes
+ *     one chronicle row (enrich-deterministic.ts). Until both are done the
+ *     item is not settled, and one fetched again by its id stays held and due;
+ *     a failure is recorded as an item failure, so the next run does it again;
  *   - a page retention detached for a person's edit (retention.ts) is never
  *     written again: its item settles on it unchanged;
  *   - retention: after the deletions, `sweepRetention` hard-deletes the
@@ -62,26 +73,32 @@
  *     provider nothing.
  */
 import type { Storage } from "../storage.ts";
+import type { Engine } from "../engine/interface.ts";
 import type { EmbedFn } from "../indexer.ts";
 import { putPage } from "../pages.ts";
 import { mirrorPage } from "../page-index.ts";
 import { syncWikilinksForPage } from "../links.ts";
 import { logIngest } from "../ingest-log.ts";
-import { OperationError, PageNotFoundError } from "../operation-error.ts";
+import { databaseOperationError } from "../database-error.ts";
+import { OperationError, operationErrorTraits, PageNotFoundError } from "../operation-error.ts";
 import { getSource } from "../sources.ts";
 import { DEFAULT_SPLIT_PART_BYTES, pageMaxBytes, splitLargeDocument, type PageDraft } from "../page-size.ts";
 import { sweepEchoes, withSecretDisposition, type SecretFinding } from "../secret-scan.ts";
-import { daySpendUsd, runWithSpendClient, utcDayStart } from "../budget.ts";
+import { daySpendUsd, runWithSpendClient } from "../budget.ts";
 import { acquireWorkerLock, heartbeatWorkerLock, releaseWorkerLock } from "../jobs/worker-lock.ts";
 import type { ConnectorClient, ConnectorResponse, TokenSource } from "./client.ts";
 import { isDeterministicRefusal } from "./github.ts";
-import type { ConnectorAccountStatus } from "./accounts.ts";
+import { credentialMeta, getAccount, type ConnectorAccount, type ConnectorAccountStatus } from "./accounts.ts";
+import { SENDAS_CHECKED_AT } from "./google/send-as.ts";
 import { deleteStaleParts, DETACHED_ORIGIN, massDeleteVerdict } from "./retention.ts";
-import { accountRef, type ConnectorDataKind, type Person } from "./model.ts";
+import {
+  accountRef, OAUTH_CLIENT_ID, PROVIDER_TENANT_ID, PROVIDER_USER_ID, refScope, SENDAS_ALIASES, type ConnectorDataKind, type Person,
+} from "./model.ts";
 import { mapLoopSignalsText, type LoopSignals } from "../loops/signals.ts";
 import { connectorsSwitchOn } from "./vault.ts";
 import {
-  addBackfillTaken, BACKFILL_DONE_KEY, BACKFILL_LAST_KEY, BACKFILL_STARTED_KEY, backfillLimits, backfillStreams, backfillTakenOn, backfillTurns,
+  addItemsTaken, BACKFILL_DONE_KEY, BACKFILL_LAST_KEY, BACKFILL_STARTED_KEY, BACKFILL_TODAY_KEY, backfillLimits, backfillStreams, backfillTurns,
+  ITEMS_TODAY_KEY, itemsTakenOn,
   markBackfill, markBackfillLast, waitingJobs,
 } from "./backfill.ts";
 import { ReauthRequiredError, type ConnectorRunStatus, type ResponseClass } from "./types.ts";
@@ -93,27 +110,33 @@ import {
   holdPendingDeletes,
   itemsInDeletionState,
   itemsPresent,
-  itemsSeenSince,
   markDeletesPending,
   markUnseenDeletesPending,
   openNotice,
-  pageForDedupeKey,
+  liveCopies,
+  heldWithoutPage,
+  sharedPageCopies,
   pageSharedByLiveItem,
   readCursor,
   recordDeleteApplied,
   releaseScopeHolds,
   claimDelete,
+  dueHeldItems,
+  holdStands,
+  postponeHeldItem,
+  releaseItemHolds,
   unclaimDelete,
   markScopeHeld,
   DELETE_APPLYING,
   recordItemFailure,
+  recordItemEnriched,
   recordItemSettled,
   recordItemSkipped,
   resolveNotice,
   RETENTION_STATES,
-  touchItem,
+  RunEnded,
+  touchItems,
   writeCursor,
-  DELETION_STATES,
   type ItemRow,
 } from "./sync-store.ts";
 
@@ -135,6 +158,19 @@ export interface SyncAccount {
   config?: Readonly<Record<string, unknown>>;
   /** The member who connected the account; null (or absent) for the owner's. */
   memberId?: string | null;
+  /** accountScope of the row this was loaded from; without it a run takes the row it finds at its start. */
+  scope?: string;
+}
+
+/** Config a run writes itself; everything else in it is a setting, and an unknown key counts as one. */
+const RUN_CONFIG_KEYS: ReadonlySet<string> = new Set([
+  BACKFILL_DONE_KEY, BACKFILL_LAST_KEY, BACKFILL_STARTED_KEY, BACKFILL_TODAY_KEY, ITEMS_TODAY_KEY,
+  SENDAS_ALIASES, SENDAS_CHECKED_AT, PROVIDER_USER_ID, PROVIDER_TENANT_ID, OAUTH_CLIENT_ID,
+]);
+
+/** What an account may read, as one comparable text: its sync switch, its services and its settings. */
+export function accountScope(a: Pick<ConnectorAccount, "enabled" | "services" | "config">): string {
+  return JSON.stringify([a.enabled, a.services, Object.entries(a.config).filter(([k]) => !RUN_CONFIG_KEYS.has(k))]);
 }
 
 /** What deterministic enrichment needs from an item once its page is stored. */
@@ -225,7 +261,7 @@ export type SyncItem = RenderedSyncItem | FailedSyncItem | UnchangedSyncItem | S
  * held (a retention hold rides on a live item), not deleted upstream.
  */
 export function settledOn(row: ItemRow | null, slug: string): row is ItemRow {
-  return row !== null && row.fail_count === 0
+  return row !== null && row.fail_count === 0 && !row.enrich_pending
     && (row.held_reason === null || RETENTION_STATES.includes(row.held_reason))
     && row.deleted_upstream_at === null && row.page_slug === slug;
 }
@@ -236,6 +272,8 @@ export type PageResult =
     items: SyncItem[];
     /** External ids the provider reports deleted. */
     deletions?: string[];
+    /** External ids the listing named but the adapter left out (older than its window): there, so no reconcile takes them for gone. */
+    seen?: string[];
     /** Where the stream resumes after this page; null when this page is no resume point. */
     checkpoint: string | null;
     /** No more pages in this run. */
@@ -254,12 +292,20 @@ export type PageResult =
      * `scopeRevision` (the owner changed what the account reads) they are held
      * for the owner, tagged with it, instead (markUnseenDeletesPending).
      */
-    reconcile?: { prefix: string; unseenSince: string; scopeRevision?: number };
+    reconcile?: {
+      prefix: string;
+      unseenSince: string;
+      scopeRevision?: number;
+      /** Where the listing's window began, when it did not ask for everything: an item last active before it was not asked about. */
+      activeSince?: string;
+    };
     /**
      * Items the owner's scope now leaves out (a file moved into an excluded
      * folder): held for the confirm of scope change `revision`, never deleted here.
      */
     scopeDeletions?: { ids: string[]; revision: number };
+    /** Ids of holds that name no item (a calendar, a chat) and whose cause is over: they end. */
+    cleared?: string[];
   }
   | { ok: false; response: ConnectorResponse };
 
@@ -284,6 +330,32 @@ export interface ItemBudget {
 
 /** The streams a provider names at the start of a run, or the response that kept it from naming them. */
 export type StreamDiscovery = { ok: true; streams: string[] } | { ok: false; response: ConnectorResponse };
+
+/**
+ * What fetching one held item by its id gave:
+ *   item     — the item as a listing would send it now;
+ *   deleted  — the provider holds it as deleted;
+ *   released — it is there but the account no longer reads it (outside the
+ *              window, a calendar unticked): nothing to hold;
+ *   failed   — the request failed.
+ */
+export type RefetchResult =
+  | { kind: "item"; item: SyncItem }
+  | { kind: "deleted" }
+  | { kind: "released" }
+  | { kind: "failed"; response: ConnectorResponse };
+
+export interface RefetchContext {
+  client: ConnectorClient;
+  account: SyncAccount;
+  externalId: string;
+  /** The version whose read failed; null when it has none. */
+  version: string | null;
+  /** The stored cursor of one of the account's streams (its window and floor). */
+  cursor(stream: string): Promise<string | null>;
+  /** Whether the run still holds the account under its settings, for a last look before the item's content is asked for. */
+  holds(): Promise<boolean>;
+}
 
 export interface SyncAdapter {
   streams(account: SyncAccount): string[];
@@ -310,6 +382,27 @@ export interface SyncAdapter {
    * hundreds of files read again do not land in one run.
    */
   rereadListing?(cursor: string): boolean;
+  /**
+   * Optional: why the full listing a stored cursor stands in does not get
+   * further, however often it runs; null while it does. Asked at the end of a
+   * run, which then reports it (`listing_stalled`) instead of a cap the next
+   * run would move on from. Safe to print.
+   */
+  stalledListing?(cursor: string): string | null;
+  /**
+   * The rank of an item among copies of the same event (`dedupeKey`): the
+   * lowest one writes their shared page. Null for a copy that is not read any
+   * more, which never writes: its calendar is deselected, or could not be read
+   * (`held`: the ids of the held items without a page). Without it the copy
+   * that wrote the page first keeps writing it.
+   */
+  copyOrder?(externalId: string, held: ReadonlySet<string>): number | null;
+  /**
+   * Fetch one held item again by its external id, whatever the stream's
+   * cursor. Null for an id that names no single item (a chat or calendar that
+   * could not be read at all): its stream settles that one (`PageResult.cleared`).
+   */
+  refetch?(ctx: RefetchContext): Promise<RefetchResult | null>;
 }
 
 export interface UpstreamDeletion {
@@ -320,10 +413,10 @@ export interface UpstreamDeletion {
 }
 
 export interface AccountGateway {
-  /** Pause the account (status `needs_reconnect`) until its owner reconnects it. */
-  markNeedsReconnect(accountId: string, reason: string): Promise<void>;
-  /** Optional: remember the run on the account row. */
-  recordRun?(accountId: string, result: SyncRunResult): Promise<void>;
+  /** Pause the account (status `needs_reconnect`) until its owner reconnects it, through `tx`: it has the account's row locked. */
+  markNeedsReconnect(accountId: string, reason: string, tx: Engine): Promise<void>;
+  /** Optional: remember the run on the account row, through `tx`: the transaction that checked the run still holds the account. */
+  recordRun?(accountId: string, result: SyncRunResult, tx?: Engine): Promise<void>;
   /**
    * Optional: whether the provider refused the OAuth app this account renews
    * with, recently enough that a run would only be refused again. A held run
@@ -345,15 +438,18 @@ export interface SyncDeps {
   accounts: AccountGateway;
   /**
    * Apply one upstream deletion to the brain. Without it a deletion is only
-   * recorded on the item row and the page stays.
+   * recorded on the item row and the page stays. `fence` runs last in the
+   * deleting transaction, after its page locks: it throws when the run is over.
    */
-  onUpstreamDelete?(storage: Storage, item: UpstreamDeletion): Promise<void>;
+  onUpstreamDelete?(storage: Storage, item: UpstreamDeletion, fence: (tx: Engine) => Promise<void>): Promise<void>;
   /**
    * Hard-delete the account's pages past their retention window, after the
    * run's own deletions; returns how many went. Skipped on a run that stopped
-   * for a reconnect or a refusal, as the deletions are.
+   * for a reconnect or a refusal, as the deletions are. `fence` guards each of
+   * its writes, as in onUpstreamDelete; the sweep stops where it throws
+   * RunEnded and still returns how many went before.
    */
-  sweepRetention?(storage: Storage): Promise<number>;
+  sweepRetention?(storage: Storage, fence: (tx: Engine) => Promise<void>): Promise<number>;
   /**
    * Called once per stored item that carries `enrich`, after its page's
    * wikilink sync (which replaces a page's wanted rows wholesale) and before
@@ -366,6 +462,8 @@ export interface SyncDeps {
   env?: Record<string, string | undefined>;
   /** This worker's name in the run lock. */
   holder?: string;
+  /** The job's signal: once it aborts, the run writes nothing more. */
+  signal?: AbortSignal;
   /** Largest page body before an item is split into parts; defaults as described above. */
   maxPartBytes?: number;
 }
@@ -374,6 +472,8 @@ export type SyncStopReason =
   | "connectors_disabled"
   | "account_disabled"
   | "account_inactive"
+  | "settings_changed"
+  | "cancelled"
   | "locked"
   | "lock_lost"
   | "cap_reached"
@@ -388,7 +488,9 @@ export type SyncStopReason =
   | "items_failed"
   | "deletions_failed"
   | "page_limit"
-  | "paused";
+  | "listing_stalled"
+  | "paused"
+  | "run_failed";
 
 export interface SyncCounts {
   items: number;
@@ -433,7 +535,13 @@ export interface SyncRunResult {
 const DEFAULT_MAX_ITEMS_PER_RUN = 500;
 /** Pages per stream per run; past it the run stops partial instead of looping. */
 export const MAX_PAGES_PER_STREAM = 1000;
+/** Items one run may list again unchanged, over all its streams; they are free of the item caps but not of time. */
+export const MAX_REPLAYS_PER_RUN = 10_000;
 export const SOURCE_OUTAGE_MIN = 5;
+/** Stops the next run moves on from; a stalled listing is told instead of them. */
+const MOVES_ON_STOPS: ReadonlySet<SyncStopReason | null> = new Set([null, "item_cap_reached", "backfill_deferred", "page_limit"]);
+/** Held items one run fetches again by id before its streams. */
+export const REFETCH_PER_RUN = 50;
 const RUN_LOCK_TTL_SEC = 900;
 const LOG_SLUG_CAP = 500;
 const WRITTEN_BY_PREFIX = "connector-";
@@ -484,6 +592,17 @@ interface PageFailure {
   adapterHold?: boolean;
 }
 
+/** Driver, socket and server codes databaseOperationError does not know: the database or the network is away. */
+const AWAY_CODE = /^(?:53\w{3}|57P0\d|ECONNREFUSED|ETIMEDOUT|EPIPE|ENOTFOUND|EAI_AGAIN|CONNECT_TIMEOUT|CONNECTION_DESTROYED)$/;
+
+/** Whether the database, the network or a timeout failed, not the item being stored. */
+function isInfrastructureError(e: unknown): boolean {
+  if (databaseOperationError(e) !== null) return true;
+  if (e instanceof OperationError) return operationErrorTraits(e.code).errorClass === "transient";
+  const { code, name } = (e ?? {}) as { code?: unknown; name?: unknown };
+  return name === "TimeoutError" || (typeof code === "string" && AWAY_CODE.test(code));
+}
+
 /** The single error code shared by most of a page's failures, when the source itself is failing. */
 function sourceOutage(failures: readonly PageFailure[], pageItems: number): string | null {
   if (failures.length < SOURCE_OUTAGE_MIN) return null;
@@ -514,13 +633,43 @@ export async function runConnectorSync(storage: Storage, account: SyncAccount, d
     result.stop_reason = reason;
     return result;
   };
+  // Unique per run, whatever worker name is given: the worker runs jobs
+  // concurrently, and the lock lets its own holder back in.
+  const holder = `${deps.holder ?? `pid-${process.pid}`}:${crypto.randomUUID()}`;
+  const lockId = syncLockId(account.id);
+  let locked = false;
+  let scope = account.scope;
+  /**
+   * Why the run no longer holds the account, null while it does. With `lock`, inside a transaction, neither the lock's
+   * row nor the account's changes until it ends. Lock order: page locks and page rows, the source's row, the run lock's
+   * row, the account's row, then items, cursors and notices. So a page write checks last, right
+   * before it commits, and nothing here takes a page lock or a source's row once it checked.
+   */
+  const lost = async (db: Engine, lock = false): Promise<SyncStopReason | null> => {
+    if (!(await heartbeatWorkerLock(db, lockId, holder))) return "lock_lost";
+    const row = await getAccount(db, account.id, lock);
+    if (row === null) return "account_inactive";
+    const found = accountScope(row);
+    scope ??= found;
+    if (found !== scope) return row.enabled ? "settings_changed" : "account_disabled";
+    return row.status === "active" ? null : "account_inactive";
+  };
+  /** Remember the run on the account, unless another run took its lock or its settings were saved since: that run's own record counts. */
+  const record = async (): Promise<void> => {
+    if (!locked) return deps.accounts.recordRun?.(account.id, result);
+    await engine.transaction(async (tx) => {
+      const why = await lost(tx, true);
+      // A pause, or the reconnect this very run asked for, is no reason to forget it.
+      if (why === null || why === "account_inactive") await deps.accounts.recordRun?.(account.id, result, tx);
+    });
+  };
   // A run its own cap or a missing credential stopped is reported to the
   // account like a finished one, so its status does not keep showing the last
   // good run. The gates before it (switch off, account off, run locked) did
   // nothing worth recording.
   const stopped = async (reason: SyncStopReason): Promise<SyncRunResult> => {
     skip(reason, "partial");
-    await deps.accounts.recordRun?.(account.id, result);
+    await record();
     return result;
   };
 
@@ -531,19 +680,20 @@ export async function runConnectorSync(storage: Storage, account: SyncAccount, d
     throw new OperationError("invalid_params", `connector account ${account.id} points at unknown source '${account.sourceId}'`);
   }
 
-  const dayStart = utcDayStart(new Date(now()));
-  const seenToday = await itemsSeenSince(engine, account.id, dayStart);
-  if (seenToday >= account.itemCapDaily) return stopped("item_cap_reached");
+  const takenToday = await itemsTakenOn(engine, account.id, ITEMS_TODAY_KEY, new Date(now()).toISOString().slice(0, 10));
+  if (takenToday >= account.itemCapDaily) return stopped("item_cap_reached");
   const spendClient = connectorSpendClient(account.id);
   const spentUsd = async (): Promise<number> => daySpendUsd(engine, spendClient, new Date(now()));
   if (account.spendCapUsdDaily <= 0 || (await spentUsd()) >= account.spendCapUsdDaily) return stopped("cap_reached");
 
-  // Unique per run, whatever worker name is given: the worker runs jobs
-  // concurrently, and the lock lets its own holder back in.
-  const holder = `${deps.holder ?? `pid-${process.pid}`}:${crypto.randomUUID()}`;
-  const lockId = syncLockId(account.id);
   if (!(await acquireWorkerLock(engine, lockId, holder, RUN_LOCK_TTL_SEC))) return skip("locked");
+  locked = true;
   try {
+    // A reconnect stores a new consent, a renewal keeps its date.
+    const consent = async (db: Engine) => (await credentialMeta(db, account.id))?.granted_at;
+    const startedWith = await consent(engine);
+    const parkable = async (tx: Engine): Promise<SyncStopReason | null> =>
+      await lost(tx, true) ?? (await consent(tx) === startedWith ? null : "settings_changed");
     if (await deps.accounts.clientHeld?.(account)) {
       result.error = "the provider refused this account's OAuth app; sync waits until the app's current secret is saved";
       return await stopped("client_rejected");
@@ -556,24 +706,35 @@ export async function runConnectorSync(storage: Storage, account: SyncAccount, d
     try {
       source = await deps.tokenSource(account, secret);
     } catch (e) {
-      if (e instanceof ReauthRequiredError) return await needsReconnect(storage, account, deps, result, null, now);
+      if (e instanceof ReauthRequiredError) return await needsReconnect(storage, account, deps, result, null, now, parkable, record);
       // A missing key or credential row is the operator's to fix, not the owner's: no pause.
       result.error = `credentials unavailable (${e instanceof Error ? e.name : "error"})`;
       return await stopped("credentials_unavailable");
     }
     const client = deps.client(account, recordingSource(source, secret));
-    const run = new Run(storage, account, deps, env, now, result, tokens, seenToday, spentUsd, () => heartbeatWorkerLock(engine, lockId, holder));
+    const run = new Run(storage, account, deps, env, now, result, tokens, takenToday, spentUsd, lost);
     // Provider text is redacted, never refused or kept, whatever the operator's disposition.
     await withSecretDisposition("redact", () =>
       runWithSpendClient({ clientId: spendClient, capUsd: account.spendCapUsdDaily }, () => run.execute(client)));
-    if (result.stop_reason === "needs_reconnect") return await needsReconnect(storage, account, deps, result, result.http_status, now);
-    await deps.accounts.recordRun?.(account.id, result);
+    if (result.stop_reason === "needs_reconnect") return await needsReconnect(storage, account, deps, result, result.http_status, now, parkable, record);
+    await record();
     return result;
+  } catch (e) {
+    // The caller decides what the error stops; the account says its run failed instead of showing the last good one.
+    result.error = `the run stopped on an internal error (${e instanceof Error ? e.name : "error"})`;
+    result.stop_reason = "run_failed";
+    result.status = "partial";
+    await record();
+    throw e;
   } finally {
     await releaseWorkerLock(engine, lockId, holder);
   }
 }
 
+/**
+ * Park the account until its owner reconnects it, while the run still holds it with the credential it started with
+ * (`parkable`). Otherwise the refusal says nothing about the account as it is now, and the next run asks again.
+ */
 async function needsReconnect(
   storage: Storage,
   account: SyncAccount,
@@ -581,33 +742,59 @@ async function needsReconnect(
   result: SyncRunResult,
   httpStatus: number | null,
   now: () => number,
+  parkable: (tx: Engine) => Promise<SyncStopReason | null>,
+  record: () => Promise<void>,
 ): Promise<SyncRunResult> {
+  const reason = result.error ?? "the provider will not renew the credential; reconnect the account";
+  const lost = await storage.engine().transaction(async (tx) => {
+    const why = await parkable(tx);
+    if (why !== null) return why;
+    await deps.accounts.markNeedsReconnect(account.id, reason, tx);
+    await openNotice(
+      tx,
+      account.id,
+      "needs_reconnect",
+      `${account.provider} account for source '${account.sourceId}' needs a reconnect: sync is paused, its data and cursors are kept`,
+      new Date(now()),
+    );
+    return null;
+  });
+  if (lost !== null) {
+    result.status = "partial";
+    result.stop_reason = lost;
+    return result;
+  }
   result.status = "auth_required";
   result.stop_reason = "needs_reconnect";
   result.error_class = "auth_required";
   result.http_status = httpStatus;
-  result.error ??= "the provider will not renew the credential; reconnect the account";
-  await deps.accounts.markNeedsReconnect(account.id, result.error);
-  await openNotice(
-    storage.engine(),
-    account.id,
-    "needs_reconnect",
-    `${account.provider} account for source '${account.sourceId}' needs a reconnect: sync is paused, its data and cursors are kept`,
-    new Date(now()),
-  );
-  await deps.accounts.recordRun?.(account.id, result);
+  result.error = reason;
+  await record();
   return result;
+}
+
+/** A stored page whose wikilinks still have to be synced. */
+interface LinkPage {
+  slug: string;
+  body: string;
 }
 
 /** One run's mutable state, split out so each step stays small. */
 class Run {
-  private readonly changed: Array<{ slug: string; body: string }> = [];
-  private readonly written: Array<RenderedSyncItem & { enrich: ItemEnrichment }> = [];
-  /** How many of `changed` and `written` linkStored has handled. */
-  private linkedPages = 0;
-  private enrichedItems = 0;
+  /** Slugs of the pages this run changed. */
+  private readonly changed: string[] = [];
+  /** Items stored but not linked and enriched yet, each with the pages whose wikilinks to sync. */
+  private readonly written: Array<{ item: RenderedSyncItem; pages: LinkPage[]; refetched: boolean }> = [];
+  /** Items that were work this run: new, changed or failing. Ones listed again unchanged count as replays instead. */
   private itemsThisRun = 0;
+  /** Items fetched by their ids this run (REFETCH_PER_RUN). */
+  private refetchedThisRun = 0;
+  private replayedThisRun = 0;
+  /** The held items without a page, read once (copyRank): a calendar that fails or recovers during the run counts from the next one. */
+  private unreadable: ReadonlySet<string> | undefined;
   private fetchStopped = false;
+  /** Why the fence ended the run (holds); null while the run may write. */
+  private ended: SyncStopReason | null = null;
   /** Whether the stream being synced is still in its first listing (backfill.ts). */
   private backfilling = false;
   private doneStreams: Record<string, string> | null = null;
@@ -638,9 +825,9 @@ class Run {
     private readonly now: () => number,
     private readonly result: SyncRunResult,
     private readonly tokens: Map<string, string>,
-    private readonly seenToday: number,
+    private readonly takenToday: number,
     private readonly spentUsd: () => Promise<number>,
-    private readonly heartbeat: () => Promise<boolean>,
+    private readonly lost: (db: Engine, lock?: boolean) => Promise<SyncStopReason | null>,
   ) {}
 
   private get engine() {
@@ -653,30 +840,55 @@ class Run {
   }
 
   /**
-   * Whether the account is still active, read again from its row: a pause, a
-   * disconnect or a member's disable that commits while this run is going
-   * stops it before its next page and its next item. An item already being
-   * written finishes.
+   * The run's fence: whether it may still ask the provider and write what it
+   * answered. Read around every provider call and before every write of its
+   * result: a pause, a disconnect, a disable, a saved setting, a lost
+   * lock or a cancelled job ends the run there, for good. `write` commits
+   * together with the check, or not at all: a run that slept past its check
+   * would otherwise put it over what the run after it wrote.
    */
-  private async stillActive(): Promise<boolean> {
-    const r = await this.engine.query<{ status: string }>(
-      // scope: operator-only the one account this run syncs, by its id
-      `SELECT status FROM connector_accounts WHERE id = $1`,
-      [this.account.id],
-    );
-    if (r.rows[0]?.status === "active") return true;
-    this.stop("account_inactive");
+  private async holds(write?: (tx: Engine) => Promise<void>): Promise<boolean> {
+    if (this.ended === null) {
+      this.ended = write === undefined ? await this.fence(this.engine) : await this.engine.transaction(async (tx) => {
+        const ended = await this.fence(tx, true);
+        if (ended === null) await write(tx);
+        return ended;
+      });
+    }
+    if (this.ended === null) return true;
+    this.stop(this.ended);
     this.fetchStopped = true;
     return false;
   }
 
+  /** `write` of an item's outcome, under the fence; past it the item is left as it is (processItems). */
+  private async commit(write: (tx: Engine) => Promise<void>): Promise<void> {
+    if (!(await this.holds(write))) throw new RunEnded();
+  }
+
+  /** The fence inside another writer's transaction, which rolls back when the run is over. For the lock order see `lost`. */
+  private readonly fenced = async (tx: Engine): Promise<void> => {
+    this.ended ??= await this.fence(tx, true);
+    if (this.ended !== null) throw new RunEnded();
+  };
+
+  private async fence(db: Engine, lock = false): Promise<SyncStopReason | null> {
+    return this.deps.signal?.aborted ? "cancelled" : this.lost(db, lock);
+  }
+
+  /** Whether another run may be writing the account now: nothing at all is recorded any more. */
+  private get superseded(): boolean {
+    return this.ended === "lock_lost" || this.ended === "cancelled";
+  }
+
   async execute(client: ConnectorClient): Promise<void> {
-    const streams = [...this.deps.adapter.streams(this.account)];
-    if (this.deps.adapter.discoverStreams !== undefined) {
+    const streams = await this.holds() ? [...this.deps.adapter.streams(this.account)] : [];
+    if (!this.fetchStopped && this.deps.adapter.discoverStreams !== undefined) {
       const found = await this.deps.adapter.discoverStreams({ client, account: this.account });
       if (found.ok) streams.push(...found.streams.filter((s) => !streams.includes(s)));
-      else this.fetchFailed(found.response);
+      else if (await this.holds()) this.fetchFailed(found.response);
     }
+    await this.refetchHeld(client);
     try {
       for (const stream of streams) {
         if (await this.isBackfilling(stream, await readCursor(this.engine, this.account.id, stream))) this.backfillingStreams.add(stream);
@@ -700,22 +912,102 @@ class Run {
         pass = this.shareSpent;
       }
     } finally {
-      await addBackfillTaken(this.engine, this.account.id, this.day(), this.backfillThisRun);
+      await addItemsTaken(this.engine, this.account.id, BACKFILL_TODAY_KEY, this.day(), this.backfillThisRun);
       if (this.lastServed !== null) await markBackfillLast(this.engine, this.account.id, this.lastServed);
     }
-    if (this.result.stop_reason !== "needs_reconnect" && this.result.stop_reason !== "forbidden" && this.result.stop_reason !== "account_inactive") {
+    await this.refreshSharedPages(client);
+    if (this.result.stop_reason !== "needs_reconnect" && this.result.stop_reason !== "forbidden" && await this.holds()) {
       await this.settleDeletions();
-      if (this.deps.sweepRetention) this.result.counts.retention_deleted += await this.deps.sweepRetention(this.storage);
+      if (this.deps.sweepRetention && await this.holds()) {
+        this.result.counts.retention_deleted += await this.deps.sweepRetention(this.storage, this.fenced);
+        // A sweep the fence cut short says why the run stopped.
+        await this.holds();
+      }
     }
     // What pages that never reached a checkpoint stored; they are read again next run.
-    await this.linkStored();
-    await this.updateHeldNotice();
+    if (!this.superseded) {
+      await this.linkStored();
+      await this.updateHeldNotice();
+    }
+    this.reportStalledListing();
     this.finishStatus();
     // A clean run proves the credential works again.
     if (this.result.status === "success" || this.result.status === "nothing_new") {
       await resolveNotice(this.engine, this.account.id, "needs_reconnect", this.date());
     }
     await this.logRun();
+  }
+
+  /**
+   * Fetch the held items that are due again by their ids: the cursor is past
+   * them, so their streams may never list them. Each is settled like a listed
+   * item; a failure keeps it held. A refusal waits for the owner's click. The
+   * first server error ends the step: an outage blames no item, and the one it
+   * hit goes behind the others.
+   */
+  private async refetchHeld(client: ConnectorClient): Promise<void> {
+    if (this.deps.adapter.refetch === undefined || this.fetchStopped) return;
+    for (const { externalId, version } of await dueHeldItems(this.engine, this.account.id, this.date())) {
+      if (await this.refetchItem(client, externalId, version) === "stop") return;
+    }
+  }
+
+  /**
+   * A page several copies share is written again when the copy that writes it
+   * changed without news of its own: the former one was deleted, or its
+   * calendar was deselected or could not be read any more. The copy whose turn
+   * it is may never be listed again, so it is fetched by its id. A held one is
+   * left to its hold.
+   */
+  private async refreshSharedPages(client: ConnectorClient): Promise<void> {
+    if (this.deps.adapter.copyOrder === undefined || this.deps.adapter.refetch === undefined || this.fetchStopped) return;
+    const { reads, before } = await this.copyRank();
+    for (const copies of await sharedPageCopies(this.engine, this.account.id)) {
+      const first = copies.filter((c) => c.live && reads(c.externalId)).sort(before)[0];
+      if (first === undefined || first.wrote || first.held || !copies.some((c) => c.wrote)) continue;
+      // Only its write hands the page over (recordItemSettled): refused, released or deleted, a later run asks again.
+      if (await this.refetchItem(client, first.externalId, first.version) === "stop") return;
+    }
+  }
+
+  /** Fetch one item by its id and settle the answer; `stop` when the run must not fetch another, null when the id names no single item. */
+  private async refetchItem(client: ConnectorClient, externalId: string, version: string | null): Promise<RefetchResult["kind"] | "stop" | null> {
+    const accountId = this.account.id;
+    if (this.refetchedThisRun >= REFETCH_PER_RUN || this.runBudget().remaining <= 0 || client.allowanceSpent()) return "stop";
+    if (!(await this.holds())) return "stop";
+    const got = await this.deps.adapter.refetch!({
+      client, account: this.account, externalId, version, cursor: (stream) => readCursor(this.engine, accountId, stream), holds: () => this.holds(),
+    });
+    if (!(await this.holds())) return "stop";
+    if (got === null) return null;
+    this.refetchedThisRun++;
+    if (got.kind === "deleted") {
+      const marked = await this.holds(async (tx) => {
+        this.result.counts.deletions_seen += await markDeletesPending(tx, accountId, [externalId], this.date());
+      });
+      if (!marked) return "stop";
+    } else if (got.kind === "released") {
+      if (!(await this.holds((tx) => releaseItemHolds(tx, accountId, [externalId])))) return "stop";
+    } else if (got.kind === "item") {
+      await this.processPage([got.item], true);
+      if (this.fetchStopped || !(await this.linkStored())) return "stop";
+    } else {
+      const res = got.response;
+      if (res.class === "auth_required" || res.class === "rate_limited") {
+        this.fetchFailed(res);
+        return "stop";
+      }
+      if (res.class !== "forbidden") {
+        await postponeHeldItem(this.engine, accountId, externalId, this.date());
+        return "stop";
+      }
+      const recorded = await this.holds(async (tx) => void await recordItemFailure(tx, {
+        accountId, externalId, version, code: `http_${res.status}`,
+        message: res.error ?? "the provider refused the item", now: this.date(), holdNow: true, refused: true,
+      }));
+      if (!recorded) return "stop";
+    }
+    return got.kind;
   }
 
   private async syncStream(client: ConnectorClient, stream: string): Promise<void> {
@@ -746,12 +1038,12 @@ class Run {
         this.fetchStopped = true;
         return;
       }
-      if (!(await this.heartbeat())) {
-        this.stop("lock_lost");
+      if (!(await this.holds())) return;
+      if (this.replayedThisRun >= MAX_REPLAYS_PER_RUN) {
+        this.stop("page_limit");
         this.fetchStopped = true;
         return;
       }
-      if (!(await this.stillActive())) return;
       const budget = this.budget();
       // Nothing more may be stored: a page fetched now could only be dropped.
       if (budget.remaining <= 0) {
@@ -759,43 +1051,52 @@ class Run {
         return;
       }
       const res = await this.deps.adapter.page({ client, account: this.account, stream, cursor, page, budget });
+      if (!(await this.holds())) return;
       if (!res.ok) {
         this.fetchFailed(res.response);
         return;
       }
       s.pages++;
       const settled = await this.processPage(res.items);
-      // A paused or disconnected account records nothing more, deletions included.
-      if (this.result.stop_reason === "account_inactive" || !(await this.stillActive())) return;
-      this.result.counts.deletions_seen += await markDeletesPending(this.engine, this.account.id, res.deletions ?? [], this.date());
-      if (res.scopeDeletions !== undefined) {
-        const held = await markScopeHeld(this.engine, this.account.id, res.scopeDeletions.ids, this.date(), res.scopeDeletions.revision);
+      const { deletions = [], cleared = [], seen = [], scopeDeletions } = res;
+      const marks = async (tx: Engine): Promise<void> => {
+        this.result.counts.deletions_seen += await markDeletesPending(tx, this.account.id, deletions, this.date());
+        await releaseItemHolds(tx, this.account.id, cleared);
+        await touchItems(tx, this.account.id, seen, this.date());
+        if (scopeDeletions === undefined) return;
+        const held = await markScopeHeld(tx, this.account.id, scopeDeletions.ids, this.date(), scopeDeletions.revision);
         this.result.counts.deletions_seen += held;
         this.result.counts.deletions_held += held;
         if (held > 0) {
-          await openNotice(this.engine, this.account.id, "mass_delete_held",
+          await openNotice(tx, this.account.id, "mass_delete_held",
             `${held} item(s) moved out of the account's scope are held for confirmation; nothing was deleted`, this.date());
         }
-      }
+      };
+      const marking = deletions.length + cleared.length + seen.length > 0 || scopeDeletions !== undefined;
+      if (!(await this.holds(marking ? marks : undefined))) return;
       if (!settled) return;
       if (!(await this.linkStored())) return;
-      // Before the cursor moves past the relisting: if this fails, the next
-      // run reads the last page again and reconciles then.
-      if (res.done && res.reconcile !== undefined) {
-        const scope = res.reconcile.scopeRevision;
-        const retired = await markUnseenDeletesPending(
-          this.engine, this.account.id, res.reconcile.prefix, new Date(res.reconcile.unseenSince), this.date(), scope,
-        );
-        this.result.counts.deletions_seen += retired;
-        if (scope !== undefined && retired > 0) {
-          this.result.counts.deletions_held += retired;
-          await openNotice(this.engine, this.account.id, "mass_delete_held",
-            `${retired} item(s) outside the account's new scope are held for confirmation; nothing was deleted`, this.date());
+      const next = res.checkpoint !== null && res.checkpoint !== cursor ? res.checkpoint : null;
+      const reconcile = res.done ? res.reconcile : undefined;
+      // What a relisting did not show is marked together with the cursor that moves past it.
+      const commit = async (tx: Engine): Promise<void> => {
+        if (reconcile !== undefined) {
+          const scope = reconcile.scopeRevision;
+          const retired = await markUnseenDeletesPending(
+            tx, this.account.id, reconcile.prefix, new Date(reconcile.unseenSince), this.date(), scope, reconcile.activeSince,
+          );
+          this.result.counts.deletions_seen += retired;
+          if (scope !== undefined && retired > 0) {
+            this.result.counts.deletions_held += retired;
+            await openNotice(tx, this.account.id, "mass_delete_held",
+              `${retired} item(s) outside the account's new scope are held for confirmation; nothing was deleted`, this.date());
+          }
         }
-      }
-      if (res.checkpoint !== null && res.checkpoint !== cursor) {
-        await writeCursor(this.engine, this.account.id, stream, res.checkpoint, this.date());
-        cursor = res.checkpoint;
+        if (next !== null) await writeCursor(tx, this.account.id, stream, next, this.date());
+      };
+      if (!(await this.holds(next !== null || reconcile !== undefined ? commit : undefined))) return;
+      if (next !== null) {
+        cursor = next;
         s.cursor_after = cursor;
       }
       if (res.done) {
@@ -812,7 +1113,7 @@ class Run {
 
   private runBudget(): ItemBudget {
     const perRun = positiveInt(this.env, "MEMRAIN_CONNECTOR_MAX_ITEMS_PER_RUN", DEFAULT_MAX_ITEMS_PER_RUN);
-    const remaining = Math.min(perRun - this.itemsThisRun, this.account.itemCapDaily - this.seenToday - this.itemsThisRun);
+    const remaining = Math.min(perRun - this.itemsThisRun, this.account.itemCapDaily - this.takenToday - this.itemsThisRun);
     return { remaining: Math.max(0, remaining), perRun: Math.max(1, Math.min(perRun, this.account.itemCapDaily)) };
   }
 
@@ -862,7 +1163,7 @@ class Run {
    */
   private async isBackfilling(stream: string, cursor: string | null): Promise<boolean> {
     if (cursor !== null && this.deps.adapter.rereadListing?.(cursor) === true) {
-      this.backfillBefore ??= await backfillTakenOn(this.engine, this.account.id, this.day());
+      this.backfillBefore ??= await itemsTakenOn(this.engine, this.account.id, BACKFILL_TODAY_KEY, this.day());
       return true;
     }
     if (stream in this.backfillDone()) return false;
@@ -872,7 +1173,7 @@ class Run {
       await markBackfill(this.engine, this.account.id, BACKFILL_STARTED_KEY, stream, this.date());
       this.startedStreams = { ...this.startedStreams, [stream]: this.date().toISOString() };
     }
-    if (backfilling) this.backfillBefore ??= await backfillTakenOn(this.engine, this.account.id, this.day());
+    if (backfilling) this.backfillBefore ??= await itemsTakenOn(this.engine, this.account.id, BACKFILL_TODAY_KEY, this.day());
     return backfilling;
   }
 
@@ -927,8 +1228,21 @@ class Run {
     return new Date(this.now());
   }
 
-  /** Process one page. True when every item on it is settled, so its checkpoint may be committed. */
-  private async processPage(items: readonly SyncItem[]): Promise<boolean> {
+  /**
+   * Process one page. True when every item on it is settled, so its checkpoint
+   * may be committed. `refetched`: a held item fetched by its id, which no
+   * cursor waits for, so a failure always holds it again.
+   */
+  private async processPage(items: readonly SyncItem[], refetched = false): Promise<boolean> {
+    const taken = this.itemsThisRun;
+    try {
+      return await this.processItems(items, refetched);
+    } finally {
+      await addItemsTaken(this.engine, this.account.id, ITEMS_TODAY_KEY, this.day(), this.itemsThisRun - taken);
+    }
+  }
+
+  private async processItems(items: readonly SyncItem[], refetched: boolean): Promise<boolean> {
     const failures: PageFailure[] = [];
     for (const item of items) {
       // The item caps (per run, per day, backfill) are checked before a page is
@@ -943,20 +1257,26 @@ class Run {
       }
       // A page can take longer than the lock lives; a run that lost it stops
       // before writing anything else another run may now be writing too.
-      if (!(await this.heartbeat())) {
-        this.stop("lock_lost");
-        this.fetchStopped = true;
-        return false;
+      if (!(await this.holds())) return false;
+      this.result.counts.items++;
+      let outcome: PageFailure | "replayed" | null;
+      try {
+        outcome = await this.processItem(item, refetched);
+      } catch (e) {
+        if (e instanceof RunEnded) return this.holds();
+        throw e;
       }
-      if (!(await this.stillActive())) return false;
+      // What was stored before must not keep a listing that started over from reaching what is new.
+      if (outcome === "replayed") {
+        this.replayedThisRun++;
+        continue;
+      }
       this.itemsThisRun++;
       if (this.backfilling) {
         this.backfillThisRun++;
         this.lastServed = this.current;
       }
-      this.result.counts.items++;
-      const failure = await this.processItem(item);
-      if (failure !== null) failures.push(failure);
+      if (outcome !== null) failures.push(outcome);
     }
     if (failures.length === 0) return true;
 
@@ -967,21 +1287,24 @@ class Run {
       return false;
     }
     let blocking = 0;
-    for (const f of failures) {
-      this.result.counts.items_failed++;
-      const outcome = await recordItemFailure(this.engine, {
-        accountId: this.account.id, externalId: f.externalId, version: f.version,
-        code: f.code, message: f.message, now: this.date(), holdNow: f.deterministic,
-      });
-      if (outcome.held) this.result.counts.items_held++;
-      else blocking++;
-    }
+    const recorded = await this.holds(async (tx) => {
+      for (const f of failures) {
+        this.result.counts.items_failed++;
+        const outcome = await recordItemFailure(tx, {
+          accountId: this.account.id, externalId: f.externalId, version: f.version,
+          code: f.code, message: f.message, now: this.date(), holdNow: f.deterministic || refetched,
+        });
+        if (outcome.held) this.result.counts.items_held++;
+        else blocking++;
+      }
+    });
+    if (!recorded) return false;
     if (blocking > 0) this.stop("items_failed");
     return blocking === 0;
   }
 
-  /** Settle one item; the failure to count when it could not be settled. */
-  private async processItem(item: SyncItem): Promise<PageFailure | null> {
+  /** Settle one item: the failure to count when it could not be settled, or `replayed` when nothing about it is new. */
+  private async processItem(item: SyncItem, refetched: boolean): Promise<PageFailure | "replayed" | null> {
     const row = await getItem(this.engine, this.account.id, item.externalId);
     const sameVersion = row !== null && row.external_version === item.version;
     // Before the hold check, so a file held as a failure by an earlier version of the adapter is released.
@@ -991,18 +1314,18 @@ class Run {
         const message = `${item.skipped.message}; its earlier page is kept`;
         return { externalId: item.externalId, version: item.version, code: item.skipped.code, message, deterministic: true, adapterHold: true };
       }
-      await recordItemSkipped(this.engine, {
-        accountId: this.account.id, externalId: item.externalId, version: item.version, code: item.skipped.code, message: item.skipped.message, now: this.date(),
-      });
+      const { code, message } = item.skipped;
+      await this.commit((tx) => recordItemSkipped(tx, {
+        accountId: this.account.id, externalId: item.externalId, version: item.version, code, message, now: this.date(),
+      }));
       this.result.counts.items_skipped++;
-      return null;
+      return sameVersion && row.held_reason === null && row.fail_count === 0 ? "replayed" : null;
     }
-    if (row !== null && sameVersion && row.held_reason !== null && !DELETION_STATES.includes(row.held_reason)
-      && row.held_until !== null && row.held_until.getTime() > this.now()) {
+    if (row !== null && sameVersion && holdStands(row, this.now())) {
       // Listed, so a complete listing's reconcile must not take it for gone.
-      await touchItem(this.engine, this.account.id, item.externalId, this.date());
+      await touchItems(this.engine, this.account.id, [item.externalId], this.date());
       this.result.counts.items_skipped_held++;
-      return null;
+      return "replayed";
     }
     if (item.failure !== undefined) {
       const hold = item.failure.holdNow === true;
@@ -1010,30 +1333,33 @@ class Run {
     }
     if (item.unchanged === true) {
       if (sameVersion && settledOn(row, item.slug)) {
-        await touchItem(this.engine, this.account.id, item.externalId, this.date());
+        await touchItems(this.engine, this.account.id, [item.externalId], this.date());
         this.result.counts.pages_unchanged++;
-        return null;
+        return "replayed";
       }
       return {
         externalId: item.externalId, version: item.version, code: "unchanged_mismatch",
         message: "the item was sent as unchanged but its stored state differs; it is read again next run", deterministic: false,
       };
     }
-    const settle = (pageSlug: string, contentHash: string | null) => recordItemSettled(this.engine, {
+    const settle = (pageSlug: string, contentHash: string | null, linksPending = false, takesPage = linksPending) => this.commit((tx) => recordItemSettled(tx, {
       accountId: this.account.id, externalId: item.externalId, version: item.version, pageSlug,
-      contentHash, dedupeKey: item.dedupeKey ?? null, now: this.date(),
-    });
+      contentHash, dedupeKey: item.dedupeKey ?? null, now: this.date(), linksPending, keepHold: linksPending && refetched,
+      takesPage: takesPage && this.deps.adapter.copyOrder !== undefined,
+    }));
     // A retention hold rides on a live, unchanged item: seeing it again keeps the hold.
     const settled = settledOn(row, item.slug);
+    const writer = item.dedupeKey && row?.content_hash == null ? await this.writingCopy(item.externalId, item.dedupeKey, false) : undefined;
     // Without a version there is nothing to compare: the write below decides
-    // by content hash.
-    if (settled && sameVersion && item.version !== null) {
-      await touchItem(this.engine, this.account.id, item.externalId, this.date());
+    // by content hash. A copy whose writing copy is gone has never written the
+    // page and does so now.
+    if (settled && sameVersion && item.version !== null && writer !== null) {
+      await touchItems(this.engine, this.account.id, [item.externalId], this.date());
       this.result.counts.pages_unchanged++;
-      return null;
+      return "replayed";
     }
     if (item.dedupeKey) {
-      const existing = await pageForDedupeKey(this.engine, this.account.id, item.dedupeKey, item.externalId);
+      const existing = writer !== undefined ? writer : await this.writingCopy(item.externalId, item.dedupeKey, true);
       if (existing !== null) {
         await settle(existing, null);
         this.result.counts.duplicates++;
@@ -1043,13 +1369,15 @@ class Run {
     // Retention handed this page to the brain for a person's edit: the item still
     // maps to it, but no later version of the item writes over it.
     if (await this.detached(item.slug)) {
-      await settle(item.slug, null);
+      // No copy writes this page any more, so none is asked to take it over.
+      await settle(item.slug, null, false, true);
       this.result.counts.pages_unchanged++;
-      return null;
+      return settled && sameVersion ? "replayed" : null;
     }
     let hash: string | null;
+    const pages: LinkPage[] = [];
     try {
-      hash = await this.write(item, settled ? row.content_hash : null);
+      hash = await this.write(item, settled ? row.content_hash : null, pages);
     } catch (e) {
       if (!(e instanceof OperationError)) throw e;
       return { externalId: item.externalId, version: item.version, code: e.code, message: e.message, deterministic: isDeterministicRefusal(e) };
@@ -1062,6 +1390,7 @@ class Run {
     // Before the item settles on its new slug: a failure leaves it unsettled,
     // so the next run, still knowing the old page, retires it again.
     if (row !== null && row.page_slug !== null && row.page_slug !== item.slug) {
+      if (!(await this.holds())) throw new RunEnded();
       try {
         await this.retireMovedPage(item.externalId, row.page_slug);
       } catch (e) {
@@ -1069,9 +1398,40 @@ class Run {
         return { externalId: item.externalId, version: item.version, code: "move_failed", message: "the item's previous page could not be retired", deterministic: false };
       }
     }
-    await settle(item.slug, hash);
-    if (item.enrich !== undefined) this.written.push({ ...item, enrich: item.enrich });
+    await settle(item.slug, hash, true);
+    this.written.push({ item, pages, refetched });
     return null;
+  }
+
+  /**
+   * One event on two calendars is two items on one page, and one of them
+   * writes it, every time the same: the first in the adapter's order, then the
+   * one that already wrote the page, then by id. The page of the copy that
+   * writes for this item, or null when the item writes itself. A copy that is
+   * not read any more never writes (SyncAdapter.copyOrder).
+   */
+  private async writingCopy(externalId: string, dedupeKey: string, wrote: boolean): Promise<string | null> {
+    const copies = await liveCopies(this.engine, this.account.id, dedupeKey, externalId);
+    if (copies.length === 0) return null;
+    const { reads, before } = await this.copyRank();
+    const first = copies.filter((c) => reads(c.externalId)).sort(before)[0];
+    return first !== undefined && before(first, { externalId, wrote }) < 0 ? first.pageSlug : null;
+  }
+
+  /** Which copies of an event are still read, and which of two writes their page. */
+  private async copyRank(): Promise<{
+    reads: (externalId: string) => boolean;
+    before: (a: { externalId: string; wrote: boolean }, b: { externalId: string; wrote: boolean }) => number;
+  }> {
+    const { adapter } = this.deps;
+    if (adapter.copyOrder !== undefined) this.unreadable ??= await heldWithoutPage(this.engine, this.account.id);
+    const held = this.unreadable ?? new Set<string>();
+    const order = (id: string) => (adapter.copyOrder === undefined ? 0 : adapter.copyOrder(id, held));
+    return {
+      reads: (id) => order(id) !== null,
+      before: (a, b) => (order(a.externalId) ?? Number.MAX_SAFE_INTEGER) - (order(b.externalId) ?? Number.MAX_SAFE_INTEGER)
+        || Number(b.wrote) - Number(a.wrote) || (a.externalId < b.externalId ? -1 : 1),
+    };
   }
 
   /**
@@ -1084,7 +1444,7 @@ class Run {
   private async retireMovedPage(externalId: string, oldSlug: string): Promise<void> {
     const handler = this.deps.onUpstreamDelete;
     if (handler === undefined || await pageSharedByLiveItem(this.engine, this.account.id, oldSlug, externalId)) return;
-    await handler(this.storage, { accountId: this.account.id, sourceId: this.account.sourceId, externalId, pageSlug: oldSlug });
+    await handler(this.storage, { accountId: this.account.id, sourceId: this.account.sourceId, externalId, pageSlug: oldSlug }, this.fenced);
   }
 
   private async detached(slug: string): Promise<boolean> {
@@ -1096,36 +1456,45 @@ class Run {
   }
 
   /**
-   * Sync the wikilinks of the pages written since the last call, then enrich
-   * their items (after the wikilinks, which replace a page's wanted rows
-   * wholesale). Runs before a page's checkpoint commits: an item whose
-   * enrichment fails is recorded as failing, so it is not settled and the
-   * next run, reading that page again, writes and enriches it again. False
-   * when such an item blocks the checkpoint.
+   * Sync the wikilinks of each item written since the last call, then enrich
+   * it (after its wikilinks, which replace a page's wanted rows wholesale).
+   * Runs before a page's checkpoint commits: an item whose links or
+   * enrichment fail, whatever the error, is recorded as failing, so the next
+   * run, reading that page again, writes and enriches it again, and after
+   * ITEM_HOLD_AFTER runs it is held like any other. False when such an item
+   * blocks the checkpoint.
    */
   private async linkStored(): Promise<boolean> {
-    for (; this.linkedPages < this.changed.length; this.linkedPages++) {
-      const page = this.changed[this.linkedPages]!;
-      await syncWikilinksForPage(this.storage, page.slug, page.body, this.account.sourceId);
-    }
     const hook = this.deps.onItemWritten;
     let blocking = 0;
-    while (this.enrichedItems < this.written.length) {
-      const item = this.written[this.enrichedItems++]!;
-      if (hook === undefined) continue;
+    for (let next = this.written.shift(); next !== undefined; next = this.written.shift()) {
+      const { item, pages, refetched } = next;
       try {
-        await hook(this.storage, this.swept(item));
+        for (const page of pages) await syncWikilinksForPage(this.storage, page.slug, page.body, this.account.sourceId);
+        if (hook !== undefined && item.enrich !== undefined) await hook(this.storage, this.swept({ ...item, enrich: item.enrich }));
       } catch (e) {
-        if (e instanceof PageNotFoundError) continue;
-        const outcome = await recordItemFailure(this.engine, {
-          accountId: this.account.id, externalId: item.externalId, version: item.version, code: "enrich_failed",
-          message: `linking the stored page failed (${e instanceof Error ? e.name : "error"})`, now: this.date(),
-        });
-        if (!(e instanceof OperationError)) throw e;
-        this.result.counts.items_failed++;
-        if (outcome.held) this.result.counts.items_held++;
-        else blocking++;
+        if (!(e instanceof PageNotFoundError)) {
+          // Not the item's doing, so none of its tries: a refetched one stays held for a later turn, a listed one keeps the cursor before it.
+          if (isInfrastructureError(e)) {
+            if (refetched && await postponeHeldItem(this.engine, this.account.id, item.externalId, this.date())) continue;
+            if (!refetched) {
+              this.result.error ??= `linking a stored page failed (${e instanceof Error ? e.name : "error"}); it is done again next run`;
+              blocking++;
+              continue;
+            }
+            // Refetched without a hold (refreshSharedPages): no stream lists it again, so it needs one below.
+          }
+          const outcome = await recordItemFailure(this.engine, {
+            accountId: this.account.id, externalId: item.externalId, version: item.version, code: "enrich_failed",
+            message: `linking the stored page failed (${e instanceof Error ? e.name : "error"})`, now: this.date(), holdNow: refetched,
+          });
+          this.result.counts.items_failed++;
+          if (outcome.held) this.result.counts.items_held++;
+          else blocking++;
+          continue;
+        }
       }
+      await recordItemEnriched(this.engine, this.account.id, item.externalId);
     }
     if (blocking > 0) this.stop("items_failed");
     return blocking === 0;
@@ -1152,9 +1521,10 @@ class Run {
    * Write the page and mirror it into search. Returns the stored content hash,
    * or null when the mirror failed. An unchanged page is mirrored again unless
    * `settledHash` (the hash this item last settled with) says it already was:
-   * that covers a page whose earlier mirror failed.
+   * that covers a page whose earlier mirror failed. Every page mirrored is
+   * added to `pages`, for linkStored.
    */
-  private async write(item: RenderedSyncItem, settledHash: string | null): Promise<string | null> {
+  private async write(item: RenderedSyncItem, settledHash: string | null, pages: LinkPage[]): Promise<string | null> {
     // A live connector token must never reach a page, whatever the scan disposition.
     const findings: SecretFinding[] = [];
     const body = this.tokens.size > 0 ? sweepEchoes(item.body, this.tokens, findings) : item.body;
@@ -1164,14 +1534,14 @@ class Run {
     // written once every part it links to is stored and searchable.
     for (const [i, part] of doc.parts.entries()) {
       const truth = item.truth === undefined ? undefined : { ...item.truth, part_of: item.slug, part: i + 1 };
-      if ((await this.writeOne(part, item.type, truth, null)) === null) return null;
+      if ((await this.writeOne(part, item.type, truth, null, pages)) === null) return null;
     }
-    const hash = await this.writeOne(doc.parent, item.type, item.truth, settledHash);
+    const hash = await this.writeOne(doc.parent, item.type, item.truth, settledHash, pages);
     // Parts an earlier, longer version had: once the contents page no longer
     // links to them they would linger in search with text the item dropped.
     if (hash !== null && this.account.accountLabel) {
-      await deleteStaleParts(this.storage, { sourceId: this.account.sourceId, accountRef: accountRef(this.account.accountLabel, this.account.provider) },
-        item.slug, doc.parts.map(p => p.slug));
+      await deleteStaleParts(this.storage, { sourceId: this.account.sourceId, accountRef: accountRef(this.account.accountLabel, this.account.provider, refScope(this.account.config)) },
+        item.slug, doc.parts.map(p => p.slug), this.fenced);
     }
     return hash;
   }
@@ -1180,7 +1550,7 @@ class Run {
     return this.deps.maxPartBytes ?? Math.min(DEFAULT_SPLIT_PART_BYTES, pageMaxBytes() ?? DEFAULT_SPLIT_PART_BYTES);
   }
 
-  private async writeOne(draft: PageDraft, type: string, truth: Record<string, unknown> | undefined, settledHash: string | null): Promise<string | null> {
+  private async writeOne(draft: PageDraft, type: string, truth: Record<string, unknown> | undefined, settledHash: string | null, pages: LinkPage[]): Promise<string | null> {
     const { slug, title, body } = draft;
     const put = await putPage(this.storage, {
       slug,
@@ -1193,6 +1563,7 @@ class Run {
       written_by: `${WRITTEN_BY_PREFIX}${this.account.provider}`,
       source_id: this.account.sourceId,
       outsideText: true,
+      withinWrite: this.fenced,
     });
     if (put.held) throw new OperationError("conflict", `Import held: ${put.held}`);
     const stored = put.outside_body ?? body;
@@ -1201,8 +1572,9 @@ class Run {
       if (put.content_hash === settledHash) return put.content_hash;
     } else {
       this.result.counts.pages_written++;
-      this.changed.push({ slug, body: stored });
+      this.changed.push(slug);
     }
+    pages.push({ slug, body: stored });
     const ok = await mirrorPage(
       this.storage,
       { slug, title, markdown_body: stored, content_hash: put.content_hash, source_id: this.account.sourceId },
@@ -1244,6 +1616,7 @@ class Run {
     if (handler === undefined) return;
     let failed = 0;
     for (const row of rows) {
+      if (!(await this.holds())) break;
       const from = row.held_reason ?? DELETE_APPLYING;
       if (!(await claimDelete(this.engine, this.account.id, row.external_id, from))) continue;
       // A page a live duplicate still points at stays; only this item's claim on it ends.
@@ -1253,8 +1626,12 @@ class Run {
         try {
           await handler(this.storage, {
             accountId: this.account.id, sourceId: this.account.sourceId, externalId: row.external_id, pageSlug: row.page_slug,
-          });
+          }, this.fenced);
         } catch (e) {
+          if (e instanceof RunEnded) {
+            await this.holds();
+            break;
+          }
           if (!(e instanceof OperationError)) throw e;
           await unclaimDelete(this.engine, this.account.id, row.external_id, from);
           failed++;
@@ -1273,6 +1650,17 @@ class Run {
       await openNotice(this.engine, this.account.id, "items_held", `${held} item(s) held after repeated failures`, this.date());
     } else {
       await resolveNotice(this.engine, this.account.id, "items_held", this.date());
+    }
+  }
+
+  private reportStalledListing(): void {
+    if (!MOVES_ON_STOPS.has(this.result.stop_reason)) return;
+    for (const { cursor_after } of this.result.streams) {
+      const why = cursor_after === null ? null : this.deps.adapter.stalledListing?.(cursor_after) ?? null;
+      if (why === null) continue;
+      this.result.stop_reason = "listing_stalled";
+      this.result.error ??= why;
+      return;
     }
   }
 
@@ -1297,7 +1685,7 @@ class Run {
     await logIngest(this.engine, {
       source_type: `connector-${this.account.provider}`,
       source_ref: this.account.id,
-      pages_updated: this.changed.slice(0, LOG_SLUG_CAP).map((p) => p.slug),
+      pages_updated: this.changed.slice(0, LOG_SLUG_CAP),
       summary:
         `status ${this.result.status}, items ${c.items}, written ${c.pages_written}, unchanged ${c.pages_unchanged}, ` +
         `failed ${c.items_failed}, held ${c.items_held}, skipped ${c.items_skipped}, deletions applied ${c.deletions_applied}, held ${c.deletions_held}`,

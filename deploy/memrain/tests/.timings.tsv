@@ -291,6 +291,7 @@ tests/public_error_redaction.test.ts	0.02
 tests/public_guard.test.ts	9.07
 tests/push_bench.test.ts	1.00
 tests/quarantine_cli.test.ts	1.00
+tests/query_cache_freshness.test.ts	2.53
 tests/query_cache_semantic.test.ts	1.62
 tests/query_cache.test.ts	1.08
 tests/query_intent.test.ts	0.32
@@ -446,7 +447,6 @@ tests/transcripts_ingest.test.ts	20.69
 tests/transcripts_render_split.test.ts	0.15
 tests/transcripts_session_logs.test.ts	0.74
 tests/traverse_graph.test.ts	0.50
-tests/two_layer_cache.test.ts	2.53
 tests/typed_links.test.ts	1.76
 tests/usage_insights.test.ts	0.63
 tests/validate_params.test.ts	0.33

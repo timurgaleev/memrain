@@ -64,7 +64,7 @@ export function Tile<T>({ title, window: win, help, state, intervalMs, now, isEm
 export function Section<T>({ state, isEmpty, emptyText, children }: {
   state: AsyncState<T>;
   isEmpty?: (d: T) => boolean;
-  emptyText?: string;
+  emptyText?: React.ReactNode;
   children: (d: T) => React.ReactNode;
 }) {
   if (state.data === null) {

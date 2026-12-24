@@ -21,7 +21,7 @@ import type { Engine } from "./engine/interface.ts";
 import { assertSqlAlias } from "./quarantine.ts";
 import { slugifyTitle } from "./synthesis/slugify-title.ts";
 import type { BrainAccess } from "./caller-access.ts";
-import { currentFolderAccess, currentIsolation, lineageClosedPageSlugs } from "./member-isolation.ts";
+import { currentFolderAccess, currentIsolation, lineageClosedPageSlugs, privateOrigin, rowPagesSql } from "./member-isolation.ts";
 
 export type DerivedRowKind = "fact" | "timeline" | "take" | "atom" | "page";
 
@@ -159,22 +159,15 @@ export async function setSourceOwnerOnly(engine: Pick<Engine, "transaction">, so
   });
 }
 
-/** Records the origins of a concept page: the sources of the atoms it was built from. */
+/** Records the origins of a concept page: those of the pages and documents the atoms it was built from restate. */
 export async function recordConceptPageOrigins(engine: Pick<Engine, "query">, conceptSlug: string, pageSlug = `concepts/${slugifyTitle(conceptSlug)}`): Promise<number> {
-  const r = await engine.query<{ n: number }>(
+  const r = await engine.query<{ refs: string[] | null; own: string | null }>(
     // scope: operator-only records lineage metadata for a concept the synthesis cycle wrote
-    `WITH ins AS (
-       INSERT INTO derived_origins (row_kind, row_id, origin_source_id)
-       SELECT DISTINCT 'page', $2, o.src
-         FROM synth_concept_atoms ca JOIN synth_atoms a ON a.id = ca.atom_id
-         CROSS JOIN LATERAL (SELECT memrain_ref_source(a.source_ref) AS src) o
-        WHERE ca.concept_slug = $1 AND o.src IS NOT NULL
-          AND o.src IS DISTINCT FROM (SELECT p.source_id FROM pages p WHERE p.slug = $2)
-       ON CONFLICT DO NOTHING RETURNING 1)
-     SELECT count(*)::int AS n FROM ins`,
+    `SELECT (SELECT array_agg(DISTINCT a.source_ref) FROM synth_concept_atoms ca JOIN synth_atoms a ON a.id = ca.atom_id WHERE ca.concept_slug = $1) AS refs,
+            (SELECT p.source_id FROM pages p WHERE p.slug = $2) AS own`,
     [conceptSlug, pageSlug],
   );
-  return Number(r.rows[0]?.n ?? 0);
+  return recordDerivationOrigins(engine, "page", pageSlug, r.rows[0]?.own ?? null, { pages: r.rows[0]?.refs ?? [], takes: [], facts: [], events: [] });
 }
 
 /** What a derivation placed in the model's context (core/trust-derived.ts DerivationEvidence). */
@@ -191,6 +184,11 @@ export interface DerivationInputs {
  * input already carries, so a fact drawn from an owner-only mailbox keeps the
  * answer built on it closed too. `ownSource` is the row's own source, which
  * is not an origin; null for a take, which has none.
+ *
+ * An input a caller bound to no member could not read leaves a private origin
+ * (core/member-isolation.ts): the inputs may be deleted, re-created or shared
+ * later, the record stays. So does a fact, take or timeline row gone since it
+ * was read, whose visibility can no longer be told.
  */
 export async function recordDerivationOrigins(
   engine: Pick<Engine, "query">,
@@ -203,6 +201,9 @@ export async function recordDerivationOrigins(
   const r = await engine.query<{ n: number }>(
     // scope: operator-only records lineage metadata for a row the caller just derived from inputs it already read
     `WITH refs(ref, page) AS (SELECT s, c FROM unnest($4::text[]) AS s LEFT JOIN LATERAL memrain_ref_pages(s) AS c ON true),
+     row_pages(slug) AS (${rowPagesSql("fact", "drow.id = ANY($5::text[]::bigint[])")}
+       UNION ${rowPagesSql("timeline", "drow.id = ANY($6::text[]::bigint[])")}
+       UNION ${rowPagesSql("take", "drow.take_key = ANY($7::text[])")}),
      o(src) AS (
        SELECT memrain_ref_source(s) FROM unnest($4::text[]) AS s
        -- a ref spelled as a source/slug, a page:// path or a document path names its page or document too
@@ -216,16 +217,134 @@ export async function recordDerivationOrigins(
        UNION SELECT d.origin_source_id FROM derived_origins d WHERE d.row_kind = 'timeline' AND d.row_id = ANY($6::text[])
        UNION SELECT memrain_ref_source(t.source_ref) FROM synth_takes t WHERE t.take_key = ANY($7::text[])
        UNION SELECT d.origin_source_id FROM synth_takes t JOIN derived_origins d ON d.row_kind = 'take' AND d.row_id = t.id::text
-              WHERE t.take_key = ANY($7::text[])),
+              WHERE t.take_key = ANY($7::text[])
+       UNION SELECT d.origin_source_id FROM row_pages rp JOIN derived_origins d ON d.row_kind = 'page' AND d.row_id = rp.slug
+       UNION SELECT $8::text || f.source_id FROM entity_facts f WHERE f.id = ANY($5::text[]::bigint[]) AND f.visibility <> 'world'
+       UNION SELECT $8::text FROM synth_takes t WHERE t.take_key = ANY($7::text[]) AND t.holder <> 'world'
+       UNION SELECT $8::text FROM pages p WHERE (p.slug LIKE 'life/diary/%' OR lower(btrim(p.type)) IN ('diary', 'journal'))
+              AND p.slug IN (SELECT page FROM refs UNION SELECT slug FROM row_pages
+                             UNION SELECT f.entity_slug FROM entity_facts f WHERE f.id = ANY($5::text[]::bigint[])
+                             UNION SELECT e.slug FROM timeline_events e WHERE e.id = ANY($6::text[]::bigint[]))
+       UNION SELECT $8::text || COALESCE($3::text, '')
+              WHERE EXISTS (SELECT 1 FROM unnest($5::text[]::bigint[]) AS x(id) WHERE NOT EXISTS (SELECT 1 FROM entity_facts f WHERE f.id = x.id))
+                 OR EXISTS (SELECT 1 FROM unnest($6::text[]::bigint[]) AS x(id) WHERE NOT EXISTS (SELECT 1 FROM timeline_events e WHERE e.id = x.id))
+                 OR EXISTS (SELECT 1 FROM unnest($7::text[]) AS x(key) WHERE NOT EXISTS (SELECT 1 FROM synth_takes t WHERE t.take_key = x.key))),
      ins AS (
        INSERT INTO derived_origins (row_kind, row_id, origin_source_id)
        SELECT DISTINCT $1::text, $2::text, o.src FROM o
         WHERE o.src IS NOT NULL AND o.src IS DISTINCT FROM $3::text
        ON CONFLICT DO NOTHING RETURNING 1)
      SELECT count(*)::int AS n FROM ins`,
-    [kind, rowId, ownSource, [...inputs.pages], inputs.facts.map(String), inputs.events.map(String), [...inputs.takes]],
+    [kind, rowId, ownSource, [...inputs.pages], inputs.facts.map(String), inputs.events.map(String), [...inputs.takes], privateOrigin()],
   );
   return Number(r.rows[0]?.n ?? 0);
+}
+
+/**
+ * Set once pages and takes stored before private origins existed have theirs:
+ * the first by their own inputs, the second by what those were built from.
+ * Without either one, the next start marks them again.
+ */
+const PRIVATE_ORIGINS_KEYS = ["access.private_origins_at", "access.private_origins_followed_at"];
+
+/** The inputs each stored page and take recorded, cited, or got from the chat answer it was saved from: `ref` a page address, `path` any spelling of one. */
+const RECORDED_INPUTS = `input(row_kind, row_id, kind, ref) AS (
+       SELECT o.row_kind, o.row_id, o.ref_kind, o.ref_id FROM derived_origin_refs o WHERE o.ref_kind <> 'none'
+       UNION SELECT 'page', s.synthesis_slug, CASE s.kind WHEN 'page' THEN 'path' ELSE 'take' END, s.ref FROM synthesis_evidence s
+       UNION SELECT 'page', m.saved_slug, k.kind, k.ref FROM chat_messages m JOIN chat_answer_evidence a ON a.message_id = m.id
+        CROSS JOIN LATERAL (SELECT 'path', unnest(a.pages) UNION ALL SELECT 'take', unnest(a.takes)
+          UNION ALL SELECT 'fact', unnest(a.facts)::text UNION ALL SELECT 'timeline', unnest(a.events)::text) AS k(kind, ref)
+        WHERE m.saved_slug IS NOT NULL
+       UNION SELECT 'take', t.id::text, 'path', t.source_ref FROM synth_takes t),
+     num AS (SELECT row_kind, row_id, kind, CASE WHEN ref ~ '^[0-9]{1,18}$' THEN ref::bigint END AS id FROM input WHERE kind IN ('fact', 'timeline'))`;
+
+/**
+ * The private origins of pages and takes stored before recordDerivationOrigins
+ * did, from those inputs: a private fact, a take of another holder than
+ * "world", a diary address, whose page may be gone, and a fact, timeline row
+ * or take that is gone, whose reach can no longer be told.
+ */
+// scope: operator-only lineage metadata from recorded inputs, reads no content
+const LEGACY_PRIVATE_ORIGINS = `WITH ${RECORDED_INPUTS}
+     SELECT n.row_kind, n.row_id, $1::text || COALESCE(f.source_id, p.source_id, '') AS origin_source_id
+       FROM num n LEFT JOIN entity_facts f ON n.kind = 'fact' AND f.id = n.id
+       LEFT JOIN timeline_events e ON n.kind = 'timeline' AND e.id = n.id
+       LEFT JOIN pages p ON n.row_kind = 'page' AND p.slug = n.row_id
+      WHERE (f.id IS NULL AND e.id IS NULL) OR f.visibility <> 'world'
+     UNION SELECT i.row_kind, i.row_id, $1::text
+       FROM input i LEFT JOIN synth_takes t ON t.take_key = i.ref
+      WHERE i.kind = 'take' AND t.holder IS DISTINCT FROM 'world'
+     UNION SELECT i.row_kind, i.row_id, $1::text FROM input i WHERE i.kind IN ('ref', 'path') AND i.ref ~* '(^|/)life/diary/'`;
+
+/** The rows each input stands for: itself where it can carry an origin of its own, and the page behind it. */
+// scope: operator-only lineage metadata from recorded inputs, reads no content
+const INPUT_ROWS = `WITH ${RECORDED_INPUTS}
+     SELECT row_kind, row_id, 'page' AS in_kind, ref AS in_id FROM input WHERE kind = 'ref'
+     UNION SELECT i.row_kind, i.row_id, 'page', c FROM input i CROSS JOIN LATERAL memrain_ref_pages(i.ref) AS c WHERE i.kind = 'path'
+     UNION SELECT i.row_kind, i.row_id, 'take', t.id::text FROM input i JOIN synth_takes t ON t.take_key = i.ref WHERE i.kind = 'take'
+     UNION SELECT n.row_kind, n.row_id, n.kind, n.id::text FROM num n WHERE n.id IS NOT NULL
+     UNION SELECT n.row_kind, n.row_id, 'page', x.slug FROM num n CROSS JOIN LATERAL (${rowPagesSql("fact", "drow.id = n.id")}) AS x(slug) WHERE n.kind = 'fact'
+     UNION SELECT n.row_kind, n.row_id, 'page', x.slug FROM num n CROSS JOIN LATERAL (${rowPagesSql("timeline", "drow.id = n.id")}) AS x(slug) WHERE n.kind = 'timeline'`;
+
+interface OriginRow { row_kind: string; row_id: string; origin_source_id: string }
+
+/**
+ * The private origins still to be recorded: those above, and in turn those of
+ * every page and take built from a row that has one, or from a diary page. An
+ * input is known by its address, not its version, so in doubt a page is closed.
+ */
+async function missingPrivateOrigins(engine: Engine): Promise<OriginRow[]> {
+  const legacy = (await engine.query<OriginRow>(LEGACY_PRIVATE_ORIGINS, [privateOrigin()])).rows;
+  const stored = (await engine.query<OriginRow>(
+    // scope: operator-only lineage metadata, reads no content
+    `SELECT row_kind, row_id, origin_source_id FROM derived_origins WHERE starts_with(origin_source_id, $1::text)`, [privateOrigin()])).rows;
+  const diary = (await engine.query<OriginRow>(
+    // scope: operator-only the addresses of diary pages, reads no content
+    `SELECT 'page' AS row_kind, slug AS row_id, $1::text AS origin_source_id FROM pages WHERE slug LIKE 'life/diary/%' OR lower(btrim(type)) IN ('diary', 'journal')`, [privateOrigin()])).rows;
+  if (legacy.length + stored.length + diary.length === 0) return [];
+  const key = (...parts: string[]) => JSON.stringify(parts);
+  const built = new Map<string, { row_kind: string; row_id: string }[]>();
+  for (const e of (await engine.query<{ row_kind: string; row_id: string; in_kind: string; in_id: string }>(INPUT_ROWS)).rows) {
+    const from = key(e.in_kind, e.in_id);
+    const rows = built.get(from);
+    if (rows) rows.push(e); else built.set(from, [e]);
+  }
+  const seen = new Set([...stored, ...diary].map((o) => key(o.row_kind, o.row_id, o.origin_source_id)));
+  const missing: OriginRow[] = [];
+  const queue: OriginRow[] = [...stored, ...diary];
+  const add = (o: OriginRow) => {
+    const k = key(o.row_kind, o.row_id, o.origin_source_id);
+    if (seen.has(k)) return;
+    seen.add(k);
+    missing.push(o);
+    queue.push(o);
+  };
+  for (const o of legacy) add(o);
+  for (let next = queue.pop(); next !== undefined; next = queue.pop()) {
+    for (const row of built.get(key(next.row_kind, next.row_id)) ?? []) add({ row_kind: row.row_kind, row_id: row.row_id, origin_source_id: next.origin_source_id });
+  }
+  return missing;
+}
+
+const privateOriginsRecorded = async (engine: Engine): Promise<boolean> =>
+  (await engine.query(`SELECT 1 FROM config WHERE key = ANY($1::text[])`, [PRIVATE_ORIGINS_KEYS])).rows.length === PRIVATE_ORIGINS_KEYS.length;
+
+/** Records them, once per brain. */
+export async function backfillPrivateOrigins(engine: Engine): Promise<void> {
+  if (await privateOriginsRecorded(engine)) return;
+  await engine.transaction(async (tx) => {
+    const rows = await missingPrivateOrigins(tx);
+    await tx.query(
+      `INSERT INTO derived_origins (row_kind, row_id, origin_source_id)
+       SELECT * FROM unnest($1::text[], $2::text[], $3::text[]) ON CONFLICT DO NOTHING`,
+      [rows.map((o) => o.row_kind), rows.map((o) => o.row_id), rows.map((o) => o.origin_source_id)]);
+    await tx.query(`INSERT INTO config (key, value, updated_at) SELECT k, now()::text, now() FROM unnest($1::text[]) AS k ON CONFLICT (key) DO NOTHING`, [PRIVATE_ORIGINS_KEYS]);
+  });
+}
+
+/** Whether a start that may write nothing left a page unmarked that a normal one would close. */
+export async function privateOriginsPending(engine: Engine): Promise<boolean> {
+  return !(await privateOriginsRecorded(engine)) && (await missingPrivateOrigins(engine)).length > 0;
 }
 
 /** One kind's backfill numbers. */

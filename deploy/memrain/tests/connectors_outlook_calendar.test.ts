@@ -657,6 +657,62 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
+  const graphEvent = (id: string, uid: string, changeKey: string, startMs: number, subject: string) => ({
+    ...(GRAPH_FIXTURES.secondaryView!.value as Record<string, unknown>[])[0]!, id, iCalUId: uid, changeKey, subject,
+    start: { dateTime: new Date(startMs).toISOString().slice(0, -1), timeZone: "UTC" },
+    end: { dateTime: new Date(startMs + 3_600_000).toISOString().slice(0, -1), timeZone: "UTC" },
+  });
+  const deltaOf = (value: unknown[]) => ({ status: 200, body: { value, "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/calendarView/delta?$deltatoken=rest" } });
+
+  // Value: protects=an event on the default calendar and a selected one updates from the default calendar's copy, and
+  // the hourly view of the other calendar never puts the old details back; fails_when=the copies settle as duplicates
+  // of each other or the last one listed wins; why_new=the secondary-calendar test shares no event between the two.
+  it("keeps an event on two calendars up to date from its default-calendar copy", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const uid = "040000008200E00074C5B7101A82E00800000000SHARED";
+      let own: unknown[] = [graphEvent("AAMkOwn=", uid, "ck-1", T0 + DAY, "Budget call")];
+      let team: unknown[] = [graphEvent("AAMkTeam=", uid, "tk-1", T0 + DAY, "Budget call")];
+      const world: GraphWorld = { calls: [], delta: () => deltaOf(own), view: () => ({ status: 200, body: { value: team } }) };
+      const account = await connect(db.storage, world);
+      await setAccountConfig(e, account.id, { calendars: [TEAM] });
+      const titles = async () => (await e.query<{ title: string }>(`SELECT title FROM pages WHERE slug = $1 AND deleted_at IS NULL`, [pageSlug(uid)])).rows.map(r => r.title);
+      expect((await run(db.storage, world, account.id)).status).toBe("success");
+      expect(await titles()).toEqual(["Budget call"]);
+      own = [graphEvent("AAMkOwn=", uid, "ck-2", T0 + 5 * DAY, "Budget call MOVED")];
+      team = [graphEvent("AAMkTeam=", uid, "tk-2", T0 + DAY, "Budget call")];
+      await run(db.storage, world, account.id, ENV, T1);
+      expect(await titles()).toEqual(["Budget call MOVED"]);
+      own = [];
+      team = [graphEvent("AAMkTeam=", uid, "tk-3", T0 + DAY, "Budget call")];
+      await run(db.storage, world, account.id, ENV, T1 + DAY);
+      expect(await titles()).toEqual(["Budget call MOVED"]);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=an event that ended before the relist's window is not deleted for being absent from it, while one
+  // inside the window that is absent is; fails_when=the reconcile ignores the window Graph was asked for.
+  it("does not take an event that left the window for a deleted one", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const uid = (n: number) => `040000008200E00074C5B7101A82E0080000000WIN${n}`;
+      const old = graphEvent("AAMkOld=", uid(1), "ck-1", T0 - 25 * DAY, "Kept meeting");
+      const inside = graphEvent("AAMkIn=", uid(2), "ck-1", T0 - 5 * DAY, "Removed meeting");
+      let listed: unknown[] = [old, inside];
+      const world: GraphWorld = { calls: [], delta: () => deltaOf(listed) };
+      const account = await connect(db.storage, world);
+      await setAccountConfig(e, account.id, { retention_days: 30 });
+      await run(db.storage, world, account.id);
+      expect([await live(e, pageSlug(uid(1))), await live(e, pageSlug(uid(2)))]).toEqual([1, 1]);
+      await e.query(`UPDATE connector_items SET held_reason = 'retention_kept' WHERE account_id = $1 AND external_id LIKE '%AAMkOld='`, [account.id]);
+      listed = [graphEvent("AAMkNew=", uid(3), "ck-1", T0 + 20 * DAY, "Next")];
+      await run(db.storage, world, account.id, ENV, T0 + 9 * DAY);
+      expect([await live(e, pageSlug(uid(1))), await live(e, pageSlug(uid(2))), await live(e, pageSlug(uid(3)))]).toEqual([1, 0, 1]);
+    } finally { await db.close(); }
+  });
+
   it("a selected calendar Graph no longer has is one failing item; the default calendar still syncs", async () => {
     const db = await open();
     try {

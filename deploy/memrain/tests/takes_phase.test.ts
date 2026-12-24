@@ -566,6 +566,7 @@ describe("think take gather — lifecycle fence", () => {
       };
     };
     const r = await runThink(storage, {
+      fenceOwnerOnly: false,
       question,
       sonnetFn: spy,
       pagesFn: fakePages,

@@ -23,6 +23,7 @@ export type Block =
   | { t: "code"; lang: string; v: string }
   | { t: "list"; ordered: boolean; items: Inline[][] }
   | { t: "quote"; c: Block[] }
+  | { t: "table"; head: Inline[][]; rows: Inline[][][] }
   | { t: "hr" };
 
 export const MARKDOWN_MAX_CHARS = 200_000;
@@ -195,6 +196,39 @@ function listItem(line: string): { ordered: boolean; text: string } | null {
   return null;
 }
 
+/** A table opens with a row of cells over a row of dashes; both need a bar, so a heading underline is not one. */
+function opensTable(line: string, next: string | undefined): boolean {
+  if (!line.includes("|") || next === undefined || !next.includes("|")) return false;
+  const rule = tableCells(next);
+  return rule.length > 0 && rule.every((c) => /^:?-+:?$/.test(c));
+}
+
+/** The cells of one row. A bar inside `code`, inside a [[page|label]] link or after a backslash belongs to its cell. */
+function tableCells(line: string): string[] {
+  const s = line.trim().replace(/^\|/, "");
+  const cells: string[] = [];
+  let buf = "";
+  let code = false;
+  let link = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i] as string;
+    if (ch === "\\" && s[i + 1] === "|") { buf += "|"; i += 1; continue; }
+    if (ch === "`") code = !code;
+    else if (ch === "[" && s[i + 1] === "[") link = true;
+    else if (ch === "]" && s[i + 1] === "]") link = false;
+    if (ch === "|" && !code && !link) { cells.push(buf.trim()); buf = ""; } else buf += ch;
+  }
+  if (buf.trim() !== "") cells.push(buf.trim());
+  return cells;
+}
+
+/** Drops the block of "key: value" lines between --- marks that some imports put on top of a page; Raw still shows it. */
+function withoutFrontMatter(text: string): string {
+  if (!/^---[ \t]*\n[A-Za-z_][\w-]*:/.test(text)) return text;
+  const end = /\n(?:---|\.\.\.)[ \t]*(?:\n|$)/.exec(text);
+  return end ? text.slice(end.index + end[0].length) : text;
+}
+
 function startsBlock(line: string): boolean {
   return HEADING_RE.test(line) || FENCE_RE.test(line) || /^ {0,3}>/.test(line) || isHr(line) || listItem(line) !== null;
 }
@@ -268,9 +302,22 @@ function parseBlocks(lines: string[], depth: number): Block[] {
       continue;
     }
 
+    if (opensTable(line, lines[i + 1])) {
+      const head = tableCells(line);
+      const rows: Inline[][][] = [];
+      i += 2;
+      while (i < lines.length && (lines[i] as string).includes("|") && !startsBlock(lines[i] as string)) {
+        // A short row stays short: filling it up would let a wide head and many bare rows build millions of cells.
+        rows.push(tableCells(lines[i] as string).slice(0, head.length).map((c) => parseInline(c)));
+        i += 1;
+      }
+      blocks.push({ t: "table", head: head.map((c) => parseInline(c)), rows });
+      continue;
+    }
+
     const para: string[] = [line.trim()];
     i += 1;
-    while (i < lines.length && (lines[i] as string).trim() !== "" && !startsBlock(lines[i] as string)) {
+    while (i < lines.length && (lines[i] as string).trim() !== "" && !startsBlock(lines[i] as string) && !opensTable(lines[i] as string, lines[i + 1])) {
       para.push((lines[i] as string).trim());
       i += 1;
     }
@@ -283,5 +330,5 @@ export function parseMarkdown(src: string): { blocks: Block[]; truncated: boolea
   const text = typeof src === "string" ? src : "";
   const truncated = text.length > MARKDOWN_MAX_CHARS;
   const capped = truncated ? text.slice(0, MARKDOWN_MAX_CHARS) : text;
-  return { blocks: parseBlocks(capped.replace(/\r\n?/g, "\n").split("\n"), 0), truncated };
+  return { blocks: parseBlocks(withoutFrontMatter(capped.replace(/\r\n?/g, "\n")).split("\n"), 0), truncated };
 }

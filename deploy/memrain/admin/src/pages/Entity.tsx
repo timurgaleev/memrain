@@ -2,30 +2,26 @@ import { useState } from "react";
 import { tool } from "../api.ts";
 import { describeError, useAsync, useNow } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
-import { fmtAgo } from "../lib/format.ts";
+import { fmtAgo, fmtDue } from "../lib/format.ts";
 import { parseEntityRecall, parseFacts, parseRecall } from "../lib/tool-result.ts";
 import type { Fact } from "../lib/tool-result.ts";
 import { buildHash } from "../lib/route.ts";
 import { PageIntro } from "../components/PageIntro.tsx";
+import { PageFinder } from "../components/PageFinder.tsx";
+import { InfoTip } from "../components/InfoTip.tsx";
 
 export function EntityPage({ slug }: { slug: string | null }) {
-  const [draft, setDraft] = useState("");
   if (!slug) {
     return (
       <>
-        <h1 className="page-title">Entities and facts</h1>
-        <PageIntro>
-          An entity is something the brain knows facts about: a person, company, project or topic. Facts are short claims,
-          extracted from pages or recorded directly, each with its date and, when it has one, its source page.
-        </PageIntro>
-        <form
-          className="search-form"
-          onSubmit={(e) => { e.preventDefault(); if (draft.trim()) window.location.hash = buildHash({ name: "entity", param: draft.trim() }); }}
-        >
-          <input value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="Entity slug, e.g. people/alice" aria-label="Entity slug" maxLength={512} />
-          <button className="btn btn-primary" type="submit" disabled={draft.trim() === ""}>Open</button>
-        </form>
-        <p className="hint">Or open any page and choose “Entity”. <kbd>⌘K</kbd> finds slugs.</p>
+        <h1 className="page-title">
+          Facts{" "}
+          <InfoTip label="Facts">
+            A fact is one short claim, such as “Alice leads the launch project”, with its date and the page it came from.
+          </InfoTip>
+        </h1>
+        <PageIntro>What the brain knows about one person, company, project or topic.</PageIntro>
+        <PageFinder view="entity" label="Find a person, company, project or topic" />
       </>
     );
   }
@@ -33,7 +29,7 @@ export function EntityPage({ slug }: { slug: string | null }) {
 }
 
 function day(iso: string | null): string {
-  return iso ? iso.slice(0, 10) : "—";
+  return iso ? fmtDue(iso) : "—";
 }
 
 function EntityView({ slug }: { slug: string }) {
@@ -48,7 +44,7 @@ function EntityView({ slug }: { slug: string }) {
   return (
     <>
       <nav className="crumbs" aria-label="Breadcrumb">
-        <a href="#entity">Entities</a>
+        <a href="#entity">Facts</a>
         <span aria-hidden="true">/</span>
         <span className="mono">{slug}</span>
       </nav>
@@ -64,22 +60,22 @@ function EntityView({ slug }: { slug: string }) {
         <input
           value={focusDraft}
           onChange={(e) => setFocusDraft(e.target.value)}
-          placeholder="Focus facts on a topic (optional)"
-          aria-label="Focus query"
+          placeholder="Show facts about a topic first"
+          aria-label="Topic"
           maxLength={200}
         />
-        <button className="btn btn-secondary" type="submit">Focus</button>
+        <button className="btn btn-secondary" type="submit">Show</button>
+        <InfoTip label="Facts about a topic">Finds facts by meaning, not only by the same words. Each search costs a fraction of a cent.</InfoTip>
         {focus && <button className="btn-link" type="button" onClick={() => { setFocus(""); setFocusDraft(""); }}>Clear</button>}
       </form>
-      <p className="hint">Focus is semantic and uses one embedding per query.</p>
 
-      <h2 className="section-title">Facts{focus ? `, focused on “${focus}”` : ""}</h2>
+      <h2 className="section-title">Facts{focus ? `: “${focus}” first` : ""}</h2>
       <section className="panel">
-        <Section state={recall} isEmpty={(d) => d.facts.length === 0} emptyText="No live facts for this entity.">
+        <Section state={recall} isEmpty={(d) => d.facts.length === 0} emptyText="No facts yet.">
           {(d) => (
             <>
               {d.pendingConsolidation !== null && d.pendingConsolidation > 0 && (
-                <div className="notice">{d.pendingConsolidation} facts are waiting for consolidation.</div>
+                <div className="notice">{d.pendingConsolidation} new {d.pendingConsolidation === 1 ? "fact waits" : "facts wait"} to be merged with the older ones. That happens by itself.</div>
               )}
               <FactsTable facts={d.facts} />
             </>
@@ -89,7 +85,7 @@ function EntityView({ slug }: { slug: string }) {
 
       <h2 className="section-title">Timeline</h2>
       <section className="panel">
-        <Section state={recall} isEmpty={(d) => d.timeline.length === 0} emptyText="No timeline events.">
+        <Section state={recall} isEmpty={(d) => d.timeline.length === 0} emptyText="No dated events yet.">
           {(d) => (
             <ol className="timeline">
               {d.timeline.map((t, i) => (
@@ -107,19 +103,19 @@ function EntityView({ slug }: { slug: string }) {
         </Section>
       </section>
 
-      <h2 className="section-title">Superseded facts</h2>
+      <h2 className="section-title">Facts that changed</h2>
       <section className="panel">
-        <Section state={superseded} isEmpty={(d) => d.length === 0} emptyText="Nothing has been superseded.">
+        <Section state={superseded} isEmpty={(d) => d.length === 0} emptyText="No fact has been replaced by a newer one.">
           {(rows) => (
             <div className="table-wrap">
-              <table>
-                <thead><tr><th>Old fact</th><th>Written</th><th>Replaced by</th></tr></thead>
+              <table className="stack-table">
+                <thead><tr><th>Before</th><th>Saved</th><th>Now</th></tr></thead>
                 <tbody>
                   {rows.map((f) => (
                     <tr key={f.id}>
-                      <td className="muted strike-soft">{f.fact}</td>
-                      <td className="muted" title={f.written_at ?? undefined}>{fmtAgo(f.written_at, now)}</td>
-                      <td>{f.superseded_by ? <Successor id={f.superseded_by} /> : "—"}</td>
+                      <th scope="row" className="muted strike-soft">{f.fact}</th>
+                      <td data-label="Saved" className="muted" title={f.written_at ?? undefined}>{fmtAgo(f.written_at, now)}</td>
+                      <td data-label="Now">{f.superseded_by ? <Successor id={f.superseded_by} /> : "—"}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -135,22 +131,22 @@ function EntityView({ slug }: { slug: string }) {
 function FactsTable({ facts }: { facts: Fact[] }) {
   return (
     <div className="table-wrap">
-      <table>
+      <table className="stack-table">
         <thead>
-          <tr><th>Fact</th><th className="num">Conf.</th><th>Kind</th><th>Valid</th><th>Visibility</th><th>Written</th></tr>
+          <tr><th>Fact</th><th className="num">Sure</th><th>Kind</th><th>True from</th><th>Who sees it</th><th>Saved</th></tr>
         </thead>
         <tbody>
           {facts.map((f) => (
             <tr key={f.id}>
-              <td className="fact-cell">
+              <th scope="row" className="fact-cell">
                 {f.fact}
                 {f.source_slug && <a className="muted small mono fact-source" href={buildHash({ name: "page", param: f.source_slug })}>{f.source_slug}</a>}
-              </td>
-              <td className="num mono">{f.confidence === null ? "—" : f.confidence.toFixed(2)}</td>
-              <td className="mono">{f.kind ?? "—"}</td>
-              <td className="mono small">{f.valid_from || f.valid_until ? `${day(f.valid_from)} → ${f.valid_until ? day(f.valid_until) : "now"}` : "—"}</td>
-              <td className="mono small">{f.visibility ?? "—"}</td>
-              <td className="mono small">{day(f.written_at)}</td>
+              </th>
+              <td data-label="Sure" className="num">{f.confidence === null ? "—" : `${Math.round(f.confidence * 100)}%`}</td>
+              <td data-label="Kind">{f.kind ?? "—"}</td>
+              <td data-label="True from">{f.valid_from || f.valid_until ? `${day(f.valid_from)}${f.valid_until ? ` until ${day(f.valid_until)}` : ""}` : "—"}</td>
+              <td data-label="Who sees it">{f.visibility === "world" ? "Everyone who reads the source" : f.visibility === "private" ? "Its owner only" : f.visibility ?? "—"}</td>
+              <td data-label="Saved">{day(f.written_at)}</td>
             </tr>
           ))}
         </tbody>
@@ -170,11 +166,11 @@ function Successor({ id }: { id: string }) {
       setState({ status: "error", fact: null, error: describeError(e) });
     }
   };
-  if (state.status === "ok") return <span>{state.fact?.fact ?? <span className="muted">fact #{id} not found</span>}</span>;
+  if (state.status === "ok") return <span>{state.fact?.fact ?? <span className="muted">The newer fact is gone.</span>}</span>;
   return (
     <span>
-      <button className="btn-link mono" onClick={load} disabled={state.status === "loading"}>
-        {state.status === "loading" ? "loading…" : `fact #${id}`}
+      <button className="btn-link" onClick={load} disabled={state.status === "loading"}>
+        {state.status === "loading" ? "Loading…" : "Show the newer fact"}
       </button>
       {state.status === "error" && <span className="error-text small"> {state.error}</span>}
     </span>

@@ -8,6 +8,7 @@ import { browserStorage } from "../lib/range.ts";
 import { fmtAgo } from "../lib/format.ts";
 import { CopyField } from "./CopyField.tsx";
 import { InfoTip } from "./InfoTip.tsx";
+import { PublicAddressTip } from "./PublicAddressTip.tsx";
 import { TurnOnSetting } from "./TurnOnSetting.tsx";
 
 const DISMISS_KEY = "memrain.admin.setup.dismissed";
@@ -82,13 +83,13 @@ function ConnectTabs({ mcpUrl }: { mcpUrl: string }) {
         <div key={t} role="tabpanel" id={`${base}-panel-${i}`} aria-labelledby={`${base}-tab-${i}`} tabIndex={0} hidden={i !== sel} className="conn-panel">
           {i === 0 && (
             <>
-              <p>Create a personal access token on the <a href="#agents">Connect an app</a> page, then run this with the token in place of <code>&lt;PAT&gt;</code>:</p>
+              <p>Make a key on the <a href="#agents">Connect an app</a> page, then run this with the key in place of <code>&lt;PAT&gt;</code>:</p>
               <CopyField value={s.claudeCode} label="Claude Code command" multiline />
             </>
           )}
           {i === 1 && <ol className="conn-steps">{s.claudeAi.map((x) => <li key={x}>{x}</li>)}</ol>}
           {i === 2 && <ol className="conn-steps">{s.chatgpt.map((x) => <li key={x}>{x}</li>)}</ol>}
-          <p className="hint">Click paths change often; docs/clients in the repository has the full guide.</p>
+          <p className="hint">Menus in these apps change often, so a name may differ a little.</p>
         </div>
       ))}
     </div>
@@ -171,7 +172,7 @@ export function SetupChecklist({ force = false }: { force?: boolean }) {
           <p className="setup-sub">Six steps make Memrain useful. Each one ticks itself once it is done.</p>
         </div>
         <div className="setup-progress" aria-label={`${p.done} of ${p.total} steps done`}>
-          <span className="mono">{p.done}/{p.total}</span>
+          <span>{p.done} of {p.total}</span>
           <span className="bar"><span className="bar-fill" style={{ width: `${(p.done / p.total) * 100}%` }} /></span>
         </div>
       </header>
@@ -226,14 +227,14 @@ export function SetupChecklist({ force = false }: { force?: boolean }) {
           {!d.public_url_set && (
             <p className="hint">
               This address comes from your browser.{" "}
-              <InfoTip label="Public address">The server setting <code>MEMRAIN_PUBLIC_URL</code> gives apps the public address; if someone else runs your brain, ask them to set it.</InfoTip>
+              <PublicAddressTip />
             </p>
           )}
           <ConnectTabs mcpUrl={d.mcp_url} />
         </Step>
       </ol>
       <footer className="setup-foot">
-        <span className="muted">Verify a connection: ask your agent to call memrain’s <code>whoami</code> tool.</span>
+        <span className="muted">To test a connected app, ask it: “Who am I in Memrain?”</span>
         <span className="setup-actions">
           {!polling && !p.complete && <button className="btn-link" onClick={checkAgain}>Check again</button>}
           {!force && <button className="btn-link" onClick={dismiss}>Dismiss</button>}

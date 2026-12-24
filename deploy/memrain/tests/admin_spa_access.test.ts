@@ -19,7 +19,7 @@ describe("access route", () => {
 describe("refusals and approvals", () => {
   it("shows the server's message, and plain words for the step-up", () => {
     expect(accessErrorText(new ApiError("owner_slack", 409, { error: "owner_slack", message: "the owner reads it through Slack" }))).toBe("the owner reads it through Slack");
-    expect(accessErrorText(new ApiError("plan_changed", 409, {}))).toBe("plan_changed");
+    expect(accessErrorText(new ApiError("plan_changed", 409, {}))).toBe("This did not work (plan changed). Try again, or ask the person who runs the server.");
     expect(accessErrorText(new ApiError("reauth_required", 403, {}))).toContain("passkey");
   });
 

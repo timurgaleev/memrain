@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import { buildHash, parseHash } from "../admin/src/lib/route.ts";
-import { actionPage, badgeText, kindLabel, linkedNotificationId } from "../admin/src/lib/notifications.ts";
+import { actionPage, actionParam, badgeText, kindLabel, linkedNotificationId } from "../admin/src/lib/notifications.ts";
 import { NOTIFICATION_KINDS, notificationLink } from "../src/core/notifications/store.ts";
 
 describe("notifications route", () => {
@@ -59,6 +59,8 @@ describe("actionPage", () => {
     expect(actionPage("connector_stalled")).toBe("connections");
     expect(actionPage("telegram_webhook_lost")).toBe("connections");
     expect(actionPage("jobs_failing")).toBe("jobs");
+    // The form that saves a new secret is on the Add account tab.
+    expect([actionPage("client_secret_ending"), actionParam("client_secret_ending")]).toEqual(["connections", "add"]);
     // A full disk is fixed on the host, not in the admin.
     expect(actionPage("disk_low")).toBeNull();
     for (const k of NOTIFICATION_KINDS.filter(k => k !== "disk_low")) {

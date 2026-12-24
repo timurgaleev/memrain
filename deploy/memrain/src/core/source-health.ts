@@ -21,8 +21,12 @@
  * probe.
  */
 import type { Engine } from "./engine/interface.ts";
+import { nonDiaryPageSql } from "./bounded-read.ts";
 import { embeddableChunkFragment } from "./embed-skip.ts";
 import { andFolderDoc } from "./folder-access.ts";
+import { andMemberLineage } from "./member-isolation.ts";
+import { mirrorPageSlugSql } from "./model-read-opt-out.ts";
+import { ownerOnlyLineageSql } from "./owner-only.ts";
 
 export interface BrainHealthMetrics {
   /** Chunks expected to carry a vector (non-code, not under an embed-skip page). */
@@ -69,8 +73,7 @@ export async function brainHealthMetrics(
 ): Promise<BrainHealthMetrics> {
   // One row per chunk: the embedding check is an EXISTS rather than a join, so
   // a chunk is counted once however many embedding rows it has, and the
-  // embeddable test (which reads every chunk's text) runs once per chunk
-  // instead of once per FILTER — on a cold cache that read is what costs.
+  // embeddable test runs once per chunk instead of once per FILTER.
   const chunkRow = await engine.query<{
     embeddable: number | string;
     embedded: number | string;
@@ -93,10 +96,22 @@ export async function brainHealthMetrics(
   const embedded = toInt(chunkRow.rows[0]?.embedded);
   const code = toInt(chunkRow.rows[0]?.code);
 
+  return {
+    embeddable_chunks: embeddable,
+    embedded_chunks: embedded,
+    embed_coverage_pct: embeddable > 0 ? embedded / embeddable : 1,
+    code_chunks: code,
+    ...(await operationalHealth(engine)),
+  };
+}
+
+/** The half of the metrics that never scans the chunks: ingest lag and the job queue. */
+export async function operationalHealth(
+  engine: Engine,
+): Promise<Pick<BrainHealthMetrics, "lag_seconds" | "queue_depth" | "failed_jobs_24h">> {
   const lagRow = await engine.query<{ lag: number | string | null }>(
     `SELECT EXTRACT(EPOCH FROM (NOW() - MAX(updated_at)))::bigint AS lag FROM documents d WHERE ${LIVE_DOC("d")}`,
   );
-  const lag = toNumOrNull(lagRow.rows[0]?.lag);
 
   const jobRow = await engine.query<{ queue_depth: number | string; failed_24h: number | string }>(
     `SELECT
@@ -107,18 +122,36 @@ export async function brainHealthMetrics(
        )::int AS failed_24h
      FROM jobs`,
   );
-  const queueDepth = toInt(jobRow.rows[0]?.queue_depth);
-  const failed24h = toInt(jobRow.rows[0]?.failed_24h);
-
   return {
-    embeddable_chunks: embeddable,
-    embedded_chunks: embedded,
-    embed_coverage_pct: embeddable > 0 ? embedded / embeddable : 1,
-    code_chunks: code,
-    lag_seconds: lag,
-    queue_depth: queueDepth,
-    failed_jobs_24h: failed24h,
+    lag_seconds: toNumOrNull(lagRow.rows[0]?.lag),
+    queue_depth: toInt(jobRow.rows[0]?.queue_depth),
+    failed_jobs_24h: toInt(jobRow.rows[0]?.failed_24h),
   };
+}
+
+/** How long one computed result answers every interactive reader of an engine. */
+export const SHARED_HEALTH_MS = 60_000;
+/** How long a failed scan is not started again: a scan that hits the statement timeout costs the most. */
+export const SHARED_HEALTH_COOLDOWN_MS = 5 * 60_000;
+
+const sharedHealth = new WeakMap<Engine, { value: Promise<BrainHealthMetrics>; until: number }>();
+
+/**
+ * `brainHealthMetrics` for polled and interactive readers: callers share one
+ * scan while it runs, its result for a minute, and its failure for the cooldown
+ * (the promise then rejects at once, without a query). A check that must see
+ * the brain as it is now (doctor) calls `brainHealthMetrics` itself.
+ */
+export function sharedBrainHealth(engine: Engine): Promise<BrainHealthMetrics> {
+  const hit = sharedHealth.get(engine);
+  if (hit && Date.now() < hit.until) return hit.value;
+  const entry = { value: brainHealthMetrics(engine), until: Infinity };
+  sharedHealth.set(engine, entry);
+  entry.value.then(
+    () => { entry.until = Date.now() + SHARED_HEALTH_MS; },
+    () => { entry.until = Date.now() + SHARED_HEALTH_COOLDOWN_MS; },
+  );
+  return entry.value;
 }
 
 /**
@@ -159,19 +192,29 @@ export const UNCLASSIFIED_BUCKET = "(unclassified)";
  * `'(unclassified)'` bucket is visible ONLY to an unscoped caller (local CLI /
  * internal token, `sourceIds` undefined) — a scoped tenant never sees it.
  *
+ * A page's mirror counts only for a caller who may read the page: the member
+ * lineage rule of the request in progress and, for a `remote` reader, the diary
+ * and owner-only ones. None adds a term for the local CLI.
+ *
  * Additive and read-only: the whole-brain `brainHealthMetrics` is unchanged.
  */
 export async function collectPerSourceHealth(
   engine: Engine,
   sourceIds?: string[],
+  opts: { remote?: boolean } = {},
 ): Promise<PerSourceHealth[]> {
   const scoped = sourceIds !== undefined && sourceIds.length > 0;
   // An empty grant (`[]`) means "no sources visible" → no rows.
   if (sourceIds !== undefined && sourceIds.length === 0) return [];
   const params: unknown[] = scoped ? [sourceIds] : [];
+  const lineage = andMemberLineage("page", "mp.slug") + (opts.remote ? ` AND ${nonDiaryPageSql("mp")} AND ${ownerOnlyLineageSql("page", "mp.slug")}` : "");
+  const readable = (d: string) => lineage === "" ? "" :
+    ` AND (${d}.source_path !~ '^page(-truth)?://' OR EXISTS (
+      SELECT 1 FROM (SELECT m.slug, (SELECT p.type FROM pages p WHERE p.slug = m.slug AND p.source_id = COALESCE(${d}.source_id, 'default')) AS type
+                       FROM (SELECT ${mirrorPageSlugSql(d)} AS slug) m) mp WHERE TRUE${lineage}))`;
   // Under folder rules the counts and the lag leave out what the rules close to the caller.
-  const docWhere = `WHERE ${LIVE_DOC("documents")}${scoped ? " AND source_id = ANY($1)" : ""}${andFolderDoc("documents")}`;
-  const chunkWhere = `WHERE ${LIVE_DOC("d")}${scoped ? " AND d.source_id = ANY($1)" : ""}${andFolderDoc("d")}`;
+  const docWhere = `WHERE ${LIVE_DOC("documents")}${scoped ? " AND source_id = ANY($1)" : ""}${andFolderDoc("documents")}${readable("documents")}`;
+  const chunkWhere = `WHERE ${LIVE_DOC("d")}${scoped ? " AND d.source_id = ANY($1)" : ""}${andFolderDoc("d")}${readable("d")}`;
 
   const docRows = await engine.query<{
     source_id: string;
@@ -193,21 +236,21 @@ export async function collectPerSourceHealth(
     embedded: number | string;
     code: number | string;
   }>(
-    `SELECT COALESCE(d.source_id, '${UNCLASSIFIED_BUCKET}') AS source_id,
-            COUNT(DISTINCT c.id)::int AS chunk_count,
-            COUNT(DISTINCT c.id) FILTER (
-              WHERE ${embeddableChunkFragment("d", "c")}
-            )::int AS embeddable,
-            COUNT(DISTINCT c.id) FILTER (
-              WHERE ${embeddableChunkFragment("d", "c")}
-                AND em.chunk_id IS NOT NULL
-            )::int AS embedded,
-            COUNT(DISTINCT c.id) FILTER (WHERE COALESCE(d.frontmatter->>'kind','') = 'code')::int AS code
-     FROM chunks c
-     JOIN documents d ON d.id = c.document_id
-     LEFT JOIN embeddings em ON em.chunk_id = c.id
-     ${chunkWhere}
-     GROUP BY COALESCE(d.source_id, '${UNCLASSIFIED_BUCKET}')`,
+    `SELECT x.source_id,
+            COUNT(*)::int AS chunk_count,
+            COUNT(*) FILTER (WHERE x.embeddable)::int AS embeddable,
+            COUNT(*) FILTER (WHERE x.embeddable AND x.embedded)::int AS embedded,
+            COUNT(*) FILTER (WHERE x.code)::int AS code
+     FROM (
+       SELECT COALESCE(d.source_id, '${UNCLASSIFIED_BUCKET}') AS source_id,
+              (${embeddableChunkFragment("d", "c")}) AS embeddable,
+              EXISTS (SELECT 1 FROM embeddings em WHERE em.chunk_id = c.id) AS embedded,
+              COALESCE(d.frontmatter->>'kind','') = 'code' AS code
+         FROM chunks c
+         JOIN documents d ON d.id = c.document_id
+         ${chunkWhere}
+     ) x
+     GROUP BY x.source_id`,
     params,
   );
 

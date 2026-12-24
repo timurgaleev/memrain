@@ -16,6 +16,7 @@
  * rules and members' private sources can narrow further; the local CLI and the
  * admin panel read every source either way, so they are never listed.
  */
+import { createHash } from "node:crypto";
 import type { Engine } from "./engine/interface.ts";
 import { readBrainAccess } from "./caller-access.ts";
 import { tenantFailClosedEnabled } from "./auth-info.ts";
@@ -43,6 +44,11 @@ export interface ReaderChange {
   known: boolean;
   gain: ReaderRef[];
   lose: ReaderRef[];
+  /**
+   * A hash of what the preview rests on (both flags) and shows (who gains and loses): a save is refused unless it
+   * names this and the same preview, taken again in the save's transaction, comes out the same.
+   */
+  fingerprint: string;
 }
 
 interface Flags {
@@ -112,7 +118,7 @@ export async function sourceFlagReaders(
   if (shape === null) return null;
   const base = { source_id: sourceId, flag, on, unchanged: shape[flag] === on };
   const sets = await credentialReadSetsAround(engine, sourceId, { [flag]: on });
-  if (sets === null) return { ...base, known: false, gain: [], lose: [] };
+  if (sets === null) return withFingerprint(shape, { ...base, known: false, gain: [], lose: [] });
   const next: Flags = { federated: shape.federated, owner_only: shape.owner_only, [flag]: on };
   const ownerMember = (await readBrainAccess(engine)).ownerMember;
   const members = await credentialMembers(engine);
@@ -134,13 +140,23 @@ export async function sourceFlagReaders(
   }
   if (opts.publicBearer === true) weigh(PUBLIC_BEARER, undefined, undefined, null, false);
   const byName = (a: ReaderRef, b: ReaderRef) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
-  return { ...base, known: true, gain: gain.sort(byName), lose: lose.sort(byName) };
+  return withFingerprint(shape, { ...base, known: true, gain: gain.sort(byName), lose: lose.sort(byName) });
+}
+
+function withFingerprint(shape: SourceShape, change: Omit<ReaderChange, "fingerprint">): ReaderChange {
+  const refs = (xs: ReaderRef[]) => xs.map((x) => `${x.kind}:${x.id}`).sort();
+  const shown = {
+    flag: change.flag, on: change.on, federated: shape.federated, owner_only: shape.owner_only,
+    known: change.known, gain: refs(change.gain), lose: refs(change.lose),
+  };
+  return { ...change, fingerprint: createHash("sha256").update(JSON.stringify(shown)).digest("hex").slice(0, 32) };
 }
 
 export type SetSourceFlagResult =
   | { ok: true; source_id: string; owner_only?: boolean; federated?: boolean }
   | { ok: false; code: "not_found" }
-  | { ok: false; code: "owner_slack"; message: string };
+  | { ok: false; code: "owner_slack"; message: string }
+  | { ok: false; code: "preview_changed"; message: string };
 
 /**
  * Set one flag through the CLI's core function and record it in
@@ -148,13 +164,22 @@ export type SetSourceFlagResult =
  * transaction under the source row lock: the change and its audit row land
  * together, and the recorded `from` is the value the change replaced. Turning
  * owner-only off while the owner's own Slack still reads into the source is
- * refused, and the refusal is audited too.
+ * refused, and the refusal is audited too. `preview` is the one the caller
+ * confirmed (sourceFlagReaders): a missing fingerprint, or one the same preview
+ * no longer gives under the lock, is refused, so no change is applied blind.
  */
-export async function setSourceFlag(engine: Engine, sourceId: string, flag: SourceFlag, on: boolean, who: RuleActor): Promise<SetSourceFlagResult> {
+export async function setSourceFlag(
+  engine: Engine, sourceId: string, flag: SourceFlag, on: boolean, who: RuleActor,
+  preview: { fingerprint: string | undefined; publicBearer?: boolean },
+): Promise<SetSourceFlagResult> {
   return engine.transaction(async (tx) => {
     await lockSourceRow(tx, sourceId);
     const before = await readShape(tx, sourceId);
     if (before === null) return { ok: false, code: "not_found" } as const;
+    const now = await sourceFlagReaders(tx, sourceId, flag, on, { publicBearer: preview.publicBearer });
+    if (now?.fingerprint !== preview.fingerprint) {
+      return { ok: false, code: "preview_changed", message: "The list changed. Check it again." } as const;
+    }
     const audit = (outcome: string, extra: Record<string, unknown> = {}) => tx.query(
       `INSERT INTO access_rule_audit (action, outcome, source_id, detail, actor, via) VALUES ('flag', $1, $2, $3::text::jsonb, $4, $5)`,
       [outcome, sourceId, JSON.stringify({ setting: flag, from: before[flag], to: on, ...extra }), who.actor, who.via],

@@ -21,7 +21,7 @@
  * The same routes can serve a member under another prefix (handleChatRoutes),
  * with the member as owner and the member's own grant for saves.
  */
-import { answerReadable, chatOwnerAccess, isolatedChatOwner, WITHHELD_ANSWER } from "../core/chat/chat-access.ts";
+import { answerReadable, chatOwnerAccess, isolatedChatOwner, savedPageReadable, WITHHELD_ANSWER } from "../core/chat/chat-access.ts";
 import { runWithIsolation } from "../core/member-isolation.ts";
 import type { Storage } from "../core/storage.ts";
 import type { SearchOptions } from "../core/search/hybrid.ts";
@@ -31,7 +31,8 @@ import { readBodyWithCap } from "./body_limit.ts";
 import { chatConfig } from "../core/chat/config.ts";
 import { CHAT_MESSAGE_MAX_CHARS, operatorOwner, runChatTurn, type ChatAnswer, type ChatOwner, type ChatStreamEvent } from "../core/chat/chat-service.ts";
 import { ChatError, chatErrorMessage, type ChatErrorCode } from "../core/chat/failures.ts";
-import { deleteChatThread, getChatThread, isThreadId, listChatThreads, confirmAnswer, OPERATOR_CHAT_OWNER, threadMessages, withdrawAnswer } from "../core/chat/store.ts";
+import { OperationError } from "../core/operation-error.ts";
+import { deleteChatThread, chatThreadsPage, getChatThread, isThreadId, confirmAnswer, OPERATOR_CHAT_OWNER, threadMessages, withdrawAnswer } from "../core/chat/store.ts";
 import { saveAnswerAsPage, type SaveGrant } from "../core/chat/save.ts";
 import { handleShareCreate } from "./share.ts";
 
@@ -244,7 +245,17 @@ export async function handleChatRoutes(
   }
 
   if (sub === "/threads" && req.method === "GET") {
-    return json({ threads: await listChatThreads(engine, owner) });
+    const q = new URL(req.url).searchParams;
+    const limit = Number(q.get("limit") ?? 100);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) return json({ error: "bad_request", message: "limit must be 1 to 500" }, 400);
+    try {
+      return json(await chatThreadsPage(engine, owner, {
+        limit, cursor: q.get("cursor"), query: (q.get("q") ?? "").trim().slice(0, 200), order: q.get("order") === "created" ? "created" : "updated",
+      }));
+    } catch (e) {
+      if (e instanceof OperationError) return json({ error: "bad_request", message: "The list changed. Load it again." }, 400);
+      throw e;
+    }
   }
 
   const thread = /^\/threads\/([^/]+)$/.exec(sub);
@@ -263,7 +274,10 @@ export async function handleChatRoutes(
       for (const m of stored) {
         if (m.role === "assistant" && m.status === "ok") access ??= await chatOwnerAccess(engine, owner.key);
         const readable = m.role !== "assistant" || m.status !== "ok" || await answerReadable(engine, owner.key, m.id, m.citations, access);
-        messages.push(readable ? m : { ...m, content: WITHHELD_ANSWER, citations: [], withheld: true });
+        // The trace, the gaps and the saved page's name tell what the answer drew on as well.
+        if (!readable) messages.push({ ...m, content: WITHHELD_ANSWER, citations: [], gaps: [], trace: [], saved_slug: null, withheld: true });
+        else if (m.saved_slug !== null && !(await savedPageReadable(engine, owner.key, m.saved_slug, access))) messages.push({ ...m, saved_slug: null });
+        else messages.push(m);
       }
       return json({ thread: t, messages });
     }
@@ -274,7 +288,7 @@ export async function handleChatRoutes(
   const save = /^\/messages\/(\d{1,15})\/save$/.exec(sub);
   if (save && req.method === "POST") {
     const r = await saveAnswerAsPage(deps.storage, owner, Number(save[1]), saveGrant);
-    if (r.ok) return json({ slug: r.slug });
+    if (r.ok) return json({ slug: r.slug, ...(r.note !== undefined ? { note: r.note } : {}) });
     return json({ error: r.error, message: r.message }, r.status);
   }
 

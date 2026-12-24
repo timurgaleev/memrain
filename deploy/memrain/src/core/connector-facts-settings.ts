@@ -110,17 +110,23 @@ export async function estimateConnectorFacts(
   };
 }
 
+/** Why an account of this source kind never yields facts, on or off, or null when it can. */
+export function factsUnavailable(sourceKind: string | null): string | null {
+  if (sourceKind === "drive") return "reading facts is not available for files yet; the files of this account are still searchable";
+  if (sourceKind === "calendar") return "calendar accounts carry no narrated claims; facts are read from mail, chat and meeting pages only";
+  return null;
+}
+
 /** Why turning extraction on must refuse, or null when every precondition holds. */
 export async function enableRefusal(
   storage: Storage,
   account: { source_id: string; source_kind: string | null },
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<string | null> {
-  const setup = connectorFactsSetupRefusal(env);
-  if (setup !== null) return setup;
+  const refusal = factsUnavailable(account.source_kind) ?? connectorFactsSetupRefusal(env);
+  if (refusal !== null) return refusal;
   const model = connectorFactsModel(env);
   if (priceFor(model) === null) return `model '${model}' has no price, so its spend cannot be capped`;
-  if (account.source_kind === "calendar") return "calendar accounts carry no narrated claims; facts are read from mail, chat and meeting pages only";
   const tier = await connectorFactsTier(storage.engine(), account.source_id, null);
   if (tier !== "external") {
     return `facts from source '${account.source_id}' would be written at the ${tier ?? "unknown"} tier, not external; `

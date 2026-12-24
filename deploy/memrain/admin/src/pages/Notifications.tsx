@@ -10,14 +10,15 @@ import { buildHash } from "../lib/route.ts";
 import type { RouteName } from "../lib/route.ts";
 import { navPlace } from "../lib/nav.ts";
 import type { NotificationList } from "../admin-types.ts";
+import { ChannelsCard } from "./NotificationChannels.tsx";
 import { SetAsideList } from "../components/SetAsideList.tsx";
-import { SettingsSection } from "../components/SettingsSection.tsx";
-import { notificationSettings } from "../lib/settings.ts";
+import { AlertSettings } from "../components/AlertSettings.tsx";
+import { errorSentence } from "../lib/error-text.ts";
 
 const WEBHOOK_COPY: Record<NotificationList["webhook"]["state"], string> = {
-  off: "No webhook: notifications show here (and in memrain doctor).",
-  refused: "Your webhook is set but refused; memrain doctor (notifications) says why.",
-  on: "Each new notification is also sent to your webhook.",
+  off: "New notifications show here, and in every channel you add below.",
+  refused: "The webhook set on the server is refused, so it sends nothing. The person who runs the server can see why.",
+  on: "Each new notification is also sent to the webhook set on the server.",
 };
 
 // The page as the sidebar names it: "Sources", "Background tasks".
@@ -35,7 +36,7 @@ export function NotificationsPage({ param, onChange }: { param: string | null; o
     try {
       await api.markNotificationsRead(ids);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Could not mark read.");
+      setError(errorSentence(e));
     }
     list.reload();
     onChange();
@@ -58,7 +59,7 @@ export function NotificationsPage({ param, onChange }: { param: string | null; o
         </div>
         <div className="segmented" role="group" aria-label="Show">
           <button className={all ? "" : "active"} aria-pressed={!all} onClick={() => setAll(false)}>Open</button>
-          <button className={all ? "active" : ""} aria-pressed={all} onClick={() => setAll(true)}>All kept</button>
+          <button className={all ? "active" : ""} aria-pressed={all} onClick={() => setAll(true)}>All</button>
         </div>
       </div>
 
@@ -67,8 +68,8 @@ export function NotificationsPage({ param, onChange }: { param: string | null; o
       <Section state={list}>
         {(r) => (
           <>
-            <p className={r.webhook.state === "refused" ? "warning-bar" : "muted small"} role={r.webhook.state === "refused" ? "status" : undefined}>{WEBHOOK_COPY[r.webhook.state]}</p>
-            <p className="muted small">
+            <p className={r.webhook.state === "refused" ? "warning-bar" : "muted small mb-1"} role={r.webhook.state === "refused" ? "status" : undefined}>{WEBHOOK_COPY[r.webhook.state]}</p>
+            <p className="muted small mb-3">
               Morning digest: {r.digest.on ? "on" : "off"}
               {r.digest.last_sent_at !== null && `, last sent ${fmtAgo(r.digest.last_sent_at, now)}`}{" "}
               <InfoTip label="Morning digest">
@@ -80,7 +81,7 @@ export function NotificationsPage({ param, onChange }: { param: string | null; o
             </p>
             {!r.external_delivery && r.notifications.some((n) => n.kind === "telegram_webhook_lost" && n.resolved_at === null) && (
               <div className="tile-error tile-error-inline" role="alert">
-                <span>The Telegram webhook is lost and no other channel is set up, so this alert can only be seen here and in memrain doctor. Add a Slack or Teams channel below.</span>
+                <span>The Telegram webhook is lost and no other channel is set up, so this alert can only be seen here. Add a Slack or Teams channel below.</span>
               </div>
             )}
             {r.notifications.length === 0 ? (
@@ -88,7 +89,7 @@ export function NotificationsPage({ param, onChange }: { param: string | null; o
             ) : (
               <>
                 {r.summary.unread > 0 && (
-                  <button className="btn btn-secondary btn-sm" onClick={() => markRead("all")}>Mark all read</button>
+                  <div className="mb-2"><button className="btn btn-secondary btn-sm" onClick={() => markRead("all")}>Mark all read</button></div>
                 )}
                 <div className="table-wrap">
                   <table className="stack-table">
@@ -101,7 +102,7 @@ export function NotificationsPage({ param, onChange }: { param: string | null; o
                           <th scope="row">
                             {n.read_at === null && n.resolved_at === null && <span className="badge badge-write">new</span>}{" "}
                             {kindLabel(n.kind)}
-                            <div className="muted small">{n.ref}</div>
+                            {n.ref && <div className="muted small">{n.ref}</div>}
                           </th>
                           <td data-label="Opened">
                             {fmtAgo(n.reopened_at ?? n.created_at, now)}
@@ -129,14 +130,11 @@ export function NotificationsPage({ param, onChange }: { param: string | null; o
         )}
       </Section>
 
+      <ChannelsCard />
+
       <SetAsideList load={api.setAside} bringBack={api.bringBack} />
 
-      <SettingsSection
-        title="Alert settings"
-        intro="Turn each alert on or off and set when it opens."
-        pick={notificationSettings}
-        empty="No alert settings on this server."
-      />
+      <AlertSettings />
     </>
   );
 }

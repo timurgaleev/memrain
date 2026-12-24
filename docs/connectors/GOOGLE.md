@@ -120,13 +120,18 @@ before you decide.
    Google shows the full secret only at creation; afterwards the console masks
    it, and a lost secret means adding a new one to the client.
 
+A Google client secret has no end date, so Memrain asks for none. It works
+until you disable or delete it. Google does delete a client that nothing has
+used for six months, and mails you 30 days before
+([Manage OAuth Clients](https://support.google.com/cloud/answer/15549257)).
+
 Put both in your password manager, not in a file in the repository or on the
 host.
 
 ### 6. Store the client in Memrain
 
 1. Open the admin console (`https://<your host>/admin/`) and sign in.
-2. On the **Connections** page, in the **Google** panel, open
+2. On the **Sources** page, in the **Google** panel, open
    **Use your own OAuth app**. It also shows the redirect URL from step 1, with
    a copy button.
 3. Paste the client ID and client secret and choose **Save app**.
@@ -149,7 +154,7 @@ of `.env` files and shell history.)
 
 ### 7. Connect your calendar
 
-1. On the **Connections** page, pick a source of kind `calendar` under
+1. On the **Sources** page, pick a source of kind `calendar` under
    **Into source** and choose **Connect Google**. The list is empty until such
    a source exists: register one first ([ENABLE.md](./ENABLE.md) step 5).
 2. Google opens. Sign in with the test user from step 4, and allow the access
@@ -202,7 +207,12 @@ again.
   that the 7-day limit is the likely cause. Choose **Reconnect** on the row;
   the sync carries on from where it stopped.
 - A grant that keeps syncing more than 7 days after consent shows the app is
-  not in Testing (published, or Internal), and these notes go away.
+  not in Testing (published, or Internal). The advance warning then goes away
+  for every account connected with the same client ID since that consent, and
+  stays away when one of them is reconnected. It comes back when Google ends
+  one of those grants after about 7 days all the same, for example for an
+  account outside the Workspace that trusts the app, until a later grant
+  outlives the limit. A client ID you replace starts over.
 
 Ways out, from least to most effort:
 

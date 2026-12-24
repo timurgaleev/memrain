@@ -59,10 +59,10 @@ import { digestFeatureOn, digestWanted, setDigestWanted } from "../digest/daemon
 import { sendFailure, telegramCall, TelegramError, telegramErrorCode } from "./api.ts";
 import { cutText, formatAnswer, replyForChatError, REPLIES } from "./reply.ts";
 import type { LlmFn } from "../llm/haiku.ts";
-import { classifyIntent, guessLang, type IntentLang, type TelegramIntent } from "./intent.ts";
+import { classifyIntent, guessLang, itemsMeant, type IntentLang, type TelegramIntent } from "./intent.ts";
 import {
-  actionReply, actorFor, applyLoopAction, digestItems, digestLoopIds, keptText, noDigestText, parseCallbackData, recentDigest,
-  recordUndo, redrawDigest, savedText, TOASTS, undoLoops, undoMarkup, type Actor, type InlineKeyboard,
+  actionReply, actorFor, applyLoopAction, askedAbout, digestItems, digestLoopIds, keptText, isWhichText, noDigestText, parseCallbackData, recentDigest,
+  recordUndo, redrawDigest, savedText, TOASTS, undoLoops, undoMarkup, whichText, type Actor, type InlineKeyboard,
   cleanEntities, clipEntities, type MessageEntity,
 } from "./actions.ts";
 import {
@@ -459,7 +459,7 @@ export async function runTelegramUpdateJob(
           ? await replayFeedback(engine, p.update_id, read.actor, before, lang)
           : read.actor === null || read.items.length === 0
             ? { text: noDigestText(lang), markup: null }
-            : await applyFeedback(engine, p.update_id, p.chat_id, read.actor, read.intent, read.items, lang);
+            : await applyFeedback(engine, p.update_id, p.chat_id, read.actor, read.intent, read.items, lang, said);
       } else {
         message = { kind: read.intent.kind, body: said.trim() };
       }
@@ -528,7 +528,7 @@ function isPlain(p: TelegramJobPayload): boolean {
   return p.forwarded !== true && !(p.text ?? "").trim().startsWith("/");
 }
 
-type DigestItem = { n: number; loop: { id: number; summary: string } };
+type DigestItem = { n: number; loop: { id: number; summary: string; loop_type: string } };
 
 /**
  * What a plain message means, with the digest it may be about: the one it
@@ -541,26 +541,32 @@ async function readIntent(
   const actor = await actorFor(engine, memberId);
   let items: DigestItem[] = [];
   if (actor !== null) {
-    const ids = p.reply_to !== undefined
+    // Answering the bot's own "which ones?": the latest digest, as far as the question listed the same items.
+    const question = p.reply_to !== undefined && isWhichText(p.reply_to.text ?? "") ? p.reply_to.text! : null;
+    const ids = p.reply_to !== undefined && question === null
       ? await digestLoopIds(engine, p.chat_id, p.reply_to.message_id, actor.recipient)
       : (await recentDigest(engine, p.chat_id, actor.recipient))?.loopIds ?? null;
-    if (ids !== null) items = (await digestItems(engine, actor, ids)).filter((i) => i.loop.status === "open");
+    if (ids !== null) items = (await digestItems(engine, actor, ids)).filter((i) => i.loop.status === "open" && (question === null || askedAbout(question, { n: i.n, summary: i.loop.summary })));
   }
   const intent = await classifyIntent(
-    { text: p.text ?? "", items: items.map((i) => ({ n: i.n, summary: i.loop.summary })), replyTo: p.reply_to?.text ?? null },
+    { text: p.text ?? "", items: items.map((i) => ({ n: i.n, summary: i.loop.summary, type: i.loop.loop_type })), replyTo: p.reply_to?.text ?? null },
     deps.intentLlm,
   );
   return { intent, actor, items };
 }
 
-/** Apply a reply about digest items: close the ones it names (or all), and answer with what changed and an Undo. */
+/**
+ * Apply a reply about digest items: close the ones it names (or all, when it
+ * says so), and answer with what changed and an Undo. A reply that does not
+ * say which of several closes nothing and is asked.
+ */
 async function applyFeedback(
   engine: Engine, updateId: number, chatId: string, actor: Actor, intent: Extract<TelegramIntent, { kind: "digest_feedback" }>, items: DigestItem[],
-  lang: IntentLang,
+  lang: IntentLang, said: string,
 ): Promise<{ text: string; markup: InlineKeyboard | null }> {
   if (intent.action === "keep") return { text: keptText(lang), markup: null };
-  const named = intent.items;
-  const chosen = named === "all" ? items : items.filter((i) => named.includes(i.n));
+  const chosen = itemsMeant(intent.items, items, said);
+  if (chosen === null) return { text: whichText(lang, intent.action, items.map((i) => ({ n: i.n, summary: i.loop.summary }))), markup: null };
   const r = await applyLoopAction(engine, actor, intent.action, chosen.map((i) => i.loop.id));
   const number = new Map(chosen.map((i) => [i.loop.id, i.n]));
   if (r.changed.length > 0) await recordUndo(engine, updateId, chatId, r.changed.map((l) => l.id));

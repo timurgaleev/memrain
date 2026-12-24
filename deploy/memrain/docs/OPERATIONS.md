@@ -291,6 +291,10 @@ docker exec -e MEMRAIN_POSTGRES_URL='<new-url>' deploy-memrain-1 \
   --pglite-path /tmp/brain-snapshot.pglite
 ```
 
+The destination must be a database Memrain has not started on, not even for
+one command: a start writes rows of its own, and the run refuses a destination
+that holds any the source does not.
+
 The command applies migrations on the destination, then copies **every
 public table** the two catalogs share, in foreign-key order. Generated
 columns are skipped (the destination recomputes them), and columns are the
@@ -298,7 +302,11 @@ intersection of both sides. Values travel as text, and each batch runs with
 `session_replication_role = replica`, so triggers and FK checks stay off and
 no insert rewrites a copied row. The destination role therefore needs
 superuser (`rds_superuser` on RDS); the run refuses up front otherwise.
-Keyed tables upsert, so a re-run resumes an interrupted copy and makes rows
+A destination that already holds pages, or a record of deleted ones, is
+refused, since a second copy would undo every change and deletion made there.
+`--resume` goes on with a copy that stopped before it finished, or that left
+tables out; use it only when Memrain has not started on the destination since.
+Keyed tables upsert, so that run converges and makes rows
 seeded by the destination's migrations equal to the source. Sequences are
 advanced to the later of the copied maximum and the source sequence, so an id
 the source handed out and then deleted is never reissued. The source is only
@@ -317,6 +325,7 @@ data would be dropped).
 |---|---|
 | `--dry-run` | catalogs and row counts only, no writes |
 | `--verify-only` | skip the copy; compare two existing databases (against a live source it also reports every row written since the copy) |
+| `--resume` | go on with a copy that stopped halfway; the destination may hold pages |
 | `--allow-dropped-columns` | accept source columns the destination lacks, e.g. a rollback onto an older schema; their data is not copied |
 | `--tables a,b` | restrict the copy and the check to these tables |
 | `--to-pglite-path P` | destination path for a pglite→pglite copy (`--pglite-path` is the source) |

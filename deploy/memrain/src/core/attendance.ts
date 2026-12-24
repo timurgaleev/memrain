@@ -51,8 +51,8 @@ const GENERIC_RE = /^(?:speaker(?:\s*\d+|\s+[a-z])?|unknown(?:\s+(?:speaker|part
 const EMAIL_WHOLE_RE = /^[^\s@<>]+@[^\s@<>.]+(?:\.[^\s@<>.]+)+$/;
 const EMAIL_ANGLED_RE = /<\s*(?:mailto:)?([^\s@<>]+@[^\s@<>.]+(?:\.[^\s@<>.]+)+)\s*>/i;
 const WIKILINK_RE = /^\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]$/;
-const INLINE_LABEL_RE = /^[ \t]*(?:[-*+][ \t]+)?(?:\*\*|__)?(?:attendees|participants|present)(?:\*\*|__)?[ \t]*:(?:\*\*|__)?(.*)$/i;
-const SECTION_HEADING_RE = /^(#{1,6})[ \t]+(?:attendees|participants|present)(?:[ \t]*:)?[ \t]*$/i;
+const INLINE_LABEL_RE = /^[ \t]*(?:[-*+][ \t]+)?(?:\*\*|__)?(?:attendees|participants|present|speakers)(?:\*\*|__)?[ \t]*:(?:\*\*|__)?(.*)$/i;
+const SECTION_HEADING_RE = /^(#{1,6})[ \t]+(?:attendees|participants|present|speakers)(?:[ \t]*:)?[ \t]*$/i;
 const BULLET_RE = /^[ \t]*[-*+][ \t](.*)$/;
 const TRANSCRIPT_HEADING_RE = /^(#{1,6})[ \t]+(?:call[ \t]+|meeting[ \t]+)?transcript[ \t]*(?::[ \t]*)?$/i;
 // Speaker turns. Each name class excludes the character that ends it, so every match is one pass.
@@ -192,7 +192,7 @@ export function extractAttendees(body: string, compiledTruth: Record<string, unk
     if (FRONTMATTER_FIELDS.includes(k.toLowerCase())) raws.push(...frontmatterValues(v));
   }
   let section: number | null = null;
-  for (const line of stripCodeBlocks(body).split("\n")) {
+  for (const line of stripCodeBlocks(body).split(/\r?\n/)) {
     if (line.length > MAX_LINE_CHARS) continue;
     const heading = /^(#{1,6})[ \t]/.exec(line);
     if (heading) {

@@ -1,7 +1,7 @@
 /**
  * `page_mirror` job handler — mirrors a page into the search store OFF the
  * request path, when `MEMRAIN_PAGE_MIRROR_SYNC=0` moves the mirror onto the job
- * queue. The synchronous path (the default) calls the same `mirrorPage`.
+ * queue. The synchronous path (the default) calls the same `mirrorPageVerdict`.
  *
  * The handler trusts the page row, not the caller: it re-reads the page, skips
  * one that is gone, and takes the mirror's owner from `pages.source_id` — a job
@@ -22,7 +22,7 @@ import type { Storage } from "../storage.ts";
 import { registerHandler } from "./handlers.ts";
 import { UnrecoverableJobError } from "./types.ts";
 import { getPageExact } from "../pages.ts";
-import { mirrorPage, removePageFromSearch } from "../page-index.ts";
+import { mirrorPageVerdict, removePageFromSearch } from "../page-index.ts";
 import type { IndexFileOptions } from "../indexer.ts";
 
 import { PAGE_MIRROR_JOB_KIND } from "./kinds.ts";
@@ -53,7 +53,7 @@ export function registerPageMirrorHandler(
     // write: the attempt that re-claimed the row does the mirror instead.
     ctx.signal?.throwIfAborted();
     const lastAttempt = ctx.job.retryCount >= ctx.job.maxRetries;
-    const ok = await mirrorPage(storage, page, {
+    const { ok, superseded } = await mirrorPageVerdict(storage, page, {
       remote,
       logFailure: lastAttempt,
       timingLabel: typeof payload.op === "string" ? payload.op : "page_mirror",
@@ -62,7 +62,7 @@ export function registerPageMirrorHandler(
     });
     // A failed mirror throws so the worker retries it with backoff; the
     // operator's failure row is written only on the last attempt.
-    if (!ok) throw new Error(`page_mirror: mirroring ${slug} failed`);
+    if (!ok && !superseded) throw new Error(`page_mirror: mirroring ${slug} failed`);
     // A delete that landed while this job was embedding has already removed the
     // mirror — and this job just wrote it back. Take it out again, or a deleted
     // page answers searches until the cycle's orphan sweep. This runs before the
@@ -73,6 +73,7 @@ export function registerPageMirrorHandler(
       return { slug, status: "skipped", reason: "deleted_while_mirroring" };
     }
     ctx.signal?.throwIfAborted();
+    if (superseded) return { slug, status: "skipped", reason: "superseded" };
     return { slug, status: "mirrored" };
   });
 }

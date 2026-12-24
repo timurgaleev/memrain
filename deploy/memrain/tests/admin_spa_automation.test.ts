@@ -60,19 +60,25 @@ describe("lastRunText", () => {
   it("says how the last run ended and what it read, or that none ran yet", () => {
     expect(lastRunText(null)).toBe("none yet");
     expect(lastRunText({ status: "success", stop_reason: null, at: "x", http_status: null, error: null, items: 12, pages_written: 3, items_failed: 0 }))
-      .toBe("success · 12 items, 3 written");
+      .toBe("Done · 12 items read, 3 saved");
     expect(lastRunText({ status: "partial", stop_reason: "fetch_failed", at: "x", http_status: 429, error: "rate", items: 4, pages_written: 1, items_failed: 2 }))
-      .toBe("partial (fetch_failed, HTTP 429) · 4 items, 1 written, 2 failed — rate");
+      .toBe("Stopped early: the provider did not answer, HTTP 429 · 4 items read, 1 saved, 2 failed. The server said: rate");
   });
 
   it("shows the same run detail the CLI prints: unchanged, held and deletion counts, and the error", () => {
     expect(lastRunText({
       status: "partial", stop_reason: null, at: "x", http_status: null, error: "credentials unavailable (Error)",
       items: 12, pages_written: 3, items_failed: 1, pages_unchanged: 6, items_held: 2, deletions_applied: 1, deletions_held: 4,
-    })).toBe("partial · 12 items, 3 written, 6 unchanged, 1 failed, 2 held, 1 deletion(s) applied, 4 held for confirmation — credentials unavailable (Error)");
+    })).toBe("Stopped early · 12 items read, 3 saved, 6 unchanged, 1 failed, 2 held back, 1 deleted, 4 waiting for you to confirm the delete. The server said: credentials unavailable (Error)");
     // A run recorded before the newer counts were kept has none of them.
     expect(lastRunText({ status: "success", stop_reason: null, at: "x", http_status: null, error: null, items: 2, pages_written: 0, items_failed: 0, pages_unchanged: 0 }))
-      .toBe("success · 2 items, 0 written");
+      .toBe("Done · 2 items read, 0 saved");
+    expect(lastRunText({ status: "partial", stop_reason: "run_failed", at: "x", http_status: null, error: null, items: 0, pages_written: 0, items_failed: 0 }))
+      .toBe("Stopped early: the sync itself broke · 0 items read, 0 saved");
+    const stopped = (stop_reason: string) => lastRunText({ status: "partial", stop_reason, at: "x", http_status: null, error: null, items: 4, pages_written: 1, items_failed: 0 });
+    expect(stopped("settings_changed")).toBe("Stopped early: its settings changed, and the next sync uses the new ones · 4 items read, 1 saved");
+    expect(stopped("cancelled")).toBe("Stopped early: it was stopped, or another sync took over · 4 items read, 1 saved");
+    expect(stopped("listing_stalled")).toBe("Stopped early: the file list keeps starting over at the same place, so some files are not read · 4 items read, 1 saved");
   });
 });
 
@@ -80,8 +86,8 @@ describe("grantNote", () => {
   const upcoming = { granted_at: "2026-11-09T10:00:00.000Z", expires_at: "2026-11-16T10:00:00.000Z", days: 7, state: "upcoming" as const, due_soon: false };
   it("names the expected end of a Testing-mode grant, and asks for a reconnect once it is close", () => {
     expect(grantNote(base)).toBeNull();
-    expect(grantNote({ ...base, grant_expiry: upcoming })).toEqual({
-      warn: false, text: "Around 2026-11-16 if the Google app is in Testing (7 days after consent).",
+    expect(grantNote({ ...base, grant_expiry: upcoming }, Date.parse("2026-11-09T12:00:00Z"))).toEqual({
+      warn: false, text: "Around 16 Nov if the Google app is in Testing (7 days after consent).",
     });
     const soon = grantNote({ ...base, grant_expiry: { ...upcoming, due_soon: true } })!;
     expect(soon.warn).toBe(true);
@@ -111,23 +117,23 @@ describe("grantNote for Microsoft", () => {
     const stalled = grantNote({ ...ms, enabled: true, last_success_at: "2026-08-20T10:00:00Z",
       credential: { ...ms.credential!, granted_at: "2026-08-10T12:00:00.000Z" } }, NOW)!;
     expect(stalled.warn).toBe(true);
-    expect(stalled.text).toContain("has not synced since 2026-08-20");
-    expect(stalled.text).toContain("2026-11-18");
+    expect(stalled.text).toContain("has not synced since 20 Aug");
+    expect(stalled.text).toContain("18 Nov");
   });
 
   it("names the day 90 unused days end a grant whose sync is off, counting from its last use", () => {
     expect(grantNote(ms, NOW)).toEqual({
       warn: false,
-      text: "Around 2026-12-30: Microsoft ends access that goes unused for 90 days, and sync is off. Turn sync on to keep it renewed.",
+      text: "Around 30 Dec: Microsoft ends access that goes unused for 90 days, and sync is off. Turn sync on to keep it renewed.",
     });
     // A clean sync after the consent is the later use.
-    expect(grantNote({ ...ms, last_success_at: "2026-10-20T08:00:00Z" }, NOW)!.text).toContain("2027-01-18");
+    expect(grantNote({ ...ms, last_success_at: "2026-10-20T08:00:00Z" }, NOW)!.text).toContain("18 Jan 2027");
   });
 
   it("warns from 15 days before the end, and explains a reconnect that 90 unused days likely caused", () => {
     const soon = grantNote({ ...ms, credential: { ...ms.credential!, granted_at: "2026-08-20T12:00:00.000Z" } }, NOW)!;
     expect(soon.warn).toBe(true);
-    expect(soon.text).toContain("2026-11-18");
+    expect(soon.text).toContain("18 Nov");
     expect(soon.text).toContain("Turn sync on or reconnect");
     const lapsed = grantNote({ ...ms, status: "needs_reconnect", needs_reconnect: true,
       credential: { ...ms.credential!, granted_at: "2026-07-01T12:00:00.000Z" } }, NOW)!;
@@ -148,6 +154,9 @@ describe("Microsoft service labels and the tenant field", () => {
     expect(serviceLabel("microsoft", "outlook_calendar")).toBe("Outlook calendar");
     expect(serviceLabel("google", "gmail")).toBe("Gmail");
     expect(serviceLabel("google", "calendar")).toBe("Google Calendar");
+    expect(serviceLabel("google", "drive")).toBe("Google Drive");
+    expect(serviceLabel("google", "contacts")).toBe("Google Contacts");
+    expect(serviceLabel("microsoft", "outlook_contacts")).toBe("Outlook contacts");
     expect(serviceLabel("slack", "channels")).toBe("channels");
     expect(serviceLabel("microsoft", "teams_chat")).toBe("Teams chats");
     expect(serviceLabel("microsoft", "teams_transcripts")).toBe("Teams meeting transcripts");
@@ -268,6 +277,17 @@ describe("accountView", () => {
     expect(accountView({ ...base, enabled: true })).toMatchObject({ tone: "ok", label: "Syncing" });
   });
 
+  it("does not call a sync that keeps failing for a day Syncing", () => {
+    const failed = { status: "partial" as const, stop_reason: "run_failed", at: "2026-11-09T11:00:00Z", http_status: null, error: null, items: 0, pages_written: 0, items_failed: 0 };
+    const now = Date.parse("2026-11-09T12:00:00Z");
+    const on = { ...base, enabled: true, last_run: failed };
+    expect(accountView({ ...on, last_success_at: "2026-11-07T11:00:00Z" }, now)).toMatchObject({ tone: "error", label: "Sync is not working" });
+    expect(accountView({ ...on, last_success_at: "2026-11-09T10:00:00Z" }, now)).toMatchObject({ tone: "ok", label: "Syncing" });
+    // A file list that never ends needs the owner; a run cut short by a settings change or a stop does not.
+    const label = (stop_reason: string) => accountView({ ...on, last_run: { ...failed, stop_reason }, last_success_at: null }, now).label;
+    expect(["listing_stalled", "settings_changed", "cancelled"].map(label)).toEqual(["Sync is not working", "Syncing", "Syncing"]);
+  });
+
   it("asks for a reconnect when the provider refused the token, keeping the data", () => {
     const v = accountView({ ...base, enabled: true, status: "needs_reconnect", status_reason: "invalid_grant" });
     expect(v).toMatchObject({ tone: "warn", label: "Needs reconnect", canReconnect: true, canDisconnect: true, canDeleteData: false });
@@ -279,7 +299,7 @@ describe("accountView", () => {
     });
     // The provider refused the revoke: the token is kept so the disconnect can be retried.
     expect(accountView({ ...base, status: "error", status_reason: "revoke_failed" })).toMatchObject({
-      tone: "error", label: "Revoke failed", canDisconnect: true, canDeleteData: true, canToggleSync: false,
+      tone: "error", label: "Disconnect not finished", canDisconnect: true, canDeleteData: true, canToggleSync: false,
     });
   });
 
@@ -424,7 +444,7 @@ describe("organization approval", () => {
     expect(adminConsentOf(report, "constructor")).toBeUndefined();
     expect(adminConsentOf({ admin_consent: { microsoft: null } }, "microsoft")).toBeNull();
     expect(adminConsentOf({}, "microsoft")).toBeUndefined();
-    expect(adminConsentLine(report.admin_consent.microsoft)).toBe("Approved for organization 0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d on 2026-12-01");
+    expect(adminConsentLine(report.admin_consent.microsoft, new Date("2026-12-22T12:00:00Z"))).toBe("Approved for organization 0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d on 1 Dec");
   });
 
   // Value: protects=the owner learns how the approval ended in words; fails_when=a finished approval shows nothing, or a
@@ -488,8 +508,8 @@ describe("daemonView", () => {
   it("reads enabled, paused, switched off by the environment, and failing", () => {
     expect(daemonView(d, null)).toEqual({ tone: "ok", label: "On" });
     expect(daemonView({ ...d, enabled: false }, null)).toEqual({ tone: "idle", label: "Off" });
-    expect(daemonView({ ...d, env_disabled: true }, null)).toEqual({ tone: "idle", label: "Off (environment)" });
-    expect(daemonView({ ...d, paused: { by: "operator", reason: "noisy", at: null } }, null)).toEqual({ tone: "warn", label: "Paused by operator" });
+    expect(daemonView({ ...d, env_disabled: true }, null)).toEqual({ tone: "idle", label: "Off on the server" });
+    expect(daemonView({ ...d, paused: { by: "operator", reason: "noisy", at: null } }, null)).toEqual({ tone: "warn", label: "Paused by you" });
     expect(daemonView({ ...d, consecutive_failures: 5 }, null)).toEqual({ tone: "error", label: "Failing (5 in a row)" });
     expect(daemonView(d, { by: "admin", reason: null, at: null })).toEqual({ tone: "warn", label: "Paused (all background tasks)" });
   });
@@ -562,7 +582,7 @@ describe("voicenotesEventLine", () => {
   // sent to Approvals, where there may be nothing to act on.
   it("links held and quarantined notes to where the owner can act", () => {
     expect(voicenotesEventLine({ ...base, state: "filed", search_quarantined: true, has_approval: true })).toMatchObject({ href: "#approvals", text: expect.stringContaining("Approvals") });
-    expect(voicenotesEventLine({ ...base, state: "filed", search_quarantined: true, has_approval: false })).toMatchObject({ href: "#page/voicenotes%2F2026-11-30-a", text: expect.stringContaining("memrain quarantine clear") });
+    expect(voicenotesEventLine({ ...base, state: "filed", search_quarantined: true, has_approval: false })).toMatchObject({ href: "#page/voicenotes%2F2026-11-30-a", text: expect.stringContaining("whoever runs the server can let it back in") });
     expect(voicenotesEventLine({ ...base, state: "held", has_approval: true })).toMatchObject({ href: "#approvals" });
     expect(voicenotesEventLine({ ...base, state: "held", has_approval: false, held_reason: "authored_edit" })).toMatchObject({ href: "#jobs/webhook_voicenotes", text: expect.stringContaining("edited the page by hand") });
     expect(voicenotesEventLine({ ...base, state: "held", has_approval: false, held_reason: null })).toMatchObject({ href: "#jobs/webhook_voicenotes", text: expect.stringContaining("Not filed") });

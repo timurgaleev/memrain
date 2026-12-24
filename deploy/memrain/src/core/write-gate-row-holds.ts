@@ -131,7 +131,7 @@ export async function recordRowHold(tx: Engine, hold: NewRowHold): Promise<{ id:
   const r = await tx.query<{ id: number; status: RowHoldStatus; seen_count: number }>(
     `INSERT INTO write_gate_row_holds
        (kind, source_id, slug, fingerprint, detector_version, origin, tier, reason_families, detector_error, payload)
-     SELECT $1, $2, $3, $4, $5, $6, $7, $8::text[], $9, $10::jsonb
+     SELECT $1, $2, $3, $4, $5, $6, $7, $8::text[], $9, $10::text::jsonb
       WHERE EXISTS (SELECT 1 FROM sources WHERE id = $2)
      ON CONFLICT (source_id, kind, slug, fingerprint, detector_version) DO UPDATE
        SET seen_count = write_gate_row_holds.seen_count + 1, last_seen_at = NOW(),

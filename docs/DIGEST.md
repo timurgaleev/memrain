@@ -5,6 +5,15 @@ promises you have not kept yet and what waits on you. A day with nothing in
 it gets a short "Nothing waits for you today". It goes out at the digest time
 (07:00 unless changed) in the digest time zone.
 
+With the reply judge on (see [connectors/LOOPS.md](./connectors/LOOPS.md)), an
+item it could not check today is listed as "not checked", and the first line
+says how many things wait for you and how many more may.
+
+The digest ends with one line on what the background runs
+learned since yesterday ("Learned since yesterday: 12 facts, 1 page filled in,
+2 to review."), the same items the `learned` tool lists. It is a count only,
+and it is not there when nothing was learned.
+
 Turn it on under **Features → Morning digest** (the switch, the time and the
 time zone), with background tasks and the **Morning digest** task on.
 
@@ -38,10 +47,15 @@ goes:
 ## Delivery
 
 Each destination gets at most one digest a day. When a send's outcome is not
-known (a timeout, a dropped connection), Memrain does not send it again that
-day. A Slack, Teams or Google Chat destination that is refused three days in
-a row (a removed webhook) stops and shows "stopped after repeated errors"
-under Send to; tick it again to retry. An email address that the receiving
+known (a timeout, a dropped connection), Memrain records it as `uncertain` and
+does not send it again that day; a mail server that did not answer before it
+was given the message is tried again. One known limit: when Memrain stops
+between sending to Telegram and recording it, the chat can get the same digest
+a second time, because a repeated digest is better than a lost one.
+
+A Slack, Teams or Google Chat destination that is refused three days in a row
+(a removed webhook) stops and shows "stopped after repeated errors" under Send
+to; tick it again to retry. An email address that the receiving
 server refuses three times in a row is paused and opens an `email_bouncing`
 notification (see [NOTIFICATIONS.md](./NOTIFICATIONS.md)); switching it on
 again, changing the address or removing it clears the count.

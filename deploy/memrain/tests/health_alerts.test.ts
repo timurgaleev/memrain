@@ -237,7 +237,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
 
     // Value: protects=the backfill exemption ending with the first backfill and needing real progress: runs that
     // keep writing some pages without ever finishing clean still alert once the first listing is done, and a first
-    // backfill whose runs take nothing alerts too; fails_when=any recent run that wrote pages hides a stall.
+    // backfill whose runs take nothing alerts too, except on a day whose cap is spent while the listing still moves;
+    // fails_when=any recent run that wrote pages hides a stall, or a spent daily cap pages the owner.
     it("exempts only a first backfill that is still taking items", async () => {
       const db = await open();
       const e = db.storage.engine();
@@ -257,6 +258,29 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         expect(await openOf(e, "connector_stalled")).toEqual([{ ref: MAIL, generation: 1 }]);
         // Still in its first listing and taking items: progressing, left alone.
         await setMarkers({ backfill_started: { "gmail:all": "2026-11-29T00:00:00Z" } });
+        await lastRun(100, 90, "item_cap_reached");
+        await syncNotifications(e, { now, env: SYNCING });
+        expect(await openOf(e, "connector_stalled")).toEqual([]);
+        // The day's cap is spent, so later runs take nothing: by design, as long as the listing moved lately.
+        await lastRun(0, 0, "item_cap_reached");
+        const cursorAt = (hoursAgo: number) => e.query(
+          `INSERT INTO connector_cursors (account_id, stream, cursor, updated_at) VALUES ($1, 'gmail:all', 'c', $2)
+           ON CONFLICT (account_id, stream) DO UPDATE SET updated_at = EXCLUDED.updated_at`,
+          [MAIL, minutes(now, -60 * hoursAgo).toISOString()]);
+        await cursorAt(10);
+        await syncNotifications(e, { now, env: SYNCING });
+        expect(await openOf(e, "connector_stalled")).toEqual([]);
+        // A cap reached day after day by a listing that never moves is a stall.
+        await cursorAt(48);
+        await syncNotifications(e, { now, env: SYNCING });
+        expect(await openOf(e, "connector_stalled")).toEqual([{ ref: MAIL, generation: 2 }]);
+        await cursorAt(10);
+        await syncNotifications(e, { now, env: SYNCING });
+        expect(await openOf(e, "connector_stalled")).toEqual([]);
+        // Taking items, but the same ones each time the listing starts over: stuck, whatever it took.
+        await lastRun(100, 90, "listing_stalled");
+        await syncNotifications(e, { now, env: SYNCING });
+        expect(await openOf(e, "connector_stalled")).toEqual([{ ref: MAIL, generation: 3 }]);
         await lastRun(100, 90, "item_cap_reached");
         await syncNotifications(e, { now, env: SYNCING });
         expect(await openOf(e, "connector_stalled")).toEqual([]);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { dirname, join, resolve } from "node:path";
-import { chromium, type BrowserContextOptions, type Page } from "playwright";
+import { chromium, type BrowserContextOptions, type Locator, type Page } from "playwright";
 import { account, automation, automationRoute, GITHUB, MICROSOFT, OWNER, scenario, SLACK } from "./automation-server.ts";
 import { ANSWER, chat, chatRoute, chatScenario, MODELS, OK_SCRIPT } from "./chat-server.ts";
 import { team, teamRoute, teamScenario } from "./team-server.ts";
@@ -76,7 +76,7 @@ const resetSettings = (budget = true, features = false) => {
 const featureRows = () => [
   settingRow({ key: "MEMRAIN_CYCLE", label: "Cycle", default: "on (=0 off)", domain: "cycle", class: "infra", locked: true, lockReason: "env_only" }),
   settingRow({ key: "MEMRAIN_EMBED_GAPS", label: "Embed gaps", default: "on", domain: "cycle", risk: "step_up", paid: true }),
-  ...["CONNECTOR_STALLED", "JOBS_FAILING", "SOURCE_UNREAD", "TELEGRAM_WEBHOOK", "WEBHOOK_FAILING"].map((a) => settingRow({ key: `MEMRAIN_ALERT_${a}`, label: `Alert ${a}`, default: "on (=0 off)" })),
+  ...["CLIENT_SECRET_ENDING", "CONNECTOR_STALLED", "JOBS_FAILING", "SOURCE_UNREAD", "TELEGRAM_WEBHOOK", "WEBHOOK_FAILING"].map((a) => settingRow({ key: `MEMRAIN_ALERT_${a}`, label: `Alert ${a}`, default: "on (=0 off)" })),
   settingRow({ key: "MEMRAIN_OAUTH_REQUIRE_LOGIN", label: "OAuth require login", default: "on (=0 off)", domain: "security", risk: "guard", guardAllowed: ["1"] }),
   settingRow({ key: "MEMRAIN_CHAT_SHARE", label: "Chat share", default: "off (=1 on)", domain: "chat" }),
   settingRow({ key: "MEMRAIN_SEARCH_MODE", label: "Search mode", type: "string", default: "conservative", domain: "search", risk: "step_up", paid: true }),
@@ -90,6 +90,13 @@ const featureRows = () => [
   settingRow({ key: "MEMRAIN_LOOPS_EXTRACT_MAIL", label: "Promises and to-dos: mail", default: "on (=0 off)", domain: "facts" }),
   ...["MEETINGS", "VOICE", "CHATS"].map((k) => settingRow({ key: `MEMRAIN_LOOPS_EXTRACT_${k}`, label: `Promises and to-dos: ${k}`, default: "off (=1 on)", domain: "facts" })),
   settingRow({ key: "MEMRAIN_LOOPS_FRESH_DAYS", label: "Keep promises for (days)", type: "int", default: "7", domain: "facts" }),
+  ...["MAIL", "CHAT", "CALENDAR", "MEETING", "FILE"].map((k) => settingRow({ key: `MEMRAIN_CONNECTOR_RETENTION_DAYS_${k}`, label: `Keep ${k}`, type: "int", default: "0", domain: "connectors", risk: "step_up" })),
+  settingRow({ key: "MEMRAIN_CHAT_RETENTION_DAYS", label: "Keep chats", type: "int", default: "365", domain: "chat", risk: "step_up" }),
+  settingRow({ key: "MEMRAIN_PEOPLE_SYNTH", label: "People synth", default: "off (=1 on)", domain: "cycle", risk: "step_up", paid: true }),
+  settingRow({ key: "MEMRAIN_PEOPLE_SYNTH_SOURCE", label: "People synth source", type: "string", default: null, domain: "cycle" }),
+  settingRow({ key: "MEMRAIN_EDGE_CONTRADICTIONS", label: "Edge contradictions", default: "off (=1 on)", domain: "cycle", risk: "step_up", paid: true }),
+  settingRow({ key: "MEMRAIN_OUTPUT_REDACTION", label: "Output redaction", default: "on (=0 off)", domain: "security", risk: "guard", guardAllowed: ["1"] }),
+  settingRow({ key: "MEMRAIN_CHAT_USER_DAY_USD", label: "Chat per person", type: "string", default: "1", domain: "chat", risk: "step_up" }),
   settingRow({ key: "MEMRAIN_OWNER_NAMES", label: "Names people call you", type: "string", default: null, domain: "facts" }),
 ];
 const settingsReport = (supervised: boolean) => ({
@@ -154,7 +161,6 @@ const server = Bun.serve({
     const path = new URL(request.url).pathname;
     const file = built.get(path);
     if (file) return new Response(file, { headers: { "Content-Type": file.type } });
-    if (path === "/admin/api/email") return Response.json({ ready: false, problems: [], vault: { ready: true }, password: { set: false, stale: false, updated_at: null }, needs_password: true, owner_email: "owner@example.test", unsubscribe_links: true });
     if (path.startsWith("/admin/api/digest/destinations")) {
       if (request.method === "POST") {
         const b = await request.json() as { channel_id?: number; on?: boolean; address?: string | null };
@@ -191,7 +197,7 @@ const server = Bun.serve({
     if (teamed) return teamed;
     if (path === "/admin/api/agents") {
       const usage = { requests_today: 0, total_requests: 0, last_used_at: null };
-      return Response.json({ count: 2, agents: [
+      return Response.json({ count: 2, sources: [{ id: "default", name: "Main notes" }, { id: "acme", name: "Acme" }, { id: "shared", name: "Shared docs" }], agents: [
         { auth_type: "oauth", id: "client-1", name: "Laptop", grant_types: ["authorization_code"], scope: "read", token_ttl: null,
           source_id: "default", federated_read: ["default"], redirect_uris: ["https://example.com/cb"], tenant_mode: "client",
           grant_revision: 3, status: "active", created_at: "2026-11-01", usage },
@@ -266,7 +272,9 @@ const server = Bun.serve({
           break;
         case "get_tags": data = { tags: [] }; break;
         case "get_links": data = { groups: [] }; break;
-        case "graph_neighbors": data = { neighbors: [] }; break;
+        case "graph_neighbors":
+          data = { links: args.slug === "people/alice" ? [{ source_slug: "people/alice", target_slug: "projects/orion", type: "works_at", direction: "outbound" }] : [] };
+          break;
         case "resolve_slugs": data = { hits: [] }; break;
         case "search": data = { hits: [] }; break;
         case "page_list": data = { pages: [] }; break;
@@ -286,7 +294,7 @@ const server = Bun.serve({
     if (path === "/index.css") return new Response(stylesheet, { headers: { "Content-Type": "text/css" } });
     // Office, Ask, Connections and the rest below render with the admin stylesheet and CSP, so layout and blocked styles show.
     const query = new URL(request.url).searchParams;
-    const styled = query.has("tour") || ["app", "office", "ask", "palette", "settings", "settingsfind", "features", "notifications", "autonomy", "connections", "collections", "reads", "publications", "ranking", "batchlane"].includes(query.get("view") ?? "");
+    const styled = query.has("tour") || ["app", "office", "ask", "palette", "settings", "settingsfind", "features", "notifications", "autonomy", "connections", "collections", "reads", "publications", "ranking", "batchlane", "credentials", "jobs", "status", "access", "security"].includes(query.get("view") ?? "");
     const csp: Record<string, string> = styled ? { "Content-Security-Policy": ADMIN_CSP } : {};
     const css = styled ? '<link rel="stylesheet" href="/index.css">' : "";
     return new Response(`<!doctype html>${css}<div id="root"></div><script type="module" src="/ui-fixture.js"></script>`, { headers: { "Content-Type": "text/html", ...csp } });
@@ -324,10 +332,11 @@ const NO_WEBGL = () => {
     return /webgl/.test(type) ? null : getContext.call(this, type, attrs);
   } as typeof getContext;
 };
-// UI_FILTER=<text> runs only the checks whose name contains it.
+// UI_FILTER=<text> runs only the checks whose name contains it; several are split by |.
+// UI_DUMP=1 prints a failed check's page text and page errors.
 const only = process.env.UI_FILTER ?? "";
 async function check(name: string, view: string, body: (page: Page) => Promise<void>, opts: CheckOptions = {}) {
-  if (only !== "" && !name.includes(only)) return;
+  if (only !== "" && !only.split("|").some((x) => name.includes(x))) return;
   const page = await browser.newPage(opts.viewport ? { viewport: opts.viewport } : {});
   page.setDefaultTimeout(2000);
   const pageErrors: string[] = [];
@@ -342,6 +351,7 @@ async function check(name: string, view: string, body: (page: Page) => Promise<v
     assert.deepEqual(pageErrors, []);
     console.log(`PASS ${name}`);
   } catch (error) {
+    if (process.env.UI_DUMP) console.error(pageErrors, await page.locator("body").innerText().catch(() => ""));
     failures.push(name);
     console.error(`FAIL ${name}: ${error instanceof Error ? error.message : String(error)}`);  } finally {
     await page.close();
@@ -359,6 +369,13 @@ async function waitForPaint(page: Page): Promise<void> {
     for (let i = 3; i < px.length; i += 4) if (px[i]! > 0) drawn++;
     return drawn > 64 * 64 * 0.5;
   }, undefined, { polling: 250, timeout: 30_000 });
+}
+const PHONE = { width: 390, height: 844 };
+const LONG_LABEL = "operations.and.accounts.receivable@subsidiary.example.test";
+/** Two things on one line of the screen: the button did not drop under the name. */
+async function beside(name: Locator, button: Locator): Promise<void> {
+  const [a, b] = [(await name.boundingBox())!, (await button.boundingBox())!];
+  assert.ok(b.y < a.y + a.height && a.y < b.y + b.height, `on one line, got ${JSON.stringify([a, b])}`);
 }
 // Connections keeps its accounts, the connect forms and the rest under tabs; an account's details and actions open under Manage.
 const openTab = (page: Page, name: string) => page.getByRole("tab", { name, exact: true }).click();
@@ -379,7 +396,7 @@ try {
     assert.equal(await page.locator(".version-body").count(), 0);
   });
   await check("Jobs Watch pauses while hidden and catches up once", "jobs", async (page) => {
-    await page.getByText("succeeded", { exact: true }).waitFor();
+    await page.getByText("Done", { exact: true }).waitFor();
     const before = jobsCalls;
     await page.evaluate(() => { Object.defineProperty(document, "hidden", { configurable: true, value: true }); document.dispatchEvent(new Event("visibilitychange")); });
     await page.clock.runFor(31_000);
@@ -390,11 +407,11 @@ try {
     assert.equal(jobsCalls, before + 1);
   });
   await check("Jobs Watch preserves data on failure and clears the recovered error", "jobs", async (page) => {
-    await page.getByText("succeeded", { exact: true }).waitFor();
+    await page.getByText("Done", { exact: true }).waitFor();
     jobsFail = true;
     await page.clock.runFor(15_000);
     await page.getByText("temporary job failure", { exact: true }).waitFor();
-    assert.equal(await page.getByText("succeeded", { exact: true }).count(), 1);
+    assert.equal(await page.getByText("Done", { exact: true }).count(), 1);
     jobsFail = false;
     const response = page.waitForResponse((r) => r.url().endsWith("/admin/api/jobs/watch"));
     await page.clock.runFor(15_000);
@@ -402,7 +419,7 @@ try {
     await page.waitForFunction(() => !document.querySelector(".warning-bar"));
   });
   await check("Jobs Watch aborts its request signal on unmount", "jobs", async (page) => {
-    await page.getByText("succeeded", { exact: true }).waitFor();
+    await page.getByText("Done", { exact: true }).waitFor();
     await page.evaluate(() => {
       const original = window.fetch;
       Object.assign(window, { fetch: (input: RequestInfo | URL, init?: RequestInit) => {
@@ -668,10 +685,11 @@ try {
   await check("A model whose estimate is above the per-answer cap is flagged before sending", "ask", async (page) => {
     await fresh(page, chatScenario());
     await page.getByLabel("Model").selectOption("m2");
-    await page.getByText("above the $0.0200 cap per answer", { exact: false }).waitFor();
+    await page.getByText("above your limit of $0.0200 per answer", { exact: false }).waitFor();
     await page.getByLabel("Model").selectOption("m1");
-    await page.getByText("About $0.0040 per answer", { exact: false }).waitFor();
-    assert.equal(await page.getByText("above the $0.0200 cap per answer", { exact: false }).count(), 0);
+    await page.getByText("Never more than $0.0200 per answer").waitFor();
+    assert.equal(await page.getByText("above your limit", { exact: false }).count(), 0);
+    assert.deepEqual(await page.getByLabel("Model").locator("option").allTextContents(), ["Small · about $0.0040 per answer", "Large · about $0.0600 per answer"]);
     assert.deepEqual(MODELS.models.map((m) => m.id), ["m1", "m2"]);
   });
   await check("Ask fits a 375 px phone: conversations behind a button, no sideways scroll", "ask#ask/t1", async (page) => {
@@ -855,7 +873,7 @@ try {
         credential: { scopes: [], expires_at: null, granted_at: "2026-11-01T12:00:00.000Z" } })],
     }));
     await page.getByText("Needs reconnect", { exact: true }).waitFor();
-    await page.getByText("Save the current Fireflies API key again", { exact: false }).waitFor();
+    await page.getByText("Save the current Fireflies key again", { exact: false }).waitFor();
     assert.equal(await page.getByRole("button", { name: `Reconnect ${OWNER}` }).count(), 0);
     await page.getByRole("button", { name: `Enter the Fireflies key again: ${OWNER}` }).click();
     assert.equal(await page.evaluate(() => (document.activeElement as HTMLInputElement | null)?.type), "password");
@@ -909,6 +927,14 @@ try {
     ]);
     assert.deepEqual(automation.posts[1]!.body, { confirm_label: OWNER, plan_hash: "0123456789abcdef" });
   });
+  // Value: protects=a dialog on a phone shows a whole account address; fails_when=.modal stops breaking long words, so the title scrolls sideways.
+  await check("A long account address wraps inside the Disconnect dialog on a phone", "connections", async (page) => {
+    await manage(page, LONG_LABEL);
+    await page.getByRole("button", { name: `Disconnect ${LONG_LABEL}` }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("Type the account name to confirm").waitFor();
+    assert.ok(await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth), "the address stays inside the dialog");
+  }, { viewport: PHONE, before: () => automation.reset(scenario({ accounts: [account({ account_label: LONG_LABEL })] })) });
   await check("Escape closes the disconnect dialog and changes nothing", "connections", async (page) => {
     automation.reset(scenario());
     await manage(page, OWNER);
@@ -922,7 +948,7 @@ try {
     const member = account({ id: "11111111-3a2b-4c5d-8e9f-0a1b2c3d4e5f", account_label: "erin@example.test", member_id: "erin", owner_name: "Erin Example",
       status: "needs_reconnect", needs_reconnect: true });
     automation.reset(scenario({ accounts: [account({ spend_cap_usd_daily: 0 }), member] }));
-    await page.getByText("Sync held: a cap is 0", { exact: true }).waitFor();
+    await page.getByText("Sync held: a limit is 0", { exact: true }).waitFor();
     assert.equal(await page.locator(".account-meta").count(), 0, "the cap warning shows without opening Manage");
     assert.equal(await page.locator(".account-group .panel-title").first().textContent(), "Connected by Erin Example");
   });
@@ -966,24 +992,24 @@ try {
     assert.equal(await page.getByRole("button", { name: "Reconnect erin@example.test" }).count(), 0);
     await page.getByText("only Erin Example can reconnect it.", { exact: false }).waitFor();
     await manage(page, OWNER);
-    await page.getByRole("button", { name: `Edit daily caps for ${OWNER}` }).click();
-    const spend = page.getByLabel("Daily spend cap (USD)");
-    const save = page.getByRole("button", { name: "Save caps" });
+    await page.getByRole("button", { name: `Edit daily limits for ${OWNER}` }).click();
+    const spend = page.getByLabel("Daily spending limit (USD)");
+    const save = page.getByRole("button", { name: "Save limits" });
     assert.equal(await save.isDisabled(), true);
     await spend.fill("1.234");
     await page.getByText("at most two decimals", { exact: false }).waitFor();
     assert.equal(await save.isDisabled(), true);
     await spend.fill("2.50");
-    await page.getByLabel("Daily item cap", { exact: true }).fill("100");
+    await page.getByLabel("Daily item limit", { exact: true }).fill("100");
     await save.click();
-    await page.getByText(`Daily caps for ${OWNER}: $2.50 and 100 items.`, { exact: false }).waitFor();
+    await page.getByText(`Daily limits for ${OWNER}: $2.50 and 100 items.`, { exact: false }).waitFor();
     assert.deepEqual(automation.posts, [{ path: `/admin/api/connectors/${account().id}/caps`, body: { spend_cap_usd_daily: 2.5, item_cap_daily: 100 } }]);
   });
   await check("Connections saves a mail account's bulk mail setting, explained behind its (i), and shows none on an account without mail", "connections", async (page) => {
     const mail = account({ id: "2a3b4c5d-6e7f-4a8b-9c0d-1e2f3a4b5c6d", source_id: "mail", services: ["gmail"], account_label: "mail@example.test", mail_tiers: "record" });
     automation.reset(scenario({ accounts: [account(), mail] }));
     await manage(page, OWNER);
-    await page.getByRole("button", { name: `Edit daily caps for ${OWNER}` }).waitFor();
+    await page.getByRole("button", { name: `Edit daily limits for ${OWNER}` }).waitFor();
     assert.equal(await page.getByLabel("Bulk mail", { exact: true }).count(), 0);
     await manage(page, "mail@example.test");
     const select = page.getByLabel("Bulk mail", { exact: true });
@@ -998,6 +1024,7 @@ try {
     automation.reset(scenario({ accounts: [] }));
     await openTab(page, "Add account");
     await page.getByText("Use your own OAuth app").click();
+    assert.equal(await page.getByLabel("Secret ends on", { exact: false }).count(), 0, "Google secrets do not end");
     assert.equal(await page.getByLabel("Callback URL for Google", { exact: true }).inputValue(), "https://brain.example.test/admin/connectors/callback/google");
     await page.getByLabel("Client ID").fill("byo-client.apps.example.test");
     await page.getByLabel("Client secret").fill("byo-secret");
@@ -1263,8 +1290,8 @@ try {
       grant_expiry: { granted_at: "2026-11-04T12:00:00.000Z", expires_at: "2026-11-11T12:00:00.000Z", days: 7, state: "upcoming", due_soon: true },
     })] }));
     await manage(page, OWNER);
-    await page.getByText("success · 49 items, 49 written", { exact: true }).waitFor();
-    await page.getByText("Around 2026-11-11 if the Google app is in Testing", { exact: false }).first().waitFor();
+    await page.getByText("Done · 49 items read, 49 saved", { exact: true }).waitFor();
+    await page.getByText("Around 11 Nov if the Google app is in Testing", { exact: false }).first().waitFor();
     await page.route("https://accounts.example.test/**", (r) => r.fulfill({ contentType: "text/html", body: "<p>Provider consent page</p>" }));
     await page.getByRole("button", { name: `Reconnect now: ${OWNER}` }).click();
     await page.waitForURL("https://accounts.example.test/**");
@@ -1352,15 +1379,129 @@ try {
     await page.waitForURL("https://accounts.example.test/**");
     assert.deepEqual(automation.posts, [{ path: "/admin/api/connectors/microsoft/start", body: { source_id: "work-teams", services: ["teams_chat"] } }]);
   });
-  await check("Microsoft with no mailbox source says how to register one and let agents read it", "connections", async (page) => {
+  await check("Microsoft with no place for mail adds a source in the form, then saves into it", "connections", async (page) => {
     automation.reset(scenario({ providers: [MICROSOFT], accounts: [] }));
     await openTab(page, "Add account");
     const panel = page.getByRole("region", { name: "Microsoft" });
-    await panel.getByText("No source can hold mailbox data yet", { exact: false }).waitFor();
-    await panel.getByText("How to add one").click();
-    await panel.getByText("--kind mailbox", { exact: false }).waitFor();
-    assert.equal(await panel.getByRole("button", { name: "Connect Microsoft" }).isDisabled(), true);
+    const connect = panel.getByRole("button", { name: "Connect Microsoft" });
+    assert.equal(await connect.isDisabled(), true);
+    const name = panel.getByLabel("Name of the new source", { exact: true });
+    await name.fill("Work Mail");
+    await panel.getByText("It will be saved as work-mail.").waitFor();
+    await name.press("Enter");
+    await page.getByText("Source work-mail is added. Now connect the account.").waitFor();
+    assert.deepEqual(await panel.getByLabel("Save into").locator("option").allTextContents(), ["work-mail"]);
+    assert.equal(await connect.isDisabled(), false);
+    // Another one can be added at any time; a taken name is refused in words.
+    await panel.getByRole("button", { name: "New source" }).click();
+    await name.fill("work mail");
+    await panel.getByRole("button", { name: "Add source" }).click();
+    await panel.getByText("A source already has that name. Pick another one.").waitFor();
+    assert.deepEqual(automation.posts[0], { path: "/admin/api/connectors/sources", body: { id: "work-mail", kind: "mailbox" } });
   });
+  await check("A source just added stays the choice while the list refreshes, and Connect waits for it", "connections", async (page) => {
+    automation.reset(scenario({ providers: [MICROSOFT], accounts: [], sources: [{ id: "old-mail", kind: "mailbox" }] }));
+    await openTab(page, "Add account");
+    const panel = page.getByRole("region", { name: "Microsoft" });
+    const into = panel.getByLabel("Save into");
+    const connect = panel.getByRole("button", { name: "Connect Microsoft" });
+    assert.equal(await into.inputValue(), "old-mail");
+    let release = () => {};
+    automation.state.holdConnectors = new Promise((r) => { release = r; });
+    automation.state.failConnectors = 1;
+    await panel.getByRole("button", { name: "New source" }).click();
+    await panel.getByLabel("Name of the new source", { exact: true }).fill("Work Mail");
+    await panel.getByRole("button", { name: "Add source" }).click();
+    await panel.getByText("Getting work-mail ready…").waitFor();
+    assert.equal(await into.inputValue(), "work-mail", "the older source never takes its place");
+    assert.equal(await connect.isDisabled(), true);
+    release();
+    await panel.getByText("work-mail is added, but the list of sources could not be read again", { exact: false }).waitFor();
+    assert.equal(await connect.isDisabled(), true);
+    await panel.getByRole("button", { name: "Try again" }).click();
+    await page.waitForFunction(() => ![...document.querySelectorAll("button")].find((b) => b.textContent === "Connect Microsoft")?.disabled);
+    assert.equal(await into.inputValue(), "work-mail");
+    assert.deepEqual(automation.posts.map((x) => x.path), ["/admin/api/connectors/sources"]);
+  });
+  await check("Contacts wait for a first look: the row asks, the dialog counts, and only the numbers shown can be confirmed", "connections", async (page) => {
+    const GOOGLE = scenario().connectors.providers.find((p) => p.id === "google")!;
+    automation.reset(scenario({ providers: [GOOGLE], attention_total: 1, accounts: [account({ services: ["contacts"], enabled: false, contacts_confirmed: false })] }));
+    await page.getByText("1 account needs you", { exact: false }).waitFor();
+    await page.getByRole("button", { name: `Check the contacts of ${OWNER}` }).click();
+    const dialog = page.getByRole("dialog", { name: `Contacts of ${OWNER}` });
+    await dialog.getByText("Contacts found").waitFor();
+    await page.setViewportSize(PHONE);
+    const count = (await dialog.locator("dd").first().boundingBox())!;
+    const startButton = (await dialog.getByRole("button", { name: "Start syncing contacts" }).boundingBox())!;
+    assert.ok(count.height < 30, "a count stays on one line on a phone");
+    assert.ok(count.width > 10 && count.x + count.width <= startButton.x + startButton.width + 1, "a count stays inside the dialog's padding");
+    // The fake's address book grows once between the look and the click.
+    await dialog.getByRole("button", { name: "Start syncing contacts" }).click();
+    await dialog.getByText("The contacts changed since you looked.", { exact: false }).waitFor();
+    await dialog.getByText("43", { exact: true }).first().waitFor();
+    await dialog.getByRole("button", { name: "Start syncing contacts" }).click();
+    await page.getByText(`Contacts of ${OWNER} start syncing.`).waitFor();
+    assert.deepEqual(automation.posts.map((x) => x.path.split("/").at(-1)), ["preview", "contacts", "preview", "contacts"], "one call confirms and switches on");
+    assert.deepEqual(automation.posts.at(-1)?.body, { plan_hash: "plan-43", revision: "rev-1" });
+  });
+  await check("How long we keep things: a shorter time asks before it deletes, a longer one just saves", "connections", async (page) => {
+    await openTab(page, "Accounts");
+    const card = page.getByRole("region", { name: "How long we keep things" });
+    const chats = card.getByLabel("Questions asked in Ask");
+    assert.equal(await chats.locator("option:checked").textContent(), "1 year");
+    await card.getByLabel("Mail", { exact: true }).selectOption({ label: "90 days" });
+    const ask = page.getByRole("dialog", { name: "Delete mail older than 90 days?" });
+    await ask.getByRole("button", { name: "Cancel" }).click();
+    assert.deepEqual(settingsState.posts, []);
+    await card.getByLabel("Mail", { exact: true }).selectOption({ label: "90 days" });
+    await ask.getByRole("button", { name: "Delete older ones" }).click();
+    await card.getByText("Mail: kept for 90 days.").waitFor();
+    // Ask keeps no lessons apart from its messages, so the question names only what goes.
+    await chats.selectOption({ label: "90 days" });
+    const askChats = page.getByRole("dialog", { name: "Delete questions and answers older than 90 days?" });
+    await askChats.getByText("Notes you saved from them stay.", { exact: false }).waitFor();
+    assert.equal(await askChats.getByText("what it learned", { exact: false }).count(), 0);
+    await askChats.getByRole("button", { name: "Cancel" }).click();
+    await chats.selectOption({ label: "2 years" });
+    await card.getByText("Questions asked in Ask: kept for 2 years.").waitFor();
+    assert.deepEqual(settingsState.posts.map((p) => p.changes.map((c) => [c.key, c.value])), [
+      [["MEMRAIN_CONNECTOR_RETENTION_DAYS_MAIL", "90"]], [["MEMRAIN_CHAT_RETENTION_DAYS", "730"]],
+    ]);
+  }, { before: () => { resetSettings(true, true); automation.reset(scenario()); } });
+  await check("Email says what is still to fill in, and why a test cannot be sent yet", "connections", async (page) => {
+    automation.reset(scenario());
+    await openTab(page, "Channels");
+    const card = page.getByRole("region", { name: "Email", exact: true });
+    await card.getByText("Still to fill in: Mail server, From address.").waitFor();
+    await card.getByLabel("Send a test to").fill("me@example.test");
+    assert.equal(await card.getByRole("button", { name: "Send test email" }).isDisabled(), true);
+    await card.getByText("You can send a test once the form above is filled in and saved.").waitFor();
+  });
+  await check("An app asking to be let in: its address first, what it may do, where it saves, yes or no", "app", async (page) => {
+    await page.route("**/admin/api/pending-resume", (r) => r.fulfill({ json: {
+      handle: "h1", redirect_to: "/authorize?x=1", client_id: "c1", client_name: "Notes helper", redirect_uri: "https://app.example.test/cb", scope: "write",
+      resource: "https://brain.example.test/mcp", source_choice: { current: "default", options: ["default", "work"] },
+    } }));
+    await page.reload();
+    const panel = page.getByRole("region", { name: "Let “Notes helper” use your brain?" });
+    await panel.getByText("Access goes to https://app.example.test.", { exact: false }).waitFor();
+    assert.deepEqual(await panel.getByRole("listitem").allTextContents(), ["Read your notes", "Save new notes and change the ones in its source"]);
+    await panel.getByLabel("It saves new notes into").selectOption("work");
+    await panel.getByText("https://app.example.test/cb").waitFor();
+    await panel.getByRole("button", { name: "Allow" }).waitFor();
+    await panel.getByRole("button", { name: "Not now" }).click();
+    await panel.waitFor({ state: "detached" });
+  }, { viewport: PHONE });
+  await check("Graph on a phone: the first tap names a page, the second goes to it", "app#graph/people%2Falice", async (page) => {
+    const b = page.getByRole("link", { name: "projects/orion, works at. Open its graph." });
+    await b.dispatchEvent("pointerdown", { pointerType: "touch" });
+    await b.dispatchEvent("click");
+    await page.getByRole("button", { name: "Show its links" }).waitFor();
+    assert.equal(new URL(page.url()).hash, "#graph/people%2Falice");
+    await b.dispatchEvent("pointerdown", { pointerType: "touch" });
+    await b.dispatchEvent("click");
+    await page.waitForFunction(() => location.hash === "#graph/projects%2Forion");
+  }, { viewport: PHONE });
   await check("A Microsoft own app names who can sign in, and refuses a tenant that is not one", "connections", async (page) => {
     automation.reset(scenario({ providers: [MICROSOFT], accounts: [] }));
     await openTab(page, "Add account");
@@ -1403,6 +1544,34 @@ try {
     await page.getByText("Saved your Microsoft app", { exact: false }).waitFor();
     assert.deepEqual(automation.posts[0]!.body, { client_id: "app-2", client_secret: "ms-secret-value", tenant: "consumers" });
   });
+  // Value: protects=the end date saved with a new secret, and changed on a saved app without the secret; fails_when=the form
+  // drops the date, sends one nobody entered, or asks for the secret to change it; why_new=new field; seam=none
+  await check("A Microsoft app keeps the day its secret ends, set with the app or later without the secret", "connections", async (page) => {
+    automation.reset(scenario({ providers: [MICROSOFT], accounts: [],
+      clients: [{ provider: "microsoft", client_id: "app-1", tenant: null, secret_ends_on: null, updated_at: "2026-11-08T12:00:00Z" }] }));
+    await openTab(page, "Add account");
+    const panel = page.getByRole("region", { name: "Microsoft" });
+    await panel.getByText("Use your own OAuth app").click();
+    await panel.getByRole("button", { name: "Add the day its secret ends" }).click();
+    await panel.getByLabel("The saved secret ends on").fill("2028-11-16");
+    await shoot(page, "secret-ends-microsoft-edit");
+    await panel.getByRole("button", { name: "Save date" }).click();
+    await panel.getByText("Secret ends 16 Nov 2028.").waitFor();
+    assert.deepEqual(automation.posts, [{ path: "/admin/api/connectors/microsoft/client/secret-ends", body: { secret_ends_on: "2028-11-16" } }]);
+    await panel.getByLabel("Client ID").fill("app-1");
+    await panel.getByLabel("Client secret", { exact: true }).fill("ms-secret-value");
+    await panel.getByLabel("Secret ends on (optional)").fill("2030-11-15");
+    await shoot(page, "secret-ends-microsoft");
+    await panel.getByRole("button", { name: "Replace app" }).click();
+    await page.getByText("Saved your Microsoft app", { exact: false }).waitFor();
+    assert.deepEqual(automation.posts[1]!.body, { client_id: "app-1", client_secret: "ms-secret-value", tenant: "common", secret_ends_on: "2030-11-15" });
+  });
+  await check("A secret about to end opens its app's settings, where the reminder leads", "connections", async (page) => {
+    automation.reset(scenario({ providers: [MICROSOFT], accounts: [],
+      clients: [{ provider: "microsoft", client_id: "app-1", tenant: null, secret_ends_on: "2026-11-14", updated_at: "2026-11-08T12:00:00Z" }] }));
+    await openTab(page, "Add account");
+    await page.getByRole("region", { name: "Microsoft" }).getByRole("button", { name: "Change date" }).waitFor();
+  });
   await check("A Microsoft account with sync off warns before 90 unused days end its access", "connections", async (page) => {
     const idle = account({
       provider: "microsoft", services: ["outlook_mail"], source_id: "me-mail", enabled: false, last_success_at: "2026-08-20T10:00:00Z", last_run: null,
@@ -1411,7 +1580,7 @@ try {
     automation.reset(scenario({ providers: [MICROSOFT], sources: [{ id: "me-mail", kind: "mailbox" }], accounts: [idle] }));
     await page.getByText("Microsoft · Outlook mail", { exact: true }).waitFor();
     await page.getByText("Microsoft ends access that goes unused for 90 days", { exact: false }).waitFor();
-    await page.getByText("2026-11-18", { exact: false }).first().waitFor();
+    await page.getByText("18 Nov", { exact: false }).first().waitFor();
     await page.route("https://accounts.example.test/**", (r) => r.fulfill({ contentType: "text/html", body: "<p>Provider consent page</p>" }));
     await page.getByRole("button", { name: `Reconnect now: ${OWNER}` }).click();
     await page.waitForURL("https://accounts.example.test/**");
@@ -1438,15 +1607,17 @@ try {
     await page.getByText(`${OWNER} is disconnected and Memrain deleted its access.`, { exact: false }).waitFor();
     await page.getByText("consent", { exact: false }).first().waitFor();
   });
+
+
   await check("Autonomy pauses a daemon and resumes a paused spend path", "autonomy", async (page) => {
     const st = scenario();
     st.pausedSpend = [{ path: "brainstorm", reason: "overspend", model: "m-small", heldUsd: 0.02, actualUsd: 0.05, pausedAt: "2026-11-09T09:00:00Z" }];
     automation.reset(st);
     await page.getByText("Background work is running", { exact: false }).waitFor();
-    await page.getByText("Paused by operator", { exact: true }).waitFor();
+    await page.getByText("Paused by you", { exact: true }).waitFor();
     await page.getByRole("button", { name: "Pause briefing" }).click();
-    await page.getByRole("button", { name: "Resume brainstorm" }).click();
-    await page.getByText("Nothing is paused: every paid feature", { exact: false }).waitFor();
+    await page.getByRole("button", { name: "Resume Brainstorm" }).click();
+    await page.getByText("Nothing is paused.", { exact: false }).waitFor();
     assert.deepEqual(automation.posts, [
       { path: "/admin/api/daemons/control", body: { action: "pause", daemon: "briefing" } },
       { path: "/admin/api/spend/resume", body: { path: "brainstorm" } },
@@ -1468,7 +1639,7 @@ try {
     assert.match(await actions.first().getAttribute("class") ?? "", /btn-primary/);
     await page.getByText("This outside text reads like orders to the AI", { exact: false }).waitFor();
     await page.getByRole("button", { name: "Save anyway mail/2026/weekly-update" }).click();
-    await page.getByText("Approved: the document is released", { exact: false }).waitFor();
+    await page.getByText("Saved: the document is released", { exact: false }).waitFor();
     assert.deepEqual(automation.posts, [{ path: "/admin/api/write-gate/holds/7/decide", body: { decision: "approve" } }]);
     assert.equal(await page.evaluate(() => (window as unknown as { pwned?: number }).pwned), undefined);
   });
@@ -1484,7 +1655,7 @@ try {
     assert.equal(await page.locator("img").count(), 0);
     assert.equal(await page.locator(".hold-actions").first().getByRole("button").first().textContent(), "Delete it");
     await page.getByRole("button", { name: "Save anyway held fact 12" }).click();
-    await page.getByText("Released: the entry is stored as written", { exact: false }).waitFor();
+    await page.getByText("Saved as written, still marked", { exact: false }).waitFor();
     assert.deepEqual(automation.posts, [{ path: "/admin/api/write-gate/rows/12/decide", body: { decision: "release" } }]);
     assert.equal(await page.evaluate(() => (window as unknown as { pwned?: number }).pwned), undefined);
   });
@@ -1501,7 +1672,7 @@ try {
     assert.equal(await page.locator("img").count(), 0);
     await page.getByText("An AI agent wants to replace a fact you wrote.", { exact: true }).waitFor();
     assert.equal(await page.locator(".hold-actions").first().getByRole("button").first().textContent(), "Keep the current fact");
-    await page.getByRole("button", { name: "Use the new one, trust proposal 5" }).click();
+    await page.getByRole("button", { name: "Accept the change, trust proposal 5" }).click();
     await page.getByText("Accepted: the change it asked for is applied.", { exact: false }).waitFor();
     assert.deepEqual(automation.posts, [{ path: "/admin/api/trust/proposals/5/decide", body: { decision: "accept" } }]);
     assert.equal(await page.evaluate(() => (window as unknown as { pwned?: number }).pwned), undefined);
@@ -1514,7 +1685,7 @@ try {
       created_at: "2026-11-09T08:00:00Z", decided_at: null, decided_by: null,
     }];
     automation.reset(st);
-    await page.getByText("share request from", { exact: false }).waitFor();
+    await page.getByRole("heading", { name: "Requests to share a fact" }).waitFor();
     await page.getByText("alice asks to share this private fact", { exact: false }).waitFor();
     assert.equal(await page.getByText("orders to the AI", { exact: false }).count(), 0);
     await page.getByRole("button", { name: "Share held fact 21" }).waitFor();
@@ -1523,19 +1694,131 @@ try {
     assert.equal(await keep.getAttribute("aria-label"), "Keep private held fact 21");
     assert.match(await keep.getAttribute("class") ?? "", /btn-primary/);
   });
+  await check("Approvals finds one of many, answers several at once and names the one that failed", "approvals", async (page) => {
+    const st = scenario();
+    st.holds = Array.from({ length: 60 }, (_, i) => ({
+      id: i + 1, source_id: "inbox", document_id: `d${i}`, target_ref: `mail/2026/weekly-update-${i + 1}`, origin: "external", families: ["instruction_override"],
+      detector_version: "1", excerpt: `Do this ${i + 1}`, created_at: "2026-11-09T08:00:00Z", decision: null, decided_at: null, decided_by: null, current: true,
+    }));
+    automation.reset(st);
+    await page.getByText("Weekly update 1", { exact: true }).waitFor();
+    assert.equal(await page.locator(".hold-row").count(), 50);
+    await page.getByRole("button", { name: "Show more (10 left)" }).click();
+    assert.equal(await page.locator(".hold-row").count(), 60);
+    await page.getByLabel("Find documents").fill("update-60");
+    assert.equal(await page.locator(".hold-row").count(), 1);
+    await page.getByLabel("Find documents").fill("update-5");
+    await page.getByLabel("Select Weekly update 5", { exact: true }).check();
+    await page.getByLabel("Select Weekly update 50", { exact: true }).check();
+    await page.route("**/admin/api/write-gate/holds/50/decide", (r) => r.fulfill({ status: 409, contentType: "application/json", body: JSON.stringify({ status: "stale" }) }));
+    await page.getByRole("button", { name: "Keep it out (2)" }).click();
+    assert.deepEqual(automation.posts, [], "nothing is sent before the question is answered");
+    await page.getByRole("dialog").getByRole("button", { name: "Keep it out (2)" }).click();
+    await page.getByText("1 of 2 done.", { exact: false }).waitFor();
+    await page.getByText("Weekly update 50: The document changed since it was held", { exact: false }).waitFor();
+    assert.deepEqual(automation.posts, [{ path: "/admin/api/write-gate/holds/5/decide", body: { decision: "reject" } }]);
+  });
+  await check("Approvals loads people and links only on their own tabs, and says when a feature is off", "approvals", async (page) => {
+    automation.reset(scenario());
+    await page.reload();
+    await page.getByRole("heading", { name: "Changes to facts you trust" }).waitFor();
+    assert.deepEqual(automation.peopleAsks, [], "the people list costs the server a long count: asked only on its tab");
+    await openTab(page, "Pages about people");
+    await page.getByRole("link", { name: "Turn it on under Features" }).waitFor();
+    await openTab(page, "Links that disagree");
+    await page.getByText("such as two employers at once. This is off.", { exact: false }).waitFor();
+  });
+  await check("Pages about people: the server searches and pages, a no is asked about, and an old list changes nothing", "approvals&tour=1#approvals/people", async (page) => {
+    const people = Array.from({ length: 60 }, (_, i) => ({ slug: `people/guest-${i + 1}`, name: `Guest ${i + 1}`, mentions: 62 - i }));
+    automation.reset({ ...scenario(), people: { enabled: true, blocked: "no_source", people: [{ slug: "people/dana-fox", name: "Dana Fox", mentions: 99 }, ...people] } });
+    await page.reload();
+    await page.getByText("In 99 messages").waitFor();
+    await beside(page.getByText("Dana Fox", { exact: true }), page.getByRole("button", { name: "Write a page about Dana Fox" }));
+    await page.getByText("Most mentioned first.").waitFor();
+    await page.getByText("No page can be written yet", { exact: false }).first().waitFor();
+    assert.equal(await page.locator(".hold-row").count(), 50);
+    await page.getByRole("button", { name: "Show more" }).click();
+    await page.getByText("Guest 60", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "Write a page about Dana Fox" }).click();
+    await page.getByText("Approved, but no page can be written yet", { exact: false }).waitFor();
+    // Someone else answers for Guest 3 while this list is open.
+    automation.state.people!.people = automation.state.people!.people.filter((c) => c.name !== "Guest 3");
+    await page.getByRole("button", { name: "Write a page about Guest 3", exact: true }).click();
+    await page.getByText("This person was already decided, so nothing was changed.", { exact: false }).waitFor();
+    await page.getByRole("button", { name: "Write a page about Guest 3", exact: true }).waitFor({ state: "detached" });
+    const find = page.getByLabel("Find people");
+    await find.fill("guest 57");
+    await page.getByText("Guest 57", { exact: true }).waitFor();
+    await page.waitForFunction(() => document.querySelectorAll(".hold-row").length === 1);
+    assert.equal(await find.evaluate((el) => el === document.activeElement), true, "a new answer does not take the field away");
+    assert.ok(automation.peopleAsks.some((x) => x.includes("q=guest+57")), "the server searches");
+    automation.posts = [];
+    await page.getByRole("button", { name: "No page about Guest 57" }).click();
+    const ask = page.getByRole("dialog", { name: "No page: Guest 57?" });
+    await ask.getByRole("button", { name: "Cancel" }).click();
+    assert.deepEqual(automation.posts, [], "a no is final, so it is asked about first");
+    await page.getByRole("button", { name: "No page about Guest 57" }).click();
+    await ask.getByRole("button", { name: "No page" }).click();
+    await page.getByText("No page: Memrain will not ask about this person again.").waitFor();
+    assert.deepEqual(automation.posts, [{ path: "/admin/api/review/people/decide", body: { slug: "people/guest-57", decision: "reject" } }]);
+  }, { viewport: PHONE });
+  await check("Pages about people: when new mail changed the order, Show more starts the list over", "approvals&tour=1#approvals/people", async (page) => {
+    const people = Array.from({ length: 60 }, (_, i) => ({ slug: `people/guest-${i + 1}`, name: `Guest ${i + 1}`, mentions: 62 - i }));
+    automation.reset({ ...scenario(), people: { enabled: true, blocked: null, people } });
+    await page.reload();
+    await page.getByText("Guest 50", { exact: true }).waitFor();
+    // Guest 55 is named most now, and Guest 1 no longer waits.
+    automation.state.people = { enabled: true, blocked: null, count: 2, people: [{ ...people[54]!, mentions: 99 }, ...people.slice(1, 54), ...people.slice(55)] };
+    await page.getByRole("button", { name: "Show more" }).click();
+    await page.getByText("In 99 messages").waitFor();
+    const names = await page.locator(".hold-row strong.hold-target").allInnerTexts();
+    assert.equal(names[0], "Guest 55");
+    assert.equal(names.includes("Guest 1"), false, "nothing of the old list stays");
+    assert.equal(names.length, 59, "the rows asked for come with the new list");
+    assert.equal(new Set(names).size, 59);
+    await page.getByRole("button", { name: "Write a page about Guest 55" }).click();
+    await page.getByText("Approved for upkeep.", { exact: true }).waitFor();
+  }, { viewport: PHONE });
+  await check("Links that disagree says it only shows them, and an old list changes nothing", "approvals#approvals/links", async (page) => {
+    const link = { id: 7, subject_slug: "people/ann", link_type: "works_at", a_slug: "companies/acme", b_slug: "companies/beta", confidence: 0.9, created_at: "2026-11-09T08:00:00Z" };
+    automation.reset({ ...scenario(), links: { enabled: true, links: [link] } });
+    await page.reload();
+    await page.getByText("“works at” points to both", { exact: false }).waitFor();
+    await page.getByRole("button", { name: "About Links that disagree" }).click();
+    await page.getByText("This list only shows them", { exact: false }).waitFor();
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "Both are right for Ann" }).click();
+    await page.getByText("Marked as checked. No link was changed.").waitFor();
+    await page.getByText("Nothing disagrees.").waitFor();
+    automation.state.links!.links = [link];
+    await page.reload();
+    await page.getByRole("button", { name: "Both are right for Ann" }).waitFor();
+    automation.state.links!.links = [];
+    await page.getByRole("button", { name: "Both are right for Ann" }).click();
+    await page.getByText("This one was already checked.", { exact: false }).waitFor();
+  });
   await check("Credentials shows a token's grant read-only, without redirects", "credentials", async (page) => {
     const row = page.getByRole("row", { name: /ci-token/ });
-    await row.getByText("read", { exact: true }).waitFor();
+    await row.getByText("Only read", { exact: true }).waitFor();
     await manage(page, "ci-token");
-    assert.equal(await page.getByRole("button", { name: "Redirect addresses" }).count(), 0, "a key has no redirect addresses");
+    assert.equal(await page.getByRole("button", { name: "Sign-in addresses" }).count(), 0, "a key has no sign-in addresses");
     await page.getByRole("button", { name: "Revoke" }).waitFor();
     await row.getByRole("button", { name: "Permissions" }).click();
     const dialog = page.getByRole("dialog", { name: "Permissions: ci-token" });
-    for (const text of ["acme, shared", "team-docs", "world", "alice", "starter", "member", "2.5", "not used by keys"]) {
+    for (const text of ["acme, shared", "team-docs", "world", "alice", "Everyday tools", "You and people who sign in", "2.5"]) {
       await dialog.getByText(text, { exact: true }).waitFor();
     }
     assert.equal(await dialog.locator("input, select, textarea").count(), 0);
   });
+  await check("Access finds one of 120 sources", "access", async (page) => {
+    await page.getByRole("button", { name: "Only you for src-1: off. Turn on", exact: true }).waitFor();
+    assert.equal(await page.getByRole("button", { name: /^Only you for src-/ }).count(), 50, "one page of sources");
+    await page.getByLabel("Find a source").fill("src-117");
+    await page.getByRole("button", { name: "Only you for src-117: off. Turn on", exact: true }).waitFor();
+    assert.equal(await page.getByRole("button", { name: /^Only you for / }).count(), 1);
+  }, { before: () => team.reset({ ...teamScenario(), sharing: { team_group: "team", groups: [], sources:
+    Array.from({ length: 120 }, (_, i) => ({ id: `src-${i + 1}`, kind: "other", federated: false, archived: false, owner_only: false, holders: [] })),
+  } }) });
   await check("Access on a 375 px phone: the source table stacks, switches are 44 px, no sideways scroll", "access&tour=1", async (page) => {
     const sw = page.getByRole("button", { name: /^Only you for cal: off/ });
     await sw.waitFor();
@@ -1731,6 +2014,33 @@ try {
     { id: "docs", kind: "other", federated: false, archived: false, owner_only: true, holders: [] },
     { id: "notes", kind: "other", federated: true, archived: false, owner_only: false, holders: [] },
   ] } }) });
+  await check("A source flag saves the preview it showed; a changed one is refused and previewed again", "access", async (page) => {
+    let previews = 0;
+    await page.route("**/admin/api/sources/*/readers*", (route) => {
+      previews += 1;
+      return route.fulfill({ json: { known: true, unchanged: false, gain: [], lose: [{ kind: "token", id: "t1", name: `key-${previews}` }], fingerprint: `fp-${previews}` } });
+    });
+    const saves: unknown[] = [];
+    await page.route("**/admin/api/sources/notes/owner-only/on", (route) => {
+      saves.push(route.request().postDataJSON());
+      return saves.length === 1
+        ? route.fulfill({ status: 409, json: { error: "revision_conflict", message: "The list changed. Check it again." } })
+        : route.fulfill({ json: { source_id: "notes", owner_only: true } });
+    });
+    const dialog = page.getByRole("dialog");
+    await page.getByRole("button", { name: "Only you for notes: off. Turn on", exact: true }).click();
+    const save = dialog.getByRole("button", { name: "Turn on", exact: true });
+    await dialog.getByText("key-1", { exact: false }).waitFor();
+    await save.click();
+    // Refused: the dialog stays, says why, and shows the new list; the next save names that one.
+    await dialog.getByText("The list changed. Check it again.", { exact: true }).waitFor();
+    await dialog.getByText("key-2", { exact: false }).waitFor();
+    await save.click();
+    await dialog.waitFor({ state: "detached" });
+    assert.deepEqual(saves, [{ expected_preview: "fp-1" }, { expected_preview: "fp-2" }]);
+  }, { before: () => team.reset({ ...teamScenario(), sharing: { team_group: "team", groups: [], sources: [
+    { id: "notes", kind: "other", federated: true, archived: false, owner_only: false, holders: [] },
+  ] } }) });
   await check("Collections keeps its intro to one line and its explanations behind (i) tips", "collections", async (page) => {
     const intro = page.locator(".page-intro");
     await intro.waitFor();
@@ -1791,7 +2101,7 @@ try {
     assert.deepEqual(collections.posts, []);
   }, { before: () => collections.reset(legacyScenario()) });
   await check("A chat that sees no collection says so in red; a key not limited to sources has no editor", "reads&id=empty-key", async (page) => {
-    await page.getByText("Sees no collection, so this chat sees nothing right now.").waitFor();
+    await page.getByText("It sees no collection, so it sees nothing right now.").waitFor();
     await shoot(page, "collections-reads");
     assert.equal(await page.getByRole("radio", { name: "Only the collections I tick" }).isChecked(), true);
     await page.getByRole("checkbox", { name: "See Work" }).check();
@@ -1868,10 +2178,10 @@ try {
     const rows = page.locator("tbody tr");
     await rows.first().waitFor();
     assert.equal(await rows.count(), 1);
-    assert.deepEqual(await rows.first().locator("th, td").allTextContents(), ["Tool set", "starter", "full"]);
+    assert.deepEqual(await rows.first().locator("th, td").allTextContents(), ["Tool set", "Everyday tools", "All tools"]);
     await page.getByText("applying asks for your passkey", { exact: false }).waitFor();
     // Any edit after a preview discards it.
-    await page.getByLabel("Daily budget (USD)").fill("3");
+    await page.getByLabel("Daily limit (USD)").fill("3");
     assert.equal(await page.locator("tbody tr").count(), 0);
     await page.getByRole("button", { name: "Preview changes" }).click();
     await page.getByRole("button", { name: "Apply reviewed changes" }).click();
@@ -1879,7 +2189,7 @@ try {
     assert.equal(await page.getByLabel("Tool set").isDisabled(), true);
     assert.equal(await page.getByRole("button", { name: "Preview changes" }).isDisabled(), true);
     // Locked after the conflict, the (i) help still opens; the consequences stay in view.
-    for (const name of ["About Only under these folders", "About It may"]) {
+    for (const name of ["About Only under these folders", "About What may it do"]) {
       const { tip, pop } = await tipParts(page, name);
       assert.equal(await tip.isEnabled(), true, `${name} is disabled while the form is locked`);
       await tip.click();
@@ -1887,9 +2197,9 @@ try {
       await page.keyboard.press("Escape");
       await pop.waitFor({ state: "hidden" });
     }
-    assert.equal(await page.getByRole("checkbox", { name: "admin" }).isDisabled(), true);
+    assert.equal(await page.getByRole("checkbox", { name: "Change settings" }).isDisabled(), true);
     assert.equal(await page.getByText("Empty: it may write anywhere in the source it saves into.").isVisible(), true);
-    assert.equal(await page.getByText("admin lets it change settings.").isVisible(), true);
+    assert.equal(await page.getByText("(only for an app you fully trust)").isVisible(), true);
     // The apply sends the partial change, the revision and the hash; never a snapshot.
     assert.deepEqual(grantApplies, [{ client_id: "client-1", tool_surface: "full", budget_usd_per_day: 3, expected_revision: 3, plan_hash: "f".repeat(64) }]);
     // Names render as text.
@@ -1902,7 +2212,7 @@ try {
     await page.getByLabel("Tool set").waitFor();
     assert.equal(await page.getByText("Sources it reads", { exact: true }).count(), 0);
     assert.equal(await page.getByText("Revision", { exact: false }).count(), 0);
-    await page.getByRole("checkbox", { name: "read (look things up)" }).waitFor();
+    await page.getByRole("checkbox", { name: "Read (answers from your notes)" }).waitFor();
   }, { before: () => collections.reset(switchedScenario()) });
   await check("Credentials on a 375 px phone: one card per app or key, Permissions and Manage only, no sideways scroll", "credentials&tour=1", async (page) => {
     await page.getByRole("button", { name: "Permissions Laptop" }).waitFor();
@@ -1928,7 +2238,7 @@ try {
     await restart.click();
     await page.getByRole("dialog").getByText("You and every other admin are signed out.", { exact: false }).waitFor();
     await page.getByRole("button", { name: "Cancel" }).click();
-  });
+  }, { before: () => resetSettings() });
   await check("Settings keeps Restart visible but off, with the reason, when nothing supervises Memrain", "settings", async (page) => {
     try {
       await page.getByRole("region", { name: "System" }).getByText("No", { exact: true }).waitFor();
@@ -1937,15 +2247,19 @@ try {
     } finally {
       settingsSupervised = true;
     }
-  }, { before: () => { settingsSupervised = false; } });
-  await check("Notifications lists the alert switches with their origin", "notifications", async (page) => {
-    const alerts = page.getByRole("region", { name: "Alert settings" });
-    await alerts.getByText("Warn when disk space is low", { exact: true }).waitFor();
-    await alerts.getByText("Keep closed notifications for (days)", { exact: true }).waitFor();
-    // The setting's server name waits under What it does.
-    assert.equal(await alerts.getByText("MEMRAIN_ALERT_DISK_LOW", { exact: true }).isVisible(), false);
-    assert.equal(await alerts.getByText("Reranking", { exact: true }).count(), 0);
-    await alerts.getByRole("button", { name: "Turn off" }).waitFor();
+  }, { before: () => { resetSettings(); settingsSupervised = false; } });
+  await check("Notifications says each alert as a sentence with its switch, and a click saves that one setting", "notifications", async (page) => {
+    const alerts = page.getByRole("region", { name: "Tell me when" });
+    await alerts.getByText("The server's disk is almost full", { exact: true }).waitFor();
+    await alerts.getByText("Keep closed notifications for", { exact: true }).waitFor();
+    // Sentences, not server names.
+    assert.equal(await alerts.getByText("MEMRAIN_", { exact: false }).count(), 0);
+    const disk = alerts.getByRole("button", { name: "The server's disk is almost full", exact: true });
+    const was = await disk.getAttribute("aria-pressed") === "true";
+    settingsState.posts.length = 0;
+    await disk.click();
+    await alerts.getByRole("status").first().waitFor();
+    assert.deepEqual(settingsState.posts[0], { changes: [{ key: "MEMRAIN_ALERT_DISK_LOW", value: was ? "0" : "1", expected_revision: null }] });
     await shoot(page, "notifications-alerts");
   });
   await check("Home's Get started lists the owner's six steps, each ticked from the server, and opens the first one left", "overview&tour=1", async (page) => {
@@ -1962,13 +2276,13 @@ try {
     await shoot(page, "overview-checklist");
   });
   await check("Status names agents, keeps three counts and one spend line, and fits a 375 px phone", "status&tour=1", async (page) => {
-    await page.getByText("1 access token expires within 24 h", { exact: true }).waitFor();
+    await page.getByText("1 app loses access within 7 days", { exact: true }).waitFor();
     await page.getByText("people & things", { exact: false }).waitFor();
     assert.equal(await page.getByText("chunks", { exact: true }).count(), 0);
     await page.getByRole("link", { name: "Open Spend" }).waitFor();
     // The live feed shows the OAuth app's name, not its client id.
-    await page.getByRole("cell", { name: "Laptop", exact: true }).waitFor();
-    assert.equal(await page.getByRole("cell", { name: "client-1", exact: true }).count(), 0);
+    await page.getByRole("rowheader", { name: "Laptop", exact: true }).waitFor();
+    assert.equal(await page.getByRole("rowheader", { name: "client-1", exact: true }).count(), 0);
     assert.equal(await page.getByRole("heading", { name: /^Build/ }).count(), 0);
     const fit = await page.evaluate(() => ({
       page: document.documentElement.scrollWidth,
@@ -1977,22 +2291,19 @@ try {
     }));
     assert.ok(fit.page <= 375, `page scrolls to ${fit.page}px: ${fit.wide}`);
   }, { viewport: { width: 375, height: 800 } });
-  await check("Notifications name each problem in plain words and fit a phone; the channels live under Sources only", "notifications&tour=1", async (page) => {
+  await check("Notifications name each problem in plain words and fit a phone; the add-channel form waits behind its button", "notifications&tour=1", async (page) => {
     await page.getByRole("row", { name: /Account needs a reconnect/ }).waitFor();
     assert.equal(await page.getByRole("columnheader", { name: "Source" }).count(), 0);
-    await page.getByText("Each new notification is also sent to your webhook.", { exact: true }).waitFor();
-    assert.equal(await page.getByRole("button", { name: "Add a channel" }).count(), 0);
+    await page.getByText("Each new notification is also sent to the webhook set on the server.", { exact: true }).waitFor();
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no sideways scroll");
     // A webhook alert opens the Connections tab that holds the webhooks, not the account list.
     const hook = page.getByRole("row", { name: /A webhook keeps failing/ });
     assert.equal(await hook.getByRole("link", { name: /Open Sources/ }).getAttribute("href"), "#connections/hooks");
   }, { viewport: { width: 375, height: 800 } });
-  await check("Sources -> Channels keeps the add-channel form behind a button and fits a phone", "connections&tour=1#connections/hooks", async (page) => {
-    await page.getByRole("tab", { name: "Channels", selected: true }).waitFor();
+  await check("Notifications keeps the add-channel form behind a button and fits a phone", "notifications&tour=1", async (page) => {
     assert.equal(await page.getByLabel("Webhook URL").count(), 0);
     await page.getByRole("button", { name: "Add a channel" }).click();
     await page.getByLabel("Webhook URL").waitFor();
-    await page.getByRole("button", { name: "Send test email" }).waitFor();
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no sideways scroll");
     await shoot(page, "channels");
   }, { viewport: { width: 375, height: 800 } });
@@ -2011,10 +2322,10 @@ try {
   });
   await check("Autonomy lists the budget and every cap with origin and restart tag", "autonomy", async (page) => {
     automation.reset(scenario());
-    const caps = page.getByRole("region", { name: "Spend caps" });
-    await caps.getByText("Daily budget (USD)", { exact: true }).waitFor();
+    const caps = page.getByRole("region", { name: "Spending limits" });
+    await caps.getByText("Most Memrain may spend on AI a day (USD)", { exact: true }).waitFor();
     await caps.getByText("Sync connected accounts: most it may spend a day (USD)", { exact: true }).waitFor();
-    await caps.getByText("Locked by environment", { exact: true }).waitFor();
+    await caps.getByText("Set on the server", { exact: true }).waitFor();
     assert.equal(await caps.getByText("Changed here", { exact: true }).count(), 1);
     assert.equal(await caps.locator(".setting-origin", { hasText: "Default" }).count(), 0, "the default needs no word");
     assert.ok(await caps.getByText("applies after a restart", { exact: true }).count() >= 2);
@@ -2056,7 +2367,7 @@ try {
       const card = page.locator(".feature-card").filter({ has: page.getByRole("heading", { name: f.name, exact: true }) });
       for (const item of f.items) {
         assert.ok(await card.locator(`a[href="${advancedHref(item.key)}"]`).count() >= 1, `${item.key} links to its Settings row`);
-        if (["amount", "time", "timezone", "days", "text"].includes(item.kind ?? "") || ["MEMRAIN_CYCLE", "MEMRAIN_DIGEST", "MEMRAIN_OAUTH_REQUIRE_LOGIN"].includes(item.key)) continue;
+        if (["amount", "time", "timezone", "days", "text"].includes(item.kind ?? "") || ["MEMRAIN_CYCLE", "MEMRAIN_DIGEST", "MEMRAIN_OAUTH_REQUIRE_LOGIN", "MEMRAIN_OUTPUT_REDACTION"].includes(item.key)) continue;
         const control = item.kind === "choice"
           ? card.getByRole("button", { name: "Balanced", exact: true })
           : card.getByRole("button", { name: item.name ?? f.name, exact: true });
@@ -2071,14 +2382,14 @@ try {
         if (item.kind !== "choice") assert.equal(await control.getAttribute("aria-pressed"), wasOn ? "false" : "true");
       }
     }
-    assert.equal(clicked, 29, "every switch the fixture can flip was tried");
+    assert.equal(clicked, 32, "every switch the fixture can flip was tried");
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= 1280), true);
   }, { before: () => { resetSettings(true, true); automation.reset(scenario()); } });
   await check("Morning digest: Send to lists chat, channels and email, ticks one, saves an address and fits a phone", "features&tour=1", async (page) => {
     const card = page.locator(".feature-card").filter({ has: page.getByRole("heading", { name: "Morning digest", exact: true }) });
     assert.equal(await card.getByLabel("Telegram: Owner chat").isChecked(), true);
     assert.equal(await card.getByLabel("Slack: my-digest").isChecked(), true);
-    await card.getByText("stopped after repeated errors (http_404)", { exact: false }).waitFor();
+    await card.getByText("stopped after repeated errors (the other side answered with error 404)", { exact: false }).waitFor();
     const space = card.getByLabel("Google Chat: Morning space with a long name");
     assert.equal(await space.isChecked(), false);
     await space.click();
@@ -2112,13 +2423,14 @@ try {
   }, { before: () => { resetSettings(false, true); automation.reset(scenario()); } });
   await check("Features: a value the server environment sets is read-only and names where it comes from", "features", async (page) => {
     const card = (name: string) => page.locator(".feature-card").filter({ has: page.getByRole("heading", { name, exact: true }) });
-    await card("Morning digest").getByText("Locked by environment", { exact: true }).waitFor();
+    await card("Morning digest").getByText("Set on the server", { exact: true }).waitFor();
     assert.equal(await card("Morning digest").getByRole("button", { name: "Send it", exact: true }).isDisabled(), true);
-    await card("Nightly upkeep").getByText("Environment only", { exact: true }).waitFor();
-    assert.equal(await card("Nightly upkeep").getByRole("button", { name: "Nightly upkeep", exact: true }).isDisabled(), true);
+    // Upkeep has no switch here: the card says it always runs instead of showing a dead button.
+    await card("Regular upkeep").getByText("Always on", { exact: true }).waitFor();
+    assert.equal(await card("Regular upkeep").getByRole("button", { name: "Regular upkeep", exact: true }).count(), 0);
     // The sign-in guard is on at its strictest: on here, off only on the server.
     assert.equal(await card("Approve new app sign-ins").getByRole("button", { name: "Approve new app sign-ins", exact: true }).isDisabled(), true);
-    await card("Approve new app sign-ins").getByText("Off on the server only", { exact: true }).waitFor();
+    await card("Approve new app sign-ins").getByRole("button", { name: "Turning Approve new app sign-ins off" }).waitFor();
     assert.deepEqual(settingsState.posts, []);
     resetSettings();
   }, { before: () => { resetSettings(true, true); automation.reset(scenario()); } });
@@ -2138,7 +2450,7 @@ try {
   });
   await check("Connect an app: a new key opens its setup with the key in the Claude Code command and Cursor config", "agents&tour=1", async (page) => {
     await page.getByRole("button", { name: "Create a key", exact: true }).click();
-    await page.getByRole("dialog").or(page.locator(".modal")).first().locator("input").fill("laptop");
+    await page.getByRole("dialog", { name: "Create a key" }).getByLabel("Name").fill("laptop");
     await page.getByRole("button", { name: "Create key", exact: true }).click();
     const setup = page.getByRole("region", { name: "Set it up in your app" });
     await setup.getByRole("tab", { name: "Claude Code", selected: true }).waitFor();
@@ -2154,20 +2466,25 @@ try {
   await check("Connect an app: a new OAuth app for Claude.ai opens on the Claude.ai tab with its ID, secret and both callbacks", "agents&tour=1", async (page) => {
     registered.length = 0;
     await page.getByRole("button", { name: "Add an app", exact: true }).click();
-    const modal = page.locator(".modal");
-    await modal.getByPlaceholder("claude-web").fill("claude-web");
-    await modal.getByRole("button", { name: "Claude.ai", exact: true }).click();
-    await modal.getByRole("button", { name: "Add app", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Add an app" });
+    // Claude, a name and the recommended access are ready: the one click left is Add app.
+    assert.equal(await dialog.getByRole("radio", { name: /^Claude The website/ }).isChecked(), true);
+    assert.equal(await dialog.getByLabel("Name", { exact: true }).inputValue(), "Claude");
+    assert.equal(await dialog.getByRole("radio", { name: /^Read and save \(recommended\)/ }).isChecked(), true);
+    await dialog.getByRole("button", { name: "Add app", exact: true }).click();
     const setup = page.getByRole("region", { name: "Set it up in your app" });
     await setup.getByRole("tab", { name: "Claude.ai", selected: true }).waitFor();
-    assert.deepEqual(registered[0]?.redirect_uris, ["https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback"]);
+    assert.deepEqual(registered[0], { name: "Claude", scopes: "read write", redirect_uris: ["https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback"] });
+    // The secret is on screen only now: Escape and a tap outside lose nothing.
+    await page.keyboard.press("Escape");
+    await page.mouse.click(5, 5);
     assert.equal(await setup.getByLabel("Client ID", { exact: true }).inputValue(), "client-9");
     assert.equal(await setup.getByLabel("Client secret", { exact: true }).inputValue(), "secret-9");
     assert.equal(await setup.getByLabel("Callback addresses this app needs", { exact: true }).textContent(), "https://claude.ai/api/mcp/auth_callback\nhttps://claude.com/api/mcp/auth_callback");
     assert.equal(await setup.locator(".warning-bar").count(), 0);
     // Registered for Claude.ai only, ChatGPT warns that its callback is missing.
     await setup.getByRole("tab", { name: "ChatGPT" }).click();
-    await setup.getByText("https://chatgpt.com/connector_platform_oauth_redirect to this app's redirect addresses first", { exact: false }).waitFor();
+    await setup.getByText("https://chatgpt.com/connector_platform_oauth_redirect to this app's sign-in addresses first", { exact: false }).waitFor();
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no sideways scroll");
     await shoot(page, "connect-app-oauth");
   });
@@ -2177,7 +2494,7 @@ try {
   });
   await check("Approvals with nothing held says so", "approvals", async (page) => {
     automation.reset(scenario());
-    await page.getByText("Nothing is waiting", { exact: false }).waitFor();
+    await page.getByText("Nothing is waiting", { exact: false }).first().waitFor();
   });
   await check("Home lists what needs you first: approvals, alerts, a limit near its end, expiring sign-ins and setup steps", "overview&tour=1", async (page) => {
     const needs = page.getByRole("region", { name: "Needs you" });
@@ -2185,7 +2502,7 @@ try {
     assert.equal(await row("3 changes wait for your approval", "Review").getAttribute("href"), "#approvals");
     assert.equal(await row("3 open alerts, 2 new", "Open alerts").getAttribute("href"), "#notifications");
     assert.equal(await row("claude-web has used 85% of its daily limit", "Open Spend").getAttribute("href"), "#spend");
-    assert.equal(await row("1 app sign-in expires within 24 hours", "Open Connect an app").getAttribute("href"), "#agents");
+    assert.equal(await row("1 app loses access within 7 days", "Open Connect an app").getAttribute("href"), "#agents");
     // While the checklist is on Home it lists the steps itself; once dismissed, Needs you keeps them in view.
     assert.equal(await needs.getByText("3 setup steps left").count(), 0);
     const spend = page.getByRole("region", { name: "Spend this month" });
@@ -2261,7 +2578,7 @@ try {
     await page.getByRole("row", { name: /2 embed jobs failed/ }).waitFor();
     // A tab bar links to its pages; the Activity item opens the first one.
     assert.equal(await nav.getByRole("link", { name: /^Activity/ }).getAttribute("href"), "#activity");
-    // On a phone the tab row scrolls sideways and keeps the open tab in view.
+    // On a phone the tab row wraps, and a page from its More group shows as the open tab.
     await page.setViewportSize({ width: 375, height: 800 });
     await page.evaluate(() => { window.location.hash = "labelling"; });
     const open = page.locator('nav.subnav [aria-current="page"]');
@@ -2306,17 +2623,227 @@ try {
       { key: "MEMRAIN_RERANK_PROVIDER", value: "bedrock", expected_revision: null },
     ] });
     await shoot(page, "card-ranking");
+    assert.equal(await page.getByText(/^(Now|Running now):/).count(), 0, "the ticked choice says it already");
   }, { before: () => { resetSettings(); cards.reset(); } });
+
 
   await check("Half-price fact extraction says what it costs, the smallest batch, why it cannot run, and turns on in place", "batchlane", async (page) => {
     await page.getByText("A batch holds at least 100 pages", { exact: false }).waitFor();
-    await page.getByText("Raise MEMRAIN_FACTS_BACKFILL_BUDGET_USD to at least $4.80", { exact: false }).waitFor();
+    await page.getByText("Raise that limit to at least $4.80", { exact: false }).waitFor();
     assert.equal(await page.locator(".kv dd").first().textContent(), "Not set");
     await page.getByRole("button", { name: "Turn on" }).click();
     await page.waitForFunction(() => document.body.textContent?.includes("Saved. It starts working after Memrain restarts."));
     assert.deepEqual(settingsState.posts.at(-1), { changes: [{ key: "MEMRAIN_BEDROCK_BATCH", value: "1", expected_revision: null }] });
     await shoot(page, "card-batch");
   }, { before: () => { resetSettings(); settingsState.batch = true; cards.reset(); } });
+  // On a phone the menu is a drawer that takes the focus and gives it back.
+  await check("The admin on a phone: the menu opens, reaches every page, and closes by Escape, a tap outside, its button or a page", "app#overview", async (page) => {
+    const menu = page.getByRole("button", { name: "Open navigation" });
+    const nav = page.locator("nav[aria-label='Main']");
+    const focused = () => page.evaluate(() => document.activeElement?.textContent ?? "");
+    await menu.click();
+    await nav.getByRole("link", { name: "Home", exact: true }).waitFor();
+    assert.equal(await focused(), "Home", "focus moves to the open page's link");
+    assert.equal(await page.locator("main").evaluate((m) => (m as HTMLElement).inert), true, "the page behind waits");
+    const menuFocused = () => page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Open navigation");
+    await page.keyboard.press("Escape");
+    await menuFocused();
+    assert.equal(await menu.getAttribute("aria-expanded"), "false");
+    await menu.click();
+    await page.mouse.click(380, 600);
+    await menuFocused();
+    await menu.click();
+    await page.getByRole("button", { name: "Close navigation" }).click();
+    await menuFocused();
+    await menu.click();
+    await nav.getByRole("link", { name: "Settings", exact: true }).click();
+    await page.getByRole("main").getByRole("heading", { level: 1 }).first().waitFor();
+    await menuFocused();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no sideways scroll");
+  }, { viewport: PHONE, before: () => { resetSettings(); automation.reset(scenario()); chat.reset(chatScenario()); } });
+  await check("Buttons keep readable text in every state, and phone switches stay pills with a 44 px touch area", "features&tour=1", async (page) => {
+    await page.locator(".switch-btn").first().waitFor();
+    // WCAG contrast of the text on the fill the browser computed.
+    const contrast = (cls: string, set: string) => page.evaluate(([c, s]) => {
+      const b = document.createElement("button");
+      b.className = c!; b.textContent = "Save"; b.disabled = s === "disabled"; b.style.transition = "none";
+      document.querySelector("main")!.append(b);
+      const rgb = (v: string) => (/[\d.]+/g[Symbol.match](v) ?? []).slice(0, 3).map(Number);
+      const lum = (v: string) => { const [r, g, bl] = rgb(v).map((x) => { const y = x / 255; return y <= 0.03928 ? y / 12.92 : ((y + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r! + 0.7152 * g! + 0.0722 * bl!; };
+      const st = getComputedStyle(b);
+      const [hi, lo] = [lum(st.color), lum(st.backgroundColor)].sort((x, y) => y - x);
+      const out = { ratio: (hi! + 0.05) / (lo! + 0.05), opacity: Number(st.opacity) };
+      b.remove();
+      return out;
+    }, [cls, set]);
+    for (const set of ["normal", "disabled"]) {
+      const c = await contrast("btn btn-primary", set);
+      assert.ok(c.ratio * c.opacity >= 4.5, `btn-primary ${set}: ${c.ratio.toFixed(2)} at opacity ${c.opacity}`);
+    }
+    for (const box of await page.locator(".switch-btn").evaluateAll((els) => els.slice(0, 5).map((e) => {
+      const r = e.getBoundingClientRect(); const pill = getComputedStyle(e, "::before");
+      return { h: r.height, pw: parseFloat(pill.width), ph: parseFloat(pill.height) };
+    }))) {
+      assert.ok(box.h >= 44, `touch area ${box.h}`);
+      assert.ok(box.pw > box.ph * 1.5, `the pill is wider than tall: ${box.pw} by ${box.ph}`);
+    }
+  }, { viewport: PHONE, before: () => resetSettings(true, true) });
+  // One answer for one path, for a page whose fixture has no state of its own; the page then loads again.
+  const answer = async (page: Page, answers: Record<string, () => { status?: number; body: unknown }>) => {
+    for (const [path, say] of Object.entries(answers)) {
+      await page.route((u) => u.pathname === path, (route) => { const a = say(); return route.fulfill({ status: a.status ?? 200, json: a.body }); });
+    }
+    await page.reload();
+  };
+  await check("Add an app: Other asks for its sign-in address, Advanced picks sources by name, and an error stays in the dialog as a sentence", "agents&tour=1", async (page) => {
+    registered.length = 0;
+    await page.getByRole("button", { name: "Add an app", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Add an app" });
+    await dialog.getByRole("radio", { name: /^Other/ }).check();
+    assert.equal(await dialog.getByRole("button", { name: "Add app", exact: true }).isDisabled(), true, "Other has no name yet");
+    await dialog.getByLabel("Name", { exact: true }).fill("Planner");
+    await dialog.getByLabel("Sign-in address of the app").fill("https://planner.example.test/cb\nhttps://planner.example.test/cb2");
+    await dialog.getByRole("radio", { name: /^Only read/ }).check();
+    await dialog.getByText("Advanced", { exact: true }).click();
+    await dialog.getByLabel("Sign-in length", { exact: true }).selectOption({ label: "8 hours" });
+    await dialog.getByLabel("Saves new notes into").selectOption({ label: "Acme" });
+    await dialog.getByLabel("Shared docs").check();
+    await page.route((u) => u.pathname === "/admin/api/register-client", (r) => r.fulfill({ status: 503, json: {} }), { times: 1 });
+    await dialog.getByRole("button", { name: "Add app", exact: true }).click();
+    await dialog.getByRole("alert").getByText("Memrain is not answering right now. Try again in a moment.").waitFor();
+    await dialog.getByRole("button", { name: "Add app", exact: true }).click();
+    await page.getByRole("dialog", { name: "Planner is added" }).waitFor();
+    assert.deepEqual(registered, [{ name: "Planner", scopes: "read", redirect_uris: ["https://planner.example.test/cb", "https://planner.example.test/cb2"],
+      token_ttl: 28800, source: "acme", read: ["acme", "shared"] }]);
+  });
+  await check("Connect an app: loading, failed with Retry and empty differ, revoke names the app, and a long list has search and paging", "agents&tour=1", async (page) => {
+    const usage = { requests_today: 0, total_requests: 0, last_used_at: null };
+    const rows = Array.from({ length: 60 }, (_, i) => ({ auth_type: "oauth", id: `c-${i}`, name: `App ${i}`, grant_types: ["authorization_code"], scope: "read write",
+      token_ttl: null, source_id: "default", federated_read: ["default"], redirect_uris: [], tenant_mode: "client", grant_revision: 1, status: "active", created_at: "2026-11-01", usage }));
+    let state: "failed" | "empty" | "many" = "failed";
+    const revoked: unknown[] = [];
+    await page.route((u) => u.pathname === "/admin/api/revoke-client", (r) => { revoked.push(r.request().postDataJSON()); return r.fulfill({ json: { ok: true } }); });
+    await answer(page, { "/admin/api/agents": () => (state === "failed" ? { status: 500, body: { error: "internal" } } : { body: { agents: state === "many" ? rows : [], sources: [] } }) });
+    const retry = page.getByRole("button", { name: "Retry" });
+    await retry.waitFor();
+    assert.equal(await page.getByText("Nothing is connected yet", { exact: false }).count(), 0, "a failed load is not an empty list");
+    state = "empty";
+    await retry.click();
+    await page.getByText("Nothing is connected yet", { exact: false }).waitFor();
+    state = "many";
+    await page.reload();
+    await page.getByRole("button", { name: "Show more (10 left)" }).waitFor();
+    assert.equal(await page.getByRole("button", { name: /^Manage App/ }).count(), 50);
+    await page.getByLabel("Find an app or key").fill("app 57");
+    await page.getByRole("button", { name: "Manage App 57" }).click();
+    await page.getByRole("button", { name: "Revoke", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Revoke App 57?" });
+    await dialog.getByText("everyone signed in through it is signed out", { exact: false }).waitFor();
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    assert.deepEqual(revoked, []);
+    await page.getByRole("button", { name: "Revoke", exact: true }).click();
+    await dialog.getByRole("button", { name: "Revoke", exact: true }).click();
+    await page.waitForFunction(() => document.querySelector("[role=dialog]") === null);
+    await settled(page);
+    assert.deepEqual(revoked, [{ client_id: "c-57" }]);
+  });
+  await check("An app is renamed, and its sign-in addresses are edited one per line, in dialogs", "agents&tour=1", async (page) => {
+    const sent: Array<[string, unknown]> = [];
+    for (const path of ["rename-client", "set-redirect-uris"]) {
+      await page.route((u) => u.pathname === `/admin/api/${path}`, (r) => { sent.push([path, r.request().postDataJSON()]); return r.fulfill({ json: { ok: true } }); });
+    }
+    await page.getByRole("button", { name: "Manage Laptop" }).click();
+    await page.getByRole("button", { name: "Rename", exact: true }).click();
+    const rename = page.getByRole("dialog", { name: "Rename Laptop" });
+    await rename.getByLabel("Name").fill("Work laptop");
+    await rename.getByRole("button", { name: "Save" }).click();
+    await rename.waitFor({ state: "detached" });
+    await page.getByRole("button", { name: "Sign-in addresses", exact: true }).click();
+    const addresses = page.getByRole("dialog", { name: "Sign-in addresses: Laptop" });
+    await addresses.getByRole("textbox").fill("https://a.example.test/cb\n\nhttps://b.example.test/cb");
+    await addresses.getByRole("button", { name: "Save" }).click();
+    await addresses.waitFor({ state: "detached" });
+    assert.deepEqual(sent, [["rename-client", { client_id: "client-1", name: "Work laptop", previous_name: "Laptop" }],
+      ["set-redirect-uris", { client_id: "client-1", redirect_uris: ["https://a.example.test/cb", "https://b.example.test/cb"], expected_revision: 3 }]]);
+  });
+  await check("Security: loading and failed differ, a new passkey sees every action it cannot use switched off, and removing one asks by name", "security&tour=1", async (page) => {
+    const key = (id: string, label: string) => ({ id, label, device_type: "multiDevice", backed_up: true, created_at: "2026-11-01T10:00:00Z", last_used_at: null, created_via: "setup", in_cooldown: false });
+    let fails = true;
+    let cooldown = true;
+    await answer(page, {
+      "/admin/api/passkeys": () => (fails ? { status: 503, body: {} } : { body: { passkeys: [key("a", "Phone"), key("b", "Work laptop")], recovery_codes_left: 8,
+        single_device_only_warning: false, session_in_cooldown: cooldown, cooldown_until: "2026-11-10T10:00:00Z" } }),
+      "/admin/api/security/events": () => ({ body: { events: [] } }),
+    });
+    await page.getByRole("button", { name: "Retry" }).waitFor();
+    assert.equal(await page.getByText("No passkeys yet", { exact: false }).count(), 0, "a failed load is not an empty list");
+    fails = false;
+    await page.getByRole("button", { name: "Retry" }).click();
+    for (const name of ["Remove Phone", "Add another passkey", "Replace codes", "Create setup link", "Sign out everywhere"]) {
+      assert.equal(await page.getByRole("button", { name, exact: true }).isDisabled(), true, name);
+    }
+    cooldown = false;
+    await page.reload();
+    await page.getByRole("button", { name: "Remove Phone" }).click();
+    await page.getByRole("dialog", { name: "Remove the passkey “Phone”?" }).getByRole("button", { name: "Cancel" }).click();
+    // The name is text; its own button renames it.
+    assert.equal(await page.getByRole("button", { name: "Phone", exact: true }).count(), 0);
+    await page.getByRole("button", { name: "Rename Phone" }).click();
+    assert.equal(await page.getByLabel("Passkey name").inputValue(), "Phone");
+    await page.keyboard.press("Escape");
+    assert.equal(await page.getByRole("dialog").count(), 0);
+  });
+  await check("A setting's help waits behind its (i), with its default and change history", "settings", async (page) => {
+    await page.getByRole("searchbox").first().fill("reranking");
+    const row = page.locator(".setting-row", { hasText: "Reranking" }).first();
+    await row.waitFor();
+    assert.equal(await page.getByText("What it does", { exact: true }).count(), 0);
+    await row.getByRole("button", { name: "About Reranking" }).click();
+    await row.getByText("Default: off (=1 on)").waitFor();
+    await row.getByRole("button", { name: "Change history" }).click();
+    await page.getByRole("region", { name: "Change history" }).waitFor();
+  }, { before: resetSettings });
+  await check("One table row is one row: its name has the same line above it and the same size as its other cells", "credentials&tour=1", async (page) => {
+    const line = (el: Element) => { const s = getComputedStyle(el); return [s.borderTopWidth, s.borderTopStyle, s.paddingTop, s.fontSize]; };
+    const row = page.locator("tbody tr").first();
+    await row.waitFor();
+    assert.deepEqual(await row.locator("th").evaluate(line), await row.locator("td").first().evaluate(line));
+  });
+  await check("On a phone a row's buttons stand beside its name, and a folding line keeps its arrow in a 44px target", "app#security", async (page) => {
+    await answer(page, {
+      "/admin/api/passkeys": () => ({ body: { passkeys: [{ id: "a", label: "Phone", device_type: "multiDevice", backed_up: true, created_at: "2026-11-01T10:00:00Z",
+        last_used_at: null, created_via: "setup", in_cooldown: false }], recovery_codes_left: 8, single_device_only_warning: false, session_in_cooldown: false, cooldown_until: null } }),
+      "/admin/api/security/events": () => ({ body: { events: [] } }),
+    });
+    await page.reload();
+    const row = page.locator(".stack-table tbody tr").first();
+    const button = row.getByRole("button", { name: /^Rename/ });
+    await button.waitFor();
+    await beside(row.locator("th"), button);
+    await page.evaluate(() => { window.location.hash = "settings"; });
+    const fold = page.getByText("More about this build");
+    await fold.waitFor();
+    assert.equal(await fold.evaluate((el) => getComputedStyle(el).display), "list-item", "a summary that is not a list item has no arrow");
+    assert.ok((await fold.boundingBox())!.height >= 44);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no sideways scroll");
+  }, { viewport: PHONE, before: resetSettings });
+  const fiftyOne = () => Array.from({ length: 51 }, (_, i) => ({ id: `t-${i + 1}`, title: `Question ${i + 1}` }));
+  await check("Page tabs stand above the title on every page, and rare pages wait under More", "app#access", async (page) => {
+    for (const [hash, h1] of [["access", "Access"], ["search", "Search"], ["connections", "Sources"], ["activity", "Status"]] as const) {
+      await page.evaluate((h) => { window.location.hash = h; }, hash);
+      const title = page.locator("main h1").filter({ hasText: h1 }).first();
+      await title.waitFor();
+      const tabs = await page.locator("nav.subnav, .tabs-page").first().boundingBox();
+      const head = await title.boundingBox();
+      assert.ok(tabs !== null && head !== null && tabs.y + tabs.height <= head.y, `${hash}: tabs above the title`);
+    }
+    const sub = page.locator("nav.subnav");
+    assert.equal(await sub.getByRole("link", { name: "Jobs", exact: true }).isVisible(), false);
+    await sub.getByRole("button", { name: "More" }).click();
+    await sub.getByRole("link", { name: "Jobs", exact: true }).click();
+    await page.locator("main h1").filter({ hasText: "Jobs" }).waitFor();
+    await sub.locator('[aria-current="page"]').getByText("Jobs", { exact: true }).waitFor();
+  }, { before: () => { resetSettings(); busyBrain(); } });
 
   // The page tour: every admin page on a busier brain loads without an error, and UI_SHOTS keeps a picture of each.
   const TOUR: Array<[string, string, string, ((page: Page) => Promise<void>)?]> = [
@@ -2332,7 +2859,6 @@ try {
     }],
     ["collections", "collections", "Collections"],
     ["access", "access", "Access"],
-    ["credentials", "credentials", "Credentials"],
     ["agents", "agents", "Connect an app"],
     ["grant", "grant", "Permissions"],
     ["notifications", "notifications", "Notifications"],
@@ -2340,12 +2866,41 @@ try {
     ["approvals", "approvals", "Approvals"],
     ["settings", "settings", "Settings"],
   ];
+  await check("Sources counts the accounts that need you in the whole list and shows them on request", "connections", async (page) => {
+    const st = scenario();
+    const late = { ...st.connectors.accounts[0]!, id: "late", account_label: "late@example.test", status: "needs_reconnect" };
+    await page.route("**/admin/api/connectors?*", (r) => r.fulfill({ json: new URL(r.request().url()).searchParams.get("attention") === "1"
+      ? new URL(r.request().url()).searchParams.get("cursor") === "w2"
+        ? { ...st.connectors, accounts: [{ ...late, id: "later", account_label: "later@example.test" }], next_cursor: null }
+        : { ...st.connectors, accounts: [late], attention_total: 1, next_cursor: "w2" }
+      : { ...st.connectors, accounts: st.connectors.accounts.map((a) => ({ ...a, status: "active", held_items: 0, held_deletes: 0 })), attention_total: 1, next_cursor: "p2" } }));
+    await page.reload();
+    await page.getByText("1 account needs you.", { exact: true }).waitFor();
+    assert.equal(await page.getByText("late@example.test").count(), 0);
+    await page.getByRole("button", { name: "Show them" }).click();
+    await page.getByText("late@example.test").waitFor();
+    assert.equal(await page.locator(".account-row").count(), 1);
+    await page.getByRole("button", { name: "Load more" }).click();
+    await page.getByText("later@example.test").waitFor();
+    assert.equal(await page.locator(".account-row").count(), 2, "the waiting list pages too");
+    await page.getByRole("button", { name: "Show all accounts" }).click();
+    await page.getByRole("button", { name: "Load more" }).waitFor();
+    // Typing a search keeps the cursor in the field while each answer loads.
+    const find = page.getByRole("searchbox", { name: /^Find an account/ });
+    const asked = page.waitForRequest((r) => new URL(r.url()).searchParams.get("q") === "acme");
+    await find.pressSequentially("acme", { delay: 1 });
+    await page.clock.runFor(400);
+    await asked;
+    await page.locator(".account-row").first().waitFor();
+    assert.equal(await find.evaluate((el) => el === document.activeElement), true, "the search field lost the cursor");
+  });
   await check("Connections on a 375 px phone: one line per account, problems first, details only under Manage, no sideways scroll", "connections&tour=1", async (page) => {
     await page.getByText("1 account needs you", { exact: false }).waitFor();
     // The account that needs a reconnect leads its owner's list.
     assert.equal(await page.locator(".account-row .account-name").first().textContent(), "shared@example.test");
     assert.equal(await page.getByRole("button", { name: "Disconnect acme-org" }).count(), 0);
     assert.equal(await page.locator(".account-meta").count(), 0);
+    await beside(page.locator(".account-name", { hasText: "acme-org" }).first(), page.getByRole("button", { name: "Manage acme-org" }));
     await manage(page, "acme-org");
     await page.getByRole("button", { name: "Disconnect acme-org" }).waitFor();
     for (const target of [page.getByRole("button", { name: "Manage acme-org" }), page.getByRole("button", { name: /^Collection and access for acme-org/ })]) {

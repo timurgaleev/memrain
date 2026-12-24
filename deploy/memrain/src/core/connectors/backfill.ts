@@ -43,6 +43,8 @@ export const BACKFILL_DONE_KEY = "backfill_done";
 export const BACKFILL_STARTED_KEY = "backfill_started";
 export const BACKFILL_TODAY_KEY = "backfill_today";
 export const BACKFILL_LAST_KEY = "backfill_last";
+/** The day's count of items that were work, whatever the stream: what the account's daily item cap is checked against. */
+export const ITEMS_TODAY_KEY = "items_today";
 export const DEFAULT_BACKFILL_ITEMS_PER_RUN = 100;
 export const DEFAULT_BACKFILL_ITEMS_PER_DAY = 2000;
 export const DEFAULT_BACKPRESSURE_QUEUE = 300;
@@ -116,28 +118,32 @@ export async function markBackfillLast(engine: Engine, accountId: string, stream
   );
 }
 
-/** First-listing items the account took on the UTC day `day` (YYYY-MM-DD), read from its current row. */
-export async function backfillTakenOn(engine: Engine, accountId: string, day: string): Promise<number> {
+/** Items counted under `key` (BACKFILL_TODAY_KEY or ITEMS_TODAY_KEY) on the UTC day `day` (YYYY-MM-DD), read from the account's current row. */
+export async function itemsTakenOn(engine: Engine, accountId: string, key: string, day: string): Promise<number> {
   const r = await engine.query<{ n: number | string | null }>(
     // scope: operator-only the one account this run syncs, by its id
-    `SELECT CASE WHEN config -> '${BACKFILL_TODAY_KEY}' ->> 'day' = $2 THEN (config -> '${BACKFILL_TODAY_KEY}' ->> 'items')::int ELSE 0 END AS n
+    `SELECT CASE WHEN config -> $3::text ->> 'day' = $2 THEN (config -> $3::text ->> 'items')::int ELSE 0 END AS n
        FROM connector_accounts WHERE id = $1`,
-    [accountId, day],
+    [accountId, day, key],
   );
   return Number(r.rows[0]?.n ?? 0);
 }
 
-/** Add `items` to the account's first-listing count for `day`, starting it over on a new day. */
-export async function addBackfillTaken(engine: Engine, accountId: string, day: string, items: number): Promise<void> {
+/**
+ * Add `items` to the account's count under `key` for `day`, starting it over
+ * on a new day. A first listing that takes items is a change of the account
+ * (`updated_at`, where the stall check starts its clock); other items are not.
+ */
+export async function addItemsTaken(engine: Engine, accountId: string, key: string, day: string, items: number): Promise<void> {
   if (items <= 0) return;
   await engine.query(
     // scope: operator-only the one account this run syncs, by its id
     `UPDATE connector_accounts
-        SET config = jsonb_set(config, ARRAY['${BACKFILL_TODAY_KEY}'], jsonb_build_object('day', $2::text, 'items',
-              (CASE WHEN config -> '${BACKFILL_TODAY_KEY}' ->> 'day' = $2 THEN (config -> '${BACKFILL_TODAY_KEY}' ->> 'items')::int ELSE 0 END) + $3::int)),
-            updated_at = NOW()
+        SET config = jsonb_set(config, ARRAY[$4::text], jsonb_build_object('day', $2::text, 'items',
+              (CASE WHEN config -> $4::text ->> 'day' = $2 THEN (config -> $4::text ->> 'items')::int ELSE 0 END) + $3::int)),
+            updated_at = CASE WHEN $4::text = '${BACKFILL_TODAY_KEY}' THEN NOW() ELSE updated_at END
       WHERE id = $1`,
-    [accountId, day, items],
+    [accountId, day, items, key],
   );
 }
 

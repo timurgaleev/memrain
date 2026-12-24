@@ -11,6 +11,8 @@ export interface ChunkScore<T = unknown> {
   chunkId: string;
   documentId: string;
   score: number;
+  /** The reranker's own score, when it gives one (stages/pipeline.ts weighs it). */
+  relevance?: number;
   payload?: T;
 }
 

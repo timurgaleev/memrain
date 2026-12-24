@@ -72,6 +72,28 @@ describe("lintContent", () => {
     expect(fixed).not.toContain("```");
   });
 
+  it("leaves a page alone that starts with a markdown sample and ends with another code block", () => {
+    const page = "```markdown\n# Sample\n```\n\nThe text between.\n\n```js\nrun();\n```\n";
+    expect(lintContent(page, "p.md").some((i) => i.rule === "code-fence-wrap")).toBe(false);
+    expect(fixContent(page)).toBe(page);
+  });
+
+  it("unwraps by the outer fence's own closer, whatever its marker, and keeps the blocks inside", () => {
+    const inner = "# Page\n\n```js\nrun();\n```\n\nreal text";
+    for (const [open, close] of [["```markdown", "```"], ["````md", "````"], ["~~~markdown", "~~~"]]) {
+      const wrapped = `${open}\n${inner}\n${close}\n`;
+      expect(lintContent(wrapped, "w.md").some((i) => i.rule === "code-fence-wrap")).toBe(true);
+      const fixed = fixContent(wrapped);
+      expect(fixed).toBe(`${inner}\n`);
+      expect(fixContent(fixed)).toBe(fixed);
+    }
+  });
+
+  it("keeps blank lines inside a code block, collapses them outside", () => {
+    const code = "```py\ndef a():\n    pass\n\n\n\ndef b():\n    pass\n```";
+    expect(fixContent(`Intro\n\n\n\n${code}\n\n\n\nEnd\n`)).toBe(`Intro\n\n${code}\n\nEnd\n`);
+  });
+
   it("fixContent strips LLM preambles and collapses blank craters", () => {
     const fixed = fixContent(BAD);
     expect(fixed.startsWith("Of course")).toBe(false);

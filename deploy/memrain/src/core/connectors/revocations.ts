@@ -93,7 +93,8 @@ async function sharedOutside(tx: Pick<Engine, "query">, p: ConnectorProvider, us
  */
 async function scheduleRun(engine: Pick<Engine, "query">, at: Date, opts: { fresh?: boolean; after?: number } = {}): Promise<void> {
   const q = new Queue(engine as Engine);
-  const job = { kind: CONNECTOR_REVOKE_JOB_KIND, maxRetries: 0, timeoutMs: 10 * 60_000 };
+  // A run fails only when it could not queue the next one, so its own retries are what keeps pending work alive.
+  const job = { kind: CONNECTOR_REVOKE_JOB_KIND, maxRetries: 5, timeoutMs: 10 * 60_000 };
   if (opts.fresh === true) {
     await q.enqueue({ ...job, runAt: at });
     return;
@@ -247,13 +248,15 @@ interface PendingRow {
 export async function runRevocations(deps: RevokeDeps): Promise<RevokeRun> {
   const now = deps.now ?? Date.now;
   const run: RevokeRun = { revoked: 0, ended: 0, retrying: 0, failed: 0 };
-  const due = (await deps.engine.query<{ provider: string; grp: string }>(
-    // scope: operator-only the revoke job reads the queue the operator's reconnects wrote
-    `SELECT DISTINCT provider, ${GRANT_SQL} AS grp
-       FROM connector_revocations WHERE state = 'pending' AND next_at <= $1 ORDER BY 1, 2 LIMIT $2`,
-    [new Date(now()).toISOString(), BATCH],
-  )).rows;
+  // The earliest the next run may start: at once, or after a wait when the queue could not be read.
+  let earliest = 0;
   try {
+    const due = (await deps.engine.query<{ provider: string; grp: string }>(
+      // scope: operator-only the revoke job reads the queue the operator's reconnects wrote
+      `SELECT DISTINCT provider, ${GRANT_SQL} AS grp
+         FROM connector_revocations WHERE state = 'pending' AND next_at <= $1 ORDER BY 1, 2 LIMIT $2`,
+      [new Date(now()).toISOString(), BATCH],
+    )).rows;
     for (const g of due) {
       try {
         await revokeGroup(deps, g.provider, g.grp, run, now);
@@ -267,13 +270,16 @@ export async function runRevocations(deps: RevokeDeps): Promise<RevokeRun> {
         ).catch(() => undefined);
       }
     }
+  } catch (e) {
+    console.warn(`[connectors] revocations: could not read the queue (${e instanceof Error ? e.name : "error"}); trying again later`);
+    earliest = now() + RETRY_MS[1]!;
   } finally {
     // Whatever happened above, pending work always has a later run.
     const next = await deps.engine.query<{ at: Date | string | null }>(
       `SELECT min(next_at) AS at FROM connector_revocations WHERE state = 'pending'`,
     ).catch(() => ({ rows: [{ at: new Date(now() + RETRY_MS[1]!) }] }));
     const at = next.rows[0]?.at ?? null;
-    if (at !== null) await scheduleRun(deps.engine, new Date(Math.max(Date.parse(String(at instanceof Date ? at.toISOString() : at)), now())), { after: now() });
+    if (at !== null) await scheduleRun(deps.engine, new Date(Math.max(Date.parse(String(at instanceof Date ? at.toISOString() : at)), now(), earliest)), { after: now() });
   }
   if (run.revoked + run.ended + run.retrying + run.failed > 0) {
     console.log(`[connectors] revocations: ${run.revoked} revoked, ${run.ended} already ended, ${run.retrying} retrying, ${run.failed} failed`);

@@ -86,9 +86,25 @@ describe("embedding input hash", () => {
     expect(embedCalls.every((t) => t.includes("Bravo plan"))).toBe(true);
   });
 
-  // Value: protects=no mass re-embed on deploy; fails_when=a NULL hash stops matching by text.
-  it("keeps reusing vectors stored without a hash by their text", async () => {
+  // Value: protects=a wrapped vector from before the hash cannot hide a stale title for ever; fails_when=it is
+  // reused by its text alone, or stored again without a hash so that every later write repeats the question.
+  it("re-embeds wrapped vectors stored without a hash once, when their page is indexed", async () => {
     process.env.MEMRAIN_CONTEXTUAL_RETRIEVAL = "1";
+    await indexDocument(storage, { sourcePath: SRC, text: doc("Alpha plan") }, { embedFn });
+    await storage.engine().query(`UPDATE embeddings SET input_hash = NULL`);
+
+    embedCalls = [];
+    await indexDocument(storage, { sourcePath: SRC, text: doc("Bravo plan") }, { embedFn });
+    expect(embedCalls).toHaveLength((await chunkTexts()).length);
+    expect(embedCalls.every((t) => t.includes("Bravo plan"))).toBe(true);
+
+    embedCalls = [];
+    await indexDocument(storage, { sourcePath: SRC, text: doc("Bravo plan") }, { embedFn });
+    expect(embedCalls).toHaveLength(0);
+  });
+
+  // Value: protects=a raw vector's input is its text, so a legacy one costs nothing; fails_when=every NULL hash is re-embedded.
+  it("keeps reusing raw vectors stored without a hash by their text", async () => {
     await indexDocument(storage, { sourcePath: SRC, text: doc("Alpha plan") }, { embedFn });
     const before = await chunkTexts();
     await storage.engine().query(`UPDATE embeddings SET input_hash = NULL`);
@@ -97,6 +113,25 @@ describe("embedding input hash", () => {
     await indexDocument(storage, { sourcePath: SRC, text: doc("Bravo plan") }, { embedFn });
     expect(embedCalls).toHaveLength(await textChangedByRetitle(before));
     expect(embedCalls.length).toBeLessThan(before.length);
+  });
+
+  // Value: protects=keyword-only mode keeps a legacy vector it cannot replace; fails_when=an unverified vector is dropped there.
+  it("keeps wrapped vectors without a hash in keyword-only mode", async () => {
+    process.env.MEMRAIN_CONTEXTUAL_RETRIEVAL = "1";
+    await indexDocument(storage, { sourcePath: SRC, text: doc("Alpha plan") }, { embedFn });
+    const before = await chunkTexts();
+    await storage.engine().query(`UPDATE embeddings SET input_hash = NULL`);
+    process.env.MEMRAIN_KEYWORD_ONLY = "1";
+    try {
+      await indexDocument(storage, { sourcePath: SRC, text: doc("Bravo plan") });
+    } finally {
+      delete process.env.MEMRAIN_KEYWORD_ONLY;
+    }
+    const kept = await storage.engine().query<{ content: string; has: boolean }>(
+      `SELECT c.content, e.chunk_id IS NOT NULL AS has FROM chunks c LEFT JOIN embeddings e ON e.chunk_id = c.id`);
+    const unchanged = kept.rows.filter((r) => before.includes(r.content));
+    expect(unchanged.length).toBeGreaterThan(0);
+    expect(unchanged.every((r) => r.has)).toBe(true);
   });
 
   // Value: protects=raw-tier reuse is untouched by the title; fails_when=the title leaks into the raw hash.

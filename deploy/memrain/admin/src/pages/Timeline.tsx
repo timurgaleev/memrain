@@ -1,4 +1,5 @@
 import { tool } from "../api.ts";
+import { fmtDue } from "../lib/format.ts";
 import { useAsync } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
 import { parseChronicle } from "../lib/tool-result.ts";
@@ -86,11 +87,11 @@ function EventList({ rows }: { rows: ChronicleEvent[] }) {
         lastDate = e.date;
         return (
           <li key={`${e.date}:${i}`}>
-            <time className="mono muted" dateTime={e.date ?? undefined}>{showDate ? e.date?.slice(0, 10) ?? "—" : ""}</time>
+            <time className="mono muted" dateTime={e.date ?? undefined}>{showDate ? (e.date ? fmtDue(e.date) : "—") : ""}</time>
             <div>
               <div>
                 {e.slug ? <a href={buildHash({ name: "page", param: e.slug })}>{e.summary || e.slug}</a> : e.summary}
-                {e.kind && <span className="badge badge-read tl-kind">{e.kind}</span>}
+                {e.kind && <span className="badge badge-read tl-kind">{e.kind.replaceAll("_", " ")}</span>}
               </div>
               {e.detail && <div className="muted small">{e.detail}</div>}
             </div>

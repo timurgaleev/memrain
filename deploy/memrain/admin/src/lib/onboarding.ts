@@ -16,18 +16,18 @@ export function buildSnippets(mcpUrl: string): Snippets {
   return {
     claudeCode: `claude mcp add --transport http --scope user memrain ${mcpUrl} \\\n  --header "Authorization: Bearer <PAT>"`,
     claudeAi: [
-      `On the Connect an app page, register an OAuth client with the callback URLs ${CLAUDE_AI_CALLBACKS.join(" and ")}. Copy its client ID and secret; the secret is shown once.`,
+      "On the Connect an app page click Add an app and choose Claude. Copy the client ID and secret; the secret is shown once.",
       "In claude.ai open Customize → Connectors, click +, then Add custom connector.",
       `Name it and set the URL to ${mcpUrl}.`,
       "Open Advanced settings and fill in OAuth Client ID and OAuth Client Secret.",
       "Click Connect. The browser signs in to this brain and comes back.",
     ],
     chatgpt: [
-      `On the Connect an app page, register an OAuth client with the callback URL ${CHATGPT_CALLBACK}. Copy its client ID and secret; the secret is shown once.`,
+      "On the Connect an app page click Add an app and choose ChatGPT. Copy the client ID and secret; the secret is shown once.",
       "In ChatGPT open Settings → Security and login and turn on Developer mode.",
       `Create an app for a remote MCP server with the URL ${mcpUrl} and authentication OAuth, and enter the client ID and secret.`,
       "Connect. The browser signs in to this brain and comes back.",
-      "If ChatGPT reports an unregistered redirect URI, add the exact URL it shows to the client on the Connect an app page.",
+      "If ChatGPT says the redirect address is not registered, add the address it shows on the Connect an app page, under Manage, then Sign-in addresses.",
     ],
   };
 }

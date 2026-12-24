@@ -182,7 +182,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const b = await boot();
     const before = await b.send("/admin/api/connectors", { headers: SPA });
     expect(before.status).toBe(200);
-    expect(await before.json()).toMatchObject({ enabled: true, sources: expect.arrayContaining([{ id: "cal", kind: "calendar", collection_id: "personal" }]) });
+    expect(await before.json()).toMatchObject({ enabled: true, sources: expect.arrayContaining([{ id: "cal", kind: "calendar", owner_only: false, collection_id: "personal" }]) });
 
     const done = await connectGoogle(b);
     expect(done.status).toBe(303);

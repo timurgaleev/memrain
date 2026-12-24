@@ -108,6 +108,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const [hold] = await listRowHolds(s.engine());
       expect(hold).toMatchObject({ id: r.held!.hold_id, kind: "fact", source_id: "default", slug: "people/alice-example", origin: "agent", status: "held" });
       expect(hold!.payload["fact"]).toBe(HOSTILE);
+      // Stored as an object, not as a JSON string holding one: SQL reads its keys.
+      expect((await s.engine().query(`SELECT payload->>'fact' AS fact FROM write_gate_row_holds`)).rows).toEqual([{ fact: HOSTILE }]);
       const receipts = await s.engine().query<{ target_table: string; target_id: string; verdict: string; reason_families: string[] }>(
         `SELECT target_table, target_id, verdict, reason_families FROM write_gate_receipts`);
       expect(receipts.rows).toHaveLength(1);

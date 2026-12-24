@@ -305,6 +305,31 @@ describe("admin-api credential management (authed)", () => {
     expect(ghostRead?.status).toBe(400); // every federated-read id is validated too
   });
 
+  it("rename-client changes only the shown name, never the grant revision, refuses an old one, and agents lists the sources a new app can use", async () => {
+    const post = (path: string, body: unknown) => call(path, authed({ method: "POST", body: JSON.stringify(body) }));
+    const { client_id } = (await (await post("/admin/api/register-client", { name: "claude-web" }))!.json()) as { client_id: string };
+    const revision = async () => (await storage.engine().query<{ r: number }>(
+      "SELECT grant_revision::int AS r FROM oauth_clients WHERE client_id = $1", [client_id])).rows[0]!.r;
+    const before = await revision();
+    expect((await post("/admin/api/rename-client", { client_id, name: "  Claude on my phone ", previous_name: "claude-web" }))?.status).toBe(200);
+    // A pending sign-in is bound to the revision: a rename must not end it.
+    expect(await revision()).toBe(before);
+    const stale = await post("/admin/api/rename-client", { client_id, name: "Old tab", previous_name: "claude-web" });
+    expect([stale?.status, await stale?.json()]).toEqual([409, { error: "conflict" }]);
+    const list = (await (await call("/admin/api/agents", authed()))!.json()) as {
+      agents: { id: string; name: string; scope: string | null }[]; sources: { id: string; name: string }[];
+    };
+    expect(list.agents.find((a) => a.id === client_id)?.name).toBe("Claude on my phone");
+    expect(list.sources.map((s) => s.id)).toContain("default");
+    const audit = await storage.engine().query<{ reason: string }>(
+      "SELECT reason FROM admin_auth_events WHERE credential = $1 AND event = 'client.renamed'", [client_id]);
+    expect(audit.rows).toEqual([{ reason: "claude-web -> Claude on my phone" }]);
+    for (const bad of [null, [], { client_id, name: " ", previous_name: "Claude on my phone" }, { client_id, name: "x" }]) {
+      expect((await post("/admin/api/rename-client", bad))?.status).toBe(400);
+    }
+    expect((await post("/admin/api/rename-client", { client_id: "nope", name: "x", previous_name: "y" }))?.status).toBe(404);
+  });
+
   it("update-client-ttl sets and clears the override, 404s unknown clients", async () => {
     const reg = await call(
       "/admin/api/register-client",
@@ -549,6 +574,16 @@ describe("admin-api credential management (authed)", () => {
     expect(new Date(oauth.usage.last_used_at!).getTime()).toBeLessThanOrEqual(Date.now());
     expect(key.usage.total_requests).toBe(1);
     expect(key.usage.last_used_at).not.toBeNull();
+
+    // The Status page's poll reads today's rows only, so it never scans the whole log.
+    const engine = storage.engine();
+    const spy = spyOn(engine, "query");
+    const poll = (await (await call("/admin/api/agents?grants=0", authed()))!.json()) as { agents: AgentRow[] };
+    const logReads = spy.mock.calls.map(([sql]) => String(sql)).filter((sql) => sql.includes("FROM mcp_request_log"));
+    spy.mockRestore();
+    expect(poll.agents.find((a) => a.id === client_id)?.usage).toMatchObject({ requests_today: 1, total_requests: 1 });
+    expect(logReads).toHaveLength(1);
+    expect(logReads[0]).toMatch(/created_at >= date_trunc\('day', now\(\)\)\s+GROUP BY/);
   });
 
   it("agents view lists every credential when one token's grant cannot be resolved", async () => {
@@ -577,6 +612,14 @@ describe("admin-api credential management (authed)", () => {
       });
       expect(pat("pat-ok")).toMatchObject({ also_readable: [], takes_holders_effective: ["world"], effective_error: null });
       expect(body.agents.some((a) => a.auth_type === "oauth" && a.id === client_id)).toBe(true);
+
+      // The Status page's poll needs names and usage only: no per-key resolve.
+      const resolves = spy.mock.calls.length;
+      const poll = (await (await call("/admin/api/agents?grants=0", authed()))!.json()) as { agents: Record<string, unknown>[] };
+      expect(spy.mock.calls.length).toBe(resolves);
+      const polled = poll.agents.find((a) => a.name === "pat-ok")!;
+      expect(polled).toMatchObject({ auth_type: "api_key", source_id: "default", usage: { total_requests: 0 } });
+      expect(polled).not.toHaveProperty("also_readable");
     } finally {
       logSpy.mockRestore();
       spy.mockRestore();
@@ -677,6 +720,105 @@ describe("admin-api observability endpoints", () => {
     expect(stats.requests_today).toBeGreaterThanOrEqual(1);
     const hi = (await (await call("/admin/api/health-indicators", authed()))!.json()) as Record<string, number>;
     expect(hi.error_rate_24h).toBeGreaterThan(0);
+  });
+
+  // Value: protects=Home and Status warn about app access only when it really ends and the owner can act; fails_when=an access
+  // token the app renews itself, a dead sign-in or a short-lived credential counts, or a real end is missed; why_new=the count
+  // had no test and warned whenever an app was in use; seam=none
+  describe("access that ends within 7 days", () => {
+    const DAY = 86_400;
+    const client = (id: string, deleted = false) => storage.engine().query(
+      `INSERT INTO oauth_clients (client_id, client_name, deleted_at) VALUES ($1, $1, CASE WHEN $2::boolean THEN now() END)`, [id, deleted]);
+    /** A token issued `age` days ago for `life` days. */
+    const token = (id: string, type: "access" | "refresh", age: number, life: number, over: { revoked?: boolean; grant?: string } = {}) => storage.engine().query(
+      `INSERT INTO oauth_tokens (token_hash, token_type, client_id, created_at, expires_at, revoked_at, grant_bound, grant_id)
+       VALUES ($1, $2, $3, now() - $4::float8 * interval '1 second', extract(epoch FROM now())::bigint + $5::bigint, CASE WHEN $6::boolean THEN now() END, $7::text IS NOT NULL, $7)`,
+      [crypto.randomUUID(), type, id, age * DAY, Math.round((life - age) * DAY), over.revoked ?? false, over.grant ?? null]);
+    const key = (name: string, age: number, life: number | null, revoked = false) => storage.engine().query(
+      `INSERT INTO access_tokens (name, token_hash, created_at, expires_at, revoked_at)
+       VALUES ($1, $1, now() - $2::float8 * interval '1 day', now() + $3::float8 * interval '1 day', CASE WHEN $4::boolean THEN now() END)`,
+      [name, age, life === null ? null : life - age, revoked]);
+    const ending = async () => ((await (await call("/admin/api/health-indicators", authed()))!.json()) as { access_ending_7d: number }).access_ending_7d;
+
+    it("is 0 for an app in use: its access token ends in an hour, its refresh token in 30 days", async () => {
+      await client("in-use");
+      await token("in-use", "access", 0, 1 / 24);
+      await token("in-use", "refresh", 0, 30);
+      // An app that mints its own tokens has nothing to renew.
+      await client("machine");
+      await token("machine", "access", 0, 1 / 24);
+      expect(await ending()).toBe(0);
+    });
+
+    it("counts an app once when its newest sign-in is almost over", async () => {
+      await client("unused");
+      await token("unused", "refresh", 26, 30);
+      await token("unused", "refresh", 24, 30);
+      expect(await ending()).toBe(1);
+      // Signed in again: the older ones no longer matter.
+      await token("unused", "refresh", 0, 30);
+      expect(await ending()).toBe(0);
+    });
+
+    it("leaves out sign-ins that are over, revoked, of a removed app, or short by design", async () => {
+      for (const id of ["over", "revoked", "short", "grant-revoked"]) await client(id);
+      await client("removed", true);
+      await token("over", "refresh", 31, 30);
+      await token("revoked", "refresh", 25, 30, { revoked: true });
+      await token("removed", "refresh", 25, 30);
+      await token("short", "refresh", 0, 1);
+      await storage.engine().query(
+        `INSERT INTO oauth_enrollments (id, code_hash, source_id, federated_read, expires_at, used_at, revoked_at) VALUES ('g1', 'h1', 'default', '{}', now(), now(), now())`);
+      await token("grant-revoked", "refresh", 25, 30, { grant: "g1" });
+      expect(await ending()).toBe(0);
+    });
+
+    it("counts an app key with an end date, not a worker token made for a short job", async () => {
+      await key("no-end", 100, null);
+      await key("worker", 0, 1 / 24);
+      await key("ending-revoked", 85, 90, true);
+      await key("far", 1, 90);
+      expect(await ending()).toBe(0);
+      await key("ending", 85, 90);
+      expect(await ending()).toBe(1);
+    });
+
+    it("leaves out what the verifier refuses: a key or sign-in of a disabled or removed member", async () => {
+      const e = storage.engine();
+      await e.query(`INSERT INTO members (id, status, removed_at) VALUES ('ada', 'enabled', NULL), ('ben', 'disabled', NULL), ('cleo', 'removed', now())`);
+      for (const member of ["ben", "cleo"]) {
+        await key(`key-${member}`, 85, 90);
+        await e.query(`UPDATE access_tokens SET member_id = $1 WHERE name = $2`, [member, `key-${member}`]);
+        await client(`app-${member}`);
+        await e.query(`UPDATE oauth_clients SET member_id = $1 WHERE client_id = $2`, [member, `app-${member}`]);
+        await token(`app-${member}`, "refresh", 25, 30);
+      }
+      // One connector for several people: each sign-in belongs to the member its enrollment names.
+      await client("shared");
+      for (const member of ["ada", "ben"]) {
+        await e.query(
+          `INSERT INTO oauth_enrollments (id, code_hash, source_id, federated_read, expires_at, used_at, member_id) VALUES ($1, $1, 'default', '{}', now(), now(), $2)`, [`grant-${member}`, member]);
+      }
+      await token("shared", "refresh", 25, 30, { grant: "grant-ben" });
+      expect(await ending()).toBe(0);
+      await token("shared", "refresh", 26, 30, { grant: "grant-ada" });
+      expect(await ending()).toBe(1);
+      // Ben's newer sign-in does not hide that Ada's is about to end.
+      await token("shared", "refresh", 0, 30, { grant: "grant-ben" });
+      expect(await ending()).toBe(1);
+
+      // Where every credential must belong to a member, one that names none works no more either.
+      await key("no-member", 85, 90);
+      expect(await ending()).toBe(2);
+      const before = process.env.MEMRAIN_REQUIRE_MEMBER;
+      process.env.MEMRAIN_REQUIRE_MEMBER = "1";
+      try {
+        expect(await ending()).toBe(1);
+      } finally {
+        if (before === undefined) delete process.env.MEMRAIN_REQUIRE_MEMBER;
+        else process.env.MEMRAIN_REQUIRE_MEMBER = before;
+      }
+    });
   });
 });
 

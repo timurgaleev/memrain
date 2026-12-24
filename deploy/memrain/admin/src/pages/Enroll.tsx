@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { passkeyApi } from "../api";
 import { CopyField } from "../components/CopyField.tsx";
+import { PublicAddressTip } from "../components/PublicAddressTip.tsx";
 import { RecoveryCodes } from "../components/RecoveryCodes.tsx";
 import {
   enrollSourceValue,
@@ -97,7 +98,7 @@ export function EnrollPage({ onDone }: { onDone: () => void }) {
 
         {step === "unconfigured" && (
           <div className="notice">
-            Passkey sign-in is not set up on this server yet. The operator needs to set MEMRAIN_PUBLIC_URL.
+            Passkeys do not work here yet: this brain has no web address set. <PublicAddressTip />
           </div>
         )}
 

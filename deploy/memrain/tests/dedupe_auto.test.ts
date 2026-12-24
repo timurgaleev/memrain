@@ -165,6 +165,39 @@ describe("dedupe auto", () => {
     expect(await live(pa.from)).toBe(true);
   });
 
+  it("never merges a pair whose readers a rule, a participant share or the pages' inputs tell apart", async () => {
+    const e = storage.engine();
+    const rule = (src: string, prefix: string) => e.query(
+      `INSERT INTO access_rules (source_id, prefix, rule_id, readers, revision, created_by) VALUES ($1, $2, $3, '{}', 1, 'test')`,
+      [src, prefix, prefix.replace(/[^a-z0-9]+/g, "-").replace(/-$/, "")]);
+    for (const [n, name] of [["qa", "Qa Rin"], ["ri", "Ri Sun"], ["so", "So Tam"], ["ta", "Ta Uhl"]] as const) {
+      await person(`people/${n}-a`, name, { email: `${n}@example.net` }, "2024-01-01T00:00:00Z");
+      await person(`people/${n}-b`, name, { email: `${n}@example.net` }, "2025-01-01T00:00:00Z");
+    }
+    // One rule covers the whole folder: it tells no two of these pages apart.
+    await rule("default", "people/");
+    expect((await planAutoMerges(e)).pairs).toHaveLength(4);
+    // qa: a rule for one page only. ri: another source behind one page. so: one page a model wrote from an input.
+    await rule("default", "people/qa-b");
+    await e.query(`INSERT INTO sources (id, kind, path_prefix) VALUES ('team', 'other', 'team/')`);
+    await e.query(`INSERT INTO derived_origins (row_kind, row_id, origin_source_id) VALUES ('page', 'people/ri-b', 'team')`);
+    await e.query(`INSERT INTO derived_origin_refs (row_kind, row_id, ref_kind, ref_id) VALUES ('page', 'people/so-b', 'ref', 'board/plan')`);
+    const plan = await planAutoMerges(e);
+    expect(plan.pairs.map((p) => p.from)).toEqual(["people/ta-b"]);
+    expect(plan.set_aside.map((s) => `${s.members[0]!.slice(7, 9)} ${s.reason}`).sort()).toEqual(["qa readers_differ", "ri readers_differ", "so readers_differ"]);
+
+    // Planned while equal, told apart before the merge: refused under its locks, nothing folded.
+    const ta = plan.pairs[0]!;
+    await rule("default", "people/ta-b");
+    expect(await mergeAutoPair(storage, ta)).toMatchObject({ merged: false, reason: expect.stringMatching(/folder rule/) });
+    await e.query(`DELETE FROM access_rules WHERE prefix = 'people/ta-b'`);
+    await e.query(`INSERT INTO meeting_participant_sources (source_id, enabled_by) VALUES ('default', 'test')`);
+    expect(await mergeAutoPair(storage, ta)).toMatchObject({ merged: false, reason: expect.stringMatching(/participants/) });
+    expect(await live("people/ta-b")).toBe(true);
+    await e.query(`DELETE FROM meeting_participant_sources`);
+    expect(await mergeAutoPair(storage, ta)).toMatchObject({ merged: true });
+  });
+
   it("stops between pairs once the run is aborted", async () => {
     await person("people/ra-a", "Ra Kim", { email: "ra@example.net" });
     await person("people/ra-b", "Ra Kim", { email: "ra@example.net" });

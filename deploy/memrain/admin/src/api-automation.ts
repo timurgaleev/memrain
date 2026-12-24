@@ -7,13 +7,17 @@ import type {
   ConversationsReport,
   ConnectorsReport,
   ConnectorFactsView,
+  ContactsLook,
   DaemonsReport,
   DataPreview,
   DriveFoldersReport,
   DriveScopeReport,
   HoldDecisionStatus,
   MailTiersSetting,
+  LinksReview,
   PausedSpendPath,
+  PeopleReview,
+  PersonDecisionStatus,
   ReposReport,
   RowHoldDecisionStatus,
   SharedDrivesReport,
@@ -44,6 +48,17 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
   return expectOk(r);
 }
 
+/** Sends a decision. A 404 or 409 still carries a status the page explains; only other failures throw. */
+async function decide<S extends string, B = unknown>(path: string, body: unknown): Promise<{ status: S } & B> {
+  const r = await passkeyFetch<{ status?: S } & B>(path, post(body));
+  if (r.status === 401) {
+    window.location.hash = "#login";
+    throw new ApiError("unauthorized", 401, r.body as Record<string, unknown>);
+  }
+  if (r.body.status) return r.body as { status: S } & B;
+  return expectOk(r) as never;
+}
+
 const post = (body: unknown = {}): RequestInit => ({ method: "POST", body: JSON.stringify(body) });
 
 /** `?a=1&b=2` for the set, non-empty values, or nothing. */
@@ -60,6 +75,9 @@ export const automationApi = {
   /** The Connections report with one page of accounts (50 unless `limit` says otherwise), optionally narrowed by `q`. */
   connectors: (page: { q?: string; limit?: number; cursor?: string | null } = {}) =>
     call<ConnectorsReport>(`/admin/api/connectors${listQuery(page)}`),
+  /** Only the accounts that wait for the owner, from the whole list. */
+  connectorsNeedingYou: (page: { limit?: number; cursor?: string | null } = {}) =>
+    call<ConnectorsReport>(`/admin/api/connectors${listQuery({ ...page, attention: 1 })}`),
   /** `accountId` for a Reconnect: the server then renews that row only. */
   /** `placement` only for a source in no collection (collections mode); a widening one needs a step-up: wrap in withReauth. */
   startConnect: (providerId: string, sourceId: string, services: string[], accountId?: string, placement?: ConnectPlacementBody) =>
@@ -77,10 +95,15 @@ export const automationApi = {
     call<{ consent_url: string; expires_at: string }>(provider(providerId, "admin-consent"), { headers: { Accept: "application/json" } }),
   /** `tenant` only for a provider with tenants; the server refuses one for any other. */
   /** `confirmReplace` lets another app id replace the one connected accounts renew with; they must reconnect. */
-  saveClient: (providerId: string, clientId: string, clientSecret: string, tenant?: string, confirmReplace = false) =>
+  /** Without `secretEndsOn` the new secret has no end date. */
+  saveClient: (providerId: string, clientId: string, clientSecret: string, tenant?: string, secretEndsOn = "", confirmReplace = false) =>
     call<{ ok: true }>(provider(providerId, "client"), post({
-      client_id: clientId, client_secret: clientSecret, ...(tenant === undefined ? {} : { tenant }), ...(confirmReplace ? { confirm_replace: true } : {}),
+      client_id: clientId, client_secret: clientSecret, ...(tenant === undefined ? {} : { tenant }),
+      ...(secretEndsOn === "" ? {} : { secret_ends_on: secretEndsOn }), ...(confirmReplace ? { confirm_replace: true } : {}),
     })),
+  /** The day the saved app's secret ends, without the secret; null clears it. */
+  setSecretEnds: (providerId: string, day: string | null) =>
+    call<{ ok: true }>(provider(providerId, "client/secret-ends"), post({ secret_ends_on: day })),
   /** `confirmReplace` removes an app connected accounts renew with; they must reconnect. */
   deleteClient: (providerId: string, confirmReplace = false) =>
     call<{ ok: true; deleted: boolean }>(provider(providerId, "client/delete"), post(confirmReplace ? { confirm_replace: true } : {})),
@@ -95,6 +118,13 @@ export const automationApi = {
   retryHeld: (id: string) => call<{ ok: true; retried: number }>(account(id, "retry-held"), post()),
   confirmDeletes: (id: string) => call<{ ok: true; confirmed: number }>(account(id, "deletions/confirm"), post()),
   rejectDeletes: (id: string) => call<{ ok: true; kept: number }>(account(id, "deletions/reject"), post()),
+  addSource: (id: string, kind: string, ownerOnly: boolean) =>
+    call<{ ok: true; id: string }>("/admin/api/connectors/sources", post({ id, kind, ...(ownerOnly ? { owner_only: true } : {}) })),
+  /** A POST, because the look can renew the account's sign-in. `revision` names the account as it was looked at. */
+  contacts: (id: string) => call<{ preview: ContactsLook; revision: string }>(account(id, "contacts/preview"), post()),
+  /** Confirms what the look showed and switches the sync on, both or neither. */
+  confirmContacts: (id: string, planHash: string, revision: string) =>
+    call<{ ok: true; enabled: true }>(account(id, "contacts"), post({ plan_hash: planHash, revision })),
   calendars: (id: string) => call<CalendarsReport>(account(id, "calendars")),
   saveCalendars: (id: string, calendars: string[], historyDays: number) =>
     call<{ ok: true; calendars: string[]; history_days: number }>(account(id, "calendars"), post({ calendars, history_days: historyDays })),
@@ -172,34 +202,18 @@ export const automationApi = {
   resumeSpend: (path: string) => call<{ ok: true; resumed: boolean }>("/admin/api/spend/resume", post({ path })),
 
   holds: (status: "open" | "all") => call<{ holds: WriteGateHold[] }>(`/admin/api/write-gate/holds?status=${status}`),
-  decideHold: async (id: number, decision: "approve" | "reject"): Promise<HoldDecisionStatus> => {
-    // 404 and 409 still carry a status the page explains; only other failures throw.
-    const r = await passkeyFetch<{ status?: HoldDecisionStatus }>(`/admin/api/write-gate/holds/${id}/decide`, post({ decision }));
-    if (r.status === 401) {
-      window.location.hash = "#login";
-      throw new ApiError("unauthorized", 401, r.body as Record<string, unknown>);
-    }
-    if (r.body.status) return r.body.status;
-    return expectOk(r) as never;
-  },
+  decideHold: async (id: number, decision: "approve" | "reject") =>
+    (await decide<HoldDecisionStatus>(`/admin/api/write-gate/holds/${id}/decide`, { decision })).status,
+  /** One page of the people without a page, most named first, optionally narrowed by `q`. */
+  peopleReview: (page: { q?: string; limit?: number; cursor?: string | null } = {}) => call<PeopleReview>(`/admin/api/review/people${listQuery(page)}`),
+  decidePerson: (slug: string, decision: "approve" | "reject") =>
+    decide<PersonDecisionStatus, { blocked?: PeopleReview["blocked"] }>("/admin/api/review/people/decide", { slug, decision }),
+  linksReview: () => call<LinksReview>("/admin/api/review/links"),
+  dismissLink: async (id: number) => (await decide<"dismissed" | "not_found">(`/admin/api/review/links/${id}/dismiss`, {})).status,
   trustProposals: (status: "pending" | "all") => call<{ proposals: TrustProposal[] }>(`/admin/api/trust/proposals?status=${status}`),
-  decideTrustProposal: async (id: number, decision: "accept" | "reject"): Promise<TrustDecisionStatus> => {
-    const r = await passkeyFetch<{ status?: TrustDecisionStatus }>(`/admin/api/trust/proposals/${id}/decide`, post({ decision }));
-    if (r.status === 401) {
-      window.location.hash = "#login";
-      throw new ApiError("unauthorized", 401, r.body as Record<string, unknown>);
-    }
-    if (r.body.status) return r.body.status;
-    return expectOk(r) as never;
-  },
+  decideTrustProposal: async (id: number, decision: "accept" | "reject") =>
+    (await decide<TrustDecisionStatus>(`/admin/api/trust/proposals/${id}/decide`, { decision })).status,
   rowHolds: (status: "held" | "all") => call<{ holds: WriteGateRowHold[] }>(`/admin/api/write-gate/rows?status=${status}`),
-  decideRowHold: async (id: number, decision: "release" | "drop"): Promise<RowHoldDecisionStatus> => {
-    const r = await passkeyFetch<{ status?: RowHoldDecisionStatus }>(`/admin/api/write-gate/rows/${id}/decide`, post({ decision }));
-    if (r.status === 401) {
-      window.location.hash = "#login";
-      throw new ApiError("unauthorized", 401, r.body as Record<string, unknown>);
-    }
-    if (r.body.status) return r.body.status;
-    return expectOk(r) as never;
-  },
+  decideRowHold: async (id: number, decision: "release" | "drop") =>
+    (await decide<RowHoldDecisionStatus>(`/admin/api/write-gate/rows/${id}/decide`, { decision })).status,
 };

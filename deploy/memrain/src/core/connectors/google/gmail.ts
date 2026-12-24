@@ -87,8 +87,8 @@ import { renderMailThread } from "../render.ts";
 import { applyNoneTier, hasStoredPage, knownPersonAddresses, mailTiersSetting, privateSendersFromEnv } from "../mail-tiers.ts";
 import { retentionDays } from "../retention.ts";
 import { syncItemFromPage } from "../sync-item.ts";
-import { ownAddresses, SENDAS_ALIASES, type ConnectorContext, type MailMessage, type MailThread } from "../model.ts";
-import type { PageResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
+import { ownAddresses, refScope, SENDAS_ALIASES, type ConnectorContext, type MailMessage, type MailThread } from "../model.ts";
+import type { PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
 import type { AdapterContext } from "../providers.ts";
 import type { Engine } from "../../engine/interface.ts";
 import { decodeEncodedWords } from "../mime-text.ts";
@@ -351,7 +351,8 @@ function touchedThreads(records: readonly unknown[]): string[] {
 
 type ThreadOutcome =
   | { kind: "item"; item: SyncItem; listedAt: number[] }
-  | { kind: "gone"; threadId: string }
+  /** Not there (`response`: Gmail's 404), or with nothing left to keep. */
+  | { kind: "gone"; threadId: string; response?: ConnectorResponse }
   | { kind: "old" }
   | { kind: "stop"; response: ConnectorResponse };
 
@@ -627,6 +628,16 @@ class Adapter implements SyncAdapter {
     return { ok: true, items, deletions, checkpoint: JSON.stringify(next), done: !this.more(next) };
   }
 
+  /** One held thread by its id, kept from the floor its cursor holds. */
+  async refetch({ client, externalId, cursor }: RefetchContext): Promise<RefetchResult | null> {
+    const st = parseGmailCursor(await cursor(GMAIL_STREAM));
+    if (st === null) return null;
+    const out = await this.readThread(client, st, externalId, true);
+    if (out.kind === "item") return { kind: "item", item: out.item };
+    if (out.kind === "old") return { kind: "released" };
+    return out.response === undefined ? { kind: "deleted" } : { kind: "failed", response: out.response };
+  }
+
   /**
    * Read one thread. `fromHistory` threads older than the window are left
    * alone unless they are gone (a stored page may still need deleting).
@@ -640,7 +651,7 @@ class Adapter implements SyncAdapter {
       const message = `the thread is larger than ${GMAIL_MAX_THREAD_BYTES / (1024 * 1024)} MiB and was not read`;
       return { kind: "item", item: { externalId: threadId, version: null, failure: { code: "too_large", message, holdNow: true } }, listedAt: [] };
     }
-    if (res.status === 404) return { kind: "gone", threadId };
+    if (res.status === 404) return { kind: "gone", threadId, response: res };
     if (res.class !== "ok") return { kind: "stop", response: res };
     if (!isRecord(res.body) || !Array.isArray(res.body.messages)) return { kind: "stop", response: { ...res, class: "challenge", body: null, error: "unexpected thread response" } };
     const historyId = str(res.body.historyId);
@@ -660,7 +671,7 @@ class Adapter implements SyncAdapter {
     const own = ownAddresses(label, { ...this.account.config, [SENDAS_ALIASES]: this.aliases });
     const tiers = mailTiersSetting(this.account.config);
     const ctx: ConnectorContext = {
-      service: "gmail", accountLabel: label, ownAddresses: own, member: this.account.memberId ?? null,
+      service: "gmail", accountLabel: label, ownAddresses: own, member: this.account.memberId ?? null, refScope: refScope(this.account.config),
       privateSenders: privateSendersFromEnv(this.env), mailTiers: tiers,
       ...(tiers === "none" && this.engine ? { knownAddresses: await knownPersonAddresses(this.engine, normalized.thread.messages) } : {}),
     };

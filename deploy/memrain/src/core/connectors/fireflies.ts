@@ -33,12 +33,12 @@
 import { createHash } from "node:crypto";
 import type { ConnectorClient, ConnectorResponse, FetchFn } from "./client.ts";
 import type { Engine } from "../engine/interface.ts";
-import type { MeetingSentence, MeetingTranscript, Person } from "./model.ts";
+import { refScope, type MeetingSentence, type MeetingTranscript, type Person } from "./model.ts";
 import type { ApiKeyProvider } from "./providers.ts";
 import { renderMeeting } from "./render.ts";
-import type { ItemBudget, PageResult, SyncAccount, SyncAdapter, SyncItem } from "./sync-engine.ts";
+import type { ItemBudget, PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "./sync-engine.ts";
 import { syncItemFromPage } from "./sync-item.ts";
-import { liveItemIds, readCursor, settledItemVersions } from "./sync-store.ts";
+import { HOLD_RETRY_MAX, liveItemIds, readCursor, settledItemVersions } from "./sync-store.ts";
 import type { ResponseClass } from "./types.ts";
 
 export const FIREFLIES_PROVIDER_ID = "fireflies";
@@ -94,6 +94,8 @@ const MAX_PARTICIPANTS = 200;
 const MAX_ACTION_ITEMS = 200;
 const VERIFY_TIMEOUT_MS = 15_000;
 const MAX_VERIFY_BODY = 64 * 1024;
+/** The version of a transcript that failed when fetched by its id, before a listing gave it one. */
+const UNLISTED_VERSION = "pending";
 const CODE_RE = /^[a-z_]{1,64}$/;
 const EMAIL_RE = /^[^\s@,;<>]+@[^\s@,;<>]+$/;
 const UNNAMED_SPEAKER_RE = /^speaker(?: \d{1,4})?$/i;
@@ -545,16 +547,23 @@ function reconcileState(cursor: string | null): { at: number | null; probeAfter:
   }
 }
 
-/** Of `ids`, those whose item is held for failing and not due again before `now`. */
-async function heldIds(engine: Engine, accountId: string, ids: readonly string[], now: number): Promise<string[]> {
-  if (ids.length === 0) return [];
-  const r = await engine.query<{ external_id: string }>(
-    `SELECT external_id FROM connector_items
+/**
+ * Of the listed `versions`, the ids held for failing at that very version and
+ * not due again before `now`, or out of tries. One held before its version was
+ * known (UNLISTED_VERSION) only waits out its hold: it is then read at the
+ * version listed.
+ */
+async function heldIds(engine: Engine, accountId: string, versions: ReadonlyMap<string, string>, now: number): Promise<string[]> {
+  if (versions.size === 0) return [];
+  const r = await engine.query<{ external_id: string; external_version: string | null; waiting: boolean }>(
+    `SELECT external_id, external_version, held_until > $3 AS waiting FROM connector_items
       WHERE account_id = $1 AND external_id = ANY($2::text[]) AND page_slug IS NULL
-        AND held_reason IS NOT NULL AND held_until > $3`,
-    [accountId, [...ids], new Date(now).toISOString()],
+        AND held_reason IS NOT NULL AND (held_until > $3 OR fail_count >= ${HOLD_RETRY_MAX})`,
+    [accountId, [...versions.keys()], new Date(now).toISOString()],
   );
-  return r.rows.map(row => row.external_id);
+  return r.rows
+    .filter(row => row.external_version === versions.get(row.external_id) || (row.external_version === UNLISTED_VERSION && row.waiting === true))
+    .map(row => row.external_id);
 }
 
 function rowsOf(data: { transcripts?: unknown }): unknown[] {
@@ -596,7 +605,7 @@ function idOf(row: unknown): string | null {
  */
 export function firefliesAdapter(account: SyncAccount, ctx: { engine: Engine; now: () => number }): SyncAdapter {
   if (!account.accountLabel) throw new Error(`Fireflies account ${account.id} has no label`);
-  const render = { service: "fireflies", accountLabel: account.accountLabel } as const;
+  const render = { service: "fireflies", accountLabel: account.accountLabel, refScope: refScope(account.config) } as const;
   // Fixed once per run, so every page of a window asks the same question.
   const runAt = ctx.now();
   const seenIds = new Set<string>();
@@ -626,12 +635,14 @@ export function firefliesAdapter(account: SyncAccount, ctx: { engine: Engine; no
    */
   async function fetchItem(client: ConnectorClient, id: string, version: string | null, deferredAt: number | null): Promise<Fetched> {
     const got = await firefliesQuery<{ transcript: unknown }>(client, TRANSCRIPT_QUERY, { id });
-    const failed = (code: string, message: string): Fetched => ({ kind: "item", item: { externalId: id, version: version ?? "pending", failure: { code, message } } });
+    const failed = (code: string, message: string): Fetched => ({ kind: "item", item: { externalId: id, version: version ?? UNLISTED_VERSION, failure: { code, message } } });
     if (!got.ok) {
       // Gone between the listing and the fetch: the reconcile decides that.
       if (got.code === "object_not_found") return { kind: "gone" };
       const cls = got.response.class;
-      if (cls === "auth_required" || cls === "forbidden" || cls === "rate_limited") return { kind: "stop", response: got.response };
+      // No answer or a 5xx is an outage, whichever transcript was asked for; an error Fireflies names in a 200 answer is about this one.
+      const down = got.response.status === 0 || got.response.status >= 500;
+      if (down || cls === "auth_required" || cls === "forbidden" || cls === "rate_limited") return { kind: "stop", response: got.response };
       return failed(got.code ?? cls, got.response.error ?? "Fireflies fetch failed");
     }
     const raw = got.data.transcript;
@@ -746,7 +757,7 @@ export function firefliesAdapter(account: SyncAccount, ctx: { engine: Engine; no
     const settled = await settledItemVersions(ctx.engine, account.id, [...versions.keys()]);
     // One held for failing (a deferred transcript dropped after its tries, say) waits out its hold
     // instead of costing a request every run.
-    for (const id of await heldIds(ctx.engine, account.id, [...versions.keys()], runAt)) versions.delete(id);
+    for (const id of await heldIds(ctx.engine, account.id, versions, runAt)) versions.delete(id);
     const items: SyncItem[] = [];
     // A transcript fetched past what the run may store would be dropped by the
     // engine, and its request still counts against the key's daily quota. The
@@ -845,7 +856,18 @@ export function firefliesAdapter(account: SyncAccount, ctx: { engine: Engine; no
     return { ok: true, items: [], deletions, checkpoint, done: true };
   }
 
+  /** One held transcript by its id, stored as it is now even while Fireflies still works on its summary. */
+  async function refetch({ client, externalId, version }: RefetchContext): Promise<RefetchResult> {
+    const got = await fetchItem(client, externalId, null, 0);
+    // A failure counts at the version that is held.
+    if (got.kind === "item") return { kind: "item", item: got.item.failure !== undefined && version !== null ? { ...got.item, version } : got.item };
+    if (got.kind === "stop") return { kind: "failed", response: got.response };
+    // Gone: only the reconcile may call a transcript deleted.
+    return { kind: "failed", response: { class: "forbidden", status: 404, body: null, next: null, error: "Fireflies does not show the transcript any more" } };
+  }
+
   return {
+    refetch,
     streams: () => [STREAM_TRANSCRIPTS, STREAM_RECONCILE],
     page: async ({ client, stream, cursor, page, budget }) => {
       if (stream === STREAM_TRANSCRIPTS) return transcriptsPage(client, cursor, budget);

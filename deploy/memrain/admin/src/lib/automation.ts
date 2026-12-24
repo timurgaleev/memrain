@@ -1,6 +1,6 @@
 // Shapes and readings for the Connections, Autonomy and Approvals pages.
 // No DOM or React, so the root test runner can load it.
-import { fmtInt, fmtUsd } from "./format.ts";
+import { fmtDate, fmtInt, fmtUsd } from "./format.ts";
 
 export type Tone = "ok" | "warn" | "error" | "idle";
 
@@ -31,8 +31,12 @@ export interface ConnectorAccountView {
   /** Paid fact extraction from this account's pages, and its own daily cap. */
   facts_extraction?: boolean;
   facts_cap_usd_daily?: number;
+  /** Why this account never yields facts, even while its switch is on; absent from an older server. */
+  facts_unavailable?: string | null;
   /** A mail account's bulk mail setting (absent on accounts without mail). */
   mail_tiers?: MailTiersSetting;
+  /** A contacts account (absent on others): whether the owner has seen what its first sync does. Nothing syncs before. */
+  contacts_confirmed?: boolean;
   last_success_at: string | null;
   held_items: number;
   held_deletes: number;
@@ -68,6 +72,20 @@ export interface GrantExpiryView {
   days: number;
   state: "upcoming" | "lapsed";
   due_soon: boolean;
+}
+
+/** What a contacts account's first sync would do (POST …/contacts/preview). */
+export interface ContactsLook {
+  confirmed: boolean;
+  contacts: number;
+  would_create: number;
+  would_update: number;
+  would_link: number;
+  ambiguous: number;
+  failed: number;
+  incomplete: boolean;
+  truncated: boolean;
+  plan_hash: string;
 }
 
 /** A calendar the account can read, as the picker lists it. */
@@ -178,6 +196,8 @@ export interface ConnectorProviderView {
   callback_uri: string | null;
   /** The tenant an app of this provider signs in to unless it names one; null when the provider has no tenants. */
   tenant_default: string | null;
+  /** The provider's client secrets end on a date the owner can note with the app. */
+  client_secret_ends?: boolean;
   /** Whether a disconnect can withdraw the grant at the provider. */
   can_revoke: boolean;
   /** The provider refused its OAuth app on a renewal; null when it did not, or the app was saved since. */
@@ -204,6 +224,8 @@ export interface SourceView {
   kind: string;
   /** Collections mode only: the collection the source sits in, null for none. Absent before the switch. */
   collection_id?: string | null;
+  /** Nobody but the owner reads it. Absent from an older server. */
+  owner_only?: boolean;
 }
 
 /** A collection a source may be placed in (never a member's personal one). */
@@ -247,6 +269,8 @@ export interface OAuthClientView {
   client_id: string;
   /** Who may sign in to the app; null is the provider's default. */
   tenant: string | null;
+  /** The day its secret ends (YYYY-MM-DD), when the owner gave it; absent from an older server. */
+  secret_ends_on?: string | null;
   updated_at: string;
 }
 
@@ -265,6 +289,8 @@ export interface ConnectorsReport {
   accounts: ConnectorAccountView[];
   /** Ask with it for the next page of accounts; null or absent on the last one. */
   next_cursor?: string | null;
+  /** How many accounts in the whole list wait for the owner; absent from an older server. */
+  attention_total?: number;
   clients: OAuthClientView[];
   /** The organization-wide approval of each provider that has one (Microsoft): null until it is given. Absent from an older server. */
   admin_consent?: Record<string, AdminConsentView | null>;
@@ -283,8 +309,8 @@ export function adminConsentOf(report: Pick<ConnectorsReport, "admin_consent">, 
 }
 
 /** The line the provider card shows once the organization approved the app. */
-export function adminConsentLine(c: AdminConsentView): string {
-  return `Approved for organization ${c.tenant} on ${c.at.slice(0, 10)}`;
+export function adminConsentLine(c: AdminConsentView, now = new Date()): string {
+  return `Approved for organization ${c.tenant} on ${fmtDate(c.at, now)}`;
 }
 
 /** Who connected the account, as the Connections page names it. */
@@ -361,13 +387,27 @@ export function parseFactsCap(text: string): number | string {
   const t = text.trim();
   const n = Number(t);
   if (!FACTS_CAP_RE.test(t) || !(n > 0) || n > FACTS_MAX_CAP_USD) {
-    return `The daily cap is required: an amount above $0 and at most $${FACTS_MAX_CAP_USD}, such as 0.50.`;
+    return `The daily limit is required: an amount above $0 and at most $${FACTS_MAX_CAP_USD}, such as 0.50.`;
   }
   return n;
 }
 
-/** Whether fact extraction is on for an account, in a few words. */
-export function factsLine(a: Pick<ConnectorAccountView, "facts_extraction" | "facts_cap_usd_daily">): { on: boolean; text: string } {
+const FILE_SERVICES: ReadonlySet<string> = new Set(["drive", "onedrive", "sharepoint"]);
+
+/** Why an account can have no facts read, as a sentence; null when it can. An older server does not say, so files are told by service. */
+export function factsUnavailable(a: Pick<ConnectorAccountView, "services" | "facts_unavailable">): string | null {
+  if (a.services.length > 0 && a.services.every((s) => FILE_SERVICES.has(s))) {
+    return "Memrain does not read files for facts yet. The files are still searchable.";
+  }
+  if (!a.facts_unavailable) return null;
+  return a.services.some((s) => s.includes("calendar"))
+    ? "Calendar events are not read for facts. The events are still searchable."
+    : `${a.facts_unavailable[0]!.toUpperCase()}${a.facts_unavailable.slice(1)}.`;
+}
+
+/** Whether fact extraction is on for an account, in a few words. A switch left on where nothing can be read is not "On". */
+export function factsLine(a: Pick<ConnectorAccountView, "services" | "facts_extraction" | "facts_cap_usd_daily" | "facts_unavailable">): { on: boolean; text: string } {
+  if (factsUnavailable(a) !== null) return { on: false, text: a.services.some((s) => FILE_SERVICES.has(s)) ? "Not available for files yet" : "Not available" };
   return a.facts_extraction === true
     ? { on: true, text: `On · up to ${fmtUsd(a.facts_cap_usd_daily ?? 0)} a day` }
     : { on: false, text: "Off" };
@@ -408,8 +448,11 @@ export function providerLabel(id: string): string {
 const SERVICE_LABELS: Record<string, string> = {
   "google:calendar": "Google Calendar",
   "google:gmail": "Gmail",
+  "google:drive": "Google Drive",
+  "google:contacts": "Google Contacts",
   "microsoft:outlook_mail": "Outlook mail",
   "microsoft:outlook_calendar": "Outlook calendar",
+  "microsoft:outlook_contacts": "Outlook contacts",
   "slack:slack": "Public channels",
   "slack:slack_private": "Private channels too",
   "slack:slack_user": "My own Slack instead (every conversation I am in, DMs included)",
@@ -573,10 +616,22 @@ export function safeAuthorizeUrl(url: string): string | null {
   }
 }
 
+const DAY_MS = 86_400_000;
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
+/** Why a run stopped that is a failure, not a cap, a pause or work left for later. */
+const FAILED_STOPS: ReadonlySet<string> = new Set([
+  "credentials_unavailable", "client_rejected", "forbidden", "fetch_failed", "source_outage", "items_failed", "deletions_failed", "listing_stalled", "run_failed",
+]);
+
+/** The last run failed and none finished clean for a day: one refused request between good runs is no failing sync. */
+function syncFailing(a: ConnectorAccountView, now: number): boolean {
+  if (!a.last_run?.stop_reason || !FAILED_STOPS.has(a.last_run.stop_reason)) return false;
+  return a.last_success_at === null || now - Date.parse(a.last_success_at) > DAY_MS;
+}
+
 /** What the account's state means for the owner, and what it lets them do. */
-export function accountView(a: ConnectorAccountView): {
+export function accountView(a: ConnectorAccountView, now: number = Date.now()): {
   tone: Tone;
   label: string;
   canToggleSync: boolean;
@@ -588,13 +643,16 @@ export function accountView(a: ConnectorAccountView): {
   const revokeFailed = a.status === "error" && a.status_reason === "revoke_failed";
   const disconnected = a.status === "revoked" || revokeFailed;
   const attention: string[] = [];
+  if (a.contacts_confirmed === false && a.member_id === null && a.status === "active") attention.push("waits for your first look");
   if (a.held_deletes > 0) attention.push(`${plural(a.held_deletes, "deletion", "deletions")} held`);
   if (a.held_items > 0) attention.push(`${plural(a.held_items, "item", "items")} held`);
   const [tone, label]: [Tone, string] = a.status === "needs_reconnect" ? ["warn", "Needs reconnect"]
     : a.status === "revoked" ? ["idle", "Disconnected"]
-    : revokeFailed ? ["error", "Revoke failed"]
+    : revokeFailed ? ["error", "Disconnect not finished"]
     : a.status === "error" ? ["error", "Error"]
     : a.status === "paused" ? ["idle", "Paused"]
+    : a.enabled && syncFailing(a, now) ? ["error", "Sync is not working"]
+    : a.contacts_confirmed === false ? ["warn", "Not syncing yet"]
     : a.enabled ? ["ok", "Syncing"]
     : ["idle", "Connected, sync off"];
   return {
@@ -608,24 +666,53 @@ export function accountView(a: ConnectorAccountView): {
   };
 }
 
-/** How the account's last sync run ended, what it read and why it stopped: the detail `connectors status` prints. */
+const RUN_STATUS: Record<AccountRunView["status"], string> = {
+  success: "Done", nothing_new: "Nothing new", partial: "Stopped early", auth_required: "Needs reconnect", forbidden: "Access refused", skipped: "Did not run",
+};
+
+const STOP_REASONS: Record<string, string> = {
+  connectors_disabled: "connected accounts are off",
+  account_disabled: "sync is off",
+  account_inactive: "the account is not active",
+  settings_changed: "its settings changed, and the next sync uses the new ones",
+  cancelled: "it was stopped, or another sync took over",
+  locked: "another sync was already running",
+  lock_lost: "another sync took over",
+  cap_reached: "the daily spending limit was reached",
+  item_cap_reached: "the daily item limit was reached",
+  backfill_deferred: "older items wait for a later sync",
+  credentials_unavailable: "the stored access could not be opened",
+  needs_reconnect: "the account must be connected again",
+  client_rejected: "the provider refused Memrain's app",
+  forbidden: "the provider refused access",
+  fetch_failed: "the provider did not answer",
+  source_outage: "the provider had an outage",
+  items_failed: "some items could not be saved",
+  deletions_failed: "some deletions could not be made",
+  page_limit: "the rest comes with the next sync",
+  listing_stalled: "the file list keeps starting over at the same place, so some files are not read",
+  paused: "it was paused",
+  provider_cannot_sync: "this provider cannot sync here",
+  run_failed: "the sync itself broke",
+};
+
+/** How the account's last sync run ended, what it read and why it stopped. */
 export function lastRunText(run: AccountRunView | null): string {
   if (run === null) return "none yet";
-  const why = [run.stop_reason, run.http_status !== null ? `HTTP ${run.http_status}` : null].filter((x) => x !== null);
-  const parts = [`${fmtInt(run.items)} items`, `${fmtInt(run.pages_written)} written`];
+  const why = [run.stop_reason !== null && Object.hasOwn(STOP_REASONS, run.stop_reason) ? STOP_REASONS[run.stop_reason]! : run.stop_reason, run.http_status !== null ? `HTTP ${run.http_status}` : null].filter((x) => x !== null);
+  const parts = [`${fmtInt(run.items)} ${run.items === 1 ? "item" : "items"} read`, `${fmtInt(run.pages_written)} saved`];
   const more: Array<[number | undefined, string]> = [
     [run.pages_unchanged, "unchanged"],
     [run.items_failed, "failed"],
-    [run.items_held, "held"],
+    [run.items_held, "held back"],
     [run.items_skipped, "skipped"],
-    [run.deletions_applied, "deletion(s) applied"],
-    [run.deletions_held, "held for confirmation"],
+    [run.deletions_applied, "deleted"],
+    [run.deletions_held, "waiting for you to confirm the delete"],
   ];
   for (const [n, what] of more) if (n !== undefined && n > 0) parts.push(`${fmtInt(n)} ${what}`);
-  return `${run.status}${why.length > 0 ? ` (${why.join(", ")})` : ""} · ${parts.join(", ")}${run.error ? ` — ${run.error}` : ""}`;
+  return `${Object.hasOwn(RUN_STATUS, run.status) ? RUN_STATUS[run.status] : run.status}${why.length > 0 ? `: ${why.join(", ")}` : ""} · ${parts.join(", ")}${run.error ? `. The server said: ${run.error}` : ""}`;
 }
 
-const DAY_MS = 86_400_000;
 /**
  * Microsoft refresh tokens live 90 days and replace themselves on every use
  * (learn.microsoft.com/entra/identity-platform/refresh-tokens), and Memrain
@@ -652,18 +739,19 @@ function idleGrantNote(a: ConnectorAccountView, now: number): { warn: boolean; t
   const used = lastGrantUse(a);
   if (!Number.isFinite(used)) return null;
   const ends = used + IDLE_GRANT_DAYS * DAY_MS;
-  const day = new Date(ends).toISOString().slice(0, 10);
+  const dateOf = (t: number) => fmtDate(new Date(t).toISOString(), new Date(now));
+  const day = dateOf(ends);
   const limit = `Microsoft ends access that goes unused for ${IDLE_GRANT_DAYS} days`;
   if (a.status === "needs_reconnect") {
     return now >= ends
-      ? { warn: true, text: `${limit}, and this account was last used on ${new Date(used).toISOString().slice(0, 10)}. Reconnect to renew it.` }
+      ? { warn: true, text: `${limit}, and this account was last used on ${dateOf(used)}. Reconnect to renew it.` }
       : null;
   }
   const soon = now >= ends - IDLE_WARN_DAYS * DAY_MS;
   // Sync on renews the grant, unless nothing runs (scheduler off, daemon paused): then it lapses all the same.
   if (a.enabled && a.status === "active" && !soon) return null;
   const why = !a.enabled ? "and sync is off"
-    : a.status === "active" ? `and this account has not synced since ${new Date(used).toISOString().slice(0, 10)}`
+    : a.status === "active" ? `and this account has not synced since ${dateOf(used)}`
     : "and this account is not syncing";
   return soon
     ? { warn: true, text: `Around ${day}: ${limit}, ${why}. Turn sync on or reconnect before then to renew it.` }
@@ -679,11 +767,11 @@ export function grantNote(a: ConnectorAccountView, now: number = Date.now()): { 
   if (a.provider === "microsoft") return idleGrantNote(a, now);
   const g = a.grant_expiry;
   if (g === null) return null;
-  const day = g.expires_at.slice(0, 10);
+  const day = fmtDate(g.expires_at, new Date(now));
   if (g.state === "lapsed") {
     return {
       warn: true,
-      text: `${providerLabel(a.provider)} ends a grant ${g.days} days after consent while its OAuth app is in Testing, and this one was granted on ${g.granted_at.slice(0, 10)}. Reconnect, or publish the app to stop the weekly expiry.`,
+      text: `${providerLabel(a.provider)} ends a grant ${g.days} days after consent while its OAuth app is in Testing, and this one was granted on ${fmtDate(g.granted_at, new Date(now))}. Reconnect, or publish the app to stop the weekly expiry.`,
     };
   }
   const base = `Around ${day} if the ${providerLabel(a.provider)} app is in Testing (${g.days} days after consent).`;
@@ -833,10 +921,10 @@ export function soloChosen(p: Pick<ConnectorProviderView, "solo_services">, serv
   return services.some((s) => (p.solo_services ?? []).includes(s));
 }
 
-/** The sources every chosen service may write into. */
-export function sourcesFor(serviceKinds: Record<string, string[]>, services: readonly string[], sources: readonly SourceView[]): SourceView[] {
+/** The sources every chosen service may write into; `onlyMine`: a person's own messages go only where nobody else reads. */
+export function sourcesFor(serviceKinds: Record<string, string[]>, services: readonly string[], sources: readonly SourceView[], onlyMine = false): SourceView[] {
   if (services.length === 0) return [];
-  return sources.filter((s) => services.every((svc) => (serviceKinds[svc] ?? []).includes(s.kind)));
+  return sources.filter((s) => services.every((svc) => (serviceKinds[svc] ?? []).includes(s.kind)) && !(onlyMine && s.owner_only === false));
 }
 
 const CONNECT_ERRORS: Record<string, string> = {
@@ -844,12 +932,14 @@ const CONNECT_ERRORS: Record<string, string> = {
   unknown_provider: "That provider is not installed on this server.",
   unknown_service: "Choose at least one thing to read.",
   service_combination: "Connect your own Slack on its own, without the workspace's channels ticked.",
-  source_not_owner_only: "Your own Slack reads your direct messages, so it goes only into an owner-only source. Run memrain sources owner-only <source> on, or pick one that is.",
+  source_not_owner_only: "Your own Slack reads your direct messages, so it goes only into a source that is only for you. Add a new one, or open Sharing, Access and make one only for you.",
   source_not_found: "That source no longer exists.",
   source_kind: "That source cannot hold this kind of data. Pick another source.",
-  redirect_uri: "MEMRAIN_PUBLIC_URL must be an https address before a provider can send you back.",
+  redirect_uri: "This brain has no https web address set, so the provider cannot send you back. Whoever runs the server sets it.",
   no_client: "No OAuth app is set up for this provider. Add your own client below.",
   invalid_tenant: "That is not a tenant. Use common, organizations, consumers, a directory ID (a GUID) or a domain such as contoso.onmicrosoft.com.",
+  invalid_secret_ends_on: "That is not a day the secret can end on. Enter today or a later date.",
+  secret_ends_unsupported: "This provider's client secrets do not end on a date.",
   tenant_unsupported: "This provider does not take a tenant. Save the app without one.",
   state_invalid: "The connect link was not recognised. Start again.",
   state_used: "That connect link was already used. Start again.",
@@ -883,6 +973,12 @@ const CONNECT_ERRORS: Record<string, string> = {
   delete_incomplete: "Deleting stopped part-way. Preview again and delete what is left.",
   admin_consent_required: "The account's organization lets only an administrator approve this app. Ask your Microsoft 365 admin to grant consent, then connect again.",
   service_not_granted: "Microsoft no longer grants a service this account already reads (its consent was withdrawn), so nothing was changed. Use Add OneDrive or Add SharePoint on the account's row: it asks again for every service the account reads.",
+  invalid_source_id: "Pick a name with letters or numbers that does not start with “m-”.",
+  source_exists: "A source already has that name. Pick another one.",
+  stale_plan: "The contacts changed since you looked. Check the new numbers, then start.",
+  account_changed: "This account changed since you looked, so nothing was started. Check the numbers again, then start.",
+  incomplete: "Some contacts could not be read, so nothing was started. Try again later.",
+  too_many: "This address book is too long to check in one go, so nothing was started.",
   identity_mismatch: "You signed in with a different account than the one this row belongs to (a personal and a work Microsoft account can even share one address). Nothing was changed. Choose Reconnect again and pick the account named on the row (for Microsoft: Personal account, or Work or school account).",
   consent_declined: "Microsoft says the access was not granted. If you chose Cancel, connect again (or choose Approve for my organization again) and choose Accept. If you asked an administrator to approve the app, wait until IT has approved it, then choose Connect again.",
   tenant_mismatch: "Microsoft approved another organization than the one this app is registered for, so nothing was recorded. Sign in with an administrator of the app's own organization and approve again.",
@@ -967,7 +1063,7 @@ export interface DaemonsReport {
 }
 
 const DAEMON_LABELS: Record<string, string> = {
-  cycle: "Nightly upkeep",
+  cycle: "Regular upkeep",
   connector_sync: "Sync connected accounts",
   loops_sweep: "Find mail waiting for your reply",
   loops_reply_judge: "Close what needs no answer",
@@ -981,7 +1077,7 @@ const DAEMON_LABELS: Record<string, string> = {
 
 /** A background task's plain name; its id (shown beside it in an info tip) when it has none. */
 export function daemonLabel(name: string): string {
-  return DAEMON_LABELS[name] ?? name;
+  return Object.hasOwn(DAEMON_LABELS, name) ? DAEMON_LABELS[name]! : name;
 }
 
 /** A failure streak this long reads as failing (the scheduler auto-pauses at five). */
@@ -989,10 +1085,10 @@ const FAILING_AFTER = 3;
 
 /** How one daemon reads at a glance; a brain-wide pause wins over its own state. */
 export function daemonView(d: DaemonView, pausedAll: PauseInfo | null): { tone: Tone; label: string } {
-  if (d.env_disabled) return { tone: "idle", label: "Off (environment)" };
+  if (d.env_disabled) return { tone: "idle", label: "Off on the server" };
   if (!d.enabled) return { tone: "idle", label: "Off" };
   if (pausedAll) return { tone: "warn", label: "Paused (all background tasks)" };
-  if (d.paused) return { tone: "warn", label: d.paused.by ? `Paused by ${d.paused.by}` : "Paused" };
+  if (d.paused) return { tone: "warn", label: d.paused.by ? `Paused by ${d.paused.by === "operator" ? "you" : d.paused.by}` : "Paused" };
   if (d.consecutive_failures >= FAILING_AFTER) return { tone: "error", label: `Failing (${d.consecutive_failures} in a row)` };
   return { tone: "ok", label: "On" };
 }
@@ -1015,6 +1111,8 @@ export interface WriteGateHold {
   families: string[];
   detector_version: string;
   excerpt: string;
+  /** Set when the text belongs to a member alone and was left out. */
+  withheld?: string;
   created_at: string;
   decision: "approved" | "rejected" | "superseded" | null;
   decided_at: string | null;
@@ -1027,11 +1125,11 @@ export type HoldDecisionStatus = "approved" | "rejected" | "stale" | "already_de
 /** What a write-gate decision did, in one sentence. */
 export function decisionMessage(status: HoldDecisionStatus): string {
   switch (status) {
-    case "approved": return "Approved: the document is released into search, still marked as outside text.";
-    case "rejected": return "Rejected: the document stays hidden from search.";
+    case "approved": return "Saved: the document is released into search, still marked as outside text.";
+    case "rejected": return "Kept out: the document stays hidden from search.";
     case "stale": return "The document changed since it was held, so nothing was released. The new text is assessed on its own.";
-    case "already_decided": return "Someone already decided this hold.";
-    case "not_found": return "That hold no longer exists.";
+    case "already_decided": return "Someone already decided this one.";
+    case "not_found": return "This item no longer exists.";
   }
 }
 
@@ -1044,6 +1142,8 @@ export interface WriteGateRowHold {
   origin: "external" | "agent";
   families: string[];
   payload: Record<string, unknown>;
+  /** Set when the text belongs to a member alone and was left out. */
+  withheld?: string;
   status: "held" | "released" | "dropped";
   seen_count: number;
   created_at: string;
@@ -1053,15 +1153,47 @@ export interface WriteGateRowHold {
 
 export type RowHoldDecisionStatus = "released" | "dropped" | "already_decided" | "not_found";
 
-/** What a held-row decision did, in one sentence. */
-export function rowDecisionMessage(status: RowHoldDecisionStatus): string {
+/** What a held-row decision did, in one sentence; `share` for a member's request to share a private fact. */
+export function rowDecisionMessage(status: RowHoldDecisionStatus, share = false): string {
   switch (status) {
-    case "released": return "Released: the entry is stored as written, still marked as instruction-like.";
-    case "dropped": return "Dropped: the entry stays out of memory.";
+    case "released": return share ? "Shared: a copy is stored in the shared source." : "Saved as written, still marked as text to be careful with.";
+    case "dropped": return share ? "Kept private: nothing was shared." : "Deleted: it stays out of memory.";
     case "already_decided": return "Someone already decided this entry.";
-    case "not_found": return "That held entry no longer exists.";
+    case "not_found": return "This item no longer exists.";
   }
 }
+
+/** A person named in the owner's mail or chats who has no page yet (GET /admin/api/review/people). */
+export interface PersonCandidate { slug: string; name: string; mentions: number }
+export interface PeopleReview {
+  enabled: boolean;
+  /** Why no page can be written now, even for someone approved; null when nothing stands in the way. */
+  blocked: "no_source" | "daily_limit" | null;
+  people: PersonCandidate[];
+  next_cursor: string | null;
+  /** The list was counted anew since the page before: load it from the start. */
+  expired?: true;
+}
+
+export type PersonDecisionStatus = "approved" | "rejected" | "already_decided" | "has_page" | "not_found";
+
+/** What an answer about a person did, in one or two sentences. */
+export function personDecisionMessage(status: PersonDecisionStatus, blocked: PeopleReview["blocked"] = null): string {
+  switch (status) {
+    case "approved":
+      return blocked === "no_source" ? "Approved, but no page can be written yet: choose the source to save them in first."
+        : blocked === "daily_limit" ? "Approved. Today's money for these pages is used up, so the page waits for another day."
+        : "Approved for upkeep.";
+    case "rejected": return "No page: Memrain will not ask about this person again.";
+    case "already_decided": return "This person was already decided, so nothing was changed. The list is up to date now.";
+    case "has_page": return "This person has a page by now, so nothing was changed. The list is up to date now.";
+    case "not_found": return "This person is no longer on the list, so nothing was changed. The list is up to date now.";
+  }
+}
+
+/** Two links of one page that can hardly both hold (GET /admin/api/review/links). */
+export interface LinkConflict { id: number; subject_slug: string; link_type: string; a_slug: string; b_slug: string; confidence: number; created_at: string }
+export interface LinksReview { enabled: boolean; links: LinkConflict[] }
 
 /** A lower-tier write that would have replaced or forgotten a more trusted fact or value. */
 export interface TrustProposal {
@@ -1090,10 +1222,10 @@ export type TrustDecisionStatus = "accepted" | "rejected" | "stale" | "already_d
 export function trustDecisionMessage(status: TrustDecisionStatus): string {
   switch (status) {
     case "accepted": return "Accepted: the change it asked for is applied.";
-    case "rejected": return "Rejected: the more trusted fact stays.";
+    case "rejected": return "Kept: the more trusted fact stays.";
     case "stale": return "A fact it names changed since, so nothing was applied.";
-    case "already_decided": return "Someone already decided this proposal.";
-    case "not_found": return "That proposal no longer exists.";
+    case "already_decided": return "Someone already decided this one.";
+    case "not_found": return "This item no longer exists.";
   }
 }
 
@@ -1183,7 +1315,7 @@ export function voicenotesEventLine(e: VoicenotesEventView): { text: string; ton
   if (e.state === "filed" && e.search_quarantined) {
     return e.has_approval
       ? { text: `Filed as ${e.slug ?? "a page"}, held out of search: approve or reject it on Approvals`, tone: "pending", href: "#approvals", at }
-      : { text: `Filed as ${e.slug ?? "a page"}, held out of search by the quarantine check: open the page, then clear it with memrain quarantine clear`, tone: "pending", href: page, at };
+      : { text: `Filed as ${e.slug ?? "a page"}, held out of search by a safety check. Read the page; whoever runs the server can let it back in`, tone: "pending", href: page, at };
   }
   if (e.state === "filed") return { text: `Filed as ${e.slug ?? "a page"}`, tone: "ok", href: page, at };
   if (e.state === "held") {

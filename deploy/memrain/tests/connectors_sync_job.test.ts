@@ -19,9 +19,11 @@ import { getPage } from "../src/core/pages.ts";
 import { ConnectorClient } from "../src/core/connectors/client.ts";
 import { createAccount } from "../src/core/connectors/accounts.ts";
 import { getDaemon } from "../src/core/daemons/registry.ts";
-import type { SyncAccount, SyncAdapter } from "../src/core/connectors/sync-engine.ts";
+import { readAccountRun, recordAccountRun } from "../src/core/connectors/account-status.ts";
+import type { SyncAccount, SyncAdapter, SyncRunResult } from "../src/core/connectors/sync-engine.ts";
 import {
   CONNECTOR_SYNC_DAEMON,
+  connectorSyncHandler,
   connectorSyncJobId,
   enqueueConnectorSync,
   registerConnectorSync,
@@ -190,6 +192,45 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       });
       expect(warnings.some(w => w.includes(noSync.id) && w.includes("nosync"))).toBe(true);
       expect((await getPage(db.storage, "test/job/j1"))?.markdown_body).toContain("Written by the job.");
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=an account whose run ends in an unexpected error says so in its run record, and the source's next
+  // account still syncs; fails_when=the error ends the whole source job, or the account keeps showing its last good
+  // run; why_new=the test above covers only a provider without an adapter.
+  it("records one account's crash and still syncs the source's other accounts", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      await registerSource(e, { id: "conn-job", kind: "other", pathPrefix: "test/job/" });
+      const make = (label: string) => createAccount(e, { sourceId: "conn-job", provider: "test", services: ["items"], principalRef: "admin:test", accountLabel: label });
+      const [crashing, fine] = [await make("one@test"), await make("two@test")];
+      const stub = runtime(null);
+      const asked: string[] = [];
+      const handler = connectorSyncHandler(db.storage, {
+        ...stub,
+        runnableAccounts: async () => [account({ id: crashing.id }), account({ id: fine.id })],
+        depsFor: (a) => {
+          const deps = stub.depsFor(a);
+          const accounts = { ...deps.accounts, recordRun: (id: string, r: SyncRunResult) => recordAccountRun(e, id, r) };
+          return a.id === fine.id ? { ...deps, accounts }
+            : { ...deps, accounts, adapter: { streams: () => ["items"], page: async () => { asked.push(a.id); throw new TypeError("boom"); } } };
+        },
+      });
+      const job = { id: "j" } as JobRow;
+      const warn = spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        expect(await handler({ sourceId: "conn-job" }, { job })).toMatchObject({
+          accounts: [{ account_id: crashing.id, status: "partial", stop_reason: "run_failed" }, { account_id: fine.id, status: "success" }],
+        });
+        expect(await readAccountRun(e, crashing.id)).toMatchObject({ status: "partial", stop_reason: "run_failed" });
+        expect(await readAccountRun(e, fine.id)).toMatchObject({ status: "success" });
+        // A job the worker cancelled stays cancelled: no provider is asked and no later account starts.
+        asked.length = 0;
+        await expect(handler({ sourceId: "conn-job" }, { job, signal: AbortSignal.abort(new Error("job timed out")) })).rejects.toThrow("job timed out");
+        expect(asked).toEqual([]);
+        expect(await readAccountRun(e, fine.id)).toMatchObject({ status: "success" });
+      } finally { warn.mockRestore(); }
     } finally { await db.close(); }
   });
 });

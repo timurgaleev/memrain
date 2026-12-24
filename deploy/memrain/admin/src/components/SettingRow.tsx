@@ -6,6 +6,7 @@ import { passkeyErrorCopy } from "../lib/passkey.ts";
 import {
   choiceLabel,
   plainLabel,
+  defaultText,
   draftProblem,
   editMode,
   lockText,
@@ -15,23 +16,12 @@ import {
   type SettingView,
   type SettingWriteError,
 } from "../lib/settings.ts";
-
-const ORIGIN_TONE: Record<string, string> = {
-  Default: "default",
-  Database: "db",
-  Secret: "secret",
-  "Set by your host": "locked",
-  "Environment only": "locked",
-  "Locked by environment": "locked",
-  "Locked by environment (empty)": "locked",
-};
-
-/** Where a value comes from, as the owner says it; the default needs no word at all. */
-const ORIGIN_WORDS: Record<string, string> = { Database: "Changed here" };
+import { fmtTime } from "../lib/format.ts";
+import { InfoTip } from "./InfoTip.tsx";
 
 const OVERRIDE_NOTE: Record<NonNullable<SettingView["overriddenBy"]>, string> = {
-  search_mode: "Brain-wide default: a search mode or a per-call option can override it.",
-  per_call: "Brain-wide default: a per-call option can override it.",
+  search_mode: "This is the starting value: the search mode, or an app that asks for something else, can change it.",
+  per_call: "This is the starting value: an app can ask for something else.",
 };
 
 export interface SettingRowActions {
@@ -80,7 +70,7 @@ export function SettingRow({ s, actions }: { s: SettingView; actions: SettingRow
         return false;
       }
       const when = mine.applied === "live" ? "It applies now." : "It applies after Memrain restarts.";
-      actions.onSaved(value === null ? `${s.label} is back to its default. ${when}` : `Saved ${s.label}. ${when}`);
+      actions.onSaved(value === null ? `${plainLabel(s.label)} is back to its default. ${when}` : `Saved ${plainLabel(s.label)}. ${when}`);
       return true;
     } catch (e) {
       setFailure(failureOf(e));
@@ -100,45 +90,39 @@ export function SettingRow({ s, actions }: { s: SettingView; actions: SettingRow
       <div className="setting-main">
         <div className="setting-name">
           <span className="setting-label">{plainLabel(s.label)}</span>
-          {s.risk === "guard" && <span className="setting-tag tag-guard">Security guard</span>}
+          <InfoTip label={plainLabel(s.label)}>
+            {s.doc}
+            {s.overriddenBy && <span className="info-line">{OVERRIDE_NOTE[s.overriddenBy]}</span>}
+            <span className="info-line">Default: {s.default ?? "built-in"}</span>
+            {s.dbUpdatedAt && <span className="info-line">Changed: {fmtTime(s.dbUpdatedAt)}</span>}
+            <span className="info-line">Setting name: <code>{s.key}</code></span>
+            {!s.locked && (
+              <span className="info-line">On the server: <code>memrain config set {s.key} {cliValue}</code></span>
+            )}
+            {s.class === "behaviour" && (
+              <button type="button" className="btn-link info-line" onClick={() => actions.onHistory(s.key)}>Change history</button>
+            )}
+          </InfoTip>
+          {s.risk === "guard" && <span className="setting-tag tag-guard">Protects your data</span>}
           {s.paid && <span className="setting-tag">Costs money</span>}
         </div>
-        {lock && <p className="setting-note">{lock}</p>}
         {mode === "host" && (
-          <p className="setting-note">A security guard with no single safe direction, so it is changed on the host only.</p>
+          <p className="setting-note">It protects your data, so it can be changed only on the server.</p>
         )}
         {mode === "choice" && tighter.length === 0 && (
-          <p className="setting-note">At its strictest. Loosening a security guard is done on the host.</p>
+          <p className="setting-note">At its strictest. It protects your data, so it can be made less strict only on the server.</p>
         )}
         {s.invalid && (
           <p className="setting-note setting-invalid">
-            The stored value{s.dbValue !== null ? ` (${s.dbValue})` : ""} fails its check: {s.invalid}. Memrain applies it as
-            stored, and the setting may refuse it at start-up.
+            The saved value{s.dbValue !== null ? ` (${s.dbValue})` : ""} is not right: {s.invalid}. Change it, or reset it to the default.
           </p>
         )}
-        <details className="setting-help">
-          <summary>What it does</summary>
-          <p>{s.doc}</p>
-          {s.overriddenBy && <p>{OVERRIDE_NOTE[s.overriddenBy]}</p>}
-          <dl>
-            <div><dt>Setting name</dt><dd><code className="setting-key">{s.key}</code></dd></div>
-            <div><dt>Default</dt><dd>{s.default ?? "built-in, see the configuration reference"}</dd></div>
-            {s.dbUpdatedAt && <div><dt>Stored</dt><dd>{s.dbUpdatedAt.slice(0, 19)}</dd></div>}
-            {!s.locked && (
-              <div><dt>On the server</dt><dd><code>memrain config set {s.key} {cliValue}</code></dd></div>
-            )}
-          </dl>
-          {s.class === "behaviour" && (
-            <button type="button" className="btn-link setting-history-link" onClick={() => actions.onHistory(s.key)}>
-              Change history
-            </button>
-          )}
-        </details>
       </div>
       <div className="setting-side">
         <div className="setting-meta">
           <span className={`setting-state state-${state.tone}`}>{state.text}</span>
-          {origin !== "Default" && <span className={`setting-origin origin-${ORIGIN_TONE[origin] ?? "default"}`}>{s.setAtInstall ? "Set at install" : ORIGIN_WORDS[origin] ?? origin}</span>}
+          {origin !== "Default" && <span className={`setting-origin origin-${s.class === "secret" ? "secret" : s.locked ? "locked" : "db"}`}>{origin}</span>}
+          {lock && <InfoTip label={`Why ${plainLabel(s.label)} cannot be changed here`}>{lock}</InfoTip>}
           {s.pendingRestart && <span className="setting-tag tag-pending">Waiting for a restart</span>}
         </div>
         {!s.pendingRestart && !s.locked && s.apply === "restart" && <span className="muted small">applies after a restart</span>}
@@ -151,7 +135,7 @@ export function SettingRow({ s, actions }: { s: SettingView; actions: SettingRow
             )}
             {(mode === "input" || (mode === "choice" && tighter.length > 0)) && (
               <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => { setFailure(null); setEditing(true); }}>
-                {mode === "choice" ? "Tighten…" : "Change…"}
+                {mode === "choice" ? "Make stricter…" : "Change…"}
               </button>
             )}
             {canReset && (
@@ -211,7 +195,7 @@ function SettingEditor({ s, mode, choices, busy, stepUp, onCancel, onSave }: {
 
   return (
     <form className="setting-edit" onSubmit={submit} onKeyDown={(e) => { if (e.key === "Escape") onCancel(); }}>
-      <label htmlFor={id}>{mode === "choice" ? `Tighten ${s.label} to` : `New value for ${s.label}`}</label>
+      <label htmlFor={id}>{mode === "choice" ? `Make ${plainLabel(s.label)} stricter` : `New value for ${plainLabel(s.label)}`}</label>
       <div className="setting-edit-controls">
         {mode === "choice" ? (
           <select id={id} value={draft} onChange={(e) => setDraft(e.target.value)} disabled={busy}>
@@ -241,7 +225,7 @@ function SettingEditor({ s, mode, choices, busy, stepUp, onCancel, onSave }: {
         ? <p id={`${id}-problem`} className="setting-edit-problem">{problem}</p>
         : (
           <p id={`${id}-hint`} className="setting-edit-hint">
-            {s.default !== null ? `Default: ${s.default}. ` : ""}
+            {s.default !== null ? `Default: ${defaultText(s.default)}. ` : ""}
             {stepUp ? "Saving asks for your passkey. " : ""}
             {s.apply === "restart" ? "Applies after Memrain restarts." : "Applies now."}
           </p>

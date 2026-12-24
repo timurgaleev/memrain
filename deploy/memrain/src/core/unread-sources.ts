@@ -50,6 +50,8 @@ export interface UnreadSource {
 export interface CredentialReads {
   kind: "token" | "client" | "enrollment";
   id: string;
+  /** The member it acts as; null for one bound to nobody. */
+  member: string | null;
   reads: string[] | undefined;
 }
 
@@ -183,7 +185,7 @@ function readSetsFrom(rows: ReadershipRows): CredentialReads[] | null {
     const reads = effectiveReadSourceIds(grant) === undefined
       ? undefined
       : effectiveReadSourceIds(withCollectionReads(grant, collectionReadSet(coll, { kind, id: cred, member: access?.memberId ?? null })));
-    out.push({ kind, id, reads });
+    out.push({ kind, id, member: access?.memberId ?? null, reads });
   };
   for (const t of rows.tokens) add("token", String(t.id), String(t.name), legacyGrantFromRow(t), [t.member_id ?? null]);
   for (const c of rows.clients) add("client", c.client_id, c.client_id, clientGrant(c), [null, c.member_id ?? null]);

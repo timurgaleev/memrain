@@ -6,7 +6,7 @@
  * `## Sheet: <name>` and `## Slide <n>`.
  */
 import { ExtractFailure, MAX_ARCHIVE_PART_BYTES, StopWalk, type TextBudget } from "./budget.ts";
-import { attr, walkXml } from "./xml.ts";
+import { attr, walkXml, type XmlHandler } from "./xml.ts";
 import type { ZipArchive } from "./zip.ts";
 
 export type OfficeFormat = "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp";
@@ -114,24 +114,70 @@ function relsPathFor(path: string): string {
   return `${dirOf(path)}_rels/${path.slice(dirOf(path).length)}.rels`;
 }
 
+/**
+ * `h` over the document as it reads now, each text once: the place a tracked
+ * move left is skipped, and of the copies one `AlternateContent` holds (a text
+ * box as drawing and as its older picture form) only the first with text is
+ * read. `h.text` gets the content of `t` elements alone.
+ */
+function readOnce(h: Required<XmlHandler>): XmlHandler {
+  let hidden = 0;
+  let inText = 0;
+  // Per open AlternateContent: whether a copy has given text. Per open copy: whether it is skipped.
+  const taken: boolean[] = [];
+  const skipped: boolean[] = [];
+  const take = () => {
+    if (taken.length > 0) taken[taken.length - 1] = true;
+  };
+  return {
+    open: (name, attrs) => {
+      if (name === "AlternateContent") {
+        taken.push(false);
+      } else if (name === "Choice" || name === "Fallback") {
+        const skip = taken.at(-1) === true;
+        skipped.push(skip);
+        if (skip) hidden++;
+      } else if (name === "moveFrom") {
+        hidden++;
+      } else if (hidden === 0) {
+        if (name === "t") inText++;
+        h.open(name, attrs);
+      }
+    },
+    close: (name) => {
+      if (name === "AlternateContent") {
+        if (taken.pop() === true) take();
+      } else if (name === "Choice" || name === "Fallback") {
+        if (skipped.pop() === true) hidden--;
+      } else if (name === "moveFrom") {
+        hidden = Math.max(0, hidden - 1);
+      } else if (hidden === 0) {
+        if (name === "t") inText = Math.max(0, inText - 1);
+        h.close(name);
+      }
+    },
+    text: (t) => {
+      if (hidden > 0 || inText === 0) return;
+      if (t.trim() !== "") take();
+      h.text(t);
+    },
+  };
+}
+
 function docx(zip: ZipArchive, budget: TextBudget): number {
   const main = mainPart(zip, budget) ?? "word/document.xml";
-  let inText = 0;
   let inCell = 0;
   // `w:tabs` lists tab stops in paragraph properties; only a `w:tab` in a run is a tab.
   let inTabStops = 0;
-  walkXml(requiredPart(zip, main), {
+  walkXml(requiredPart(zip, main), readOnce({
     open: (name) => {
-      if (name === "t") inText++;
-      else if (name === "tc") inCell++;
+      if (name === "tc") inCell++;
       else if (name === "tabs") inTabStops++;
       else if (name === "tab" && inTabStops === 0) budget.push("\t");
       else if (name === "br" || name === "cr") budget.push(inCell > 0 ? " " : "\n");
     },
     close: (name) => {
-      if (name === "t") {
-        inText = Math.max(0, inText - 1);
-      } else if (name === "tabs") {
+      if (name === "tabs") {
         inTabStops = Math.max(0, inTabStops - 1);
       } else if (name === "p") {
         budget.push(inCell > 0 ? " " : "\n");
@@ -143,10 +189,8 @@ function docx(zip: ZipArchive, budget: TextBudget): number {
       }
       if (budget.full) throw new StopWalk();
     },
-    text: (t) => {
-      if (inText > 0) budget.push(t);
-    },
-  }, budget);
+    text: (t) => budget.push(t),
+  }), budget);
   return 1;
 }
 
@@ -380,21 +424,16 @@ function pptx(zip: ZipArchive, budget: TextBudget): number {
     if (xml === undefined) continue;
     parts++;
     budget.push(`## Slide ${parts}\n\n`);
-    let inText = 0;
-    walkXml(xml, {
+    walkXml(xml, readOnce({
       open: (name) => {
-        if (name === "t") inText++;
-        else if (name === "br") budget.push("\n");
+        if (name === "br") budget.push("\n");
       },
       close: (name) => {
-        if (name === "t") inText = Math.max(0, inText - 1);
-        else if (name === "p") budget.push("\n");
+        if (name === "p") budget.push("\n");
         if (budget.full) throw new StopWalk();
       },
-      text: (t) => {
-        if (inText > 0) budget.push(t);
-      },
-    }, budget);
+      text: (t) => budget.push(t),
+    }), budget);
     budget.push("\n");
     if (budget.full) break;
   }

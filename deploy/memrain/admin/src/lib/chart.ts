@@ -105,9 +105,9 @@ export function keyIndex(key: string, cur: number | null, n: number): number | n
 
 export const CHART_KEYS: ReadonlySet<string> = new Set(["ArrowRight", "ArrowLeft", "Home", "End", "Escape"]);
 
-const DAY_FMT = new Intl.DateTimeFormat("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+const DAY_FMT = new Intl.DateTimeFormat("en-GB", { month: "short", day: "numeric", timeZone: "UTC" });
 
-/** 'YYYY-MM-DD' → 'Mar 4' (the bucket is a UTC day). */
+/** 'YYYY-MM-DD' → '4 Mar' (the bucket is a UTC day). */
 export function fmtDay(day: string): string {
   const t = Date.parse(`${day}T00:00:00Z`);
   return Number.isFinite(t) ? DAY_FMT.format(t) : day;

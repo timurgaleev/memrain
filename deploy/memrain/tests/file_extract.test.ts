@@ -9,7 +9,7 @@ import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createDeflate } from "node:zlib";
-import { documentFormat, extractLimitsFromEnv, extractText, type ExtractResult } from "../src/core/file-extract.ts";
+import { documentFormat, extractLimitsFromEnv, extractText, type ExtractResult, refusalIsStale } from "../src/core/file-extract.ts";
 import { TextBudget } from "../src/core/file-extract/budget.ts";
 import { ZipArchive } from "../src/core/file-extract/zip.ts";
 import { makeCfb } from "./helpers/cfb.ts";
@@ -42,6 +42,33 @@ function xlsxRepeating(value: string, cells: number): Uint8Array {
     "xl/sharedStrings.xml": `<sst><si><t>${value}</t></si></sst>`,
     "xl/worksheets/sheet1.xml": `<worksheet><sheetData><row r="1">${"<c t=\"s\"><v>0</v></c>".repeat(cells)}</row></sheetData></worksheet>`,
   });
+}
+
+/** A PDF with one page per entry of `pages`, each showing that text; an empty one is a page without a text layer. */
+function textPdf(pages: string[]): Uint8Array {
+  const kids = pages.map((_, i) => `${4 + i * 2} 0 R`).join(" ");
+  const objects = [
+    "<</Type/Catalog/Pages 2 0 R>>",
+    `<</Type/Pages/Kids[${kids}]/Count ${pages.length}>>`,
+    "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>",
+    ...pages.flatMap((text, i) => {
+      const stream = text === "" ? "0 0 100 100 re f" : `BT /F1 12 Tf 72 700 Td (${text}) Tj ET`;
+      return [
+        `<</Type/Page/Parent 2 0 R/MediaBox[0 0 612 792]/Resources<</Font<</F1 3 0 R>>>>/Contents ${5 + i * 2} 0 R>>`,
+        `<</Length ${stream.length}>>stream\n${stream}\nendstream`,
+      ];
+    }),
+  ];
+  let body = "%PDF-1.4\n";
+  const offsets = objects.map((o, i) => {
+    const at = body.length;
+    body += `${i + 1} 0 obj${o}endobj\n`;
+    return at;
+  });
+  const xref = body.length;
+  body += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.map((o) => `${String(o).padStart(10, "0")} 00000 n \n`).join("")}`
+    + `trailer<</Size ${objects.length + 1}/Root 1 0 R>>\nstartxref\n${xref}\n%%EOF`;
+  return new TextEncoder().encode(body);
 }
 
 /**
@@ -122,6 +149,30 @@ describe("extractText per format", () => {
     expect(r.text).toContain("Quarterly review\nRevenue grew in the second quarter. Café orders rose");
     expect(r.text).toMatch(/North\s*\t42/);
     expect(r.text).toContain("Second page: hiring plan for the second office.");
+  });
+
+  // Value: protects=a Word or PowerPoint text appears once and where it is now; fails_when=the old place of a tracked move
+  // or the second copy of a text box is read too, or a text box kept only in its older form is dropped.
+  it("reads a tracked move and a text box once", async () => {
+    const box = (text: string) => `<w:txbxContent><w:p><w:r><w:t>${text}</w:t></w:r></w:p></w:txbxContent>`;
+    const body = docxBody(
+      `<w:p><w:pPr><w:rPr><w:moveFrom w:id="9"/></w:rPr></w:pPr><w:moveFrom w:id="1"><w:r><w:t>Penalty is 5 percent.</w:t></w:r></w:moveFrom></w:p>`
+      + `<w:p><w:r><w:t>Middle.</w:t></w:r><w:ins w:id="3"><w:r><w:t> Added.</w:t></w:r></w:ins></w:p>`
+      + `<w:p><w:moveTo w:id="2"><w:r><w:t>Penalty is 5 percent.</w:t></w:r></w:moveTo></w:p>`
+      + `<w:p><w:r><mc:AlternateContent><mc:Choice Requires="wps"><wp:posOffset>123</wp:posOffset>${box("Box text")}</mc:Choice><mc:Fallback>${box("Box text")}</mc:Fallback></mc:AlternateContent></w:r></w:p>`
+      + `<w:p><w:r><mc:AlternateContent><mc:Choice Requires="wps"><wp:posOffset>123</wp:posOffset></mc:Choice><mc:Fallback>${box("Old box")}</mc:Fallback></mc:AlternateContent></w:r></w:p>`
+      + `<w:p><w:r><w:t>End.</w:t></w:r></w:p>`,
+    );
+    const lines = ok(await extractText(zip({ "word/document.xml": body }), "a.docx")).text.split("\n").filter((l) => l !== "");
+    expect(lines).toEqual(["Middle. Added.", "Penalty is 5 percent.", "Box text", "Old box", "End."]);
+
+    const slide = `<p:sld><mc:AlternateContent><mc:Choice Requires="a14"><a:p><a:r><a:t>Formula</a:t></a:r></a:p></mc:Choice><mc:Fallback><a:p><a:r><a:t>Formula</a:t></a:r></a:p></mc:Fallback></mc:AlternateContent></p:sld>`;
+    const deck = zip({
+      "ppt/presentation.xml": `<p:presentation xmlns:r="r"><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>`,
+      "ppt/_rels/presentation.xml.rels": `<Relationships><Relationship Id="rId1" Target="slides/slide1.xml"/></Relationships>`,
+      "ppt/slides/slide1.xml": slide,
+    });
+    expect(ok(await extractText(deck, "a.pptx")).text).toBe("## Slide 1\n\nFormula");
   });
 
   it("reads each Excel sheet under `## Sheet: <name>`, one row per line", async () => {
@@ -249,6 +300,9 @@ describe("extractText refusals", () => {
     expect(failed(await extractText(png, "shot.png")).code).toBe("unsupported");
     expect(failed(await extractText(zip({ "a.class": "x" }), "lib.jar")).code).toBe("unsupported");
     expect(failed(await extractText(zip({ "word/document.xml": docxBody("") }), "empty.docx")).code).toBe("empty");
+    // Page headings alone are not text; a blank page before one with text keeps its number.
+    expect(failed(await extractText(textPdf(["", ""]), "scan.pdf")).code).toBe("empty");
+    expect(ok(await extractText(textPdf(["", "Signed copy"]), "mixed.pdf")).text).toBe("## Page 1\n\n## Page 2\n\nSigned copy");
   });
 });
 
@@ -263,6 +317,26 @@ describe("extractText caps", () => {
     const r = ok(await extractText(fixture("quarterly.pdf"), "q.pdf", { maxParts: 1 }));
     expect([r.parts, r.truncated]).toEqual([1, true]);
     expect(r.text).not.toContain("## Page 2");
+  });
+
+  // Value: protects=a PDF whose text starts past the page cap is told apart from a scan and is read again once the cap
+  // is raised; fails_when=an unread rest counts as "no text layer", or the refusal does not name its caps.
+  it("tells a cut-off beginning without text from a file without text", async () => {
+    const pdf = textPdf(["", "", "Signed copy"]);
+    const r = failed(await extractText(pdf, "long.pdf", { maxParts: 2 }));
+    expect(r.code).toBe("cut_short");
+    const caps = { ...extractLimitsFromEnv({}), maxParts: 2 };
+    expect(refusalIsStale(r.code, r.reason, caps)).toBe(false);
+    expect(refusalIsStale(r.code, r.reason, { ...caps, maxParts: 3 })).toBe(true);
+    expect(failed(await extractText(textPdf(["", ""]), "scan.pdf", { maxParts: 2 })).code).toBe("empty");
+  });
+
+  // Value: protects=the character budget goes to a PDF's text before the headings of its blank pages;
+  // fails_when=the headings are written first and use it up.
+  it("spends the character cap on text before blank pages' headings", async () => {
+    const r = ok(await extractText(textPdf(["", "", "", "Signed copy"]), "mixed.pdf", { maxChars: 40 }));
+    expect(r.text).toEndWith("## Page 4\n\nSigned copy");
+    expect(r.truncated).toBe(true);
   });
 
   it("caps rows per sheet, not per workbook", async () => {

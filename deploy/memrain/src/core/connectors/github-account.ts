@@ -42,10 +42,10 @@ import { classifyResponse } from "./classify.ts";
 import type { ApiKeyProvider } from "./providers.ts";
 import { dedupeItems, GITHUB_API_ORIGIN, GITHUB_HEADERS, GITHUB_PROVIDER, parseRepoRef, type RepoRef } from "./github.ts";
 import { accountRepoSlugBase, parseGithubItem, renderItem } from "./github-render.ts";
-import { accountRef } from "./model.ts";
+import { accountRef, refScope } from "./model.ts";
 import { SecretRejectedError } from "../secret-scan.ts";
 import { OUTSIDE_NEUTRALIZED } from "../fence-carry.ts";
-import type { ItemBudget, PageResult, SyncAccount, SyncAdapter, SyncItem } from "./sync-engine.ts";
+import type { ItemBudget, PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "./sync-engine.ts";
 
 export const GITHUB_SERVICE = "github";
 const GITHUB_WEB = "https://github.com";
@@ -246,7 +246,7 @@ function issuesSincePath(ref: RepoRef, since: string | null, perPage: number, pa
 
 /** One page of a stream's listing per call; see the module comment. */
 export function githubAdapter(account: SyncAccount, ctx: { env: NodeJS.ProcessEnv }): SyncAdapter {
-  const ref = accountRef(account.accountLabel ?? "", GITHUB_PROVIDER);
+  const ref = accountRef(account.accountLabel ?? "", GITHUB_PROVIDER, refScope(account.config));
   const repos = new Map(githubAccountRepos(account, ctx.env).map((r) => [repoStream(r), r]));
 
   const itemsOf = (repo: RepoRef, stream: string, raw: readonly unknown[]): { items: SyncItem[]; newest: string | null } => {
@@ -291,6 +291,18 @@ export function githubAdapter(account: SyncAccount, ctx: { env: NodeJS.ProcessEn
   };
 
   return {
+    /** One held issue or pull request by its number. */
+    refetch: async ({ client, externalId }: RefetchContext): Promise<RefetchResult | null> => {
+      const [, name, number] = /^([^#]+)#(\d+)$/.exec(externalId) ?? [];
+      if (name === undefined) return null;
+      const repo = repos.get(`${STREAM_PREFIX}${name}`);
+      if (repo === undefined) return { kind: "released" };
+      const res = await client.get(`/repos/${encodeURIComponent(repo.owner)}/${encodeURIComponent(repo.repo)}/issues/${number}`, { maxBytes: MAX_PAGE_BYTES });
+      if (res.class !== "ok") return { kind: "failed", response: res };
+      const item = itemsOf(repo, repoStream(repo), [res.body]).items[0];
+      if (item?.externalId !== externalId) return { kind: "failed", response: { class: "challenge", status: res.status, body: null, next: null, error: "unexpected issue response" } };
+      return { kind: "item", item };
+    },
     streams: () => [...repos.keys()],
     page: async ({ client, stream, cursor, budget }: { client: ConnectorClient; stream: string; cursor: string | null; budget?: ItemBudget }): Promise<PageResult> => {
       const repo = repos.get(stream);
@@ -327,7 +339,8 @@ export function githubAdapter(account: SyncAccount, ctx: { env: NodeJS.ProcessEn
       const moved = newest !== null && (state.since === null || Date.parse(newest) > Date.parse(state.since));
       const next: RepoCursor = moved
         ? { since: newest, page: 1, etag: null }
-        : { since: state.since, page: full ? state.page + 1 : state.page, etag: null };
+        // A finished listing starts over at its first page: one of the items that share the time may have moved on since.
+        : { since: state.since, page: full ? state.page + 1 : 1, etag: null };
       const done = !full;
       // The next run asks for exactly this first page again: its ETag answers 304 while nothing changed.
       if (done && !moved && state.page === 1 && res.etag !== undefined) next.etag = res.etag;

@@ -147,7 +147,7 @@ window: 365 days for calendar events and meetings, 180 for mail threads and
 chat days, set per kind with `MEMRAIN_CONNECTOR_RETENTION_DAYS_<KIND>`. A page
 deleted at the provider is soft-deleted in the brain and purged 30 days later.
 Disconnecting an account drops its stored credential; the synced pages stay
-until the operator deletes them from the Connections page.
+until the operator deletes them from the Sources page.
 
 There is no support inbox to email — the operator runs the entire
 stack.

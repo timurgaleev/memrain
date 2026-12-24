@@ -23,6 +23,7 @@
 import { createHash } from "node:crypto";
 import type { Engine } from "./engine/interface.ts";
 import { currentFolderAccess } from "./member-isolation.ts";
+import { OperationError } from "./operation-error.ts";
 import { assertSqlAlias } from "./quarantine.ts";
 
 export const FOLDER_RULES_FLAG_KEY = "access.folder_rules_enabled";
@@ -183,6 +184,35 @@ export async function folderClosedRows(engine: Pick<Engine, "query">, kind: Fold
 /** Of these page slugs, the ones closed to the caller by a folder rule. */
 export function folderClosedPageSlugs(engine: Pick<Engine, "query">, slugs: readonly string[]): Promise<Set<string>> {
   return folderClosedRows(engine, "page", slugs);
+}
+
+/**
+ * Of these addresses, the ones a folder rule closes to the caller by place
+ * alone, whether or not a page is there: the write side's test, so refusing a
+ * write says nothing about what exists. `sourceId` is where a new page would
+ * land; a page already there is judged in its own source too.
+ */
+export async function folderClosedPlaces(engine: Pick<Engine, "query">, slugs: readonly string[], sourceId?: string): Promise<Set<string>> {
+  const access = currentFolderAccess();
+  if (access === null || slugs.length === 0) return new Set();
+  const r = await engine.query<{ slug: string }>(
+    // scope: operator-only folder test over the addresses the caller named; it returns those alone
+    `SELECT s.slug FROM unnest($1::text[]) AS s(slug) LEFT JOIN pages p ON p.slug = s.slug
+      WHERE (SELECT memrain_folder_rules_active())
+        AND (memrain_slug_denied(COALESCE($2, p.source_id, 'default'), s.slug, $3::text[])
+          OR (p.slug IS NOT NULL AND memrain_slug_denied(p.source_id, s.slug, $3::text[])))`,
+    [[...slugs], sourceId ?? null, [...access.identity]],
+  );
+  return new Set(r.rows.map((x) => x.slug));
+}
+
+/** The refusal of a write to an address that is closed, or held by another source: the same words whether or not a page is there. */
+export function closedPlaceError(slug: string): OperationError {
+  return new OperationError(
+    "permission_denied",
+    `slug '${slug}' is not open to this credential`,
+    "A folder rule may close it, or a page of another source may hold the name. Use another slug in a folder you can read, or ask the brain owner for access.",
+  );
 }
 
 /** Of these document source paths in `source`, the ones closed to the caller. */

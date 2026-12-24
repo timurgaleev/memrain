@@ -135,7 +135,7 @@ export function overviewRoute(path: string): Response | null {
       counts: { documents: 9120, pages: 9120, chunks: 48210, facts: 15340, entities: 2210, links: 30110 },
     });
     case "/admin/api/stats": return Response.json({ connected_agents: 8, active_tokens: 11, active_api_keys: 4, requests_today: 182 });
-    case "/admin/api/health-indicators": return Response.json({ tokens_expiring_24h: 1, error_rate_24h: 0.7 });
+    case "/admin/api/health-indicators": return Response.json({ access_ending_7d: 1, error_rate_24h: 0.7 });
     case "/admin/api/agents/spend": return Response.json({ agents: [
       { client_id: "client-1", client_name: "claude-web", cap_usd_per_day: 2, spent_cents_today: 170, pending_cents: 0 },
     ] });
@@ -166,13 +166,14 @@ export function overviewRoute(path: string): Response | null {
       deliveries: [{ channel_id: 1, channel_type: "slack", event: "alert", state: "delivered", attempts: 1, delivered_at: "2026-11-09T09:00:05Z", error: null }],
     });
     return Response.json({
-      summary: { open: 4, unread: 2, by_kind: { needs_reconnect: 1, jobs_failing: 1, source_unread: 1, webhook_failing: 1 } },
+      summary: { open: 5, unread: 2, by_kind: { needs_reconnect: 1, client_secret_ending: 1, jobs_failing: 1, source_unread: 1, webhook_failing: 1 } },
       webhook: { state: "on" }, external_delivery: true, digest: { on: true, last_sent_at: "2026-11-09T06:00:12Z" },
       notifications: [
         n(1, "needs_reconnect", "inbox", "#connections", "shared@example.test needs a reconnect"),
         n(2, "jobs_failing", "embed", "#jobs", "2 embed jobs failed"),
         n(3, "source_unread", "inbox", "#collections", "inbox is in no collection"),
         n(4, "webhook_failing", "hook-1", "#connections", "A webhook keeps failing"),
+        n(5, "client_secret_ending", "microsoft", "#notifications/5", "The client secret of your Microsoft app ends on 16 Nov 2028; its accounts stop syncing then. Create a new client secret at the provider and save it, with its end date, for the same client ID on the Sources page (Use your own OAuth app). The connected accounts need no reconnect. If the date is wrong, change it there without entering the secret."),
       ],
     });
   }

@@ -46,53 +46,87 @@ export function identityKeys(emails: readonly unknown[], phones: readonly unknow
 }
 
 /**
- * The live person pages that declare any of the keys, outside contacts
- * sources, sorted; at most MAX_CANDIDATES + 1.
+ * For each contact's keys, the live person pages that declare any of them,
+ * outside contacts sources, sorted; at most MAX_CANDIDATES + 1 each. One
+ * statement for the whole batch: callers bound it.
  */
-export async function identityCandidates(engine: Engine, keys: { emails: string[]; phones: string[] }): Promise<string[]> {
-  if (keys.emails.length === 0 && keys.phones.length === 0) return [];
+async function candidatesFor(engine: Engine, contacts: ReadonlyArray<{ emails: string[]; phones: string[] }>): Promise<string[][]> {
+  const emails = [...new Set(contacts.flatMap((c) => c.emails))];
+  const phones = [...new Set(contacts.flatMap((c) => c.phones))];
+  if (emails.length === 0 && phones.length === 0) return contacts.map(() => []);
   // scope: operator-only the owner's own contacts source is matched against the owner's person pages
-  const r = await engine.query<{ slug: string }>(
-    `SELECT DISTINCT p.slug FROM pages p
+  const r = await engine.query<{ slug: string; kind: "e" | "p"; key: string }>(
+    `SELECT DISTINCT p.slug, d.kind, d.key FROM pages p
+      CROSS JOIN LATERAL (
+        SELECT 'e' AS kind, pa.alias_norm AS key FROM page_aliases pa WHERE pa.slug = p.slug AND pa.source_id = p.source_id
+        UNION ALL
+        SELECT 'p', regexp_replace(pa.alias_norm, '\\D', '', 'g') FROM page_aliases pa
+         WHERE pa.slug = p.slug AND pa.source_id = p.source_id AND pa.alias_norm ~ '^[+0-9 ().-]+$'
+        UNION ALL
+        SELECT 'e', lower(btrim(p.compiled_truth->>'email'))
+        UNION ALL
+        SELECT 'p', regexp_replace(p.compiled_truth->>'phone', '\\D', '', 'g')
+        UNION ALL
+        SELECT 'e', lower(btrim(v)) FROM jsonb_array_elements_text(
+          CASE WHEN jsonb_typeof(p.compiled_truth->'emails') = 'array' THEN p.compiled_truth->'emails' ELSE '[]'::jsonb END) v
+        UNION ALL
+        SELECT 'p', regexp_replace(v, '\\D', '', 'g') FROM jsonb_array_elements_text(
+          CASE WHEN jsonb_typeof(p.compiled_truth->'phones') = 'array' THEN p.compiled_truth->'phones' ELSE '[]'::jsonb END) v
+      ) d
       WHERE p.deleted_at IS NULL AND p.slug LIKE 'people/%'
         AND NOT EXISTS (SELECT 1 FROM sources s WHERE s.id = p.source_id AND s.kind = 'contacts')
-        AND (
-          EXISTS (SELECT 1 FROM page_aliases pa WHERE pa.slug = p.slug AND pa.source_id = p.source_id
-                   AND (pa.alias_norm = ANY($1::text[]) OR (pa.alias_norm ~ '^[+0-9 ().-]+$' AND regexp_replace(pa.alias_norm, '\\D', '', 'g') = ANY($2::text[]))))
-          OR lower(btrim(p.compiled_truth->>'email')) = ANY($1::text[])
-          OR regexp_replace(coalesce(p.compiled_truth->>'phone', ''), '\\D', '', 'g') = ANY($2::text[])
-          OR (jsonb_typeof(p.compiled_truth->'emails') = 'array' AND EXISTS (
-                SELECT 1 FROM jsonb_array_elements_text(p.compiled_truth->'emails') v WHERE lower(btrim(v)) = ANY($1::text[])))
-          OR (jsonb_typeof(p.compiled_truth->'phones') = 'array' AND EXISTS (
-                SELECT 1 FROM jsonb_array_elements_text(p.compiled_truth->'phones') v WHERE regexp_replace(v, '\\D', '', 'g') = ANY($2::text[])))
-        )
-      ORDER BY p.slug LIMIT ${MAX_CANDIDATES + 1}`,
-    [keys.emails, keys.phones],
+        AND ((d.kind = 'e' AND d.key = ANY($1::text[])) OR (d.kind = 'p' AND d.key = ANY($2::text[])))
+      ORDER BY p.slug`,
+    [emails, phones],
   );
-  return r.rows.map((x) => x.slug);
+  // The slugs' own order, so a contact's candidates read the same whatever it was batched with.
+  const order = new Map<string, number>();
+  const declaring = new Map<string, Set<string>>();
+  for (const row of r.rows) {
+    if (!order.has(row.slug)) order.set(row.slug, order.size);
+    const key = row.kind + row.key;
+    declaring.set(key, (declaring.get(key) ?? new Set()).add(row.slug));
+  }
+  return contacts.map((c) => {
+    const slugs = new Set([...c.emails.map((k) => `e${k}`), ...c.phones.map((k) => `p${k}`)].flatMap((k) => [...(declaring.get(k) ?? [])]));
+    return [...slugs].sort((x, y) => order.get(x)! - order.get(y)!).slice(0, MAX_CANDIDATES + 1);
+  });
 }
 
-/** What the rule says for a contact with these values. Reads only. */
-export async function classifyContact(engine: Engine, emails: readonly unknown[], phones: readonly unknown[]): Promise<ContactIdentity> {
-  const keys = identityKeys(emails, phones);
-  if (keys.emails.length === 0 && keys.phones.length === 0) return { outcome: "no_keys" };
-  const candidates = await identityCandidates(engine, keys);
-  if (candidates.length === 1) return { outcome: "linked", person: candidates[0]! };
-  if (candidates.length > 1) return { outcome: "ambiguous", candidates: candidates.slice(0, MAX_CANDIDATES) };
-  return { outcome: "none" };
+/** The candidates of one contact's keys (candidatesFor). */
+export async function identityCandidates(engine: Engine, keys: { emails: string[]; phones: string[] }): Promise<string[]> {
+  return (await candidatesFor(engine, [keys]))[0]!;
+}
+
+/** What the rule says for each contact with these values, in one statement. Reads only. */
+export async function classifyContacts(
+  engine: Engine,
+  contacts: ReadonlyArray<{ emails: readonly unknown[]; phones: readonly unknown[] }>,
+): Promise<ContactIdentity[]> {
+  const keys = contacts.map((c) => identityKeys(c.emails, c.phones));
+  const found = await candidatesFor(engine, keys);
+  return keys.map((k, i): ContactIdentity => {
+    const candidates = found[i]!;
+    if (k.emails.length === 0 && k.phones.length === 0) return { outcome: "no_keys" };
+    if (candidates.length === 1) return { outcome: "linked", person: candidates[0]! };
+    if (candidates.length > 1) return { outcome: "ambiguous", candidates: candidates.slice(0, MAX_CANDIDATES) };
+    return { outcome: "none" };
+  });
 }
 
 /**
  * Settle one contact page's identity after it was written: link, list for
  * review, or neither, replacing whatever this rule recorded for it before.
+ * `fence` runs last in the transaction, and undoes it when it throws.
  */
 export async function settleContactIdentity(
   engine: Engine,
   page: { slug: string; sourceId: string; truth: Record<string, unknown> },
+  fence?: (tx: Engine) => Promise<void>,
 ): Promise<ContactIdentity> {
   const emails = Array.isArray(page.truth["emails"]) ? page.truth["emails"] : [];
   const phones = Array.isArray(page.truth["phones"]) ? page.truth["phones"] : [];
-  const verdict = await classifyContact(engine, emails, phones);
+  const verdict = (await classifyContacts(engine, [{ emails, phones }]))[0]!;
   const person = verdict.outcome === "linked" ? verdict.person : null;
   await engine.transaction(async (tx) => {
     await tx.query(
@@ -118,6 +152,7 @@ export async function settleContactIdentity(
     } else {
       await tx.query(`DELETE FROM contact_identity_reviews WHERE source_id = $1 AND contact_slug = $2`, [page.sourceId, page.slug]);
     }
+    await fence?.(tx);
   });
   return verdict;
 }
@@ -129,16 +164,26 @@ export async function settleContactIdentity(
  * not written again. Run after each sync of a contacts account, in slug
  * order, at most `limit` contacts a run; a new pass starts only when a
  * person page outside contacts sources changed since the last pass began.
- * Returns how many it rechecked.
+ * Returns how many it rechecked. `fence` is the sync run's: it is checked in
+ * the transaction of every write, and throws RunEnded once the run is over.
  */
-export async function resettleContactIdentities(engine: Engine, sourceId: string, limit = 2000): Promise<number> {
+export async function resettleContactIdentities(engine: Engine, sourceId: string, fence?: (tx: Engine) => Promise<void>, limit = 2000): Promise<number> {
+  const write = (sql: string, params: unknown[]) => engine.transaction(async (tx) => {
+    await tx.query(sql, params);
+    await fence?.(tx);
+  });
+  const setConfig = (name: string, value: string) => write(
+    `INSERT INTO config (key, value, updated_at) VALUES ($1, $2, now())
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+    [name, value],
+  );
   // A contact page gone without its cleanup (a crash after the soft delete, a purge) loses its link and review here.
-  await engine.query(
+  await write(
     `DELETE FROM links l WHERE l.source_id = $1 AND l.link_source = '${CONTACTS_LINK_SOURCE}' AND l.origin_slug = l.source_slug
         AND NOT EXISTS (SELECT 1 FROM pages p WHERE p.slug = l.source_slug AND p.source_id = l.source_id AND p.deleted_at IS NULL)`,
     [sourceId],
   );
-  await engine.query(
+  await write(
     `DELETE FROM contact_identity_reviews r WHERE r.source_id = $1
         AND NOT EXISTS (SELECT 1 FROM pages p WHERE p.slug = r.contact_slug AND p.source_id = r.source_id AND p.deleted_at IS NULL)`,
     [sourceId],
@@ -157,11 +202,9 @@ export async function resettleContactIdentities(engine: Engine, sourceId: string
   if (after === "") {
     const last = (await engine.query<{ value: string }>(`SELECT value FROM config WHERE key = $1`, [markKey])).rows[0]?.value;
     if (last !== undefined && last === mark) return 0;
-    await engine.query(
-      `INSERT INTO config (key, value, updated_at) VALUES ($1, $2, now())
-       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
-      [markKey, mark],
-    );
+    // The pass starts before the first contact's slug, not at "": cut short, it goes on next time instead of counting as done.
+    await setConfig(key, "people/contact-");
+    await setConfig(markKey, mark);
   }
   const r = await engine.query<{ slug: string; compiled_truth: Record<string, unknown> }>(
     `SELECT p.slug, p.compiled_truth FROM pages p
@@ -169,13 +212,9 @@ export async function resettleContactIdentities(engine: Engine, sourceId: string
       ORDER BY p.slug LIMIT $3`,
     [sourceId, after, limit],
   );
-  for (const row of r.rows) await settleContactIdentity(engine, { slug: row.slug, sourceId, truth: row.compiled_truth ?? {} });
+  for (const row of r.rows) await settleContactIdentity(engine, { slug: row.slug, sourceId, truth: row.compiled_truth ?? {} }, fence);
   const next = r.rows.length < limit ? "" : r.rows.at(-1)!.slug;
-  await engine.query(
-    `INSERT INTO config (key, value, updated_at) VALUES ($1, $2, now())
-     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
-    [key, next],
-  );
+  await setConfig(key, next);
   return r.rows.length;
 }
 

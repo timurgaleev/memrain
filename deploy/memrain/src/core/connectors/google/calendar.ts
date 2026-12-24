@@ -56,9 +56,9 @@
 import type { ConnectorClient, ConnectorResponse } from "../client.ts";
 import { renderCalendarEvent } from "../render.ts";
 import { retentionDays } from "../retention.ts";
-import { syncItemFromPage } from "../sync-item.ts";
-import { shortHash, type CalendarAttendee, type CalendarEvent, type CalendarOccurrence, type ConnectorContext, type Person } from "../model.ts";
-import type { ItemBudget, PageResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
+import { refetchOutcome, syncItemFromPage } from "../sync-item.ts";
+import { refScope, shortHash, type CalendarAttendee, type CalendarEvent, type CalendarOccurrence, type ConnectorContext, type Person } from "../model.ts";
+import type { ItemBudget, PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
 import type { AdapterContext } from "../providers.ts";
 
 export const GOOGLE_API_ORIGIN = "https://www.googleapis.com";
@@ -273,6 +273,25 @@ export function normalizeGoogleEvent(calendarId: string, ev: Json, occurrences?:
   };
 }
 
+/**
+ * The selected calendar a held item belongs to, and its event; `eventId` null
+ * for the hold of a calendar itself. Null when that calendar is not selected.
+ */
+export function calendarOfItem(externalId: string, selected: Iterable<string>, keyOf: (id: string) => string): { calendarId: string; eventId: string | null } | null {
+  for (const calendarId of selected) {
+    const key = keyOf(calendarId);
+    if (externalId === `calendar:${key}`) return { calendarId, eventId: null };
+    if (externalId.startsWith(`${key}:`)) return { calendarId, eventId: externalId.slice(key.length + 1) };
+  }
+  return null;
+}
+
+/** Where an item's calendar stands among the selected ones' keys; null for a calendar no longer selected, or held because it cannot be read. */
+export function calendarOrder(externalId: string, keys: readonly string[], held: ReadonlySet<string>): number | null {
+  const at = keys.findIndex((key) => externalId.startsWith(`${key}:`));
+  return at < 0 || held.has(`calendar:${keys[at]}`) ? null : at;
+}
+
 class Adapter implements SyncAdapter {
   private readonly calendars: Map<string, string>;
 
@@ -380,6 +399,8 @@ class Adapter implements SyncAdapter {
 
     const items: SyncItem[] = [];
     const deletions = new Set<string>();
+    // The whole calendar is listed: what is older than the window is there all the same, not gone.
+    const seen: string[] = [];
     const rendered = new Set<string>();
     const touchedSeries = new Set<string>();
     for (const ev of events) {
@@ -398,14 +419,20 @@ class Adapter implements SyncAdapter {
       if (typeof ev.eventType === "string" && SKIPPED_EVENT_TYPES.has(ev.eventType)) continue;
       if (Array.isArray(ev.recurrence) && ev.recurrence.length > 0) {
         rendered.add(id);
-        if (seriesEndedBefore(ev.recurrence.filter((r): r is string => typeof r === "string"), lo)) continue;
-        const item = await this.seriesItem(client, calendarId, ev, lo);
-        if (item === null) continue;
+        const ended = seriesEndedBefore(ev.recurrence.filter((r): r is string => typeof r === "string"), lo);
+        const item = ended ? null : await this.seriesItem(client, calendarId, ev, lo);
+        if (item === null) {
+          seen.push(itemKey(calendarId, id));
+          continue;
+        }
         if ("response" in item) return { ok: false, response: item.response };
         items.push(item);
         continue;
       }
-      if (endsBefore(ev, lo)) continue;
+      if (endsBefore(ev, lo)) {
+        seen.push(itemKey(calendarId, id));
+        continue;
+      }
       items.push(this.renderItem(calendarId, ev, typeof ev.etag === "string" ? ev.etag : null));
     }
     for (const seriesId of touchedSeries) {
@@ -420,7 +447,7 @@ class Adapter implements SyncAdapter {
     const nextPage = str(res.body.nextPageToken);
     if (nextPage !== null) {
       if (nextPage.length > MAX_CURSOR_FIELD) return invalid(res, "events (page token too long)");
-      return { ok: true, items, deletions: [...deletions], checkpoint: JSON.stringify({ ...st, pageToken: nextPage }), done: false };
+      return { ok: true, items, deletions: [...deletions], seen, checkpoint: JSON.stringify({ ...st, pageToken: nextPage }), done: false };
     }
     const syncToken = str(res.body.nextSyncToken);
     // Without it the next run could only read this last page again.
@@ -430,14 +457,40 @@ class Adapter implements SyncAdapter {
       listedAt: full ? new Date(this.now()).toISOString() : st.listedAt,
     };
     const reconcile = full && st.since !== null ? { prefix: `${calendarKey(calendarId)}:`, unseenSince: st.since } : null;
-    return { ok: true, items, deletions: [...deletions], checkpoint: JSON.stringify(next), done: true, ...(reconcile ? { reconcile } : {}) };
+    return {
+      ok: true, items, deletions: [...deletions], seen, checkpoint: JSON.stringify(next), done: true,
+      cleared: [`calendar:${calendarKey(calendarId)}`], ...(reconcile ? { reconcile } : {}),
+    };
+  }
+
+  /** An event on several of the account's calendars is written from the first selected one that can be read, the primary before all. */
+  copyOrder(externalId: string, held: ReadonlySet<string>): number | null {
+    return calendarOrder(externalId, [...this.calendars.values()].map(calendarKey), held);
+  }
+
+  /** One held event by its id, judged by the window its calendar's cursor keeps. */
+  async refetch({ client, externalId, cursor }: RefetchContext): Promise<RefetchResult | null> {
+    const named = calendarOfItem(externalId, this.calendars.values(), calendarKey);
+    if (named === null) return { kind: "released" };
+    const st = named.eventId === null ? null : parsePassCursor(await cursor(calendarStream(named.calendarId)));
+    if (named.eventId === null || st === null) return null;
+    const { calendarId, eventId } = named;
+    const lo = this.windowLo(st);
+    const res = await client.get(`/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}`);
+    if (res.class !== "ok") return { kind: "failed", response: res };
+    const ev = res.body;
+    if (!isRecord(ev) || str(ev.id) !== eventId) return { kind: "failed", response: { ...res, class: "challenge", body: null, error: "unexpected event response" } };
+    if (ev.status === "cancelled") return { kind: "deleted" };
+    if (typeof ev.eventType === "string" && SKIPPED_EVENT_TYPES.has(ev.eventType)) return { kind: "released" };
+    if (Array.isArray(ev.recurrence) && ev.recurrence.length > 0) return refetchOutcome(await this.seriesItem(client, calendarId, ev, lo));
+    return refetchOutcome(endsBefore(ev, lo) ? null : this.renderItem(calendarId, ev, typeof ev.etag === "string" ? ev.etag : null));
   }
 
   private renderItem(calendarId: string, ev: Json, version: string | null, occurrences?: { list: CalendarOccurrence[]; truncated: boolean }): SyncItem {
     const externalId = itemKey(calendarId, str(ev.id) ?? "");
     const event = normalizeGoogleEvent(calendarId, ev, occurrences);
     if (event === null) return { externalId, version, failure: { code: "invalid_event", message: "the event has no start" } };
-    const ctx: ConnectorContext = { service: "google_calendar", accountLabel: this.account.accountLabel ?? "" };
+    const ctx: ConnectorContext = { service: "google_calendar", accountLabel: this.account.accountLabel ?? "", refScope: refScope(this.account.config) };
     try {
       return syncItemFromPage(renderCalendarEvent(ctx, event), version, { enrich: true });
     } catch (e) {

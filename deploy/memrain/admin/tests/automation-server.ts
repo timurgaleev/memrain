@@ -24,6 +24,7 @@ interface Account {
   needs_reconnect: boolean;
   grant_expiry: { granted_at: string; expires_at: string; days: number; state: string; due_soon: boolean } | null;
   mail_tiers?: "record" | "none";
+  contacts_confirmed?: boolean;
 }
 
 export interface MemberAccount {
@@ -54,6 +55,7 @@ export interface Provider {
   auth: string;
   callback_uri: string | null;
   tenant_default: string | null;
+  client_secret_ends?: boolean;
   can_revoke: boolean;
   pasted_token?: boolean;
   opt_in_services?: string[];
@@ -63,7 +65,7 @@ export interface Provider {
 export const MICROSOFT: Provider = {
   id: "microsoft", services: ["outlook_mail", "outlook_calendar", "teams_chat", "teams_transcripts"],
   service_kinds: { outlook_mail: ["mailbox"], outlook_calendar: ["calendar"], teams_chat: ["chat"], teams_transcripts: ["meeting"] }, auth: "oauth",
-  callback_uri: "https://brain.example.test/admin/connectors/callback/microsoft", tenant_default: "common", can_revoke: false,
+  callback_uri: "https://brain.example.test/admin/connectors/callback/microsoft", tenant_default: "common", client_secret_ends: true, can_revoke: false,
 };
 
 export interface Calendar { id: string; summary: string; primary: boolean; access_role: string; selected: boolean }
@@ -95,12 +97,15 @@ export interface AutomationState {
     providers: Provider[];
     sources: Array<{ id: string; kind: string; collection_id?: string | null }>;
     accounts: Account[];
-    clients: Array<{ provider: string; client_id: string; tenant: string | null; updated_at: string }>;
+    attention_total?: number;
+    clients: Array<{ provider: string; client_id: string; tenant: string | null; secret_ends_on?: string | null; updated_at: string }>;
     /** Collections mode: the connect form asks where a source in no collection goes. */
     access_model?: "collections";
     collections?: Array<{ id: string; display_name: string; visibility: string }>;
   };
   failConnectors: number;
+  /** Holds the next account list back until the check calls `release`. */
+  holdConnectors?: Promise<void>;
   /** The sources no chat reads (GET /admin/api/sources/unread); empty unless a check sets it. */
   unread?: Record<string, unknown>;
   /** Who a placement preview says gains the source. */
@@ -123,6 +128,9 @@ export interface AutomationState {
   holds: Array<Record<string, unknown>>;
   rowHolds: Array<Record<string, unknown>>;
   proposals: Array<Record<string, unknown>>;
+  /** The two review lists that show only when their feature is on; absent means off. */
+  people?: { enabled: boolean; blocked: "no_source" | "daily_limit" | null; /** Which count of the mail the list comes from. */ count?: number; people: Array<{ slug: string; name: string; mentions: number }> };
+  links?: { enabled: boolean; links: Array<Record<string, unknown>> };
 }
 
 export const OWNER = "owner@example.test";
@@ -231,19 +239,25 @@ export function scenario(over: Partial<AutomationState["connectors"]> = {}): Aut
 export const automation = {
   state: scenario(),
   posts: [] as Array<{ path: string; body: Record<string, unknown> }>,
+  /** The query strings the people list was asked with, in order. */
+  peopleAsks: [] as string[],
   /** How many times the member's connector list was asked for since the last reset. */
   memberLoads: 0,
   /** The query strings the spend routes were asked with, in order. */
   spendAsks: [] as string[],
+  /** People in the contacts account's address book. */
+  contacts: 42,
   reset(next: AutomationState) {
     this.state = next;
     this.posts = [];
     this.memberLoads = 0;
+    this.peopleAsks = [];
     this.spendAsks = [];
+    this.contacts = 42;
   },
 };
 
-const OWNED = ["/admin/api/sources/", "/app/api/connectors", "/app/api/telegram", "/app/api/spend", "/admin/api/connectors", "/admin/api/daemons", "/admin/api/spend/", "/admin/api/write-gate/", "/admin/api/trust/", "/admin/api/webhooks", "/admin/api/telegram", "/admin/api/email"];
+const OWNED = ["/admin/api/sources/", "/app/api/connectors", "/app/api/telegram", "/app/api/spend", "/admin/api/connectors", "/admin/api/daemons", "/admin/api/spend/", "/admin/api/write-gate/", "/admin/api/trust/", "/admin/api/review/", "/admin/api/webhooks", "/admin/api/telegram", "/admin/api/email"];
 const TELEGRAM_OFF = {
   bot: { configured: false, bot_username: null, enabled: false, notify: false, connected: false, connected_at: null, last_update_at: null, last_error: null },
   webhook: null, chats: [], vault: { ready: true, reason: null }, public_url: true, member_link: true,
@@ -261,6 +275,9 @@ const SPEND_PEOPLE = [
   ...Array.from({ length: 58 }, (_, i) => ({ person: `member:p${i + 1}`, display_name: `Person ${i + 1}`, usd: 5 - i * 0.05, calls: 10, by_feature: [{ feature: "chat", usd: 5 - i * 0.05, calls: 10 }] })),
   { person: "brain", display_name: "Brain (background work)", usd: 0.01, calls: 1, by_feature: [{ feature: "embedding", usd: 0.01, calls: 1 }] },
 ];
+const contactsLook = (n: number) => ({
+  confirmed: false, contacts: n, would_create: n, would_update: 0, would_link: 5, ambiguous: 2, failed: 0, incomplete: false, truncated: false, plan_hash: `plan-${n}`,
+});
 const PREVIEW = { pages: 3, chunks: 9, facts: 2, timeline_events: 1, plan_hash: "0123456789abcdef" };
 
 /** Answers an automation route, or null for a path it does not own. */
@@ -289,6 +306,7 @@ export async function automationRoute(request: Request): Promise<Response | null
   if (request.method === "GET") {
     if (path === "/admin/api/sources/unread") return Response.json(st.unread ?? { sources: [], private: [] });
     if (path === "/admin/api/connectors") {
+      await st.holdConnectors;
       if (st.failConnectors > 0) {
         st.failConnectors -= 1;
         return Response.json({ error: "temporarily unavailable" }, { status: 503 });
@@ -314,15 +332,43 @@ export async function automationRoute(request: Request): Promise<Response | null
     if (path === "/admin/api/spend/paused") return Response.json({ paths: st.pausedSpend });
     if (path === "/admin/api/write-gate/holds") return Response.json({ holds: st.holds });
     if (path === "/admin/api/write-gate/rows") return Response.json({ holds: st.rowHolds });
+    if (path === "/admin/api/review/people") {
+      automation.peopleAsks.push(url.search);
+      const q = (url.searchParams.get("q") ?? "").toLowerCase();
+      const found = (st.people?.people ?? []).filter((c) => c.name.toLowerCase().includes(q));
+      // A cursor belongs to one count of the mail, like the server's.
+      const [count, from] = (url.searchParams.get("cursor") ?? `${st.people?.count ?? 1}.0`).split(".").map(Number) as [number, number];
+      if (count !== (st.people?.count ?? 1)) return Response.json({ enabled: true, blocked: null, people: [], next_cursor: null, expired: true });
+      const start = from;
+      const end = start + Number(url.searchParams.get("limit") ?? 50);
+      return Response.json({ enabled: st.people?.enabled ?? false, blocked: st.people?.blocked ?? null, people: found.slice(start, end), next_cursor: end < found.length ? `${count}.${end}` : null });
+    }
+    if (path === "/admin/api/review/links") return Response.json(st.links ?? { enabled: false, links: [] });
     if (path === "/admin/api/trust/proposals") return Response.json({ proposals: st.proposals });
     return null;
   }
   const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
   automation.posts.push({ path, body });
+  if (path === "/admin/api/review/people/decide") {
+    const waits = st.people?.people.some((c) => c.slug === body.slug) === true;
+    if (st.people) st.people.people = st.people.people.filter((c) => c.slug !== body.slug);
+    if (!waits) return Response.json({ status: "already_decided" }, { status: 409 });
+    return Response.json(body.decision === "approve" ? { status: "approved", blocked: st.people?.blocked ?? null } : { status: "rejected" });
+  }
+  if (path.startsWith("/admin/api/review/links/")) {
+    if (!st.links?.links.length) return Response.json({ status: "not_found" }, { status: 404 });
+    st.links.links = [];
+    return Response.json({ status: "dismissed" });
+  }
   if (/^\/admin\/api\/sources\/[^/]+\/place$/.test(path)) {
     return Response.json({ ok: true, dry_run: body.dry_run === true, diff: { revision: 7, known: true, gain: st.placementGain ?? [], lose: [] } });
   }
   if (/^\/admin\/api\/sources\/[^/]+\/private-ok$/.test(path)) return Response.json({ ok: true, private_ok: true });
+  if (path === "/admin/api/connectors/sources") {
+    if (st.connectors.sources.some((s) => s.id === body.id)) return Response.json({ error: "source_exists" }, { status: 409 });
+    st.connectors.sources.push({ id: String(body.id), kind: String(body.kind) });
+    return Response.json({ ok: true, id: body.id, kind: body.kind });
+  }
   if (path === "/admin/api/connectors/member-connect" && request.method === "PUT") {
     st.memberConnect = { ...st.memberConnect, ...body };
     return Response.json(st.memberConnect);
@@ -344,6 +390,15 @@ export async function automationRoute(request: Request): Promise<Response | null
         if (body.mail_tiers !== "record" && body.mail_tiers !== "none") return Response.json({ error: "invalid_mail_tiers" }, { status: 400 });
         a.mail_tiers = body.mail_tiers;
         return Response.json({ ok: true, account_id: a.id, mail_tiers: a.mail_tiers });
+      case "contacts/preview":
+        return Response.json({ ok: true, preview: contactsLook(automation.contacts), revision: "rev-1" });
+      case "contacts":
+        // The address book grows by one before the first confirmation arrives.
+        if (automation.contacts === 42) automation.contacts = 43;
+        if (body.plan_hash !== contactsLook(automation.contacts).plan_hash) return Response.json({ error: "stale_plan", preview: contactsLook(automation.contacts) }, { status: 409 });
+        a.contacts_confirmed = true;
+        a.enabled = true;
+        return Response.json({ ok: true, enabled: true });
       case "enable": case "disable":
         a.enabled = acct[2] === "enable";
         return Response.json({ ok: true, enabled: a.enabled });
@@ -410,6 +465,11 @@ export async function automationRoute(request: Request): Promise<Response | null
     return Response.json({ authorize_url: "https://accounts.example.test/o/oauth2/auth?state=fixture", expires_at: "2026-11-09T12:10:00Z" });
   }
   if (/^\/admin\/api\/connectors\/[^/]+\/client$/.test(path)) return Response.json({ ok: true, client_id: body.client_id });
+  const ends = /^\/admin\/api\/connectors\/([^/]+)\/client\/secret-ends$/.exec(path);
+  if (ends) {
+    for (const c of st.connectors.clients) if (c.provider === ends[1]) c.secret_ends_on = body.secret_ends_on as string | null;
+    return Response.json({ ok: true, secret_ends_on: body.secret_ends_on });
+  }
   const key = /^\/admin\/api\/connectors\/([^/]+)\/key$/.exec(path);
   if (key) {
     // A GitHub token names its login: the new account shows on the next list.

@@ -15,13 +15,27 @@
  * whether the app is in Testing, so the reading is inferred: the clock starts
  * at the last consent (the credential's created_at, reset by every reconnect),
  * a grant that is still syncing well after the limit proves the app is not in
- * Testing and is left alone, and a refusal six or more days after consent is
- * named as the likely cause.
+ * Testing and is left alone, and a refusal first seen within a few days of the
+ * limit is named as the likely cause.
+ *
+ * The limit is fixed when a grant is issued, so that proof covers the app and
+ * not only the account: every grant the same OAuth client issued at or after
+ * the proven one gets no advance warning either. It is a guess, since a
+ * Workspace can trust an app for its own users only and a published app can go
+ * back to Testing, so it never hides the cause of a grant that did stop, and
+ * such a lapse, seen near the limit, ends it: only a grant issued after the
+ * lapsed one proves the app again. Proof and lapse are kept in `recipe_state` under
+ * `connector-app:<provider>` and `connector-app:<provider>:lapsed` by client
+ * id, so they outlive a reconnect or removal of the account that gave them, and
+ * a replaced app starts from nothing.
  */
 import type { Engine } from "../engine/interface.ts";
 import { getRecipeState, setRecipeState } from "../recipe-state.ts";
-import { listAccounts, type ConnectorAccount, type ConnectorAccountStatus } from "./accounts.ts";
-import { listOpenNotices } from "./sync-store.ts";
+import { listAccounts, listAccountsPage, type AccountPage, type ConnectorAccount, type ConnectorAccountStatus } from "./accounts.ts";
+import { CONTACTS_CONFIRMED, GOOGLE_CONTACTS_SERVICE } from "./google/contacts.ts";
+import { OUTLOOK_CONTACTS_SERVICE } from "./microsoft/contacts.ts";
+import { OAUTH_CLIENT_ID } from "./model.ts";
+import { HELD_FOR_OWNER, listOpenNotices } from "./sync-store.ts";
 import type { SyncRunResult, SyncStopReason } from "./sync-engine.ts";
 
 export const ACCOUNT_RUN_RECIPE_PREFIX = "connector-account:";
@@ -38,6 +52,23 @@ export const GRANT_WARN_DAYS = 5;
 export const GRANT_LAPSE_MIN_DAYS = 6;
 /** An access token issued just before the limit still works for up to an hour after it. */
 const SURVIVAL_MARGIN_MS = 2 * HOUR_MS;
+/** A refusal first seen later than this after the limit says nothing about it: the grant may have ended for any reason since. */
+const APP_LAPSE_GRACE_DAYS = 2;
+/** `recipe_state` recipe of the app proofs: `connector-app:<provider>`, keyed by OAuth client id. The value is a consent time. */
+const APP_PROOF_PREFIX = "connector-app:";
+/** Appended to it: the newest grant of the app that stopped at the limit. */
+const APP_LAPSED_SUFFIX = ":lapsed";
+/** Accounts with the app that issued their grant. Reads TEST_MODE_GRANT_DAYS as $1 (providers) and $2 (days). */
+const APP_GRANTS = `FROM unnest($1::text[], $2::int[]) AS m(provider, days)
+       JOIN connector_accounts a ON a.provider = m.provider AND a.config->>'${OAUTH_CLIENT_ID}' IS NOT NULL
+       JOIN connector_credentials c ON c.account_id = a.id`;
+/** The grant outlived the test-mode limit. */
+const OUTLIVED = `COALESCE(a.last_success_at > c.created_at + m.days * INTERVAL '1 day' + INTERVAL '${SURVIVAL_MARGIN_MS / HOUR_MS} hours', false)`;
+/** A grant of the app issued at or after `since` stopped at the limit, so one from `since` proves nothing. */
+const lapsedSince = (recipe: string, clientId: string, since: string) => `EXISTS (
+       SELECT 1 FROM recipe_state l WHERE l.recipe_id = ${recipe} || '${APP_LAPSED_SUFFIX}' AND l.key = ${clientId}
+          AND (l.value #>> '{}')::timestamptz >= ${since})`;
+const testModeParams = (): [string[], number[]] => [Object.keys(TEST_MODE_GRANT_DAYS), Object.values(TEST_MODE_GRANT_DAYS)];
 /** Past the limit with no proof either way, the reading says nothing rather than guess. */
 const UPCOMING_GRACE_MS = DAY_MS;
 
@@ -96,10 +127,90 @@ export async function recordAccountRun(engine: Engine, accountId: string, result
     deletions_held: result.counts.deletions_held,
   };
   await setRecipeState(engine, accountRunRecipeId(accountId), LAST_RUN_KEY, record);
+  if (result.stop_reason === "needs_reconnect") {
+    await engine.query(
+      `INSERT INTO recipe_state (recipe_id, key, value, updated_at)
+       SELECT '${APP_PROOF_PREFIX}' || a.provider || '${APP_LAPSED_SUFFIX}', a.config->>'${OAUTH_CLIENT_ID}', to_jsonb(c.created_at), NOW()
+         ${APP_GRANTS}
+        WHERE a.id = $3 AND NOT ${OUTLIVED} AND $4::timestamptz >= c.created_at + INTERVAL '${GRANT_LAPSE_MIN_DAYS} days'
+          AND $4::timestamptz <= c.created_at + (m.days + ${APP_LAPSE_GRACE_DAYS}) * INTERVAL '1 day'
+       ON CONFLICT (recipe_id, key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+        WHERE (EXCLUDED.value #>> '{}')::timestamptz > (recipe_state.value #>> '{}')::timestamptz`,
+      [...testModeParams(), accountId, at.toISOString()],
+    );
+  }
+  await engine.query(
+    `INSERT INTO recipe_state (recipe_id, key, value, updated_at)
+     SELECT '${APP_PROOF_PREFIX}' || a.provider, a.config->>'${OAUTH_CLIENT_ID}', to_jsonb(c.created_at), NOW()
+       ${APP_GRANTS}
+      WHERE a.id = $3 AND ${OUTLIVED} AND NOT ${lapsedSince(`'${APP_PROOF_PREFIX}' || a.provider`, `a.config->>'${OAUTH_CLIENT_ID}'`, "c.created_at")}
+     ON CONFLICT (recipe_id, key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+      WHERE (EXCLUDED.value #>> '{}')::timestamptz < (recipe_state.value #>> '{}')::timestamptz
+         OR ${lapsedSince("recipe_state.recipe_id", "recipe_state.key", "(recipe_state.value #>> '{}')::timestamptz")}`,
+    [...testModeParams(), accountId],
+  );
+}
+
+const appKey = (provider: string, clientId: string) => `${provider} ${clientId}`;
+
+/** Per app, the consent time of its earliest grant known to have outlived the test-mode limit since its last lapse: kept, or read now. */
+async function provenApps(engine: Engine): Promise<Map<string, string>> {
+  const r = await engine.query<{ provider: string; client_id: string; since: Date | string }>(
+    // scope: operator-only which app outlived the limit, never whose account it was
+    `SELECT provider, client_id, min(since) AS since FROM (
+       SELECT a.provider, a.config->>'${OAUTH_CLIENT_ID}' AS client_id, c.created_at AS since ${APP_GRANTS} WHERE ${OUTLIVED}
+       UNION ALL
+       SELECT m.provider, s.key, (s.value #>> '{}')::timestamptz
+         FROM unnest($1::text[]) AS m(provider) JOIN recipe_state s ON s.recipe_id = '${APP_PROOF_PREFIX}' || m.provider
+     ) proof
+      WHERE NOT ${lapsedSince(`'${APP_PROOF_PREFIX}' || proof.provider`, "proof.client_id", "proof.since")}
+      GROUP BY provider, client_id`,
+    testModeParams(),
+  );
+  return new Map(r.rows.map((p) => [appKey(p.provider, p.client_id), new Date(p.since).toISOString()]));
 }
 
 export async function readAccountRun(engine: Engine, accountId: string): Promise<AccountRunRecord | null> {
   return getRecipeState<AccountRunRecord>(engine, accountRunRecipeId(accountId), LAST_RUN_KEY);
+}
+
+/** Why a run stopped that is a failure, not a cap, a pause or work left for later. */
+const FAILED_STOPS: ReadonlySet<SyncStopReason> = new Set([
+  "credentials_unavailable", "client_rejected", "forbidden", "fetch_failed", "source_outage", "items_failed", "deletions_failed", "listing_stalled", "run_failed",
+]);
+
+/**
+ * The accounts that wait for the owner, as a condition on `connector_accounts a`
+ * with its parameters numbered from `from`: one to reconnect, one in error,
+ * held items or deletions, contacts that wait for their first look, or a sync
+ * whose last run failed with none finished clean for a day (one refused
+ * request between good runs is no failing sync). The page's own rule
+ * (admin/src/lib/automation.ts accountView).
+ */
+function needsOwner(from: number, now: number): { sql: string; params: unknown[] } {
+  return {
+    sql: `(a.status IN ('needs_reconnect', 'error')
+      OR EXISTS (SELECT 1 FROM connector_items i WHERE i.account_id = a.id AND ${HELD_FOR_OWNER})
+      OR (a.status = 'active' AND a.member_id IS NULL AND a.config->>'${CONTACTS_CONFIRMED}' IS DISTINCT FROM 'true'
+          AND ((a.provider = 'google' AND '${GOOGLE_CONTACTS_SERVICE}' = ANY(a.services))
+            OR (a.provider = 'microsoft' AND '${OUTLOOK_CONTACTS_SERVICE}' = ANY(a.services))))
+      OR (a.status = 'active' AND a.enabled AND (a.last_success_at IS NULL OR a.last_success_at < $${from}::timestamptz)
+          AND EXISTS (SELECT 1 FROM recipe_state r WHERE r.recipe_id = '${ACCOUNT_RUN_RECIPE_PREFIX}' || a.id::text
+                       AND r.key = '${LAST_RUN_KEY}' AND r.value->>'stop_reason' = ANY($${from + 1}::text[]))))`,
+    params: [new Date(now - DAY_MS).toISOString(), [...FAILED_STOPS]],
+  };
+}
+
+/** One page of the accounts that wait for the owner, in the order of the whole list. */
+export async function listAccountsNeedingOwner(engine: Engine, opts: { limit: number; cursor?: string | null }, now: number = Date.now()): Promise<AccountPage> {
+  return listAccountsPage(engine, { ...opts, only: needsOwner(6, now) });
+}
+
+export async function countAccountsNeedingOwner(engine: Engine, now: number = Date.now()): Promise<number> {
+  const c = needsOwner(1, now);
+  // scope: operator-only how many accounts wait for the owner, for the admin connectors page
+  const r = await engine.query<{ n: number | string }>(`SELECT COUNT(*)::int AS n FROM connector_accounts a WHERE ${c.sql}`, c.params);
+  return Number(r.rows[0]!.n);
 }
 
 export async function forgetAccountRun(engine: Engine, accountId: string): Promise<void> {
@@ -126,7 +237,8 @@ export interface GrantExpiryInput {
   reconnect_since: string | null;
 }
 
-export function grantExpiry(a: GrantExpiryInput, grantedAt: string | null, now: number): GrantExpiry | null {
+/** `provenSince`: the consent of a grant of the same app that outlived the limit, if there is one. It silences the advance warning only. */
+export function grantExpiry(a: GrantExpiryInput, grantedAt: string | null, now: number, provenSince: string | null = null): GrantExpiry | null {
   const days = TEST_MODE_GRANT_DAYS[a.provider];
   const granted = grantedAt === null ? Number.NaN : Date.parse(grantedAt);
   if (days === undefined || !Number.isFinite(granted)) return null;
@@ -137,11 +249,12 @@ export function grantExpiry(a: GrantExpiryInput, grantedAt: string | null, now: 
   const base = { granted_at: new Date(granted).toISOString(), expires_at: new Date(expires).toISOString(), days };
   if (a.status === "active") {
     if (now > expires + UPCOMING_GRACE_MS) return null;
+    if (provenSince !== null && granted >= Date.parse(provenSince)) return null;
     return { ...base, state: "upcoming", due_soon: now - granted >= GRANT_WARN_DAYS * DAY_MS };
   }
   if (a.status === "needs_reconnect") {
     const since = a.reconnect_since === null ? Number.NaN : Date.parse(a.reconnect_since);
-    if (!Number.isFinite(since) || since - granted < GRANT_LAPSE_MIN_DAYS * DAY_MS) return null;
+    if (!Number.isFinite(since) || since - granted < GRANT_LAPSE_MIN_DAYS * DAY_MS || since - expires > APP_LAPSE_GRACE_DAYS * DAY_MS) return null;
     return { ...base, state: "lapsed", due_soon: false };
   }
   return null;
@@ -214,10 +327,12 @@ export async function listAccountStatus(engine: Engine, now: number = Date.now()
   );
   const grantedAt = new Map(grants.rows.map((g) => [g.account_id, new Date(g.created_at).toISOString()]));
   const runs = await readAccountRuns(engine, ids);
+  const proven = await provenApps(engine);
   const out: AccountStatus[] = [];
   for (const a of accounts) {
     const notice = notices.find((n) => n.account_id === a.id && n.kind === "needs_reconnect");
     const needsReconnect = a.status === "needs_reconnect" || notice !== undefined;
+    const clientId = a.config[OAUTH_CLIENT_ID];
     const reconnectSince = !needsReconnect ? null : notice ? new Date(notice.created_at).toISOString() : a.updated_at;
     out.push({
       id: a.id,
@@ -237,6 +352,7 @@ export async function listAccountStatus(engine: Engine, now: number = Date.now()
         { provider: a.provider, status: needsReconnect ? "needs_reconnect" : a.status, last_success_at: a.last_success_at, reconnect_since: reconnectSince },
         grantedAt.get(a.id) ?? null,
         now,
+        typeof clientId === "string" ? proven.get(appKey(a.provider, clientId)) ?? null : null,
       ),
     });
   }

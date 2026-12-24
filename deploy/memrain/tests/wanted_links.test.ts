@@ -60,6 +60,16 @@ describe("wanted links", () => {
     expect(await wantedRows()).toEqual([]);
   });
 
+  it("a shell test or an embedded file is no wanted page, unless a page has that name", async () => {
+    await write("notes/ops", 'Run [[ -f foo.txt ]], [[ ! -d /tmp/x ]], [[ $a == b ]], [[ "$b" = c ]] or [[ $n -gt 3 ]]. See ![[logo.png]], [[files/report.PDF]], [[v1.2 release]], [[Dr. Who]] and [[node.js]].');
+    expect((await wantedRows()).map((r) => r.target_slug)).toEqual(["dr-who", "nodejs", "v12-release"]);
+    expect((await edges("notes/ops")).map((e) => e.target)).toEqual(["dr-who", "nodejs", "v12-release"]);
+
+    await putPage(storage, { slug: "logopng", markdown_body: "A page about the logo file." });
+    await write("notes/ops", "See ![[logo.png]].");
+    expect(await edges("notes/ops")).toEqual([{ target: "logopng", resolution: "qualified" }]);
+  });
+
   it("a dangling wikilink is moved onto the namespaced page that takes its name", async () => {
     await write("notes/a", "Met [[Alice Smith]] today.");
     expect(await edges("notes/a")).toEqual([{ target: "alice-smith", resolution: "unqualified" }]);

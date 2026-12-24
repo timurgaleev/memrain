@@ -15,7 +15,9 @@
  * fact put back gets its embedding again from the cycle's embed-facts phase).
  * The first read locks its rows until the merge commits, and the record keeps
  * only the merge's own work: a row another writer adds to the kept page in
- * between is never recorded, so an undo never removes it.
+ * between is never recorded, so an undo never removes it. A row that arrived
+ * after the first read and that the merge changed all the same has no values
+ * from before: the merge throws MergeRacedError and runs again.
  *
  * `undoMerge` puts every recorded row back exactly, in one transaction, and
  * brings the folded page back, but only when nothing the merge changed has
@@ -48,12 +50,12 @@ interface Scope {
   where: string;
 }
 
-/** The facts of both pages: the rows that refer to one go with it when the merge drops it as a duplicate. */
-const PAGE_FACTS = "(SELECT f.id FROM entity_facts f WHERE f.source_id = $3 AND (f.entity_slug IN ($1, $2) OR f.source_markdown_slug IN ($1, $2)))";
+/** The facts about or taken from both pages: the rows that refer to one go with it when the merge drops it as a duplicate. */
+const PAGE_FACTS = "(SELECT f.id FROM entity_facts f WHERE f.source_id = $3 AND (f.entity_slug IN ($1, $2) OR f.source_markdown_slug IN ($1, $2) OR f.source_slug IN ($1, $2)))";
 
 const SCOPES: readonly Scope[] = [
   // With the facts of other pages that point (superseded_by) at one of them: dropping it clears that pointer (SET NULL).
-  { table: "entity_facts", key: "id", where: `source_id = $3 AND (entity_slug IN ($1, $2) OR source_markdown_slug IN ($1, $2)) OR superseded_by IN ${PAGE_FACTS}` },
+  { table: "entity_facts", key: "id", where: `source_id = $3 AND (entity_slug IN ($1, $2) OR source_markdown_slug IN ($1, $2) OR source_slug IN ($1, $2)) OR superseded_by IN ${PAGE_FACTS}` },
   // Dropping a duplicate fact deletes its trust proposals (ON DELETE CASCADE) and clears a loop's pointer to it (SET NULL).
   { table: "trust_proposals", key: "id", where: `(target_id IN ${PAGE_FACTS} OR related_id IN ${PAGE_FACTS})` },
   { table: "open_loops", key: "id", compare: "changed", where: `fact_id IN ${PAGE_FACTS}` },
@@ -76,6 +78,13 @@ export interface TableChanges {
 export type MergeChanges = Record<string, TableChanges>;
 export type MergeSnapshot = Record<string, Row[]>;
 
+/** The merge changed or dropped a row that was not there when it read what it would change. */
+export class MergeRacedError extends Error {
+  constructor(fromSlug: string, toSlug: string) {
+    super(`the rows of ${fromSlug} and ${toSlug} kept changing while they were merged; nothing was merged, try again`);
+  }
+}
+
 const COLUMN_RE = /^[a-z_][a-z0-9_]*$/;
 const HEAVY_TYPES = ["vector", "halfvec", "sparsevec", "tsvector"];
 
@@ -97,10 +106,11 @@ async function skippedColumns(tx: Engine): Promise<Map<string, string[]>> {
  * `lock`, the rows are locked until the merge commits, so no other writer
  * changes or deletes one of them between the two reads. With `since` (the
  * first read), the rows it held are read again by id too, so a row the merge
- * moved out of the scope's terms (a loop whose fact went) still shows up.
+ * moved out of the scope's terms (a loop whose fact went) still shows up;
+ * `written` collects the rows this transaction itself wrote.
  */
 export async function snapshotMerge(
-  tx: Engine, fromSlug: string, toSlug: string, sourceId: string, opts: { lock?: boolean; since?: MergeSnapshot } = {},
+  tx: Engine, fromSlug: string, toSlug: string, sourceId: string, opts: { lock?: boolean; since?: MergeSnapshot; written?: Set<Row> } = {},
 ): Promise<MergeSnapshot> {
   const skip = await skippedColumns(tx);
   const out: MergeSnapshot = {};
@@ -112,11 +122,12 @@ export async function snapshotMerge(
       byId = " OR t.id = ANY($5::bigint[])";
     }
     // scope: upstream the merge already confined both pages to one source; this reads the rows it moves
-    const r = await tx.query<{ row: Row }>(
-      `SELECT to_jsonb(t) - $4::text[] AS row FROM ${s.table} t WHERE (${s.where})${byId}${opts.lock ? " FOR UPDATE" : ""}`,
+    const r = await tx.query<{ row: Row; own: boolean }>(
+      `SELECT to_jsonb(t) - $4::text[] AS row, t.xmin = pg_current_xact_id()::xid AS own FROM ${s.table} t WHERE (${s.where})${byId}${opts.lock ? " FOR UPDATE" : ""}`,
       params,
     );
     out[s.table] = r.rows.map((x) => x.row);
+    for (const x of r.rows) if (x.own) opts.written?.add(x.row);
   }
   return out;
 }
@@ -166,6 +177,15 @@ export function diffSnapshots(before: MergeSnapshot, after: MergeSnapshot, fromS
     if (changes.updated.length + changes.deleted.length + changes.inserted.length) out[s.table] = changes;
   }
   return out;
+}
+
+/** Whether the merge wrote a row (`written`) that was not in its first read and that its record does not hold as added. */
+export function wroteUnrecorded(before: MergeSnapshot, after: MergeSnapshot, written: ReadonlySet<Row>, changes: MergeChanges): boolean {
+  return SCOPES.some((s) => {
+    const key = (r: Row) => (s.key === "id" ? String(r.id) : rowKey(r));
+    const known = new Set([...(before[s.table] ?? []), ...(changes[s.table]?.inserted ?? [])].map(key));
+    return (after[s.table] ?? []).some((r) => written.has(r) && !known.has(key(r)));
+  });
 }
 
 function pick(r: Row, cols: string[]): Row {

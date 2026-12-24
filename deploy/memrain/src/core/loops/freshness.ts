@@ -8,14 +8,13 @@
  * done" says little after a week. Such a loop counts as current only while
  *   - its page was active within the window (MEMRAIN_LOOPS_FRESH_DAYS, 7 days
  *     by default, counted in whole UTC days: activity on the day N days ago
- *     still counts; a later revision of the page that names the item again
- *     counts as activity on that day, extract.ts), or
+ *     still counts; naming an open item again is no activity, extract.ts), or
  *   - it has a due date that is ahead or at most DUE_GRACE_DAYS past.
  * Every other one is closed as `stale`, closed_by `staleness`, with the reason
  * "older than N days with no follow-up"; the owner sees it under What Memrain
  * set aside and can bring it back (set-aside.ts). A loop the owner brought back
- * (kept_at, migration 250) is left alone until a newer revision moves its
- * activity past that moment.
+ * (kept_at, migration 250) is left alone; one set aside here comes back as of
+ * today when a newer revision of its page names it again.
  *
  * Run by the loops_sweep and loops_extract daemons for each source they visit,
  * and by `memrain waiting freshness [--dry-run]`. Free: SQL only.

@@ -85,6 +85,15 @@ describe("attendee parsing", () => {
     expect(extractAttendees("**Alice Smith** (00:01): sorry, I missed the start", {})).toEqual([]);
   });
 
+  // Value: protects=notes saved with Windows line endings name the same people as the same notes with Unix ones, and a
+  // Speakers list counts as an attendee list; fails_when=a line keeps its carriage return, so no pattern matches its end.
+  it("reads notes with Windows line endings and a Speakers list", () => {
+    expect(extractAttendees(NOTE.replace(/\n/g, "\r\n"), {})).toEqual(extractAttendees(NOTE, {}));
+    expect(extractAttendees("# Sync\r\n\r\nAttendees: Ana Lee, Bob Ray\r\n\r\nWe met.\r\n", {})).toEqual([{ name: "Ana Lee" }, { name: "Bob Ray" }]);
+    expect(extractAttendees("Speakers: Ana Lee, Bob Ray", {})).toEqual([{ name: "Ana Lee" }, { name: "Bob Ray" }]);
+    expect(extractAttendees("## Speakers\n- Ana Lee\n- Bob Ray", {})).toEqual([{ name: "Ana Lee" }, { name: "Bob Ray" }]);
+  });
+
   it("ends an attendee list at any heading, a deeper one too", () => {
     expect(extractAttendees("## Attendees\n- Ana Lee\n### Action items\n- Bob Stone", {})).toEqual([{ name: "Ana Lee" }]);
   });

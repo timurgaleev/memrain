@@ -247,7 +247,7 @@ export function accountStatusLine(a: AccountStatus, privateInSharedSource = 0): 
   ];
   const lines = [`${head}, ${parts.join(", ")}`];
   if (a.needs_reconnect) {
-    lines.push(`  needs a reconnect since ${a.reconnect_since}${a.status_reason ? ` (${a.status_reason})` : ""}: reconnect it on the admin Connections page; its data and cursors are kept`);
+    lines.push(`  needs a reconnect since ${a.reconnect_since}${a.status_reason ? ` (${a.status_reason})` : ""}: reconnect it on the admin Sources page; its data and cursors are kept`);
   }
   if (a.grant_expiry) lines.push(`  ${grantExpiryText(a.grant_expiry)}`);
   if (privateInSharedSource > 0) {

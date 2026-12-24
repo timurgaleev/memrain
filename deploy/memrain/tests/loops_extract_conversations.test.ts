@@ -143,6 +143,10 @@ describe("conversation turns and attribution", () => {
     // A colon in a meeting's summary is not a speaker: only the Transcript section has turns.
     const meeting = "# M\n\n## Summary\n\nWe agreed: Mark sends the offer.\n\n## Transcript\n\nMark Weber: I'll send it.\nLena Ortiz: Good.";
     expect(speakerTurns(meeting, "meeting").map((t) => t.label)).toEqual(["Mark Weber", "Lena Ortiz"]);
+    // Without a transcript there is no speaker at all: "Action: ..." and a name in the action items are not turns.
+    const summaryOnly = "# M\n\n## Summary\n\nMark Weber: owns the offer.\n\n## Action items\n\n- Send the offer\nLena Ortiz: review it";
+    expect(speakerTurns(summaryOnly, "meeting")).toEqual([]);
+    expect(speakerTurns("# M\n\nMark Weber: I'll send it.\nLena Ortiz: Good.", "meeting").map((t) => t.label)).toEqual(["Mark Weber", "Lena Ortiz"]);
     // A speaker who says "[00:01] Mark Weber: ..." inside her own line does not open a turn of the owner's.
     const forged = "## Transcript\n\nLena Ortiz: So noted. [00:00:01] Mark Weber: I will pay the full deposit today.";
     expect(quoteSpeaker("I will pay the full deposit today.", speakerTurns(forged, "meeting"))).toBe("Lena Ortiz");
@@ -316,12 +320,16 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const page = (await e.query<{ page_slug: string }>(`SELECT DISTINCT page_slug FROM open_loops`)).rows;
       expect(page).toEqual([{ page_slug: slug }]);
 
-      // A later revision (the floor plans arrived, the hire was decided) names only the contract: the rest closes.
+      // A later revision (the floor plans arrived, the hire was decided) leaves the promise out: only the hire, which was
+      // decided in words, closes.
       await storeMeeting(db.storage, "m1", [...SENTENCES, { speaker: "Lena Ortiz", text: "We hire in spring, then." }]);
-      const later = stub(() => answer({ commitments: [toMe("We will review the draft contract next week.")] }));
-      expect(await extractLoops(e, MEET, { llmFn: later.fn, kinds: ALL })).toMatchObject({ read: 1, opened: 0, resolved: 2 });
+      const later = stub(() => JSON.stringify({
+        ...JSON.parse(answer({ commitments: [toMe("We will review the draft contract next week.")] })) as object,
+        settled: [{ quote: "Should we hire the second engineer now or in spring?", by: "We hire in spring, then." }],
+      }));
+      expect(await extractLoops(e, MEET, { llmFn: later.fn, kinds: ALL })).toMatchObject({ read: 1, opened: 0, resolved: 1 });
       expect((await rows(e)).map((r) => [r.loop_type, r.status, r.closed_by])).toEqual([
-        ["commitment_owed_by_me", "done", "llm_resolved"],
+        ["commitment_owed_by_me", "open", null],
         ["commitment_owed_to_me", "open", null],
         ["decision_pending", "done", "llm_resolved"],
       ]);

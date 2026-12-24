@@ -22,21 +22,27 @@ import { randomBytes } from "node:crypto";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { collect } from "./helpers/collections.ts";
 import { EXPIRED_400, EXPIRED_410, graphContact, graphContactsFetch, peopleFetch, person, type GraphContactsWorld, type PeopleWorld } from "./helpers/contacts-fakes.ts";
+import { GOOGLE_ACCESS_TOKEN } from "./helpers/google-calendar-fake.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { putPage } from "../src/core/pages.ts";
 import { setSourceOwnerOnly } from "../src/core/owner-only.ts";
 import { kekFromBytes } from "../src/core/connectors/vault.ts";
-import { getAccount, setAccountEnabled, type ConnectorAccount } from "../src/core/connectors/accounts.ts";
+import { getAccount, renewCredential, setAccountEnabled, storeCredential, type ConnectorAccount } from "../src/core/connectors/accounts.ts";
 import { completeConnect, connectorCallbackUri, startConnect, type ConnectDeps } from "../src/core/connectors/oauth-connect.ts";
 import { builtinProviders, ProviderRegistry } from "../src/core/connectors/providers.ts";
 import { runConnectorSync } from "../src/core/connectors/sync-engine.ts";
+import { RunEnded } from "../src/core/connectors/sync-store.ts";
 import { connectorRuntime } from "../src/core/connectors/runtime.ts";
 import { googleProvider } from "../src/core/connectors/google/provider.ts";
 import { microsoftProvider } from "../src/core/connectors/microsoft/provider.ts";
 import { GOOGLE_CONTACTS_READONLY } from "../src/core/connectors/google/contacts.ts";
 import { MICROSOFT_CONTACTS_READ } from "../src/core/connectors/microsoft/contacts.ts";
+import { handleAdminConnectors, type AdminConnectorDeps } from "../src/http/admin-connectors.ts";
 import { runConnectorsContacts } from "../src/commands/connectors-contacts.ts";
 import { identityCandidates, resettleContactIdentities } from "../src/core/connectors/contacts.ts";
+import { previewContacts } from "../src/core/connectors/contacts-preview.ts";
+import type { SyncAccount, SyncAdapter } from "../src/core/connectors/sync-engine.ts";
+import type { ConnectorClient } from "../src/core/connectors/client.ts";
 import { _resetLimitersForTesting } from "../src/core/connectors/limiter.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
 import type { Storage } from "../src/core/storage.ts";
@@ -218,6 +224,16 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
 
       // A deleted contact retires its page, its link and its review.
       const bob = await slugOf(e, "Bob Stone");
+      // Both go in the page's own transaction, before its last check: a run that lost the account takes nothing from the next.
+      const { rt } = runtime(storage, fetch, T0 + HOUR);
+      let left = -1;
+      await expect(rt.depsFor((await rt.loadAccount(account.id))!).onUpstreamDelete!(storage, { accountId: account.id, sourceId: SOURCE, externalId: "c2", pageSlug: bob }, async (tx) => {
+        left = (await reviews(tx)).length;
+        throw new Error("run ended");
+      })).rejects.toThrow("run ended");
+      expect(left).toBe(0);
+      expect((await reviews(e)).map((r) => r.contact_slug)).toEqual([bob]);
+      expect((await contactPages(e)).find((p) => p.slug === bob)!.deleted).toBe(false);
       book = { ...book, delta: () => ({ status: 200, body: { connections: [person({ id: "c2", deleted: true })], nextSyncToken: "sync-2" } }) };
       await run(storage, fetch, account.id, T0 + HOUR);
       expect((await contactPages(e)).find((p) => p.slug === bob)!.deleted).toBe(true);
@@ -248,6 +264,233 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     }
   });
 
+  // Value: protects=the admin's first look at contacts passes the command line's checks, and one request confirms it and
+  // switches the account on; fails_when=a GET lists or renews, a malformed, stale or missing value confirms, a change to
+  // the account between the look and the confirmation is overwritten, a repeat logs twice, or a member's or a mail
+  // account answers; why_new=the confirmation and the switch were two requests on an unlocked snapshot; seam=none
+  it("the admin sees what the first sync would do, and one request confirms it and switches the account on", async () => {
+    const db = await open();
+    const { storage } = db;
+    const e = storage.engine();
+    try {
+      await seedPeople(storage);
+      let connections = [ANA, BOB, CY, DESK];
+      let onList: () => Promise<void> = async () => {};
+      const world: PeopleWorld = {
+        calls: [], grantedScope: `openid https://www.googleapis.com/auth/userinfo.email ${GOOGLE_CONTACTS_READONLY}`,
+        connections: () => ({ status: 200, body: { connections, nextSyncToken: "sync-1", totalPeople: connections.length } }),
+      };
+      const people = peopleFetch(world);
+      const fetch: typeof people = async (...args) => {
+        const res = await people(...args);
+        if (String(args[0]).includes("/connections")) await onList();
+        return res;
+      };
+      const account = await connect(storage, "google", fetch);
+      await setAccountEnabled(e, account.id, false);
+      const deps: AdminConnectorDeps = {
+        storage, adminSessionId: () => SESSION, status: () => ({ enabled: true, kekId: kek.id, reason: null }), kek: () => kek,
+        providers: runtime(storage, fetch, T0).providers, fetch, env: ENV,
+      };
+      const ask = async (path: string, body?: unknown) => {
+        const url = new URL(`https://brain.example.test/admin/api/connectors${path}`);
+        const res = await handleAdminConnectors(new Request(url.href, body === undefined ? {} : {
+          method: "POST", headers: { origin: url.origin, "content-type": "application/json" }, body: JSON.stringify(body),
+        }), url, deps);
+        return res === null ? { status: 404, body: {} as Record<string, any> } : { status: res.status, body: await res.json() as Record<string, any> };
+      };
+      const path = `/accounts/${account.id}/contacts`;
+      const stored = async () => {
+        const a = (await getAccount(e, account.id))!;
+        return [a.config["contacts_confirmed"] ?? null, a.enabled];
+      };
+      const audits = () => rows(e, `SELECT actor FROM connector_audit WHERE action = 'contacts_confirmed' AND account_id = $1`, [account.id]);
+
+      expect((await ask("")).body).toMatchObject({ attention_total: 1, accounts: [{ id: account.id, contacts_confirmed: false }] });
+      // Looking can renew the account's credential, so a plain GET never does it.
+      const quiet = world.calls.length;
+      expect((await ask(path)).status).toBe(404);
+      expect(world.calls.length).toBe(quiet);
+
+      const look = await ask(`${path}/preview`, {});
+      expect(look).toMatchObject({ status: 200, body: { ok: true, preview: { confirmed: false, contacts: 4, would_create: 4, would_link: 1, ambiguous: 1 } } });
+      expect(await contactPages(e)).toEqual([]);
+      const shown = (l: typeof look) => ({ plan_hash: l.body.preview.plan_hash, revision: l.body.revision });
+
+      // A value no preview could have shown is refused before the provider is asked anything.
+      const before = world.calls.length;
+      for (const bad of [{}, { ...shown(look), plan_hash: "nope" }, { ...shown(look), revision: 7 }, { plan_hash: shown(look).plan_hash }]) {
+        expect((await ask(path, bad)).status).toBe(400);
+      }
+      expect(world.calls.length).toBe(before);
+
+      // The address book changed after the look: the old value no longer confirms, and nothing starts.
+      connections = [ANA, BOB, CY];
+      expect(await ask(path, shown(look))).toMatchObject({ status: 409, body: { error: "stale_plan", preview: { contacts: 3 } } });
+      expect(await stored()).toEqual([null, false]);
+
+      // The account changed after the look, and once more while the confirmation was listing: 409, nothing written.
+      const again = await ask(`${path}/preview`, {});
+      await e.query(`UPDATE connector_accounts SET status = 'paused' WHERE id = $1`, [account.id]);
+      expect((await ask(path, shown(again))).status).toBe(409);
+      await e.query(`UPDATE connector_accounts SET status = 'active' WHERE id = $1`, [account.id]);
+      onList = async () => { await e.query(`UPDATE connector_accounts SET status = 'revoked' WHERE id = $1`, [account.id]); };
+      expect(await ask(path, shown(again))).toMatchObject({ status: 409, body: { error: "account_changed" } });
+      expect(await stored()).toEqual([null, false]);
+      expect(await audits()).toEqual([]);
+      onList = async () => {};
+      await e.query(`UPDATE connector_accounts SET status = 'active' WHERE id = $1`, [account.id]);
+
+      // One request confirms and switches on; the same one again changes nothing and logs nothing.
+      expect(await ask(path, shown(again))).toMatchObject({ status: 200, body: { ok: true, enabled: true } });
+      expect(await stored()).toEqual([true, true]);
+      expect(await ask(path, shown(again))).toMatchObject({ status: 200, body: { ok: true, enabled: true } });
+      expect(await audits()).toEqual([{ actor: "admin" }]);
+      expect((await ask("")).body).toMatchObject({ attention_total: 0, accounts: [{ contacts_confirmed: true, enabled: true }] });
+
+      await e.query(`UPDATE connector_accounts SET services = '{gmail}' WHERE id = $1`, [account.id]);
+      expect(await ask(`${path}/preview`, {})).toMatchObject({ status: 400, body: { error: "no_contacts" } });
+      await e.query(`INSERT INTO members (id, display_name) VALUES ('anna', 'Anna')`);
+      await e.query(`UPDATE connector_accounts SET member_id = 'anna' WHERE id = $1`, [account.id]);
+      expect(await ask(`${path}/preview`, {})).toMatchObject({ status: 409, body: { error: "member_source" } });
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("a look made before a reconnect confirms nothing after it, and a renewed token changes nothing", async () => {
+    // Value: protects=sync starts only for the access the owner looked at; fails_when=a reconnect that keeps every other
+    // value of the account passes for the same account, or a renewal asks for a new look; why_new=the check above
+    // changes the account row, which a reconnect may leave as it was; seam=none
+    const db = await open();
+    const { storage } = db;
+    const e = storage.engine();
+    try {
+      let onList: () => Promise<void> = async () => {};
+      const world: PeopleWorld = {
+        calls: [], grantedScope: `openid https://www.googleapis.com/auth/userinfo.email ${GOOGLE_CONTACTS_READONLY}`,
+        connections: () => ({ status: 200, body: { connections: [ANA, BOB], nextSyncToken: "sync-1", totalPeople: 2 } }),
+      };
+      const people = peopleFetch(world);
+      const fetch: typeof people = async (...args) => {
+        const res = await people(...args);
+        if (String(args[0]).includes("/connections")) await onList();
+        return res;
+      };
+      const account = await connect(storage, "google", fetch);
+      await setAccountEnabled(e, account.id, false);
+      const deps: AdminConnectorDeps = {
+        storage, adminSessionId: () => SESSION, status: () => ({ enabled: true, kekId: kek.id, reason: null }), kek: () => kek,
+        providers: runtime(storage, fetch, T0).providers, fetch, env: ENV,
+      };
+      const ask = async (path: string, body: unknown) => {
+        const url = new URL(`https://brain.example.test/admin/api/connectors/accounts/${account.id}/contacts${path}`);
+        const res = (await handleAdminConnectors(new Request(url.href, {
+          method: "POST", headers: { origin: url.origin, "content-type": "application/json" }, body: JSON.stringify(body),
+        }), url, deps))!;
+        return { status: res.status, body: await res.json() as Record<string, any> };
+      };
+      const shown = (l: Awaited<ReturnType<typeof ask>>) => ({ plan_hash: l.body.preview.plan_hash, revision: l.body.revision });
+      const tokens = { access_token: GOOGLE_ACCESS_TOKEN, refresh_token: "test-refresh-2" };
+      const later = new Date(Date.now() + HOUR);
+      const reconnect = () => storeCredential(e, kek, account, tokens, { scopes: [GOOGLE_CONTACTS_READONLY], expiresAt: later });
+
+      // Reconnected after the look: refused before anything is listed.
+      const old = await ask("/preview", {});
+      await reconnect();
+      const before = world.calls.length;
+      expect(await ask("", shown(old))).toMatchObject({ status: 409, body: { error: "account_changed" } });
+      expect(world.calls.length).toBe(before);
+
+      // Reconnected while the confirmation lists. A look asked for after that does not join the older listing.
+      const look = await ask("/preview", {});
+      let after: ReturnType<typeof ask> | undefined;
+      let listings = 0;
+      onList = async () => {
+        if (++listings > 1) return;
+        await reconnect();
+        after = ask("/preview", {});
+        // Joined to this listing, it would wait for itself.
+        await Promise.race([after, new Promise((r) => setTimeout(r, 1000))]);
+      };
+      expect(await ask("", shown(look))).toMatchObject({ status: 409, body: { error: "account_changed" } });
+      expect(listings).toBe(2);
+      expect((await getAccount(e, account.id))!.enabled).toBe(false);
+      expect(await rows(e, `SELECT 1 FROM connector_audit WHERE action = 'contacts_confirmed'`)).toEqual([]);
+
+      // A renewal is the same access: before the confirmation, and while it lists.
+      onList = async () => { expect(await renewCredential(e, kek, account, tokens, { expiresAt: later })).toBe(true); };
+      expect(await renewCredential(e, kek, account, tokens, { expiresAt: later })).toBe(true);
+      expect(await ask("", shown(await after!))).toMatchObject({ status: 200, body: { ok: true, enabled: true } });
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("two looks at one account at once list its address book once", async () => {
+    // Value: protects=a second click or tab does not list the same address book again; fails_when=each request starts
+    // its own listing; why_new=nothing covered two requests at once; seam=none
+    const db = await open();
+    const { storage } = db;
+    try {
+      const world: PeopleWorld = {
+        calls: [], grantedScope: `openid https://www.googleapis.com/auth/userinfo.email ${GOOGLE_CONTACTS_READONLY}`,
+        connections: () => ({ status: 200, body: { connections: [ANA, BOB], nextSyncToken: "sync-1", totalPeople: 2 } }),
+      };
+      const fetch = peopleFetch(world);
+      const account = await connect(storage, "google", fetch);
+      const deps: AdminConnectorDeps = {
+        storage, adminSessionId: () => SESSION, status: () => ({ enabled: true, kekId: kek.id, reason: null }), kek: () => kek,
+        providers: runtime(storage, fetch, T0).providers, fetch, env: ENV,
+      };
+      const look = async () => {
+        const url = new URL(`https://brain.example.test/admin/api/connectors/accounts/${account.id}/contacts/preview`);
+        return (await handleAdminConnectors(new Request(url.href, { method: "POST", headers: { origin: url.origin }, body: "{}" }), url, deps))!.status;
+      };
+      const before = world.calls.length;
+      expect(await Promise.all([look(), look(), look()])).toEqual([200, 200, 200]);
+      expect(world.calls.length - before).toBe(1);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("counts 5,000 contacts in a fixed number of statements, by the same rule as one contact", async () => {
+    // Value: protects=the preview of a full address book stays cheap and says what the sync would do; fails_when=a
+    // statement runs per contact, or the batched match differs from the single one; why_new=the other tests preview
+    // four contacts; seam=none
+    const db = await open();
+    try {
+      await registerSource(db.storage.engine(), { id: SOURCE, kind: "contacts", pathPrefix: "people/" });
+      await seedPeople(db.storage);
+      const truths = [
+        { emails: ["ana@example.net"], phones: [] }, { emails: [], phones: ["+1 555 010 2000"] },
+        { emails: ["dana@example.net", "ana@example.net"], phones: [] }, { emails: ["nobody@example.org"], phones: [] }, { emails: ["info@example.net"], phones: [] },
+      ];
+      const items = Array.from({ length: 5000 }, (_, i) => ({
+        slug: `people/contact-${i.toString(16).padStart(16, "0")}`, title: `Contact ${i}`, body: "x", truth: truths[i % truths.length]!,
+      }));
+      await putPage(db.storage, { slug: items[0]!.slug, type: "person", title: "Contact 0", markdown_body: "x", source_id: SOURCE });
+      const adapter = {
+        page: async ({ page }: { page: number }) => ({ ok: true, items: items.slice(page * 1000, (page + 1) * 1000), checkpoint: null, done: page === 4 }),
+      } as unknown as SyncAdapter;
+      let statements = 0;
+      const e = db.storage.engine();
+      const counted = new Proxy(e, {
+        get(t, k) {
+          const v = Reflect.get(t, k) as unknown;
+          if (k === "query") return (...args: Parameters<Engine["query"]>) => { statements++; return t.query(...args); };
+          return typeof v === "function" ? v.bind(t) : v;
+        },
+      });
+      const p = await previewContacts(counted, adapter, {} as ConnectorClient, { id: "a", sourceId: SOURCE } as SyncAccount);
+      expect(p).toMatchObject({ contacts: 5000, would_create: 4999, would_update: 1, would_link: 1000, ambiguous: 2000, no_match: 1000, no_keys: 1000, truncated: false });
+      expect(statements).toBeLessThanOrEqual(21);
+    } finally {
+      await db.close();
+    }
+  });
+
   it("a contact page gone without its cleanup loses its link and review at the next resettle", async () => {
     // Value: protects=no same_as link or owner review outlives its contact page; fails_when=cleanup runs only in the
     // upstream-delete hook, so a crash after the soft delete (or a purge) leaves both; why_new=the sync tests delete
@@ -268,6 +511,56 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await resettleContactIdentities(e, SOURCE);
       expect(await rows(e, `SELECT 1 FROM links WHERE link_source = 'contacts'`)).toEqual([]);
       expect(await rows(e, `SELECT 1 FROM contact_identity_reviews`)).toEqual([]);
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("a run that ends while contacts are linked again writes nothing more, and the next one finishes the pass", async () => {
+    // Value: protects=a paused, disconnected or superseded run changes no contact link, and the contacts it did not reach
+    // are still rechecked; fails_when=a write skips the run's fence, RunEnded fails the job, or the stopped pass counts as
+    // done; why_new=the retention sweep's fence is tested, not the contacts step after it; seam=none
+    const db = await open();
+    const { storage } = db;
+    const e = storage.engine();
+    try {
+      await seedPeople(storage);
+      const fetch = peopleFetch({
+        calls: [], grantedScope: `openid https://www.googleapis.com/auth/userinfo.email ${GOOGLE_CONTACTS_READONLY}`,
+        connections: () => ({ status: 200, body: { connections: [ANA, BOB, CY, DESK], nextSyncToken: "sync-1" } }),
+      });
+      const account = await connect(storage, "google", fetch);
+      const dry = await dryRun(storage, fetch, account.id);
+      expect((await dryRun(storage, fetch, account.id, { apply: true, planHash: String(dry.out.plan_hash) })).code).toBe(0);
+      await run(storage, fetch, account.id);
+      const { rt } = runtime(storage, fetch, T0);
+      const sweep = rt.depsFor((await rt.loadAccount(account.id))!).sweepRetention!;
+      const written = async () => ({
+        links: (await rows<{ person: string }>(e, `SELECT target_slug AS person FROM links WHERE link_source = 'contacts' ORDER BY 1`)).map((r) => r.person),
+        config: await rows(e, `SELECT key, value FROM config WHERE key LIKE 'contacts.resettle%' ORDER BY key`),
+      });
+      const declare = async (ana: boolean) => {
+        await putPage(storage, { slug: "people/ana-lee", type: "person", title: "Ana Lee", markdown_body: "Ana.", compiled_truth: ana ? { email: "ana@example.net" } : { email: "ana@example.org" } });
+        await putPage(storage, { slug: "people/cy-hale", type: "person", title: "Cy Hale", markdown_body: "Cy.", compiled_truth: ana ? {} : { email: "cy@example.org" } });
+      };
+      // The run ends at its first check, at its second, and so on until a pass gets through.
+      let finished = false;
+      for (let checks = 0; !finished; checks++) {
+        expect(checks).toBeLessThan(20);
+        const ana = checks % 2 === 1;
+        await declare(ana);
+        const before = await written();
+        let left = checks;
+        finished = true;
+        expect(await sweep(storage, async () => {
+          if (left-- <= 0) { finished = false; throw new RunEnded(); }
+        })).toBe(0);
+        // The retention sweep checks once itself: a run that ended there, or right after it, leaves everything as it was.
+        if (checks <= 1) expect([checks, await written()]).toEqual([checks, before]);
+        await sweep(storage, async () => {});
+        // Whatever the cut pass reached, the next one leaves every contact as the person pages say.
+        expect([checks, (await written()).links]).toEqual([checks, [ana ? "people/ana-lee" : "people/cy-hale"]]);
+      }
     } finally {
       await db.close();
     }

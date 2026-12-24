@@ -66,6 +66,19 @@ export function embedSkipFilterFragment(docAlias = "d"): string {
 }
 
 /**
+ * True for a chunk with content to embed. A chunk over 256 bytes counts without
+ * reading its text: `octet_length` takes the size from the TOAST pointer, while
+ * `btrim` fetches and decompresses every long chunk, which made each corpus-wide
+ * count read the whole text. The chunkers drop blank chunks, so a longer run of
+ * nothing but spaces cannot come from them; one written any other way counts as
+ * embeddable, and the embed refuses it and records the failure for doctor.
+ */
+function hasContentFragment(chunkAlias: string): string {
+  return `CASE WHEN octet_length(${chunkAlias}.content) > 256 THEN true
+             ELSE length(btrim(${chunkAlias}.content)) > 0 END`;
+}
+
+/**
  * The embeddable-chunk predicate (a boolean SQL expression, NO leading `AND`):
  * a chunk of a live document that is not code, not embed-skipped, and has
  * content to embed. The embed backfill picks its candidates with it and the
@@ -81,7 +94,7 @@ export function embeddableChunkFragment(docAlias = "d", chunkAlias = "c"): strin
   return `${docAlias}.deleted_at IS NULL AND NOT ${docAlias}.archived
         AND COALESCE(${docAlias}.frontmatter->>'kind','') <> 'code'
         AND ${embedSkipFilterFragment(docAlias)}
-        AND length(btrim(${chunkAlias}.content)) > 0`;
+        AND ${hasContentFragment(chunkAlias)}`;
 }
 
 /** The code half: a non-empty chunk of a live, unarchived, not embed-skipped code document. */
@@ -91,5 +104,5 @@ export function codeEmbeddableChunkFragment(docAlias = "d", chunkAlias = "c"): s
   return `${docAlias}.deleted_at IS NULL AND NOT ${docAlias}.archived
         AND ${docAlias}.frontmatter->>'kind' = 'code'
         AND ${embedSkipFilterFragment(docAlias)}
-        AND length(btrim(${chunkAlias}.content)) > 0`;
+        AND ${hasContentFragment(chunkAlias)}`;
 }

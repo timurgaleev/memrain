@@ -12,6 +12,7 @@ import {
   auditChange,
   capSettings,
   choiceLabel,
+  defaultText,
   classCounts,
   draftProblem,
   editMode,
@@ -19,7 +20,6 @@ import {
   writeErrorText,
   groupSettings,
   lockText,
-  notificationSettings,
   originLabel,
   relatedHits,
   stateText,
@@ -61,19 +61,30 @@ describe("stateText", () => {
   });
 });
 
+describe("defaultText", () => {
+  it("shows the value of a documented default, and says so in words when the default is not one", () => {
+    expect(defaultText("900000 (15m)")).toBe("900000");
+    expect(defaultText("`07:00`")).toBe("07:00");
+    expect(defaultText("(unset)")).toBe("Not set");
+    expect(defaultText("MEMRAIN_TIMEZONE, else Europe/Berlin")).toBe("Automatic");
+    expect(defaultText(null)).toBe("Built-in");
+  });
+});
+
 describe("origin and lock copy", () => {
   it("names every origin in plain words", () => {
     expect(originLabel(s({}))).toBe("Default");
-    expect(originLabel(s({ origin: "db" }))).toBe("Database");
-    expect(originLabel(s({ origin: "env", locked: true, lockReason: "environment" }))).toBe("Locked by environment");
-    expect(originLabel(s({ origin: "env_empty", locked: true, lockReason: "environment" }))).toBe("Locked by environment (empty)");
-    expect(originLabel(s({ locked: true, lockReason: "env_only" }))).toBe("Environment only");
+    expect(originLabel(s({ origin: "db" }))).toBe("Changed here");
+    expect(originLabel(s({ origin: "db", setAtInstall: true }))).toBe("Set at install");
+    expect(originLabel(s({ origin: "env", locked: true, lockReason: "environment" }))).toBe("Set on the server");
+    expect(originLabel(s({ origin: "env_empty", locked: true, lockReason: "environment" }))).toBe("Set on the server");
+    expect(originLabel(s({ locked: true, lockReason: "env_only" }))).toBe("Set on the server");
     expect(originLabel(s({ class: "secret", locked: true, lockReason: "secret" }))).toBe("Secret");
   });
 
   it("explains a shadowed row and the way out", () => {
     const t = lockText(s({ origin: "env_empty", value: "", locked: true, lockReason: "environment", dbValue: "1" }));
-    expect(t).toContain("database value (1) is ignored");
+    expect(t).toContain("value saved here (1) is not used");
     expect(t).toContain(".env");
     expect(lockText(s({}))).toBeNull();
     expect(lockText(s({ class: "secret", locked: true, lockReason: "secret", source: "memex/memrain-public-bearer" }))).toContain("memex/memrain-public-bearer");
@@ -115,10 +126,10 @@ describe("filters and search", () => {
 });
 
 describe("related pages", () => {
-  it("points a search for grants at Agents, saying editing is CLI-only for now", () => {
+  it("points a search for grants at Connect an app", () => {
     const hit = relatedHits("grants")[0];
     expect(hit?.route).toBe("agents");
-    expect(hit?.note).toContain("CLI-only for now, collections coming");
+    expect(hit?.note).toContain("Connect an app → Permissions");
   });
 
   it("points per-account fact extraction at Connections, and finds nothing for an empty query", () => {
@@ -192,12 +203,6 @@ describe("settings shown on their own pages", () => {
     s({ key: "MEMRAIN_SPEND_PATH_DEEP_SYNTH_MAX_USD_PER_DAY", domain: "spend", type: "string", scope: "per_spend_path" }),
     s({ key: "MEMRAIN_CHAT_BUDGET_USD", domain: "chat", type: "string" }),
   ];
-
-  it("puts every alert and notification setting on Notifications, never a hidden one", () => {
-    expect(notificationSettings(list).map((x) => x.key)).toEqual([
-      "MEMRAIN_ALERT_CONNECTOR_STALL_HOURS", "MEMRAIN_ALERT_SOURCE_UNREAD", "MEMRAIN_NOTIFICATIONS_RETENTION_DAYS", "MEMRAIN_NOTIFY_WEBHOOK_URL",
-    ]);
-  });
 
   it("puts the brain-wide budget first, then every daemon and paid-path cap, on Autonomy", () => {
     expect(capSettings(list).map((x) => x.key)).toEqual([

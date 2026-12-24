@@ -24,10 +24,13 @@ import { extractAliasNorms, setPageAliases } from "./page-aliases.ts";
 import { reconnectWantedLinks } from "./wanted-links.ts";
 import { resolveSlugWithAlias, setSlugAlias } from "./slug-aliases.ts";
 import { OperationError, PageNotFoundError, type PublicErrorEnvelope } from "./operation-error.ts";
-import { assertMemberWritable, currentWriteFence } from "./member-isolation.ts";
+import { andMemberLineage, assertMemberWritable, closedWriteSlugs, currentWriteFence, writerRestricted } from "./member-isolation.ts";
+import { ownerOnlyLineageSql } from "./owner-only.ts";
+import { closedPlaceError, folderClosedPlaces } from "./folder-access.ts";
 import { assertPageBodyWithinCap } from "./page-size.ts";
 import { andSourceScope } from "./source-scope.ts";
 import { carryFactWithdrawals } from "./fact-withdrawals.ts";
+import { rekeyFacts } from "./facts-rekey.ts";
 import { deadlockSafeTransaction } from "./retry.ts";
 import { recordWriteRequest, type WriteRequestKey } from "./write-requests.ts";
 import { applyPageEdits, assertScanKeptFences, pageEditResponse, type PageEdit } from "./page-edit.ts";
@@ -36,7 +39,7 @@ import { carryForwardFences, FenceCarryHeldError, OUTSIDE_NEUTRALIZED, preserves
 import { prepareTakeMutation, takeMutationSummary, type PreparedTakeMutation, type TakePageMutation } from "./synthesis/takes-write-plan.ts";
 import { assertTakeMutationHolder } from "./synthesis/takes-write.ts";
 import { storedTakeRowMax, syncTakesFromFence } from "./synthesis/takes-canon.ts";
-import { takePageEligibleSql } from "./synthesis/takes-owner.ts";
+import { takePageEligibleSql, takePageOpenSql } from "./synthesis/takes-owner.ts";
 import { atomPageMatches, lockAtomSource, tryLockAtomSlugs, type AtomPageExpectation, type AtomSourceExpectation } from "./synthesis/atoms-source.ts";
 import { trustRank, type TrustTier } from "./trust-tier.ts";
 
@@ -502,18 +505,32 @@ export async function lockPageSlugs(tx: Engine, ...slugs: string[]): Promise<voi
 }
 
 /**
- * lockPageSlugs for a write of rows hung on these pages (tags, timeline,
- * raw data, links): under the locks, a remote caller's write onto a page in a
- * member source it is not bound to is refused (core/member-isolation.ts), so
- * the owner judged is the one the write lands on.
+ * lockPageSlugs for a write of rows hung on this page (tags, timeline, raw
+ * data, links): judged under the lock, so the page judged is the one the
+ * write lands on. For a caller whose access is narrowed (writerRestricted), a
+ * page closed to it (closedWriteSlugs) and a missing one are refused alike.
  */
-export async function lockPageSlugsForWrite(tx: Engine, ...slugs: string[]): Promise<void> {
-  const fence = currentWriteFence();
-  await lockPageSlugs(tx, ...slugs);
-  if (fence === null) return;
-  // scope: upstream the member write fence reads only the owning source of the locked pages
-  const r = await tx.query<{ slug: string; source_id: string }>(`SELECT slug, source_id FROM pages WHERE slug = ANY($1::text[])`, [[...new Set(slugs)]]);
-  for (const row of r.rows) assertMemberWritable(fence, row.slug, row.source_id);
+export async function lockPageSlugForWrite(tx: Engine, slug: string): Promise<void> {
+  await lockPageSlugs(tx, slug);
+  await assertPageOpenForWrite(tx, slug);
+}
+
+/**
+ * The same for both ends of a link in `sourceId`. The target may name a page
+ * not written yet, so a closed target is refused as an address: the words are
+ * the same whether or not a page is there.
+ */
+export async function lockLinkEndsForWrite(tx: Engine, source: string, target: string, sourceId: string | undefined): Promise<void> {
+  await lockPageSlugs(tx, source, target);
+  await assertPageOpenForWrite(tx, source);
+  if ((await closedWriteSlugs(tx, [target], sourceId)).has(target)) throw closedPlaceError(target);
+}
+
+async function assertPageOpenForWrite(tx: Engine, slug: string): Promise<void> {
+  if (!writerRestricted()) return;
+  // scope: upstream whether the one page the caller named exists, never what it holds
+  const found = await tx.query(`SELECT 1 FROM pages WHERE slug = $1`, [slug]);
+  if (found.rows.length === 0 || (await closedWriteSlugs(tx, [slug])).has(slug)) throw new PageNotFoundError(slug);
 }
 
 /** Reconnect wanted links to `slug` with the aliases it already declares. */
@@ -691,6 +708,15 @@ async function putPageScanned(
       [input.slug],
     );
 
+    // Before any answer that depends on what is there. A new page is judged by
+    // its place alone. An edit answers as for a missing page.
+    const notOpen = () => input.takeMutation !== undefined ? new OperationError("permission_denied", "Take page is outside the permitted scope")
+      : edits !== undefined || appendContent !== undefined ? new PageNotFoundError(input.slug, CREATE_IT_FIRST) : closedPlaceError(input.slug);
+    const closed = existing.rows.length > 0
+      ? await closedWriteSlugs(tx, [input.slug], sourceId)
+      : await folderClosedPlaces(tx, [input.slug], sourceId);
+    if (closed.has(input.slug)) throw notOpen();
+
     // No cross-tenant overwrite: a slug owned by another source is off-limits.
     // Only a caller that NAMES a source is fenced — the same exemption
     // `indexer-tx.ts` grants its trusted local callers, and for the same
@@ -703,6 +729,8 @@ async function putPageScanned(
     // no longer see them. On a brand-new page there is no owner and the stamp
     // is the caller's.
     if (callerSource !== null && owner !== undefined && owner !== callerSource) {
+      // To a caller whose access is narrowed, a name another source holds reads like a closed one.
+      if (writerRestricted()) throw notOpen();
       throw new OperationError(
         "permission_denied",
         `page '${input.slug}' is owned by another source`,
@@ -713,7 +741,7 @@ async function putPageScanned(
     assertMemberWritable(memberFence, input.slug, owner ?? sourceId);
     if (input.takeMutation) {
       const scope = input.takeMutation.sourceIds;
-      const eligible = await tx.query(`SELECT slug FROM pages p WHERE p.slug = $1 AND ${takePageEligibleSql("p", input.takeMutation.excludeDiary)}`, [input.slug]);
+      const eligible = await tx.query(`SELECT slug FROM pages p WHERE p.slug = $1 AND ${takePageEligibleSql("p", input.takeMutation.excludeDiary)}${takePageOpenSql("p", input.takeMutation.excludeDiary)}`, [input.slug]);
       if (owner === undefined || (scope !== undefined && !scope.includes(owner)) || eligible.rows.length !== 1) {
         throw new OperationError("permission_denied", "Take page is outside the permitted scope");
       }
@@ -909,6 +937,8 @@ async function putPageScanned(
       );
       const canonical = redirect.rows[0]?.canonical_slug;
       if (canonical !== undefined) {
+        // A canonical page the caller may not see is not named.
+        if ((await closedWriteSlugs(tx, [canonical])).has(canonical)) throw notOpen();
         // Keyed on the redirect, not on how it got there, so a rename that left
         // one behind is fenced on the same terms as a merge.
         throw new OperationError(
@@ -1371,6 +1401,8 @@ async function queryPageList(
       where.push(`(${column} ${direction} ${key} OR (${column} = ${key} AND slug COLLATE "C" > ${slug} COLLATE "C"))`);
     }
   }
+  // Closed pages go before the limit: the cursor names the last row and may not name one of them.
+  const lineage = `${opts.excludeDiary ? ` AND ${ownerOnlyLineageSql("page", "pages.slug")}` : ""}${andMemberLineage("page", "pages.slug")}`;
   params.push(limit);
   const sql = `
     SELECT slug, type, title,${opts.includeBody === false ? "" : " compiled_truth, markdown_body,"}
@@ -1379,7 +1411,7 @@ async function queryPageList(
            updated_at::text AS updated_at,
            deleted_at::text AS deleted_at
       FROM pages
-      ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+      WHERE ${where.join(" AND ") || "true"}${lineage}
       ORDER BY ${order}
       LIMIT $${params.length}`;
   const r = await storage.engine().query<PageRow | PageMetadata>(sql, params);
@@ -1490,6 +1522,7 @@ export async function deletePage(
          FROM pages WHERE slug = $1${sourceFilter}`,
       params,
     );
+    if ((await closedWriteSlugs(tx, [slug])).has(slug)) r.rows.length = 0;
     assertMemberWritable(memberFence, slug, r.rows[0]?.source_id);
     if (opts.expectedVersion !== undefined) {
       // A page outside the caller's scope reads as absent — version 0 — so the
@@ -1587,6 +1620,7 @@ export async function restorePage(
          FROM pages WHERE slug = $1${sourceFilter}`,
       params,
     );
+    if ((await closedWriteSlugs(tx, [slug])).has(slug)) r.rows.length = 0;
     assertMemberWritable(memberFence, slug, r.rows[0]?.source_id);
     if (r.rows.length === 0 || r.rows[0]!.deleted_at === null) {
       return { slug, restored: false };
@@ -1657,7 +1691,7 @@ export async function revertPage(
   // following a redirect here would resurrect a renamed-away slug. A revert of
   // an old slug correctly reports "page not found".
   const page = await getPageExact(storage, slug, scope !== null ? [scope] : undefined);
-  if (!page) {
+  if (!page || (await closedWriteSlugs(storage.engine(), [slug])).has(slug)) {
     return { slug, reverted: false, from_version: null, new_version: null, reason: "page not found or deleted" };
   }
   const snapParams: unknown[] = [slug, targetVersion];
@@ -1714,6 +1748,31 @@ export async function revertPage(
     from_version: targetVersion,
     new_version: put.changed ? put.version_n : null,
   };
+}
+
+/**
+ * What a page was built from follows it to its new slug, and rows built from
+ * the page name it there; left behind, a page made from a closed source would
+ * read as open after a rename.
+ */
+async function moveLineage(tx: Engine, fromSlug: string, toSlug: string): Promise<void> {
+  // scope: upstream the page the rename locked and judged; lineage rows only
+  await tx.query(
+    `WITH gone AS (DELETE FROM derived_origins WHERE row_kind = 'page' AND row_id = $1 RETURNING origin_source_id, recorded_at)
+     INSERT INTO derived_origins (row_kind, row_id, origin_source_id, recorded_at)
+     SELECT 'page', $2, origin_source_id, recorded_at FROM gone ON CONFLICT DO NOTHING`,
+    [fromSlug, toSlug],
+  );
+  await tx.query(
+    `WITH gone AS (
+       DELETE FROM derived_origin_refs WHERE (row_kind = 'page' AND row_id = $1) OR (ref_kind = 'ref' AND ref_id = $1)
+       RETURNING row_kind, row_id, ref_kind, ref_id, recorded_at)
+     INSERT INTO derived_origin_refs (row_kind, row_id, ref_kind, ref_id, recorded_at)
+     SELECT row_kind, CASE WHEN row_kind = 'page' AND row_id = $1 THEN $2 ELSE row_id END,
+            ref_kind, CASE WHEN ref_kind = 'ref' AND ref_id = $1 THEN $2 ELSE ref_id END, recorded_at
+       FROM gone ON CONFLICT DO NOTHING`,
+    [fromSlug, toSlug],
+  );
 }
 
 export interface RenameResult {
@@ -1797,10 +1856,11 @@ export async function renamePage(
         WHERE slug = $1 AND deleted_at IS NULL${srcFilter}`,
       srcParams,
     );
-    if (src.rows.length === 0) {
+    if (src.rows.length === 0 || (await closedWriteSlugs(tx, [fromSlug])).has(fromSlug)) {
       return { from_slug: fromSlug, to_slug: toSlug, renamed: false, reason: "source page not found or deleted" };
     }
     const ownerSource = src.rows[0]!.source_id;
+    if ((await folderClosedPlaces(tx, [toSlug], ownerSource)).has(toSlug)) throw closedPlaceError(toSlug);
     assertMemberWritable(memberFence, fromSlug, ownerSource);
     if (opts.excludeDiary && (fromSlug.startsWith("life/diary/") || ["diary", "journal"].includes(src.rows[0]!.type.trim().toLowerCase()))) {
       throw new PageNotFoundError(fromSlug);
@@ -1834,6 +1894,7 @@ export async function renamePage(
       [toSlug],
     );
     if (dst.rows.length > 0) {
+      if ((await closedWriteSlugs(tx, [toSlug])).has(toSlug)) throw closedPlaceError(toSlug);
       return { from_slug: fromSlug, to_slug: toSlug, renamed: false, reason: "target slug already exists" };
     }
 
@@ -1925,15 +1986,9 @@ export async function renamePage(
       `UPDATE tags SET slug = $2 WHERE slug = $1 RETURNING 1 AS one`,
       [fromSlug, toSlug],
     );
-    await move(
-      "entity_facts",
-      `UPDATE entity_facts SET entity_slug = $2 WHERE entity_slug = $1 RETURNING 1 AS one`,
-      [fromSlug, toSlug],
-    );
-    await tx.query(
-      `UPDATE entity_facts SET source_markdown_slug = $2 WHERE source_markdown_slug = $1`,
-      [fromSlug, toSlug],
-    );
+    const facts = await rekeyFacts(tx, fromSlug, toSlug, null, `renamed to ${toSlug}`);
+    moved.entity_facts = facts.moved;
+    if (facts.retired > 0) moved.facts_retired = facts.retired;
     // Forgotten claims follow the facts to the new slug (migration 112).
     const withdrawnFacts = await carryFactWithdrawals(tx, fromSlug, toSlug, null);
     if (withdrawnFacts > 0) moved.withdrawn_facts = withdrawnFacts;
@@ -1946,6 +2001,8 @@ export async function renamePage(
       `UPDATE hot_memory SET source_slug = $2 WHERE source_slug = $1`,
       [fromSlug, toSlug],
     );
+
+    await moveLineage(tx, fromSlug, toSlug);
 
     if (opts.manual) {
       const mirrors = await tx.query(

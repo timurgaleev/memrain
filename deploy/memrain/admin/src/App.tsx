@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useId, useRef } from "react";
+import { useState, useEffect, useCallback } from "react";
 import { LoginPage } from "./pages/Login";
 import { OverviewPage } from "./pages/Overview.tsx";
 import { StatusPage } from "./pages/Status.tsx";
@@ -29,6 +29,9 @@ import { CollectionsPage } from "./pages/Collections.tsx";
 import { SettingsPage } from "./pages/Settings.tsx";
 import { FeaturesPage } from "./pages/Features.tsx";
 import { CommandPalette } from "./components/CommandPalette.tsx";
+import { AppShell } from "./components/AppShell.tsx";
+import { useConfirm } from "./components/Confirm.tsx";
+import { PendingConsent } from "./components/PendingConsent.tsx";
 import { api, passkeyApi } from "./api";
 import type { AuthEvent } from "./api";
 import type { NotificationSummary } from "./admin-types.ts";
@@ -39,52 +42,17 @@ import { buildHash, parseHash } from "./lib/route.ts";
 import { takeReturn } from "./lib/return-to.ts";
 import { DigestItemPage } from "./pages/DigestItem.tsx";
 import type { Route, RouteName } from "./lib/route.ts";
-import { NAV, navPlace } from "./lib/nav.ts";
-
-interface PendingResume {
-  handle?: string;
-  redirect_to: string | null;
-  resource?: string | null;
-  client_id?: string | null;
-  client_name?: string | null;
-  redirect_uri?: string | null;
-  scope?: string | null;
-  /** The client's write source; non-empty options = the owner may pick another (a client nobody configured yet). */
-  source_choice?: { current: string | null; options: string[] } | null;
-}
+import { NAV, navPlace, type NavItem, type NavTab } from "./lib/nav.ts";
+import type { PendingApproval } from "./lib/consent.ts";
+import { fmtTime } from "./lib/format.ts";
 
 function isTypingTarget(el: Element | null): boolean {
   if (!(el instanceof HTMLElement)) return false;
   return el.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName);
 }
 
-/** The origin a callback would deliver the code to — the part worth reading. */
-function originOf(uri?: string | null): string | null {
-  if (!uri) return null;
-  try {
-    return new URL(uri).origin;
-  } catch {
-    return uri;
-  }
-}
-
 function currentRoute(): Route {
   return parseHash(window.location.hash);
-}
-
-function BrandMark() {
-  // Rendered twice (topbar + sidebar); a shared mask id breaks when the topbar copy is display:none.
-  const maskId = useId();
-  return (
-    <svg viewBox="0 0 64 64" width="22" height="22" aria-hidden="true" fill="none" strokeWidth="6" strokeLinecap="round" strokeLinejoin="round">
-      <mask id={maskId} maskUnits="userSpaceOnUse">
-        <rect width="64" height="64" fill="white" />
-        <path d="M27.76 36.92 42.34 22.34" stroke="black" strokeWidth="10" />
-      </mask>
-      <path mask={`url(#${maskId})`} className="brand-arc" d="M8 50V28a8 8 0 0 1 13.66-5.66l14.58 14.58" />
-      <path className="brand-loop" d="M36.24 36.92a6 6 0 1 1-8.48 0l14.58-14.58A8 8 0 0 1 56 28v22" />
-    </svg>
-  );
 }
 
 function UnreadBadge({ text }: { text: string }) {
@@ -92,11 +60,30 @@ function UnreadBadge({ text }: { text: string }) {
   return <><span className="badge badge-write nav-badge" aria-hidden="true">{text}</span><span className="sr-only">{text} unread</span></>;
 }
 
-function MenuIcon() {
+/** The pages of one sidebar item, as links above the page title. The rarely opened ones wait behind More. */
+function PageTabs({ item, open, unread }: { item: NavItem; open: NavTab; unread: string }) {
+  const [more, setMore] = useState(false);
+  const later = item.tabs.filter((t) => t.more);
+  const showLater = more || open.more === true;
+  const link = (t: NavTab) => (
+    <a
+      key={t.name}
+      href={buildHash({ name: t.name, param: null })}
+      className={`subnav-item${t === open ? " active" : ""}`}
+      aria-current={t === open ? "page" : undefined}
+    >
+      <span className="nav-label">{t.label}</span>
+      {t.name === "notifications" && <UnreadBadge text={unread} />}
+    </a>
+  );
   return (
-    <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true" className="icon">
-      <path d="M3 5.5h14M3 10h14M3 14.5h14" />
-    </svg>
+    <nav className="subnav" aria-label={item.label}>
+      {item.tabs.filter((t) => !t.more).map(link)}
+      {later.length > 0 && (
+        <button type="button" className="subnav-item subnav-more" aria-expanded={showLater} disabled={open.more === true} onClick={() => setMore(!more)}>More</button>
+      )}
+      {showLater && later.length > 0 && <div className="subnav-later">{later.map(link)}</div>}
+    </nav>
   );
 }
 
@@ -112,28 +99,22 @@ function SearchIcon() {
 export function App() {
   const [route, setRoute] = useState<Route>(currentRoute);
   const page = route.name;
-  const [pending, setPending] = useState<PendingResume | null>(null);
+  const [pending, setPending] = useState<PendingApproval | null>(null);
   const [pendingSource, setPendingSource] = useState("");
   const [pendingError, setPendingError] = useState("");
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [drawerOpen, setDrawerOpen] = useState(false);
   const [notices, setNotices] = useState<AuthEvent[]>([]);
+  const [confirmUi, ask] = useConfirm();
   const signedIn = !isPreAuthRoute(page);
   const notificationSummary = useAsync<NotificationSummary>(
     (signal) => api.notificationSummary(signal), [], { intervalMs: 60_000, enabled: signedIn },
   );
   const unreadBadge = badgeText(notificationSummary.data);
   const place = navPlace(page);
-  const subnavRef = useRef<HTMLElement>(null);
-  // On a phone the tab row scrolls sideways: keep the open tab in view when a link lands on a later one.
-  useEffect(() => {
-    subnavRef.current?.querySelector('[aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [page]);
 
   useEffect(() => {
     const onHash = () => {
       setRoute(currentRoute());
-      setDrawerOpen(false);
       window.scrollTo(0, 0);
     };
     window.addEventListener("hashchange", onHash);
@@ -149,8 +130,6 @@ export function App() {
       } else if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey && !isTypingTarget(document.activeElement)) {
         e.preventDefault();
         setPaletteOpen(true);
-      } else if (e.key === "Escape") {
-        setDrawerOpen(false);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -166,7 +145,7 @@ export function App() {
   useEffect(() => {
     if (isPreAuthRoute(page)) return;
     api.pendingResume()
-      .then((r: PendingResume) => {
+      .then((r: PendingApproval) => {
         if (r?.redirect_to) { setPending(r); setPendingSource(r.source_choice?.current ?? ""); }
       })
       .catch(() => { /* not signed in — the panel appears after login */ });
@@ -224,7 +203,7 @@ export function App() {
       // pending, so re-read it rather than leaving a stale panel on screen.
       setPendingError(e instanceof Error ? e.message : "Approval failed.");
       api.pendingResume()
-        .then((r: PendingResume) => {
+        .then((r: PendingApproval) => {
           setPending(r?.redirect_to ? r : null);
           setPendingSource(r?.source_choice?.current ?? "");
         })
@@ -245,7 +224,11 @@ export function App() {
     } catch (e) {
       // 401: already signed out. Anything else may have left the session alive, so say so and stay.
       if (!(e instanceof Error && e.message === "Unauthorized")) {
-        alert("Sign-out did not finish, so this browser may still be signed in. Check the connection and try again.");
+        if (await ask({
+          title: "You may still be signed in",
+          body: "Sign-out did not finish. Check your connection and try again.",
+          action: "Try again",
+        })) await handleSignOut();
         return;
       }
     }
@@ -253,100 +236,45 @@ export function App() {
   };
 
   return (
-    <div className="app">
-      <header className="topbar">
-        <button className="icon-btn" aria-label="Open navigation" aria-expanded={drawerOpen} aria-controls="sidebar" onClick={() => setDrawerOpen(true)}>
-          <MenuIcon />
+    <>
+    {confirmUi}
+    <AppShell
+      home="#overview"
+      topbarAction={<button className="icon-btn" aria-label="Search the brain" onClick={() => setPaletteOpen(true)}><SearchIcon /></button>}
+      sidebarAction={
+        <button className="kbd-hint" onClick={() => setPaletteOpen(true)} aria-label="Open the command palette" title="Jump to a page">
+          <kbd>⌘K</kbd>
         </button>
-        <a className="topbar-logo" href="#overview"><BrandMark />memrain</a>
-        <button className="icon-btn" aria-label="Search the brain" onClick={() => setPaletteOpen(true)}>
-          <SearchIcon />
-        </button>
-      </header>
-      {drawerOpen && <div className="drawer-backdrop" onClick={() => setDrawerOpen(false)} aria-hidden="true" />}
-      <nav id="sidebar" className={`sidebar${drawerOpen ? " open" : ""}`} aria-label="Main">
-        <div className="sidebar-logo">
-          <span className="brand"><BrandMark />memrain</span>
-          <button className="kbd-hint" onClick={() => setPaletteOpen(true)} aria-label="Open the command palette" title="Jump to a page">
-            <kbd>⌘K</kbd>
-          </button>
-        </div>
-        <div className="sidebar-nav">
-          {NAV.map((item) => {
-            const current = place?.item === item;
-            return (
-              <a
-                key={item.label}
-                href={buildHash({ name: item.tabs[0]!.name, param: null })}
-                className={`nav-item ${current ? "active" : ""}`}
-                // "page" only on the page the link opens; on another of its tabs the item is current, not the page.
-                aria-current={current ? (place.tab === item.tabs[0] ? "page" : "true") : undefined}
-              >
-                <span className="nav-label">{item.label}</span>
-                {item.label === "Activity" && <UnreadBadge text={unreadBadge} />}
-              </a>
-            );
-          })}
-        </div>
-        <div className="sidebar-foot">
-          <button onClick={() => void handleSignOut()} className="btn btn-secondary w-full text-xs">
-            Sign out
-          </button>
-        </div>
-      </nav>
-      <main className="main">
+      }
+      nav={NAV.map((item) => {
+        const current = place?.item === item;
+        return (
+          <a
+            key={item.label}
+            href={buildHash({ name: item.tabs[0]!.name, param: null })}
+            className={`nav-item ${current ? "active" : ""}`}
+            // "page" only on the page the link opens; on another of its tabs the item is current, not the page.
+            aria-current={current ? (place.tab === item.tabs[0] ? "page" : "true") : undefined}
+          >
+            <span className="nav-label">{item.label}</span>
+            {item.label === "Activity" && <UnreadBadge text={unreadBadge} />}
+          </a>
+        );
+      })}
+      foot={<button onClick={() => void handleSignOut()} className="btn btn-secondary w-full">Sign out</button>}
+    >
         {pending && (
-          <div className="consent-panel">
-            <div className="strong mb-2">
-              Send an authorization code to{" "}
-              <span className="mono-inherit">
-                {originOf(pending.redirect_uri) || "an unregistered callback"}
-              </span>?
-            </div>
-            <div className="text-secondary">
-              {/* The callback leads, because that is who actually receives the
-                  credential; the name is client-supplied and can be anything. */}
-              Requested by <span className="mono-inherit">
-                {(pending.client_name || pending.client_id || "unknown client").slice(0, 60)}
-              </span>
-              {pending.scope ? `, granting "${pending.scope}"` : ""}
-              {pending.resource ? `, for audience ${pending.resource}` : ""}. Full callback:{" "}
-              <span className="mono-inherit break-all">
-                {pending.redirect_uri}
-              </span>. Continue only if you started this.
-            </div>
-            {pending.source_choice && (pending.source_choice.options.length > 0 ? (
-              <div className="mt-3">
-                <label htmlFor="consent-source" className="strong">Write source</label>{" "}
-                <select id="consent-source" value={pendingSource} onChange={(e) => setPendingSource(e.target.value)}>
-                  {pending.source_choice.options.map((id) => <option key={id} value={id}>{id}</option>)}
-                </select>
-                <div className="text-secondary">
-                  This app writes to this source and reads it. You can change it later under Connect an app.
-                </div>
-              </div>
-            ) : (
-              <div className="mt-3 text-secondary">
-                Write source: <span className="mono-inherit">{pending.source_choice.current ?? "not set"}</span>
-              </div>
-            ))}
-            {pendingError && (
-              <div className="mt-3 error-text">{pendingError}</div>
-            )}
-            <div className="mt-3 row">
-              <button className="btn btn-primary" onClick={confirmResume}>Continue</button>
-              <button className="btn btn-secondary" onClick={dismissResume}>Not now</button>
-            </div>
-          </div>
+          <PendingConsent pending={pending} source={pendingSource} onSource={setPendingSource} error={pendingError}
+            onAllow={() => void confirmResume()} onDismiss={() => void dismissResume()} />
         )}
         {notices.length > 0 && (
           <div className="security-banner" role="status">
             {notices.map((n) => (
               <div key={String(n.id)}>
-                {eventLabel(n.event)} on {new Date(n.at).toLocaleString()}. Not you?{" "}
+                {eventLabel(n.event)} on {fmtTime(n.at)}. Not you?{" "}
                 <a href="#security">Open Security.</a>
                 {n.ackable === false && (
-                  <span className="muted"> Only another of your devices or the operator can dismiss this.</span>
+                  <span className="muted"> Only another of your devices, or the person who runs the server, can dismiss this.</span>
                 )}
               </div>
             ))}
@@ -358,19 +286,7 @@ export function App() {
           </div>
         )}
         {place && place.item.tabs.length > 1 && (
-          <nav className="subnav" aria-label={place.item.label} ref={subnavRef}>
-            {place.item.tabs.map((t) => (
-              <a
-                key={t.name}
-                href={buildHash({ name: t.name, param: null })}
-                className={`subnav-item${t === place.tab ? " active" : ""}`}
-                aria-current={t === place.tab ? "page" : undefined}
-              >
-                <span className="nav-label">{t.label}</span>
-                {t.name === "notifications" && <UnreadBadge text={unreadBadge} />}
-              </a>
-            ))}
-          </nav>
+          <PageTabs key={place.item.label} item={place.item} open={place.tab} unread={unreadBadge} />
         )}
         {page === "overview" && <OverviewPage />}
         {page === "activity" && <StatusPage />}
@@ -400,8 +316,8 @@ export function App() {
         {page === "features" && <FeaturesPage />}
         {page === "digest" && <DigestItemPage param={route.param} />}
         {page === "settings" && <SettingsPage key={route.param ?? ""} param={route.param} />}
-      </main>
-      <CommandPalette open={paletteOpen} onClose={closePalette} />
-    </div>
+    </AppShell>
+    <CommandPalette open={paletteOpen} onClose={closePalette} />
+    </>
   );
 }

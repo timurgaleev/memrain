@@ -58,8 +58,10 @@ scope. Examples:
   not), otherwise the token is static.
 - `MEMRAIN_PUBLIC_WRITE` defaults to `0` — a fresh clone cannot accept
   mutating MCP traffic without an explicit opt-in.
-- Every feature that calls a Claude model is off by default. Each paid call
-  is held at its maximum cost before it is sent; paid daemons, connectors
+- Every feature that calls a Claude model is off by default. One exception: a
+  brand-new install starts with a $1.00 daily cap, the Ask chat and the reply
+  judge switched on (with connected accounts and background tasks); an existing
+  brain is never changed. Each paid call is held at its maximum cost before it is sent; paid daemons, connectors
   and Ask refuse to call a model until `MEMRAIN_DAILY_BUDGET_USD` is set. The
   instance role can invoke only the Titan and Claude models the code uses, in
   the configured region (`terraform/iam.tf`).

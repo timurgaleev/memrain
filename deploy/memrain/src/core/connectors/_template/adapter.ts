@@ -48,8 +48,8 @@
 import type { ConnectorClient, ConnectorResponse } from "../client.ts";
 import { renderDriveFile, driveFileSlug } from "../render.ts";
 import { syncItemFromPage } from "../sync-item.ts";
-import { getItem, oversizeSkipMessage } from "../sync-store.ts";
-import { shortHash, type ConnectorContext, type ConnectorService } from "../model.ts";
+import { getItem, oversizeSkipMessage, triesSpent } from "../sync-store.ts";
+import { refScope, shortHash, type ConnectorContext, type ConnectorService } from "../model.ts";
 import { settledOn, type ItemBudget, type PageResult, type SyncAccount, type SyncAdapter, type SyncItem } from "../sync-engine.ts";
 import type { AdapterContext } from "../providers.ts";
 import type { Engine } from "../../engine/interface.ts";
@@ -75,7 +75,7 @@ const RELIST_RETRY_MS = 86_400_000;
 const ID_RE = /^[\w.-]{1,200}$/;
 const UNKNOWN_ENTRY = "unknown_entry";
 /** Extraction failures the same bytes always repeat: skipped until the file changes. */
-const PERMANENT_EXTRACT: ReadonlySet<ExtractFailureCode> = new Set(["unsupported", "oversize", "encrypted", "empty"]);
+const PERMANENT_EXTRACT: ReadonlySet<ExtractFailureCode> = new Set(["unsupported", "oversize", "encrypted", "empty", "cut_short"]);
 
 type Json = Record<string, unknown>;
 const isRecord = (v: unknown): v is Json => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -135,7 +135,7 @@ class TemplateAdapter implements SyncAdapter {
   private readonly limits: ExtractLimits;
 
   constructor(private readonly account: SyncAccount, private readonly now: () => number, env: NodeJS.ProcessEnv, private readonly engine: Engine | null) {
-    this.ctx = { service: TEMPLATE_SERVICE, accountLabel: account.accountLabel ?? "" };
+    this.ctx = { service: TEMPLATE_SERVICE, accountLabel: account.accountLabel ?? "", refScope: refScope(account.config) };
     this.limits = extractLimitsFromEnv(env);
   }
 
@@ -253,6 +253,8 @@ class TemplateAdapter implements SyncAdapter {
       // Already stored at this version: sent without a body, so it is not downloaded again.
       const row = await getItem(this.engine, this.account.id, externalId);
       if (row !== null && row.external_version === version && settledOn(row, slug)) return { externalId, version, slug, unchanged: true };
+      // Tried often enough at this version: named without its body, and the engine leaves its hold as it is.
+      if (row !== null && row.external_version === version && triesSpent(row)) return fail(row.held_reason!, "the file could not be read at this version", true);
     }
     // Checked against the cap on every read, so raising the cap reads a file skipped under the old one.
     if (Number.isFinite(size) && size > this.limits.maxBytes) return skip("oversize", oversizeSkipMessage(this.limits.maxBytes));

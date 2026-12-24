@@ -8,8 +8,10 @@
  * the caller's member). The most specific rule wins (member, then merchant,
  * then recipient, then the verb itself before `any`); among equals the
  * strictest decision (deny > ask > allow). An amount over a rule's
- * max_amount turns allow into ask. No rule: decision `none`, which the agent
- * treats as ask. Budgets are checked by policy_reserve (ledger.ts).
+ * max_amount turns allow into ask, and so does a merchant or recipient the
+ * agent left out when naming it could bring a stricter answer or another
+ * budget. No rule: decision `none`, which the agent treats as ask. Budgets are
+ * checked by policy_reserve (ledger.ts).
  */
 import type { Engine } from "../engine/interface.ts";
 import { OperationError } from "../operation-error.ts";
@@ -101,6 +103,26 @@ export function matchRules(rules: readonly PolicyRule[], q: PolicyQuestion): Pol
 }
 
 export function decide(rules: readonly PolicyRule[], q: PolicyQuestion): PolicyAnswer {
+  const answer = decideAsStated(rules, q);
+  if (answer.decision !== "allow") return answer;
+  // Try every way to fill in what is missing: a detail changes the answer only through a rule that names it.
+  const merchants = norm(q.merchant) ? [q.merchant] : [q.merchant, ...rules.flatMap((r) => r.merchant ?? [])];
+  const recipients = q.to ? [q.to] : [q.to, ...RECIPIENT_CLASSES];
+  const missing = new Set<string>();
+  for (const merchant of merchants) for (const to of recipients) {
+    const full = decideAsStated(rules, { ...q, merchant, to });
+    if (full.decision === "allow" && full.budgets.every((b) => answer.budgets.some((x) => x.rule_id === b.rule_id))) continue;
+    if (merchant !== q.merchant) missing.add("`merchant`");
+    if (to !== q.to) missing.add("`to`");
+  }
+  if (missing.size === 0) return answer;
+  return {
+    ...answer, decision: "ask", requires_approval: true,
+    reason: `${answer.reason} A stricter rule may apply: name ${[...missing].join(" and ")} and check again, or ask the user first.`,
+  };
+}
+
+function decideAsStated(rules: readonly PolicyRule[], q: PolicyQuestion): PolicyAnswer {
   const matched = matchRules(rules, q);
   const budgets = matched
     .filter((r) => r.budget_window !== null && r.budget_amount !== null && r.currency !== null && (!q.amount || r.currency === q.amount.currency))

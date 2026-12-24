@@ -18,10 +18,8 @@
  * filled page reverted to the version before it (refused when the page was
  * edited since), the newer fact of a conflicting pair withdrawn, a duplicate
  * pair recorded as different entities. No model is called; it reads outputs
- * that were already paid for.
- *
- * TODO(digest): a "learned last night" section in the daily digest
- * (core/digest/*) can read readLearned; the digest code is owned elsewhere.
+ * that were already paid for. The owner's morning digest counts the same
+ * items in one line (core/digest/content.ts).
  */
 import type { Engine } from "../engine/interface.ts";
 import { OperationError } from "../operation-error.ts";
@@ -38,7 +36,7 @@ export const LEARNED_MAX_LIMIT = 100;
 const DEFAULT_WINDOW_MS = 24 * 3600_000;
 const MAX_WINDOW_MS = 30 * 24 * 3600_000;
 /** Most targets of one kind recorded per read; the rest wait for the next read. */
-const PER_KIND_CAP = 200;
+export const LEARNED_KIND_CAP = 200;
 /** written_by values of the automatic fact writers. */
 const EXTRACTOR_WRITERS_SQL = `(f.written_by IN ('facts-extract', 'facts-consolidate') OR f.written_by LIKE 'connector-facts:%')`;
 
@@ -77,7 +75,7 @@ const clip = (s: string | null | undefined, n = 300) => (s ?? "").replace(/\s+/g
 const unrecorded = (kind: LearnedKind, src: string, key: string) =>
   `NOT EXISTS (SELECT 1 FROM learned_items r WHERE r.kind = '${kind}' AND r.source_id = ${src} AND r.target_key = ${key})`;
 
-/** Records a pointer for every target the window holds (idempotent), up to PER_KIND_CAP new ones per kind. */
+/** Records a pointer for every target the window holds (idempotent), up to LEARNED_KIND_CAP new ones per kind. */
 export async function deriveLearned(engine: Engine, since: Date, sourceIds: string[] | undefined, kinds: readonly LearnedKind[] = LEARNED_KINDS): Promise<void> {
   const insert = `INSERT INTO learned_items (source_id, kind, target_key, subject_slug, detail, happened_at)`;
   const tail = `ON CONFLICT (kind, source_id, target_key) DO NOTHING`;
@@ -90,7 +88,7 @@ export async function deriveLearned(engine: Engine, since: Date, sourceIds: stri
          FROM entity_facts f
         WHERE f.written_at >= $1 AND f.forgotten_at IS NULL AND ${EXTRACTOR_WRITERS_SQL}${andSourceScope("f.source_id", sourceIds, params)}
           AND ${unrecorded("fact_added", "f.source_id", "f.id::text")}
-        ORDER BY f.written_at DESC LIMIT ${PER_KIND_CAP}
+        ORDER BY f.written_at DESC LIMIT ${LEARNED_KIND_CAP}
        ${tail}`,
       params,
     );
@@ -106,7 +104,7 @@ export async function deriveLearned(engine: Engine, since: Date, sourceIds: stri
          FROM synth_contradictions c
         WHERE c.generated_at >= $1 AND EXISTS (SELECT 1 FROM sources s WHERE s.id = ${src})${andSourceScope("c.source_id", sourceIds, params)}
           AND ${unrecorded("conflict_found", src, "c.id::text")}
-        ORDER BY c.generated_at DESC LIMIT ${PER_KIND_CAP}
+        ORDER BY c.generated_at DESC LIMIT ${LEARNED_KIND_CAP}
        ${tail}`,
       params,
     );
@@ -121,7 +119,7 @@ export async function deriveLearned(engine: Engine, since: Date, sourceIds: stri
          FROM synth_takes t
         WHERE t.generated_at >= $1 AND t.status = 'queued' AND t.row_num IS NULL AND ${owner} IS NOT NULL${takeOwnerFilterSql("t", params, { sourceIds })}
           AND ${unrecorded("take_proposed", owner, "t.take_key")}
-        ORDER BY t.generated_at DESC LIMIT ${PER_KIND_CAP}
+        ORDER BY t.generated_at DESC LIMIT ${LEARNED_KIND_CAP}
        ${tail}`,
       params,
     );
@@ -135,7 +133,7 @@ export async function deriveLearned(engine: Engine, since: Date, sourceIds: stri
          FROM page_versions v
         WHERE v.written_at >= $1 AND v.written_by = 'enrichment'${andSourceScope("v.source_id", sourceIds, params)}
           AND ${unrecorded("page_filled", "v.source_id", "v.slug || '#' || v.version_n")}
-        ORDER BY v.written_at DESC LIMIT ${PER_KIND_CAP}
+        ORDER BY v.written_at DESC LIMIT ${LEARNED_KIND_CAP}
        ${tail}`,
       params,
     );
@@ -149,7 +147,7 @@ async function deriveDuplicates(engine: Engine, since: Date, sourceIds: string[]
     // scope: the reader's sources via andSourceScope
     `SELECT p.source_id, p.slug FROM pages p
       WHERE p.created_at >= $1 AND p.deleted_at IS NULL AND lower(btrim(p.type)) IN ('person', 'company', 'organization')${andSourceScope("p.source_id", sourceIds, params)}
-      LIMIT ${PER_KIND_CAP}`,
+      LIMIT ${LEARNED_KIND_CAP}`,
     params,
   );
   if (fresh.rows.length === 0) return;
@@ -158,7 +156,7 @@ async function deriveDuplicates(engine: Engine, since: Date, sourceIds: string[]
   const scan = await scanEntityPages(engine, { sourceIds: touched });
   const groups = findDuplicateGroups(scan, await readRejections(engine, touched)).groups
     .filter((g) => g.class !== "conflict" && g.members.some((m) => recent.has(`${g.source_id}\n${m}`)))
-    .slice(0, PER_KIND_CAP);
+    .slice(0, LEARNED_KIND_CAP);
   for (const g of groups) {
     await engine.query(
       // scope: one group the scan found in a source the reader holds
@@ -169,6 +167,11 @@ async function deriveDuplicates(engine: Engine, since: Date, sourceIds: string[]
     );
   }
 }
+
+/** A side of contradiction `c` that still stands: not a fact, or a fact nobody withdrew, in the finding's source when it has one. */
+const liveSide = (k: "a" | "b") => `(c.${k}_kind <> 'fact' OR EXISTS (
+  SELECT 1 FROM entity_facts f WHERE f.id = CASE WHEN c.${k}_ref ~ '^[0-9]{1,18}$' THEN c.${k}_ref::bigint END
+     AND f.source_id = COALESCE(c.source_id, f.source_id) AND f.forgotten_at IS NULL))`;
 
 const ITEM_COLUMNS = `li.id::int AS id, li.kind, li.source_id, li.target_key, li.subject_slug, li.detail, li.happened_at::text AS happened_at, li.state`;
 
@@ -184,7 +187,8 @@ export async function readLearned(
             CASE li.kind
               WHEN 'fact_added' THEN (SELECT f.fact FROM entity_facts f WHERE f.id = li.target_key::bigint AND f.source_id = li.source_id AND f.forgotten_at IS NULL)
               WHEN 'take_proposed' THEN (SELECT t.claim_text FROM synth_takes t WHERE t.take_key = li.target_key AND t.status = 'queued')
-              WHEN 'conflict_found' THEN (SELECT c.a_text || ' | vs | ' || c.b_text FROM synth_contradictions c WHERE c.id = li.target_key::bigint)
+              WHEN 'conflict_found' THEN (SELECT c.a_text || ' | vs | ' || c.b_text FROM synth_contradictions c
+                                           WHERE c.id = li.target_key::bigint AND ${liveSide("a")} AND ${liveSide("b")})
               WHEN 'page_filled' THEN (SELECT COALESCE(NULLIF(v.change_reason, ''), 'filled in by the enrichment pass') FROM page_versions v
                                         JOIN pages p ON p.slug = v.slug AND p.source_id = v.source_id AND p.deleted_at IS NULL
                                        WHERE v.slug = li.subject_slug AND v.source_id = li.source_id AND v.version_n = (li.detail->>'version')::int)
@@ -297,6 +301,12 @@ export async function decideLearned(
             )).rows[0];
             const refs = c && c.a_kind === "fact" && c.b_kind === "fact" ? [Number(c.a_ref), Number(c.b_ref)].filter(Number.isSafeInteger) : [];
             if (refs.length !== 2) { error = "only a conflict between two facts can be undone here; read both sides and fix the wrong one with correct or forget_fact"; break; }
+            // One side may have been withdrawn or corrected since the probe ran; the other is then the only one left.
+            const live = await engine.query(
+              // scope: the item's own source
+              `SELECT id FROM entity_facts WHERE id = ANY($1::bigint[]) AND source_id = $2 AND forgotten_at IS NULL`, [refs, row.source_id],
+            );
+            if (live.rows.length !== 2) { error = "one of the two facts is no longer on file, so there is no conflict left; nothing was withdrawn"; break; }
             const newer = Math.max(...refs);
             if (!opts.dryRun) error = await steps.withdrawFact(newer, row.source_id, reason);
             detail = `the newer fact (${newer}) is withdrawn`;

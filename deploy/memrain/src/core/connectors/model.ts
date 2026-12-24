@@ -224,6 +224,8 @@ export interface ConnectorContext {
   ownAddresses?: readonly string[];
   /** The member who connected the account, or null for the owner's; a speaker the provider marks as the account's own is hers. */
   member?: string | null;
+  /** The account's REF_SCOPE (refScope of its config), when it has one. */
+  refScope?: string;
   /** The owner's private senders (mail-tiers.ts): mail they take part in is stored but no model reads it. */
   privateSenders?: PrivateSenders | null;
   /** The account's mail tiers setting (mail-tiers.ts); `none` lets bulk mail no one known wrote go unstored. */
@@ -305,12 +307,31 @@ const PROVIDER_KEYED_REFS = new Set(["microsoft", "github"]);
  * lowercased label (and, for PROVIDER_KEYED_REFS, the provider), so no address
  * reaches a slug, a receipt or a log line.
  */
-export function accountRef(accountLabel: string, provider: string): string {
+export function accountRef(accountLabel: string, provider: string, scope?: string): string {
   const label = accountLabel.trim().toLowerCase();
+  if (scope !== undefined) return shortHash(`account:${provider}:${label}:scope:${scope}`);
   return shortHash(PROVIDER_KEYED_REFS.has(provider) ? `account:${provider}:${label}` : `account:${label}`);
+}
+
+/**
+ * The account config key that gives an account a ref of its own: the source
+ * it was created in, stored only when another source already held the
+ * address's plain ref, by its pages or by an account (one mailbox connected
+ * into two sources, at once or one after the other). Pages never change
+ * source, so without it the second account's sync would write the first one's
+ * slugs and be refused. Set at creation (accounts.ts createAccount), or by a
+ * reconnect of an account that has no page yet (freeCollidingRef), and never
+ * changed after, so no page moves.
+ */
+export const REF_SCOPE = "ref_scope";
+
+/** The account's REF_SCOPE, or undefined for the plain ref every account had before it. */
+export function refScope(config?: Readonly<Record<string, unknown>>): string | undefined {
+  const v = config?.[REF_SCOPE];
+  return typeof v === "string" && v !== "" ? v : undefined;
 }
 
 /** The account ref of the account a service's item belongs to. */
 export function serviceAccountRef(ctx: ConnectorContext): string {
-  return accountRef(ctx.accountLabel, SERVICE_PROVIDER[ctx.service]);
+  return accountRef(ctx.accountLabel, SERVICE_PROVIDER[ctx.service], ctx.refScope);
 }

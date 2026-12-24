@@ -2,7 +2,7 @@ import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import type { NeighborEdge } from "../lib/tool-result.ts";
 import { buildHash } from "../lib/route.ts";
-import { lastSegment } from "../lib/format.ts";
+import { kindOfLink, lastSegment } from "../lib/format.ts";
 import { NODE_R, OUTER_R, RING_C as C, labelScale, ringLayout } from "../lib/ring-layout.ts";
 import type { RingEdge, RingNode } from "../lib/ring-layout.ts";
 
@@ -53,6 +53,8 @@ export function RadialGraph({ center, edges, mini = false, onExpand }: Props) {
   const [selected, setSelected] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<{ slug: string; edges: NeighborEdge[] } | null>(null);
   const [expandState, setExpandState] = useState<"idle" | "loading" | "error">("idle");
+  // A finger has no hover: its first tap on a page names it in the bar, the second opens it.
+  const naming = useRef(false);
   const svg = useRef<SVGSVGElement>(null);
   const [clientW, setClientW] = useState(0);
 
@@ -128,8 +130,9 @@ export function RadialGraph({ center, edges, mini = false, onExpand }: Props) {
         className={`g-node${selected === slug ? " g-selected" : ""}${dim ? " g-dim" : ""}${ring === "outer" ? " g-outer" : ""}`}
         role="link"
         tabIndex={0}
-        aria-label={`${slug}, ${n.type}. Open its graph.`}
-        onClick={() => go(slug)}
+        aria-label={`${slug}, ${kindOfLink(n.type)}. Open its graph.`}
+        onPointerDown={(ev) => { naming.current = onExpand !== undefined && ev.pointerType !== "mouse" && selected !== slug; }}
+        onClick={() => { if (naming.current) setSelected(slug); else go(slug); }}
         onKeyDown={(ev) => { if (ev.key === "Enter") go(slug); }}
         onFocus={() => setSelected(slug)}
         onMouseEnter={() => setSelected(slug)}
@@ -155,14 +158,14 @@ export function RadialGraph({ center, edges, mini = false, onExpand }: Props) {
             <>
               <span className="mono radial-sel" title={selected}>{selected}</span>
               <button className="btn btn-secondary btn-sm" disabled={expandState === "loading"} onClick={() => expand(selected)}>
-                {expandState === "loading" ? "Expanding…" : expanded?.slug === selected ? "Expanded" : "Expand"}
+                {expandState === "loading" ? "Loading…" : expanded?.slug === selected ? "Links shown" : "Show its links"}
               </button>
               <a className="btn btn-secondary btn-sm" href={buildHash({ name: "page", param: selected })}>Open page</a>
-              {expanded && <button className="btn-link" onClick={() => setExpanded(null)}>Collapse</button>}
-              {expandState === "error" && <span className="error-text">Could not load its neighbors.</span>}
+              {expanded && <button className="btn-link" onClick={() => setExpanded(null)}>Hide them</button>}
+              {expandState === "error" && <span className="error-text">Could not load its links.</span>}
             </>
           ) : (
-            <span className="muted">Hover or focus a node to expand it. Click to re-centre.</span>
+            <span className="muted">Point at a dot, or tap it, to see which page it is. Click it, or tap it again, to put it in the middle.</span>
           )}
         </div>
       )}
@@ -171,7 +174,7 @@ export function RadialGraph({ center, edges, mini = false, onExpand }: Props) {
         viewBox={viewBox}
         className={`radial-svg${label.hide ? " g-nolabels" : ""}`}
         style={{ "--g-scale": label.scale } as CSSProperties}
-        role="group" aria-label={`Link graph around ${center}`}>
+        role="group" aria-label={`Links around ${center}`}>
         <defs>
           {[1, 2, 3, 4, 5, 6, 7, 8].map((k) => (
             <marker key={k} id={`arrow-${k}${mini ? "-m" : ""}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
@@ -206,7 +209,7 @@ export function RadialGraph({ center, edges, mini = false, onExpand }: Props) {
       {allTypes.length > 0 && (
         <ul className="legend" aria-label="Link types">
           {allTypes.map((t) => (
-            <li key={t}><span className={`swatch gk${colorIndex(allTypes, t)}`} />{t}</li>
+            <li key={t}><span className={`swatch gk${colorIndex(allTypes, t)}`} />{kindOfLink(t)}</li>
           ))}
         </ul>
       )}

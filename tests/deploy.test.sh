@@ -561,3 +561,79 @@ if [ "$ec" -eq 1 ] && stopped && ! calls | grep -q 'compose.* start ' && [ -e "$
 else
   die "post-swap gate (exit $ec)"; cat "$WS/out.log"; calls
 fi
+
+# 25. The checkout the code index reads follows the deployed commit. Real git
+# here: only `describe` is stubbed.
+REAL_GIT="$(command -v git)"
+ws_code() {
+  ws_new; CODE="$TMPROOT/code$N"
+  cat > "$S/bin/git" <<STUB
+#!/usr/bin/env bash
+printf 'git %s\n' "\$*" >> "\$STUB_DIR/calls.log"
+[ "\$1" = describe ] && { cat "\$STUB_DIR/version"; exit 0; }
+exec "$REAL_GIT" "\$@"
+STUB
+  local g=("$REAL_GIT" -C "$WS" -c user.name=t -c user.email=t@example.test)
+  "$REAL_GIT" init -q "$WS"
+  echo old > "$WS/a.ts"; "${g[@]}" add a.ts deploy/deploy.sh; "${g[@]}" commit -qm one
+  "$REAL_GIT" clone -q "$WS" "$CODE"
+  echo new > "$WS/a.ts"; "${g[@]}" commit -qam two
+  printf 'EFS_REPO=%s\n' "$CODE" >> "$WS/.env"
+}
+ws_code
+if run_deploy && [ "$(cat "$CODE/a.ts")" = new ] && grep -q 'code index checkout moved' "$WS/out.log"; then
+  pass "code index checkout moves to the deployed commit"
+else
+  die "code index checkout did not move"; cat "$WS/out.log"
+fi
+ws_code; echo mine > "$CODE/a.ts"
+if run_deploy && [ "$(cat "$CODE/a.ts")" = mine ] && grep -q 'has local changes' "$WS/out.log"; then
+  pass "code index checkout with local changes is left alone, the deploy goes on"
+else
+  die "code index checkout with local changes"; cat "$WS/out.log"
+fi
+ws_code; rm -rf "$CODE/.git"; "$REAL_GIT" init -q "$CODE"; rm -rf "$CODE/deploy"
+if run_deploy && [ "$(cat "$CODE/a.ts")" = old ]; then
+  pass "another project in EFS_REPO is not touched"
+else
+  die "another project in EFS_REPO"; cat "$WS/out.log"
+fi
+# A clean checkout with a deploy/deploy.sh of its own is still another project:
+# one with its own history, and one that split off from this history.
+foreign="$TMPROOT/foreign"
+fg=("$REAL_GIT" -C "$foreign" -c user.name=t -c user.email=t@example.test)
+"$REAL_GIT" init -q "$foreign"; mkdir -p "$foreign/deploy"
+echo theirs > "$foreign/a.ts"; echo 'echo theirs' > "$foreign/deploy/deploy.sh"
+"${fg[@]}" add a.ts deploy/deploy.sh; "${fg[@]}" commit -qm theirs
+for other in "with its own history" "split off from this one"; do
+  ws_code
+  if [ "$other" = "with its own history" ]; then
+    rm -rf "$CODE"; "$REAL_GIT" clone -q "$foreign" "$CODE"
+  else
+    echo theirs > "$CODE/a.ts"; "$REAL_GIT" -C "$CODE" -c user.name=t -c user.email=t@example.test commit -qam theirs
+  fi
+  before="$("$REAL_GIT" -C "$CODE" rev-parse HEAD)"; deployed="$("$REAL_GIT" -C "$WS" rev-parse HEAD)"
+  if run_deploy && [ "$("$REAL_GIT" -C "$CODE" rev-parse HEAD)" = "$before" ] && [ "$(cat "$CODE/a.ts")" = theirs ] \
+     && "$REAL_GIT" -C "$CODE" symbolic-ref -q HEAD >/dev/null \
+     && ! "$REAL_GIT" -C "$CODE" cat-file -e "$deployed" 2>/dev/null && grep -q 'not a checkout of this project' "$WS/out.log"; then
+    pass "a checkout ${other} is neither fetched into nor moved, the deploy goes on"
+  else
+    die "a checkout ${other}"; cat "$WS/out.log"
+  fi
+done
+# A shallow clone of this project knows only its tip, which this checkout has.
+ws_code; rm -rf "$CODE"; "$REAL_GIT" clone -q --depth 1 --branch "$("$REAL_GIT" -C "$WS" branch --show-current)" "file://$WS" "$CODE"
+echo newer > "$WS/a.ts"; "$REAL_GIT" -C "$WS" -c user.name=t -c user.email=t@example.test commit -qam three
+if [ -f "$CODE/.git/shallow" ] && run_deploy && [ "$(cat "$CODE/a.ts")" = newer ]; then
+  pass "a shallow code index checkout moves too"
+else
+  die "shallow code index checkout"; cat "$WS/out.log"
+fi
+# Back to an older release: the checkout is ahead of the deployed commit.
+ws_code; "$REAL_GIT" -C "$CODE" pull -q; "$REAL_GIT" -C "$WS" checkout -q --detach HEAD~1
+was="$(cat "$CODE/a.ts")"
+if run_deploy && [ "$was" = new ] && [ "$(cat "$CODE/a.ts")" = old ]; then
+  pass "code index checkout follows a rollback"
+else
+  die "code index checkout on a rollback"; cat "$WS/out.log"
+fi

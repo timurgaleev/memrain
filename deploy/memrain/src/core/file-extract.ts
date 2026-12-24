@@ -14,7 +14,7 @@
  * child process (file-extract/isolate.ts) that is killed at the deadline or
  * the memory cap; text formats are read in this process. A
  * file that cannot be read (encrypted, damaged, too large, unsupported, no
- * text layer) comes back as `{ ok: false, code, reason }`; this function
+ * text layer, no text before a cap) comes back as `{ ok: false, code, reason }`; this function
  * never throws.
  *
  * Extraction only produces text. Callers still send it through the usual
@@ -90,8 +90,18 @@ export function withFormatsRevision(reason: string): string {
   return `${reason}${REVISION_NOTE}`;
 }
 
-/** True for an `unsupported` refusal made before the extractor learned its current formats. */
-export function unsupportedRefusalIsStale(code: string | null | undefined, reason: string | null | undefined): boolean {
+/** A `cut_short` refusal's text: the caps the file was read under, so a raised one reads it again (refusalIsStale). */
+function cutShortReason(limits: ExtractLimits): string {
+  return `no text in the part of the file that is read (at most ${limits.maxParts} pages, sheets or slides, ${limits.maxRows} rows, ${limits.maxChars} characters)`;
+}
+
+/**
+ * True for a refusal the same bytes may no longer get: an `unsupported` one
+ * made before the extractor learned its current formats, or a `cut_short` one
+ * made under other caps than `limits`.
+ */
+export function refusalIsStale(code: string | null | undefined, reason: string | null | undefined, limits: ExtractLimits = extractLimitsFromEnv()): boolean {
+  if (code === "cut_short") return reason !== cutShortReason(limits);
   return code === "unsupported" && !(reason ?? "").endsWith(REVISION_NOTE);
 }
 
@@ -215,6 +225,7 @@ export async function extractInProcess(bytes: Uint8Array, filename: string, limi
     const parts = await run(found, bytes, budget);
     const text = tidy(budget.text());
     if (text === "") {
+      if (budget.truncated) return { ok: false, code: "cut_short", reason: cutShortReason(limits), format };
       const reason = format === "pdf" ? "the PDF has no text layer (scanned pages are not read)" : "the file holds no text";
       return { ok: false, code: "empty", reason, format };
     }
@@ -333,17 +344,36 @@ async function extractPdf(bytes: Uint8Array, budget: TextBudget): Promise<number
     const pages = Math.min(total, budget.limits.maxParts);
     if (total > pages) budget.markTruncated();
     let read = 0;
+    const found: Array<{ blank: boolean; written: string }> = [];
+    let textChars = 0;
     for (let n = 1; n <= pages; n++) {
       budget.checkTime();
       const page = await beforeDeadline(doc.getPage(n), budget);
       const content = await beforeDeadline(page.getTextContent(), budget);
       const text = content.items
         .map((item) => ("str" in item ? item.str + (item.hasEOL ? "\n" : "") : ""))
-        .join("");
+        .join("")
+        .trim();
       page.cleanup();
       read++;
-      budget.push(`## Page ${n}\n\n${text.trim()}\n\n`);
-      if (budget.full) break;
+      const written = `## Page ${n}\n\n${text}\n\n`;
+      found.push({ blank: text === "", written });
+      if (text !== "") textChars += written.length;
+      if (textChars >= budget.limits.maxChars) break;
+    }
+    // A scan with no text at all is an empty document, not a list of pages.
+    if (textChars === 0) return read;
+    // Text first: the heading of a page without any takes only the room the text leaves.
+    let room = budget.limits.maxChars - textChars;
+    for (const page of found) {
+      if (page.blank) {
+        if (page.written.length > room) {
+          budget.markTruncated();
+          continue;
+        }
+        room -= page.written.length;
+      }
+      budget.push(page.written);
     }
     return read;
   } catch (e) {

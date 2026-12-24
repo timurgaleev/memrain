@@ -56,8 +56,9 @@
  * `config.drive_excluded_folders` lists folder ids not to read. A file is out
  * of scope when every chain of its parents reaches one of them (a file also
  * placed in a folder that is read stays). Parents are read with files.get per
- * folder, cached for the run and counted in its request allowance; a folder
- * whose parents cannot be read counts as not excluded. The listing leaves an
+ * folder, cached for the run and counted in its request allowance; a file
+ * whose folders Google does not describe is held without its content, until
+ * they can be read (an outage stops the page instead). The listing leaves an
  * out-of-scope file out, and the change feed holds it for the owner's confirm
  * of the current scope change (scopeDeletions), so a folder moved into an
  * excluded one takes its files out as each of them changes, and the next
@@ -74,10 +75,10 @@
 import { extname } from "node:path";
 import type { ConnectorClient, ConnectorResponse } from "../client.ts";
 import { driveFileSlug, renderDriveFile } from "../render.ts";
-import { syncItemFromPage } from "../sync-item.ts";
-import { getItem, oversizeSkipMessage, priorSkip, readCursor, releaseScopeHolds, skipStillHolds, writeCursor } from "../sync-store.ts";
-import { shortHash, type ConnectorContext, type DriveFile } from "../model.ts";
-import { settledOn, type FailedSyncItem, type ItemBudget, type PageResult, type SyncAccount, type SyncAdapter, type SyncItem } from "../sync-engine.ts";
+import { refetchOutcome, syncItemFromPage } from "../sync-item.ts";
+import { getItem, oversizeSkipMessage, priorSkip, readCursor, releaseScopeHolds, skipStillHolds, triesSpent, writeCursor } from "../sync-store.ts";
+import { refScope, shortHash, type ConnectorContext, type DriveFile } from "../model.ts";
+import { settledOn, type FailedSyncItem, type ItemBudget, type PageResult, type RefetchContext, type RefetchResult, type SyncAccount, type SyncAdapter, type SyncItem } from "../sync-engine.ts";
 import type { AdapterContext } from "../providers.ts";
 import type { Engine } from "../../engine/interface.ts";
 import { EXTRACT_FORMATS_REVISION, extractLimitsFromEnv, type ExtractFailureCode, type ExtractLimits, withFormatsRevision } from "../../file-extract.ts";
@@ -150,8 +151,8 @@ const DOWNLOADS: Readonly<Record<string, string>> = {
 
 const MEDIA_PREFIXES = ["image/", "video/", "audio/", "font/"];
 
-/** Fixed text per extraction failure: the extractor's own detail can quote the file. */
-const EXTRACT_MESSAGES: Readonly<Record<ExtractFailureCode, string>> = {
+/** Fixed text per extraction failure: the extractor's own detail can quote the file, except `cut_short`'s, which names its caps. */
+const EXTRACT_MESSAGES: Readonly<Record<Exclude<ExtractFailureCode, "cut_short">, string>> = {
   // Marked with the extractor's formats revision, so a skip under an older one is read again (skipStillHolds).
   unsupported: withFormatsRevision("the file is not in a format the extractor reads"),
   oversize: "the file is larger than the extraction cap",
@@ -197,7 +198,16 @@ export interface DriveCursor {
   scope?: number;
   /** A scope change's revision whose relist has not completed yet: its reconcile holds what it did not list. */
   retire?: number;
+  /** On a full listing: files listed since it last began at the first page. */
+  listed?: number;
+  /** On a full listing: the most files listed before it had to start over. */
+  reached?: number;
+  /** On a full listing: how many times in a row it started over without getting further than `reached`. */
+  restarts?: number;
 }
+
+/** Restarts in a row that get no further before a listing counts as stalled. */
+const STALLED_RESTARTS = 3;
 
 function cursorField(v: unknown): string | null | undefined {
   if (v === null || v === undefined) return null;
@@ -229,7 +239,12 @@ export function parseDriveCursor(cursor: string | null): DriveCursor | null {
     ...(raw.formats !== undefined ? { formats: raw.formats as number } : {}),
     ...(raw.reread === true ? { reread: true } : {}),
     ...scopeOf(raw as Partial<DriveCursor>),
+    ...Object.fromEntries((["listed", "reached", "restarts"] as const).filter((k) => isCount(raw[k])).map((k) => [k, raw[k]])),
   };
+}
+
+function isCount(v: unknown): v is number {
+  return Number.isSafeInteger(v) && (v as number) >= 0;
 }
 
 /** A cursor's scope fields, to carry into the next one. */
@@ -267,8 +282,13 @@ export function driveScopeRevision(account: Pick<SyncAccount, "config">): number
   return Number.isSafeInteger(raw) && (raw as number) > 0 ? raw as number : 0;
 }
 
-function parentIds(file: Json): string[] {
-  return Array.isArray(file.parents) ? file.parents.filter(isSharedDriveId) : [];
+/** Where a file lies against the account's excluded folders; `unknown` when what lies above it could not be read. */
+type FolderScope = "in" | "out" | "unknown";
+
+/** A file's parents, null when malformed. None at all is the top of a drive, or of what is shared with the account. */
+function parentIds(file: Json): readonly string[] | null {
+  if (file.parents === undefined) return [];
+  return Array.isArray(file.parents) && file.parents.every(isSharedDriveId) ? file.parents : null;
 }
 
 /**
@@ -470,10 +490,11 @@ class Adapter implements SyncAdapter {
   private readonly limits: ExtractLimits;
   private readonly excludedFolders: ReadonlySet<string>;
   private readonly scopeRevision: number;
-  /** Each folder's parents, as listed or looked up this run. */
-  private readonly folderParents = new Map<string, readonly string[]>();
-  /** Whether every chain of a folder's parents reaches an excluded folder, as worked out this run. */
-  private readonly folderExcluded = new Map<string, boolean>();
+  /** Each folder's parents, as listed or looked up this run; null when they could not be read. */
+  private readonly folderParents = new Map<string, readonly string[] | null>();
+  /** Where each folder lies against the excluded ones, as worked out this run. */
+  private readonly folderScopes = new Map<string, FolderScope>();
+  private listingRestarted = false;
   private folderLookups = 0;
 
   constructor(
@@ -482,7 +503,7 @@ class Adapter implements SyncAdapter {
     env: NodeJS.ProcessEnv,
     private readonly engine: Engine | null,
   ) {
-    this.ctx = { service: "google_drive", accountLabel: account.accountLabel ?? "" };
+    this.ctx = { service: "google_drive", accountLabel: account.accountLabel ?? "", refScope: refScope(account.config) };
     this.allowlist = sharedDriveAllowlist(account);
     this.limits = extractLimitsFromEnv(env);
     this.excludedFolders = driveExcludedFolders(account);
@@ -507,6 +528,16 @@ class Adapter implements SyncAdapter {
   rereadListing(cursor: string): boolean {
     const st = parseDriveCursor(cursor);
     return st !== null && (st.reread === true || formatsStale(st));
+  }
+
+  /** A listing whose page token Google refused run after run, this one included, before it ever got past the same place. */
+  stalledListing(cursor: string): string | null {
+    if (!this.listingRestarted) return null;
+    const st = parseDriveCursor(cursor);
+    if (st === null || st.mode !== "full") return null;
+    const { listed = 0, reached = 0, restarts = 0 } = st;
+    if (restarts < STALLED_RESTARTS || listed > reached) return null;
+    return `the file listing started over ${restarts} times in a row, because Google no longer took its page token, and got no further than about ${reached} files`;
   }
 
   private relistDue(st: DriveCursor): boolean {
@@ -562,9 +593,17 @@ class Adapter implements SyncAdapter {
   private async listPage(client: ConnectorClient, start: DriveCursor, budget: ItemBudget | undefined): Promise<PageResult> {
     let st = start;
     let res = await client.get(this.listPath(st, budget));
-    if (st.pageToken !== null && invalidPageToken(res, [400, 404, 410])) {
-      // A listing page token Google no longer takes: the listing starts over.
-      st = { ...st, pageToken: null, incomplete: false };
+    if (st.pageToken !== null && !this.listingRestarted && invalidPageToken(res, [400, 404, 410])) {
+      // Once a run: a drive whose fresh tokens are refused too would list its first page for ever.
+      this.listingRestarted = true;
+      // A listing page token Google no longer takes: the listing starts over. The files it stored before are listed
+      // again unchanged, which the item caps do not count, so it goes on to the new ones.
+      console.warn(`[connectors] google drive account ${this.account.id}: Google no longer takes the listing's page token; the listing starts over`);
+      const { listed = 0, reached = 0, restarts = 0 } = st;
+      st = {
+        ...st, pageToken: null, incomplete: false,
+        listed: 0, reached: Math.max(listed, reached), restarts: listed > reached ? 1 : restarts + 1,
+      };
       res = await client.get(this.listPath(st, budget));
     }
     if (res.class !== "ok") return { ok: false, response: res };
@@ -580,10 +619,10 @@ class Adapter implements SyncAdapter {
       this.noteFolder(file);
       // A file outside the selected shared drives or in excluded folders is simply not listed; a relist reconciles it away.
       if (!this.driveAllowed(file)) continue;
-      const excluded = await this.outOfScope(client, file);
-      if (excluded === true) continue;
-      if (excluded !== false) return { ok: false, response: excluded };
-      const out = await this.fileItem(client, file);
+      const scope = await this.fileScope(client, file);
+      if (typeof scope !== "string") return { ok: false, response: scope };
+      if (scope === "out") continue;
+      const out = await this.fileItem(client, file, scope);
       if (out === null || "deleted" in out) continue;
       if ("response" in out) return { ok: false, response: out.response };
       items.push(out);
@@ -592,7 +631,8 @@ class Adapter implements SyncAdapter {
     const next = str(res.body.nextPageToken);
     if (next !== null) {
       if (next.length > MAX_CURSOR_FIELD) return invalid(res, "files (page token too long)");
-      return { ok: true, items, deletions: [], checkpoint: JSON.stringify({ ...st, pageToken: next, incomplete }), done: false };
+      const listed = (st.listed ?? 0) + res.body.files.length;
+      return { ok: true, items, deletions: [], checkpoint: JSON.stringify({ ...st, pageToken: next, incomplete, listed }), done: false };
     }
     if (incomplete) {
       console.warn(`[connectors] google drive account ${this.account.id}: Google returned an incomplete listing (or entries without their type); nothing was deleted for files it left out, and the drive is listed again in a day`);
@@ -665,13 +705,13 @@ class Adapter implements SyncAdapter {
         deletions.add(key);
         continue;
       }
-      const excluded = await this.outOfScope(client, file);
-      if (excluded !== false) {
-        if (excluded !== true) return { ok: false, response: excluded };
+      const scope = await this.fileScope(client, file);
+      if (typeof scope !== "string") return { ok: false, response: scope };
+      if (scope === "out") {
         (this.scopeRevision > 0 ? scoped : deletions).add(key);
         continue;
       }
-      const out = await this.fileItem(client, file);
+      const out = await this.fileItem(client, file, scope);
       if (out === null) continue;
       if ("deleted" in out) deletions.add(out.deleted);
       else if ("response" in out) return { ok: false, response: out.response };
@@ -706,6 +746,24 @@ class Adapter implements SyncAdapter {
     return { file: res.body };
   }
 
+  /** One held file by its id, under the account's current drives and folders. */
+  async refetch({ client, externalId, holds }: RefetchContext): Promise<RefetchResult | null> {
+    if (!externalId.startsWith(DRIVE_ITEM_PREFIX)) return null;
+    const fileId = externalId.slice(DRIVE_ITEM_PREFIX.length);
+    const q = new URLSearchParams({ fields: FILE_FIELDS, supportsAllDrives: "true" });
+    const res = await client.get(`/drive/v3/files/${encodeURIComponent(fileId)}?${q.toString()}`);
+    if (res.class !== "ok") return { kind: "failed", response: res };
+    if (!isRecord(res.body) || str(res.body.id) !== fileId) return { kind: "failed", response: { ...res, class: "challenge", body: null, error: "unexpected file response" } };
+    if (!this.driveAllowed(res.body)) return { kind: "released" };
+    // The run ends on this answer whatever is returned here; what counts is that neither the folders nor the content are asked for.
+    if (!(await holds())) return null;
+    const scope = await this.fileScope(client, res.body);
+    if (typeof scope !== "string") return { kind: "failed", response: scope };
+    if (scope === "out") return { kind: "released" };
+    if (!(await holds())) return null;
+    return refetchOutcome(await this.fileItem(client, res.body, scope));
+  }
+
   private driveAllowed(file: Json): boolean {
     const driveId = str(file.driveId);
     return driveId === null || this.allowlist === null || this.allowlist.has(driveId);
@@ -716,44 +774,46 @@ class Adapter implements SyncAdapter {
     const id = str(file.id);
     if (id === null || file.mimeType !== FOLDER_MIME || this.excludedFolders.size === 0) return;
     const parents = parentIds(file);
+    if (parents === null) return;
     const known = this.folderParents.get(id);
-    if (known !== undefined && known.join("/") === parents.join("/")) return;
+    if (known?.join("/") === parents.join("/")) return;
     this.folderParents.set(id, parents);
-    // A folder that moved changes what lies under it.
-    if (known !== undefined) this.folderExcluded.clear();
+    // A folder that moved, or is readable now, changes what lies under it.
+    if (known !== undefined) this.folderScopes.clear();
   }
 
-  /** Whether the file is in excluded folders only, or the response that stops the page. */
-  private async outOfScope(client: ConnectorClient, file: Json): Promise<boolean | ConnectorResponse> {
-    if (this.excludedFolders.size === 0) return false;
-    return this.allExcluded(client, parentIds(file), []);
+  /** Where the file lies against the excluded folders, or the response that stops the page. Asks Google nothing when none is excluded. */
+  private async fileScope(client: ConnectorClient, file: Json): Promise<FolderScope | ConnectorResponse> {
+    return this.excludedFolders.size === 0 ? "in" : this.scopeUnder(client, parentIds(file), []);
   }
 
-  /** True when there are parents and each of their chains reaches an excluded folder. */
-  private async allExcluded(client: ConnectorClient, parents: readonly string[], path: readonly string[]): Promise<boolean | ConnectorResponse> {
-    if (parents.length === 0) return false;
+  /** `in` when one of the parents is, or there are none; `out` when each is; else `unknown`. */
+  private async scopeUnder(client: ConnectorClient, parents: readonly string[] | null, path: readonly string[]): Promise<FolderScope | ConnectorResponse> {
+    if (parents === null) return "unknown";
+    let scope: FolderScope = parents.length === 0 ? "in" : "out";
     for (const id of parents) {
-      const r = await this.folderOut(client, id, path);
-      if (r !== true) return r;
+      const r = await this.folderScope(client, id, path);
+      if (r === "in" || typeof r !== "string") return r;
+      if (r === "unknown") scope = r;
     }
-    return true;
+    return scope;
   }
 
-  private async folderOut(client: ConnectorClient, id: string, path: readonly string[]): Promise<boolean | ConnectorResponse> {
-    if (this.excludedFolders.has(id)) return true;
-    const known = this.folderExcluded.get(id);
+  private async folderScope(client: ConnectorClient, id: string, path: readonly string[]): Promise<FolderScope | ConnectorResponse> {
+    if (this.excludedFolders.has(id)) return "out";
+    const known = this.folderScopes.get(id);
     if (known !== undefined) return known;
     // A cycle never reaches an excluded folder.
-    if (path.includes(id)) return false;
+    if (path.includes(id)) return "in";
     const parents = await this.parentsOf(client, id);
-    if (!Array.isArray(parents)) return parents as ConnectorResponse;
-    const out = await this.allExcluded(client, parents, [...path, id]);
-    if (typeof out === "boolean") this.folderExcluded.set(id, out);
-    return out;
+    if (parents !== null && "class" in parents) return parents;
+    const scope = await this.scopeUnder(client, parents, [...path, id]);
+    if (typeof scope === "string") this.folderScopes.set(id, scope);
+    return scope;
   }
 
-  /** A folder's parents; none when Google does not return them, so the file stays (fail open). */
-  private async parentsOf(client: ConnectorClient, id: string): Promise<readonly string[] | ConnectorResponse> {
+  /** A folder's parents; null when Google refuses or garbles them, and the response when it failed for now: that stops the page. */
+  private async parentsOf(client: ConnectorClient, id: string): Promise<readonly string[] | null | ConnectorResponse> {
     const known = this.folderParents.get(id);
     if (known !== undefined) return known;
     if (this.folderLookups >= MAX_FOLDER_LOOKUPS) {
@@ -761,9 +821,9 @@ class Adapter implements SyncAdapter {
     }
     this.folderLookups++;
     const res = await client.get(`/drive/v3/files/${encodeURIComponent(id)}?${new URLSearchParams({ fields: "id,parents", supportsAllDrives: "true" }).toString()}`);
-    if (res.allowanceSpent === true) return res;
-    const parents = res.class === "ok" && isRecord(res.body) && str(res.body.id) === id ? parentIds(res.body) : [];
-    if (res.class !== "ok") console.warn(`[connectors] google drive account ${this.account.id}: a folder's parents could not be read (${res.error ?? res.status}); its files are kept`);
+    if (res.allowanceSpent === true || (res.class !== "ok" && res.class !== "forbidden")) return res;
+    const parents = res.class === "ok" && isRecord(res.body) && str(res.body.id) === id ? parentIds(res.body) : null;
+    if (parents === null) console.warn(`[connectors] google drive account ${this.account.id}: a folder's parents could not be read (${res.error ?? res.status}); its files are held`);
     this.folderParents.set(id, parents);
     return parents;
   }
@@ -785,9 +845,10 @@ class Adapter implements SyncAdapter {
   /**
    * One file as an item: rendered, sent as unchanged, refused with its
    * reason, deleted (trashed), left out (null), or the response that stops
-   * the page. A failed download never deletes.
+   * the page. A failed download never deletes. A file whose `scope` is unknown
+   * is held without its content: it may lie in an excluded folder.
    */
-  private async fileItem(client: ConnectorClient, file: Json): Promise<FileOutcome> {
+  private async fileItem(client: ConnectorClient, file: Json, scope: FolderScope): Promise<FileOutcome> {
     const id = str(file.id);
     const mimeType = str(file.mimeType);
     const modifiedTime = str(file.modifiedTime);
@@ -814,6 +875,11 @@ class Adapter implements SyncAdapter {
     if (this.engine !== null) {
       const row = await getItem(this.engine, this.account.id, externalId);
       if (row !== null && row.external_version === version && settledOn(row, slug)) return { externalId, version, slug, unchanged: true };
+      // Tried often enough at this version: named without its body, and the engine leaves its hold as it is.
+      if (row !== null && row.external_version === version && triesSpent(row)) return fail(row.held_reason!, "the file could not be read at this version");
+    }
+    if (scope === "unknown") {
+      return fail("folder_unread", "a folder above the file could not be read, so it is not known whether the file lies in an excluded folder; it is tried again later");
     }
     if (isRecord(file.capabilities) && file.capabilities.canDownload === false) {
       return skip("download_refused", "the file's owner does not allow it to be downloaded");
@@ -823,7 +889,7 @@ class Adapter implements SyncAdapter {
     // Skipped at this very version for a reason that still holds: skipped again, not downloaded again.
     if (this.engine !== null) {
       const prior = await priorSkip(this.engine, this.account.id, externalId, version);
-      if (prior !== null && skipStillHolds(prior, this.limits.maxBytes)) return skip(prior.code, prior.message);
+      if (prior !== null && skipStillHolds(prior, this.limits)) return skip(prior.code, prior.message);
     }
 
     const path = plan.how === "export"
@@ -848,8 +914,12 @@ class Adapter implements SyncAdapter {
 
     const filename = extname(name) === "" || plan.how === "export" ? `${name || "file"}${plan.ext}` : name;
     const text = await fileText(res.body, filename, this.limits);
-    if (!text.ok && PERMANENT_EXTRACT.has(text.code)) return skip(`extract_${text.code}`, EXTRACT_MESSAGES[text.code]);
-    if (!text.ok) return fail(`extract_${text.code}`, EXTRACT_MESSAGES[text.code], extractFailureIsFinal(text.code));
+    if (!text.ok) {
+      const { code } = text;
+      if (code === "cut_short") return skip("extract_cut_short", text.reason);
+      if (PERMANENT_EXTRACT.has(code)) return skip(`extract_${code}`, EXTRACT_MESSAGES[code]);
+      return fail(`extract_${code}`, EXTRACT_MESSAGES[code], extractFailureIsFinal(code));
+    }
     const driveFile: DriveFile = {
       id: externalId,
       name,

@@ -294,6 +294,7 @@ const langOf = (l: IntentLang): Lang => (l === "ru" || l === "de" ? l : "en");
 
 const T: Record<Lang, {
   saved: string; notNeeded: (ns: string) => string; done: (ns: string) => string; nothing: string; noDigest: string; kept: string; undo: string;
+  which: string; example: Record<"not_needed" | "done", string>;
   skipped: (n: number) => string;
 }> = {
   en: {
@@ -304,6 +305,8 @@ const T: Record<Lang, {
     noDigest: "I can change digest items only from today's digest. Reply to the digest message, or use its buttons.",
     kept: "OK, they stay on your list.",
     undo: "Undo",
+    which: "Which ones do you mean? Nothing is changed yet.",
+    example: { not_needed: "Write for example: not needed 1, 3. Or: all not needed.", done: "Write for example: done 1, 3. Or: all done." },
     skipped: (n) => `${n} more could not be changed here.`,
   },
   // Russian, as escapes: the scrub audit keeps Cyrillic out of tracked source.
@@ -316,6 +319,12 @@ const T: Record<Lang, {
     noDigest: "\u041F\u0443\u043D\u043A\u0442\u044B \u0434\u0430\u0439\u0434\u0436\u0435\u0441\u0442\u0430 \u044F \u043C\u0435\u043D\u044F\u044E \u0442\u043E\u043B\u044C\u043A\u043E \u043F\u043E \u0441\u0435\u0433\u043E\u0434\u043D\u044F\u0448\u043D\u0435\u043C\u0443 \u0434\u0430\u0439\u0434\u0436\u0435\u0441\u0442\u0443. \u041E\u0442\u0432\u0435\u0442\u044C\u0442\u0435 \u043D\u0430 \u0441\u043E\u043E\u0431\u0449\u0435\u043D\u0438\u0435 \u0434\u0430\u0439\u0434\u0436\u0435\u0441\u0442\u0430 \u0438\u043B\u0438 \u043D\u0430\u0436\u043C\u0438\u0442\u0435 \u0435\u0433\u043E \u043A\u043D\u043E\u043F\u043A\u0438.",
     kept: "\u0425\u043E\u0440\u043E\u0448\u043E, \u043E\u043D\u0438 \u043E\u0441\u0442\u0430\u044E\u0442\u0441\u044F \u0432 \u0441\u043F\u0438\u0441\u043A\u0435.",
     undo: "\u041E\u0442\u043C\u0435\u043D\u0438\u0442\u044C",
+    // "Which ones? I have changed nothing yet." / "Write for example: not needed 1, 3. Or: all not needed." / "... done ..."
+    which: "\u041A\u0430\u043A\u0438\u0435 \u0438\u043C\u0435\u043D\u043D\u043E? \u041F\u043E\u043A\u0430 \u043D\u0438\u0447\u0435\u0433\u043E \u043D\u0435 \u0438\u0437\u043C\u0435\u043D\u0438\u043B.",
+    example: {
+      not_needed: "\u041D\u0430\u043F\u0438\u0448\u0438, \u043D\u0430\u043F\u0440\u0438\u043C\u0435\u0440: \u043D\u0435 \u043D\u0443\u0436\u043D\u043E 1, 3. \u0418\u043B\u0438: \u0432\u0441\u0435 \u043D\u0435 \u043D\u0443\u0436\u043D\u044B.",
+      done: "\u041D\u0430\u043F\u0438\u0448\u0438, \u043D\u0430\u043F\u0440\u0438\u043C\u0435\u0440: \u0441\u0434\u0435\u043B\u0430\u043D\u043E 1, 3. \u0418\u043B\u0438: \u0432\u0441\u0435 \u0441\u0434\u0435\u043B\u0430\u043D\u044B.",
+    },
     skipped: (n) => `\u0415\u0449\u0451 ${n} \u043E\u0442\u0441\u044E\u0434\u0430 \u0438\u0437\u043C\u0435\u043D\u0438\u0442\u044C \u043D\u0435\u043B\u044C\u0437\u044F.`,
   },
   de: {
@@ -326,6 +335,8 @@ const T: Record<Lang, {
     noDigest: "Digest-Punkte ändere ich nur über den heutigen Digest. Antworte auf die Digest-Nachricht oder nutze ihre Knöpfe.",
     kept: "Gut, sie bleiben auf deiner Liste.",
     undo: "Rückgängig",
+    which: "Welche meinst du? Noch ist nichts geändert.",
+    example: { not_needed: "Schreib zum Beispiel: nicht nötig 1, 3. Oder: alle nicht nötig.", done: "Schreib zum Beispiel: erledigt 1, 3. Oder: alle erledigt." },
     skipped: (n) => `${n} weitere lassen sich hier nicht ändern.`,
   },
 };
@@ -336,6 +347,17 @@ export const undoMarkup = (updateId: number, lang: IntentLang): InlineKeyboard =
 export const savedText = (lang: IntentLang): string => T[langOf(lang)].saved;
 export const noDigestText = (lang: IntentLang): string => T[langOf(lang)].noDigest;
 export const keptText = (lang: IntentLang): string => T[langOf(lang)].kept;
+
+const itemLine = (c: { n: number; summary: string }): string => `${c.n}. ${cutText(c.summary.replace(/\s+/g, " ").trim(), 120)}`;
+/** The question back when a reply does not say which of several items it is about: the open ones and how to name them. */
+export function whichText(lang: IntentLang, action: "not_needed" | "done", items: ReadonlyArray<{ n: number; summary: string }>): string {
+  const t = T[langOf(lang)];
+  return cutText([t.which, ...items.map(itemLine), "", t.example[action]].join("\n"), 4096);
+}
+/** A bot message that asked this, in any language. */
+export const isWhichText = (text: string): boolean => Object.values(T).some((t) => text.startsWith(t.which));
+/** Whether that question listed this item under this number: it may have been about another day's digest. */
+export const askedAbout = (text: string, item: { n: number; summary: string }): boolean => text.split("\n").includes(itemLine(item));
 
 /** What a reply changed: the items by number and summary, or that nothing changed. */
 export function actionReply(

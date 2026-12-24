@@ -1,7 +1,7 @@
 /**
  * The AWS calls the Bedrock batch lane makes, over plain `fetch` signed with
- * Signature Version 4: put, get and delete one S3 object, and create and read
- * one Bedrock model invocation job. Five requests do not justify two more SDK
+ * Signature Version 4: put, get and delete one S3 object, and create, find,
+ * read and stop one Bedrock model invocation job. Seven requests do not justify two more SDK
  * clients in the image; credentials come from the same provider chain the
  * Bedrock runtime client uses.
  */
@@ -83,6 +83,12 @@ export interface BatchTransport {
   deleteObject(bucket: string, key: string): Promise<void>;
   /** CreateModelInvocationJob; the same clientRequestToken never makes a second job. */
   createJob(req: CreateJobRequest): Promise<{ jobArn: string }>;
+  /**
+   * ListModelInvocationJobs: the ARN of the job this account already has for
+   * that request, or null when the whole list shows none. Matched by the
+   * client token, or by the input object (one per job) when the list names no token.
+   */
+  findJob(req: Pick<CreateJobRequest, "jobName" | "clientRequestToken" | "inputS3Uri">): Promise<string | null>;
   /** GetModelInvocationJob by job id (the last segment of its ARN). */
   getJob(jobId: string): Promise<{ status: string; message?: string }>;
   /** StopModelInvocationJob: Bedrock ends the job and bills only what it processed. */
@@ -98,14 +104,14 @@ export interface CreateJobRequest {
   outputS3Uri: string;
 }
 
-/** An AWS call answered with an error status: `retryable` for throttling and 5xx. */
+/** An AWS call without a usable answer: `retryable` for throttling, 5xx, and a success we could not read (it is no refusal). */
 export class AwsCallError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) {
     super(message);
     this.name = "AwsCallError";
   }
   get retryable(): boolean {
-    return this.status === 429 || this.status >= 500 || /Throttling/i.test(this.code);
+    return this.status < 400 || this.status === 429 || this.status >= 500 || /Throttling/i.test(this.code);
   }
 }
 
@@ -168,6 +174,30 @@ export function awsBatchTransport(region: string, credentials?: () => Promise<Aw
       const out = await r.json() as { jobArn?: unknown };
       if (typeof out.jobArn !== "string") throw new AwsCallError(r.status, "NoJobArn", "Bedrock CreateModelInvocationJob: no jobArn in the answer");
       return { jobArn: out.jobArn };
+    },
+    async findJob(req) {
+      for (let next: string | null = null; ;) {
+        const url = new URL(`${bedrock}/model-invocation-jobs`);
+        // Set in name order and encoded as signed: a "+" in the token must not go out as a space.
+        url.search = [["maxResults", "100"], ["nameContains", req.jobName], ...(next ? [["nextToken", next]] : [])]
+          .map(([k, v]) => `${k}=${rfc3986(v!)}`).join("&");
+        const r = await send("bedrock", "GET", url);
+        if (!r.ok) await fail(r, "Bedrock ListModelInvocationJobs");
+        const out = await r.json() as {
+          invocationJobSummaries?: Array<{ jobArn?: string; clientRequestToken?: string; inputDataConfig?: { s3InputDataConfig?: { s3Uri?: string } } }>;
+          nextToken?: string;
+        };
+        if (!Array.isArray(out.invocationJobSummaries)) throw new Error("Bedrock ListModelInvocationJobs: no job list in the answer");
+        const hit = out.invocationJobSummaries.find((j) => j.clientRequestToken
+          ? j.clientRequestToken === req.clientRequestToken
+          : j.inputDataConfig?.s3InputDataConfig?.s3Uri === req.inputS3Uri);
+        if (hit) {
+          if (!hit.jobArn) throw new Error("Bedrock ListModelInvocationJobs: the job has no jobArn");
+          return hit.jobArn;
+        }
+        if (!out.nextToken) return null;
+        next = out.nextToken;
+      }
     },
     async stopJob(jobId) {
       const r = await send("bedrock", "POST", new URL(`${bedrock}/model-invocation-job/${rfc3986(jobId)}/stop`));

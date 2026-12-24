@@ -128,6 +128,7 @@
     "migrations-down/250_open_loops_kept_at.down.sql": "f1381bbc38f59b136c2aad954c9eeb081db3e1fe48d84562202f6e3884ebe4ee",
     "migrations-down/251_digest_destinations.down.sql": "5c889b4dea195b6cac24a39fe27456732a80b99ec99bb0df7458425c2647c185",
     "migrations-down/252_email_transport.down.sql": "133efb068c625f2ac7da904293a9de6b4d0f384e1e07f3e658f9ec43500cc3b2",
+    "migrations-down/253_client_secret_ends.down.sql": "7226505e380ea988ca2c5e021c68a666174a1db65cc6de8ea45de274286da9ec",
     "migrations/001_initial.sql": "610bb290437c2d8b97087bdebe4b64671366fa156f4cdc1ec5f990ec6b0adda0",
     "migrations/002_entities.sql": "edf63a3cdaae551203ae0dd80112be404eb629e0c67a12c2f48f5c1a082aaab5",
     "migrations/003_cycle_snapshots.sql": "6705ff58a7a2bcc28f39ff20608cb2bad5a92ef20e69d205f395da4b34c67e98",
@@ -373,6 +374,7 @@
     "migrations/249_digest_member_timezone.sql": "e10c1348defa4a861d2e8a05385858ffef2bdfb0a3cb8fb8920bdae961024bbe",
     "migrations/250_open_loops_kept_at.sql": "bc4040f10a477e0e375b82aa24469f0987952d99cbfd89217a61dbbb03236603",
     "migrations/251_digest_destinations.sql": "94bdb5a502f1fab5488207497dd495cff0ee7b34cb97eec896900a4fce1a1d07",
-    "migrations/252_email_transport.sql": "08c30b4ff793cd84f79b104d1f5c1726a3f9e0a7d0ca471ec0a83fc7d7656717"
+    "migrations/252_email_transport.sql": "08c30b4ff793cd84f79b104d1f5c1726a3f9e0a7d0ca471ec0a83fc7d7656717",
+    "migrations/253_client_secret_ends.sql": "a080fe3e8c1f781eac2f83aa8d19e1d0d3f5f0b147a3c5b44643ba95ca49a010"
   }
 }

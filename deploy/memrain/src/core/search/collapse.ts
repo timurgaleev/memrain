@@ -115,7 +115,7 @@ function frontmatterTarget(fm: Record<string, unknown>): string | null {
   return status === "alias" || status === "redirect" ? str(fm["superseded_by"]) : null;
 }
 
-interface PageGroup {
+export interface PageGroup {
   key: string;
   slug: string | null;
   sourceId: string;
@@ -148,16 +148,9 @@ const OVERLAP_PREFIX_CHARS = 4000;
 
 interface DocFacts { chars: number; body: string | null; words: Set<string> | null }
 
-/**
- * Fold redirect stubs into their targets and cross-source twins into one
- * group each (module header). Order-preserving: surviving rows keep their
- * relative order, and a redirect target takes its stub's place when the stub
- * ranked higher. Returns a new array; stamped rows are copies.
- */
-export async function collapseResults<T extends CollapsibleHit>(hits: readonly T[], opts: CollapseOptions): Promise<T[]> {
-  if (hits.length === 0) return [...hits];
+/** The hits grouped by page, best row first, in ranked order. `slug` is null for a document that is no page. */
+export function groupByPage(hits: readonly CollapsibleHit[]): Map<string, PageGroup> {
   const groups = new Map<string, PageGroup>();
-  const order: string[] = [];
   hits.forEach((h, i) => {
     const sourceId = h.source_id ?? "default";
     const key = pageKeyFor(h.sourcePath, sourceId, h.documentId);
@@ -166,10 +159,22 @@ export async function collapseResults<T extends CollapsibleHit>(hits: readonly T
       const candidates = slugCandidatesForPath(h.sourcePath, sourceId);
       g = { key, slug: key.startsWith("doc:") ? null : (candidates[1] ?? candidates[0] ?? null), sourceId, rows: [] };
       groups.set(key, g);
-      order.push(key);
     }
     g.rows.push(i);
   });
+  return groups;
+}
+
+/**
+ * Fold redirect stubs into their targets and cross-source twins into one
+ * group each (module header). Order-preserving: surviving rows keep their
+ * relative order, and a redirect target takes its stub's place when the stub
+ * ranked higher. Returns a new array; stamped rows are copies.
+ */
+export async function collapseResults<T extends CollapsibleHit>(hits: readonly T[], opts: CollapseOptions): Promise<T[]> {
+  if (hits.length === 0) return [...hits];
+  const groups = groupByPage(hits);
+  const order = [...groups.keys()];
 
   // Pages the caller will not be shown never fold, either way.
   let fenced: ReadonlySet<string> = new Set();

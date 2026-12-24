@@ -183,6 +183,7 @@ const EXTRACT_REFUSALS: Readonly<Record<ExtractFailureCode, string>> = {
   corrupt: "the document is damaged or could not be read",
   timeout: "converting the document took too long",
   empty: "the document holds no text (scanned pages are not read)",
+  cut_short: "the part of the document that is read holds no text",
 };
 
 const DEFAULT_EXTRACT_MAX_INFLIGHT = 2;

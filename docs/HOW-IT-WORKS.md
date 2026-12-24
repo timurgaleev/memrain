@@ -22,8 +22,10 @@ write a cited answer themselves.
 Since 0.18 it can also read your mail, calendars and chats, work in the
 background on a schedule, tell you who is waiting on a reply, and answer
 questions in its own chat. Each of these is off until you switch it on; the
-chat and every paid background worker also need a daily cap you set. Sections
-8 to 12 walk through them.
+chat and every paid background worker also need a daily cap you set. One
+exception: a brand-new install starts with a $1.00 daily cap, the Ask chat and
+the reply judge switched on (with connected accounts and background tasks).
+Sections 8 to 12 walk through them.
 
 ## 1. How your knowledge gets in
 

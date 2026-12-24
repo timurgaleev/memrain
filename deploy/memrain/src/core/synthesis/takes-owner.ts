@@ -23,6 +23,11 @@ export function takePageEligibleSql(alias: string, excludeDiary = false): string
   )${excludeDiary ? ` AND ${alias}.slug NOT LIKE 'life/diary/%' AND lower(btrim(${alias}.type)) NOT IN ('diary','journal')` : ""}`;
 }
 
+/** ` AND` the page is open to the caller: by folder rules, member lineage and, for a remote caller, owner-only lineage. */
+export function takePageOpenSql(alias: string, remote = false): string {
+  return `${andMemberLineage("page", `${alias}.slug`)}${remote ? ` AND ${ownerOnlyLineageSql("page", `${alias}.slug`)}` : ""}`;
+}
+
 /** row_num is the discriminator; a foreign document named like a slug is never its owner. */
 export function takeOwnerSourceSql(alias: string, excludeDiary = false): string {
   assertSqlAlias(alias);

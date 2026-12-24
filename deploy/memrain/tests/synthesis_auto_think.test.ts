@@ -122,6 +122,7 @@ describe("autoThinkPhase", () => {
       throw Object.assign(new Error("x"), { name: "ThrottlingException" });
     };
     const think = await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "A question the model never answered",
       sonnetFn: throttled,
       pagesFn: fakePages("some context"),

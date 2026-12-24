@@ -30,7 +30,7 @@ import {
   sweepRetention,
 } from "../src/core/connectors/retention.ts";
 import { createAccount } from "../src/core/connectors/accounts.ts";
-import { confirmHeldDeletes, rejectHeldDeletes } from "../src/core/connectors/sync-store.ts";
+import { confirmHeldDeletes, rejectHeldDeletes, RunEnded } from "../src/core/connectors/sync-store.ts";
 import { currentProblems } from "../src/core/notifications/store.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
 import { deterministicEmbed } from "./det-embed.ts";
@@ -393,6 +393,18 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       .map(r => (JSON.parse(r.summary) as { reason: string }).reason);
     expect(reasons).toEqual(Array(12).fill("retention"));
     expect(await openNotices(account.id)).toEqual([]);
+  });
+
+  it("holds nothing and opens no notice once the sync run is over", async () => {
+    const account = await trackedAccount(await aged(12));
+    const sweep = (fence?: () => Promise<void>) =>
+      sweepRetention(db.storage, scope, { accountId: account.id, kinds: ["mail"], env: {}, now: NOW, ...(fence ? { fence } : {}) });
+    expect(await sweep(async () => { throw new RunEnded(); })).toMatchObject({ deleted: [], stopped: true });
+    expect((await db.storage.engine().query("SELECT 1 FROM connector_items WHERE held_reason IS NOT NULL")).rows).toHaveLength(0);
+    expect(await openNotices(account.id)).toEqual([]);
+    // Any other failure is not a pause and still surfaces.
+    await expect(sweep(async () => { throw new Error("boom"); })).rejects.toThrow("boom");
+    expect(await sweep()).toMatchObject({ held: 12, stopped: false });
   });
 
   it("holds pages no sync record maps to past the guard for the owner, and deletes them once confirmed", async () => {

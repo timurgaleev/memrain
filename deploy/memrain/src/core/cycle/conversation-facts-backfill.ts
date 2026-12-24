@@ -45,7 +45,7 @@ import {
   type ExtractForPageResult,
 } from "../facts-extract.ts";
 import { resolveFactsModel } from "../llm/sonnet.ts";
-import type { SonnetFn } from "../llm/sonnet.ts";
+import type { SonnetCallInput, SonnetFn } from "../llm/sonnet.ts";
 import type { LlmFn } from "../llm/haiku.ts";
 import { filterWorthwhile, worthGateEnabled } from "../synthesis/worth-gate.ts";
 import { phaseFenceCheck } from "./phase-context.ts";
@@ -58,8 +58,10 @@ import { FACT_TYPE_SLOT_TAG_SYSTEM, SLOT_TAG_SYSTEM } from "../fact-slot-tagging
 import {
   BATCH_MIN_RECORDS,
   batchLaneRequested,
+  behindLedger,
   openBatchJobs,
   openBatchLane,
+  returnStranded,
   type PickupReport,
   type SubmitReport,
 } from "../llm/batch/lane.ts";
@@ -167,6 +169,8 @@ async function backfillRun(
   const model = resolveFactsModel(opts.modelId, "facts_extract");
   // Batches already sent are collected even with the lane or the backfill
   // turned off since: Bedrock billed them, so their cost must reach the ledger.
+  // Collected only: what is turned off sends nothing.
+  const extracts = opts.sonnetFn !== undefined || backfillEnabled();
   const inFlight = await openBatchJobs(storage.engine(), BACKFILL_SPEND_PATH);
   const opened = useBatch || inFlight > 0
     ? await openBatchLane(storage.engine(), {
@@ -184,11 +188,12 @@ async function backfillRun(
   const laneErrors = opened && "unavailable" in opened
     ? [{ slug: "bedrock-batch", message: `${inFlight} batch job(s) in flight cannot be collected: ${opened.unavailable}` }]
     : [];
-  const pickup = lane ? await lane.pickup() : null;
+  const pickup = lane ? await lane.pickup({ collectOnly: !useBatch || !extracts }) : null;
+  if (!lane) await returnStranded(storage.engine(), BACKFILL_SPEND_PATH);
   for (const message of pickup?.errors ?? []) laneErrors.push({ slug: "bedrock-batch", message });
 
   // Tests inject a sonnetFn; live runs require extraction or backfill opt-in.
-  if (!opts.sonnetFn && !backfillEnabled()) {
+  if (!extracts) {
     return {
       ...empty,
       reason: "backfill disabled: enable MEMRAIN_FACTS_EXTRACTION or set MEMRAIN_FACTS_BACKFILL=1",
@@ -302,13 +307,14 @@ async function backfillRun(
 
   // On the lane, the extraction calls are captured for a batch; the slot
   // tagger runs on the normal route, since its answer is needed at once. With
-  // fewer pages than a batch needs, or the lane only collecting, stored
-  // answers come from the lane and every other call takes the normal route.
+  // fewer pages than a batch needs, or the lane off, stored answers come from
+  // the ledger, a request in an open batch waits for it (also when that batch
+  // cannot be collected now), and every other call takes the normal route.
+  const base = resolveSonnetFn(opts.sonnetFn, { modelId: model, feature: "facts_extract" });
+  const tagsSlots = (i: SonnetCallInput) => i.system === SLOT_TAG_SYSTEM || i.system === FACT_TYPE_SLOT_TAG_SYSTEM;
   const sonnetFn = lane
-    ? lane.wrap(resolveSonnetFn(opts.sonnetFn, { modelId: model, feature: "facts_extract" }),
-      (i) => i.system === SLOT_TAG_SYSTEM || i.system === FACT_TYPE_SLOT_TAG_SYSTEM,
-      { capture: useBatch && pages.length >= BATCH_MIN_RECORDS })
-    : opts.sonnetFn;
+    ? lane.wrap(base, tagsSlots, { capture: useBatch && pages.length >= BATCH_MIN_RECORDS })
+    : behindLedger(storage.engine(), BACKFILL_SPEND_PATH, model, base, tagsSlots);
 
   for (const page of pages) {
     await phaseFenceCheck();
@@ -323,7 +329,7 @@ async function backfillRun(
       const out = await extractAndRecordPage(storage, page, {
         phase: "facts-backfill",
         model,
-        ...(sonnetFn ? { sonnetFn } : {}),
+        sonnetFn,
         ...(opts.modelId ? { modelId: opts.modelId } : {}),
         // Give each page the remaining brain-wide headroom as its per-call cap.
         maxBudgetUsd: Math.max(cap - spent, 0.000001),

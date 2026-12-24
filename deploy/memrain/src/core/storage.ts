@@ -19,6 +19,8 @@ import { applyRuntimeEnvOverlay } from "./runtime-config.ts";
 import { applyFreshInstallDefaults } from "./fresh-install.ts";
 import { setSpendLedgerEngine } from "./budget.ts";
 import { assertNotWrapped } from "./startup-guard.ts";
+import { backfillPrivateOrigins, privateOriginsPending } from "./owner-only.ts";
+import { resolveQuiescence } from "./quiescence.ts";
 
 export interface StorageStats {
   documents: number;
@@ -30,6 +32,7 @@ export class Storage {
   private _engine: Engine;
   private _config: Config | null;
   private _schemaAhead = false;
+  private _marksPending = false;
 
   constructor(engineOrConfig: Engine | Config | { dbPath: string }) {
     // Before an engine is made: a PGLite engine opens its directory on construction.
@@ -103,6 +106,10 @@ export class Storage {
     // MEMRAIN_* keys fill env gaps the container did not set. Fail-open, env
     // wins, MEMRAIN_NO_DB_CONFIG=1 skips. See core/runtime-config.ts.
     await applyRuntimeEnvOverlay(this._engine, opts.beforeOverlay ? await opts.beforeOverlay(this._engine) : {});
+    // A server in maintenance writes nothing by itself: the next normal start does it, and until then
+    // the server answers no request but /health (http/server.ts) where a page waits for its mark.
+    if (resolveQuiescence().maintenance) this._marksPending = await privateOriginsPending(this._engine);
+    else await backfillPrivateOrigins(this._engine);
     // Give the spend chokepoint somewhere to write. Without this every paid
     // Bedrock call still routes through `trackedInvoke`, computes its cost, and
     // then drops it — the accounting would be a silent no-op on the live host,
@@ -120,6 +127,11 @@ export class Storage {
    */
   schemaAhead(): boolean {
     return this._schemaAhead;
+  }
+
+  /** True in maintenance while a page that must be closed is not marked so yet (core/owner-only.ts). */
+  marksPending(): boolean {
+    return this._marksPending;
   }
 
   private async readSchemaAhead(): Promise<boolean> {

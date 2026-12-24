@@ -4,8 +4,9 @@ import { describeError, useAsync, useNow } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
-import { fmtAgo, fmtUsd } from "../lib/format.ts";
-import { daemonLabel, daemonView, type DaemonRow, type DaemonsReport, type PausedSpendPath } from "../lib/automation.ts";
+import { fmtAgo, fmtUsd, fmtWindow } from "../lib/format.ts";
+import { runOutcome, workName } from "../lib/work-names.ts";
+import { daemonView, type DaemonRow, type DaemonsReport, type PausedSpendPath } from "../lib/automation.ts";
 import { SettingsSection } from "../components/SettingsSection.tsx";
 import { capSettings } from "../lib/settings.ts";
 import { TurnOnSetting } from "../components/TurnOnSetting.tsx";
@@ -34,7 +35,7 @@ export function AutonomyPage() {
 
   const control = (action: Control, daemon: string) => act(async () => {
     await automationApi.controlDaemon(action, daemon);
-    const who = daemon === "all" ? "Every background task" : daemonLabel(daemon);
+    const who = daemon === "all" ? "Every background task" : workName(daemon);
     return {
       pause: `${who} is paused. A run already going stops at its next checkpoint.`,
       resume: `${who} is resumed.`,
@@ -45,7 +46,7 @@ export function AutonomyPage() {
 
   const resumeSpend = (path: string) => act(async () => {
     const r = await automationApi.resumeSpend(path);
-    return r.resumed ? `${path} may spend again.` : `${path} was not paused.`;
+    return r.resumed ? `${workName(path)} may spend again.` : `${workName(path)} was not paused.`;
   }, paused.reload);
 
   return (
@@ -55,12 +56,12 @@ export function AutonomyPage() {
           <h1 className="page-title">
             Background tasks{" "}
             <InfoTip label="Background tasks">
-              The tasks Memrain runs on its own in the background (daemons), such as syncing accounts or writing briefings, and
+              The tasks Memrain runs on its own, such as syncing accounts or writing briefings, and
               what they may spend on AI. Pause one or all of them here; a paused task skips its scheduled runs until you resume
-              it. A task that spent more than its budget stays paused until you resume it.
+              it. A task that spent more than its limit stays paused until you resume it.
             </InfoTip>
           </h1>
-          <PageIntro>Background tasks Memrain runs on its own, and what they may spend.</PageIntro>
+          <PageIntro>What Memrain does on its own, when, and how much it may spend.</PageIntro>
         </div>
         {report.data && (
           <div className="page-actions">
@@ -90,7 +91,7 @@ export function AutonomyPage() {
                 : r.scheduler.leader
                   ? <span title={`Scheduler ${r.scheduler.leader.holder}`}>
                     {r.scheduler.leader.live ? "Background work is running" : "Background work isn't answering"}
-                    {r.scheduler.leader.tick_age_s === null ? "" : ` (last check ${r.scheduler.leader.tick_age_s}s ago)`}
+                    {r.scheduler.leader.tick_age_s === null ? "" : ` (last check ${r.scheduler.leader.tick_age_s} s ago)`}
                   </span>
                   : "Background work hasn't started yet."}
               {r.paused_all && <span className="warn-text"> · All background tasks paused{r.paused_all.by ? ` by ${r.paused_all.by}` : ""}{r.paused_all.reason ? `: ${r.paused_all.reason}` : ""}</span>}
@@ -98,8 +99,8 @@ export function AutonomyPage() {
             {!r.scheduler.enabled_here && <TurnOnSetting settingKey="MEMRAIN_DAEMONS" label="Turn on background tasks" />}
 
             <h2 className="section-title">
-              Background tasks{" "}
-              <InfoTip label="Background tasks">Each background task, when it runs, and whether it is paused. Pause skips its runs until you resume it; Turn off stops it until you turn it on.</InfoTip>
+              All tasks{" "}
+              <InfoTip label="All tasks">Pause skips a task's runs until you resume it. Turn off stops it until you turn it on.</InfoTip>
             </h2>
             <section className="panel">
               {r.daemons.length === 0 ? (
@@ -123,26 +124,26 @@ export function AutonomyPage() {
 
       <h2 className="section-title">
         Paused spending{" "}
-        <InfoTip label="Paused spending">Features that call a paid AI model and were stopped because they cost more than the amount set aside (“Held”). Resume one to let it spend again.</InfoTip>
+        <InfoTip label="Paused spending">Features that call a paid AI model and were stopped because one call cost more than the amount set aside for it. Resume one to let it spend again.</InfoTip>
       </h2>
       <section className="panel">
-        <Section state={paused} isEmpty={(d) => d.paths.length === 0} emptyText="Nothing is paused: every paid feature is spending within what it holds.">
+        <Section state={paused} isEmpty={(d) => d.paths.length === 0} emptyText="Nothing is paused.">
           {(d) => (
             <div className="table-wrap">
-              <table>
+              <table className="stack-table">
                 <thead>
-                  <tr><th>Feature</th><th>Why</th><th className="num">Held</th><th className="num">Cost</th><th>Paused</th><th><span className="sr-only">Actions</span></th></tr>
+                  <tr><th>Feature</th><th>Why</th><th className="num">Set aside</th><th className="num">Cost</th><th>Paused</th><th><span className="sr-only">Actions</span></th></tr>
                 </thead>
                 <tbody>
                   {d.paths.map((p) => (
                     <tr key={p.path}>
-                      <td className="mono">{p.path}</td>
-                      <td>{p.reason}{p.model ? <span className="muted"> · {p.model}</span> : null}</td>
-                      <td className="num">{fmtUsd(p.heldUsd)}</td>
-                      <td className="num">{fmtUsd(p.actualUsd)}</td>
-                      <td>{fmtAgo(p.pausedAt, now)}</td>
+                      <th scope="row">{workName(p.path)}</th>
+                      <td data-label="Why">{p.reason}{p.model ? <span className="muted"> · {p.model}</span> : null}</td>
+                      <td data-label="Set aside" className="num">{fmtUsd(p.heldUsd)}</td>
+                      <td data-label="Cost" className="num">{fmtUsd(p.actualUsd)}</td>
+                      <td data-label="Paused">{fmtAgo(p.pausedAt, now)}</td>
                       <td className="row-actions">
-                        <button className="btn btn-secondary btn-sm" disabled={busy} aria-label={`Resume ${p.path}`} onClick={() => resumeSpend(p.path)}>
+                        <button className="btn btn-secondary btn-sm" disabled={busy} aria-label={`Resume ${workName(p.path)}`} onClick={() => resumeSpend(p.path)}>
                           Resume
                         </button>
                       </td>
@@ -156,8 +157,8 @@ export function AutonomyPage() {
       </section>
 
       <SettingsSection
-        title="Spend caps"
-        intro="The most each background task and paid feature may spend a day. Paid work runs only once a daily budget is set, and nothing can spend past it. Changing a cap asks for your passkey and applies after a restart."
+        title="Spending limits"
+        intro="Paid work runs only once the first limit below is set, and nothing can spend past it."
         pick={capSettings}
         empty="No paid background task or feature on this server."
       />
@@ -213,8 +214,8 @@ function DaemonLine({ d, report, now, busy, onControl }: {
   return (
     <tr>
       <th scope="row">
-        <span>{daemonLabel(d.name)}</span>{" "}
-        {daemonLabel(d.name) !== d.name && <InfoTip label={daemonLabel(d.name)}>Its name on the server: <code>{d.name}</code>.</InfoTip>}
+        <span>{workName(d.name)}</span>{" "}
+        <InfoTip label={workName(d.name)}>Its name on the server: <code>{d.name}</code>.</InfoTip>
         {d.paid && <span className="badge badge-write daemon-paid">paid</span>}
       </th>
       <td data-label="Status">
@@ -224,20 +225,20 @@ function DaemonLine({ d, report, now, busy, onControl }: {
       <td data-label="Runs" title={d.schedule}>{cronText(d.schedule)}</td>
       <td data-label="Last run">
         {d.last_run_at ? fmtAgo(d.last_run_at, now) : "never"}
-        {d.last_outcome && <div className="muted small">{d.last_outcome}</div>}
+        {d.last_outcome && <div className="muted small">{runOutcome(d.last_outcome)}</div>}
       </td>
-      <td data-label="Next run">{d.next_window ?? "—"}</td>
+      <td data-label="Next run">{d.next_window ? fmtWindow(d.next_window) : "—"}</td>
       <td className="row-actions">
         {d.paused ? (
-          <button className="btn btn-secondary btn-sm" disabled={busy} aria-label={`Resume ${daemonLabel(d.name)}`} onClick={() => onControl("resume", d.name)}>Resume</button>
+          <button className="btn btn-secondary btn-sm" disabled={busy} aria-label={`Resume ${workName(d.name)}`} onClick={() => onControl("resume", d.name)}>Resume</button>
         ) : (
-          <button className="btn btn-secondary btn-sm" disabled={busy || !d.enabled} aria-label={`Pause ${daemonLabel(d.name)}`} onClick={() => onControl("pause", d.name)}>Pause</button>
+          <button className="btn btn-secondary btn-sm" disabled={busy || !d.enabled} aria-label={`Pause ${workName(d.name)}`} onClick={() => onControl("pause", d.name)}>Pause</button>
         )}
         <button
           className="btn btn-secondary btn-sm"
           disabled={busy || d.env_disabled}
-          title={d.env_disabled ? "Switched off in the server's configuration (MEMRAIN_DAEMONS_DISABLED)." : undefined}
-          aria-label={`${d.enabled ? "Turn off" : "Turn on"} ${daemonLabel(d.name)}`}
+          title={d.env_disabled ? "Switched off on the server." : undefined}
+          aria-label={`${d.enabled ? "Turn off" : "Turn on"} ${workName(d.name)}`}
           onClick={() => onControl(d.enabled ? "disable" : "enable", d.name)}
         >
           {d.enabled ? "Turn off" : "Turn on"}

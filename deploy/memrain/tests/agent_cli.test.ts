@@ -5,7 +5,7 @@
  * handler only when MEMRAIN_AGENT_ENABLED=1.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
@@ -72,6 +72,22 @@ describe("agent run", () => {
     expect(job.timeoutMs).toBe(AGENT_JOB_TIMEOUT_MS);
     expect(job.maxRetries).toBe(0);
   });
+
+  it("queues every word of an unquoted task", async () => {
+    const cfg = join(tmp, "config.json");
+    writeFileSync(cfg, JSON.stringify({ embedding: { provider: "bedrock-titan", model: "amazon.titan-embed-text-v2:0", region: "eu-west-1" }, storage: {}, database: { type: "pglite", path: join(tmp, "db") } }));
+    await storage.close();
+    const child = Bun.spawnSync([process.execPath, "src/cli.ts", "agent", "run", "summarise", "my", "week", "--max-usd", "0.1"], {
+      cwd: join(import.meta.dir, ".."),
+      env: { ...process.env, MEMRAIN_CONFIG_PATH: cfg, MEMRAIN_REQUIRE_POSTGRES: "0", MEMRAIN_AGENT_ENABLED: "1" },
+      stdout: "pipe", stderr: "pipe",
+    });
+    storage = new Storage({ dbPath: join(tmp, "db") });
+    await storage.init();
+    expect({ code: child.exitCode, err: child.stderr.toString() }).toMatchObject({ code: 0 });
+    const jobs = await storage.engine().query<{ payload: unknown }>(`SELECT payload FROM jobs`);
+    expect(jobs.rows.map((r) => r.payload)).toEqual([{ task: "summarise my week", max_usd: 0.1 }]);
+  }, 60_000);
 
   it("refuses an empty task before queuing", async () => {
     expect(await runAgentCli({ sub: "run", task: "", enabled: "1", ...io() })).toBe(1);

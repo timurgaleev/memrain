@@ -20,6 +20,8 @@ import {
   daysValue,
   validDays,
   usd,
+  rerankCost,
+  zoneValue,
   type NeedsContext,
 } from "../admin/src/lib/features.ts";
 import type { SettingView } from "../admin/src/lib/settings.ts";
@@ -43,9 +45,9 @@ describe("features registry", () => {
     expect(new Set(FEATURE_KEYS).size).toBe(FEATURE_KEYS.length);
   });
 
-  it("has about nineteen cards and no team feature", () => {
+  it("has twenty-two cards and no team feature", () => {
     const cards = FEATURE_GROUPS.flatMap((g) => g.features);
-    expect(cards.length).toBe(19);
+    expect(cards.length).toBe(22);
     for (const key of FEATURE_KEYS) expect(key).not.toMatch(/MEMBER|GROUP|TEAM|INVITE|COLLECTION|TENANT|HOSTING/);
   });
 
@@ -97,6 +99,23 @@ describe("caps and the daily limit", () => {
     // Reset in Settings, waiting for the restart: no limit from then on, so paid switches stay blocked now.
     expect(dailyLimit(row({ value: "3", dbValue: null, pendingRestart: true }))).toBeNull();
     expect(dailyLimit(row({ value: "3", origin: "env", locked: true, lockReason: "environment", dbValue: null }))).toBe(3);
+  });
+});
+
+describe("what a card says about its value", () => {
+  it("names the ranking model in use with its own price, and says when the price is unknown", () => {
+    const at = (value: string | null, prices: { haiku: number | null; bedrock: number | null }) =>
+      rerankCost({ settings: { provider: s({ key: "MEMRAIN_RERANK_PROVIDER", type: "string", default: "haiku", value }) }, cost_per_1000: prices });
+    expect(at("bedrock", { haiku: 4, bedrock: 1 })).toContain("Amazon Rerank");
+    expect(at("bedrock", { haiku: 4, bedrock: 1 })).toContain("$1");
+    expect(at(null, { haiku: 4, bedrock: 1 })).toContain("Haiku (AI model)");
+    expect(at("bedrock", { haiku: 4, bedrock: null })).not.toContain("$");
+  });
+
+  it("shows the time zone a digest really runs in: its own, the brain's, then the built-in one", () => {
+    const own = (value: string | null) => s({ key: "MEMRAIN_DIGEST_TZ", type: "string", default: "MEMRAIN_TIMEZONE, else Europe/Berlin", value });
+    const brain = s({ key: "MEMRAIN_TIMEZONE", type: "string", default: "Europe/Berlin", value: "Asia/Tokyo" });
+    expect([zoneValue(own("Europe/Paris"), [brain]), zoneValue(own(null), [brain]), zoneValue(own(null), [])]).toEqual(["Europe/Paris", "Asia/Tokyo", "Europe/Berlin"]);
   });
 });
 
@@ -185,7 +204,7 @@ describe("needs first", () => {
       s({ key: "MEMRAIN_WRITE_GATE_ROWS", type: "string", risk: "guard", default: "flag" }),
       s({ key: "MEMRAIN_WRITE_GATE_EXTERNAL", type: "string", risk: "guard", default: "flag" })];
     expect(missingNeeds(card("account-facts"), ctx({ settings })).map((m) => m.text)).toEqual([
-      "facts from conversations on", "facts held for review (row write gate: quarantine)", "outside text held for review (outside write gate: quarantine)",
+      "facts from conversations on", "new facts held for your review", "text from outside held for your review",
     ]);
     settings[1] = s({ key: "MEMRAIN_FACTS_EXTRACTION", value: "1" });
     settings[2] = s({ key: "MEMRAIN_WRITE_GATE_ROWS", type: "string", risk: "guard", value: "quarantine" });
@@ -194,6 +213,6 @@ describe("needs first", () => {
   });
 
   it("names a missing connector key", () => {
-    expect(missingNeeds(card("connectors"), ctx({ connectors: connectors([], null) })).map((m) => m.text)).toEqual(["a connector key on the server"]);
+    expect(missingNeeds(card("connectors"), ctx({ connectors: connectors([], null) })).map((m) => m.text)).toEqual(["a key on the server that protects account sign-ins"]);
   });
 });

@@ -24,7 +24,7 @@ import {
   isNoSourceSentinel,
   NO_SOURCE_SENTINEL,
 } from "../core/auth-info.ts";
-import { hybridSearch, type SearchOptions } from "../core/search/index.ts";
+import { hybridSearch, type SearchHit, type SearchOptions } from "../core/search/index.ts";
 import { resolveSearchKnobs } from "../core/search/hybrid.ts";
 import { readPageLines } from "../core/page-lines.ts";
 import { checkExclusionLimits, dropExcludedRows, matchesExclusion, mergeExclusions, parseQueryOperators, parseSearchExclusions, type ParsedQueryOperators } from "../core/search/query-operators.ts";
@@ -47,7 +47,10 @@ import { findBacklinks } from "../core/backlinks.ts";
 import {
   brainHealthMetrics,
   collectPerSourceHealth,
+  operationalHealth,
+  sharedBrainHealth,
 } from "../core/source-health.ts";
+import { isStatementTimeoutError } from "../core/retry.ts";
 import {
   isWithinAllowedRoot,
   loadAllowedRootSpellings,
@@ -137,6 +140,7 @@ import { purgeDeletedPages } from "../core/pages-purge.ts";
 import { daemonsStatus } from "../core/daemons/status.ts";
 import { closeLoop, isLoopType, reopenJudgedLoop, type OpenLoopRow, listLoops, LOOPS_MAX_SYNC_AGE_HOURS as WAITING_MAX_SYNC_AGE_HOURS, muteLoop, syncFreshness, type LoopStatus } from "../core/loops/store.ts";
 import { queryRefine } from "../core/search/query-refine.ts";
+import type { SupersededPass } from "../core/search/superseded.ts";
 import { codeCallers, codeCallees, codeDefs, codeRefs } from "../core/code-graph.ts";
 import { runRecursiveWalk } from "../core/code-walk.ts";
 import { parseWindow, volunteerContext, volunteerUsageStats } from "../core/context/volunteer.ts";
@@ -326,10 +330,13 @@ import { applyProfileFacet, readProfile } from "../core/profile/profile.ts";
 import { checkClaims } from "../core/claims/allowed.ts";
 import { assertRequesterScope, READING_WRITES, requesterScopeState } from "../core/requester-scope.ts";
 import { assertCallerMemberEnabled, runAsMember } from "../core/member-write-guard.ts";
-import { closedPageSlugs, fenceOwnerOnlyHits, narrowOwnerOnlyScope, ownerOnlyLineageSql } from "../core/owner-only.ts";
-import { andFolderRow, andFolderSlug, folderRestricted, resolveFolderAccess } from "../core/folder-access.ts";
+import { closedPageSlugs, fenceOwnerOnlyHits, narrowOwnerOnlyScope, ownerOnlyLineageSql, recordDerivationOrigins, type DerivationInputs } from "../core/owner-only.ts";
+import { andFolderRow, andFolderSlug, closedPlaceError, folderClosedPlaces, folderRestricted, resolveFolderAccess } from "../core/folder-access.ts";
+import { recordLineageRefs } from "../core/folder-rules.ts";
 import {
+  andMemberLineage,
   isolationFor,
+  closedWriteSlugs,
   lineageClosedPageSlugs,
   narrowMemberScope,
   ownerReadsMembersNotice,
@@ -471,6 +478,12 @@ export interface DispatchOptions {
    * (a saved chat answer citing outside evidence). Transports never set it.
    */
   trustCeiling?: TrustTier;
+  /**
+   * What the text of a page_put was written from, recorded with the page in
+   * the write's own transaction, so the page follows the restrictions of its
+   * inputs from the start (a saved chat answer). Transports never set it.
+   */
+  derivedFrom?: DerivationInputs;
   /** A member's own write made on its own credentials (`member:<id>`), recorded as its principal. Transports never set it. */
   memberPrincipal?: `member:${string}`;
   /** Set by the /mcp transport only: the operator's MEMRAIN_MCP_FORCE_SURFACE applies to this call. */
@@ -507,12 +520,14 @@ export interface DispatchOptions {
  * data (core/member-isolation.ts). On a team brain they join its closed set;
  * on a one-person brain, where nothing else isolates the caller, they make
  * one. Rows derived before origins were recorded stay readable there, as for
- * owner-only sources (the doctor's owner-only check says so).
+ * owner-only sources (the doctor's owner-only check says so). A one-person
+ * brain's own tools keep what its private facts built; the public ingress is
+ * nobody's tool, so it is always isolated: a title and a slug tell too.
  */
-function withClosedOrigins(isolation: MemberIsolation | null, closed: readonly string[], readSet: readonly string[] | undefined): MemberIsolation | null {
-  if (closed.length === 0 || readSet === undefined) return isolation;
-  if (isolation !== null) return { ...isolation, closed: [...new Set([...isolation.closed, ...closed])].sort() };
-  return { closed: [...closed].sort(), ownSources: [], readSet: [...readSet].sort(), owner: false };
+function withClosedOrigins(isolation: MemberIsolation | null, closed: readonly string[], readSet: readonly string[], isPublic: boolean): MemberIsolation | null {
+  if (isolation !== null) return closed.length === 0 ? isolation : { ...isolation, closed: [...new Set([...isolation.closed, ...closed])].sort() };
+  if (closed.length === 0 && !isPublic) return null;
+  return { closed: [...closed].sort(), ownSources: [], readSet: [...readSet].sort(), owner: false, onePerson: !isPublic };
 }
 
 export async function dispatchTool(
@@ -752,7 +767,7 @@ async function dispatchToolInner(
         member: panelAsOwner ? brain.ownerMember : (opts.isPublic ?? false) ? null : opts.authInfo?.memberId ?? null,
         owner: panelAsOwner || access.owner,
       };
-      isolation = withClosedOrigins(isolationFor(memberSources, reader, grantedReadSources, brain.allSources), groupClosed, grantedReadSources);
+      isolation = withClosedOrigins(isolationFor(memberSources, reader, grantedReadSources, brain.allSources), groupClosed, grantedReadSources ?? brain.allSources, opts.isPublic ?? false);
       grantedReadSources = narrowMemberScope(grantedReadSources, isolation, brain.allSources);
       setIsolation(isolation);
       // A remote write into a member's private source needs that member's credential, a source grant or not.
@@ -948,7 +963,7 @@ async function dispatchToolInner(
       case "stats":
         return await callStats(storage);
       case "source_health":
-        return await callSourceHealth(storage, readSources);
+        return await callSourceHealth(storage, readSources, isOperator, remote);
       case "log_friction":
         return await callLogFriction(storage, args);
       case "page_put":
@@ -964,6 +979,7 @@ async function dispatchToolInner(
             opts.trustCeiling,
             chronicleTrusted,
             remote,
+            opts.derivedFrom,
           ),
         );
       case "page_append":
@@ -1238,6 +1254,7 @@ async function dispatchToolInner(
             principal: writerPrincipal(opts),
             ...(opts.embedQuery ? { embedQuery: opts.embedQuery } : {}),
             ...(readSources ? { readSources } : {}),
+            ...(takesHolders ? { takesHolders } : {}),
             ...(writeSource ? { writeSource } : {}),
           }),
         );
@@ -1258,7 +1275,7 @@ async function dispatchToolInner(
       case "sources_list":
         return await callSourcesList(storage, args, readSources, opts.authInfo);
       case "sources_status":
-        return await callSourcesStatus(storage, args, readSources);
+        return await callSourcesStatus(storage, args, readSources, remote);
       case "get_status_snapshot":
         return await callStatusSnapshot(storage);
       case "run_doctor":
@@ -1428,8 +1445,16 @@ async function withWriteRequest(
     );
   }
   const engine = storage.engine();
+  // A receipt repeats what the first call answered; on an address closed since
+  // then the call runs instead, and is refused.
+  const slug = args["slug"] ?? args["entity_slug"];
+  if (typeof slug === "string" && (await closedWriteSlugs(engine, [slug])).size > 0) return run(undefined);
   const claim = await claimWriteRequest(engine, { principal, tool, requestId }, writeRequestArgsHash(args));
-  if (claim.kind === "replay") return jsonResult({ ...claim.result, replayed: true });
+  if (claim.kind === "replay") {
+    // The receipt also names what the call resolved to: rows closed since then are not told again.
+    if (await receiptClosed(engine, tool, args, claim.result)) throw closedPlaceError(typeof slug === "string" ? slug : tool);
+    return jsonResult({ ...claim.result, replayed: true });
+  }
   const key: WriteRequestKey = { principal, tool, requestId, claimedAt: claim.claimedAt };
   let result: ToolCallResult;
   try {
@@ -1451,6 +1476,21 @@ async function withWriteRequest(
     console.error(`[write-request] could not store the result of ${tool} ${requestId}:`, e instanceof Error ? e.message : e);
   }
   return result;
+}
+
+/** Whether a stored result, or a batch item it answers, names a page or a fact now closed to the caller. */
+async function receiptClosed(engine: Engine, tool: string, args: Record<string, unknown>, result: Record<string, unknown>): Promise<boolean> {
+  const rows = (v: unknown) => (Array.isArray(v) ? v as Array<Record<string, unknown> | null> : []);
+  const told = [result, ...rows(result["items"])];
+  const slugs = [...told, ...rows(args["items"])].flatMap((r) => [r?.["slug"], r?.["entity_slug"], ...rows(r?.["candidates"])])
+    .filter((s): s is string & Record<string, unknown> => typeof s === "string");
+  if ((await closedWriteSlugs(engine, slugs)).size > 0) return true;
+  const facts = tool === "add_fact" ? told.map((r) => r?.["id"]).filter((id) => typeof id === "number") : [];
+  const lineage = andMemberLineage("fact", "f.id");
+  if (facts.length === 0 || lineage === "") return false;
+  // scope: upstream the fact ids the caller's own receipt names, tested for closure alone
+  const r = await engine.query(`SELECT 1 FROM entity_facts f WHERE f.id = ANY($1::bigint[]) AND NOT (TRUE${lineage}) LIMIT 1`, [facts]);
+  return r.rows.length > 0;
 }
 
 /**
@@ -1624,6 +1664,9 @@ async function callSearch(
   searchOpts.onMeta = (m) => {
     meta = m;
   };
+  // Replaced pages trade places last, among the rows this call returns.
+  let superseded: SupersededPass = async (rows) => [...rows];
+  searchOpts.deferSuperseded = (pass) => { superseded = pass; };
   const hitsAll = await hybridSearch(storage, searchQ, searchOpts);
   // With exclusions the offset is taken after the fences and the cut (below).
   const hitsOffset = offset > 0 && !exclusions.hasExclusions ? hitsAll.slice(offset) : hitsAll;
@@ -1649,14 +1692,14 @@ async function callSearch(
     : hits;
   const bodies = (redact
     ? redactBodies(visible as unknown as Record<string, unknown>[])
-    : visible) as Array<{ chunkId: string; content: string; sourcePath: string; title?: string | null }>;
+    : visible) as SearchHit[];
   // Exclusions judge only rows the caller may see, in the text it sees, so a
   // fenced or redacted row can never change what comes back.
   const kept = exclusions.hasExclusions ? dropExcludedRows(bodies, exclusions).slice(offset, offset + k) : bodies;
   const snippets = capHitSnippets(kept, searchSnippetChars(), readSources);
   // The public path never frames, so an excluding search applies the budget here.
-  const out = !redact ? await frameSearchHits(storage, snippets, readSources, budget)
-    : exclusions.hasExclusions && budget !== undefined ? applyTokenBudget(snippets, budget) : snippets;
+  const out = await superseded(!redact ? await frameSearchHits(storage, snippets, readSources, budget)
+    : exclusions.hasExclusions && budget !== undefined ? applyTokenBudget(snippets, budget) : snippets);
   if (meta && out.length < snippets.length) meta = { ...meta, degraded: [...new Set([...meta.degraded, "budget_truncated" as const])] };
   // Non-operators see corpus-independent reason codes only, keyed on the caller
   // rather than on body redaction: counts are an existence oracle even when
@@ -2021,22 +2064,28 @@ async function pageTypeDistribution(engine: Engine): Promise<{
 }
 
 /**
- * Per-source health breakdown. `readSources` scopes the rows: a scoped tenant
- * sees only its granted sources (and never the NULL '(unclassified)' bucket);
- * an unscoped local/internal caller (readSources undefined) sees every source
- * plus the whole-brain `health` roll-up. The brain-level metric is only
- * exposed to unscoped callers so a tenant can't read cross-tenant totals.
+ * Per-source health breakdown. Only the operator, outside folder rules, sees
+ * the whole-brain `health` roll-up and the NULL '(unclassified)' bucket. For
+ * everyone else a missing `readSources` means every registered source, not
+ * operator authority, and the counts follow the page lineage rules. A scan the
+ * statement timeout cut off is reported as not checked; any other error fails.
  */
 async function callSourceHealth(
   storage: Storage,
   readSources?: string[],
+  isOperator = false,
+  remote = true,
 ): Promise<ToolCallResult> {
   const engine = storage.engine();
-  const perSource = await collectPerSourceHealth(engine, readSources);
-  const payload: Record<string, unknown> = { ok: true, perSource };
-  // The whole-brain roll-up counts what folder rules close too: none under them.
-  if (readSources === undefined && !folderRestricted()) {
-    payload.health = await brainHealthMetrics(engine);
+  const wholeBrain = isOperator && readSources === undefined && !folderRestricted();
+  const sources = wholeBrain ? undefined : readSources ?? (await listSources(engine)).map((s) => s.id);
+  const payload: Record<string, unknown> = { ok: true, perSource: null };
+  try {
+    payload.perSource = await collectPerSourceHealth(engine, sources, { remote });
+    if (wholeBrain) payload.health = await sharedBrainHealth(engine);
+  } catch (e) {
+    if (!isStatementTimeoutError(e)) throw e;
+    payload.could_not_check = couldNotCheck("source_health", e).detail;
   }
   return jsonResult(payload);
 }
@@ -2175,11 +2224,19 @@ async function callPagePut(
   trustCeiling?: TrustTier,
   chronicleTrusted?: boolean,
   remote = true,
+  derivedFrom?: DerivationInputs,
 ): Promise<ToolCallResult> {
   const input = asPageInput(args, remoteIdentity);
   if (typeof input === "string") return errResult(input);
   if (writeSource) input.source_id = writeSource;
   if (trustCeiling !== undefined) input.trust_tier = trustCeiling;
+  if (derivedFrom !== undefined) {
+    input.withinWrite = async (tx, written) => {
+      if (written.held) return;
+      await recordDerivationOrigins(tx, "page", written.slug, writeSource ?? "default", derivedFrom);
+      await recordLineageRefs(tx, "page", written.slug, derivedFrom);
+    };
+  }
   const { expectedVersion } = writePrecondition("page_put", args);
   if (expectedVersion !== undefined) input.expectedVersion = expectedVersion;
   if (receipt !== undefined) input.receipt = receipt;
@@ -2358,7 +2415,7 @@ async function callPageEdit(
     (ctx.readSources !== undefined && !ctx.readSources.includes(current.source_id)) ||
     (ctx.remote && isDiaryPage(current.type, current.slug)) ||
     // The match count is an oracle on the text: a page a folder rule or its lineage closes reads as missing.
-    (await lineageClosedPageSlugs(storage.engine(), [current.slug])).has(current.slug)
+    (await closedPageSlugs(storage.engine(), [current.slug], ctx.remote)).has(current.slug)
   ) {
     throw new PageNotFoundError(slug, "page_edit changes an existing page; create it with page_put first.");
   }
@@ -3024,9 +3081,7 @@ async function callPageList(
     ...opts, excludeDiary: remote,
     ...(typeof args["cursor"] === "string" ? { cursor: args["cursor"] } : {}),
   });
-  const quarantineVisible = await applyQuarantineVisibility(storage.engine(), pages, untrusted);
-  const closed = await closedPageSlugs(storage.engine(), quarantineVisible.map((p) => String(p.slug)), remote);
-  const visible = closed.size > 0 ? quarantineVisible.filter((p) => !closed.has(String(p.slug))) : quarantineVisible;
+  const visible = await applyQuarantineVisibility(storage.engine(), pages, untrusted);
   const out = redact ? visible.map(redactQuarantinePage) : visible;
   return jsonResult({ ok: true, pages: out, next_cursor, complete });
 }
@@ -3529,6 +3584,8 @@ async function addOneFact(
     sourceIds: writeSource ? [writeSource] : undefined, remote,
     ...(boundPrefixes ? { allowed: (slug: string) => slugUnderPrefixes(slug, boundPrefixes) } : {}),
   });
+  // By place alone: a refusal over what a page was built from would name a page the caller cannot see.
+  if ((await folderClosedPlaces(storage.engine(), [resolution.slug], writeSource)).size > 0) throw closedPlaceError(resolution.slug);
   const input: Parameters<typeof addFact>[1] = {
     ...factInputMetadata(args),
     entity_slug: resolution.slug,
@@ -4682,8 +4739,10 @@ async function callQuery(
     if (typeof args["refine_weight"] === "number") opts.refineWeight = args["refine_weight"];
     if (readSources !== undefined) opts.sourceIds = readSources;
     const reasons = new Set<SearchMeta["degraded"][number]>();
+    let superseded: SupersededPass = async (rows) => [...rows];
     opts.search = { ...pageFilters, ...(minTrust ? { minTrust } : {}), ...(remote ? { remote: true } : {}), ...(onCapture ? { onCapture } : {}), ...(signal ? { signal } : {}), ...(embedQuery ? { embedQuery } : {}),
       ...(exclude ? { tokenBudget: Number.MAX_SAFE_INTEGER } : {}),
+      deferSuperseded: (pass) => { superseded = pass; },
       ...(since ? { since } : {}), ...(until ? { until } : {}),
       onMeta: m => { for (const reason of (isOperator ? m : publicSearchMeta(m)).degraded) reasons.add(reason); },
     };
@@ -4696,6 +4755,7 @@ async function callQuery(
       typeof args["token_budget"] === "number" ? args["token_budget"] : undefined);
     const ledger = await queryFactsForResult(storage, searchQ, visible, readSources, remote,
       typeof args["token_budget"] === "number" ? args["token_budget"] : undefined, minTrust, dateBounds, exclude);
+    ledger.hits = await superseded(ledger.hits);
     diagnostic?.mark("projection");
     const refineSignals = await termSignals(storage, searchQ, withShownText(ledger.hits, uncut), readSources, isOperator, dateBounds,
       { hits: ledger.hits, facts: ledger.facts });
@@ -4758,6 +4818,8 @@ async function callQuery(
   searchOpts.onMeta = (m) => {
     meta = m;
   };
+  let superseded: SupersededPass = async (rows) => [...rows];
+  searchOpts.deferSuperseded = (pass) => { superseded = pass; };
   const hitsAll = await hybridSearch(storage, searchQ, searchOpts);
   const hitsOffset = offset > 0 && !exclude ? hitsAll.slice(offset) : hitsAll;
   // Diary fence for the non-operator caller (mirrors callSearch).
@@ -4766,6 +4828,7 @@ async function callQuery(
   const snippets = capHitSnippets(uncut, searchSnippetChars(), readSources);
   const hits = await frameSearchHits(storage, snippets, readSources, budget);
   const ledger = await queryFactsForResult(storage, searchQ, hits, readSources, remote, budget, minTrust, dateBounds, exclude);
+  ledger.hits = await superseded(ledger.hits);
   if (meta && (ledger.hits.length < snippets.length || ledger.truncated)) meta = { ...meta, degraded: [...new Set([...meta.degraded, "budget_truncated" as const])] };
   const metaOut = responseSearchMeta(meta, ledger.hits, isOperator);
   // Neighbour windows only take what a token budget leaves after the hits and
@@ -5577,8 +5640,9 @@ async function callThink(
   args: Record<string, unknown>,
   ctx: {
     isOperator: boolean;
-    remote?: boolean;
+    remote: boolean;
     readSources?: string[];
+    takesHolders?: string[];
     writeSource?: string;
     embedQuery?: SearchOptions["embedQuery"];
     principal?: string;
@@ -5605,7 +5669,7 @@ async function callThink(
       "Pass the anchor page slug the take should pin to.",
     );
   }
-  const thinkOpts: ThinkOptions = { question };
+  const thinkOpts: ThinkOptions = { question, fenceOwnerOnly: ctx.remote };
   if (anchor) thinkOpts.anchors = [anchor];
   if (typeof args["rounds"] === "number") thinkOpts.rounds = args["rounds"] as number;
   if (typeof args["model"] === "string" && args["model"]) thinkOpts.modelId = args["model"];
@@ -5630,10 +5694,10 @@ async function callThink(
     thinkOpts.referenceDate = args["reference_date"];
   }
   if (ctx.readSources !== undefined) thinkOpts.sourceIds = ctx.readSources;
+  if (ctx.takesHolders) thinkOpts.takesHolders = ctx.takesHolders;
   // Same diary fence as `search`: a failed compose quotes gathered pages
   // verbatim, so a non-operator must never gather life/diary/* at all.
   if (!ctx.isOperator) thinkOpts.fenceDiary = true;
-  if (ctx.remote) thinkOpts.fenceOwnerOnly = true;
   if (ctx.embedQuery) {
     thinkOpts.embedQuery = ctx.embedQuery;
     thinkOpts.embedFn = ctx.embedQuery;
@@ -5956,6 +6020,7 @@ async function callSourcesStatus(
   storage: Storage,
   args: Record<string, unknown>,
   readSources?: string[],
+  remote = true,
 ): Promise<ToolCallResult> {
   if (typeof args["id"] !== "string" || args["id"].length === 0) {
     return errResult("sources_status: `id` is required");
@@ -5979,14 +6044,22 @@ async function callSourcesStatus(
       "Pass a registered source id (see sources_list).",
     );
   }
-  const health = (await collectPerSourceHealth(engine, [id]))[0] ?? null;
+  const health = (await collectPerSourceHealth(engine, [id], { remote }))[0] ?? null;
   return jsonResult({ ok: true, source, health });
 }
 
 async function callStatusSnapshot(storage: Storage): Promise<ToolCallResult> {
   const engine = storage.engine();
   const stats = await storage.stats();
-  const health = await brainHealthMetrics(engine);
+  const health = await sharedBrainHealth(engine).catch(async (e: unknown) => {
+    if (!isStatementTimeoutError(e)) throw e;
+    // The chunk scan was cut off: its counts are unknown, not zero.
+    return {
+      embeddable_chunks: null, embedded_chunks: null, embed_coverage_pct: null, code_chunks: null,
+      ...(await operationalHealth(engine)),
+      could_not_check: couldNotCheck("embed-coverage", e).detail,
+    };
+  });
   const clock = await currentDocumentClock(engine);
   const cache = await cacheStats(engine, clock);
   const worker = await readWorkerLock(engine, DEFAULT_WORKER_LOCK_ID);
@@ -6036,7 +6109,8 @@ async function callRunDoctor(storage: Storage): Promise<ToolCallResult> {
       detail: `${covPct}% (${health.embedded_chunks}/${health.embeddable_chunks} embeddable), queue ${health.queue_depth}, failed 24h ${health.failed_jobs_24h}`,
     });
   } catch (e) {
-    checks.push({
+    // A scan the statement timeout cut off measured nothing; any other error is a broken brain.
+    checks.push(isStatementTimeoutError(e) ? couldNotCheck("embed-coverage", e) : {
       name: "embed-coverage",
       ok: false,
       status: "fail",
@@ -6287,6 +6361,7 @@ async function callOntologyPropose(
   if (typeof args["value"] !== "string" || args["value"].length === 0) {
     return errResult("ontology_propose: `value` is required");
   }
+  if ((await folderClosedPlaces(storage.engine(), [args["entity"]], writeSource)).size > 0) throw closedPlaceError(args["entity"]);
   // The fail-closed write gate already rejects a scopeless authenticated public
   // principal; the unscoped operator writes to the 'default' tenant (matching
   // the page/fact write default).

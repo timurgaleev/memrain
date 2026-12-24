@@ -1,7 +1,15 @@
 // The Access page's pure helpers: how a source's read flags read and what a
 // flag change does to who reads it. No DOM, so the root test runner can load it.
 
+import { errorSentence, sentence } from "./error-text.ts";
 import { ApiError } from "./passkey-fetch.ts";
+
+/** A short id from a name: lowercase letters, digits and dashes; empty when that leaves no valid id. */
+export function idFromName(name: string): string {
+  // Letters with marks lose the marks (é is e), so a name in most Latin scripts still gives a readable id.
+  const id = name.toLowerCase().normalize("NFKD").replace(/\p{M}/gu, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 63).replace(/-+$/, "");
+  return /^[a-z0-9][a-z0-9-]{1,62}$/.test(id) ? id : "";
+}
 
 export interface SharingSource {
   id: string;
@@ -24,6 +32,8 @@ export interface ReaderChange {
   unchanged: boolean;
   gain: ReaderRef[];
   lose: ReaderRef[];
+  /** Names this preview when saving: the server refuses the save once it no longer holds. */
+  fingerprint: string;
 }
 
 /** A flag change's effect on who reads the source, in plain lines. */
@@ -42,13 +52,9 @@ export interface SharingView {
   sources: SharingSource[];
 }
 
+/** The server's own words for a refusal when it gave any, else its code as a sentence. */
 export function accessErrorText(e: unknown): string {
-  if (e instanceof ApiError) {
-    if (e.code === "reauth_required") return "Confirm with your passkey to make this change.";
-    if (e.code === "cooldown") return "A passkey added in the last 24 hours cannot change access yet.";
-    const message = e.body["message"];
-    return typeof message === "string" && message !== "" ? message : e.code;
-  }
-  if (e instanceof Error) return e.message;
-  return String(e);
+  // These two keep the panel's own words even when the server sends a message.
+  if (e instanceof ApiError && (e.code === "reauth_required" || e.code === "cooldown")) return sentence(e.code);
+  return errorSentence(e);
 }

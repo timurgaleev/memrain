@@ -7,7 +7,7 @@
  * the target page already EXISTS, and we re-point the duplicate stub's substrate
  * onto it rather than minting a fresh row. Concretely a merge:
  *
- *   1. re-points the stub's `entity_facts` (entity_slug + source_markdown_slug),
+ *   1. re-points the stub's `entity_facts` (facts-rekey.ts: about it, or taken from it),
  *      `links` (source_slug + target_slug), `timeline_events`, `tags`, and
  *      `page_aliases` onto the canonical slug — dedup-guarded so a row that would
  *      collide with an existing canonical row is dropped, not duplicated;
@@ -42,10 +42,11 @@ import { bumpPageGeneration } from "./generation.ts";
 import { setSlugAlias } from "./slug-aliases.ts";
 import { lockPageSlugs, validateSlug } from "./pages.ts";
 import { carryFactWithdrawals } from "./fact-withdrawals.ts";
+import { rekeyFacts } from "./facts-rekey.ts";
 import { deadlockSafeTransaction } from "./retry.ts";
 import { BODY_TIMELINE_KEY_PREFIX } from "./timeline-body.ts";
 import { SINGLE_VALUE_LINK_TYPES, closeMergedSingleValues, lockSingleValueLink, openSingleValues } from "./links.ts";
-import { changeCounts, diffSnapshots, snapshotMerge, undoMerge, writeMergeRecord, type UndoOutcome } from "./entity-merge-record.ts";
+import { MergeRacedError, changeCounts, diffSnapshots, snapshotMerge, undoMerge, writeMergeRecord, wroteUnrecorded, type UndoOutcome } from "./entity-merge-record.ts";
 
 export interface MergeOptions {
   /** Caller identifier for the audit trail (marker version rows). */
@@ -106,7 +107,8 @@ export async function mergePage(
   const engine = storage.engine();
   // Deadlock-safe: the fact re-point holds row locks and `carryFactWithdrawals`
   // then takes the withdraw lock, the order a concurrent forget uses too, so
-  // Postgres can pick either side as the victim (see retry.ts).
+  // Postgres can pick either side as the victim (see retry.ts). A row that
+  // slipped in after the before-image re-runs the merge as well.
   return deadlockSafeTransaction(engine, async (tx) => {
     await lockPageSlugs(tx, fromSlug, toSlug);
     // Stub must exist, be live, and (when scoped) be owned by the caller.
@@ -160,11 +162,18 @@ export async function mergePage(
       moved[label] = r.rows.length;
     };
 
+    // Drops duplicates of `table`; each must have been in the before-image (by `key`), or an undo could not bring it back.
+    const drop = async (table: string, key: readonly string[], sql: string, params: unknown[]): Promise<void> => {
+      const r = await tx.query<{ key: unknown[] }>(`${sql} RETURNING jsonb_build_array(${key.join(", ")}) AS key`, params);
+      const known = new Set(before[table]!.map((row) => JSON.stringify(key.map((c) => row[c]))));
+      if (r.rows.some((row) => !known.has(JSON.stringify(row.key)))) throw new MergeRacedError(fromSlug, toSlug);
+    };
+
     // ── entity_facts ──────────────────────────────────────────────────────
     // Dedup key (mig143): entity, claim hash, chunk and speaker WHERE chunk NOT
     // NULL. Drop stub rows that would collide with an existing canonical fact
     // before re-pointing, so the UPDATE can't trip the unique index.
-    await tx.query(
+    await drop("entity_facts", ["id"],
       `DELETE FROM entity_facts s
         WHERE s.entity_slug = $1 AND s.source_id = $3
           AND s.source_chunk_id IS NOT NULL
@@ -188,32 +197,9 @@ export async function mergePage(
         RETURNING s.id`,
       [fromSlug, toSlug, owner],
     );
-    const dimensionCollisions = await tx.query<{ id: number }>(
-      `UPDATE entity_facts s
-          SET forgotten_at = NOW(), forgotten_cause = 'supersede',
-              forgotten_reason = 'merged into ' || $2, superseded_by = x.id
-         FROM entity_facts x
-        WHERE s.entity_slug = $1 AND s.source_id = $3
-          AND s.dimension IS NOT NULL AND s.valid_until IS NULL AND s.forgotten_at IS NULL
-          AND x.entity_slug = $2 AND x.source_id = s.source_id
-          AND x.dimension = s.dimension AND x.value_hash IS NOT DISTINCT FROM s.value_hash
-          AND x.source_slug IS NOT DISTINCT FROM s.source_slug
-          AND x.valid_until IS NULL AND x.forgotten_at IS NULL
-        RETURNING s.id`,
-      [fromSlug, toSlug, owner],
-    );
-    moved.facts_retired = fenceCollisions.rows.length + dimensionCollisions.rows.length;
-    await move(
-      "entity_facts",
-      `UPDATE entity_facts SET entity_slug = $2
-        WHERE entity_slug = $1 AND source_id = $3 RETURNING 1 AS one`,
-      [fromSlug, toSlug, owner],
-    );
-    await tx.query(
-      `UPDATE entity_facts SET source_markdown_slug = $2
-        WHERE source_markdown_slug = $1 AND source_id = $3`,
-      [fromSlug, toSlug, owner],
-    );
+    const facts = await rekeyFacts(tx, fromSlug, toSlug, owner, `merged into ${toSlug}`);
+    moved.facts_retired = fenceCollisions.rows.length + facts.retired;
+    moved.entity_facts = facts.moved;
     // Forgotten claims follow the facts to the canonical slug (migration 112).
     const withdrawnFacts = await carryFactWithdrawals(tx, fromSlug, toSlug, owner);
     if (withdrawnFacts > 0) moved.withdrawn_facts = withdrawnFacts;
@@ -225,7 +211,7 @@ export async function mergePage(
     const linkEnds = [fromSlug, toSlug];
     const canonicalValues = await openSingleValues(tx, owner, toSlug, linkEnds);
     const stubValues = await openSingleValues(tx, owner, fromSlug, linkEnds);
-    await tx.query(
+    await drop("links", ["id"],
       `DELETE FROM links l
         WHERE l.source_slug = $1 AND l.source_id = $3
           AND EXISTS (
@@ -243,7 +229,7 @@ export async function mergePage(
     );
 
     // ── links (inbound) ───────────────────────────────────────────────────
-    await tx.query(
+    await drop("links", ["id"],
       `DELETE FROM links l
         WHERE l.target_slug = $1 AND l.source_id = $3
           AND EXISTS (
@@ -261,7 +247,7 @@ export async function mergePage(
     );
     // A stub↔canonical edge becomes a canonical→canonical self-loop after the
     // re-point — drop it (a page never legitimately links to itself here).
-    await tx.query(
+    await drop("links", ["id"],
       `DELETE FROM links
         WHERE source_slug = $1 AND target_slug = $1 AND source_id = $2`,
       [toSlug, owner],
@@ -279,13 +265,13 @@ export async function mergePage(
     // which this merge retires, and their `body-timeline:<stub>:` key would sit
     // outside the canonical page's reconcile prefix, so no later write could
     // ever remove them. The canonical's own body rows are already current.
-    await tx.query(
+    await drop("timeline_events", ["id"],
       `DELETE FROM timeline_events
         WHERE slug = $1 AND source_id = $2
           AND starts_with(source_chunk_id, $3)`,
       [fromSlug, owner, BODY_TIMELINE_KEY_PREFIX],
     );
-    await tx.query(
+    await drop("timeline_events", ["id"],
       `DELETE FROM timeline_events s
         WHERE s.slug = $1 AND s.source_id = $3
           AND s.source_chunk_id IS NOT NULL
@@ -298,7 +284,7 @@ export async function mergePage(
     );
     // Manual rows (no chunk id): drop a stub row that would collide with an
     // identical canonical manual event under the mig079 key.
-    await tx.query(
+    await drop("timeline_events", ["id"],
       `DELETE FROM timeline_events s
         WHERE s.slug = $1 AND s.source_id = $3
           AND s.source_chunk_id IS NULL
@@ -320,7 +306,7 @@ export async function mergePage(
 
     // ── tags ──────────────────────────────────────────────────────────────
     // Unique key (mig059): (slug, tag, source_id). Drop colliding stub tags.
-    await tx.query(
+    await drop("tags", ["slug", "tag", "source_id"],
       `DELETE FROM tags s
         WHERE s.slug = $1 AND s.source_id = $3
           AND EXISTS (
@@ -340,7 +326,7 @@ export async function mergePage(
     // canonical slug) across sources — broader than the key, so a re-point can
     // never collide (an over-delete of a cross-source duplicate name is the
     // safe side; slugs are brain-global today).
-    await tx.query(
+    await drop("page_aliases", ["slug", "alias_norm", "source_id"],
       `DELETE FROM page_aliases s
         WHERE s.slug = $1
           AND EXISTS (
@@ -383,10 +369,13 @@ export async function mergePage(
     await bumpPageGeneration(tx, toSlug);
     await bumpPageGeneration(tx, fromSlug);
 
-    const changes = diffSnapshots(before, await snapshotMerge(tx, fromSlug, toSlug, owner, { since: before }), fromSlug, toSlug);
+    const written = new Set<Record<string, unknown>>();
+    const after = await snapshotMerge(tx, fromSlug, toSlug, owner, { since: before, written });
+    const changes = diffSnapshots(before, after, fromSlug, toSlug);
+    if (wroteUnrecorded(before, after, written, changes)) throw new MergeRacedError(fromSlug, toSlug);
     const mergeId = await writeMergeRecord(tx, { source_id: owner, from_slug: fromSlug, to_slug: toSlug, merged_by: writtenBy, changes });
     return { from_slug: fromSlug, to_slug: toSlug, merged: true, moved, merge_id: mergeId, recorded: changeCounts(changes) };
-  });
+  }, { retryOn: (err) => err instanceof MergeRacedError });
 }
 
 /**

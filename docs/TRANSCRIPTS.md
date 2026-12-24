@@ -53,7 +53,12 @@ Gemini CLI sessions.
   time. `--since auto` uses the watermark that the last clean run over the
   same path and source left. A run moves the watermark only when nothing was
   refused, failed or malformed, and only without an explicit `--since`, so a
-  partial run never makes the next one skip sessions.
+  partial run never makes the next one skip sessions. Releases up to 0.44.0
+  dropped what you typed after a slash command (`/ship move the launch`). To
+  add it to sessions they imported, run once without `--since`: that reads
+  every session of the path again and also writes over the pages you edited or
+  deleted. A pushed log gets it the next time you push it after the session
+  went on.
 - `--no-embed` writes the pages and leaves search indexing to the cycle's
   `mirror-pages` phase, which indexes and embeds a bounded batch per run.
   Pages stay unsearchable until the cycle reaches them.
@@ -73,6 +78,9 @@ a word, or one whose every turn was harness traffic) is empty, not drift:
 `transcripts push` exits 0 and prints `<path>: empty session, nothing sent`.
 A log whose turns the importer cannot read (an unknown content block or event
 kind) is still reported as a format change.
+
+What you type after a Claude Code slash command is kept as a turn that starts
+with the command's name. The command's own bookkeeping and output are not.
 
 A Claude Code turn that is only pasted content (`<pasted_content>` blocks)
 stays in the transcript, but it does not name the session and is not counted

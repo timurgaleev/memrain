@@ -12,9 +12,10 @@
  *
  * The contract: caller pre-computes everything (chunks, entities, optional
  * vectors, optional line ranges); this function just writes it atomically.
- * Re-running with the same documentId wipes prior chunks (cascades to
- * embeddings + entity_mentions).
+ * Re-running with the same documentId replaces the chunks that changed
+ * (cascades to embeddings + entity_mentions) and leaves the others in place.
  */
+import { isDeepStrictEqual } from "node:util";
 import {
   entityId,
   type ExtractedEntity,
@@ -169,8 +170,8 @@ export async function writeDocumentTransaction(
 
   // Wrap the whole transaction (not individual queries) in a connection-retry:
   // a dropped socket kills the tx, so retry must restart from BEGIN on a fresh
-  // connection. The body is idempotent (documents upsert → DELETE chunks →
-  // re-insert), so a replay reproduces the same end state — but the counters
+  // connection. The body is idempotent (documents upsert → DELETE changed
+  // chunks → insert them), so a replay reproduces the same end state — but the counters
   // must reset per attempt so a retried tx doesn't double-count.
   await withRetry(() => engine.transaction(async (tx) => {
     embeddingsWritten = 0;
@@ -246,10 +247,8 @@ export async function writeDocumentTransaction(
          -- Re-index re-chunks under the CURRENT chunker, so advance the stamp;
          -- a metadata-only re-put that omits the version preserves the prior one.
          chunker_version    = COALESCE($7, documents.chunker_version),
-         -- Per-document generation (migration 031) — Layer 2 of the query
-         -- cache. A re-index bumps ONLY this document's counter, so the cache
-         -- invalidates queries that reference this doc without touching
-         -- unrelated cached queries. A fresh INSERT keeps the DEFAULT 0.
+         -- Per-document generation (migration 031): counts this document's
+         -- re-indexes. A fresh INSERT keeps the DEFAULT 0.
          generation         = documents.generation + 1,
          updated_at         = NOW()
        -- The check above is a check-then-act: two scoped callers can both read
@@ -342,14 +341,25 @@ export async function writeDocumentTransaction(
         )
       ).rows[0]?.source_id ?? null;
 
-    // Wipe prior chunks for this document. Cascades to embeddings + entity_mentions
-    // via ON DELETE CASCADE on the FK, so reindexing is idempotent.
-    await tx.query("DELETE FROM chunks WHERE document_id = $1", [doc.documentId]);
+    // Drop only the chunks this write changes, so an append to a long page does
+    // not rewrite every vector and its HNSW entry. Cascades to embeddings +
+    // entity_mentions via ON DELETE CASCADE. Code edges are rebuilt with their
+    // chunks, so a code document replaces all of them.
+    const kept = opts.codeEdges === undefined ? await unchangedChunks(tx, doc, chunks, effSource) : new Set<string>();
+    await tx.query("DELETE FROM chunks WHERE document_id = $1 AND NOT (id = ANY($2::text[]))", [
+      doc.documentId,
+      [...kept],
+    ]);
 
     for (let i = 0; i < chunks.length; i++) {
       const ch = chunks[i];
       if (!ch) continue;
       const cid = `${doc.documentId}_c${i}`;
+      if (kept.has(cid)) {
+        if (ch.embedding) embeddingsWritten++;
+        entitiesWritten += ch.entities.length;
+        continue;
+      }
       await tx.query(
         `INSERT INTO chunks
            (id, document_id, chunk_index, content, start_line, end_line,
@@ -421,6 +431,53 @@ export async function writeDocumentTransaction(
     embeddings: embeddingsWritten,
     entities: entitiesWritten,
   };
+}
+
+/**
+ * Ids of the stored chunks this write would reproduce exactly: same position,
+ * text, metadata, owner, entities and vector input. A vector is compared by its
+ * input hash, so one stored without a hash is rewritten; so is a chunk with
+ * failed embeds, whose counter a re-index resets.
+ */
+async function unchangedChunks(
+  tx: Engine,
+  doc: DocumentWrite,
+  chunks: readonly ChunkWrite[],
+  sourceId: string | null,
+): Promise<Set<string>> {
+  const stored = await tx.query<{ id: string; row: unknown[]; embed_failures: number; hashed: boolean; mentions: Record<string, string> }>(
+    // scope: upstream the write owns this document; the source is one of the compared columns
+    `SELECT c.id, c.embed_failures, e.chunk_id IS NULL OR e.input_hash IS NOT NULL AS hashed,
+            jsonb_build_array(c.content, c.start_line, c.end_line, c.symbol_name, c.symbol_type,
+              c.parent_symbol_path, c.doc_comment, c.language, c.symbol_name_qualified, c.source_id,
+              c.chunk_source, c.contextual_tier, c.contextual_embedded,
+              e.model, e.embedding_signature, e.input_hash) AS row,
+            COALESCE((SELECT jsonb_object_agg(m.entity_id, m.surface_form)
+                        FROM entity_mentions m WHERE m.chunk_id = c.id), '{}'::jsonb) AS mentions
+       FROM chunks c LEFT JOIN embeddings e ON e.chunk_id = c.id
+      WHERE c.document_id = $1`,
+    [doc.documentId],
+  );
+  const byId = new Map(stored.rows.map((r) => [r.id, r]));
+  const kept = new Set<string>();
+  chunks.forEach((ch, i) => {
+    const id = `${doc.documentId}_c${i}`;
+    const old = byId.get(id);
+    if (!old || !old.hashed || old.embed_failures > 0) return;
+    const model = doc.embeddingModel ?? "unknown";
+    const row = [
+      wellFormForText(ch.text), ch.startLine ?? null, ch.endLine ?? null, ch.symbolName ?? null, ch.symbolType ?? null,
+      ch.parentSymbolPath?.length ? ch.parentSymbolPath : null, ch.docComment == null ? null : wellFormForText(ch.docComment),
+      ch.language ?? null, ch.symbolNameQualified ?? null, sourceId,
+      ch.chunkSource ?? null, ch.contextualTier ?? null, ch.contextualTier === "deterministic" || ch.contextualTier === "llm",
+      ...(ch.embedding ? [model, embeddingSignature(model, ch.embedding.length), ch.embeddingInputHash ?? null] : [null, null, null]),
+    ];
+    // First surface form wins, as the insert's ON CONFLICT DO NOTHING does.
+    const mentions: Record<string, string> = {};
+    for (const e of ch.entities) mentions[entityId(e.type, e.name)] ??= e.surfaceForm;
+    if (isDeepStrictEqual(old.row, row) && isDeepStrictEqual({ ...old.mentions }, mentions)) kept.add(id);
+  });
+  return kept;
 }
 
 interface FoldedLifecycle {

@@ -1,8 +1,11 @@
 import { api } from "../api";
 import { buildHash } from "../lib/route.ts";
-import { describeError, useAsync } from "../hooks.ts";
+import { useAsync } from "../hooks.ts";
 import { PageIntro } from "../components/PageIntro.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
+import { Section } from "../components/Tile.tsx";
+import { fmtInt, fmtTime } from "../lib/format.ts";
+import { jobErrorText, jobStateName, workName } from "../lib/work-names.ts";
 
 interface Job {
   id: string;
@@ -23,71 +26,75 @@ export function JobsWatchPage({ kind = null }: { kind?: string | null }) {
   const state = useAsync<{ counts: { status: string; n: number }[]; recent: Job[]; kinds?: string[] }>(
     (signal) => api.jobsWatch(signal, kind), [kind], { intervalMs: 15000 },
   );
-  const counts = state.data?.counts ?? [];
-  const recent = state.data?.recent ?? [];
   const kinds = [...new Set([...(state.data?.kinds ?? []), ...(kind ? [kind] : [])])].sort();
-  const error = state.status === "error" ? describeError(state.error) : "";
 
   return (
     <>
       <h1 className="page-title">
         Jobs{" "}
         <InfoTip label="Jobs">
-          Background work the server runs on its own, such as indexing new text and nightly maintenance. Failed jobs are
-          listed with their error so you can see what needs attention.
+          Each job is one piece of background work, such as syncing an account or answering a Telegram message. A failed
+          job says why. Most are tried again on their own.
         </InfoTip>
       </h1>
       <PageIntro>Work the server runs in the background, and what failed.</PageIntro>
-      {error && <div className="warning-bar">{error}</div>}
-
-      <div className="field">
-        <label htmlFor="jobs-kind">Kind</label>
+      <div className="field list-search">
+        <label htmlFor="jobs-kind">Show</label>
         <select
           id="jobs-kind"
           value={kind ?? ""}
           onChange={(e) => { window.location.hash = buildHash({ name: "jobs", param: e.target.value || null }); }}
         >
-          <option value="">All kinds</option>
-          {kinds.map((k) => <option key={k} value={k}>{k}</option>)}
+          <option value="">All jobs</option>
+          {kinds.map((k) => <option key={k} value={k}>{workName(k)}</option>)}
         </select>
       </div>
 
-      <div className="metrics">
-        {counts.length === 0 ? (
-          <div className="metric"><div className="metric-value">0</div><div className="metric-label">Jobs</div></div>
-        ) : counts.map((c) => (
-          <div className="metric" key={c.status}>
-            <div className="metric-value">{c.n}</div>
-            <div className="metric-label">{c.status}</div>
-          </div>
-        ))}
-      </div>
-
-      <h2 className="section-title">Recent jobs</h2>
-      {state.data === null ? null : recent.length === 0 ? (
-        <div className="feed-empty">
-          {kind ? `No ${kind} jobs yet.` : "No jobs yet. They start when an app saves text or a source syncs."}{" "}
-          {!kind && <a href="#connections">Connect a source</a>}
-        </div>
-      ) : (
-        <table>
-          <thead>
-            <tr><th>Kind</th><th>Status</th><th>Retries</th><th>Created</th><th>Finished</th><th>Error</th></tr>
-          </thead>
-          <tbody>
-            {recent.map((j) => (
-              <tr key={j.id}>
-                <td className="mono">{j.kind}</td>
-                <td><span className={`badge badge-${statusBadge(j.status)}`}>{j.status}</span></td>
-                <td className="mono">{j.retry_count}</td>
-                <td className="text-secondary">{new Date(j.created_at).toLocaleString()}</td>
-                <td className="text-secondary">{j.finished_at ? new Date(j.finished_at).toLocaleString() : "—"}</td>
-                <td className={j.error_code ? "mono error-text" : "mono"}>{j.error_code ?? "—"}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      )}
+      <Section state={state}>
+        {({ counts, recent }) => (
+          <>
+            {counts.length > 0 && (
+              <div className="metrics">
+                {counts.map((c) => (
+                  <div className="metric" key={c.status}>
+                    <div className="metric-value">{fmtInt(c.n)}</div>
+                    <div className="metric-label">{jobStateName(c.status)}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+            <h2 className="section-title">Latest jobs</h2>
+            {recent.length === 0 ? (
+              <div className="feed-empty">
+                {kind ? "No jobs of this kind yet." : "No jobs yet. They start when an app saves text or a source syncs."}{" "}
+                {!kind && <a href="#connections">Connect a source</a>}
+              </div>
+            ) : (
+              <div className="table-wrap">
+                <table className="stack-table">
+                  <thead>
+                    <tr><th>Job</th><th>Result</th><th>Started</th><th>Finished</th><th>Tried again</th></tr>
+                  </thead>
+                  <tbody>
+                    {recent.map((j) => (
+                      <tr key={j.id}>
+                        <th scope="row" title={j.kind}>{workName(j.kind)}</th>
+                        <td data-label="Result">
+                          <span className={`badge badge-${statusBadge(j.status)}`}>{jobStateName(j.status)}</span>
+                          {j.error_code && <div className="muted small" title={j.error_code}>{jobErrorText(j.error_code)}</div>}
+                        </td>
+                        <td data-label="Started" className="text-secondary">{fmtTime(j.created_at)}</td>
+                        <td data-label="Finished" className="text-secondary">{j.finished_at ? fmtTime(j.finished_at) : "—"}</td>
+                        <td data-label="Tried again" className="text-secondary">{j.retry_count === 0 ? "no" : j.retry_count === 1 ? "once" : `${j.retry_count} times`}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </>
+        )}
+      </Section>
     </>
   );
 }

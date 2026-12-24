@@ -13,7 +13,8 @@
  */
 import { createHash } from "node:crypto";
 import type { CalendarEvent, ChatDay, ConnectorContext, MailMessage, Person } from "../connectors/model.ts";
-import { asksQuestion, isAcknowledgementOnly, makesPromise, textAboveForward } from "./detect.ts";
+import { localDateTime } from "../daemons/cron.ts";
+import { asksQuestion, isAcknowledgementOnly, makesPromise, makesRequest, textAboveForward } from "./detect.ts";
 
 export const LOOP_SIGNALS_VERSION = 1;
 
@@ -22,8 +23,10 @@ export interface MessageSignal {
   at: string;
   /** The connected account sent it. */
   mine: boolean;
-  /** The account was a To recipient (mail), or the conversation is direct (chat). */
+  /** The account was a To recipient (mail), or the message is to it: any in a 1:1 chat, in a group only one that names or answers it. */
   toMe: boolean;
+  /** Whether it is to the account is not known (mergeThreadSignals); never stored. */
+  toUnknown?: true;
   /** Sender as shown (outside text). */
   from: string;
   /** Hash of the sender's address (or chat name): what a sender mute matches. */
@@ -32,6 +35,8 @@ export interface MessageSignal {
   to?: string;
   toKey?: string;
   question: boolean;
+  /** On a message to me: it asks for something without a question mark. Absent on rows stored before it existed. */
+  request?: true;
   ack: boolean;
   promise: boolean;
   /** Machine mail (no-reply sender, auto-reply, calendar notice, bot): neither opens nor closes a loop. */
@@ -48,6 +53,8 @@ export interface ThreadLoopSignals {
   threadRef: string;
   title: string;
   messages: MessageSignal[];
+  /** Chat: `toMe` tells a group's messages apart. Absent on rows stored when every message was marked as to the account, in a group too. */
+  addressed?: true;
 }
 
 export interface CalendarLoopSignals {
@@ -56,6 +63,8 @@ export interface CalendarLoopSignals {
   threadRef: string;
   title: string;
   start: string;
+  /** The event is a date, not a time: `start` and `occurrences` are its days' UTC midnights. Absent on rows stored before it existed. */
+  allDay?: boolean;
   /** A series' listed occurrences that still happen (not cancelled), in time order. */
   occurrences?: string[];
   status: CalendarEvent["status"];
@@ -176,6 +185,7 @@ export function mailLoopSignals(
         fromKey: counterpartyKey(from || label(m.from)),
         ...(to ? { to: label(to), toKey: counterpartyKey(lower(to)) } : {}),
         question: asksQuestion(body),
+        ...(!isMine && makesRequest(body) ? { request: true as const } : {}),
         ack: isAcknowledgementOnly(body),
         promise: isMine && makesPromise(textAboveForward(body)),
         machine: (!isMine && isNoiseSender(from)) || m.autoSubmitted === true || isCalendarNotice(m.calendarMethod, m.subject),
@@ -186,11 +196,15 @@ export function mailLoopSignals(
   };
 }
 
+/** Whether chat messages come from more than one other person: a group, where a message is to nobody in particular. */
+const isGroup = (others: ReadonlyArray<string>): boolean => new Set(others).size > 1;
+
 /**
  * Signals of one day of a direct conversation. Only a day the adapter marked
  * direct, with each message's author marked as the account or not, has any:
  * in a channel nobody is waiting on the account in particular, and without
- * the author marks direction cannot be told.
+ * the author marks direction cannot be told. In a group a message is to the
+ * account only where the adapter, which sees mentions and quotes, says so.
  */
 export function chatLoopSignals(
   day: ChatDay,
@@ -203,22 +217,25 @@ export function chatLoopSignals(
   const other = sorted.find(m => !m.fromSelf);
   const otherLabel = other ? label({ name: other.author.name, email: other.author.name ? null : other.author.email }) : undefined;
   const keyOf = (p: Person) => counterpartyKey(lower(p) || `name:${(p.name ?? "").trim().toLowerCase()}`);
+  const group = isGroup(sorted.filter(m => !m.fromSelf && m.bot !== true).map(m => keyOf(m.author)));
   return {
     v: LOOP_SIGNALS_VERSION,
     kind: "chat",
     threadRef: threadRefOf("chat", day.channelId),
     title,
+    addressed: true,
     messages: sorted.map((m, i) => {
       const body = bodies[i] ?? "";
       const isMine = m.fromSelf === true;
       return {
         at: new Date(Date.parse(m.ts)).toISOString(),
         mine: isMine,
-        toMe: true,
+        toMe: isMine || !group,
         from: label({ name: m.author.name, email: m.author.name ? null : m.author.email }),
         fromKey: keyOf(m.author),
         ...(isMine && other && otherLabel ? { to: otherLabel, toKey: keyOf(other.author) } : {}),
         question: asksQuestion(body),
+        ...(!isMine && makesRequest(body) ? { request: true as const } : {}),
         ack: isAcknowledgementOnly(body),
         promise: isMine && makesPromise(textAboveForward(body)),
         machine: m.bot === true,
@@ -229,11 +246,19 @@ export function chatLoopSignals(
   };
 }
 
-/** Several day pages of one conversation as one thread, messages in time order. */
+/**
+ * The day pages of one conversation as one thread, messages in time order. A
+ * chat day stored without `addressed` marked every message as to the account
+ * and does not say whether the chat is a group, so whom the others' messages
+ * in it are to is not known: a group of three can show one speaker only.
+ * shortcut: a 1:1 day stored that way opens no reply loop either; those days
+ * leave the 14-day window on their own, so nothing is read again for it.
+ */
 export function mergeThreadSignals(parts: readonly ThreadLoopSignals[]): ThreadLoopSignals {
   if (parts.length === 0) throw new Error("mergeThreadSignals: no parts");
   const latest = parts.reduce((a, b) => (lastAt(b) > lastAt(a) ? b : a));
-  const messages = parts.flatMap(p => p.messages).sort((a, b) => a.at.localeCompare(b.at));
+  const messages = parts.flatMap(p => (p.kind === "chat" && p.addressed !== true ? p.messages.map(m => (m.mine ? m : { ...m, toMe: false, toUnknown: true as const })) : p.messages))
+    .sort((a, b) => a.at.localeCompare(b.at));
   return { ...latest, messages };
 }
 
@@ -260,6 +285,7 @@ export function calendarLoopSignals(
     threadRef: threadRefOf("calendar", event.iCalUID ? `ical:${event.iCalUID}` : `event:${ctx.service}:${event.id}`),
     title,
     start,
+    allDay: event.allDay,
     ...(upcoming.length ? { occurrences: upcoming } : {}),
     status: event.status,
     organizerMine: organizer !== null && own.has(lower(organizer)),
@@ -275,9 +301,10 @@ export function signalsActivityAt(s: LoopSignals): string {
   return s.messages.at(-1)?.at ?? new Date(0).toISOString();
 }
 
-/** The next start of an event after `now`, its occurrences included; null when none is ahead. */
-export function nextCalendarStart(s: CalendarLoopSignals, now: Date): string | null {
-  const ahead = [s.start, ...(s.occurrences ?? [])].filter(t => Date.parse(t) > now.getTime()).sort();
+/** The next start of an event after `now`, its occurrences included; null when none is ahead. A date is ahead until it ends in `tz`. */
+export function nextCalendarStart(s: CalendarLoopSignals, now: Date, tz: string): string | null {
+  const today = localDateTime(now, tz).date;
+  const ahead = [s.start, ...(s.occurrences ?? [])].filter(t => (s.allDay ? t.slice(0, 10) >= today : Date.parse(t) > now.getTime())).sort();
   return ahead[0] ?? null;
 }
 

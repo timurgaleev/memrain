@@ -10,7 +10,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
 import { registerSource } from "../src/core/sources.ts";
-import { embedStalePhase } from "../src/core/cycle/embed-stale.ts";
+import { indexDocument } from "../src/core/indexer.ts";
+import { embedStalePhase, findStale } from "../src/core/cycle/embed-stale.ts";
+import { deterministicEmbed } from "./det-embed.ts";
 
 const ZERO_VEC = JSON.stringify(Array.from({ length: 1024 }).fill(0));
 
@@ -76,5 +78,20 @@ describe("embed-stale phase and code documents", () => {
       [codeId],
     );
     expect(rows).toEqual([{ kind: "code", content: "placeholder" }]);
+  });
+
+  // Value: protects=a re-read note leaves the stale list although its unchanged chunks keep their rows;
+  // fails_when=the phase stops dating the vectors it verified; why_new=re-indexing used to rewrite
+  // every vector, which dated them as a side effect; seam=none
+  it("does not pick an unchanged note again on the next tick", async () => {
+    await registerSource(storage.engine(), { id: "local", kind: "vault", pathPrefix: root });
+    const path = join(root, "steady.md");
+    const text = "# Steady\n\nA note whose text never changes.\n";
+    writeFileSync(path, text);
+    await indexDocument(storage, { sourcePath: path, text, mtimeMs: 1 }, { embedFn: async (t) => deterministicEmbed(t) });
+    await storage.engine().query("UPDATE embeddings SET created_at = NOW() - interval '90 days'");
+
+    expect((await embedStalePhase(storage.engine(), { staleDays: 30 })).reembedded).toBe(1);
+    expect(await findStale(storage.engine(), 30, 10, [root])).toEqual([]);
   });
 });

@@ -7,10 +7,11 @@
  * What a reader may get from here is bounded by what Slack last confirmed for
  * her: the channel was public and she was in it when her own conversation
  * list was taken (`listedAt`). So only a window read after that list is used,
- * and only its messages posted and last edited up to that moment are copied;
- * anything newer waits for her next run, after a fresh list. Only top-level
- * messages are shared: thread replies are always read with her own token. A channel that any reader's list shows
- * private or archived is closed: its windows are dropped and none is kept or
+ * and only its messages posted up to that moment are copied; anything newer
+ * waits for her next run, after a fresh list. A window with an older message
+ * edited since is not used: she reads it with her own token. Only top-level
+ * messages are shared: thread replies are always read with her own token. A
+ * channel that any reader's list shows private or archived is closed: its windows are dropped and none is kept or
  * served for it until the TTL passes.
  *
  * Bounded by entries and by an estimate of their size in bytes
@@ -50,12 +51,15 @@ class Store {
       return null;
     }
     if (w.at < listedAt) return null;
+    const upTo = listedAt / 1000;
+    const listed = w.messages.filter((m) => Number(m.ts) <= upTo);
+    // Edited after her list: Slack had not shown her that yet. Left out, it would be missing for good once its day is past the lookback.
+    if (listed.some((m) => m.edited?.ts !== undefined && Number(m.edited.ts) > upTo)) return null;
     // Most recently used goes last, so eviction takes the oldest use first.
     this.windows.delete(key);
     this.windows.set(key, w);
-    const upTo = listedAt / 1000;
-    // Posted or edited after her list: Slack had not shown her that yet, so it waits for her next run.
-    return w.messages.filter((m) => Number(m.ts) <= upTo && !(m.edited?.ts !== undefined && Number(m.edited.ts) > upTo));
+    // Posted after her list: it waits for her next run.
+    return listed;
   }
 
   put(channelKey: string, windowKey: string, messages: SlackApiMessage[], now: number): void {

@@ -287,7 +287,7 @@ export function SourceCollection({ sourceId, label, view, onChanged }: {
 const READS_SKELETON = <div className="skeleton" aria-busy="true" aria-label="Loading"><span /><span /></div>;
 
 /**
- * A credential's "What this chat can see" section (its Reads): every open
+ * A credential's "What it can see" section (its Reads): every open
  * ("Automatic") collection now and later, or only the ticked ones, plus the
  * restricted ones ticked for it; then the sources that gives, each with the
  * collection it comes through. Only collections its member may use are
@@ -310,15 +310,15 @@ export function CredentialReads({ kind, id, member, onModel }: {
   useEffect(() => { void load(); }, [kind, id]);
   useEffect(() => { if (view) onModel?.(view.model === "collections" ? "collections" : "legacy"); }, [view?.model]);
 
-  if (view === null) return <section className="facts-panel" aria-label="What this chat can see">{error ? <p className="error-text" role="alert">{error}</p> : READS_SKELETON}</section>;
+  if (view === null) return <section className="facts-panel" aria-label="What it can see">{error ? <p className="error-text" role="alert">{error}</p> : READS_SKELETON}</section>;
   if (view.model !== "collections") {
     return (
-      <section className="facts-panel" aria-label="What this chat can see">
+      <section className="facts-panel" aria-label="What it can see">
         <h3 className="panel-title">
-          What this chat can see{" "}
+          What it can see{" "}
           <InfoTip label="switching to collections">Once you switch to collections on the Collections page, collections decide instead.</InfoTip>
         </h3>
-        <p className="muted small">This chat sees the sources in its own list (below).</p>
+        <p className="muted small">It sees the sources in its own list (below).</p>
       </section>
     );
   }
@@ -326,8 +326,8 @@ export function CredentialReads({ kind, id, member, onModel }: {
   const otherHolders = view.credentials.filter((c) => c.kind === kind && c.id === id && c !== cred).map((c) => c.member ?? "no member (owner's access)");
   if (!cred) {
     return (
-      <section className="facts-panel" aria-label="What this chat can see">
-        <h3 className="panel-title">What this chat can see</h3>
+      <section className="facts-panel" aria-label="What it can see">
+        <h3 className="panel-title">What it can see</h3>
         <p className="warning-bar" role="status">
           Sees nothing through collections on its own.{" "}
           <InfoTip label="why it sees nothing">
@@ -340,8 +340,8 @@ export function CredentialReads({ kind, id, member, onModel }: {
   }
   const last = next?.last_change ?? null;
   return (
-    <section className="facts-panel" aria-label="What this chat can see">
-      <h3 className="panel-title">What this chat can see</h3>
+    <section className="facts-panel" aria-label="What it can see">
+      <h3 className="panel-title">What it can see</h3>
       {toast && <p className="notice" role="status">{toast}</p>}
       {error && <p className="error-text" role="alert">{error}</p>}
       {next && (
@@ -400,7 +400,7 @@ function ReadsEditor({ view, cred, onSaved, onMoved }: {
 
   return (
     <>
-      {effective.length === 0 && <p className="warning-bar reads-nothing" role="status">Sees no collection, so this chat sees nothing right now.</p>}
+      {effective.length === 0 && <p className="warning-bar reads-nothing" role="status">It sees no collection, so it sees nothing right now.</p>}
       <fieldset className="reads-mode">
         <legend className="sr-only">What {cred.name} sees</legend>
         <span className="label-row">
@@ -426,7 +426,7 @@ function ReadsEditor({ view, cred, onSaved, onMoved }: {
       )}
       {restricted.length > 0 && (
         <>
-          <h4 className="section-title reads-also">“{PICKED_CHATS}” collections: tick to let this chat see one</h4>
+          <h4 className="section-title reads-also">“{PICKED_CHATS}” collections: tick to let it see one</h4>
           <ul className="link-list reads-list">{restricted.map((c) => check(c, false))}</ul>
         </>
       )}

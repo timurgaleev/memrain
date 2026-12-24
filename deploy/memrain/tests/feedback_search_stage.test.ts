@@ -12,6 +12,9 @@ import { Storage } from "../src/core/storage.ts";
 import { putPage } from "../src/core/pages.ts";
 import { indexPageIntoSearch } from "../src/core/page-index.ts";
 import { hybridSearch } from "../src/core/search/hybrid.ts";
+import { rerankWindow, stageContext } from "../src/core/search/stages/pipeline.ts";
+import type { Hit } from "../src/core/search/stages/types.ts";
+import { classifyQuerySuggestions } from "../src/core/search/query-intent.ts";
 import { applyFeedbackStage } from "../src/core/search/feedback-boost.ts";
 import { recordRating } from "../src/core/feedback/store.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
@@ -80,6 +83,32 @@ describe("feedback stage", () => {
     // Beyond λ the order holds.
     const far = [hit("notes/beds-north", 1.0), hit("notes/compost", 0.85)];
     expect((await applyFeedbackStage(e, far)).map(h => h.payload.sourcePath)).toEqual(["page://notes/beds-north", "page://notes/compost"]);
+    await e.query(`DELETE FROM retrieval_feedback`);
+    await e.query(`DELETE FROM retrieval_weights`);
+  });
+
+  // Value: protects=a page readers voted down does not come back up because a reranker likes its text;
+  // fails_when=the votes are applied before the rerank only.
+  it("weighs a reranked window with the votes", async () => {
+    process.env["MEMRAIN_FEEDBACK"] = "1";
+    const e = storage.engine();
+    for (const m of ["ann", "bob", "cid", "dan"]) {
+      await recordRating(e, { sourceId: "default", slug: "notes/beds-north", principal: `member:${m}`, tier: "member", rating: -1, signal: "explicit" });
+    }
+    await recordRating(e, { sourceId: "default", slug: "notes/beds-north", principal: "operator", tier: "owner", rating: -1, signal: "explicit" });
+    const row = (slug: string, score: number): Hit => ({
+      chunkId: slug, documentId: slug, score,
+      payload: { content: slug, title: slug, sourcePath: `page://${slug}`, source_id: "default", source_kind: "vault" },
+    });
+    const ctx = stageContext({
+      engine: e, query: "garden tomato plan", intent: "topic", opts: {}, detailResolved: "medium",
+      suggestions: classifyQuerySuggestions("garden tomato plan"), k: 2, structural: false, graphFloorRatio: undefined,
+      graphSignalsOn: false, backlinkBoostOn: false, rerankWanted: true, explainAcc: null,
+    });
+    const relevance: Record<string, number> = { "notes/beds-north": 0.81, "notes/beds-south": 0.8 };
+    const out = await rerankWindow([row("notes/beds-south", 2), row("notes/beds-north", 1)], ctx, async (_q, w) =>
+      w.map((h) => ({ ...h, relevance: relevance[h.chunkId]! })).sort((a, b) => b.relevance - a.relevance));
+    expect(out.map((h) => h.chunkId)).toEqual(["notes/beds-south", "notes/beds-north"]);
     await e.query(`DELETE FROM retrieval_feedback`);
     await e.query(`DELETE FROM retrieval_weights`);
   });

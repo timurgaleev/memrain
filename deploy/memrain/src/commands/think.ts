@@ -50,6 +50,7 @@ export async function runThinkCli(args: ThinkCliArgs): Promise<void> {
   return withStorage(storage, async () => {
     const report = await runThink(storage, {
       question: args.question,
+      fenceOwnerOnly: false,
       ...(args.k !== undefined ? { k: args.k } : {}),
       ...(args.maxTakes !== undefined ? { maxTakes: args.maxTakes } : {}),
       ...(args.maxBudgetUsd !== undefined ? { maxBudgetUsd: args.maxBudgetUsd } : {}),

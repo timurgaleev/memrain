@@ -1,7 +1,7 @@
 /**
  * Print what every live credential and every enabled member's /app session
  * reads, as the running code decides it, for a before/after comparison around
- * an access change (C6 runbook, PLAN-2026-12-09-remaining).
+ * an access change.
  *
  * Usage, on the brain host (the image holds src/ only, so copy it in first,
  * and again into a new container after every deploy):

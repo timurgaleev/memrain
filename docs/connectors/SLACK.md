@@ -118,7 +118,7 @@ workspace and a Slack account on the Sources page, with its sync off.
    copy the **Client ID**, then choose **Show** next to **Client Secret** and
    copy it.
 2. Open the admin console (`https://<host>/admin/`), sign in, and go to
-   **Connections**.
+   **Sources**.
 3. In the **Slack** panel, open **Use your own OAuth app**, paste the client ID
    and the client secret, and choose **Save app**. The secret is sealed with
    the connector key and never shown again. (Instead of the form, an operator
@@ -136,7 +136,7 @@ workspace and a Slack account on the Sources page, with its sync off.
 1. In the Slack app, open **OAuth & Permissions** and choose **Install to
    Workspace** (or **Reinstall to Workspace**), then **Allow**.
 2. Copy the **Bot User OAuth Token**. It starts with `xoxb-`.
-3. On the **Connections** page, in the **Slack** panel, pick the `chat` source,
+3. On the **Sources** page, in the **Slack** panel, pick the `chat` source,
    paste the token into **Slack bot token (optional)** and choose
    **Connect Slack**.
 
@@ -167,7 +167,7 @@ then **Add apps**. For a private channel, invite the bot the same way.
 
 ## Step 5. Pick the channels and switch sync on
 
-1. On the **Connections** page, find the Slack row (it is named after the
+1. On the **Sources** page, find the Slack row (it is named after the
    workspace) and choose **Channels**.
 2. Tick the channels to sync. A channel the bot is not in yet says so and
    cannot be ticked: invite the bot (step 4), then open **Channels** again.
@@ -201,8 +201,9 @@ then **Add apps**. For a private channel, invite the bot the same way.
   to a thread reply does not change the messages Slack lists for the day, so
   each of those days also reads its threads once a day; such an edit shows up
   by the next UTC day.
-- A reply to a thread older than those three days is not picked up, unless it
-  was also sent to the channel.
+- An edit or deletion of a message older than those three days is not picked
+  up, and neither is a reply to a thread that old, unless it was also sent to
+  the channel.
 - A channel day is stored whole up to 5,000 messages; past that, only its
   newest 5,000. A thread keeps its first 5,000 replies. Such a page says it
   holds only part of the day and carries `truncated: true` in its truth.
@@ -225,7 +226,7 @@ then **Add apps**. For a private channel, invite the bot the same way.
 
 ## Your own Slack
 
-Besides the workspace bot, you can connect your own Slack from **Connections →
+Besides the workspace bot, you can connect your own Slack from **Sources →
 Slack → My own Slack instead** in the admin console. You sign in to Slack as
 yourself and Memrain reads, with your own token, every conversation you are
 in: public and private channels, group messages and direct messages.

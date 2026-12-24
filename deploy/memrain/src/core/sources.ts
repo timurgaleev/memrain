@@ -21,6 +21,7 @@ import { isAbsolute } from "node:path";
 import type { Engine } from "./engine/interface.ts";
 import { bumpDocumentClock } from "./generation.ts";
 import { isNoSourceSentinel } from "./auth-info.ts";
+import { privateOrigin } from "./member-isolation.ts";
 import { canonicalPath, isUnderRoot, isWithinAllowedRoot, loadAllowedRootSpellings } from "./path_guard.ts";
 
 export type SourceKind =
@@ -118,8 +119,8 @@ export async function registerSource(
   opts: RegisterSourceOptions,
 ): Promise<SourceRow> {
   // The no-grant sentinel must never name a real source, or a caller denied
-  // every source would read that one.
-  if (isNoSourceSentinel(opts.id)) {
+  // every source would read that one. Nor may one take the name of a private origin, whose readers would then change.
+  if (isNoSourceSentinel(opts.id) || opts.id.startsWith(privateOrigin())) {
     throw new Error(`registerSource: "${opts.id}" is reserved`);
   }
   assertPathPrefix(opts.pathPrefix);
@@ -593,8 +594,8 @@ export async function backfillDocumentSources(
   return engine.transaction(async (tx) => {
     // `source_id` is a ranking-relevant field (source-boost weighting + the
     // scope filter on the keyword/vector arms), so changing it must invalidate
-    // the two-layer query cache for the touched document: bump its `generation`
-    // (Layer 2), and the global clock once (Layer 1).
+    // the query cache: bump the global clock once, and each touched document's
+    // own `generation`.
     const moved = await tx.query<{ id: string }>(
       `UPDATE documents d
           SET source_id = m.source_id, generation = d.generation + 1

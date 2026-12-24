@@ -8,7 +8,7 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { documentFormat, extractText, type ExtractResult, unsupportedRefusalIsStale } from "../src/core/file-extract.ts";
+import { documentFormat, extractText, type ExtractResult, refusalIsStale } from "../src/core/file-extract.ts";
 import { CompoundFile } from "../src/core/file-extract/cfb.ts";
 import { CHILD_ENTRY } from "../src/core/file-extract/isolate.ts";
 import { makeCfb } from "./helpers/cfb.ts";
@@ -224,10 +224,10 @@ describe("extractText refusals for compound files", () => {
   it("refuses a compound file that holds no document, and marks the refusal with the extractor's formats", async () => {
     const r = failed(await extractText(makeCfb({ Thumbnails: new Uint8Array(100) }), "Thumbs.db"));
     expect(r.code).toBe("unsupported");
-    expect(unsupportedRefusalIsStale(r.code, r.reason)).toBe(false);
+    expect(refusalIsStale(r.code, r.reason)).toBe(false);
     // A refusal recorded before the extractor read these formats is read again.
-    expect(unsupportedRefusalIsStale("unsupported", "not a supported document format")).toBe(true);
-    expect(unsupportedRefusalIsStale("encrypted", "the document is password-protected")).toBe(false);
+    expect(refusalIsStale("unsupported", "not a supported document format")).toBe(true);
+    expect(refusalIsStale("encrypted", "the document is password-protected")).toBe(false);
   });
 });
 

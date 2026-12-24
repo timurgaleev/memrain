@@ -96,7 +96,7 @@ This skill guarantees:
    ```
 
    For a connector, read the account's last run and duration on the
-   Connections page or in doctor's connector line rather than forcing a sync.
+   Sources page or in doctor's connector line rather than forcing a sync.
 
 4. **Compare measured with budgeted.** Find every timeout on the path, not
    only the helper's default: a generous override at the call site makes the

@@ -1142,6 +1142,63 @@ describe("same-origin checks on existing admin routes", () => {
   });
 });
 
+describe("a passkey revoked during a ceremony", () => {
+  // Paused at the first read after the counter moved, the revoke lands in between.
+  const raceRevoke = async (op: Browser, soft: SoftAuthenticator, verify: () => Promise<Response>): Promise<Response> => {
+    const real = storage.engine.bind(storage);
+    let revoked: Promise<Response> | undefined;
+    storage.engine = () => {
+      const eng = real();
+      return new Proxy(eng, {
+        get(t, prop) {
+          if (prop === "query") {
+            return async (sql: string, params?: unknown[]) => {
+              const r = await t.query(sql, params as never);
+              if (revoked === undefined && /UPDATE admin_passkeys SET counter/.test(sql)) {
+                revoked = op.post("/admin/api/passkeys/revoke", { id: soft.credentialId, confirm_last: true });
+                await revoked;
+              }
+              return r;
+            };
+          }
+          const v = (t as unknown as Record<string | symbol, unknown>)[prop];
+          return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(t) : v;
+        },
+      });
+    };
+    try {
+      const res = await verify();
+      expect((await revoked!).status).toBe(200);
+      return res;
+    } finally {
+      storage.engine = real;
+    }
+  };
+
+  it("creates no session for it", async () => {
+    const { soft } = await settledOwner();
+    const op = await operator();
+    const late = new Browser("198.51.100.220");
+    const opts = await loginOptions(late);
+    const logins = async () => (await events()).filter((x) => x.event === "passkey.login").length;
+    const before = await logins();
+    const res = await raceRevoke(op, soft, () => late.post("/admin/api/passkey/login/verify", { response: soft.assert(opts) }));
+    expect(res.status).toBe(401);
+    expect(late.signedIn()).toBe(false);
+    expect(await logins()).toBe(before);
+  });
+
+  it("does not step up a session with it", async () => {
+    const { soft } = await settledOwner();
+    const op = await operator();
+    const a = await operator();
+    const opts = ((await (await a.post("/admin/api/passkey/reauth/options")).json()) as { optionsJSON: PublicKeyCredentialRequestOptionsJSON }).optionsJSON;
+    const res = await raceRevoke(op, soft, () => a.post("/admin/api/passkey/reauth/verify", { response: soft.assert(opts) }));
+    expect(res.status).toBe(401);
+    expect((await events()).some((x) => x.event === "passkey.reauth")).toBe(false);
+  });
+});
+
 describe("sign-out-everywhere", () => {
   it("ends passkey sessions, drops pending grants and challenges, revokes unused setup links; cross-origin is refused", async () => {
     const { b, soft } = await settledOwner();

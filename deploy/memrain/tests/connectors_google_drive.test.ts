@@ -28,6 +28,8 @@ import { claimDelete, confirmScopeDeletes, heldDeleteCount, priorSkip, readCurso
 import { EXTRACT_FORMATS_REVISION } from "../src/core/file-extract.ts";
 import { runConnectorSync, type SyncAccount } from "../src/core/connectors/sync-engine.ts";
 import { connectorRuntime } from "../src/core/connectors/runtime.ts";
+import { listAccountStatus } from "../src/core/connectors/account-status.ts";
+import { checkConnectorHealth } from "../src/core/connectors/health.ts";
 import { accountRef, shortHash } from "../src/core/connectors/model.ts";
 import { GOOGLE_DRIVE_READONLY, GOOGLE_GMAIL_READONLY, googleProvider } from "../src/core/connectors/google/provider.ts";
 import { changeDriveScope, DRIVE_STREAM, drivePlan, googleDriveAdapter, parseDriveCursor, sharedDriveAllowlist } from "../src/core/connectors/google/drive.ts";
@@ -85,7 +87,7 @@ interface DriveWorld {
   content: Record<string, Content>;
   changes: Record<string, Json | { status: number; body: Json }>;
   /** Answer for a listing page token ("" for the first page), instead of the page itself. */
-  listFailure?: Record<string, { status: number; body: Json }>;
+  listFailure?: Record<string, { status: number; body: Json } | undefined>;
   start: string;
   calls: Call[];
   /** The `scope` the token endpoint grants (Drive and sign-in by default). */
@@ -449,6 +451,88 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       for (const id of ["a", "b", "c"]) expect(await live(e, id)).toBe(1);
       methods.push(...world.calls.map(c => c.method));
       expect(new Set(methods)).toEqual(new Set(["GET"]));
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a first listing larger than a day's cap finishes even when Google refuses each night's page token and
+  // the listing starts over; fails_when=files stored on earlier days use up the caps again, so no day gets past them;
+  // why_new=the restart test below has no daily cap.
+  it("finishes a first listing over several days although its page token lapses every night", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const ids = Array.from({ length: 12 }, (_, i) => `f${String(i).padStart(2, "0")}`);
+      const world: DriveWorld = {
+        start: START, calls: [], changes: { [START]: { newStartPageToken: START, changes: [] } },
+        files: ids.map(id => file(id, `Doc ${id}`, "application/vnd.google-apps.document")),
+        content: Object.fromEntries(ids.map(id => [`${id}@text/plain`, { bytes: `Body of ${id}`, type: "text/plain" }])),
+      };
+      const { account } = await connect(db.storage, world);
+      const env = { ...ENV, MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "2", MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_DAY: "4" };
+      const stored: number[] = [];
+      for (let day = 0; day < 4; day++) {
+        world.listFailure = Object.fromEntries(["p2", "p4", "p6", "p8", "p10"].map(t => [t, { status: 400, body: INVALID_PAGE_TOKEN }]));
+        for (let i = 0; i < 4; i++) {
+          await run(db.storage, world, account.id, T0 + day * DAY + i * 900_000, env);
+          world.listFailure = undefined; // a token issued today works today
+        }
+        stored.push(Number((await e.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM pages WHERE deleted_at IS NULL AND compiled_truth->>'connector' = 'google_drive'`)).rows[0]!.n));
+      }
+      // The daily cap still holds: four new files a day.
+      expect(stored.slice(0, 3)).toEqual([4, 8, 12]);
+      expect(await cursorOf(e, account.id)).toMatchObject({ mode: "delta" });
+      // No file was fetched twice.
+      expect(fetchedIds(world.calls).sort()).toEqual(ids);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a listing that starts over again and again and never gets past the same place says so, instead of
+  // reading as a cap that the next run moves on from, and stops saying it once it gets further; fails_when=the cursor
+  // forgets how far the listing came, or the run keeps the cap as its reason; why_new=the test above always gets further.
+  it("reports a listing that keeps starting over at the same place as stalled", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const ids = Array.from({ length: 12 }, (_, i) => `f${String(i).padStart(2, "0")}`);
+      const world: DriveWorld = {
+        start: START, calls: [], changes: {}, files: [],
+        content: Object.fromEntries(ids.map(id => [`${id}@text/plain`, { bytes: `Body of ${id}`, type: "text/plain" }])),
+      };
+      // Every file changes every day, so the ones listed before take up the day's cap again.
+      const edited = (day: number) => ids.map(id =>
+        file(id, `Doc ${id}`, "application/vnd.google-apps.document", { modifiedTime: new Date(T0 + day * DAY).toISOString() }));
+      world.files = edited(0);
+      const { account } = await connect(db.storage, world);
+      const env = { ...ENV, MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "2", MEMRAIN_CONNECTOR_MAX_ITEMS_PER_RUN: "2" };
+      const day = async (n: number, files: Json[]) => {
+        world.files = files;
+        // Google refuses the token of the day before once; one issued today works today.
+        let stale = n > 0;
+        world.listFailure = { get p2() { const refused = stale; stale = false; return refused ? { status: 400, body: INVALID_PAGE_TOKEN } : undefined; } };
+        return run(db.storage, world, account.id, T0 + n * DAY, env);
+      };
+      const reasons: Array<string | null> = [];
+      for (let n = 0; n < 4; n++) reasons.push((await day(n, edited(n))).stop_reason);
+      // One listing and two that got no further may still be chance; the third in a row is not.
+      expect(reasons).toEqual(["item_cap_reached", "item_cap_reached", "item_cap_reached", "listing_stalled"]);
+
+      const [row] = await listAccountStatus(e, T0 + 3 * DAY);
+      expect(row!.last_run).toMatchObject({ status: "partial", stop_reason: "listing_stalled" });
+      expect(row!.last_run!.error).toContain("no further than about 2 files");
+      const doctor = await checkConnectorHealth(e, T0 + 3 * DAY);
+      expect(doctor.status).toBe("warn");
+      expect(doctor.detail).toContain("no further than about 2 files");
+
+      // The files rest for a day: they are free of the cap, and the listing gets further.
+      expect((await day(4, world.files)).stop_reason).toBe("item_cap_reached");
+
+      // A run that goes on from a token that works is not stalled, although an earlier listing had come further.
+      await e.query(`UPDATE connector_cursors SET cursor = (cursor::jsonb || '{"reached":11,"restarts":3}'::jsonb)::text WHERE account_id = $1`, [account.id]);
+      const { listed } = (await cursorOf(e, account.id)) as { listed: number };
+      world.listFailure = undefined;
+      expect((await run(db.storage, world, account.id, T0 + 4 * DAY + 900_000, env)).stop_reason).toBe("item_cap_reached");
+      expect(((await cursorOf(e, account.id)) as { listed: number }).listed).toBeGreaterThan(listed);
     } finally { await db.close(); }
   });
 
@@ -907,7 +991,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         world.calls.length = 0;
         await run(db.storage, world, account.id, T0 + n * 3_600_000, env);
         const got = fetchedIds(world.calls);
-        expect(got.length).toBeLessThanOrEqual(2);
+        // The cap, and at most the rest of one page: the unchanged file on the first page does not count.
+        expect(got.length).toBeLessThanOrEqual(3);
         read.push(...got);
       }
       expect(read.sort()).toEqual(ids);
@@ -959,6 +1044,29 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect((await run(db.storage, world, account.id, T0 + 17 * DAY)).status).toBe("success");
       expect(await live(e, "lock1")).toBe(1);
       expect(await bodyOf(e, "lock1")).toContain("## Page 2");
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a file whose tries are spent at this revision is not downloaded by a relist, and a new revision is;
+  // fails_when=the adapter fetches the body before it looks at the hold; why_new=the engine test has no download.
+  it("does not download a file again whose tries are spent, until it changes", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const { world, account } = await syncedDocs(db.storage, ["a", "b"]);
+      await e.query(`UPDATE connector_items SET fail_count = 10, held_reason = 'extract_corrupt', held_until = $3 WHERE account_id = $1 AND external_id = $2`,
+        [account.id, itemKey("a"), new Date(T0).toISOString()]);
+      world.calls.length = 0;
+      expect((await run(db.storage, world, account.id, T0 + 8 * DAY)).status).toBe("success");
+      expect(fetchedIds(world.calls)).toEqual([]);
+      expect(await live(e, "a")).toBe(1);
+      expect((await e.query(`SELECT fail_count, held_reason FROM connector_items WHERE account_id = $1 AND external_id = $2`, [account.id, itemKey("a")])).rows[0])
+        .toMatchObject({ fail_count: 10, held_reason: "extract_corrupt" });
+
+      world.files[0] = { ...world.files[0]!, modifiedTime: "2026-11-25T09:00:00.000Z" };
+      world.content["a@text/plain"] = { bytes: "Body of a, repaired", type: "text/plain" };
+      expect((await run(db.storage, world, account.id, T0 + 16 * DAY)).status).toBe("success");
+      expect(await bodyOf(e, "a")).toContain("repaired");
     } finally { await db.close(); }
   });
 
@@ -1056,6 +1164,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         file("a", "Doc a", "application/vnd.google-apps.document", { parents: ["keep"] }),
         file("b", "Doc b", "application/vnd.google-apps.document", { parents: ["code"] }),
         file("c", "Doc c", "application/vnd.google-apps.document", { parents: ["code"] }),
+        file("root0", "My Drive", FOLDER),
       ],
       content: Object.fromEntries(["a", "b", "c"].map(id => [`${id}@text/plain`, { bytes: `Body of ${id}`, type: "text/plain" }])),
     };
@@ -1250,17 +1359,17 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       // The save lands while the run deletes `b`, after it read both confirmed rows and before it reaches `c`.
       const res = await runConnectorSync(db.storage, acct, {
         ...deps,
-        onUpstreamDelete: async (s, d) => {
+        onUpstreamDelete: async (s, d, fence) => {
           if (!saved) {
             saved = true;
             await changeDriveScope(e, account.id, [], new Date(at + 120_000));
           }
-          return inner(s, d);
+          return inner(s, d, fence);
         },
       });
-      expect(res.counts.deletions_applied).toBe(1);
-      expect(await softDeleted(e, "b")).toBe(1);
-      expect(await live(e, "c")).toBe(1);
+      // The delete under way checks once more before it commits, so `b` stays too.
+      expect({ applied: res.counts.deletions_applied, why: res.stop_reason }).toEqual({ applied: 0, why: "settings_changed" });
+      for (const id of ["b", "c"]) expect(await live(e, id)).toBe(1);
       expect(await heldState(e, account.id, "c")).toEqual({ held_reason: null, scope_revision: null });
       expect((await heldState(e, account.id, "b"))!.held_reason).toBeNull();
 
@@ -1303,6 +1412,59 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(replay.counts.deletions_applied).toBe(0);
       expect(await live(e, "c")).toBe(1);
       expect(await softDeleted(e, "c")).toBe(0);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a listing and the change feed never fetching a file of which it is not known whether it lies in an
+  // excluded folder, while keeping what it had; fails_when=a refused folder or malformed parents count as "no parents",
+  // the held file is not seen by the relist (its page is deleted), or an account without exclusions asks for folders;
+  // why_new=the read of one held file by its id has its own test (connectors_refetch), the listings had none.
+  it("holds a listed or changed file whose folders cannot be read, without its content, until they can", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const { world, account } = await foldersSynced(db.storage);
+      const folders = () => fetchedIds(world.calls).filter((id) => ["keep", "code", "root0"].includes(id));
+      const asked = () => fetchedIds(world.calls.filter((c) => c.url.pathname.endsWith("/export")));
+      // Nothing is excluded yet: no folder is asked for.
+      expect(folders()).toEqual([]);
+
+      const doc = (id: string, extra: Json) => file(id, `Doc ${id}`, "application/vnd.google-apps.document", extra);
+      const keep = world.files[0]!;
+      const text = (id: string) => ({ [`${id}@text/plain`]: { bytes: `New body of ${id}`, type: "text/plain" } });
+      Object.assign(world.content, text("a"), text("d"), text("f"), text("g"));
+      // Google no longer describes `keep`; `a` changed under it, `d` is new under it.
+      const changed = { modifiedTime: "2026-11-16T12:00:00.000Z" };
+      world.files = [...world.files.slice(1).filter((f) => f.id !== "a"), doc("a", { ...changed, parents: ["keep"] }), doc("d", { parents: ["keep"] })];
+      await changeDriveScope(e, account.id, ["code"], new Date(T0 + DAY));
+      world.calls.length = 0;
+      await run(db.storage, world, account.id, T0 + DAY + 60_000);
+      expect(asked()).toEqual([]);
+      // Both are held on the one answer.
+      expect(folders().filter((id) => id === "keep")).toHaveLength(1);
+      for (const id of ["a", "d"]) expect((await heldState(e, account.id, id))!.held_reason).toBe("folder_unread");
+      expect(await live(e, "a")).toBe(1);
+      expect(await bodyOf(e, "a")).toContain("Body of a");
+      expect(await live(e, "d")).toBe(0);
+
+      // The change feed: one file under the same folder, one whose own parents are malformed.
+      const f = doc("f", { parents: ["keep"] });
+      const g = doc("g", { parents: "?" });
+      const change = (x: Json) => ({ changeType: "file", fileId: x.id, removed: false, file: x });
+      world.changes[START] = { newStartPageToken: "t2", changes: [change(f), change(g)] };
+      world.changes.t2 = { newStartPageToken: "t2", changes: [] };
+      world.calls.length = 0;
+      await run(db.storage, world, account.id, T0 + DAY + 120_000);
+      expect(asked()).toEqual([]);
+      for (const id of ["f", "g"]) expect((await heldState(e, account.id, id))!.held_reason).toBe("folder_unread");
+
+      // Readable again: each is read by the retry of held items.
+      world.files.push(keep, f, doc("g", { parents: ["keep"] }));
+      expect((await run(db.storage, world, account.id, T0 + 3 * DAY)).status).toBe("success");
+      for (const id of ["a", "d", "f", "g"]) {
+        expect((await heldState(e, account.id, id))!.held_reason).toBeNull();
+        expect(await bodyOf(e, id)).toContain(`New body of ${id}`);
+      }
     } finally { await db.close(); }
   });
 

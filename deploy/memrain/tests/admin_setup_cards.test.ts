@@ -236,6 +236,6 @@ describe("Bedrock batch lane", () => {
     expect(body).toMatchObject({ role: "unset", bucket: "unset", min_records: 100 });
     expect(body.min_batch_usd).toBeGreaterThan(0.5);
     expect(body.blockers.map((b) => b.code)).toEqual(["no_role_bucket", "cap_too_small"]);
-    expect(body.blockers[1]!.text).toContain("MEMRAIN_FACTS_BACKFILL_BUDGET_USD");
+    expect(body.blockers[1]!.text).toStartWith("One fact-extraction run may spend $0.50");
   });
 });

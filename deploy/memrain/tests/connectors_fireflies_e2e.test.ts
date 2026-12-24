@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { collect } from "./helpers/collections.ts";
 import { randomBytes } from "node:crypto";
 import { storageEngines } from "./helpers/storage-engines.ts";
+import { plainRefTwin } from "./helpers/ref-twin.ts";
 import { ff, FIREFLIES_KEY, firefliesFetch, type FirefliesRequest, type FirefliesWorld } from "./helpers/fireflies-recorded.ts";
 import type { Recorded } from "./github-recorded.ts";
 import { registerSource } from "../src/core/sources.ts";
@@ -144,7 +145,10 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect((await readCredential(e, kek, first.id))?.tokens.access_token).toBe(FIREFLIES_KEY);
     // Its own user's next key pins it.
     expect((await paste(FIREFLIES_KEY)).reconnected).toBe(true);
-    expect((await getAccount(e, first.id))!.config).toMatchObject({ provider_user_id: "u-owner" });
+    expect((await getAccount(e, first.id))!.config).toEqual({ provider_user_id: "u-owner" });
+    // It has no page yet and another source holds its ref: the next key gives it one of its own.
+    await plainRefTwin(e, first);
+    expect((await paste(FIREFLIES_KEY)).account.config).toEqual({ provider_user_id: "u-owner", ref_scope: SOURCE });
   });
 
   it("refuses a rejected key, a malformed key, a source of the wrong kind and a closed vault", async () => {
@@ -289,7 +293,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         return Reflect.get(target, prop, receiver);
       },
     });
-    await expect(sync(flaky, account.id, fake.fetch, T0)).rejects.toThrow("connection reset");
+    expect(await sync(flaky, account.id, fake.fetch, T0)).toMatchObject({ status: "partial", stop_reason: "items_failed", counts: { items_failed: 1 } });
     expect(await readCursor(e, account.id, STREAM_TRANSCRIPTS)).toBeNull();
 
     expect((await sync(db.storage, account.id, fake.fetch, T0 + 60_000)).status).toBe("success");
@@ -318,14 +322,49 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const loaded = (await runtime.loadAccount(account.id))!;
     // A window set to off keeps everything.
     const kept = connectorRuntime(db.storage, { kek, providers: providers(), fetch: fake.fetch, env: { ...ENV, MEMRAIN_CONNECTOR_RETENTION_DAYS_MEETING: "off" }, now: () => later });
-    expect(await kept.depsFor(loaded).sweepRetention!(db.storage)).toBe(0);
+    expect(await kept.depsFor(loaded).sweepRetention!(db.storage, async () => {})).toBe(0);
     expect(await count(e, `SELECT count(*)::int AS n FROM pages WHERE slug = $1`, [t1])).toBe(1);
 
-    expect(await runtime.depsFor(loaded).sweepRetention!(db.storage)).toBe(2);
+    expect(await runtime.depsFor(loaded).sweepRetention!(db.storage, async () => {})).toBe(2);
     expect(await count(e, `SELECT count(*)::int AS n FROM pages WHERE slug = $1`, [t1])).toBe(0);
     expect(await rowsContaining(e, "Let us look at the roadmap")).toEqual([]);
     const receipts = (await e.query<{ summary: string }>(`SELECT summary FROM ingest_log WHERE source_type = 'connector-delete'`)).rows;
     expect(receipts.map(r => (JSON.parse(r.summary) as { reason: string }).reason)).toEqual(["retention", "retention"]);
+  });
+
+  for (const [how, stop] of [
+    ["paused", (id: string) => setAccountEnabled(e, id, false)],
+    ["disconnected", (id: string) => disconnectAccount({ engine: e, kek, providers: providers(), env: ENV }, id)],
+  ] as const) it(`stops a retention sweep where the account is ${how}, and the run is not reported as broken`, async () => {
+    const fake = firefliesFetch({
+      user: () => "user",
+      list: () => "list-initial",
+      ids: () => listing([{ id: "ff-t1" }, { id: "ff-t2" }]),
+      transcript: (id) => ({ "ff-t1": "transcript-t1", "ff-t2": "transcript-t2-summarized" })[id] ?? "not-found",
+      exists: () => "not-found",
+    });
+    const account = await connect(fake.fetch);
+    expect((await sync(db.storage, account.id, fake.fetch, T0)).status).toBe("success");
+    const meetings = () => count(e, `SELECT count(*)::int AS n FROM pages WHERE source_id = $1 AND deleted_at IS NULL AND compiled_truth->>'part_of' IS NULL`, [SOURCE]);
+    expect(await meetings()).toBe(2);
+
+    // The owner acts right after the first page went.
+    let stopped = false;
+    const engine = new Proxy(e, {
+      get(target, prop) {
+        if (prop !== "transaction") { const v = Reflect.get(target, prop, target) as unknown; return typeof v === "function" ? v.bind(target) : v; }
+        return async (fn: Parameters<Engine["transaction"]>[0]) => {
+          const out = await target.transaction(fn);
+          if (!stopped && await meetings() === 1) { stopped = true; await stop(account.id); }
+          return out;
+        };
+      },
+    });
+    const storage = new Proxy(db.storage, { get: (target, prop, receiver) => (prop === "engine" ? () => engine : Reflect.get(target, prop, receiver)) });
+    const run = await sync(storage, account.id, fake.fetch, T0 + 366 * 24 * HOUR);
+    expect(stopped).toBe(true);
+    expect(await meetings()).toBe(1);
+    expect(run).toMatchObject({ status: "partial", stop_reason: "account_disabled", error: null, counts: { retention_deleted: 1 } });
   });
 
   it("deletes nothing when the listing misses a transcript the provider still has", async () => {
@@ -616,13 +655,65 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     await sync(db.storage, account.id, fake.fetch, T0 + HOUR);
     expect((await pendingNow())["ff-bad"]!.fails).toBe(2);
     const third = await sync(db.storage, account.id, fake.fetch, T0 + 2 * HOUR);
-    expect(third.counts.items_held).toBe(1);
+    // ff-bad, and ff-ancient again: its hold was over, and fetching it by id failed once more.
+    expect(third.counts.items_held).toBe(2);
     expect(await pendingNow()).toEqual({});
     // Listed again while held, it waits out its hold (the engine's back-off) instead of being fetched every run.
     listBad = true;
     fake.requests.length = 0;
     await sync(db.storage, account.id, fake.fetch, T0 + 2 * HOUR + 30 * 60_000);
     expect(ops(fake.requests)).not.toContain("FirefliesTranscript:ff-bad");
+  });
+
+  // Value: protects=a transcript whose old version used up its tries is read again once Fireflies lists it changed, and
+  // not before; fails_when=the hold suppresses the transcript by its id alone; why_new=the other hold test lists it unchanged.
+  it("reads a held transcript again only when its listed version changed", async () => {
+    const broken: Recorded = { status: 200, headers: { "content-type": "application/json" },
+      body: { data: null, errors: [{ message: "boom", code: "internal_server_error" }] } };
+    let title = "Planning";
+    let answer: Recorded = broken;
+    const fake = firefliesFetch({
+      user: () => "user", list: () => listing([listed("ff-held", { title })]), ids: () => listing([{ id: "ff-held" }]), transcript: () => answer,
+    });
+    const account = await connect(fake.fetch);
+    for (let i = 0; i < 3; i++) await sync(db.storage, account.id, fake.fetch, T0 + i * 60_000);
+    await e.query(`UPDATE connector_items SET fail_count = 10 WHERE account_id = $1 AND external_id = 'ff-held' AND held_reason IS NOT NULL`, [account.id]);
+    answer = transcript("ff-held", [{ speaker_name: "Ana Lee", text: "Hello." }], { title: "Planning, final" });
+    fake.requests.length = 0;
+    await sync(db.storage, account.id, fake.fetch, T0 + 5 * 60_000);
+    expect(ops(fake.requests)).not.toContain("FirefliesTranscript:ff-held");
+    title = "Planning, final";
+    await sync(db.storage, account.id, fake.fetch, T0 + 6 * 60_000);
+    expect(ops(fake.requests)).toContain("FirefliesTranscript:ff-held");
+    expect(await pageOf("ff-held", account.id)).not.toBeNull();
+  });
+
+  // Value: protects=an outage while a transcript is fetched stops the run and blames no transcript, listed, deferred or
+  // held; fails_when=the 5xx counts as that transcript's failure and spends its tries; why_new=the queue test above has
+  // an error of the transcript itself, in a 200 body.
+  it("takes a 5xx on a transcript's detail for an outage, not for the transcript's failure", async () => {
+    const down: Recorded = { status: 503, headers: { "content-type": "application/json" }, body: {} };
+    let list: unknown[] = [];
+    const fake = firefliesFetch({ user: () => "user", list: () => listing(list), ids: () => listing([]), transcript: () => down });
+    const account = await connect(fake.fetch);
+    const cursor = JSON.stringify({
+      v: 2, since: new Date(T0 - HOUR).toISOString(), pending: { "ff-wait": { at: new Date(T0 - 3 * HOUR).toISOString(), status: null, fails: 2 } },
+    });
+    await writeCursor(e, account.id, STREAM_TRANSCRIPTS, cursor);
+    expect(await sync(db.storage, account.id, fake.fetch, T0)).toMatchObject({ status: "partial", error_class: "server_error", http_status: 503 });
+    expect(await readCursor(e, account.id, STREAM_TRANSCRIPTS)).toBe(cursor);
+
+    await writeCursor(e, account.id, STREAM_TRANSCRIPTS, new Date(T0 - HOUR).toISOString());
+    list = [listed("ff-new")];
+    expect(await sync(db.storage, account.id, fake.fetch, T0 + HOUR)).toMatchObject({ error_class: "server_error", counts: { items_failed: 0 } });
+    expect(await count(e, `SELECT count(*)::int AS n FROM connector_items WHERE account_id = $1`, [account.id])).toBe(0);
+
+    await e.query(`INSERT INTO connector_items (account_id, external_id, external_version, fail_count, held_reason, held_until) VALUES ($1, 'ff-parked', 'v1', 3, 'invalid_transcript', $2)`,
+      [account.id, new Date(T0).toISOString()]);
+    list = [];
+    await sync(db.storage, account.id, fake.fetch, T0 + 2 * HOUR);
+    expect((await e.query(`SELECT external_version, fail_count, held_reason FROM connector_items WHERE account_id = $1`, [account.id])).rows)
+      .toEqual([{ external_version: "v1", fail_count: 3, held_reason: "invalid_transcript" }]);
   });
 
   // Value: protects=a deferred transcript cannot wait forever, and one deleted upstream leaves the queue;

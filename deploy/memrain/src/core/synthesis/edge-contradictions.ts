@@ -98,6 +98,17 @@ interface Subject {
 
 type Pair = { a: Relationship; b: Relationship; hash: string };
 
+/**
+ * The links `l` the phase compares and the list still shows: in force, from the
+ * owner's own sources, between live pages a model may read. Two of them compete
+ * only within one source.
+ */
+const LIVE_LINKS_SQL = `FROM links l
+         JOIN pages f ON f.slug = l.source_slug AND f.deleted_at IS NULL AND ${modelReadablePageSql("f")} AND ${ownerSourceSql("f.source_id")}
+         JOIN pages t ON t.slug = l.target_slug AND t.deleted_at IS NULL AND ${modelReadablePageSql("t")} AND ${ownerSourceSql("t.source_id")}
+        WHERE (l.valid_until IS NULL OR l.valid_until > CURRENT_DATE)
+          AND ${ownerSourceSql("l.source_id")} AND ${liveEndpointSql("l.source_slug")} AND ${liveEndpointSql("l.target_slug")}`;
+
 /** One batch of subjects after `after` (source, subject, type), in that order. */
 async function subjectBatch(engine: Engine, after: [string, string, string] | null): Promise<Subject[]> {
   const { rows } = await engine.query<{
@@ -108,11 +119,7 @@ async function subjectBatch(engine: Engine, after: [string, string, string] | nu
     `WITH live AS (
        SELECT l.source_id, l.source_slug, l.type, l.target_slug, min(l.valid_from)::text AS since,
               (array_agg(DISTINCT left(l.context, 200)) FILTER (WHERE COALESCE(l.context, '') <> ''))[1:2] AS contexts
-         FROM links l
-         JOIN pages f ON f.slug = l.source_slug AND f.deleted_at IS NULL AND ${modelReadablePageSql("f")} AND ${ownerSourceSql("f.source_id")}
-         JOIN pages t ON t.slug = l.target_slug AND t.deleted_at IS NULL AND ${modelReadablePageSql("t")} AND ${ownerSourceSql("t.source_id")}
-        WHERE l.type = ANY($1::text[]) AND (l.valid_until IS NULL OR l.valid_until > CURRENT_DATE)
-          AND ${ownerSourceSql("l.source_id")} AND ${liveEndpointSql("l.source_slug")} AND ${liveEndpointSql("l.target_slug")}
+         ${LIVE_LINKS_SQL} AND l.type = ANY($1::text[])
         GROUP BY l.source_id, l.source_slug, l.type, l.target_slug),
      multi AS (
        SELECT source_id, source_slug, type FROM live
@@ -356,16 +363,24 @@ export interface EdgeContradictionRow {
   created_at: string;
 }
 
-/** The open conflicts, newest first. Operator CLI only. */
+/**
+ * Open conflicts whose two links the phase would still compare, newest first:
+ * one that was corrected since, or whose page is gone, leaves the list by itself. For the operator only: the
+ * CLI and the admin.
+ */
 export async function listEdgeContradictions(engine: Engine, limit = 100): Promise<EdgeContradictionRow[]> {
   const { rows } = await engine.query<EdgeContradictionRow>(
     // scope: operator-only the owner's review list on the brain host
-    `SELECT id::int AS id, subject_slug, link_type, a_slug, b_slug, confidence, created_at::text AS created_at
-       FROM edge_contradiction_proposals WHERE verdict = 'conflict' AND status = 'open'
-      ORDER BY created_at DESC, id DESC LIMIT $1`,
+    `SELECT p.id, p.subject_slug, p.link_type, p.a_slug, p.b_slug, p.confidence, p.created_at::text AS created_at
+       FROM edge_contradiction_proposals p WHERE p.verdict = 'conflict' AND p.status = 'open'
+        AND EXISTS (SELECT 1 ${LIVE_LINKS_SQL}
+                AND l.source_slug = p.subject_slug AND l.type = p.link_type AND l.target_slug IN (p.a_slug, p.b_slug)
+              GROUP BY l.source_id HAVING count(DISTINCT l.target_slug) = 2)
+      ORDER BY p.created_at DESC, p.id DESC LIMIT $1`,
     [Math.max(1, Math.min(1000, Math.trunc(limit)))],
   );
-  return rows;
+  // The column is a BIGSERIAL, which a driver may hand over as text.
+  return rows.map((r) => ({ ...r, id: Number(r.id) }));
 }
 
 /** Marks an open conflict as reviewed; false when there is none with that id. */

@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { automationApi } from "../api-automation.ts";
 import { useAsync, useDebounced, useNow, usePagedList, type AsyncState } from "../hooks.ts";
 import { collectionsApi, type CollectionsOverview } from "../api-collections.ts";
@@ -9,7 +9,7 @@ import { PageIntro } from "../components/PageIntro.tsx";
 import { TurnOnSetting } from "../components/TurnOnSetting.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
 import { Tabs } from "../components/Tabs.tsx";
-import { fmtAgo, fmtInt, fmtUsd } from "../lib/format.ts";
+import { accountKind, fmtAgo, fmtInt, fmtUsd } from "../lib/format.ts";
 import {
   accountsByOwner,
   accountView,
@@ -25,6 +25,7 @@ import {
   hasRepoPicker,
   hasSharedDrivePicker,
   hasSitePicker,
+  factsUnavailable,
   lastRunText,
   ownerText,
   parseCaps,
@@ -33,7 +34,7 @@ import {
   type ConnectorAccountView,
   type ConnectorsReport,
 } from "../lib/automation.ts";
-import { DeleteDataDialog, DisconnectDialog } from "./ConnectionDialogs.tsx";
+import { ContactsDialog, DeleteDataDialog, DisconnectDialog } from "./ConnectionDialogs.tsx";
 import { CalendarPicker } from "./ConnectionCalendars.tsx";
 import { ChannelPicker, ConversationPicker } from "./ConnectionChannels.tsx";
 import { RepoPicker } from "./ConnectionRepos.tsx";
@@ -44,10 +45,10 @@ import { ProviderPanel, providerKeyFieldId } from "./ConnectionProviders.tsx";
 import { actionError, goToConsent } from "./connection-actions.ts";
 import { WebhooksSection } from "./ConnectionWebhooks.tsx";
 import { TelegramCard } from "./ConnectionTelegram.tsx";
-import { ChannelsCard } from "./NotificationChannels.tsx";
 import { EmailCard } from "./ConnectionEmail.tsx";
 import { UnreadSourcesBanner } from "./ConnectionUnreadSources.tsx";
 import { FactsPanel, FactsSummary, OnOffBadge } from "./ConnectionFacts.tsx";
+import { KeepSettings } from "../components/KeepSettings.tsx";
 import { MailTiersRow } from "./ConnectionMailTiers.tsx";
 import { PublicationsCard } from "./ConnectionPublications.tsx";
 import { withReauth } from "../lib/passkey-ceremony.ts";
@@ -71,25 +72,36 @@ const needsYou = (a: ConnectorAccountView) => {
 
 /** Every granted permission only reads: Google's "readonly" scopes, Microsoft's ".Read" ones. */
 const readOnlyScopes = (scopes: string[]) => scopes.every((x) => /readonly|\.Read(\.|$)|:read$/i.test(x));
-type Open = { kind: "disconnect" | "delete"; account: ConnectorAccountView } | null;
+type Open = { kind: "disconnect" | "delete" | "contacts"; account: ConnectorAccountView } | null;
 
 export function ConnectionsPage() {
   const [search, setSearch] = useState("");
   const searchId = useId();
   const q = useDebounced(search.trim(), 300);
+  // Only the accounts that wait for the owner, wherever they fall in a long list.
+  const [onlyWaiting, setOnlyWaiting] = useState(false);
   // The report's first read carries the providers, sources and apps; every read carries a page of accounts.
   const [meta, setMeta] = useState<ConnectorsReport | null>(null);
   const accounts = usePagedList<ConnectorAccountView>(async (cursor, limit) => {
-    const r = await automationApi.connectors({ q, limit, cursor });
-    if (cursor === null) setMeta(r);
+    const r = onlyWaiting ? await automationApi.connectorsNeedingYou({ limit, cursor }) : await automationApi.connectors({ q, limit, cursor });
+    // A search does not count the waiting accounts again: the last count stays.
+    if (cursor === null) setMeta((prev) => ({ ...r, attention_total: r.attention_total ?? prev?.attention_total }));
     return { items: r.accounts, next: r.next_cursor ?? null };
-  }, [q], { intervalMs: 60_000 });
+  }, [q, onlyWaiting], { intervalMs: 60_000 });
+  // While a search loads, the last list stays, and the search field with it: it must keep the cursor as someone types.
+  const lastList = useRef(accounts.data);
+  if (accounts.data !== null) lastList.current = accounts.data;
+  const list = accounts.data ?? (accounts.status === "loading" ? lastList.current : null);
   const report: AsyncState<ConnectorsReport> = {
     ...accounts,
-    data: meta !== null && accounts.data !== null ? { ...meta, accounts: accounts.data.items } : null,
+    data: meta !== null && list !== null ? { ...meta, accounts: list.items } : null,
   };
-  // Small brains see the list as before; the search shows once there is more than one page, or a search is on.
-  const searchable = accounts.hasMore || q !== "";
+  // Small brains see the list as before; the search shows once there was more than one page, or a search is on.
+  const long = useRef(false);
+  if (accounts.hasMore) long.current = true;
+  const searchable = long.current || q !== "";
+  const waitingHere = report.data?.accounts.filter(needsYou).length ?? 0;
+  const waiting = report.data?.attention_total ?? waitingHere;
   const [flash, setFlash] = useState<Flash | null>(null);
   const [open, setOpen] = useState<Open>(null);
   const [tab, setTab] = useState(() => tabFromHash(window.location.hash) ?? 0);
@@ -133,6 +145,7 @@ export function ConnectionsPage() {
 
   return (
     <>
+      <Tabs page label="Sources" titles={TABS} selected={tab} onSelect={setTab}>
       <div className="page-head">
         <div className="page-head-text">
           <h1 className="page-title">
@@ -155,7 +168,6 @@ export function ConnectionsPage() {
         </div>
       )}
 
-      <Tabs label="Sources" titles={TABS} selected={tab} onSelect={setTab}>
         {tab <= 1 && (
           <Section state={report}>
             {(r) => (
@@ -184,20 +196,28 @@ export function ConnectionsPage() {
                 )}
                 {tab === 0 ? (
                   <section className="panel">
-                    {searchable && (
+                    {searchable && !onlyWaiting && (
                       <div className="field">
                         <label htmlFor={searchId}>Find an account by address, member or source</label>
                         <input id={searchId} type="search" value={search} autoComplete="off" spellCheck={false} onChange={(e) => setSearch(e.target.value)} />
                       </div>
                     )}
-                    {r.accounts.some(needsYou) && (
-                      <div className="warning-bar" role="status">
-                        {r.accounts.filter(needsYou).length === 1 ? "1 account needs you" : `${r.accounts.filter(needsYou).length} accounts need you`}{accounts.hasMore ? " on this page" : ""}: listed first.
+                    {(waiting > 0 || onlyWaiting) && (
+                      <div className="warning-bar bar-row" role="status">
+                        <span>
+                          {waiting === 1 ? "1 account needs you" : `${fmtInt(waiting)} accounts need you`}
+                          {onlyWaiting ? ". Showing only these." : waiting > waitingHere ? "." : ": listed first."}
+                        </span>
+                        {(onlyWaiting || waiting > waitingHere) && (
+                          <button type="button" className="btn btn-secondary btn-sm" onClick={() => setOnlyWaiting(!onlyWaiting)}>
+                            {onlyWaiting ? "Show all accounts" : "Show them"}
+                          </button>
+                        )}
                       </div>
                     )}
                     {r.accounts.length === 0 ? (
                       <div className="empty-note">
-                        {q !== "" ? "No account matches that search." : (
+                        {onlyWaiting ? "Nothing needs you now." : q !== "" ? "No account matches that search." : (
                           <>
                             No accounts yet. Nothing is read until you switch an account's sync on.{" "}
                             <button type="button" className="btn-link" onClick={() => setTab(1)}>Add an account</button>
@@ -249,6 +269,7 @@ export function ConnectionsPage() {
                       client={r.clients.find((c) => c.provider === p.id) ?? null}
                       adminConsent={adminConsentOf(r, p.id)}
                       connectorsOn={r.enabled}
+                      refresh={report}
                       {...(r.access_model === "collections" ? { collections: r.collections ?? [] } : {})}
                       onDone={done}
                       onError={failed}
@@ -259,10 +280,11 @@ export function ConnectionsPage() {
             )}
           </Section>
         )}
+        {tab === 0 && <KeepSettings />}
         {tab === 2 && (
           <>
+            <p className="muted small mb-4">Slack, Teams and Google Chat channels are on <a href="#notifications">Notifications</a>.</p>
             <TelegramCard onDone={done} onError={failed} />
-            <ChannelsCard />
             <EmailCard onDone={done} onError={failed} />
             <WebhooksSection onDone={done} onError={failed} />
           </>
@@ -278,6 +300,9 @@ export function ConnectionsPage() {
           onDone={(message) => { setOpen(null); done(message); }}
           onChanged={report.reload}
         />
+      )}
+      {open?.kind === "contacts" && (
+        <ContactsDialog account={open.account} onClose={() => setOpen(null)} onDone={(message) => { setOpen(null); done(message); }} />
       )}
       {open?.kind === "delete" && (
         <DeleteDataDialog
@@ -298,7 +323,7 @@ function AccountRow({ account: a, grouped, connectorsOn, keyBased, onOpen, onDon
   connectorsOn: boolean;
   /** An API-key provider: a reconnect is the key saved again, not a consent page. */
   keyBased: boolean;
-  onOpen: (kind: "disconnect" | "delete") => void;
+  onOpen: (kind: "disconnect" | "delete" | "contacts") => void;
   onDone: (message: string) => void;
   onError: (e: unknown) => void;
   /** Opens the Add account tab, where a key is saved again, and focuses that field. */
@@ -373,7 +398,7 @@ function AccountRow({ account: a, grouped, connectorsOn, keyBased, onOpen, onDon
   });
   const retryHeld = () => run(async () => {
     const r = await automationApi.retryHeld(a.id);
-    return `${fmtInt(r.retried)} held items will be tried again on the next sync.`;
+    return `${fmtInt(r.retried)} held ${r.retried === 1 ? "item" : "items"} will be tried again on the next sync.`;
   });
 
   return (
@@ -383,9 +408,9 @@ function AccountRow({ account: a, grouped, connectorsOn, keyBased, onOpen, onDon
         <span className="account-name mono">{a.account_label}</span>
         <span className="account-state">{view.label}</span>
         {memberOwned && !grouped && <span className="chip">{ownerText(a)}</span>}
-        <span className="muted small">{providerLabel(a.provider)} · {a.services.map((s) => serviceLabel(a.provider, s)).join(", ")}</span>
+        <span className="muted small">{accountKind(providerLabel(a.provider), a.services.map((s) => serviceLabel(a.provider, s)))}</span>
         {collections && <SourceCollection sourceId={a.source_id} label={a.account_label} view={collections} onChanged={onPlaced} />}
-        {(Number(a.spend_cap_usd_daily) === 0 || a.item_cap_daily === 0) && <OnOffBadge on={false} text="Sync held: a cap is 0" />}
+        {(Number(a.spend_cap_usd_daily) === 0 || a.item_cap_daily === 0) && <OnOffBadge on={false} text="Sync held: a limit is 0" />}
         <span className="muted small account-synced">{a.last_success_at ? `synced ${fmtAgo(a.last_success_at, now)}` : "never synced"}</span>
         <span className="account-quick">
           {view.canReconnect && !keyBased && !memberOwned && (
@@ -423,15 +448,19 @@ function AccountRow({ account: a, grouped, connectorsOn, keyBased, onOpen, onDon
 
       {view.canReconnect && keyBased && (
         <div className="account-attention warning-bar">
-          {reconnectNotice?.detail ?? `${name} no longer accepts the stored key.`} Sync is paused and nothing was deleted.
-          Save the current {name} API key again under Add account, into source <span className="mono">{a.source_id}</span>;
-          sync picks up where it stopped.
+          <span>
+            {reconnectNotice?.detail ?? `${name} no longer accepts the stored key.`} Sync is paused and nothing was deleted.
+            Save the current {name} key again under Add account, into <span className="mono">{a.source_id}</span>; sync picks up
+            where it stopped.
+          </span>
         </div>
       )}
       {view.canReconnect && !keyBased && (
         <div className="account-attention warning-bar">
-          {grant?.warn ? grant.text : reconnectNotice?.detail ?? "The provider no longer accepts the stored access."} Sync is
-          paused and nothing was deleted; {memberOwned ? `only ${ownerText(a)} can reconnect it.` : "reconnecting picks up where it stopped."}
+          <span>
+            {grant?.warn ? grant.text : reconnectNotice?.detail ?? "The provider no longer accepts the stored access."} Sync is
+            paused and nothing was deleted; {memberOwned ? `only ${ownerText(a)} can reconnect it.` : "reconnecting picks up where it stopped."}
+          </span>
         </div>
       )}
       {!view.canReconnect && !memberOwned && grant?.warn && (
@@ -445,6 +474,16 @@ function AccountRow({ account: a, grouped, connectorsOn, keyBased, onOpen, onDon
               onClick={reconnect}
             >
               Reconnect now
+            </button>
+          </span>
+        </div>
+      )}
+      {a.contacts_confirmed === false && !memberOwned && a.status === "active" && (
+        <div className="account-attention warning-bar">
+          <span>These contacts wait for you: check how many people are added, then start the sync.</span>
+          <span className="attention-actions">
+            <button className="btn btn-primary btn-sm" disabled={busy || !connectorsOn} aria-label={`Check the contacts of ${a.account_label}`} onClick={() => onOpen("contacts")}>
+              Check contacts
             </button>
           </span>
         </div>
@@ -480,17 +519,17 @@ function AccountRow({ account: a, grouped, connectorsOn, keyBased, onOpen, onDon
               {a.last_run && <span className="muted"> · {fmtAgo(a.last_run.at, now)}</span>}
             </dd>
             {grant && !grant.warn && <><dt>Access ends</dt><dd>{grant.text}</dd></>}
-            <dt>Daily caps</dt>
+            <dt>Daily limits</dt>
             <dd className="num">
               {Number(a.spend_cap_usd_daily) === 0 || a.item_cap_daily === 0
-                ? <><OnOffBadge on={false} text="Sync held: a cap is 0" />{" "}</>
+                ? <><OnOffBadge on={false} text="Sync held: a limit is 0" />{" "}</>
                 : null}
               {fmtUsd(a.spend_cap_usd_daily)} · {fmtInt(a.item_cap_daily)} items
               <span className="muted"> · at most {fmtUsd(Number(a.spend_cap_usd_daily) * 30)} a month</span>{" "}
               <button
                 className="btn-link"
                 aria-expanded={editingCaps}
-                aria-label={`Edit daily caps for ${a.account_label}`}
+                aria-label={`Edit daily limits for ${a.account_label}`}
                 onClick={() => setEditingCaps(!editingCaps)}
               >
                 Edit
@@ -499,14 +538,16 @@ function AccountRow({ account: a, grouped, connectorsOn, keyBased, onOpen, onDon
             <dt>Facts</dt>
             <dd>
               <FactsSummary account={a} />{" "}
-              <button
-                className="btn-link"
-                aria-expanded={editingFacts}
-                aria-label={`Fact extraction for ${a.account_label}`}
-                onClick={() => setEditingFacts(!editingFacts)}
-              >
-                {a.facts_extraction ? "Change" : "Set up"}
-              </button>
+              {(a.facts_extraction || factsUnavailable(a) === null) && (
+                <button
+                  className="btn-link"
+                  aria-expanded={editingFacts}
+                  aria-label={`Fact extraction for ${a.account_label}`}
+                  onClick={() => setEditingFacts(!editingFacts)}
+                >
+                  {factsUnavailable(a) !== null ? "Turn off" : a.facts_extraction ? "Change" : "Set up"}
+                </button>
+              )}
             </dd>
             <MailTiersRow account={a} onSaved={onDone} />
             <dt>Saved in</dt><dd>source <span className="mono">{a.source_id}</span></dd>
@@ -766,7 +807,7 @@ function CapsForm({ account: a, onClose, onSaved }: {
     try {
       // Raising a cap asks for the passkey; lowering one does not.
       const r = await withReauth(() => automationApi.setCaps(a.id, change));
-      onSaved(`Daily caps for ${a.account_label}: ${fmtUsd(r.spend_cap_usd_daily)} and ${fmtInt(r.item_cap_daily)} items. They apply from the next sync.`);
+      onSaved(`Daily limits for ${a.account_label}: ${fmtUsd(r.spend_cap_usd_daily)} and ${fmtInt(r.item_cap_daily)} items. They apply from the next sync.`);
     } catch (e) {
       setError(actionError(e));
     } finally {
@@ -777,15 +818,15 @@ function CapsForm({ account: a, onClose, onSaved }: {
   return (
     <form className="connect-form" onSubmit={(e) => { e.preventDefault(); void save(); }}>
       <div className="field">
-        <label htmlFor={`${id}-spend`}>Daily spend cap (USD)</label>
+        <label htmlFor={`${id}-spend`}>Daily spending limit (USD)</label>
         <input id={`${id}-spend`} inputMode="decimal" value={spend} onChange={(e) => setSpend(e.target.value)} />
       </div>
       <div className="field">
-        <label htmlFor={`${id}-items`}>Daily item cap</label>
+        <label htmlFor={`${id}-items`}>Daily item limit</label>
         <input id={`${id}-items`} inputMode="numeric" value={items} onChange={(e) => setItems(e.target.value)} />
       </div>
       <button type="submit" className="btn btn-primary btn-sm" disabled={busy || typeof caps === "string" || Object.keys(change).length === 0}>
-        Save caps
+        Save limits
       </button>
       <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>Cancel</button>
       {typeof caps === "string" && <p className="error-text" role="alert">{caps}</p>}

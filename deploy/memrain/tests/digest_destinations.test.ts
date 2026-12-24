@@ -18,14 +18,20 @@ import type { Engine } from "../src/core/engine/interface.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { addChannel, type PinnedRequest } from "../src/core/notifications/channels.ts";
 import {
-  addChannelDestination, FAILURES_TO_FAIL, pauseEmailDestinationRow, setDestinationActive, setOwnerEmail, syncTelegramDestinations,
+  addChannelDestination, cleanEmail, FAILURES_TO_FAIL, pauseEmailDestinationRow, setDestinationActive, setOwnerEmail, syncTelegramDestinations,
 } from "../src/core/digest/destinations.ts";
 import { digestTargets, digestWanted } from "../src/core/digest/daemon.ts";
+import { formatDigest, readDigest } from "../src/core/digest/content.ts";
+import { chatOwnerAccess } from "../src/core/chat/chat-access.ts";
+import type { FolderAccess } from "../src/core/folder-access.ts";
+import { addFact } from "../src/core/facts.ts";
 import { runDigestJob, SendPacer, type DigestJobDeps } from "../src/core/digest/job.ts";
+import { DeferJobError, UnrecoverableJobError } from "../src/core/jobs/types.ts";
 import type { DigestEmail, EmailSendResult } from "../src/core/digest/email-transport.ts";
 import { BOUNCE_LIMIT, provideEmailDestinationPause } from "../src/core/email/index.ts";
 import { handleEmailUnsubscribe } from "../src/http/email-unsubscribe.ts";
 import { handleAdminApi } from "../src/http/admin-api.ts";
+import { seedMember } from "./helpers/member-seed.ts";
 
 setDefaultTimeout(120_000);
 
@@ -69,8 +75,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     return (await handleAdminApi(r, new URL(r.url), { storage: db.storage, requireAdmin: () => signedIn }))!;
   };
   const refIn = (text: string) => new RegExp(`${HOST.replace(/\./g, "\\.")}/admin/#digest/item/([A-Za-z0-9_-]{16})`).exec(text)?.[1] ?? null;
-  const rows = async (day: string) => (await e.query<{ type: string; state: string }>(
-    `SELECT t.type, d.state FROM digest_deliveries d JOIN digest_destinations t ON t.id = d.destination_id WHERE d.day = $1::date ORDER BY t.type`, [day])).rows;
+  const rows = async (day: string, withError = false) => (await e.query<{ type: string; state: string; error?: string }>(
+    `SELECT t.type, d.state${withError ? ", d.error" : ""} FROM digest_deliveries d JOIN digest_destinations t ON t.id = d.destination_id WHERE d.day = $1::date ORDER BY t.type`, [day])).rows;
 
   beforeAll(async () => {
     db = await open();
@@ -104,6 +110,15 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(posts).toHaveLength(2);
   });
 
+  it("takes only an address the email itself can be sent to", () => {
+    // Value: protects=an address the owner saves is one the digest can go to; fails_when=it is saved and every morning's
+    // email then fails; why_new=no test of the address check; seam=none
+    for (const bad of ["a..b@example.test", "ann.@example.test", "ann@-bad.test", "ann@example.t3st1!", "\u00E4nn@example.test", "ann@example.test\r\nBcc: x@example.test"]) {
+      expect(() => cleanEmail(bad)).toThrow("that is not one email address");
+    }
+    expect(cleanEmail(" Ann.Lee+brain@Example.test ")).toBe("Ann.Lee+brain@Example.test");
+  });
+
   it("records one send per destination and day when two runs race", async () => {
     posts.length = 0;
     mails.length = 0;
@@ -121,6 +136,10 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(Object.values(r.destinations as Record<string, string>).sort()).toEqual(["sent", "unsure", "unsure"]);
     expect(posts).toHaveLength(2);
     throwTimeout = false;
+    // It ends in sight, not as a send forever under way, and the item links it may have carried work.
+    expect(await rows("2026-12-13", true)).toEqual([
+      { type: "email", state: "sent", error: null }, { type: "google_chat", state: "failed", error: "uncertain" }, { type: "slack", state: "failed", error: "uncertain" }] as never);
+    expect((await admin(`/admin/api/digest/item/${refIn(posts[0]!.body)!}`)).status).toBe(200);
     // Not even a later run of the same day: the first send may have arrived, with its own item links.
     await e.query(`UPDATE digest_deliveries SET updated_at = now() - interval '10 minutes' WHERE day = '2026-12-13'`);
     expect(Object.values((await run("operator", "2026-12-13")).destinations as Record<string, string>)).toEqual(["already", "already", "already"]);
@@ -136,6 +155,71 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     // Switching it on again in the admin starts it afresh.
     const report = await (await admin("/admin/api/digest/destinations/channel", { channel_id: slack, on: true })).json() as { channels: Array<{ id: number; destination: { state: string } | null }> };
     expect(report.channels.find(c => c.id === slack)!.destination!.state).toBe("active");
+  });
+
+  it("puts the job back for a refusal known to be temporary, after trying every destination, and stops after some hours", async () => {
+    // Value: protects=a digest a service turned away for a moment still arrives that morning, once; fails_when=the job
+    // counts a 503 or a greylisted mail as done, a gateway error (which may have delivered) is sent again, a sent
+    // destination gets it twice, or an outage is retried without end; why_new=the uncertain test covers timeouts only; seam=none
+    const errors = async () => (await e.query<{ type: string; state: string; failures: number; last_error: string | null }>(
+      `SELECT type, state, failures, last_error FROM digest_destinations WHERE recipient = 'operator' AND type IN ('slack', 'email') ORDER BY type`)).rows;
+    const failed = (p: Promise<unknown>) => p.then(() => null, (x: unknown) => x);
+    try {
+      posts.length = mails.length = 0;
+      status = 503;
+      mailResult = { ok: false, code: "deferred", permanent: false };
+      const first = await failed(run("operator", "2026-12-24"));
+      expect(first).toBeInstanceOf(DeferJobError);
+      expect((first as DeferJobError).until.getTime()).toBeGreaterThan(Date.now() + 4 * 60_000);
+      expect([posts.length, mails.length]).toEqual([1, 1]);
+      expect(await errors()).toEqual([{ type: "email", state: "active", failures: 0, last_error: "deferred" }, { type: "slack", state: "active", failures: 0, last_error: "http_503" }]);
+
+      mailResult = { ok: true };
+      expect(await failed(run("operator", "2026-12-24"))).toBeInstanceOf(DeferJobError);
+      status = 200;
+      expect(Object.values((await run("operator", "2026-12-24")).destinations as Record<string, string>).sort()).toEqual(["already", "sent"]);
+      expect([posts.length, mails.length]).toEqual([3, 2]);
+      expect((await errors()).map(x => x.last_error)).toEqual([null, null]);
+
+      // A gateway error may have been delivered behind it.
+      status = 502;
+      expect(Object.values((await run("operator", "2026-12-25")).destinations as Record<string, string>).sort()).toEqual(["sent", "unsure"]);
+      status = 503;
+      expect(await failed(run("operator", "2026-12-26"))).toBeInstanceOf(DeferJobError);
+      await e.query(`UPDATE digest_deliveries SET created_at = now() - interval '4 hours' WHERE day = '2026-12-26'`);
+      const last = await failed(run("operator", "2026-12-26"));
+      expect(last).toBeInstanceOf(UnrecoverableJobError);
+      expect((last as Error).message).toMatch(/slack:\d+ http_503/);
+    } finally {
+      status = 200;
+      mailResult = { ok: true };
+    }
+  });
+
+  // Value: protects=a digest whose mail server was only slow to connect, and an end for one a crash cut off;
+  // fails_when=a timeout before the message was written counts as maybe delivered, a mail that may have gone is sent
+  // again, or a dead run's row stays `sending`; why_new=the cases above have no email timeout and no crash; seam=none
+  it("tries an email again after a timeout before the message, never after one behind it, and closes what a crash left", async () => {
+    const day = "2026-12-27";
+    const only = async (d = day) => (await rows(d, true)).filter((r) => r.type === "email");
+    try {
+      mails.length = 0;
+      mailResult = { ok: false, code: "timeout", permanent: false };
+      expect(await run("operator", day).catch((x: unknown) => x)).toBeInstanceOf(DeferJobError);
+      expect(await only()).toEqual([{ type: "email", state: "failed", error: "timeout" }]);
+      mailResult = { ok: false, code: "uncertain", permanent: false };
+      expect(Object.values((await run("operator", day)).destinations as Record<string, string>)).toContain("unsure");
+      expect(await only()).toEqual([{ type: "email", state: "failed", error: "uncertain" }]);
+      mailResult = { ok: true };
+      await run("operator", day);
+      expect(mails).toHaveLength(2);
+
+      await e.query(`UPDATE digest_deliveries SET state = 'sending', error = NULL, updated_at = now() - interval '10 minutes' WHERE day = $1::date AND destination_id = (SELECT id FROM digest_destinations WHERE type = 'email' AND recipient = 'operator')`, [day]);
+      await run("operator", "2026-12-28");
+      expect(await only()).toEqual([{ type: "email", state: "failed", error: "uncertain" }]);
+    } finally {
+      mailResult = { ok: true };
+    }
   });
 
   it("the item page acts only on the owner's own digest, with a session", async () => {
@@ -225,6 +309,30 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     await link(7002);
     await syncTelegramDestinations(e, null);
     expect((await chats()).map(c => c.state)).toEqual(["paused", "paused"]);
+  });
+
+  it("tells the owner, and nobody else, how much the brain learned since yesterday, without other people's facts", async () => {
+    // Value: protects=the count of what the background runs learned reaches its owner only and never counts a member's
+    // own facts; fails_when=a member's digest carries the line, the owner's counts bob's fact, or it shows under folder
+    // rules, where the learned note is refused too; why_new=new line in the digest; seam=none
+    const fact = (source_id: string, fact: string, written_by: string) => addFact(db.storage, { entity_slug: "people/mira-example", fact, written_by, source_id });
+    const line = async (key: string, folder?: FolderAccess) => {
+      const access = await chatOwnerAccess(e, key);
+      return formatDigest(await readDigest(e, folder === undefined ? access : { ...access, folder }, "2026-12-20", BERLIN), "2026-12-20", BERLIN)
+        .split("\n").filter((l) => l.includes("Learned"));
+    };
+    await registerSource(e, { id: "team", kind: "vault", pathPrefix: "/team" });
+    for (const m of ["alice", "bob"]) await seedMember(e, m, { createPersonalSource: true });
+    expect(await line("operator")).toEqual([]);
+    await fact("person-bob", "Mira-example is on leave", "facts-extract");
+    await fact("team", "Mira-example likes tea", "operator");
+    expect(await line("operator")).toEqual([]);
+    await fact("team", "Mira-example moved to Lisbon-example", "facts-extract");
+    await fact("team", "Mira-example leads acme-example", "connector-facts:mail");
+    expect(await line("operator")).toEqual(["<i>Learned since yesterday: 2 facts.</i>"]);
+    expect(await line("member:bob")).toEqual([]);
+    expect(await line("member:alice")).toEqual([]);
+    expect(await line("operator", { identity: ["member:ora"], revision: 1 })).toEqual([]);
   });
 
   it("without a Telegram bot the owner's digest counts as on only with another active destination", async () => {

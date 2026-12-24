@@ -45,7 +45,7 @@ import { readTrustTiers } from "../trust-frame.ts";
 import type { ChunkScore } from "./dedup.ts";
 import { classifyIntent, type Intent } from "./intent.ts";
 import { keywordOnlyMode } from "../llm/gateway.ts";
-import { rrfWeightsForLists } from "./intent-weights.ts";
+import { exactMatchIndices, rrfWeightsForLists } from "./intent-weights.ts";
 import { classifyQuerySuggestions } from "./query-intent.ts";
 import { activeModeBundle, resolveKnob, resolveSearchMode } from "./mode.ts";
 import { recordSearchOutcome, recordSearchTelemetry } from "./telemetry.ts";
@@ -77,6 +77,7 @@ import {
   resolveSemanticCacheConfig,
   type CachedQuery,
 } from "./query-cache.ts";
+import { cachedQueryVector } from "./query-vector-cache.ts";
 import { feedbackCacheSuffix } from "./feedback-boost.ts";
 import { stampContentFlags, type ContentFlag } from "./content-flag.ts";
 import { currentDocumentClock } from "../generation.ts";
@@ -84,7 +85,9 @@ import type { Engine } from "../engine/interface.ts";
 import { expandQuery } from "./expansion.ts";
 import { graphRerank, graphRerankLiveEnabled } from "./graph-rerank.ts";
 import { getGraphSignalsFloorRatio } from "./graph-signals.ts";
-import { applyAliasHop, aliasHopEnabled, fetchPageHeadHit } from "./alias-hop.ts";
+import { applyAliasHop, aliasHopEnabled, fetchPageHeadHit, MAX_ALIAS_QUERY_TOKENS } from "./alias-hop.ts";
+import { normalizeAlias, resolveAliasCandidates } from "../page-aliases.ts";
+import { slugCandidatesForPath } from "./page-slug.ts";
 import { collapseEnabled, collapseResults, type CollapsedRef, type CollapsibleHit } from "./collapse.ts";
 import {
   aliasFanoutEnabled,
@@ -113,6 +116,7 @@ import { applyTimeScope, dayInRange, parseQueryTimeRange } from "./time-range.ts
 import { dayInZone, pageContentDate, thinkTimeZone } from "../synthesis/think-temporal.ts";
 import { CACHE_HIT_CONFIDENCE, gradeConfidence } from "./confidence-grade.ts";
 import { runPostFusionStages } from "./stages/pipeline.ts";
+import { applySuperseded, type SupersedableHit, type SupersededPass } from "./superseded.ts";
 import { fenceOwnerOnlyHits } from "../owner-only.ts";
 import { isDiarySourcePath } from "../pages.ts";
 import type { Hit as HitScore, HitPayload, RerankOutcome, StageInput } from "./stages/types.ts";
@@ -265,6 +269,12 @@ export interface SearchOptions {
    * is truncated and iteration stops. Unset = no cap.
    */
   tokenBudget?: number;
+  /**
+   * For a caller that filters, cuts or fuses the result itself: the superseded
+   * stage (superseded.ts) is left out here and handed over, to run on the rows
+   * the caller returns. Not called when the search has none (bounded in time).
+   */
+  deferSuperseded?: (pass: SupersededPass) => void;
   /**
    * Opt-in adaptive return-sizing (default OFF): trim the returned list to an
    * intent-driven cap. `true` enables the defaults; a partial object overrides
@@ -451,6 +461,8 @@ export interface SearchHit extends Partial<SearchProvenance> {
   collapsed?: CollapsedRef[];
   /** A redirect stub whose target could not be shown: the target as the stub writes it (collapse.ts). */
   redirect_to?: string;
+  /** The page in force that explicitly replaces this one (superseded.ts). */
+  superseded_by?: string;
 }
 
 const EMBED_MODEL = "amazon.titan-embed-text-v2:0";
@@ -628,7 +640,7 @@ async function hydrateByIds(
   return out;
 }
 
-const pageOfHit = (h: SearchHit): string => pageKeyFor(h.sourcePath, h.source_id ?? null, h.documentId);
+const pageOfHit = (h: SupersedableHit): string => pageKeyFor(h.sourcePath, h.source_id ?? null, h.documentId);
 
 /**
  * Pages holding some of the query's words (keywordSearchRelaxed: rare words
@@ -721,8 +733,8 @@ export function hybridSearch(
 /**
  * With exclusions (`opts.exclude`), rank a wider pool with no token budget, drop
  * every row whose title or text holds an excluded word or phrase, trim back to k
- * and only then apply the budget, so excluded rows neither fill the k nor spend
- * the budget. `query` is already the positive query. For a caller with no
+ * and only then apply the budget and the superseded stage, so excluded rows
+ * neither fill the k nor spend the budget. `query` is already the positive query. For a caller with no
  * fences (the CLI); an MCP caller drops rows after its fences instead.
  */
 async function runExcluding(storage: Storage, query: string, opts: SearchOptions): Promise<SearchHit[]> {
@@ -730,9 +742,11 @@ async function runExcluding(storage: Storage, query: string, opts: SearchOptions
   if (!exclude?.hasExclusions) return runBounded(storage, query, opts);
   const k = opts.k ?? 10;
   const budget = resolveSearchKnobs(opts).tokenBudget;
-  const hits = await runBounded(storage, query, { ...opts, k: Math.min(k * 3, k + EXCLUSION_EXTRA_POOL), tokenBudget: Number.MAX_SAFE_INTEGER });
+  let superseded: SupersededPass = async (rows) => [...rows];
+  const hits = await runBounded(storage, query, { ...opts, k: Math.min(k * 3, k + EXCLUSION_EXTRA_POOL), tokenBudget: Number.MAX_SAFE_INTEGER,
+    deferSuperseded: (pass) => { superseded = pass; } });
   const kept = dropExcludedRows(hits, exclude).slice(0, k);
-  return budget === undefined ? kept : applyTokenBudget(kept, budget);
+  return superseded(budget === undefined ? kept : applyTokenBudget(kept, budget));
 }
 
 /** Extra rows an excluding search ranks beyond k (at most 3k). */
@@ -887,6 +901,52 @@ async function hybridSearchUnbounded(
   let cacheClock = 0;
   let cacheReady = false;
   let cacheErrored = false;
+  // The diary and owner-only fences the response applies later to a remote caller.
+  const fencedChunks = async (list: readonly CollapsibleHit[]): Promise<Set<string>> => {
+    const open = await fenceOwnerOnlyHits(engine, list.filter((h) => !isDiarySourcePath(h.sourcePath)), true);
+    const kept = new Set(open.map((h) => h.chunkId));
+    return new Set(list.filter((h) => !kept.has(h.chunkId)).map((h) => h.chunkId));
+  };
+  // Only a live page's mirror: a mirror left behind by a deleted page is never brought back.
+  const fetchHead = async (slug: string, sourceId: string, asIntent: Intent): Promise<SearchHit | null> => {
+    const live = await engine.query(
+      `SELECT 1 FROM pages WHERE slug = $1 AND source_id = $2 AND deleted_at IS NULL`, [slug, sourceId]);
+    return live.rows.length > 0 ? fetchPageHeadHit(engine, slug, asIntent, [sourceId], chunkFilters) : null;
+  };
+  // Keys of the result pages the query names by title, slug or alias. Read the same
+  // way for a fresh and a cached ranking, which keeps no trace of the alias hop.
+  const namedPages = async (list: readonly SupersedableHit[]): Promise<Set<string>> => {
+    const named = exactMatchIndices(
+      list.map((h) => ({ slugs: slugCandidatesForPath(h.sourcePath, h.source_id), title: h.title ?? null })), trimmed);
+    const alias = normalizeAlias(trimmed);
+    const claimed = aliasHopEnabled() && alias && alias.split(" ").length <= MAX_ALIAS_QUERY_TOKENS
+      ? await resolveAliasCandidates(storage, alias, opts.sourceIds ? [...opts.sourceIds] : undefined)
+      : [];
+    return new Set([...[...named].map((i) => pageOfHit(list[i]!)), ...claimed.map((c) => `${c.source_id}:${c.slug}`)]);
+  };
+  // A page another page explicitly replaces stands behind it and names it (superseded.ts).
+  // After the budget and the adaptive cap: a long replacement put first would leave them no row.
+  const withSuperseded = async (
+    list: SearchHit[], asIntent: Intent, pinned: ReadonlySet<string> = new Set(),
+  ): Promise<SearchHit[]> => {
+    if (opts.since || opts.until || timeRange) return list;
+    const pass: SupersededPass = (rows) => applySuperseded(rows, {
+      engine,
+      ...(opts.sourceIds !== undefined ? { sourceIds: opts.sourceIds } : {}),
+      ...(opts.remote ? { remote: true } : {}),
+      pinned,
+      named: () => namedPages(rows),
+      // The fences the response applies, to a page of the results and to its replacement alike.
+      visible: async (slug, sourceId) => {
+        const head = await fetchHead(slug, sourceId, asIntent);
+        if (head === null || (opts.remote && isDiarySourcePath(head.sourcePath))) return false;
+        return (await fenceOwnerOnlyHits(engine, [head], opts.remote === true)).length > 0;
+      },
+    });
+    if (!opts.deferSuperseded) return pass(list);
+    opts.deferSuperseded(pass);
+    return list;
+  };
   // Serve a cache hit (exact or semantic): re-hydrate from the live tables,
   // stamp the uniform evidence + content-flag contract, fire capture, and apply
   // the final adaptive-return view. Shared by both cache arms so they behave
@@ -937,7 +997,7 @@ async function hybridSearchUnbounded(
     // Adaptive return-sizing (opt-in, default OFF) — the FINAL view, applied
     // after the cache read served the full stored set and after capture saw it,
     // so the cap never poisons the cache or shrinks the eval window.
-    const kept = applyAdaptiveReturn(hits, cachedIntent, adaptiveCfg).kept;
+    const kept = await withSuperseded(applyAdaptiveReturn(hits, cachedIntent, adaptiveCfg).kept, cachedIntent);
     // Only healthy rankings are ever cached (see 9a), so a hit is served with the
     // vector arm on and nothing degraded except what this call's budget cut.
     await report({
@@ -1072,7 +1132,7 @@ async function hybridSearchUnbounded(
     // Keyword-only mode has no vector arm to degrade: `vectorEnabled: false` says so.
     queryVector = keywordOnlyMode() ? null : opts.embedQuery
       ? await raceEmbedderAgainstDeadline(opts.embedQuery, trimmed, dl)
-      : await embedQueryBounded(trimmed, { embeddingModel: opts.embeddingModel }, dl);
+      : await cachedQueryVector(opts.embeddingModel ?? EMBED_MODEL, trimmed, () => embedQueryBounded(trimmed, { embeddingModel: opts.embeddingModel }, dl));
   } catch (e) {
     // A budget refusal is the operator's policy, not a flaky embedder: degrade
     // quietly on any embed failure EXCEPT that one, which must reach the caller
@@ -1087,7 +1147,7 @@ async function hybridSearchUnbounded(
 
   // 1b. Semantic query cache (opt-in, default OFF). On an exact-match miss, try
   //     the nearest stored query embedding within the same scope/knobs bucket,
-  //     cosine >= threshold, TTL- and freshness-gated. Requires a healthy vector
+  //     cosine >= threshold, under the exact arm's freshness rule. Requires a healthy vector
   //     arm — a degraded/null `queryVector` skips this path (the degraded
   //     ranking must not be borrowed by a paraphrase). Fail-open like the exact
   //     arm: any error falls through to the full search.
@@ -1452,6 +1512,7 @@ async function hybridSearchUnbounded(
     }
   }
 
+  const gateArms = rerankGateArms(scored, vectorIds, primaryKeywordIds, relationalIds);
   let rerankOutcome: RerankOutcome | undefined;
   // 5d–8b2. The post-fusion stages (stages/pipeline.ts): compiled-truth,
   //     source, recency/salience/title/chronicle, mattering, graph signals,
@@ -1471,8 +1532,11 @@ async function hybridSearchUnbounded(
     backlinkBoostOn,
     rerankWanted,
     explainAcc,
-    ...(rerankWanted ? { rerankGate: rerankGateArms(scored, vectorIds, primaryKeywordIds, relationalIds) } : {}),
-    onRerank: (outcome) => { rerankOutcome = outcome; },
+    ...(rerankWanted ? { rerankGate: gateArms } : {}),
+    onRerank: (outcome) => {
+      rerankOutcome = outcome;
+      if (outcome.outcome === "failed") degraded.push("rerank_skipped");
+    },
     ...(trace ? { onStage: (stage: string, list: readonly HitScore[]) => trace.observe(stage, list.map((h) => h.chunkId)) } : {}),
   };
   const final = await runPostFusionStages(scored, stageInput);
@@ -1505,23 +1569,8 @@ async function hybridSearchUnbounded(
           frontmatterOf: new Map(hits.map((h) => [h.chunkId, h.payload?.frontmatter] as const)),
           ...(opts.sourceIds !== undefined ? { sourceIds: opts.sourceIds } : {}),
           filters: chunkFilters,
-          ...(opts.remote
-            ? {
-                remote: true,
-                // The diary and owner-only fences the response applies later.
-                fencedChunks: async (list: readonly CollapsibleHit[]) => {
-                  const open = await fenceOwnerOnlyHits(engine, list.filter((h) => !isDiarySourcePath(h.sourcePath)), true);
-                  const kept = new Set(open.map((h) => h.chunkId));
-                  return new Set(list.filter((h) => !kept.has(h.chunkId)).map((h) => h.chunkId));
-                },
-              }
-            : {}),
-          // Only a live page's mirror: a mirror left behind by a deleted page is never brought back.
-          fetchHead: async (slug, sourceId) => {
-            const live = await engine.query(
-              `SELECT 1 FROM pages WHERE slug = $1 AND source_id = $2 AND deleted_at IS NULL`, [slug, sourceId]);
-            return live.rows.length > 0 ? fetchPageHeadHit(engine, slug, intent, [sourceId], chunkFilters) : null;
-          },
+          ...(opts.remote ? { remote: true, fencedChunks } : {}),
+          fetchHead: (slug, sourceId) => fetchHead(slug, sourceId, intent),
         });
     const kept = new Set(collapsed.map(pageOfHit));
     for (const h of hopped) if (!kept.has(pageOfHit(h))) foldedPages.add(pageOfHit(h));
@@ -1645,10 +1694,6 @@ async function hybridSearchUnbounded(
       intent,
       ranked.map((h) => h.chunkId),
       cacheClock,
-      // Distinct documents the result chunks belong to → the Layer 2
-      // per-document generation snapshot (migration 031). A later write to a
-      // doc NOT in this set leaves the cached row servable.
-      [...new Set(ranked.map((h) => h.documentId))],
       semantic,
     ).catch(() => {});
   }
@@ -1692,13 +1737,17 @@ async function hybridSearchUnbounded(
     );
   }
 
-  // 11. Adaptive return-sizing (opt-in, default OFF) — the FINAL step. Applied
+  // 11. Adaptive return-sizing (opt-in, default OFF) — the last cut. Applied
   //     after the cache write (9a stored the full `ranked` set) AND after the
   //     eval-capture hook (which records the full returned candidate set), so
   //     the cap is a pure view on the returned value: it never poisons the
   //     cache and never shrinks the eval window. Default OFF → `hits` unchanged.
-  const kept = applyAdaptiveReturn(hits, intent, adaptiveCfg).kept;
-  if (adaptiveCfg.enabled) trace?.observe("adaptive-return", kept.map((h) => h.chunkId));
+  const capped = applyAdaptiveReturn(hits, intent, adaptiveCfg).kept;
+  if (adaptiveCfg.enabled) trace?.observe("adaptive-return", capped.map((h) => h.chunkId));
+  // 12. Superseded pages, over the rows that are left. The cache keeps the order
+  //     without it: it depends on links and is redone on every read.
+  const kept = await withSuperseded(capped, intent, gateArms.relationalPages);
+  trace?.observe("superseded", kept.map((h) => h.chunkId));
   diagnostic?.mark("ranking");
   await report({
     vectorEnabled: queryVector !== null,

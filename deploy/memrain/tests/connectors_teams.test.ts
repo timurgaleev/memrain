@@ -361,6 +361,54 @@ describe("teams chat adapter", () => {
     expect(rendered(out.items).map(i => i.externalId)).toEqual([`${CHAT_B}:2026-11-15`]);
   });
 
+  // Value: protects=a chat Graph refused for a while loses nothing: everything since its last stored message is read once
+  // it is shown again, and its held failure is settled; fails_when=the refusal moves the chat's watermark to now, or the
+  // failure stays open for good; why_new=the test above never lets the chat come back.
+  it("reads what a refused chat holds since its last stored message once Graph shows it again", async () => {
+    const at = (h: number) => new Date(T0 + h * 3_600_000).toISOString();
+    const adapterAt = (h: number) => teamsChatAdapter(account("teams_chat"), { now: () => T0 + h * 3_600_000, env: {} });
+    const before = world([chat(CHAT_A, "oneOnOne", null, "2026-11-16T09:00:00.000Z")], { [CHAT_A]: chatAMessages });
+    const first = await drain(adapterAt(0), before.client, TEAMS_CHAT_STREAM, null);
+
+    const missed = msg("a5", at(1), { text: "The numbers changed" });
+    const list = listRoute([chat(CHAT_A, "oneOnOne", null, at(1))]);
+    const refusing = graph(url => list(url) ?? { status: 403, body: { error: { code: "Forbidden" } } });
+    const refused = await drain(adapterAt(2), refusing.client, TEAMS_CHAT_STREAM, first.cursor);
+    expect(refused.items.map(i => i.failure?.code)).toEqual(["chat_unavailable"]);
+
+    // Shown again with nothing newer than what was missed.
+    const back = world([chat(CHAT_A, "oneOnOne", null, at(1))], { [CHAT_A]: [missed, ...chatAMessages] });
+    const adapter = adapterAt(3);
+    const listed = await page(adapter, back.client, TEAMS_CHAT_STREAM, refused.cursor);
+    const read = await page(adapter, back.client, TEAMS_CHAT_STREAM, listed.checkpoint);
+    expect(rendered(read.items).map(i => i.body.includes("The numbers changed"))).toEqual([true]);
+    expect(read.cleared).toEqual([refused.items[0]!.externalId]);
+  });
+
+  // Value: protects=in a group chat only a message that names the owner or quotes one of theirs is addressed to them,
+  // while a one-to-one chat stays addressed throughout; fails_when=every group message counts as a reply the owner
+  // owes; no_claim=the shape of mentions and quoted replies follows Graph's documentation, not a recorded tenant.
+  it("marks a group message as addressed to the owner only when it names or answers them", async () => {
+    const mention = (id: string) => [{ id: 0, mentionText: "x", mentioned: { user: { id, displayName: "x" }, application: null } }];
+    const quote = (id: string) => [{ id: "q", contentType: "messageReference", content: JSON.stringify({ messageId: "g1", messageSender: { user: { id } } }) }];
+    const group = [
+      { ...msg("g5", "2026-11-15T12:05:00.000Z", { from: "bob", text: "Bob to Ada?" }), attachments: quote("user-ada") },
+      { ...msg("g4", "2026-11-15T12:04:00.000Z", { from: "bob", text: "On your point: why?" }), attachments: quote(SELF) },
+      { ...msg("g3", "2026-11-15T12:03:00.000Z", { text: "Bob, ready?" }), mentions: mention("user-bob") },
+      { ...msg("g2", "2026-11-15T12:02:00.000Z", { text: "Owner, can you check?" }), mentions: mention(SELF) },
+      msg("g1", "2026-11-15T12:01:00.000Z", { text: "Who is in today?" }),
+    ];
+    const g = world([chat(CHAT_A, "oneOnOne", null, "2026-11-16T09:00:00.000Z"), chat(CHAT_B, "group", "Launch plan", "2026-11-15T12:05:00.000Z")],
+      { [CHAT_A]: chatAMessages, [CHAT_B]: group });
+    const items = rendered((await drain(teamsChatAdapter(account("teams_chat"), { now: () => T0, env: {} }), g.client, TEAMS_CHAT_STREAM, null)).items);
+    const toMe = (id: string) => {
+      const loop = items.find(i => i.externalId === id)!.enrich?.loop;
+      return loop?.kind === "chat" ? loop.messages.map(m => m.toMe) : null;
+    };
+    expect(toMe(`${CHAT_B}:2026-11-15`)).toEqual([false, true, false, true, false]);
+    expect(toMe(`${CHAT_A}:2026-11-15`)).toEqual([true]);
+  });
+
   it("reads a day longer than one walk to its end instead of storing part of it", async () => {
     const busy = Array.from({ length: 1001 }, (_, i) => msg(`busy-${i}`, new Date(Date.parse("2026-11-15T23:00:00.000Z") - i * 60_000).toISOString(), { text: `line ${i}` }));
     const older = msg("older", "2026-11-14T08:00:00.000Z", { text: "yesterday" });

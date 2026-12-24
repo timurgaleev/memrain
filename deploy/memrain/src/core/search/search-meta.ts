@@ -54,9 +54,13 @@ export interface SearchMeta {
   pending_embeddings?: number | null;
 }
 
-/** `ran`: the model was asked (its fail-open paths included). */
+/**
+ * `ran`: the window holds the model's order. `failed`: the call failed, was
+ * refused or answered nothing usable, and the window kept its fused order (the
+ * search is `rerank_skipped`). `no_work`: fewer than two candidates.
+ */
 export interface RerankOutcome {
-  outcome: "ran";
+  outcome: "ran" | "failed" | "no_work";
   /** Relational pages the pin placed at the head of the rerank window. */
   pinned: number;
   /** MEMRAIN_RERANK_GATE=shadow only: whether the gate would have skipped the call, and on what. */

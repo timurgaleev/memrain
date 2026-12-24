@@ -26,7 +26,7 @@ import type { Storage } from "../storage.ts";
 import type { SearchHit } from "../search/hybrid.ts";
 import { putPage } from "../pages.ts";
 import { runThink, type ThinkResult } from "./think.ts";
-import { renderAnswerWithGaps } from "./think-persist.ts";
+import { keepsStandingPage, readsForPageIn, recordPageDerivation, renderAnswerWithGaps } from "./think-persist.ts";
 import { unverifiedQuotesFrontmatter } from "./quote-verify.ts";
 import { resolveSonnetFn, resolveFactsModel, type SonnetFn } from "../llm/sonnet.ts";
 
@@ -201,6 +201,7 @@ export async function autoThinkPhase(
   const sonnetFn = resolveSonnetFn(opts.sonnetFn, { modelId: model });
 
   const limit = Math.min(questions.length, maxQuestions);
+  const reads = await readsForPageIn(storage.engine(), sourceId);
   let spent = 0;
   base.ran = true;
 
@@ -220,6 +221,7 @@ export async function autoThinkPhase(
         sonnetFn,
         modelId: model,
         maxBudgetUsd: remaining,
+        ...reads,
         // Scope retrieval to THIS tenant: the answer is persisted as a page
         // pinned to `sourceId`, so pages/takes from another tenant must never
         // feed it (they would become durably attributed to this source).
@@ -247,6 +249,10 @@ export async function autoThinkPhase(
 
     const slug = `drafts/think/${questionSlug(q)}`;
     try {
+      if (await keepsStandingPage(engine, slug, sourceId, result)) {
+        if (result.budgetExhausted) break;
+        continue;
+      }
       const pageWrite = await putPage(storage, {
         slug,
         type: "draft",
@@ -257,6 +263,9 @@ export async function autoThinkPhase(
         written_by_principal: "operator",
         onlyOverwriteWriter: "auto-think",
         allowAdHocType: true,
+        withinWrite: async (tx, written) => {
+          if (!written.held) await recordPageDerivation(tx, slug, sourceId, result.evidence);
+        },
       });
       if (pageWrite.held) base.pagesHeld += 1;
       else base.draftsWritten += 1;

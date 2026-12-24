@@ -816,7 +816,7 @@ export function createPasskeyRoutes(deps: PasskeyRouteDeps): PasskeyRoutes {
     }
     const issuedIn = challenge.epoch;
     const done = await exclusive(async () => {
-      if (issuedIn !== epoch) return null;
+      if (issuedIn !== epoch || !(await getPasskey(e, row.id))) return null; // revoked since the check: no session
       const headers = new Headers();
       if (preauth) {
         grants.delete(preauth);
@@ -891,7 +891,7 @@ export function createPasskeyRoutes(deps: PasskeyRouteDeps): PasskeyRoutes {
     }
     const issuedIn = challenge.epoch;
     return exclusive(async () => {
-      if (issuedIn !== epoch || deps.sessionApi.sessionOf(ctx.req)?.id !== s.id) {
+      if (issuedIn !== epoch || deps.sessionApi.sessionOf(ctx.req)?.id !== s.id || !(await getPasskey(deps.engine(), row.id))) {
         return signedOut(ctx, "passkey.reauth_failed");
       }
       deps.sessionApi.markReauth(s.id, now() + REAUTH_WINDOW_MS);

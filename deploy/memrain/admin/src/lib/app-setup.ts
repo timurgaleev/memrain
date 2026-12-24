@@ -55,9 +55,9 @@ function tokenTabs(mcpUrl: string, token: string): SetupTab[] {
       steps: ["Add this to ~/.cursor/mcp.json (merge it into mcpServers if the file has other servers), then restart Cursor."],
     },
     {
-      id: "json", label: "JSON",
+      id: "json", label: "Other app",
       copies: [{ label: "MCP server configuration", text: JSON.stringify({ mcpServers: { memrain: { type: "http", url: mcpUrl, headers: { Authorization: bearer } } } }, null, 2), multiline: true }],
-      steps: ["For any other app that takes an MCP server over HTTP with a header."],
+      steps: ["For any other app that takes an MCP server address and a key."],
     },
   ];
 }
@@ -68,10 +68,10 @@ function oauthTabs(mcpUrl: string, c: Extract<NewCredential, { kind: "oauth" }>)
     ...(c.clientSecret ? [{ label: "Client secret", text: c.clientSecret }] : []),
   ];
   const callbackWarning = (lack: readonly string[]) =>
-    lack.length > 0 ? `Add ${lack.join(" and ")} to this app's redirect addresses first (Manage, then Redirect addresses).` : undefined;
+    lack.length > 0 ? `Add ${lack.join(" and ")} to this app's sign-in addresses first (Manage, then Sign-in addresses).` : undefined;
   if (c.redirectUris.length === 0) {
     // Without a callback the server registers a machine client: no browser sign-in, and no Redirect addresses button.
-    const noBrowser = "This app has no callback address, so it cannot sign in through a browser. Add it again with one (Fill in for), or use Create a key.";
+    const noBrowser = "This app has no sign-in address, so it cannot sign in through a browser. Add it again and choose the app you use, or use Create a key.";
     return [
       ...(["claude-code", "claude-ai", "chatgpt", "cursor"] as const).map((id) => ({
         id, label: { "claude-code": "Claude Code", "claude-ai": "Claude.ai", chatgpt: "ChatGPT", cursor: "Cursor" }[id], copies: [], steps: [], warning: noBrowser,
@@ -86,12 +86,12 @@ function oauthTabs(mcpUrl: string, c: Extract<NewCredential, { kind: "oauth" }>)
         label: "Claude Code command",
         text: `claude mcp add --transport http --scope user \\\n  --client-id ${c.clientId}${c.clientSecret ? " --client-secret" : ""} --callback-port 8765 \\\n  memrain ${mcpUrl}`,
         multiline: true,
-      }],
+      }, ...(c.clientSecret ? [{ label: "Client secret", text: c.clientSecret }] : [])],
       steps: [
         ...(c.clientSecret ? ["Run this in a terminal and paste the client secret when it asks."] : ["Run this in a terminal."]),
         "In Claude Code run /mcp, pick memrain and sign in in the browser.",
       ],
-      ...(c.redirectUris.some(isLoopbackCallback) ? {} : { warning: `Add ${CLAUDE_CODE_CALLBACK} to this app's redirect addresses first (Manage, then Redirect addresses).` }),
+      ...(c.redirectUris.some(isLoopbackCallback) ? {} : { warning: `Add ${CLAUDE_CODE_CALLBACK} to this app's sign-in addresses first (Manage, then Sign-in addresses).` }),
     },
     {
       id: "claude-ai", label: "Claude.ai",
@@ -111,7 +111,7 @@ function oauthTabs(mcpUrl: string, c: Extract<NewCredential, { kind: "oauth" }>)
         "In ChatGPT open Settings, then Security and login, and turn on Developer mode.",
         "Create an app for a remote MCP server with the server address and authentication OAuth, and paste the client ID and secret.",
         "Connect. The browser signs in to this brain and comes back.",
-        "If ChatGPT reports an unregistered redirect URI, add the exact address it shows to this app.",
+        "If ChatGPT says the redirect address is not registered, copy the address it shows and add it here under Manage, then Sign-in addresses.",
       ],
       ...(hasChatgptCallback(c.redirectUris) ? {} : { warning: callbackWarning([CHATGPT_CALLBACK])! }),
     },
@@ -122,13 +122,13 @@ function oauthTabs(mcpUrl: string, c: Extract<NewCredential, { kind: "oauth" }>)
 
 function jsonTab(mcpUrl: string, c: Extract<NewCredential, { kind: "oauth" }>): SetupTab {
   return {
-    id: "json", label: "JSON",
+    id: "json", label: "Other app",
     copies: [{
       label: "OAuth client details",
       text: JSON.stringify({ mcp_url: mcpUrl, client_id: c.clientId, ...(c.clientSecret ? { client_secret: c.clientSecret } : {}), redirect_uris: c.redirectUris }, null, 2),
       multiline: true,
     }],
-    steps: ["For any other app that signs in with OAuth. Keep this private: it holds the secret."],
+    steps: ["Enter these in the app’s settings. Keep them private: they hold the secret."],
   };
 }
 
@@ -136,11 +136,11 @@ export function appSetupTabs(mcpUrl: string, cred: NewCredential): SetupTab[] {
   return cred.kind === "token" ? tokenTabs(mcpUrl, cred.token) : oauthTabs(mcpUrl, cred);
 }
 
-/** The tab to open first: the client the app's redirect addresses point at, else Claude Code. */
+/** The tab to open first: the client the app's redirect addresses point at, else the plain details. */
 export function firstTab(cred: NewCredential): SetupTab["id"] {
   if (cred.kind === "token") return "claude-code";
   if (cred.redirectUris.length === 0) return "json";
   if (cred.redirectUris.some((u) => (CLAUDE_AI_CALLBACKS as readonly string[]).includes(u))) return "claude-ai";
   if (hasChatgptCallback(cred.redirectUris)) return "chatgpt";
-  return "claude-code";
+  return cred.redirectUris.some(isLoopbackCallback) ? "claude-code" : "json";
 }

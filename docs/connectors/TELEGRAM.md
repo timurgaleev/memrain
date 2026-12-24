@@ -133,7 +133,7 @@ follow the prompts, or `/token` for a bot you already have. Copy the token
 ### 2. Save it and connect
 
 1. Open the admin console (`https://<your host>/admin/`) and sign in.
-2. On **Connections → Webhooks → Telegram**, paste the token and select
+2. On **Sources → Channels → Telegram**, paste the token and select
    **Save token**. Memrain checks it with Telegram (`getMe`) before sealing it.
    Confirm with your passkey when asked.
 3. Select **Connect**. Memrain calls `setWebhook` with a new path token and

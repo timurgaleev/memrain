@@ -3,7 +3,8 @@ import { automationApi } from "../api-automation.ts";
 import { withReauth } from "../lib/passkey-ceremony.ts";
 import { ApiError } from "../lib/passkey-fetch.ts";
 import { fmtUsd } from "../lib/format.ts";
-import { factsLine, factsPreviewLines, parseFactsCap, type ConnectorAccountView, type ConnectorFactsView } from "../lib/automation.ts";
+import { factsLine, factsPreviewLines, factsUnavailable, parseFactsCap, type ConnectorAccountView, type ConnectorFactsView } from "../lib/automation.ts";
+import { InfoTip } from "../components/InfoTip.tsx";
 import { actionError } from "./connection-actions.ts";
 
 /** On or off at a glance: a filled badge when it spends, a quiet one when it does not. */
@@ -14,7 +15,8 @@ export function OnOffBadge({ on, text }: { on: boolean; text: string }) {
 /** The account card's fact extraction line: whether it reads this account's pages for facts, and at what daily cap. */
 export function FactsSummary({ account: a }: { account: ConnectorAccountView }) {
   const line = factsLine(a);
-  return <OnOffBadge on={line.on} text={line.text} />;
+  const why = factsUnavailable(a);
+  return <><OnOffBadge on={line.on} text={line.text} />{why && <>{" "}<InfoTip label={`facts from ${a.account_label}`}>{why}</InfoTip></>}</>;
 }
 
 function failure(e: unknown): string {
@@ -55,7 +57,8 @@ export function FactsPanel({ account: a, onClose, onSaved }: {
   const parsed = parseFactsCap(cap);
   const capValue = typeof parsed === "number" ? parsed : null;
   const unchanged = view.facts_extraction && capValue === view.facts_cap_usd_daily;
-  const canTurnOn = !view.member_owned && view.refusal === null;
+  const never = factsUnavailable(a);
+  const canTurnOn = !view.member_owned && view.refusal === null && never === null;
 
   const save = async (body: { enable: true; cap_usd: number } | { enable: false }) => {
     setBusy(true);
@@ -74,14 +77,22 @@ export function FactsPanel({ account: a, onClose, onSaved }: {
 
   return (
     <div className="facts-panel" aria-busy={busy}>
-      <p className="dialog-text">
-        Fact extraction has Claude read this account's mail, chat and meeting pages and note who said what, for a fee
-        per page. It stops for the day when it reaches the cap below.
-      </p>
-      <ul className="facts-preview">
-        {factsPreviewLines(view.estimate, capValue).map((line) => <li key={line}>{line}</li>)}
-      </ul>
-      {!view.extraction_on && (
+      {never !== null ? (
+        <div className="notice" role="status">
+          {never}{view.facts_extraction ? " The switch is still on from before: it reads nothing and costs nothing, and you can turn it off." : ""}
+        </div>
+      ) : (
+        <>
+          <p className="dialog-text">
+            Claude reads this account's mail, chat and meeting pages and notes who said what, for a fee per page. It stops
+            for the day when it reaches the limit below.
+          </p>
+          <ul className="facts-preview">
+            {factsPreviewLines(view.estimate, capValue).map((line) => <li key={line}>{line}</li>)}
+          </ul>
+        </>
+      )}
+      {never === null && !view.extraction_on && (
         <div className="notice" role="status">
           Fact extraction is switched off for the whole brain, so nothing is read yet even when this account is on.
         </div>
@@ -92,14 +103,14 @@ export function FactsPanel({ account: a, onClose, onSaved }: {
           turned on from here{view.facts_extraction ? "; you can turn it off" : ""}.
         </div>
       )}
-      {!view.member_owned && view.refusal !== null && (
+      {never === null && !view.member_owned && view.refusal !== null && (
         <div className="warning-bar" role="status">Cannot be turned on yet: {view.refusal}.</div>
       )}
 
       <form className="connect-form" onSubmit={(e) => { e.preventDefault(); if (capValue !== null) void save({ enable: true, cap_usd: capValue }); }}>
         {canTurnOn && (
           <div className="field">
-            <label htmlFor={`${id}-cap`}>Daily cap in USD (required)</label>
+            <label htmlFor={`${id}-cap`}>Daily limit in USD (required)</label>
             <input
               id={`${id}-cap`}
               inputMode="decimal"
@@ -113,7 +124,7 @@ export function FactsPanel({ account: a, onClose, onSaved }: {
         )}
         {canTurnOn && (
           <button type="submit" className="btn btn-primary btn-sm" disabled={busy || capValue === null || unchanged}>
-            {view.facts_extraction ? "Save cap" : capValue === null ? "Turn on" : `Turn on at ${fmtUsd(capValue)} a day`}
+            {view.facts_extraction ? "Save limit" : capValue === null ? "Turn on" : `Turn on at ${fmtUsd(capValue)} a day`}
           </button>
         )}
         {view.facts_extraction && (
@@ -122,8 +133,8 @@ export function FactsPanel({ account: a, onClose, onSaved }: {
         <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>Close</button>
         {canTurnOn && (
           <p id={`${id}-cap-hint`} className="muted small basis-full">
-            Above $0 and at most ${view.max_cap_usd} a day. Turning it on or raising the cap asks for your passkey. A change
-            applies from the next run; a run already under way finishes at the cap it started with.
+            Above $0 and at most ${view.max_cap_usd} a day. Turning it on or raising the limit asks for your passkey. A change
+            applies from the next run; a run already under way finishes at the limit it started with.
           </p>
         )}
       </form>

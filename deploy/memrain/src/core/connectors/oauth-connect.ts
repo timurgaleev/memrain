@@ -48,6 +48,7 @@ import {
   createAccount,
   findAccount,
   findAccountByUserId,
+  freeCollidingRef,
   getAccount,
   markNeedsReconnect,
   readCredential,
@@ -1030,14 +1031,13 @@ async function persistGrant(
     const userId = typeof config[PROVIDER_USER_ID] === "string" ? config[PROVIDER_USER_ID] : null;
     const found = st.account_id !== null ? await getAccount(tx, st.account_id)
       : (userId === null ? null : await findAccountByUserId(tx, st.source_id, providerId, userId)) ?? await findAccount(tx, st.source_id, providerId, label);
+    // Lock order: the member, the account, its credential. A disconnect takes the last two in the same order.
+    if (st.member_id !== null) await assertMemberStillHolds(tx, st.member_id, st.source_id);
     // Locked and read again, so the owner and settings checked below are the ones the credential is written over.
     const existing = found === null ? null : await lockAccount(tx, found.id);
     if (st.account_id !== null && existing === null) throw new ConnectError("account_not_found");
-    if (st.member_id !== null) {
-      await assertMemberStillHolds(tx, st.member_id, st.source_id);
-      // A member renews only rows it connected itself; an operator's row on its source is not its to take over.
-      if (existing && existing.member_id !== st.member_id) throw new ConnectError("account_not_owned");
-    }
+    // A member renews only rows it connected itself; an operator's row on its source is not its to take over.
+    if (st.member_id !== null && existing && existing.member_id !== st.member_id) throw new ConnectError("account_not_owned");
     // The owner's own token reads his DMs: only into a source no grantee reads, checked again as the grant lands.
     if (st.member_id === null && userTokenGrant(provider, st.services ?? []) && !(await ownerOnlySource(tx, st.source_id, true))) {
       throw new ConnectError("source_not_owner_only");
@@ -1071,6 +1071,7 @@ async function persistGrant(
       // An account that synced with a pasted token now holds an OAuth grant, renewed with the app.
       const patch = existing.config[PASTED_TOKEN] === true ? { ...config, [PASTED_TOKEN]: false } : config;
       if (Object.keys(patch).length > 0) await setAccountConfig(tx, existing.id, patch);
+      await freeCollidingRef(tx, existing.id);
       await setAccountStatus(tx, existing.id, "active", null);
       // The new grant answers the sync engine's reconnect notice; with sync off no run would.
       await resolveNotice(tx, existing.id, "needs_reconnect");
@@ -1158,8 +1159,8 @@ async function identityHeldByAnother(tx: Engine, providerId: string, userId: str
   return r.rows.length > 0;
 }
 
-async function lockAccount(tx: Engine, id: string): Promise<ConnectorAccount | null> {
-  // scope: operator-only the connect callback locks the one row its grant is written to
+export async function lockAccount(tx: Engine, id: string): Promise<ConnectorAccount | null> {
+  // scope: operator-only a connect locks the one row its credential is written to
   await tx.query(`SELECT id FROM connector_accounts WHERE id = $1 FOR UPDATE`, [id]);
   return getAccount(tx, id);
 }
@@ -1275,12 +1276,14 @@ async function liveAccessToken(
   accountId: string,
   cred: StoredCredential,
   client: ResolvedClient | null,
+  grant: string,
+  /** The app the account was pinned to when `cred` was read. */
+  pinned: unknown,
 ): Promise<string> {
   const now = (deps.now ?? Date.now)();
   const expired = cred.expiresAt !== null && Date.parse(cred.expiresAt) <= now;
   if (!expired || !cred.tokens.refresh_token || client === null || !deps.kek) return cred.tokens.access_token;
   // A refresh token renews only with the app that issued it; under another app it is not sent at all.
-  const pinned = (await getAccount(deps.engine, accountId))?.config[OAUTH_CLIENT_ID];
   if (pinned !== undefined && pinned !== client.clientId) return cred.tokens.access_token;
   try {
     const token = new URL(oauthEndpoints(provider, client.tenant).tokenUrl);
@@ -1298,13 +1301,15 @@ async function liveAccessToken(
     const expiresAt = typeof renewed.expiresInSec === "number" ? new Date(now + renewed.expiresInSec * 1000) : null;
     const kek = deps.kek;
     await deps.engine.transaction(async (tx) => {
-      // As renewCredential: the account row first, so a reconnect through another app that committed meanwhile wins.
+      // As renewCredential: the account row first, so a reconnect that committed meanwhile wins.
       const same = await tx.query(
         // scope: operator-only disconnect is an operator action on a named account
         `SELECT 1 FROM connector_accounts WHERE id = $1 AND (NOT (config ? $2) OR config->>$2 = $3) FOR UPDATE`,
         [accountId, OAUTH_CLIENT_ID, client.clientId],
       );
-      if (same.rows.length > 0) await storeCredential(tx, kek, account, tokens, { scopes: cred.scopes, expiresAt });
+      if (same.rows.length > 0 && await grantOf(tx, accountId) === grant) {
+        await storeCredential(tx, kek, account, tokens, { scopes: cred.scopes, expiresAt, grantedAt: grant });
+      }
     });
     return renewed.accessToken;
   } catch {
@@ -1330,6 +1335,13 @@ async function sharesTokenOfIdentity(engine: Engine, accountId: string, provider
   return userId !== null && liveAccountOfIdentity(engine, provider.id, userId, accountId, clientId);
 }
 
+/** Which grant an account's credential is: a connect restarts its created_at, a refresh keeps it. Null without one. */
+async function grantOf(engine: Engine, accountId: string): Promise<string | null> {
+  // scope: operator-only disconnect is an operator action on a named account
+  const r = await engine.query<{ at: string }>(`SELECT created_at::text AS at FROM connector_credentials WHERE account_id = $1`, [accountId]);
+  return r.rows[0]?.at ?? null;
+}
+
 async function disconnectLocked(
   deps: ConnectDeps,
   accountId: string,
@@ -1337,32 +1349,47 @@ async function disconnectLocked(
   force: boolean,
   /** Renews the lock through `via`; false once it was lost. */
   stillHeld: (via?: Engine) => Promise<boolean>,
+  /** How often it starts over for a grant that a reconnect stored meanwhile. */
+  retries = 3,
 ): Promise<{ revoked: boolean; credentialKept: boolean }> {
   const provider = deps.providers.get(providerId);
-  const hasCredential = (await deps.engine.query(`SELECT 1 FROM connector_credentials WHERE account_id = $1`, [accountId])).rows.length > 0;
+  const startOver = async () => {
+    if (retries === 0 || !(await stillHeld())) throw new ConnectError("refresh_in_progress");
+    return disconnectLocked(deps, accountId, providerId, force, stillHeld, retries - 1);
+  };
+  const grant = await grantOf(deps.engine, accountId);
   // Another live account holds the same token (a workspace's user token) or grant (a Google user's): only this
   // account's copy goes.
-  const shared = provider !== null && (provider.tokenPerIdentity === true || provider.combinedGrants === true)
+  const isShared = async () => provider !== null && (provider.tokenPerIdentity === true || provider.combinedGrants === true)
     && await sharesTokenOfIdentity(deps.engine, accountId, provider);
-  const canRevoke = !shared && provider !== null && (provider.revoke !== undefined || provider.revokeUrl !== undefined);
+  const canRevoke = !(await isShared()) && provider !== null && (provider.revoke !== undefined || provider.revokeUrl !== undefined);
   let revoked = false;
-  if (hasCredential && canRevoke && deps.kek) {
+  if (grant !== null && canRevoke && deps.kek) {
     const cred = await readCredential(deps.engine, deps.kek, accountId).catch(() => null);
     const client = cred ? await resolveClient(deps, deps.kek, provider.id).catch(() => null) : null;
     // A provider's own revocation may need only the token (Slack's auth.revoke): a pasted token has no app.
     if (cred && (client || provider.revoke)) {
       const fetch = deps.fetch ?? (globalThis.fetch as FetchFn);
+      const pinned = (await getAccount(deps.engine, accountId))?.config[OAUTH_CLIENT_ID];
+      // Who shares the grant, its token and its app were read one by one: they belong together only while it is still
+      // the account's and no other one was connected to it meanwhile. Nothing is sent to the provider before that is known.
+      const moved = async () => await grantOf(deps.engine, accountId) !== grant || await isShared();
+      if (await moved()) return startOver();
       const token = provider.revokeWith === "access_token"
-        ? await liveAccessToken(deps, provider, accountId, cred, client)
+        ? await liveAccessToken(deps, provider, accountId, cred, client, grant, pinned)
         : cred.tokens.refresh_token ?? cred.tokens.access_token;
+      // Renewing the token above may have taken a while.
+      if (provider.revokeWith === "access_token" && await moved()) return startOver();
       // A token another app issued (the account was pinned before an app switch) goes alone: the current app's
       // credentials are not its own.
-      const pinned = (await getAccount(deps.engine, accountId))?.config[OAUTH_CLIENT_ID];
       const tokenOnly = typeof pinned === "string" && client !== null && pinned !== client.clientId;
-      revoked = await revokeToken(provider, fetch, token, client, { tokenOnly });
+      const outcome = await revokeOutcome(provider, fetch, token, client, { tokenOnly });
+      // A refresh token, or one that does not expire, that the provider calls dead has nothing left to end. An access
+      // token may only have run out.
+      revoked = outcome === "revoked" || (outcome === "invalid" && (token === cred.tokens.refresh_token || cred.expiresAt === null));
     }
   }
-  return deps.engine.transaction(async (tx) => {
+  const done = await deps.engine.transaction(async (tx) => {
     // Renewed inside the transaction, the lock row stays locked until the
     // credential is gone. Lost, the revoked token may already have been
     // rotated away, so the revoke is not trusted.
@@ -1370,11 +1397,20 @@ async function disconnectLocked(
     // Unknown provider: we cannot tell whether a revoke is owed, so keep it too.
     // An API key has nothing to revoke here; the owner retires it at the provider.
     const unknown = provider === null && deps.providers.getApiKey(providerId) === null;
-    const owesRevoke = hasCredential && (canRevoke || unknown) && !revoked;
+    // The account before its credential, the order a connect locks them in (persistGrant).
+    await lockAccount(tx, accountId);
+    // A reconnect stored another grant while this one was being ended: nothing decided above is about that one.
+    if (await grantOf(tx, accountId) !== grant) return null;
+    const owesRevoke = grant !== null && (canRevoke || unknown) && !revoked;
     const keep = owesRevoke && !force;
+    // One update: a second one in this transaction would check the row's foreign keys, and so lock the rows
+    // they name after the account.
+    await tx.query(
+      `UPDATE connector_accounts SET enabled = FALSE, status = $2, status_reason = $3, updated_at = NOW() WHERE id = $1`,
+      [accountId, keep ? "error" : "revoked", keep ? "revoke_failed" : null],
+    );
     if (!keep) await tx.query(`DELETE FROM connector_credentials WHERE account_id = $1`, [accountId]);
-    await tx.query(`UPDATE connector_accounts SET enabled = FALSE, updated_at = NOW() WHERE id = $1`, [accountId]);
-    await setAccountStatus(tx, accountId, keep ? "error" : "revoked", keep ? "revoke_failed" : null);
     return { revoked, credentialKept: keep };
   });
+  return done ?? startOver();
 }

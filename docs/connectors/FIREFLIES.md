@@ -37,7 +37,7 @@ treat it like a password.
 ### 2. Paste it into Memrain
 
 1. Open the admin console (`https://<your host>/admin/`) and sign in.
-2. On the **Connections** page, in the **Fireflies** panel, pick the
+2. On the **Sources** page, in the **Fireflies** panel, pick the
    `meeting` source under **Into source**.
 3. Paste the key into **Fireflies API key** and choose **Connect Fireflies**.
 
@@ -103,7 +103,7 @@ outside text; nothing in it is ever acted on.
   holds no meeting text, out of search at once and restorable with
   `page_restore` for 30 days, after which the purge removes them for good
   (see [PRIVACY.md](../../PRIVACY.md)). More than the
-  mass-delete threshold at once is held for you to confirm on the Connections
+  mass-delete threshold at once is held for you to confirm on the Sources
   page.
 - A key Fireflies refuses pauses the account as `needs_reconnect`, opens a
   notice and keeps every page and cursor.

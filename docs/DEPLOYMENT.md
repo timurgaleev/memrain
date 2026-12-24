@@ -50,6 +50,8 @@ Throughout, replace placeholders: `example.com` (your domain), `<subdomain>`
   [model access](https://docs.aws.amazon.com/bedrock/latest/userguide/model-access.html)
   for the current procedure.
 - **Terraform ≥ 1.11**.
+- **[Bun](https://bun.sh)**: `make plan` and `make apply` run the audit gate first,
+  and its scope lint needs it.
 - **A domain** you control, plus a **Cloudflare account** (free tier is fine) —
   the public MCP ingress runs over a Cloudflare Tunnel.
 
@@ -584,7 +586,9 @@ sudo docker exec deploy-memrain-1 bun run src/cli.ts reindex --source vault --va
 It is incremental (unchanged files are skipped); add `--all` to force a full
 pass and `--reconcile-deletes` to drop pages whose files were removed. Code
 roots (`MEMRAIN_CODE_PATHS`) are swept at serve boot; `reindex --source code`
-re-sweeps them after a `git pull`.
+re-sweeps them after a `git pull`. A deploy moves the checkout to the deployed
+commit; when it stands on a commit the deploying checkout does not have, for
+example because that one is shallow, the deploy warns and leaves it as it is.
 
 For a bounded chunker upgrade, use
 [`reindex --rechunk-stale`](../deploy/memrain/docs/OPERATIONS.md#bounded-chunker-upgrade).

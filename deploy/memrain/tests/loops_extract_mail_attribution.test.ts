@@ -118,6 +118,43 @@ describe("mail attribution", () => {
     expect(mailDecisionHolds("I heard we have to decide on the vendor.", told.turns)).toBe(false);
   });
 
+  // Value: protects=the owner's promises and the choices put to them open whatever way three languages say them;
+  // fails_when=a "?" hides the word before it, a promise needs the word "I", or a name matches inside another word, or the
+  // looser reading lets someone else's promise, a refusal or a retold one through; why_new=the cases above are all
+  // "I'll ..." and "do you want ..."; seam=none
+  it("reads the promises and choices people write without an I, before a question mark and in German and Russian", () => {
+    const MARK = { name: "Mark Rivera", email: ME };
+    const owed = (body: string, quote = body, from = MARK) => {
+      const { turns, names } = rendered([from === MARK ? msg(MARK, CLIENT, 20, body) : msg(from, OWNER, 20, body)]);
+      return mailAttributionHolds("commitment_owed_by_me", quote, turns, names);
+    };
+    const asked = (body: string, quote = body) => mailDecisionHolds(quote, rendered([msg(CLIENT, OWNER, 20, body)]).turns);
+    for (const yes of [
+      "Will send the deck tomorrow.", "Thanks, will do.", "I'll send the market report on Monday.",
+      "Werde das Angebot morgen schicken.", "Ich schicke die Marktanalyse morgen.",
+      "Подпишу договор завтра.", "Договор пришлём в понедельник.",
+    ]) expect([yes, owed(yes)]).toEqual([yes, true]);
+    expect(owed("Hi Lee,\nWill send the deck tomorrow.", "Will send the deck tomorrow.")).toBe(true);
+    for (const no of [
+      "Will you send the deck tomorrow?", "Will not send the deck.", "Will Carter sends the deck tomorrow.", "Will sends the deck tomorrow.",
+      "The supplier will send the deck tomorrow.", "Mark will send the deck, we hope.", "Werde nicht kommen.",
+      "Он обещал: пришлю договор завтра.", "Не подпишу договор.", "Иван подпишет договор завтра.", "Это по поводу договора.",
+    ]) expect([no, owed(no)]).toEqual([no, false]);
+    // A piece of a sentence whose subject is someone else, also across a wrapped line.
+    expect(owed("The supplier will send the deck tomorrow.", "will send the deck tomorrow.")).toBe(false);
+    expect(owed("The supplier, as agreed,\nwill send the deck tomorrow.", "will send the deck tomorrow.")).toBe(false);
+    expect(owed("Will send the deck tomorrow.", undefined, CLIENT)).toBe(false);
+    expect(owed("FYI\n\n---------- Forwarded message ---------\nWill send the deck tomorrow.", "Will send the deck tomorrow.")).toBe(false);
+    expect(owed("Danke.\n\n> Подпишу договор завтра.", "Подпишу договор завтра.")).toBe(false);
+
+    for (const yes of ["Which offer do you prefer?", "Can you approve?", "Welches Angebot möchten Sie?", "Könnten Sie das bitte freigeben?", "Какой вариант вы выберете?", "Утвердите, пожалуйста, смету.", "Вы согласны?"]) {
+      expect([yes, asked(yes)]).toEqual([yes, true]);
+    }
+    for (const no of ["Do you know when they approve?", "Do you think we approve?", "Can we choose?", "Wissen Sie, wann wir entscheiden?", "Хотите узнать, когда мы решим?"]) {
+      expect([no, asked(no)]).toEqual([no, false]);
+    }
+  });
+
   it("gives a quoted or forwarded sentence to the message that wrote it, and nothing to a page that does not match its signals", () => {
     const quoted = rendered([
       msg(SHOP, OWNER, 30, "We will ship your order on Monday."),

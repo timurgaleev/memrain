@@ -3,6 +3,8 @@ import { useAsync } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
+import { useListFilter } from "../components/ListFilter.tsx";
+import { idFromName } from "../lib/access.ts";
 import { Dialog } from "../components/Dialog.tsx";
 import { Toast, type ToastSpec } from "../components/Toast.tsx";
 import { ChangeDialog, credentialNames, LOCK, SourceCollection } from "../components/CollectionChange.tsx";
@@ -102,9 +104,10 @@ const UNPLACED_SHOWN = 10;
 
 function CollectionsTable({ view, ask, onChanged, onCreate }: { view: CollectionsOverview; ask: Ask; onChanged: (m: string) => void; onCreate: () => void }) {
   const [expanded, setExpanded] = useState<string | null>(null);
+  const groupName = (id: string) => view.groups.find((g) => g.id === id)?.display_name || id;
+  const list = useListFilter(view.collections, "Find a collection or a source", (c) => `${collName(c)} ${c.id} ${c.sources.map((x) => x.id).join(" ")} ${c.groups.map(groupName).join(" ")}`);
   const loose = view.sources.filter((s) => s.collection_id === null);
   const unplaced = loose.length;
-  const groupName = (id: string) => view.groups.find((g) => g.id === id)?.display_name || id;
   const grouped = view.collections.some((c) => c.groups.length > 0);
   const visibility = (c: CollectionView) => {
     const opening = c.visibility === "restricted";
@@ -134,12 +137,14 @@ function CollectionsTable({ view, ask, onChanged, onCreate }: { view: Collection
               <li key={s.id}><span className="mono">{s.id}</span> <SourceCollection sourceId={s.id} view={view} onChanged={onChanged} /></li>
             ))}
           </ul>
-          {unplaced > UNPLACED_SHOWN && <span className="small">And {unplaced - UNPLACED_SHOWN} more: find them under Connections.</span>}
+          {unplaced > UNPLACED_SHOWN && <span className="small">And {unplaced - UNPLACED_SHOWN} more: find them on <a href="#connections">Sources</a>.</span>}
         </div>
       )}
       {view.collections.length === 0 ? <div className="empty-note">No collections yet. Click New collection to make one, then add sources to it.</div> : (
+        <>
+        {list.search}
         <div className="table-wrap">
-          <table className="collections-table">
+          <table className="collections-table stack-table">
             <thead>
               <tr>
                 <th scope="col">Collection</th>
@@ -157,7 +162,7 @@ function CollectionsTable({ view, ask, onChanged, onCreate }: { view: Collection
               </tr>
             </thead>
             <tbody>
-              {view.collections.map((c) => {
+              {list.shown.map((c) => {
                 const open = expanded === c.id;
                 const viaOpen = c.readers.length > 0 && c.readers.every((r) => r.via === "open");
                 const next = c.visibility === "open" ? PICKED_CHATS : AUTOMATIC;
@@ -165,7 +170,7 @@ function CollectionsTable({ view, ask, onChanged, onCreate }: { view: Collection
                 return [
                   <tr key={c.id}>
                     <th scope="row"><CollectionName c={c} /></th>
-                    <td>
+                    <td data-label="Who sees it">
                       {c.personal_member_id === null
                         ? (
                           <button type="button" className="collection-btn" aria-haspopup="dialog"
@@ -175,15 +180,15 @@ function CollectionsTable({ view, ask, onChanged, onCreate }: { view: Collection
                         )
                         : <span className="muted small">{c.personal_member_id} and their chats{view.owner_reads_members ? ", and your own keys" : ""}</span>}
                     </td>
-                    <td>
-                      <button type="button" className="btn-link" aria-expanded={open} aria-controls={`sources-${c.id}`}
+                    <td data-label="Sources">
+                      <button type="button" className="btn-link wrap-anywhere text-start" aria-expanded={open} aria-controls={`sources-${c.id}`}
                         aria-label={`${plural(c.sources.length, "source")} in ${collName(c)}${c.sources.length > 0 ? `: ${c.sources.map((x) => x.id).join(", ")}` : ""}`}
                         onClick={() => setExpanded(open ? null : c.id)}>
                         {c.sources.length === 0 ? "none" : shown}{c.sources.length > 3 ? ` +${c.sources.length - 3}` : ""} <span aria-hidden="true">{open ? "▾" : "▸"}</span>
                       </button>
                     </td>
                     {grouped && (
-                      <td>
+                      <td data-label="Groups allowed">
                         {c.groups.length === 0 ? <span className="muted">none</span> : c.groups.map((g) => (
                           // A group grant left from an older brain: shown so it can be taken away, never added.
                           <span key={g} className="chip">
@@ -194,12 +199,12 @@ function CollectionsTable({ view, ask, onChanged, onCreate }: { view: Collection
                         ))}
                       </td>
                     )}
-                    <td className="num">{c.readers.length}{viaOpen ? <span className="muted small"> (automatically)</span> : null}</td>
+                    <td className="num" data-label="Chats that see it">{c.readers.length}{viaOpen ? <span className="muted small"> (automatically)</span> : null}</td>
                   </tr>,
                   open && (
-                    <tr key={`${c.id}-sources`} id={`sources-${c.id}`}>
+                    <tr key={`${c.id}-sources`} id={`sources-${c.id}`} className="group-edit-row">
                       <td colSpan={grouped ? 5 : 4}>
-                        {c.sources.length === 0 ? <p className="muted small">{c.display_name} has no sources yet. Add one from Connections, or move one here from another collection.</p> : (
+                        {c.sources.length === 0 ? <p className="muted small">{c.display_name} has no sources yet. Add one on Sources, or move one here from another collection.</p> : (
                           <ul className="link-list collection-sources">
                             {c.sources.map((s) => (
                               <li key={s.id}>
@@ -217,6 +222,8 @@ function CollectionsTable({ view, ask, onChanged, onCreate }: { view: Collection
             </tbody>
           </table>
         </div>
+        {list.more}
+        </>
       )}
     </section>
   );
@@ -247,7 +254,7 @@ function chatCell(c: CollectionView, cred: CredentialReadsView, view: Collection
     return { mark: "✓", state: "granted", label: `Stop ${cred.name} seeing ${c.display_name}`, pending: { title: `Stop ${cred.name} seeing ${c.display_name}?`, change: changes.grant(c.id, cred.kind, cred.id, false), done: `${cred.name} no longer sees ${c.display_name}.` } };
   }
   if (cred.mode === "all_open" && c.visibility === "open") {
-    return { mark: "✓ auto", state: "open", label: `${cred.name} sees ${c.display_name} automatically (an Automatic collection)`, tip: `${c.display_name} is Automatic and ${cred.name} sees every Automatic collection. To stop it, change ${c.display_name} to “${PICKED_CHATS}”, or change what ${cred.name} sees under Connect an app → Credentials → Permissions.`, pending: null };
+    return { mark: "✓ auto", state: "open", label: `${cred.name} sees ${c.display_name} automatically (an Automatic collection)`, tip: `${c.display_name} is Automatic and ${cred.name} sees every Automatic collection. To stop it, change ${c.display_name} to “${PICKED_CHATS}”, or change what ${cred.name} sees with Permissions on Connect an app.`, pending: null };
   }
   const name = view.collections.find((x) => x.id === c.id)?.display_name ?? c.id;
   return { mark: "—", state: "none", label: `Let ${cred.name} see ${name}`, pending: { title: `Let ${cred.name} see ${name}?`, explain: `${cred.name} ${who}.`, change: changes.grant(c.id, cred.kind, cred.id, true), done: `${cred.name} can see ${name} now.` } };
@@ -276,7 +283,11 @@ function Matrices({ view, ask }: { view: CollectionsOverview; ask: Ask }) {
   const member = holders.includes(picked) ? picked : holders[0] ?? "";
   const creds = scoped.filter((c) => (c.member ?? NO_MEMBER) === member);
   const unscoped = view.credentials.length - scoped.length;
-  const label = (m: string) => (m === NO_MEMBER ? "Not linked to a member (uses the owner's access)" : `${view.members.find((x) => x.id === m)?.display_name ?? m}${m === view.owner ? " (owner)" : ""}`);
+  const label = (m: string) => {
+    if (m === NO_MEMBER) return "Not linked to a member (uses the owner's access)";
+    const name = view.members.find((x) => x.id === m)?.display_name ?? m;
+    return m === view.owner && name.toLowerCase() !== "owner" ? `${name} (owner)` : name;
+  };
 
   return (
     <section className="panel">
@@ -307,7 +318,7 @@ function Matrices({ view, ask }: { view: CollectionsOverview; ask: Ask }) {
         <InfoTip label="the boxes">
           <strong>✓</strong> Sees it (ticked). Click to take it away.{" "}
           <strong>✓ auto</strong> Sees it automatically: the collection is Automatic and this chat sees every Automatic collection.{" "}
-          <strong>✓ paused</strong> Ticked, but this chat sees nothing until you choose what it sees (Connect an app → Credentials → Permissions).{" "}
+          <strong>✓ paused</strong> Ticked, but this chat sees nothing until you choose what it sees: Connect an app, then Permissions.{" "}
           <strong>—</strong> Doesn't see it. Click to let it see.{" "}
           <strong>Not allowed</strong> This chat may not use this collection, or it is someone's private collection.
         </InfoTip>
@@ -323,33 +334,36 @@ function Matrix({ view, columns, cell, ask, caption }: {
   ask: Ask;
   caption: string;
 }) {
+  const rows = useListFilter(view.collections, "Find a collection", (c) => `${collName(c)} ${c.id}`);
+  const cols = useListFilter(columns, "Find a chat", (c) => c.title);
   return (
     <>
+      <div className="list-searches">{rows.search}{cols.search}</div>
       <div className="table-wrap matrix-table">
         <table>
           <caption className="sr-only">{caption}</caption>
           <thead>
             <tr>
               <th scope="col">Collection</th>
-              {columns.map((col) => <th key={col.key} scope="col" className="matrix-head">{col.title}{col.sub && <span className="muted small matrix-sub"> {col.sub}</span>}</th>)}
+              {cols.shown.map((col) => <th key={col.key} scope="col" className="matrix-head">{col.title}{col.sub && <span className="muted small matrix-sub"> {col.sub}</span>}</th>)}
             </tr>
           </thead>
           <tbody>
-            {view.collections.map((c) => (
+            {rows.shown.map((c) => (
               <tr key={c.id}>
                 <th scope="row"><CollectionName c={c} /></th>
-                {columns.map((col) => <td key={col.key} className="matrix-td"><CellButton cell={cell(c, col.key)} ask={ask} /></td>)}
+                {cols.shown.map((col) => <td key={col.key} className="matrix-td"><CellButton cell={cell(c, col.key)} ask={ask} /></td>)}
               </tr>
             ))}
           </tbody>
         </table>
       </div>
       <div className="matrix-accordion">
-        {view.collections.map((c) => (
+        {rows.shown.map((c) => (
           <details key={c.id} className="matrix-collection">
             <summary><CollectionName c={c} /></summary>
             <ul className="matrix-toggles">
-              {columns.map((col) => {
+              {cols.shown.map((col) => {
                 const x = cell(c, col.key);
                 return (
                   <li key={col.key}>
@@ -362,6 +376,8 @@ function Matrix({ view, columns, cell, ask, caption }: {
           </details>
         ))}
       </div>
+      {rows.more}
+      {cols.more}
     </>
   );
 }
@@ -369,19 +385,21 @@ function Matrix({ view, columns, cell, ask, caption }: {
 function NewCollection({ onClose, onDone }: { onClose: () => void; onDone: (m: string) => void }) {
   const idField = useId();
   const nameField = useId();
+  const [name, setName] = useState("");
+  // Null until the owner types one: it then follows the name.
+  const [typedId, setTypedId] = useState<string | null>(null);
+  const id = (typedId ?? idFromName(name)).trim();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const f = new FormData(e.currentTarget);
-    const id = String(f.get("id") ?? "").trim();
-    const name = String(f.get("name") ?? "").trim();
     const visibility = f.get("visibility") === "open" ? "open" : "restricted";
     setBusy(true);
     setError("");
     try {
-      await withReauth(() => collectionsApi.create(id, name, visibility));
-      onDone(`${name} created. It is empty: add sources to it, then choose which chats see it.`);
+      await withReauth(() => collectionsApi.create(id, name.trim(), visibility));
+      onDone(`${name.trim()} created. It is empty: add sources to it, then choose which chats see it.`);
       onClose();
     } catch (err) {
       setError(collectionsErrorText(err));
@@ -393,13 +411,15 @@ function NewCollection({ onClose, onDone }: { onClose: () => void; onDone: (m: s
     <Dialog title="New collection" onClose={onClose}>
       <form onSubmit={(e) => void submit(e)}>
         <div className="field field-wide">
-          <label htmlFor={idField}>Short name for links and commands</label>
-          <input id={idField} name="id" required pattern="[a-z0-9][a-z0-9\-]{0,62}" placeholder="work" autoComplete="off" spellCheck={false} aria-describedby={`${idField}-hint`} />
-          <p className="hint" id={`${idField}-hint`}>Lowercase letters, digits and dashes, for example <span className="mono">work</span>.</p>
+          <label htmlFor={nameField}>Name</label>
+          <input id={nameField} required maxLength={80} placeholder="Work" autoComplete="off" value={name} onChange={(e) => setName(e.target.value)} />
         </div>
         <div className="field field-wide mt-2">
-          <label htmlFor={nameField}>Name</label>
-          <input id={nameField} name="name" required maxLength={80} placeholder="Work" autoComplete="off" />
+          <span className="label-row">
+            <label htmlFor={idField}>Short id</label>
+            <InfoTip label="Short id">Made from the name. It stays the same when you rename the collection. Lowercase letters, digits and dashes.</InfoTip>
+          </span>
+          <input id={idField} required pattern="[a-z0-9][a-z0-9\-]{0,62}" autoComplete="off" spellCheck={false} value={id} onChange={(e) => setTypedId(e.target.value)} />
         </div>
         <fieldset className="reads-mode">
           <legend className="small">Who sees it</legend>

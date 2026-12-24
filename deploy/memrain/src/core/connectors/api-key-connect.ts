@@ -21,9 +21,9 @@
 import type { Engine } from "../engine/interface.ts";
 import { heldByMember } from "../member-sources.ts";
 import { getSource } from "../sources.ts";
-import { cleanLabel, createAccount, findAccount, findAccountByUserId, getAccount, readCredential, setAccountConfig, setAccountStatus, storeCredential, type ConnectorAccount } from "./accounts.ts";
+import { cleanLabel, createAccount, findAccount, findAccountByUserId, freeCollidingRef, getAccount, readCredential, setAccountConfig, setAccountStatus, storeCredential, type ConnectorAccount } from "./accounts.ts";
 import { PASTED_TOKEN, PROVIDER_USER_ID } from "./model.ts";
-import { CONNECT_PLACER, type ConnectDeps } from "./oauth-connect.ts";
+import { CONNECT_PLACER, lockAccount, type ConnectDeps } from "./oauth-connect.ts";
 import { applyConnectPlacement, approveConnectPlacement, type ApprovedPlacement, type ConnectPlacement } from "../collections.ts";
 import type { ApiKeyProvider, ConnectorProvider, PastedTokenGrant, ProviderIdentity } from "./providers.ts";
 import { resolveNotice } from "./sync-store.ts";
@@ -138,10 +138,13 @@ export async function connectApiKey(deps: ConnectDeps, input: ApiKeyConnectInput
   const storedKeyUser = await legacyKeyUser(deps, provider, await findAccount(deps.engine, source.id, provider.id, label));
   return deps.engine.transaction(async (tx) => {
     await placeIn(tx, source.id, placement);
-    const existing = await findAccount(tx, source.id, provider.id, label);
+    const found = await findAccount(tx, source.id, provider.id, label);
+    // The account before its credential, the order a disconnect locks them in.
+    const existing = found === null ? null : await lockAccount(tx, found.id);
     if (existing) {
       await pinKeyOwner(tx, kek, existing.id, userId, storedKeyUser);
       await storeCredential(tx, kek, existing, tokens, { scopes: [], expiresAt: null });
+      await freeCollidingRef(tx, existing.id);
       await setAccountStatus(tx, existing.id, "active", null);
       // The new grant answers the sync engine's reconnect notice; with sync off no run would.
       await resolveNotice(tx, existing.id, "needs_reconnect");
@@ -277,14 +280,17 @@ async function connectPastedToken(deps: ConnectDeps, provider: ConnectorProvider
   return deps.engine.transaction(async (tx) => {
     await placeIn(tx, source.id, placement);
     // The provider's id pins the account: a renamed workspace keeps its row, its label and its cursors.
-    const existing = (userId === null ? null : await findAccountByUserId(tx, source.id, provider.id, userId))
+    const found = (userId === null ? null : await findAccountByUserId(tx, source.id, provider.id, userId))
       ?? await findAccount(tx, source.id, provider.id, label);
+    // The account before its credential, the order a disconnect locks them in.
+    const existing = found === null ? null : await lockAccount(tx, found.id);
     if (existing) {
       const stored = existing.config[PROVIDER_USER_ID];
       if (typeof stored === "string" && userId !== null && stored !== userId) throw new ApiKeyConnectError("identity_mismatch");
       await storeCredential(tx, kek, existing, tokens, { scopes: grant.scopes, expiresAt: null });
       await tx.query(`UPDATE connector_accounts SET services = $2::text[], updated_at = NOW() WHERE id = $1`, [existing.id, services]);
       await setAccountConfig(tx, existing.id, config);
+      await freeCollidingRef(tx, existing.id);
       await setAccountStatus(tx, existing.id, "active", null);
       await resolveNotice(tx, existing.id, "needs_reconnect");
       return { account: (await getAccount(tx, existing.id))!, reconnected: true };

@@ -9,7 +9,8 @@ account needed), choosing a credential, and day-to-day operation. For what Memra
 ## Install with Terraform (recommended)
 
 You need an **AWS account with Bedrock access**, **Terraform >= 1.11**, the
-**AWS CLI**, an **existing S3 bucket for Terraform state** (create it by hand;
+**AWS CLI**, **[Bun](https://bun.sh)** (the audit `make plan` runs first needs
+it), an **existing S3 bucket for Terraform state** (create it by hand;
 `terraform init` fails without it), and a **domain on Cloudflare** (or
 `ingress_mode = "caddy"`, which needs the domain's Route53 public hosted zone
 in this account, or `caddy_manage_dns = false` plus an A record to the instance

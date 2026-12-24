@@ -15,7 +15,7 @@ import {
   detectCalendar,
   detectThread,
   isAcknowledgementOnly,
-  makesPromise,
+  makesPromise, makesRequest,
   type LoopSuppressions,
   type ThreadVerdict,
 } from "../src/core/loops/detect.ts";
@@ -143,6 +143,12 @@ const MAIL_CORPUS: Row[] = [
   { name: "my question inside the 72h grace", messages: () => [mine(48, { body: "Can you send the contract?" })], expect: null },
   { name: "my FYI without a question", messages: () => [mine(96, { body: "FYI, the deck is attached." })], expect: null },
   { name: "a question mark only inside a link is not a question", messages: () => [mine(96, { body: "See https://example.com/doc?id=42 for details." })], expect: null },
+  { name: "their answer that comes with a request is owed (Attached. Please sig)", messages: () => [mine(120, { body: "Can you send it?" }), bob(96, { body: "Attached. Please sign and return it by Friday." })], expect: inbound() },
+  { name: "the same in German (Anbei der Vertrag. B)", messages: () => [mine(120, { body: "Can you send it?" }), bob(96, { body: "Anbei der Vertrag. Bitte bis Freitag unterschrieben zurückschicken." })], expect: inbound() },
+  { name: "the same in Russian (Договор во вложении.)", messages: () => [mine(120, { body: "Can you send it?" }), bob(96, { body: "Договор во вложении. Подпишите, пожалуйста, и верните до пятницы." })], expect: inbound() },
+  { name: "a polite phrase in their answer asks for nothing (Please find attached)", messages: () => [mine(120, { body: "Can you send it?" }), bob(96, { body: "Please find attached the contract. Please let me know if you have any questions." })], expect: null },
+  { name: "the same in German (Anbei, bitte sehr! B)", messages: () => [mine(120, { body: "Can you send it?" }), bob(96, { body: "Anbei, bitte sehr! Bitte beachten Sie den Anhang." })], expect: null },
+  { name: "the same in Russian (Вот договор, пожалуй)", messages: () => [mine(120, { body: "Can you send it?" }), bob(96, { body: "Вот договор, пожалуйста." })], expect: null },
   { name: "their reply closes my question and, asking nothing back, owes nothing", messages: () => [mine(120, { body: "Can you send it?" }), bob(96, { body: "Sent." })], expect: null },
   { name: "their reply with a question back owes my reply", messages: () => [mine(120, { body: "Can you send it?" }), bob(96, { body: "Which version do you need?" })], expect: inbound() },
   { name: "their out-of-office is not an answer", messages: () => [mine(120, { body: "Can you send it?" }), bob(119, { autoSubmitted: true, body: "I am away." })], expect: outbound() },
@@ -188,6 +194,28 @@ describe("open-loop corpus: mail", () => {
       expect(opened(verdict)).toEqual(row.expect === null ? [] : [...row.expect].sort((a, b) => a.type.localeCompare(b.type)));
     });
   }
+});
+
+describe("a request in plain words", () => {
+  test("is told from a bare answer in English, German and Russian", () => {
+    for (const body of [
+      "Here it is. Send me the signed copy and your bank details.", "Attached. Could you sign it by Friday.", "We still need your signature.",
+      "Attached.\nSign and return it, thanks.", "Please let me know if you can join on Friday.",
+      "Schicken Sie mir die unterschriebene Fassung.", "Anbei. Wir benötigen noch Ihre Unterschrift.", "Könnten Sie das bis Freitag prüfen.",
+      "Пришлите подписанный экземпляр.", "Договор готов. Прошу подписать до пятницы.", "Файл выше, жду вашего ответа.", "Вышли мне скан.",
+    ]) expect([body, makesRequest(body)]).toEqual([body, true]);
+    for (const body of [
+      "Attached.", "Sent.", "Here you go.", "Please find attached the contract.", "Please see the attached file.", "Return flight is booked.",
+      "I'll check and confirm the date.", "Let me know if you have any questions.", "Please don't hesitate to contact us.",
+      "Im Anhang.", "Bitte schön, anbei der Vertrag.", "Bei Fragen melden Sie sich bitte jederzeit.", "Bitte nicht zögern.",
+      "Документы пришли вчера.", "Мы вышли на связь с клиентом.", "Смотрите договор во вложении.", "Если будут вопросы, напишите.", "Прошу прощения за задержку, вот файл.",
+      "Attached.\n\n---------- Forwarded message ----------\nPlease sign and return it.", "See https://example.com/please-sign",
+    ]) expect([body, makesRequest(body)]).toEqual([body, false]);
+    // A sender's page-long "sentence" is read in time linear to its length, and does not hide a request after it.
+    const start = performance.now();
+    for (const run of ["word ", "если ", "смотрите ", "\n", "! "]) expect(makesRequest(`${run.repeat(20_000)}. Please sign it`)).toBe(true);
+    expect(performance.now() - start).toBeLessThan(2_000);
+  });
 });
 
 describe("close lane", () => {
@@ -244,7 +272,7 @@ function chatDay(day: string, messages: Array<Partial<ChatMessage> & { self?: bo
     direct,
     messages: messages.map((m, i) => ({
       id: `${day}-${i}`,
-      author: m.self ? { name: "Me", email: null } : { name: "Bob", email: null },
+      author: m.author ?? (m.self ? { name: "Me", email: null } : { name: "Bob", email: null }),
       ts: new Date(NOW.getTime() - m.hoursAgo * H).toISOString(),
       text: m.text,
       threadId: null,
@@ -268,6 +296,31 @@ describe("open-loop corpus: chat", () => {
     const v = detectThread(chatSignals([chatDay("2026-11-14", [{ hoursAgo: 30, text: "Can you look at the PR?" }])]), NOW, none());
     expect(opened(v).map(o => o.type)).toEqual(["unanswered_inbound"]);
     expect(v.open[0]!.counterpartyLabel).toBe("Bob");
+  });
+  // Value: protects=a group chat owing a reply only for a message that names me; fails_when=every group message is owed
+  // again, a day stored before the mark opens or drops one, or others' chatter hides the one that named me; why_new=the
+  // corpus had 1:1 chats only; seam=none
+  test("a group owes a reply only to a message that names me", () => {
+    const at = (name: string, hoursAgo: number, text: string) => ({ hoursAgo, text, author: { name, email: null } });
+    const group = [chatDay("2026-11-13", [at("Ana", 60, "Who takes the release?")]), chatDay("2026-11-14", [at("Bob", 34, "Can you look at it?"), at("Ana", 30, "Did the build pass?")])];
+    const signals = chatSignals(group);
+    // The first day shows one person only; its state cannot know of the second.
+    signals.messages.forEach((m) => { m.toMe = false; });
+    expect(detectThread(signals, NOW, none())).toEqual({ open: [], close: ["unanswered_outbound"], drop: ["unanswered_inbound"] });
+    // Stored before the mark: every message was to me, so none says whom it is to. Neither owed nor dropped, also where
+    // one person is all the days show.
+    const old = group.map((d) => {
+      const { addressed: _mark, ...loop } = renderChatDay(CHAT, d).loop as ThreadLoopSignals;
+      return { ...loop, messages: loop.messages.map((m) => ({ ...m, toMe: true })) };
+    });
+    for (const days of [old, old.slice(0, 1), [old[0]!, { ...signals, messages: signals.messages.slice(1) }]]) {
+      expect(detectThread(mergeThreadSignals(days), NOW, none())).toEqual({ open: [], close: ["unanswered_outbound"] });
+    }
+    // Bob named me, then Ana went on.
+    signals.messages[1]!.toMe = true;
+    const v = detectThread(signals, NOW, none());
+    expect(v.open.map((o) => [o.loopType, o.counterpartyLabel, o.lastActivityAt])).toEqual([["unanswered_inbound", "Bob", signals.messages[1]!.at]]);
+    expect(v.drop).toBeUndefined();
   });
   test("my answer the next day closes yesterday's message", () => {
     const signals = chatSignals([
@@ -324,13 +377,20 @@ describe("open-loop corpus: calendar", () => {
     expect(v.open.map(o => [o.loopType, o.counterpartyEmail])).toEqual([["rsvp_owed", "bob@example.com"]]);
     expect(v.open[0]!.dueAt).toBe(event().start);
   });
+  // Value: protects=an all-day event marked as one where its state is stored; fails_when=the digest has to guess it from
+  // a start at midnight UTC, where a meeting can start too; why_new=no test read the flag; seam=none
+  test("an event's state says whether it is a date or a time", () => {
+    const midnight = "2026-12-11T00:00:00.000Z";
+    expect(calSignals(event({ start: midnight, allDay: true })).allDay).toBe(true);
+    expect(calSignals(event({ start: midnight })).allDay).toBe(false);
+  });
   test("an answered invitation closes it", () => {
     const v = detectCalendar(calSignals(event({ attendees: [{ name: null, email: ME, response: "accepted" }] })), NOW, none());
     expect(v).toEqual({ open: [], close: ["rsvp_owed"], closedBy: "reply" });
   });
   test("a meeting I organise owes nothing", () => {
     const v = detectCalendar(calSignals(event({ organizer: { name: null, email: ME } })), NOW, none());
-    expect(v.open).toEqual([]);
+    expect(v).toEqual({ open: [], close: ["rsvp_owed"], closedBy: "cancelled" });
   });
   test("a past meeting never opens and closes as expired", () => {
     const past = event({ start: new Date(NOW.getTime() - 2 * H).toISOString(), end: new Date(NOW.getTime() - H).toISOString() });
@@ -339,8 +399,8 @@ describe("open-loop corpus: calendar", () => {
   test("a cancelled meeting closes as cancelled", () => {
     expect(detectCalendar(calSignals(event({ status: "cancelled" })), NOW, none())).toEqual({ open: [], close: ["rsvp_owed"], closedBy: "cancelled" });
   });
-  test("an event I am not invited to says nothing", () => {
-    expect(detectCalendar(calSignals(event({ attendees: [] })), NOW, none())).toEqual({ open: [], close: [] });
+  test("an event I am not invited to, or no longer am, owes nothing and closes what it opened", () => {
+    expect(detectCalendar(calSignals(event({ attendees: [] })), NOW, none())).toEqual({ open: [], close: ["rsvp_owed"], closedBy: "cancelled" });
   });
   test("a muted organiser opens nothing", () => {
     const v = detectCalendar(calSignals(event()), NOW, { senders: new Set([counterpartyKey("bob@example.com")]), threads: new Set() });
@@ -369,6 +429,6 @@ describe("calendar series occurrences", () => {
     // The series began a month ago; its start is behind us.
     const seriesStart = new Date(now.getTime() - 30 * 86_400_000).toISOString();
     const s = calendarLoopSignals({ service: "google_calendar", accountLabel: "me@example.com" }, event, seriesStart, "Standup", p => p.email ?? "", occurrences);
-    expect(nextCalendarStart(s, now)).toBe(occurrences[0]!);
+    expect(nextCalendarStart(s, now, "UTC")).toBe(occurrences[0]!);
   });
 });

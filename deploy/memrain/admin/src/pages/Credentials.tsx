@@ -1,26 +1,18 @@
-import { useState, useEffect } from "react";
+import { useId, useState, type ReactNode } from "react";
 import { api } from "../api";
+import { useAsync } from "../hooks.ts";
 import { withReauth } from "../lib/passkey-ceremony.ts";
+import { errorSentence } from "../lib/error-text.ts";
+import { fmtAgo } from "../lib/format.ts";
 import { ClientMembers } from "./ClientMembers";
-import { ClientGrantEditor } from "../components/ClientGrant.tsx";
+import { ClientGrantEditor, toolSetWords, writerWords } from "../components/ClientGrant.tsx";
 import { Dialog } from "../components/Dialog.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
 import { CredentialReads } from "../components/CollectionChange.tsx";
-import { copyText } from "../lib/clipboard.ts";
-import { AppSetup } from "../components/AppSetup.tsx";
-import { CHATGPT_CALLBACK, CLAUDE_AI_CALLBACKS } from "../lib/onboarding.ts";
-import { CLAUDE_CODE_CALLBACK } from "../lib/app-setup.ts";
-
-// The callback addresses each client signs in through, to fill the form with one click.
-const CALLBACK_PRESETS: ReadonlyArray<{ label: string; uris: readonly string[] }> = [
-  { label: "Claude.ai", uris: CLAUDE_AI_CALLBACKS },
-  { label: "ChatGPT", uris: [CHATGPT_CALLBACK] },
-  { label: "Claude Code", uris: [CLAUDE_CODE_CALLBACK] },
-];
-const mergeUris = (typed: string, add: readonly string[]) => {
-  const have = typed.split(",").map((s) => s.trim()).filter(Boolean);
-  return [...have, ...add.filter((u) => !have.includes(u))].join(", ");
-};
+import { AddAppDialog, addressList, CreateKeyDialog, lengthWords, SignInLength, type SourceChoice } from "../components/AddCredential.tsx";
+import { useConfirm } from "../components/Confirm.tsx";
+import { useListFilter } from "../components/ListFilter.tsx";
+import { Section } from "../components/Tile.tsx";
 
 // Credentials section of the Agents page: the unified view over OAuth
 // clients + legacy API keys (personal access tokens), with per-credential
@@ -60,89 +52,72 @@ interface CredentialRow {
   effective_error?: string | null;
 }
 
-export function CredentialsSection({ setError }: { setError: (s: string) => void }) {
-  const [rows, setRows] = useState<CredentialRow[]>([]);
+/** What a credential may do, in the words the forms use. */
+export function accessWords(scope: string | null): string {
+  const has = new Set((scope ?? "").split(/[\s,]+/).filter(Boolean));
+  if (has.size === 0) return "Nothing";
+  if (has.has("admin")) return "Read, save and change settings";
+  if (has.has("read") && has.has("write")) return "Read and save";
+  if (has.size === 1 && has.has("read")) return "Only read";
+  if (has.size === 1 && has.has("write")) return "Only save";
+  return [...has].join(", ");
+}
+
+const when = (iso: string | null) => (iso ? fmtAgo(iso, Date.now()) : "Never");
+
+export function CredentialsSection() {
+  const list = useAsync<{ agents: CredentialRow[]; sources?: SourceChoice[] }>(() => api.agents(), []);
   const [modal, setModal] = useState<null | "api-key" | "client">(null);
-  const [members, setMembers] = useState<CredentialRow | null>(null);
-  const [grantFor, setGrantFor] = useState<CredentialRow | null>(null);
-  const [tokenGrant, setTokenGrant] = useState<CredentialRow | null>(null);
+  const [editing, setEditing] = useState<{ row: CredentialRow; what: "name" | "length" | "addresses" | "people" | "permissions" } | null>(null);
   const [managing, setManaging] = useState<string | null>(null);
+  const [error, setError] = useState("");
+  const [confirmUi, ask] = useConfirm();
+  // Revoked rows are history: the working ones come first.
+  const rows = [...(list.data?.agents ?? [])].sort((a, b) => Number(b.status === "active") - Number(a.status === "active"));
+  const { shown, search, more } = useListFilter(rows, "Find an app or key", (r) => `${r.name} ${r.id} ${r.member_id ?? ""}`);
+  const close = () => setEditing(null);
+  const row = editing?.row;
 
-  const load = () =>
-    api.agents()
-      .then((r: { agents: CredentialRow[] }) => setRows(r.agents))
-      .catch((e) => setError(String((e as Error).message ?? e)));
-
-  useEffect(() => { load(); }, []);
-
-  const revoke = async (row: CredentialRow) => {
-    const what = row.auth_type === "oauth" ? `app "${row.name}" and sign every session out of it` : `API key "${row.name}"`;
-    if (!confirm(`Revoke ${what}? It stops working at once.`)) return;
+  const revoke = async (r: CredentialRow) => {
+    const app = r.auth_type === "oauth";
+    if (!await ask({
+      title: `Revoke ${r.name}?`,
+      body: app
+        ? "The app stops working at once and everyone signed in through it is signed out. This cannot be undone; you can add the app again."
+        : "Anything that uses this key stops working at once. This cannot be undone; you can create a new key.",
+      action: "Revoke",
+      danger: true,
+    })) return;
+    setError("");
     try {
-      if (row.auth_type === "oauth") await api.revokeClient(row.id);
-      else await api.revokeApiKey(row.name);
-      await load();
+      if (app) await api.revokeClient(r.id);
+      else await api.revokeApiKey(r.name);
+      list.reload();
     } catch (e) {
-      setError(String((e as Error).message ?? e));
-    }
-  };
-
-  const setTtl = async (row: CredentialRow) => {
-    const raw = prompt(
-      `Token TTL in seconds for "${row.name}" (empty or 0 = server default):`,
-      row.token_ttl != null ? String(row.token_ttl) : "",
-    );
-    if (raw === null) return;
-    const trimmed = raw.trim();
-    try {
-      await withReauth(() => api.updateClientTtl(row.id, trimmed === "" || trimmed === "0" ? null : Number(trimmed)));
-      await load();
-    } catch (e) {
-      setError(String((e as Error).message ?? e));
-    }
-  };
-
-  const setRedirects = async (row: CredentialRow) => {
-    const raw = prompt(
-      `Redirect URIs for "${row.name}" (comma-separated; https, or http on localhost). The secret is kept.`,
-      (row.redirect_uris ?? []).join(", "),
-    );
-    if (raw === null) return;
-    const uris = raw.split(",").map((s) => s.trim()).filter(Boolean);
-    if (uris.length === 0) return;
-    try {
-      await withReauth(() => api.setRedirectUris(row.id, uris, row.grant_revision ?? undefined));
-      await load();
-    } catch (e) {
-      const msg = String((e as Error).message ?? e);
-      setError(msg === "grant_conflict" ? `"${row.name}" changed since this page loaded; reload and try again.` : msg);
+      setError(`${r.name} was not revoked. ${errorSentence(e)}`);
     }
   };
 
   return (
     <>
-      <h2 className="page-title section-page-title">
-        Credentials{" "}
-        <InfoTip label="Credentials">
-          Each row is one way into your brain: an app that signs in (OAuth client, such as ChatGPT or Claude) or a key you created
-          (API key). Click Permissions to choose what it can see, under “What this chat can see”. Revoke cuts it off at once.
-        </InfoTip>
-      </h2>
+      {confirmUi}
       <div className="filter-bar">
         <button className="btn btn-primary" onClick={() => setModal("client")}>Add an app</button>
         <button className="btn btn-secondary" onClick={() => setModal("api-key")}>Create a key</button>
       </div>
 
-      {rows.length === 0 ? (
-        <div className="feed-empty">No apps or keys yet. Use Add an app for Claude.ai or ChatGPT, or Create a key for a command-line tool such as Claude Code.</div>
-      ) : (
+      {error && <p className="error-text" role="alert">{error}</p>}
+      <Section state={list} isEmpty={(d) => d.agents.length === 0}
+        emptyText="Nothing is connected yet. Add an app for Claude or ChatGPT, or create a key for a tool such as Cursor.">
+        {() => (<>
+        {search}
         <div className="table-wrap">
           <table className="stack-table">
             <thead>
               <tr><th>Name</th><th>Type</th><th>It may</th><th>Requests today</th><th>Last used</th><th><span className="sr-only">Actions</span></th></tr>
             </thead>
             <tbody>
-              {rows.map((r) => {
+              {shown.map((r) => {
                 const key = `${r.auth_type}:${r.id}`;
                 const active = r.status === "active";
                 // Only an active credential has actions; a revoked one closes its panel.
@@ -151,17 +126,17 @@ export function CredentialsSection({ setError }: { setError: (s: string) => void
                 return [
                   <tr key={key}>
                     <th scope="row">
-                      <span className="mono" title={r.id}>{r.name}</span>
-                      {!active && <span className="badge badge-off ml-2">{r.status}</span>}
+                      <span title={r.id}>{r.name}</span>
+                      {!active && <span className="badge badge-off ml-2">Revoked</span>}
                     </th>
                     <td data-label="Type">{r.auth_type === "oauth" ? "App sign-in" : "Key"}</td>
-                    <td data-label="It may">{r.scope ? r.scope.split(/[\s,]+/).filter(Boolean).join(", ") : "nothing"}</td>
+                    <td data-label="It may">{accessWords(r.scope)}</td>
                     <td data-label="Requests today" className="num">{r.usage.requests_today}</td>
-                    <td data-label="Last used">{r.usage.last_used_at ? r.usage.last_used_at.slice(0, 16).replace("T", " ") : "never"}</td>
+                    <td data-label="Last used"><span title={r.usage.last_used_at ?? undefined}>{when(r.usage.last_used_at)}</span></td>
                     <td className="row-actions">
                       {active && (
                         <button className="btn btn-secondary btn-sm" aria-label={`Permissions ${r.name}`}
-                          onClick={() => (r.auth_type === "oauth" ? setGrantFor(r) : setTokenGrant(r))}>Permissions</button>
+                          onClick={() => setEditing({ row: r, what: "permissions" })}>Permissions</button>
                       )}
                       {active && (
                         <button className="btn btn-secondary btn-sm" aria-expanded={open} aria-controls={open ? `cred-${key}` : undefined}
@@ -175,16 +150,17 @@ export function CredentialsSection({ setError }: { setError: (s: string) => void
                         <div className="member-manage">
                           <span className="muted small">
                             {r.usage.total_requests} requests in all
-                            {r.auth_type === "oauth" && <> · a sign-in lasts {r.token_ttl != null ? `${r.token_ttl} seconds` : "the default time"}</>}
+                            {r.auth_type === "oauth" && <> · a sign-in lasts {lengthWords(r.token_ttl)}</>}
                           </span>
                           <div className="page-actions">
-                            {r.auth_type === "oauth" && <button className="btn btn-secondary btn-sm" onClick={() => setTtl(r)}>Sign-in length</button>}
+                            {r.auth_type === "oauth" && <button className="btn btn-secondary btn-sm" onClick={() => setEditing({ row: r, what: "name" })}>Rename</button>}
+                            {r.auth_type === "oauth" && <button className="btn btn-secondary btn-sm" onClick={() => setEditing({ row: r, what: "length" })}>Sign-in length</button>}
                             {signIn && (
-                              <button className="btn btn-secondary btn-sm" title={(r.redirect_uris ?? []).join("\n") || "no redirect addresses"} onClick={() => setRedirects(r)}>
-                                Redirect addresses
+                              <button className="btn btn-secondary btn-sm" onClick={() => setEditing({ row: r, what: "addresses" })}>
+                                Sign-in addresses
                               </button>
                             )}
-                            {signIn && <button className="btn btn-secondary btn-sm" onClick={() => setMembers(r)}>Who signs in</button>}
+                            {signIn && <button className="btn btn-secondary btn-sm" onClick={() => setEditing({ row: r, what: "people" })}>Who signs in</button>}
                             <button className="btn btn-danger btn-sm" onClick={() => revoke(r)}>Revoke</button>
                           </div>
                         </div>
@@ -196,24 +172,100 @@ export function CredentialsSection({ setError }: { setError: (s: string) => void
             </tbody>
           </table>
         </div>
-      )}
+        {more}
+        </>)}
+      </Section>
 
-      {modal === "api-key" && <MintApiKeyModal onClose={() => setModal(null)} onDone={load} setError={setError} />}
-      {modal === "client" && <RegisterClientModal onClose={() => setModal(null)} onDone={load} setError={setError} />}
-      {grantFor && (
-        <ClientGrantEditor clientId={grantFor.id} onClose={() => setGrantFor(null)} onSaved={() => void load()} />
-      )}
-      {tokenGrant && <TokenGrantView row={tokenGrant} onClose={() => setTokenGrant(null)} />}
-      {members && (
-        <ClientMembers
-          clientId={members.id}
-          clientName={members.name}
-          tenantMode={members.tenant_mode}
-          onClose={() => setMembers(null)}
-          setError={setError}
-        />
+      {modal === "api-key" && <CreateKeyDialog onClose={() => setModal(null)} onDone={list.reload} />}
+      {modal === "client" && <AddAppDialog sources={list.data?.sources ?? []} onClose={() => setModal(null)} onDone={list.reload} />}
+      {row && editing.what === "permissions" && (row.auth_type === "oauth"
+        ? <ClientGrantEditor clientId={row.id} onClose={close} onSaved={list.reload} />
+        : <TokenGrantView row={row} onClose={close} />)}
+      {row && editing.what === "name" && <NameDialog row={row} onClose={close} onSaved={list.reload} />}
+      {row && editing.what === "length" && <LengthDialog row={row} onClose={close} onSaved={list.reload} />}
+      {row && editing.what === "addresses" && <AddressesDialog row={row} onClose={close} onSaved={list.reload} />}
+      {row && editing.what === "people" && (
+        <ClientMembers clientId={row.id} clientName={row.name} tenantMode={row.tenant_mode} sources={list.data?.sources ?? []} onClose={close} />
       )}
     </>
+  );
+}
+
+/** One change to an app: its fields, the error in place, and Save closing it. */
+function EditDialog({ title, children, ready = true, save, onClose, onSaved }: {
+  title: string;
+  children: ReactNode;
+  ready?: boolean;
+  save: () => Promise<unknown>;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const submit = async () => {
+    setBusy(true);
+    setError("");
+    try {
+      await withReauth(save);
+      onSaved();
+      onClose();
+    } catch (e) {
+      setError(errorSentence(e));
+      setBusy(false);
+    }
+  };
+  return (
+    <Dialog title={title} onClose={onClose}>
+      <form onSubmit={(e) => { e.preventDefault(); void submit(); }}>
+        {children}
+        {error && <p className="error-text dialog-error" role="alert">{error}</p>}
+        <div className="dialog-actions">
+          <button type="button" className="btn btn-secondary" onClick={onClose}>Cancel</button>
+          <button type="submit" className="btn btn-primary" disabled={busy || !ready}>{busy ? "Saving…" : "Save"}</button>
+        </div>
+      </form>
+    </Dialog>
+  );
+}
+
+interface EditProps { row: CredentialRow; onClose: () => void; onSaved: () => void }
+
+function NameDialog({ row, onClose, onSaved }: EditProps) {
+  const id = useId();
+  const [name, setName] = useState(row.name);
+  return (
+    <EditDialog title={`Rename ${row.name}`} ready={name.trim() !== ""} save={() => api.renameClient(row.id, name.trim(), row.name)} onClose={onClose} onSaved={onSaved}>
+      <div className="field field-wide">
+        <label className="field-label" htmlFor={id}>Name</label>
+        <input id={id} value={name} maxLength={100} autoComplete="off" onChange={(e) => setName(e.target.value)} />
+      </div>
+      <p className="hint">Only the name changes. The app stays connected and keeps its permissions.</p>
+    </EditDialog>
+  );
+}
+
+function LengthDialog({ row, onClose, onSaved }: EditProps) {
+  const [ttl, setTtl] = useState(row.token_ttl);
+  return (
+    <EditDialog title={`Sign-in length: ${row.name}`} save={() => api.updateClientTtl(row.id, ttl)} onClose={onClose} onSaved={onSaved}>
+      <SignInLength value={ttl} onChange={setTtl} />
+    </EditDialog>
+  );
+}
+
+function AddressesDialog({ row, onClose, onSaved }: EditProps) {
+  const id = useId();
+  const [text, setText] = useState((row.redirect_uris ?? []).join("\n"));
+  const uris = addressList(text);
+  return (
+    <EditDialog title={`Sign-in addresses: ${row.name}`} ready={uris.length > 0}
+      save={() => api.setRedirectUris(row.id, uris, row.grant_revision ?? undefined)} onClose={onClose} onSaved={onSaved}>
+      <div className="field field-wide">
+        <label className="field-label" htmlFor={id}>Where the app returns after a sign-in, one address per line</label>
+        <textarea id={id} rows={4} className="mono" value={text} onChange={(e) => setText(e.target.value)} spellCheck={false} />
+      </div>
+      <p className="hint">Copy each address exactly as the app shows it. The app keeps its client ID and secret.</p>
+    </EditDialog>
   );
 }
 
@@ -223,21 +275,20 @@ function TokenGrantView({ row, onClose }: { row: CredentialRow; onClose: () => v
   const fields: [string, string][] = [
     ["Saves new notes into", row.source_id ?? "default"],
     ["Sources it reads (granted)", list(row.federated_read)],
-    ["Also reads through its member and groups", refused ?? list(row.also_readable)],
+    ["Also reads through the person it belongs to", refused ?? list(row.also_readable)],
     ["Belongs to", row.member_id ?? "no one"],
-    ["It may", row.scope || "nothing"],
+    ["What it may do", accessWords(row.scope)],
     ["Preset", row.profile ?? "none"],
-    ["Tool set", row.tool_surface ?? "full"],
-    ["Lowest trust it reads", row.min_trust ?? "none"],
-    ["Daily budget (USD)", row.budget_usd_per_day == null ? "unlimited" : String(row.budget_usd_per_day)],
+    ["Tool set", toolSetWords(row.tool_surface ?? null) ?? ""],
+    ["Reads text written by", writerWords(row.min_trust ?? null) ?? ""],
+    ["Daily limit (USD)", row.budget_usd_per_day == null ? "unlimited" : String(row.budget_usd_per_day)],
     ["Whose takes it sees", refused ?? (row.takes_holders_effective ? list(row.takes_holders_effective) : "everyone's")],
-    ["Redirect addresses", "not used by keys"],
   ];
   return (
     <Dialog title={`Permissions: ${row.name}`} onClose={onClose}>
       <p className="text-xs mt-0">
-        What this key may do. Only whoever runs the server changes these (<code>memrain auth permissions</code>); what it
-        can see is chosen below.
+        What it can see is chosen below. The rest is set on the server.{" "}
+        <InfoTip label="Permissions of a key">Whoever runs the server can change these there.</InfoTip>
       </p>
       <dl>
         {fields.map(([label, value]) => (
@@ -252,174 +303,5 @@ function TokenGrantView({ row, onClose }: { row: CredentialRow; onClose: () => v
         <button className="btn btn-primary" onClick={onClose}>Close</button>
       </div>
     </Dialog>
-  );
-}
-
-// One-time secret block: the only place the plaintext ever appears.
-function SecretOnce({ label, value }: { label: string; value: string }) {
-  const [copied, setCopied] = useState(false);
-  const copy = async () => {
-    // A blocked clipboard leaves the text on screen to select by hand.
-    if (await copyText(value)) {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    }
-  };
-  return (
-    <div className="mb-3">
-      <div className="row-between mb-1">
-        <label>{label}</label>
-        <button className="btn btn-secondary text-xs" onClick={copy}>{copied ? "Copied" : "Copy"}</button>
-      </div>
-      <pre className="mono code-out">
-        {value}
-      </pre>
-    </div>
-  );
-}
-
-function MintApiKeyModal({ onClose, onDone, setError }: { onClose: () => void; onDone: () => void; setError: (s: string) => void }) {
-  const [name, setName] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [minted, setMinted] = useState<{ name: string; token: string } | null>(null);
-
-  const submit = async () => {
-    setBusy(true);
-    try {
-      const r = (await withReauth(() => api.mintApiKey(name.trim()))) as { name: string; token: string };
-      setMinted(r);
-      onDone();
-    } catch (e) {
-      setError(String((e as Error).message ?? e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    // Once the key is on screen a stray click outside must not close it: the key is shown only here.
-    <div className="modal-overlay" onClick={minted ? undefined : onClose}>
-      <div className={`modal${minted ? " modal-lg" : ""}`} onClick={(e) => e.stopPropagation()}>
-        <div className="modal-title">{minted ? `Key ${minted.name} created` : "Create a key"}</div>
-        {minted ? (
-          <>
-            <div className="mb-2 text-sm">
-              Copy the key now: it is shown once, and only its hash is kept.
-            </div>
-            <SecretOnce label={`Key: ${minted.name}`} value={minted.token} />
-            <AppSetup cred={{ kind: "token", name: minted.name, token: minted.token }} />
-            <div className="row-end">
-              <button className="btn btn-primary" onClick={onClose}>Done</button>
-            </div>
-          </>
-        ) : (
-          <>
-            <div className="mb-4">
-              <label>Key name</label>
-              <input value={name} onChange={(e) => setName(e.target.value)} placeholder="my-agent" />
-            </div>
-            <div className="row-end">
-              <button className="btn btn-secondary" onClick={onClose}>Cancel</button>
-              <button className="btn btn-primary" disabled={busy || name.trim() === ""} onClick={submit}>
-                {busy ? "Creating…" : "Create key"}
-              </button>
-            </div>
-          </>
-        )}
-      </div>
-    </div>
-  );
-}
-
-function RegisterClientModal({ onClose, onDone, setError }: { onClose: () => void; onDone: () => void; setError: (s: string) => void }) {
-  const [name, setName] = useState("");
-  const [scopes, setScopes] = useState("read");
-  const [redirectUris, setRedirectUris] = useState("");
-  const [ttl, setTtl] = useState("");
-  const [source, setSource] = useState("");
-  const [read, setRead] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [result, setResult] = useState<{ client_id: string; client_secret: string | null; redirect_uris: string[] } | null>(null);
-
-  const submit = async () => {
-    setBusy(true);
-    try {
-      const uris = redirectUris.split(",").map((s) => s.trim()).filter(Boolean);
-      const readIds = read.split(",").map((s) => s.trim()).filter(Boolean);
-      const payload: Record<string, unknown> = { name: name.trim(), scopes: scopes.trim() };
-      if (uris.length > 0) payload.redirect_uris = uris;
-      if (ttl.trim() !== "") payload.token_ttl = Number(ttl.trim());
-      if (source.trim() !== "") payload.source = source.trim();
-      if (readIds.length > 0) payload.read = readIds;
-      const r = (await withReauth(() => api.registerClient(payload))) as { client_id: string; client_secret: string | null };
-      setResult({ ...r, redirect_uris: uris });
-      onDone();
-    } catch (e) {
-      setError(String((e as Error).message ?? e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div className="modal-overlay" onClick={result ? undefined : onClose}>
-      <div className={`modal ${result ? "modal-lg" : "modal-md"}`} onClick={(e) => e.stopPropagation()}>
-        <div className="modal-title">{result ? "App added" : "Add an app"}</div>
-        {result ? (
-          <>
-            <div className="mb-2 text-sm">
-              {result.client_secret
-                ? "Copy the client secret now: it is shown once and cannot be recovered."
-                : "This app has no secret: it proves itself with PKCE when it signs in."}
-            </div>
-            <SecretOnce label="Client ID" value={result.client_id} />
-            {result.client_secret && <SecretOnce label="Client secret" value={result.client_secret} />}
-            <AppSetup cred={{ kind: "oauth", clientId: result.client_id, clientSecret: result.client_secret, redirectUris: result.redirect_uris }} />
-            <div className="row-end">
-              <button className="btn btn-primary" onClick={onClose}>Done</button>
-            </div>
-          </>
-        ) : (
-          <>
-            <div className="mb-3">
-              <label>Client name</label>
-              <input value={name} onChange={(e) => setName(e.target.value)} placeholder="claude-web" />
-            </div>
-            <div className="mb-3">
-              <label>Scopes (space-separated)</label>
-              <input value={scopes} onChange={(e) => setScopes(e.target.value)} placeholder="read write" />
-            </div>
-            <div className="mb-3">
-              <label>Redirect URIs (comma-separated — makes it a browser client)</label>
-              <input value={redirectUris} onChange={(e) => setRedirectUris(e.target.value)} placeholder="https://example.com/callback" />
-              <div className="row mt-1 text-xs">
-                <span className="text-muted">Fill in for</span>
-                {CALLBACK_PRESETS.map((p) => (
-                  <button key={p.label} type="button" className="btn-link" onClick={() => setRedirectUris(mergeUris(redirectUris, p.uris))}>{p.label}</button>
-                ))}
-              </div>
-            </div>
-            <div className="mb-3">
-              <label>Token TTL seconds (optional — empty = server default)</label>
-              <input value={ttl} onChange={(e) => setTtl(e.target.value)} placeholder="3600" />
-            </div>
-            <div className="mb-3">
-              <label>Write source id (optional — default tenant when empty)</label>
-              <input value={source} onChange={(e) => setSource(e.target.value)} placeholder="acme" />
-            </div>
-            <div className="mb-4">
-              <label>Federated read ids (comma-separated, optional)</label>
-              <input value={read} onChange={(e) => setRead(e.target.value)} placeholder="acme, shared" />
-            </div>
-            <div className="row-end">
-              <button className="btn btn-secondary" onClick={onClose}>Cancel</button>
-              <button className="btn btn-primary" disabled={busy || name.trim() === ""} onClick={submit}>
-                {busy ? "Adding…" : "Add app"}
-              </button>
-            </div>
-          </>
-        )}
-      </div>
-    </div>
   );
 }

@@ -31,7 +31,7 @@ import { OperationError } from "./operation-error.ts";
 import { andSourceScope } from "./source-scope.ts";
 import { deadlockSafeTransaction } from "./retry.ts";
 import { hashBody, tombstoneLockKey } from "./pages.ts";
-import { assertMemberWritable, currentWriteFence } from "./member-isolation.ts";
+import { andMemberLineage, assertMemberWritable, currentWriteFence } from "./member-isolation.ts";
 import { purgeSecretOriginals } from "./secret-store.ts";
 import { applyDerivedCleanup, pageMirrorDocIds, planDerivedCleanup, type DerivedCleanupPlan, type DerivedCleanupResult } from "./synthesis/derived-cleanup.ts";
 
@@ -350,8 +350,9 @@ export async function purgeDeletedPages(
     params.push([...new Set(opts.slugs)]);
     slugFilter = ` AND slug = ANY($${params.length}::text[])`;
   }
+  // A page closed to the caller is left out like one that is not there.
   let expiredWhere = `deleted_at IS NOT NULL
-        AND deleted_at < NOW() - ($1 || ' hours')::interval${sourceFilter}${slugFilter}`;
+        AND deleted_at < NOW() - ($1 || ' hours')::interval${sourceFilter}${slugFilter}${andMemberLineage("page", "pages.slug")}`;
   if (opts.dryRun || opts.expectedPlanHash !== undefined) {
     const plan = await engine.query<{ slug: string; deleted_at: string; source_id: string }>(
       `SELECT slug, deleted_at::text AS deleted_at, source_id FROM pages WHERE ${expiredWhere} ORDER BY slug`,
@@ -441,7 +442,7 @@ export async function purgeDeletedPages(
           `SELECT slug, source_id FROM pages
             WHERE slug = $2 AND deleted_at IS NOT NULL
               AND deleted_at::text = $3
-              AND deleted_at < NOW() - ($1 || ' hours')::interval${rowFilter}
+              AND deleted_at < NOW() - ($1 || ' hours')::interval${rowFilter}${andMemberLineage("page", "pages.slug")}
             FOR UPDATE`,
           rowParams,
         );

@@ -30,7 +30,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type { Storage } from "../core/storage.ts";
 import type { Engine } from "../core/engine/interface.ts";
 import { getSource, listSources } from "../core/sources.ts";
-import { brainHealthMetrics } from "../core/source-health.ts";
+import { operationalHealth, sharedBrainHealth } from "../core/source-health.ts";
 import { getCalibrationProfile } from "../core/synthesis/reads.ts";
 import {
   clientGrantSnapshot,
@@ -38,15 +38,18 @@ import {
   GrantNotFoundError,
   GrantPlanChangedError,
   GrantReauthRequiredError,
+  grantNotRevoked,
   GrantValidationError,
   isAllowedRedirectUri,
   InvalidTokenError,
   OAuthProvider,
   patGrantView,
   resolvePatGrant,
+  unboundAllowed,
   validateTokenEndpointAuthMethod,
 } from "../core/oauth-provider.ts";
 import type { GrantChange, TenantMode } from "../core/oauth-provider.ts";
+import { membersAllow } from "../core/members.ts";
 import { isToolSurface } from "../mcp/surface.ts";
 import { isTrustTier } from "../core/trust-tier.ts";
 import { normalizeScopesInput } from "../core/scope.ts";
@@ -229,6 +232,8 @@ const STEP_UP_REQUIRED = new Set<string>([
   "/admin/api/enrollments",
   "/admin/api/set-redirect-uris",
   "/admin/api/update-client-ttl",
+  // The name is what a person sees when an app asks to sign in.
+  "/admin/api/rename-client",
   // Restarting signs every operator out and interrupts the brain for its boot time.
   "/admin/api/system/restart",
 ]);
@@ -261,18 +266,20 @@ async function stepUpRefusal(req: Request, deps: AdminApiDeps): Promise<Response
 }
 /** Log the real cause server-side; return a generic message — don't leak
  *  internal / SQL error text to the client (even an admin one). */
-// The Overview polls full-stats; the health aggregate reads every chunk's text,
-// so polls share one computation per minute instead of each running it.
-const HEALTH_CACHE_MS = 60_000;
-const healthCache = new WeakMap<Engine, { at: number; value: Promise<Awaited<ReturnType<typeof brainHealthMetrics>>> }>();
-function cachedBrainHealth(engine: Engine): ReturnType<typeof brainHealthMetrics> {
-  const hit = healthCache.get(engine);
-  if (hit && Date.now() - hit.at < HEALTH_CACHE_MS) return hit.value;
-  const value = brainHealthMetrics(engine);
-  healthCache.set(engine, { at: Date.now(), value });
-  // A failed computation is not kept: the next poll tries again.
-  value.catch(() => { if (healthCache.get(engine)?.value === value) healthCache.delete(engine); });
-  return value;
+/**
+ * Brain health for the polled full-stats route. When the chunk scan fails, the
+ * coverage figures are null ("could not check") and lag and jobs stay live.
+ */
+async function polledHealth(engine: Engine) {
+  try {
+    return await sharedBrainHealth(engine);
+  } catch (e) {
+    console.error("[admin-api] embed coverage could not be checked:", e instanceof Error ? e.message : e);
+    return {
+      embeddable_chunks: null, embedded_chunks: null, embed_coverage_pct: null, code_chunks: null,
+      ...(await operationalHealth(engine)),
+    };
+  }
 }
 
 function serverError(route: string, e: unknown): Response {
@@ -352,9 +359,11 @@ async function patEffective(provider: OAuthProvider, brain: BrainAccess, id: str
  * Aggregate `mcp_request_log` into a usage map keyed by CREDENTIAL identity
  * (`token_name`). The request logger stamps the OAuth client id (or the
  * legacy PAT name) into `token_name`, so this map joins the credentials
- * table on the Agents page. One grouped scan.
+ * table on the Agents page. One grouped scan of the whole log; `todayOnly`
+ * reads today's rows by their index, for the Status page's poll, and then the
+ * totals are today's too.
  */
-async function usageByTokenName(engine: Engine): Promise<Map<string, GrantUsage>> {
+async function usageByTokenName(engine: Engine, todayOnly: boolean): Promise<Map<string, GrantUsage>> {
   const { rows } = await engine.query<{
     token_name: string;
     requests_today: number | string;
@@ -367,6 +376,7 @@ async function usageByTokenName(engine: Engine): Promise<Map<string, GrantUsage>
             max(created_at)::text AS last_used_at
        FROM mcp_request_log
       WHERE token_name IS NOT NULL AND ${AGENT_CALL}
+        ${todayOnly ? "AND created_at >= date_trunc('day', now())" : ""}
       GROUP BY token_name`,
   );
   const map = new Map<string, GrantUsage>();
@@ -454,7 +464,7 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
     });
     if (r) return r;
   }
-  if (p.startsWith("/admin/api/write-gate/") || p.startsWith("/admin/api/trust/")) {
+  if (p.startsWith("/admin/api/write-gate/") || p.startsWith("/admin/api/trust/") || p.startsWith("/admin/api/review/")) {
     const r = await handleAdminApprovals(req, url, deps.storage).catch((e: unknown) => serverError("write-gate", e));
     if (r) return r;
   }
@@ -558,7 +568,7 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
   // `?counts=0` skips the whole-table counts for the frequent health poll.
   if (p === "/admin/api/full-stats" && req.method === "GET") {
     try {
-      const health = await cachedBrainHealth(engine);
+      const health = await polledHealth(engine);
       if (url.searchParams.get("counts") === "0") return Response.json({ health, counts: null });
       const counts = await engine.query<{
         documents: number;
@@ -589,7 +599,8 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
   // to its own `last_used_at` column (bumped by the legacy verify path).
   if (p === "/admin/api/agents" && req.method === "GET") {
     try {
-      const usage = await usageByTokenName(engine);
+      // The Status page polls with grants=0 and shows today's calls only.
+      const usage = await usageByTokenName(engine, url.searchParams.get("grants") === "0");
       const clients = await engine.query<{
         id: string;
         name: string;
@@ -638,11 +649,13 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
       const provider = new OAuthProvider({ engine });
       const brain = await readBrainAccess(engine);
       const grants = keys.rows.map((k) => patGrantView(k));
-      // shortcut: one verifier resolve per token; fine for a handful of tokens, batch it if a brain holds hundreds.
-      const effective = await Promise.all(keys.rows.map((k, i) => patEffective(provider, brain, String(k.id), grants[i]!.read_sources)));
+      // One verifier resolve per token, several reads each. The Status page polls
+      // this route for names and usage only, so it asks for them with grants=0.
+      const effective = url.searchParams.get("grants") === "0" ? []
+        : await Promise.all(keys.rows.map((k, i) => patEffective(provider, brain, String(k.id), grants[i]!.read_sources)));
       const agents = [
         ...clients.rows.map((c) => ({ auth_type: "oauth" as const, ...c, usage: usage.get(c.id) ?? EMPTY_USAGE })),
-        ...keys.rows.map((k, i): PatAgentRow => {
+        ...keys.rows.map((k, i): Omit<PatAgentRow, keyof PatEffective> & Partial<PatEffective> => {
           const u = usage.get(k.name) ?? EMPTY_USAGE;
           const grant = grants[i]!;
           return {
@@ -666,11 +679,13 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
             min_trust: k.min_trust,
             budget_usd_per_day: k.budget_usd_per_day == null ? null : Number(k.budget_usd_per_day),
             takes_holders: grant.takes_holders,
-            ...effective[i]!,
+            ...effective[i],
           };
         }),
       ];
-      return Response.json({ count: agents.length, agents });
+      // What "Add an app" offers under Advanced: where a new app saves, and what else it reads.
+      const sources = (await listSources(engine)).map((s) => ({ id: s.id, name: s.description ?? s.id }));
+      return Response.json({ count: agents.length, agents, sources });
     } catch (e) {
       return serverError("agents", e);
     }
@@ -949,6 +964,30 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
       return Response.json({ ok: true, client_id: body.client_id, token_ttl: ttl });
     } catch (e) {
       return serverError("update-client-ttl", e);
+    }
+  }
+
+  // POST /admin/api/rename-client — the name shown for an app; its id, secret and rights stay.
+  // 409 when the app no longer has `previous_name`: someone renamed it meanwhile.
+  if (p === "/admin/api/rename-client" && req.method === "POST") {
+    let body: { client_id?: unknown; name?: unknown; previous_name?: unknown };
+    try {
+      body = (await req.json()) as typeof body;
+    } catch {
+      return badRequest("invalid JSON body");
+    }
+    if (body === null || typeof body !== "object" || Array.isArray(body)) return badRequest("body must be an object");
+    if (typeof body.previous_name !== "string") return badRequest("previous_name required");
+    if (typeof body.client_id !== "string" || body.client_id.length === 0) return badRequest("client_id required");
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (name === "" || name.length > 100) return badRequest("name must be 1 to 100 characters");
+    try {
+      const done = await new OAuthProvider({ engine }).renameClient(body.client_id, name, body.previous_name);
+      if (done === "not_found") return Response.json({ error: `no client "${body.client_id}"` }, { status: 404 });
+      if (done === "changed") return Response.json({ error: "conflict" }, { status: 409 });
+      return Response.json({ ok: true, client_id: body.client_id, name });
+    } catch (e) {
+      return serverError("rename-client", e);
     }
   }
 
@@ -1576,18 +1615,30 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
     }
   }
 
-  // GET /admin/api/health-indicators — token-expiry + error-rate tiles.
+  // GET /admin/api/health-indicators — app access about to end + error-rate tiles.
+  // Access ends for an app whose newest sign-in (refresh token) runs out unused,
+  // and for a key with an end date. Access tokens never count: the app renews
+  // them itself. Neither does anything issued for 7 days or less (a worker
+  // token): it is meant to end. What the verifier refuses for its member has
+  // ended already.
   if (p === "/admin/api/health-indicators" && req.method === "GET") {
     try {
       const r = await engine.query<{
-        tokens_expiring_24h: number;
+        access_ending_7d: number;
         total_24h: number;
         errors_24h: number;
       }>(
         `SELECT
-           (SELECT count(*)::int FROM oauth_tokens WHERE token_type = 'access' AND revoked_at IS NULL
-               AND expires_at > extract(epoch FROM now())
-               AND expires_at <= extract(epoch FROM now() + interval '24 hours')) AS tokens_expiring_24h,
+           (SELECT count(*)::int FROM (
+              (SELECT DISTINCT ON (client_id) created_at, to_timestamp(expires_at) AS ends_at FROM oauth_tokens
+               WHERE token_type = 'refresh' AND revoked_at IS NULL AND expires_at > extract(epoch FROM now())
+                 AND ${grantNotRevoked("oauth_tokens")} AND ${unboundAllowed("oauth_tokens")}
+                 AND EXISTS (SELECT 1 FROM oauth_clients c LEFT JOIN oauth_enrollments e ON oauth_tokens.grant_bound AND e.id = oauth_tokens.grant_id
+                              WHERE c.client_id = oauth_tokens.client_id AND c.deleted_at IS NULL AND ${membersAllow("e.member_id", "c.member_id")})
+               ORDER BY client_id, expires_at DESC)
+              UNION ALL
+              SELECT created_at, expires_at FROM access_tokens WHERE revoked_at IS NULL AND expires_at > now() AND ${membersAllow("access_tokens.member_id")}
+            ) live WHERE ends_at <= now() + interval '7 days' AND ends_at - created_at > interval '7 days') AS access_ending_7d,
            (SELECT count(*)::int FROM mcp_request_log WHERE created_at > now() - interval '24 hours'
                AND ${NOT_PANEL_ROW} AND ${AGENT_CALL}) AS total_24h,
            (SELECT count(*)::int FROM mcp_request_log WHERE created_at > now() - interval '24 hours'
@@ -1597,7 +1648,7 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
       const total = row?.total_24h ?? 0;
       const errRate = total > 0 ? ((row?.errors_24h ?? 0) / total) * 100 : 0;
       return Response.json({
-        tokens_expiring_24h: row?.tokens_expiring_24h ?? 0,
+        access_ending_7d: row?.access_ending_7d ?? 0,
         error_rate_24h: Math.round(errRate * 10) / 10,
       });
     } catch (e) {

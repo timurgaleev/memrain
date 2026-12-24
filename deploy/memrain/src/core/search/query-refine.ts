@@ -35,7 +35,11 @@ export interface QueryRefineOptions {
    * when unset — whole-brain behaviour, as today.
    */
   sourceIds?: readonly string[];
-  /** Forwarded onto the underlying hybrid searches (e.g. onCapture). */
+  /**
+   * Forwarded onto the underlying hybrid searches (e.g. onCapture). The fusion
+   * sets the order, so a caller takes the primary search's superseded stage
+   * (`deferSuperseded`) and runs it on the rows it returns.
+   */
   search?: SearchOptions;
 }
 
@@ -62,7 +66,7 @@ export async function queryRefine(
   // No refine term → behave exactly like search, trimmed to k.
   if (trimmedRefine.length === 0) return primary.slice(0, k);
 
-  const refined = await hybridSearch(storage, trimmedRefine, baseOpts);
+  const refined = await hybridSearch(storage, trimmedRefine, { ...baseOpts, deferSuperseded: () => {} });
 
   // Index the primary hits by chunkId — they own the candidate set + payloads.
   const byId = new Map<string, SearchHit>();

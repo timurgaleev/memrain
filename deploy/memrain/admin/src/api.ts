@@ -61,15 +61,17 @@ export const api = {
   dismissResume: () => apiFetch("/admin/api/dismiss-resume", { method: "POST" }),
   // The corpus counts scan whole tables; the 30 s health poll leaves them out.
   fullStats: (counts = true) => apiFetch(counts ? "/admin/api/full-stats" : "/admin/api/full-stats?counts=0"),
-  agents: () => apiFetch("/admin/api/agents"),
+  // Resolving what each key reads costs several lookups per key; the 30 s poll leaves it out.
+  agents: (grants = true) => apiFetch(grants ? "/admin/api/agents" : "/admin/api/agents?grants=0"),
   // Minting and re-pointing credentials need a passkey step-up: these keep the
   // typed reauth_required code so callers can wrap them in withReauth.
-  mintApiKey: (name: string) => sessionCall<unknown>("/admin/api/api-keys", post({ name })),
+  mintApiKey: (name: string, scopes: string[]) => sessionCall<unknown>("/admin/api/api-keys", post({ name, scopes })),
   revokeApiKey: (name: string) =>
     apiFetch("/admin/api/api-keys/revoke", { method: "POST", body: JSON.stringify({ name }) }),
   registerClient: (payload: Record<string, unknown>) => sessionCall<unknown>("/admin/api/register-client", post(payload)),
   updateClientTtl: (client_id: string, token_ttl: number | null) =>
     sessionCall<unknown>("/admin/api/update-client-ttl", post({ client_id, token_ttl })),
+  renameClient: (client_id: string, name: string, previous_name: string) => sessionCall<unknown>("/admin/api/rename-client", post({ client_id, name, previous_name })),
   revokeClient: (client_id: string) =>
     apiFetch("/admin/api/revoke-client", { method: "POST", body: JSON.stringify({ client_id }) }),
   setRedirectUris: (client_id: string, redirect_uris: string[], expected_revision?: number) =>

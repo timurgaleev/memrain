@@ -490,7 +490,6 @@ deploy/memrain/tests/transcripts_ingest.test.ts|COMPAT-TEST|9|covers legacy name
 deploy/memrain/tests/transcripts_session_logs.test.ts|COMPAT-TEST|6|covers legacy names or legacy data (may also carry incidental pre-rename test strings)
 deploy/memrain/tests/traverse_graph.test.ts|COMPAT-TEST|1|incidental: pre-rename temp-dir prefix only; no legacy behaviour under test
 deploy/memrain/tests/trigger_body_equivalence.test.ts|COMPAT-TEST|6|covers legacy names or legacy data (may also carry incidental pre-rename test strings)
-deploy/memrain/tests/two_layer_cache.test.ts|COMPAT-TEST|1|incidental: pre-rename temp-dir prefix only; no legacy behaviour under test
 deploy/memrain/tests/typed_links.test.ts|COMPAT-TEST|1|incidental: pre-rename temp-dir prefix only; no legacy behaviour under test
 deploy/memrain/tests/usage_insights.test.ts|COMPAT-TEST|2|incidental: pre-rename temp-dir prefix only; no legacy behaviour under test
 deploy/memrain/tests/v1163_paths_post_migration.test.ts|COMPAT-TEST|10|covers legacy names or legacy data (may also carry incidental pre-rename test strings)

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { api, passkeyApi } from "../api";
 import { errorCodeOf, normalizeRecoveryInput, passkeyErrorCopy, setEnrollSource } from "../lib/passkey.ts";
+import { PublicAddressTip } from "../components/PublicAddressTip.tsx";
 import { authenticate, failureCode, passkeysUsableHere } from "../lib/passkey-ceremony.ts";
 
 type PasskeyState = "checking" | "ready" | "unconfigured" | "unsupported";
@@ -43,7 +44,7 @@ export function LoginPage({ onLogin }: { onLogin: () => void }) {
       setToken(""); // don't persist — the cookie is the session now
       onLogin();
     } catch {
-      setError("Invalid token.");
+      setError("That token is not right.");
     } finally {
       setLoading(false);
     }
@@ -94,20 +95,21 @@ export function LoginPage({ onLogin }: { onLogin: () => void }) {
     <div className="login-page">
       <div className="login-box">
         <div className="login-logo">memrain</div>
+        <h1 className="login-title">Sign in</h1>
 
         {passkey === "ready" && (
           <div className="mb-5">
             <button className="btn btn-primary w-full" onClick={signInWithPasskey} disabled={signingIn}>
-              {signingIn ? "Waiting for your passkey..." : "Sign in with passkey"}
+              {signingIn ? "Waiting for your passkey…" : "Sign in with a passkey"}
             </button>
             {passkeyError && <div className="login-error" role="alert">{passkeyError}</div>}
             <div className="login-hint">Uses your device's fingerprint, face or screen lock. Nothing to type.</div>
-            <div className="login-hint mt-1">First time here? Open the setup link your operator sent you.</div>
+            <div className="login-hint mt-1">First time here? Open the setup link you were sent.</div>
           </div>
         )}
         {passkey === "unconfigured" && (
           <div className="notice mb-5">
-            Passkey sign-in is not set up on this server yet. The operator needs to set MEMRAIN_PUBLIC_URL.
+            Passkeys do not work here yet: this brain has no web address set. Use the option below. <PublicAddressTip />
           </div>
         )}
         {passkey === "unsupported" && (
@@ -136,7 +138,7 @@ export function LoginPage({ onLogin }: { onLogin: () => void }) {
                 />
               </div>
               <button className="btn btn-secondary w-full" disabled={codeBusy || code.trim() === ""}>
-                {codeBusy ? "Checking..." : "Continue"}
+                {codeBusy ? "Checking…" : "Continue"}
               </button>
               {codeError && <div className="login-error" role="alert">{codeError}</div>}
               <div className="login-hint">You will create a new passkey next. The code is used up once the passkey is created.</div>
@@ -146,37 +148,37 @@ export function LoginPage({ onLogin }: { onLogin: () => void }) {
 
         <details className="mb-4" open={passkey === "unconfigured" || undefined}>
           <summary className="summary-muted">
-            Operator access
+            Other ways to sign in
           </summary>
           <div className="mt-3">
             <div className="consent-panel text-sm text-secondary">
-              <div className="strong mb-2 operator-title">This is a protected dashboard</div>
-              Ask your AI agent for the admin login link:
+              Ask an AI app that is already connected to this brain:
               <div className="operator-ask">
                 "Give me the memrain admin login link"
               </div>
               <div className="mt-2 text-xs text-muted">
-                Each link is single-use. Your agent generates a fresh one each time.
+                It answers with a link that signs you in once.
               </div>
             </div>
 
             <details className="mb-4">
               <summary className="summary-muted">
-                Or paste bootstrap token manually
+                Use the server's admin token
               </summary>
               <form onSubmit={handleSubmit} className="mt-3">
                 <div className="mb-3">
+                  <label htmlFor="login-token">Admin token</label>
                   <input
+                    id="login-token"
                     type="password"
-                    placeholder="Admin Token"
                     value={token}
                     onChange={(e) => setToken(e.target.value)}
                   />
                 </div>
-                <button className="btn btn-primary w-full" disabled={loading}>
-                  {loading ? "Authenticating..." : "Submit"}
+                <button className="btn btn-primary w-full" disabled={loading || token.trim() === ""}>
+                  {loading ? "Signing in…" : "Sign in"}
                 </button>
-                {error && <div className="login-error">{error}</div>}
+                {error && <div className="login-error" role="alert">{error}</div>}
               </form>
             </details>
           </div>

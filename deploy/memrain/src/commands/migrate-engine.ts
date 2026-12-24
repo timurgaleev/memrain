@@ -6,7 +6,8 @@
  *   2. Read both catalogs and copy every public table in FK order (column
  *      intersection, generated columns skipped), keyset-batched, with
  *      triggers and FK checks off so no insert rewrites a copied row.
- *      Keyed tables upsert, so a re-run resumes and converges.
+ *      Keyed tables upsert, so a re-run with `--resume` converges; without
+ *      it a destination that holds pages is refused.
  *   3. Verify each table by row count and content hash; any mismatch,
  *      missing table, failed table or source-only column makes the run
  *      fail (exit 1).
@@ -49,6 +50,8 @@ export interface MigrateEngineOptions {
   batchSize?: number;
   /** Pass when a source column the destination lacks may be dropped. */
   allowDroppedColumns?: boolean;
+  /** Go on with a copy that stopped before it finished: the destination may hold pages. */
+  resume?: boolean;
 }
 
 export type Endpoint =
@@ -132,9 +135,11 @@ function openEngine(ep: Endpoint): Engine {
  * A destination Memrain already started on holds the new-install defaults
  * (core/fresh-install.ts): settings with a `boot` Change history row and
  * switched-on background tasks. The copy upserts, so they would stay on
- * wherever the source left them unset. Such a destination is refused; rows the
- * source holds itself (a new source brain, or a retry after a full copy) are not
- * counted against it.
+ * wherever the source left them unset. Any start also writes `config` rows that
+ * say what was already done to that brain's rows (core/owner-only.ts: private
+ * origins recorded); left over the copied rows, one would keep the next start
+ * from doing it. Such a destination is refused; rows the source holds itself (a
+ * new source brain, or a retry after a full copy) are not counted against it.
  */
 export async function assertNotStartedAsNewBrain(src: Engine, dst: Engine): Promise<void> {
   const keys = async (e: Engine, sql: string, params: unknown[] = []) =>
@@ -142,14 +147,33 @@ export async function assertNotStartedAsNewBrain(src: Engine, dst: Engine): Prom
   const bootSql = `SELECT to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US') || '|' || coalesce(key, '') AS k
                      FROM settings_audit WHERE via = 'boot' AND actor = $1`;
   const tasksSql = `SELECT daemon || '|' || source_id AS k FROM daemon_controls`;
+  const configSql = `SELECT key AS k FROM config`;
   const srcBoot = await keys(src, bootSql, [FRESH_INSTALL_ACTOR]);
   const srcTasks = await keys(src, tasksSql);
+  const srcConfig = await keys(src, configSql);
   const extraBoot = [...(await keys(dst, bootSql, [FRESH_INSTALL_ACTOR]))].filter((k) => !srcBoot.has(k));
   const extraTasks = [...(await keys(dst, tasksSql))].filter((k) => !srcTasks.has(k));
-  if (extraBoot.length + extraTasks.length > 0) {
-    throw new Error("the destination was started as a new brain before the copy (it holds settings or background-task switches the source does not); "
+  const extraConfig = [...(await keys(dst, configSql))].filter((k) => !srcConfig.has(k));
+  if (extraBoot.length + extraTasks.length + extraConfig.length > 0) {
+    throw new Error("the destination was started as a new brain before the copy (it holds settings, background-task switches or startup records the source does not); "
       + "copy into an empty database that Memrain has not started on, or drop and recreate this one first");
   }
+}
+
+/**
+ * A copy writes the source's version over every row the destination holds, and
+ * writes back what was deleted there, also when only the record of a purged
+ * page is left. Nothing in the rows tells a copy that stopped halfway from a
+ * brain in use, so going on with one is the operator's word.
+ */
+export async function assertNoPages(dst: Engine): Promise<void> {
+  const held = await dst.query(
+    `SELECT 1 WHERE EXISTS (SELECT 1 FROM pages) OR EXISTS (SELECT 1 FROM page_versions)
+        OR EXISTS (SELECT 1 FROM page_purges) OR EXISTS (SELECT 1 FROM page_version_pruned_hashes)`,
+  );
+  if (held.rows.length === 0) return;
+  throw new Error("the destination already holds pages, or a record of deleted ones; copying would undo every change and deletion made there. Copy into an empty database. "
+    + "Only to go on with a copy (it stopped halfway, or --tables left some out), and when Memrain has not started on the destination since, add --resume");
 }
 
 export async function runMigrateEngine(opts: MigrateEngineOptions): Promise<CopySummary> {
@@ -169,6 +193,7 @@ export async function runMigrateEngine(opts: MigrateEngineOptions): Promise<Copy
       const m = await runMigrations(dst);
       console.error(`  applied=${m.applied.length} skipped=${m.skipped}`);
       await assertNotStartedAsNewBrain(src, dst);
+      if (!opts.resume) await assertNoPages(dst);
     }
 
     const summary = await copyEngine(src, dst, {

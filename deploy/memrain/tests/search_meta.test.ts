@@ -210,6 +210,20 @@ describe("hybridSearch onMeta", () => {
     expect(hit!.degraded).toEqual([]);
   });
 
+  // Value: protects=an ordering the reranker never made is not served as the reranked one;
+  // fails_when=a refused or failed rerank call reports a healthy search and its order is cached.
+  it("a failed rerank is reported and its fused order is never cached", async () => {
+    const q = "zigbee pairing";
+    // No AWS identity in tests: the call fails before it leaves the machine.
+    for (let i = 0; i < 3; i++) {
+      const { hits, meta } = await searchWithMeta(q, { embedQuery: deterministicEmbedQuery, rerank: true });
+      expect(hits.length).toBeGreaterThan(1);
+      expect(meta.degraded).toEqual(["rerank_skipped"]);
+      expect(meta.cache).toBe("miss");
+      await Bun.sleep(50);
+    }
+  });
+
   it("a keyword_zero ranking is never cached, so no hit replays it as clean", async () => {
     const q = "qqvx unmatched wording";
     const first = await searchWithMeta(q, { embedQuery: deterministicEmbedQuery });

@@ -22,6 +22,7 @@
 
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { Engine } from "./engine/interface.ts";
+import { recordAuthEvent } from "./admin-passkey-store.ts";
 import { effectiveReadSourceIds, type PrincipalRef } from "./auth-info.ts";
 import { isTrustTier, trustRank, type TrustTier } from "./trust-tier.ts";
 import { isToolSurface, type ToolSurface } from "../mcp/surface.ts";
@@ -373,7 +374,7 @@ function legacyGrantRevoked(t: string): string {
  * WHERE clause for an oauth_codes / oauth_tokens row: false once the enrollment
  * its grant was redeemed from is revoked. An unbound row is unaffected.
  */
-function grantNotRevoked(t: "oauth_codes" | "oauth_tokens"): string {
+export function grantNotRevoked(t: "oauth_codes" | "oauth_tokens"): string {
   return `(NOT ${t}.grant_bound OR (${t}.grant_id IS NULL AND NOT ${legacyGrantRevoked(t)}) OR (${t}.grant_id IS NOT NULL AND NOT EXISTS (
   SELECT 1 FROM oauth_enrollments e WHERE e.id = ${t}.grant_id AND e.revoked_at IS NOT NULL)))`;
 }
@@ -385,7 +386,7 @@ function grantNotRevoked(t: "oauth_codes" | "oauth_tokens"): string {
  * token under one predates a rescope to enrollment mode, and redeeming it would
  * put the client row's tenant on a session no enrollment approved.
  */
-function unboundAllowed(t: "oauth_codes" | "oauth_tokens"): string {
+export function unboundAllowed(t: "oauth_codes" | "oauth_tokens"): string {
   return `(${t}.grant_bound OR NOT EXISTS (
   SELECT 1 FROM oauth_clients uc WHERE uc.client_id = ${t}.client_id AND uc.tenant_mode = 'enrollment'))`;
 }
@@ -2016,6 +2017,26 @@ export class OAuthProvider {
   }
 
   /**
+   * Change the name people see for a client. A name is not part of the grant,
+   * so the revision stays and a sign-in under way still completes; the rename
+   * goes into the security log. `changed` when the name is no longer `previous`.
+   */
+  async renameClient(clientId: string, name: string, previous: string): Promise<"ok" | "not_found" | "changed"> {
+    return this.engine.transaction(async (tx) => {
+      const locked = await tx.query<{ client_name: string }>(
+        // scope: operator-only an operator rename locks one client row by id
+        "SELECT client_name FROM oauth_clients WHERE client_id = $1 AND deleted_at IS NULL FOR UPDATE", [clientId]);
+      const row = locked.rows[0];
+      if (!row) return "not_found";
+      if (row.client_name !== previous) return "changed";
+      if (name === previous) return "ok";
+      await tx.query("UPDATE oauth_clients SET client_name = $2 WHERE client_id = $1", [clientId, name]);
+      await recordAuthEvent(tx, { event: "client.renamed", outcome: "ok", via: "panel", credential: clientId, reason: `${previous} -> ${name}` });
+      return "ok";
+    });
+  }
+
+  /**
    * Record which grant profile a client was expanded from and the tool surface
    * it sets. The profile grants nothing itself, but the surface is part of the
    * grant, so this is revision-bumped and audited too.
@@ -2061,7 +2082,7 @@ export class OAuthProvider {
       }>(
         // scope: operator-only an operator grant write locks one client row by id
         `SELECT source_id, federated_read, bound_slug_prefixes, tenant_mode, scope, tool_surface,
-                budget_usd_per_day, min_trust, token_ttl, profile, profile_catalog_version
+                budget_usd_per_day, min_trust, token_ttl, profile, profile_catalog_version, client_name
            FROM oauth_clients
           WHERE client_id = $1 AND deleted_at IS NULL
           FOR UPDATE`,

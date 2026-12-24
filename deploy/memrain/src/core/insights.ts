@@ -17,7 +17,7 @@
  * Tables: pages (015), links (016), timeline_events (017), entity_facts (018 +
  * 037 metadata). No schema change — all columns queried already exist.
  */
-import { andMemberLineage } from "./member-isolation.ts";
+import { andMemberLineage, worldOrOwnSql } from "./member-isolation.ts";
 import { andFolderLinkEnds, andFolderPage, andFolderTest } from "./folder-access.ts";
 import { ownerOnlyLineageSql } from "./owner-only.ts";
 import { factRemoteEligibleSql } from "./fact-visibility.ts";
@@ -679,7 +679,7 @@ export async function findTrajectory(
   }
   // A non-owner remote read: no fact or timeline row derived from an owner-only source.
   if (opts.remote) {
-    factBounds += ` AND f.visibility = 'world' AND ${factRemoteEligibleSql("f")}`;
+    factBounds += ` AND ${worldOrOwnSql("f")} AND ${factRemoteEligibleSql("f")}`;
     eventBounds += ` AND ${ownerOnlyLineageSql("timeline", "ev.id")}`;
   }
   factBounds += andMemberLineage("fact", "f.id");

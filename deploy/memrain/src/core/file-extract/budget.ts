@@ -6,7 +6,7 @@
  * `{ ok: false }` result, so nothing here escapes to a caller.
  */
 
-export type ExtractFailureCode = "unsupported" | "oversize" | "encrypted" | "corrupt" | "timeout" | "empty";
+export type ExtractFailureCode = "unsupported" | "oversize" | "encrypted" | "corrupt" | "timeout" | "empty" | "cut_short";
 
 export class ExtractFailure extends Error {
   constructor(readonly code: ExtractFailureCode, message: string) {

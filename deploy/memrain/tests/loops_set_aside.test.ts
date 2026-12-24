@@ -149,7 +149,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
   // Value: protects=the promises Memrain set aside as too old or as automated mail being visible and reversible;
   // fails_when=they are missing from Set aside by Memrain, show no reason, Bring back fails, the next sweep closes the
   // brought-back promise again, or an old header-detected loop gone stale is listed.
-  it("lists read-out promises set aside as stale or transactional under Set aside by Memrain, and brings them back for good", async () => {
+  it("lists read-out promises set aside as stale, transactional or settled under Set aside by Memrain, and brings them back for good", async () => {
     const insert = async (closedBy: string, status: string, reason: string, detector = "llm_extract") => {
       const slug = `voicenotes/sa${n}`;
       await putPage(db.storage, { slug, markdown_body: "x", title: "x", source_id: "person-ora" });
@@ -164,12 +164,14 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     };
     const stale = await insert("staleness", "stale", "older than 7 days with no follow-up");
     const auto = await insert("transactional", "dropped", "automated or transactional mail");
+    const settled = await insert("llm_resolved", "done", "Bob asked for it on Monday");
     const oldHeader = await insert("staleness", "stale", "x", "deterministic");
     const judged = await (await admin("/admin/api/loops/set-aside?kind=judge")).json() as Page;
-    expect(judged.items.filter((i) => [stale, auto, oldHeader].includes(i.id)).map((i) => [i.id, i.reason, i.closed_by])).toEqual([
-      [auto, "automated or transactional mail", "memrain"], [stale, "older than 7 days with no follow-up", "memrain"],
+    expect(judged.items.filter((i) => [stale, auto, settled, oldHeader].includes(i.id)).map((i) => [i.id, i.reason, i.closed_by])).toEqual([
+      [settled, "looks settled by a later message", "memrain"], [auto, "automated or transactional mail", "memrain"], [stale, "older than 7 days with no follow-up", "memrain"],
     ]);
     expect((await admin("/admin/api/loops/set-aside/bring-back", { id: stale })).status).toBe(200);
+    expect((await admin("/admin/api/loops/set-aside/bring-back", { id: settled })).status).toBe(200);
     expect((await admin("/admin/api/loops/set-aside/bring-back", { id: oldHeader })).status).toBe(404);
     await sweepLoops(e, "person-ora");
     expect((await row(stale)).status).toBe("open");

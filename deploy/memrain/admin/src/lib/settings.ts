@@ -2,7 +2,7 @@
 // and origin read to the owner, search, filters and grouping. No DOM, so the
 // root test runner can load it.
 import type { RouteName } from "./route.ts";
-import { daemonLabel } from "./automation.ts";
+import { workName } from "./work-names.ts";
 
 export type SettingClass = "secret" | "infra" | "behaviour" | "dead";
 export type SettingOrigin = "env" | "env_empty" | "db" | "default";
@@ -42,6 +42,9 @@ export interface SettingView {
   invalid?: string;
 }
 
+/** Said on every page that edits settings while the server ignores the saved ones. */
+export const SETTINGS_OFF = "The server is set to ignore everything saved in this panel, so a change made here has no effect. Whoever runs the server can turn that off.";
+
 /** One change sent to POST /admin/api/settings. */
 export interface SettingChangeBody {
   key: string;
@@ -80,12 +83,6 @@ export interface SettingsReport {
   safe_boot?: { safe_mode: boolean; known_good_at: string | null; known_good_revision?: number | null } | null;
 }
 
-/** The alert switches and their thresholds, and the other notification settings, for the Notifications page. */
-export function notificationSettings(list: readonly SettingView[]): SettingView[] {
-  return list.filter((s) => s.class !== "dead" && (s.domain === "alerts" || s.key.startsWith("MEMRAIN_NOTIF")))
-    .sort((a, b) => a.key.localeCompare(b.key));
-}
-
 /** The brain-wide daily budget, then every daemon and paid-path cap, for the Autonomy page. */
 export function capSettings(list: readonly SettingView[]): SettingView[] {
   const caps = list.filter((s) => s.scope === "per_daemon" || s.scope === "per_spend_path").sort((a, b) => a.key.localeCompare(b.key));
@@ -121,12 +118,25 @@ function flagOf(v: string): boolean | null {
   return null;
 }
 
+/**
+ * A documented default as a value to show. The reference writes some as a note
+ * ("90 (0 = keep forever)", "MEMRAIN_TIMEZONE, else Europe/Berlin"): only the
+ * value is kept, and one worked out elsewhere reads "Automatic".
+ */
+export function defaultText(d: string | null): string {
+  const t = (d ?? "").replaceAll("`", "").trim();
+  if (t === "" || /^built-in\b/.test(t)) return "Built-in";
+  if (/^\(?(?:unset|empty|none)\b/.test(t)) return "Not set";
+  if (/^MEMRAIN_|^(?:per|from|derived|utility)\b/.test(t)) return "Automatic";
+  return t.replace(/ \(.*$/, "");
+}
+
 /** What the setting is now, in words: ON/OFF for a switch, Set/Not set for a secret, else the value. */
 export function stateText(s: SettingView): { text: string; tone: StateTone } {
   if (s.class === "secret") return s.set ? { text: "Set", tone: "on" } : { text: "Not set", tone: "off" };
   if (s.origin === "env_empty") return { text: "Empty", tone: "muted" };
-  const shown = s.value ?? s.default;
-  if (shown === null || shown === "") return { text: "Built-in", tone: "muted" };
+  const shown = s.value ?? defaultText(s.default);
+  if (shown === "" || (s.value === null && /^(?:Built-in|Automatic|Not set)$/.test(shown))) return { text: shown || "Built-in", tone: "muted" };
   if (s.type === "flag") {
     const on = flagOf(shown);
     if (on !== null) return on ? { text: "ON", tone: "on" } : { text: "OFF", tone: "off" };
@@ -134,28 +144,31 @@ export function stateText(s: SettingView): { text: string; tone: StateTone } {
   return { text: shown, tone: "value" };
 }
 
+/** Where a value comes from, in the owner's words; the same words on every page that shows a setting. */
 export function originLabel(s: SettingView): string {
   switch (s.lockReason) {
     case "secret": return "Secret";
-    case "env_only": return "Environment only";
-    case "environment": return s.origin === "env_empty" ? "Locked by environment (empty)" : "Locked by environment";
-    default: return s.origin === "db" ? "Database" : "Default";
+    case "env_only":
+    case "environment": return "Set on the server";
+    default:
+      if (s.origin === "env" || s.origin === "env_empty") return "Set on the server";
+      return s.origin === "db" ? (s.setAtInstall ? "Set at install" : "Changed here") : "Default";
   }
 }
 
 /** Why the setting cannot be changed here and what would change that; null when nothing locks it. */
 export function lockText(s: SettingView): string | null {
-  const row = s.dbValue === null ? "" : ` The database value (${s.dbValue}) is ignored.`;
+  const row = s.dbValue === null ? "" : ` The value saved here (${s.dbValue}) is not used.`;
   switch (s.lockReason) {
     case "secret":
-      return `A secret: only whether it is set is shown.${s.source ? ` The server fetches it from ${s.source} unless the host names another secret.` : ""}`;
+      return `A secret, so this page shows only whether it is set.${s.source ? ` The server reads it from ${s.source}, unless it is told to read another one.` : ""}`;
     case "env_only":
-      return `Only the server environment can set this: it is read before the database, or it guards security.${row}`;
+      return `This can be set only in the server's own configuration: it is needed before Memrain starts, or it protects your data.${row}`;
     case "environment":
       return (s.origin === "env_empty"
-        ? "The server environment sets this to an empty value, so it behaves as the default."
-        : "The server environment sets this.") +
-        `${row} To manage it here, remove it from the host .env file and the compose environment: block.`;
+        ? "The server's own configuration holds an empty value for this, so the default is used."
+        : "The server's own configuration sets this, and that wins over this page.") +
+        `${row} To change it here, take ${s.key} out of the server's .env file and its compose file first.`;
     default:
       return null;
   }
@@ -213,13 +226,12 @@ export type SettingsFilter = "all" | "changed" | "locked" | "pending";
 
 /** Server labels made plain: the per-task and per-feature caps and a few terse alert names. */
 export function plainLabel(label: string): string {
-  const daemon = /^Daemon (\S+): most USD per day$/.exec(label);
-  if (daemon) return `${daemonLabel(daemon[1]!)}: most it may spend a day (USD)`;
-  const path = /^Paid path (\S+): most USD per day$/.exec(label);
-  if (path) return `Paid feature ${path[1]}: most it may spend a day (USD)`;
+  const cap = /^(?:Daemon|Paid path) (\S+): most USD per (day|run)$/.exec(label);
+  if (cap) return `${workName(cap[1]!)}: most it may spend a ${cap[2]} (USD)`;
   return PLAIN[label] ?? label;
 }
 const PLAIN: Record<string, string> = {
+  "Daily budget (USD)": "Most Memrain may spend on AI a day (USD)",
   "Alert: disk space low": "Warn when disk space is low",
   "Alert disk low percent": "Warn when free disk space is below (%)",
   "Notifications retention days": "Keep closed notifications for (days)",
@@ -255,7 +267,7 @@ const GROUPS: readonly [string, string][] = [
   ["connectors", "Connectors"],
   ["cycle", "Background work"],
   ["ingest", "Ingest & indexing"],
-  ["spend", "Spend & budgets"],
+  ["spend", "Spend & limits"],
   ["security", "Security"],
   ["system", "Server & infrastructure"],
   ["other", "Other"],
@@ -280,15 +292,15 @@ export interface RelatedHit { terms: readonly string[]; title: string; route: Ro
 const RELATED: readonly RelatedHit[] = [
   {
     terms: ["grant", "grants", "credential", "credentials", "token", "permissions", "read set", "read-shared"],
-    title: "Credential grants",
+    title: "What a key or an app may read",
     route: "agents",
-    note: "Which sources an access token reads: CLI-only for now, collections coming. OAuth clients are edited under Connect an app → Permissions.",
+    note: "What each key and app may read is set under Connect an app → Permissions.",
   },
   {
     terms: ["facts", "fact extraction", "connector", "item cap", "account cap"],
-    title: "Per-account fact extraction and caps",
+    title: "Per-account fact extraction and limits",
     route: "connections",
-    note: "Each connected account's fact extraction and caps live on its card under Connections.",
+    note: "Each connected account's fact extraction and limits are on its row under Sources, then Manage.",
   },
   {
     terms: ["alert", "alerts", "notification", "notifications", "notify"],
@@ -304,9 +316,9 @@ const RELATED: readonly RelatedHit[] = [
   },
   {
     terms: ["daemon", "pause", "autonomy", "spend path", "caps", "spend cap", "budget"],
-    title: "Daemons, paid paths and their caps",
+    title: "Background tasks and their spending limits",
     route: "autonomy",
-    note: "Pause or resume background work, and set each daemon's and paid path's spend cap, under Autonomy.",
+    note: "Pause or resume background work, and set what each task may spend, under Background tasks.",
   },
 ];
 

@@ -3,6 +3,7 @@ import { getPage, validateSlug } from "./pages.ts";
 import { makeSlugResolver } from "./slug-canonicalize.ts";
 import { resolveSlugs } from "./slug-resolve.ts";
 import { OperationError } from "./operation-error.ts";
+import { closedPageSlugs } from "./owner-only.ts";
 
 export interface EntityResolutionFeedback {
   entity_slug?: string;
@@ -18,7 +19,7 @@ export async function resolveFactEntity(storage: Storage, name: string, opts: {
   if (name.includes("/")) return { slug: name, feedback: {} };
   const permitted = async (slug: string): Promise<boolean> => {
     const page = await getPage(storage, slug, opts.sourceIds);
-    if (!page) return false;
+    if (!page || (await closedPageSlugs(storage.engine(), [page.slug], opts.remote)).has(page.slug)) return false;
     return !opts.remote || (!slug.startsWith("life/diary/") && !["diary", "journal"].includes(page.type.trim().toLowerCase()));
   };
   const resolved = await makeSlugResolver(storage, "", { sourceIds: opts.sourceIds }).resolve(name);

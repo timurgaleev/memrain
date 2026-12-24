@@ -174,6 +174,7 @@ describe("runThink withCalibration flag", () => {
     await seedProfile();
     const s = sonnetOf([ANSWER]);
     await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "how am I doing",
       sonnetFn: s.fn,
       pagesFn: async () => [hit("notes/a.md")],
@@ -186,6 +187,7 @@ describe("runThink withCalibration flag", () => {
     await seedProfile();
     const s = sonnetOf([ANSWER]);
     await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "how am I doing",
       sonnetFn: s.fn,
       pagesFn: async () => [hit("notes/a.md")],
@@ -245,6 +247,7 @@ describe("rounds", () => {
     const queries: string[] = [];
     const s = sonnetOf([ROUND1, ROUND2]);
     const r = await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "how is the business",
       rounds: 2,
       sonnetFn: s.fn,
@@ -265,6 +268,7 @@ describe("rounds", () => {
   it("stops after round 1 when there are no gaps", async () => {
     const s = sonnetOf([ROUND2]);
     const r = await runThink(storage, {
+      fenceOwnerOnly: false,
       question: "q",
       rounds: 3,
       sonnetFn: s.fn,

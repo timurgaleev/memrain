@@ -168,6 +168,7 @@ const LABELS: Readonly<Record<string, string>> = {
   MEMRAIN_RERANK: "Reranking",
   MEMRAIN_ALERT_SOURCE_UNREAD: "Alert: a source nobody reads",
   MEMRAIN_ALERT_CONNECTOR_STALLED: "Alert: a connector stalled",
+  MEMRAIN_ALERT_CLIENT_SECRET_ENDING: "Alert: an app secret ends soon",
   MEMRAIN_ALERT_DISK_LOW: "Alert: disk space low",
   MEMRAIN_ALERT_JOBS_FAILING: "Alert: jobs failing",
   MEMRAIN_ALERT_WEBHOOK_FAILING: "Alert: webhook failing",

@@ -17,7 +17,7 @@ import { memberAccess } from "../members.ts";
 import { ACCESS_STATE_COLUMN, memberAppSources, parseAccessState } from "../collection-access.ts";
 import { andMemberLineage, isolationFor, narrowMemberScope, readMemberSources, runWithIsolation, worldOrOwnSql, type MemberIsolation } from "../member-isolation.ts";
 import { closedPageSlugs, fenceOwnerOnlyHits } from "../owner-only.ts";
-import { andFolderDoc, andFolderSlug, resolveFolderAccess, type FolderAccess } from "../folder-access.ts";
+import { andFolderDoc, andFolderSlug, folderClosedPlaces, resolveFolderAccess, type FolderAccess } from "../folder-access.ts";
 import { takeOwnerFilterSql } from "../synthesis/takes-owner.ts";
 import type { ChatCitation, ChatOwner } from "./store.ts";
 
@@ -238,6 +238,76 @@ export async function answerReadable(
   return runWithIsolation(access.isolation, access.folder, async () => evidenceReadable(engine, access, {
     pages: ev.pages, takes: ev.takes, facts: ev.facts.map(Number), events: ev.events.map(Number),
   }));
+}
+
+/** What the answer's model read, or null for an answer stored before that was kept. */
+export async function storedEvidence(engine: Pick<Engine, "query">, messageId: number): Promise<AnswerEvidence | null> {
+  const ev = (await engine.query<{ pages: string[]; takes: string[]; facts: Array<number | string>; events: Array<number | string> }>(
+    `SELECT pages, takes, facts, events FROM chat_answer_evidence WHERE message_id = $1`, [messageId])).rows[0];
+  return ev ? { pages: ev.pages, takes: ev.takes, facts: ev.facts.map(Number), events: ev.events.map(Number) } : null;
+}
+
+/** Whether the owner `key` may still see the page an answer was saved as. */
+export function savedPageReadable(engine: Engine, key: string, slug: string, known?: ChatOwnerAccess): Promise<boolean> {
+  return citationsReadable(engine, key, [{ n: 1, kind: "page", slug, title: slug }], known);
+}
+
+/** Whether a folder rule keeps the owner `key` from writing at `slug` in `sourceId`, whatever is there. */
+export async function folderClosedTo(engine: Engine, key: string, sourceId: string, slug: string): Promise<boolean> {
+  const access = await chatOwnerAccess(engine, key);
+  return runWithIsolation(access.isolation, access.folder, async () => (await folderClosedPlaces(engine, [slug], sourceId)).size > 0);
+}
+
+/**
+ * Whether everyone who reads `sourceId` may see everything an answer was
+ * built from: a reader bound to no member (world facts and takes, no diary,
+ * nothing owner-only) and each member who reads that source. False for an
+ * answer with no evidence record.
+ */
+export async function openToReadersOf(engine: Engine, sourceId: string, messageId: number, citations: readonly ChatCitation[]): Promise<boolean> {
+  const ev = await storedEvidence(engine, messageId);
+  if (ev === null) return false;
+  const r = await engine.query<{ closed: boolean }>(
+    // scope: operator-only whether the owner's own answer drew on a diary or on another holder's take, never what they hold
+    `SELECT EXISTS (SELECT 1 FROM unnest($1::text[]) AS x(key)
+                     WHERE NOT EXISTS (SELECT 1 FROM synth_takes t WHERE t.take_key = x.key AND t.holder = 'world'))
+         OR EXISTS (SELECT 1 FROM unnest($2::text[]) AS x(ref) CROSS JOIN LATERAL memrain_ref_pages(x.ref) AS c(slug) JOIN pages p ON p.slug = c.slug
+                     WHERE p.slug LIKE 'life/diary/%' OR lower(btrim(p.type)) IN ('diary', 'journal')) AS closed`,
+    [[...ev.takes], [...ev.pages]],
+  );
+  if (r.rows[0]?.closed !== false) return false;
+  const unbound: ChatOwnerAccess = { isolation: null, folder: null, readSources: undefined, remote: true, live: true };
+  if (!(await runWithIsolation(null, null, () => evidenceReadable(engine, unbound, ev)))) return false;
+  const members = (await engine.query<{ id: string }>(`SELECT id FROM members WHERE status = 'enabled' ORDER BY id`)).rows;
+  for (const { id } of members) {
+    const key = `${MEMBER_PREFIX}${id}`;
+    const access = await chatOwnerAccess(engine, key);
+    // The owner reads what the owner asked.
+    if (!access.remote || !access.live || access.readSources?.includes(sourceId) === false) continue;
+    if (!(await answerReadable(engine, key, messageId, citations, access))) return false;
+  }
+  return true;
+}
+
+/**
+ * The owner's own recent answers that `text` repeats: a messenger hands back
+ * the message replied to as text, cut and with its sources line added. Told
+ * apart by letters and digits alone, by their first 200.
+ */
+export async function answersRepeatedIn(engine: Engine, key: string, text: string): Promise<Array<{ id: number; citations: ChatCitation[] }>> {
+  const plain = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+  const said = plain(text);
+  if (said === "") return [];
+  const r = await engine.query<{ id: number | string; content: string; citations: ChatCitation[] | string | null }>(
+    // scope: upstream the chat owner's own answers, by the owner key of their threads
+    `SELECT m.id, m.content, m.citations FROM chat_messages m JOIN chat_threads t ON t.id = m.thread_id
+      WHERE t.owner_key = $1 AND m.role = 'assistant' AND m.status = 'ok' AND m.content <> ''
+      ORDER BY m.id DESC LIMIT 200`,
+    [key],
+  );
+  return r.rows
+    .filter((m) => { const answer = plain(m.content); return answer !== "" && (said.includes(answer.slice(0, 200)) || answer.includes(said.slice(0, 200))); })
+    .map((m) => ({ id: Number(m.id), citations: typeof m.citations === "string" ? JSON.parse(m.citations) as ChatCitation[] : m.citations ?? [] }));
 }
 
 async function evidenceReadable(engine: Engine, access: ChatOwnerAccess, ev: AnswerEvidence): Promise<boolean> {

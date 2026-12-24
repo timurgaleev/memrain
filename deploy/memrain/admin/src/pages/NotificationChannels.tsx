@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 import { api } from "../api.ts";
 import { useAsync } from "../hooks.ts";
+import { sendError } from "../lib/error-text.ts";
 import { withReauth } from "../lib/passkey-ceremony.ts";
 import type { NotificationChannel, NotificationChannelList } from "../admin-types.ts";
 import { InfoTip } from "../components/InfoTip.tsx";
@@ -16,19 +17,19 @@ const PLACEHOLDER: Record<ChatType, string> = {
 
 /** Where a built-in channel is switched on, since this card cannot. */
 const BUILT_IN_HINT: Record<"webhook" | "telegram", string> = {
-  webhook: "Set MEMRAIN_NOTIFY_WEBHOOK_URL and its secret on the server to turn it on.",
-  telegram: "Connect the bot, approve your chat and tick Send notifications on the Telegram card (Connections).",
+  webhook: "Set on the server.",
+  telegram: "Turn it on under Sources → Channels → Telegram.",
 };
 
 function statusLine(c: NotificationChannel): string {
   const parts = [c.working ? "sending" : "off"];
   if (c.pending > 0) parts.push(`${c.pending} waiting`);
-  if (c.failed > 0) parts.push(`${c.failed} failed this week${c.last_error ? ` (${c.last_error})` : ""}`);
+  if (c.failed > 0) parts.push(`${c.failed} failed this week${c.last_error ? ` (${sendError(c.last_error)})` : ""}`);
   return parts.join(", ");
 }
 
 /**
- * Channels (Notifications, and Sources → Channels): where each notification,
+ * Channels (on Notifications; Sources → Channels links here): where each notification,
  * and the owner's morning digest when ticked under Features, is sent. Slack,
  * Teams and Google Chat channels are added with their incoming-webhook URL, which the server seals
  * and never shows again; adding one confirms with a passkey when the session
@@ -84,14 +85,14 @@ export function ChannelsCard() {
   });
 
   return (
-    <section className="panel" aria-labelledby={`${fieldId}-title`}>
+    <section className="panel mt-4" aria-labelledby={`${fieldId}-title`}>
       <div className="panel-head">
         <h3 className="panel-title" id={`${fieldId}-title`}>Channels</h3>
       </div>
       <p className="muted small">
-        Where else notifications go. A lost Telegram webhook is never sent through Telegram.{" "}
+        Where else notifications go.{" "}
         <InfoTip label="channels">
-          Each channel gets every notification, or only the health alerts (VoiceNotes or a connector stopped, the Telegram webhook lost, jobs failing, disk almost full), and a short message when the problem is fixed.
+          Each channel gets every notification, or only the health alerts (an account stopped syncing, Telegram stopped working, tasks failing, disk almost full), and a short message when the problem is fixed. That Telegram stopped working is never sent through Telegram.
           {" "}A Slack, Teams or Google Chat channel can also get your morning digest: tick it under Features → Morning digest → Send to.
           Everyone who can read that channel then sees your whole digest (names, subjects, reasons), so pick a channel only you read.
         </InfoTip>
@@ -125,7 +126,7 @@ export function ChannelsCard() {
                   Say when fixed
                 </label>
                 {c.type !== "webhook" && (
-                  <button className="btn btn-sm" type="button" disabled={busy || !c.working} onClick={() => void test(c)}>Send test</button>
+                  <button className="btn btn-secondary btn-sm" type="button" disabled={busy || !c.working} onClick={() => void test(c)}>Send test</button>
                 )}
                 {isChat(c.type) && (confirmRemove === c.id ? (
                   <>
@@ -142,7 +143,7 @@ export function ChannelsCard() {
       )}
 
       {!adding && (
-        <button type="button" className="btn btn-secondary btn-sm" onClick={() => setAdding(true)}>Add a channel</button>
+        <button type="button" className="btn btn-secondary btn-sm mt-3" onClick={() => setAdding(true)}>Add a channel</button>
       )}
       {adding && <form className="connect-form" onSubmit={(e) => { e.preventDefault(); void add(); }}>
         <div className="field">

@@ -1,9 +1,8 @@
 /**
  * Semantic (embedding-cosine) query-cache arm (migration 065). On an exact-match
  * miss the cache matches the nearest stored query embedding within the same
- * scope/knobs bucket, cosine >= threshold, TTL- and freshness-gated. The exact
- * arm and Memrain's stronger freshness model (generation clock + per-doc snapshot)
- * are unchanged — this only ADDS the semantic-hit path.
+ * scope/knobs bucket, cosine >= threshold, under the exact arm's freshness rule (generation clock
+ * plus TTL).
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -17,7 +16,8 @@ import {
   queryCacheBucketKey,
   resolveSemanticCacheConfig,
   DEFAULT_SEMANTIC_SIMILARITY,
-  DEFAULT_SEMANTIC_TTL_SECONDS,
+  DEFAULT_CACHE_TTL_SECONDS,
+  cacheTtlSeconds,
 } from "../src/core/search/query-cache.ts";
 
 /** A unit 1024-vector with mass on the first two dims (a^2 + b^2 must be 1). */
@@ -33,7 +33,7 @@ const NEAR = unit(0.95, Math.sqrt(1 - 0.95 ** 2)); // cosine 0.95 vs BASE → hi
 const BORDER = unit(0.9, Math.sqrt(1 - 0.9 ** 2)); // cosine 0.90 vs BASE → miss @0.92
 const FAR = unit(0, 1); // orthogonal → cosine 0 → miss
 
-const CFG = { similarity: 0.92, ttlSeconds: 3600 };
+const CFG = { similarity: 0.92 };
 
 let tmp: string;
 let storage: Storage;
@@ -52,7 +52,6 @@ async function seed(
     "topic",
     ["c1", "c2"],
     clock,
-    [], // empty snapshot → Layer 1 (clock) only
     { bucketKey, queryEmbedding: embedding },
   );
 }
@@ -110,21 +109,21 @@ describe("getSemanticCachedQuery", () => {
       .engine()
       .query("UPDATE query_cache SET created_at = NOW() - INTERVAL '10 seconds' WHERE cache_key = 'k1'");
 
-    expect(
-      await getSemanticCachedQuery(storage.engine(), bucket, NEAR, clock, { similarity: 0.92, ttlSeconds: 5 }),
-    ).toBeNull(); // 10s > 5s TTL
-    expect(
-      await getSemanticCachedQuery(storage.engine(), bucket, NEAR, clock, { similarity: 0.92, ttlSeconds: 3600 }),
-    ).not.toBeNull(); // within 1h TTL
+    expect(await getSemanticCachedQuery(storage.engine(), bucket, NEAR, clock, CFG)).not.toBeNull(); // within the default hour
+    process.env["MEMRAIN_QUERY_CACHE_TTL"] = "5";
+    try {
+      expect(await getSemanticCachedQuery(storage.engine(), bucket, NEAR, clock, CFG)).toBeNull(); // 10s > 5s
+    } finally {
+      delete process.env["MEMRAIN_QUERY_CACHE_TTL"];
+    }
   });
 
-  it("re-applies the two-layer freshness gate: a stale clock with an empty snapshot misses", async () => {
+  it("stops serving once a write advances the clock", async () => {
     const clock = await currentDocumentClock(storage.engine());
     const bucket = queryCacheBucketKey(5, undefined, false);
     await seed("k1", bucket, BASE, clock);
     expect(await getSemanticCachedQuery(storage.engine(), bucket, NEAR, clock, CFG)).not.toBeNull();
 
-    // A write advances the clock; the row's empty snapshot cannot pass Layer 2.
     await bumpDocumentClock(storage.engine());
     const newClock = await currentDocumentClock(storage.engine());
     expect(newClock).toBeGreaterThan(clock);
@@ -143,7 +142,6 @@ describe("getSemanticCachedQuery", () => {
       "topic",
       ["c1"],
       clock,
-      [],
     );
     expect(await getSemanticCachedQuery(storage.engine(), bucket, BASE, clock, CFG)).toBeNull();
   });
@@ -172,7 +170,7 @@ describe("resolveSemanticCacheConfig", () => {
     const c = resolveSemanticCacheConfig({});
     expect(c.enabled).toBe(false);
     expect(c.similarity).toBe(DEFAULT_SEMANTIC_SIMILARITY);
-    expect(c.ttlSeconds).toBe(DEFAULT_SEMANTIC_TTL_SECONDS);
+    expect(cacheTtlSeconds({})).toBe(DEFAULT_CACHE_TTL_SECONDS);
   });
 
   it("reads the env flags and clamps garbage to defaults", () => {
@@ -186,9 +184,10 @@ describe("resolveSemanticCacheConfig", () => {
     expect(
       resolveSemanticCacheConfig({ MEMRAIN_QUERY_CACHE_SIM: "nope" }).similarity,
     ).toBe(DEFAULT_SEMANTIC_SIMILARITY);
-    expect(resolveSemanticCacheConfig({ MEMRAIN_QUERY_CACHE_TTL: "60" }).ttlSeconds).toBe(60);
-    expect(resolveSemanticCacheConfig({ MEMRAIN_QUERY_CACHE_TTL: "-5" }).ttlSeconds).toBe(
-      DEFAULT_SEMANTIC_TTL_SECONDS,
-    );
+    expect(cacheTtlSeconds({ MEMRAIN_QUERY_CACHE_TTL: "60" })).toBe(60);
+    for (const bad of ["-5", "0", "0.4", "1; DROP TABLE x", "Infinity seconds"]) {
+      expect(cacheTtlSeconds({ MEMRAIN_QUERY_CACHE_TTL: bad })).toBe(DEFAULT_CACHE_TTL_SECONDS);
+    }
+    expect(cacheTtlSeconds({ MEMRAIN_QUERY_CACHE_TTL: "1e30" })).toBe(315_360_000);
   });
 });

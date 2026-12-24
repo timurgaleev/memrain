@@ -289,6 +289,34 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
+  it("tells a repeated alert from a retried one: the same id and event carry another generation", async () => {
+    const db = await open();
+    const e = db.storage.engine();
+    try {
+      const at = (hhmm: string) => new Date(`2026-11-14T${hhmm}:00Z`);
+      const id = await seedPending(e, at("10:00"));
+      await e.query(`UPDATE notification_channels SET recovery = true WHERE type = 'webhook'`);
+      const rec = recorder([500, 204]);
+      const drain = (hhmm: string) => deliverPendingWebhooks(e, config, { fetch: rec.fetch, now: at(hhmm) });
+      await drain("10:00");
+      await drain("10:05");
+      await resolveNotice(e, ACCOUNT, "needs_reconnect");
+      await syncNotifications(e, { webhook: true, now: at("10:10") });
+      await drain("10:10");
+      await openNotice(e, ACCOUNT, "needs_reconnect", "invalid_grant");
+      expect((await syncNotifications(e, { webhook: true, now: at("10:15") })).reopened).toBe(1);
+      await drain("10:15");
+      expect(rec.sent.map(s => ["notification-id", "event", "generation"].map(h => s.headers.get(`x-memrain-${h}`)))).toEqual([
+        [String(id), "opened", "1"],
+        [String(id), "opened", "1"],
+        [String(id), "resolved", "1"],
+        [String(id), "opened", "2"],
+      ]);
+      // The body a receiver already parses stays as it was.
+      expect(Object.keys(JSON.parse(rec.sent[3]!.body) as object).sort()).toEqual(ALLOWED_KEYS);
+    } finally { await db.close(); }
+  });
+
   it("does not send a notification whose problem was resolved first", async () => {
     const db = await open();
     const e = db.storage.engine();

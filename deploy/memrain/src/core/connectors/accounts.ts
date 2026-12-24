@@ -12,7 +12,8 @@ import { randomUUID } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
 import type { EchoDictionary } from "../secret-scan.ts";
 import { credentialAad, seal, unseal, type Kek } from "./vault.ts";
-import { OAUTH_CLIENT_ID, PROVIDER_USER_ID } from "./model.ts";
+import { accountRef, OAUTH_CLIENT_ID, PROVIDER_USER_ID, REF_SCOPE, refScope } from "./model.ts";
+import { retryHeldItems } from "./sync-store.ts";
 
 export const CONNECTOR_ACCOUNT_STATUSES = ["active", "paused", "needs_reconnect", "revoked", "error"] as const;
 export type ConnectorAccountStatus = (typeof CONNECTOR_ACCOUNT_STATUSES)[number];
@@ -105,23 +106,88 @@ export function cleanLabel(value: unknown, what: string, max: number): string {
   return text;
 }
 
+/** Store a new account. Run inside a transaction: the ref it takes is locked until that ends (needsOwnRef). */
 export async function createAccount(engine: Engine, input: CreateAccountInput): Promise<ConnectorAccount> {
   assertConnectorName(input.provider, "provider");
   for (const s of input.services) assertConnectorName(s, "service");
   const label = cleanLabel(input.accountLabel, "account label", MAX_LABEL);
   const principal = cleanLabel(input.principalRef, "principal", MAX_PRINCIPAL);
+  const config = { ...input.config };
+  if (await needsOwnRef(engine, input.sourceId, input.provider, label)) config[REF_SCOPE] = input.sourceId;
   const r = await engine.query<RawAccount>(
     `INSERT INTO connector_accounts (id, source_id, provider, services, principal_ref, account_label, config)
      VALUES ($1, $2, $3, $4::text[], $5, $6, $7::text::jsonb)
      RETURNING ${ACCOUNT_COLS}`,
-    [randomUUID(), input.sourceId, input.provider, [...new Set(input.services)], principal, label, JSON.stringify(input.config ?? {})],
+    [randomUUID(), input.sourceId, input.provider, [...new Set(input.services)], principal, label, JSON.stringify(config)],
   );
   return toAccount(r.rows[0]!);
 }
 
-export async function getAccount(engine: Engine, id: string): Promise<ConnectorAccount | null> {
+/**
+ * Whether a new account of `label` in `sourceId` needs a ref of its own
+ * (model.ts REF_SCOPE): another source of the same kind holds connector pages
+ * under the address's plain ref (an earlier account there, disconnected or
+ * not; its pages keep their slugs and never change source), or this source
+ * already holds pages under the scoped ref (an account here that had it, now
+ * connected again), or another source of the kind has an account that will
+ * write under the plain ref and this source has no page there yet. Every
+ * other account keeps the plain ref it always had.
+ */
+async function needsOwnRef(engine: Engine, sourceId: string, provider: string, label: string): Promise<boolean> {
+  const plain = accountRef(label, provider);
+  // Of two connects of one ref at once, the second waits here until the first one's account is there to see.
+  await engine.query(`SELECT pg_advisory_xact_lock(hashtext('conn-ref:' || $1))`, [plain]);
+  // Every connector slug names its account ref second (`mail/<ref>/…`, `github/<ref>/…`): matching that segment in
+  // the sources of this kind reads slugs through the source index, never a page's truth.
+  const r = await engine.query(
+    // scope: operator-only connecting asks whether any page holds the account's slugs, never what it holds
+    `SELECT 1 FROM pages p
+      WHERE (p.source_id IN (SELECT id FROM sources WHERE kind = (SELECT kind FROM sources WHERE id = $1) AND id <> $1)
+             AND split_part(p.slug, '/', 2) = $2)
+         OR (p.source_id = $1 AND split_part(p.slug, '/', 2) = $3)
+      LIMIT 1`,
+    [sourceId, plain, accountRef(label, provider, sourceId)],
+  );
+  if (r.rows.length > 0) return true;
+  const others = await engine.query<Pick<ConnectorAccount, "provider" | "account_label" | "config">>(
+    // scope: operator-only connecting asks whether another account writes under the ref, never what it holds
+    `SELECT a.provider, a.account_label, a.config FROM connector_accounts a JOIN sources s ON s.id = a.source_id
+      WHERE a.source_id <> $1 AND s.kind = (SELECT kind FROM sources WHERE id = $1) AND lower(btrim(a.account_label)) = lower(btrim($2))`,
+    [sourceId, label],
+  );
+  return others.rows.some((o) => accountRef(o.account_label, o.provider, refScope(o.config)) === plain)
+    && !(await holdsRef(engine, sourceId, plain));
+}
+
+/** Whether a page of `sourceId`, a deleted one included, was written under the account ref. A contact's slug does not show it, its truth does. */
+async function holdsRef(engine: Engine, sourceId: string, ref: string): Promise<boolean> {
+  return (await engine.query(
+    `SELECT 1 FROM pages WHERE source_id = $1 AND (split_part(slug, '/', 2) = $2 OR compiled_truth->>'account' = $2) LIMIT 1`,
+    [sourceId, ref],
+  )).rows.length > 0;
+}
+
+/**
+ * Give an account that is being reconnected a ref of its own when its plain
+ * one is another source's too: every page such an account wrote was refused
+ * and held, so the next run reads the held items again. One with a page under
+ * its ref keeps it, so no page ever moves. Run inside the reconnect's
+ * transaction: the locked row ends a sync that is writing under the old ref
+ * (its settings changed), or waits for its write.
+ */
+export async function freeCollidingRef(tx: Engine, id: string, now: Date = new Date()): Promise<void> {
+  const account = await getAccount(tx, id, true);
+  if (account === null || refScope(account.config) !== undefined) return;
+  const { source_id: sourceId, provider, account_label: label } = account;
+  if (!(await needsOwnRef(tx, sourceId, provider, label)) || await holdsRef(tx, sourceId, accountRef(label, provider))) return;
+  await setAccountConfig(tx, id, { [REF_SCOPE]: sourceId });
+  await retryHeldItems(tx, id, now);
+}
+
+/** One account by its id; `lock` keeps its row from changing until the caller's transaction ends. */
+export async function getAccount(engine: Engine, id: string, lock = false): Promise<ConnectorAccount | null> {
   // scope: operator-only the sync worker (account id from its own job) and operator routes; a member route lists by source
-  const r = await engine.query<RawAccount>(`SELECT ${ACCOUNT_COLS} FROM connector_accounts WHERE id = $1`, [id]);
+  const r = await engine.query<RawAccount>(`SELECT ${ACCOUNT_COLS} FROM connector_accounts WHERE id = $1${lock ? " FOR NO KEY UPDATE" : ""}`, [id]);
   return r.rows[0] ? toAccount(r.rows[0]) : null;
 }
 
@@ -196,12 +262,13 @@ function accountCursor(raw: string | null | undefined): { member: boolean; at: s
  * One page of every account for the admin's Connections page: the
  * operator's own first, then those members connected, each oldest first.
  * `query` keeps the accounts whose address, provider, source or connecting
- * member (id or display name) contains it, case-insensitively. A cursor that
- * does not parse starts from the first page.
+ * member (id or display name) contains it, case-insensitively; `only` keeps
+ * those a condition on `a` holds for, its parameters numbered from $6. A
+ * cursor that does not parse starts from the first page.
  */
 export async function listAccountsPage(
   engine: Engine,
-  opts: { limit: number; cursor?: string | null; query?: string | null },
+  opts: { limit: number; cursor?: string | null; query?: string | null; only?: { sql: string; params: unknown[] } },
 ): Promise<AccountPage> {
   const limit = Math.max(1, Math.min(Math.trunc(opts.limit), 500));
   const after = accountCursor(opts.cursor);
@@ -216,8 +283,9 @@ export async function listAccountsPage(
         AND ($3::text IS NULL OR lower(a.account_label) LIKE $3 OR a.provider LIKE $3 OR lower(a.source_id) LIKE $3
              OR lower(COALESCE(a.member_id, '')) LIKE $3
              OR EXISTS (SELECT 1 FROM members m WHERE m.id = a.member_id AND lower(COALESCE(m.display_name, '')) LIKE $3))
+        ${opts.only ? `AND ${opts.only.sql}` : ""}
       ORDER BY a.member_id IS NOT NULL, a.created_at, a.id LIMIT $4`,
-    [after?.at ?? null, after?.id ?? null, like, limit + 1, after?.member ?? false],
+    [after?.at ?? null, after?.id ?? null, like, limit + 1, after?.member ?? false, ...(opts.only?.params ?? [])],
   );
   const rows = r.rows.slice(0, limit);
   const last = rows.at(-1);
@@ -321,7 +389,8 @@ export async function storeCredential(
   kek: Kek,
   account: Pick<ConnectorAccount, "id" | "provider">,
   tokens: TokenSet,
-  opts: { scopes: readonly string[]; expiresAt: Date | null },
+  /** `grantedAt`: tokens a disconnect renewed under the grant of that time, which stays the same grant. */
+  opts: { scopes: readonly string[]; expiresAt: Date | null; grantedAt?: string },
 ): Promise<void> {
   if (typeof tokens.access_token !== "string" || tokens.access_token === "") {
     throw new ConnectorAccountError("credential has no access token");
@@ -337,8 +406,8 @@ export async function storeCredential(
      VALUES ($1, $2, $3, $4, $5::text[], $6)
      ON CONFLICT (account_id) DO UPDATE SET
        kek_id = EXCLUDED.kek_id, nonce = EXCLUDED.nonce, ciphertext = EXCLUDED.ciphertext,
-       scopes = EXCLUDED.scopes, expires_at = EXCLUDED.expires_at, created_at = NOW(), updated_at = NOW()`,
-    [account.id, sealed.kek_id, sealed.nonce, sealed.ciphertext, [...opts.scopes], opts.expiresAt?.toISOString() ?? null],
+       scopes = EXCLUDED.scopes, expires_at = EXCLUDED.expires_at, created_at = COALESCE($7::text::timestamptz, NOW()), updated_at = NOW()`,
+    [account.id, sealed.kek_id, sealed.nonce, sealed.ciphertext, [...opts.scopes], opts.expiresAt?.toISOString() ?? null, opts.grantedAt ?? null],
   );
 }
 

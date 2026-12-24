@@ -101,6 +101,18 @@ describe("digest renderers", () => {
     expect(mail.text.endsWith("That's everything. Have a good Friday.\n")).toBe(true);
   });
 
+  // Value: protects=one line on what the brain learned in every channel, and none when it learned nothing; fails_when=a
+  // renderer leaves the note out, or a zero shows; why_new=new line; seam=none
+  it("says what was learned in one line, everywhere, and nothing at zero", () => {
+    const line = "Learned since yesterday: 12 facts, 1 page filled in, 3 to review.";
+    const learned = digestView({ ...empty, learned: { fact_added: 12, page_filled: 1, take_proposed: 2, conflict_found: 1 } }, DAY, BERLIN);
+    const told = [formatDigest({ ...empty, learned: { fact_added: 12, page_filled: 1, take_proposed: 2, conflict_found: 1 } }, DAY, BERLIN),
+      ...[slackDigest(learned, links), teamsDigest(learned, links), googleChatDigest(learned, links)].map((x) => JSON.stringify(x)),
+      emailDigest(learned, links).text, emailDigest(learned, links).html];
+    for (const out of told) expect(out.split(line)).toHaveLength(2);
+    expect(digestView({ ...empty, learned: { fact_added: 0 } }, DAY, BERLIN)).toMatchObject({ empty: true, notes: [] });
+  });
+
   it("an empty day is calm everywhere", () => {
     const quiet = digestView(empty, DAY, BERLIN);
     expect(quiet.empty).toBe(true);

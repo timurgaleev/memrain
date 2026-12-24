@@ -5,10 +5,11 @@ import { Section } from "../components/Tile.tsx";
 import { Dialog } from "../components/Dialog.tsx";
 import { accessErrorText, readerChangeText, type ReaderChange, type SharingSource, type SharingView, type SourceFlag } from "../lib/access.ts";
 import type { AccessRun } from "./Access.tsx";
-import { collectionsApi, type CollectionsOverview } from "../api-collections.ts";
+import { collectionsApi, isMoved, type CollectionsOverview } from "../api-collections.ts";
 import { SourceCollection } from "../components/CollectionChange.tsx";
 import { Toast, type ToastSpec } from "../components/Toast.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
+import { useListFilter } from "../components/ListFilter.tsx";
 
 type Run = AccessRun;
 
@@ -43,6 +44,7 @@ export function SourceFlagsPanel({ sharing, busy, run }: { sharing: SharingView;
   // Once the brain reads through collections, each source also shows the collection it sits in.
   const coll = overview.data?.model === "collections" && overview.data.known ? overview.data : null;
   const placed = (m: string) => { setToast({ id: Date.now(), message: m }); overview.reload(); };
+  const list = useListFilter(sharing.sources, "Find a source", (s) => `${s.id} ${s.kind}`);
   const isPrivate = new Set((priv.data?.private ?? []).map((s) => s.id));
 
   const togglePrivate = (s: SharingSource, on: boolean) => void run(
@@ -57,6 +59,7 @@ export function SourceFlagsPanel({ sharing, busy, run }: { sharing: SharingView;
       <Section state={priv}>
         {() => (
           <div className="table-wrap">
+            {list.search}
             <table className="stack-table">
               <thead>
                 <tr>
@@ -68,7 +71,7 @@ export function SourceFlagsPanel({ sharing, busy, run }: { sharing: SharingView;
                 </tr>
               </thead>
               <tbody>
-                {sharing.sources.map((s) => (
+                {list.shown.map((s) => (
                   <tr key={s.id}>
                     <th scope="row"><span className="mono">{s.id}</span> <span className="muted small">{s.kind}</span></th>
                     {coll && <td data-label="Collection"><SourceCollection sourceId={s.id} view={coll} onChanged={placed} /></td>}
@@ -96,10 +99,10 @@ export function SourceFlagsPanel({ sharing, busy, run }: { sharing: SharingView;
                 ))}
               </tbody>
             </table>
+            {list.more}
           </div>
         )}
       </Section>
-      <p className="muted small">{PRIVATE_TITLE} only stops the warning that no chat sees a source; it doesn't hide the source from anyone.</p>
       {pending && <FlagDialog pending={pending} busy={busy} run={run} onClose={() => setPending(null)} />}
       <Toast toast={toast} onClose={() => setToast(null)} />
     </section>
@@ -113,15 +116,27 @@ function FlagDialog({ pending: { source, flag, on }, busy, run, onClose }: { pen
   // More access whose gainers could not be worked out is not saved blind; turning access down always can be.
   const blind = change !== null && !change.unchanged && !change.known && meta.widens(on);
 
-  useEffect(() => {
+  const load = () => {
     let live = true;
+    setChange(null);
+    setError("");
     accessApi.readers(source.id, flag, on).then((c) => { if (live) setChange(c); }, (e: unknown) => { if (live) setError(accessErrorText(e)); });
     return () => { live = false; };
-  }, [source.id, flag, on]);
+  };
+  useEffect(load, [source.id, flag, on]);
 
   const save = async () => {
-    const r = await run(`flag:${source.id}:${flag}`, () => accessApi.setFlag(source.id, flag, on), () => `${meta.title} is ${on ? "on" : "off"} for ${source.id}.`);
+    if (change === null) return;
+    let moved = false;
+    const r = await run(`flag:${source.id}:${flag}`,
+      () => accessApi.setFlag(source.id, flag, on, change.fingerprint).catch((e: unknown) => { moved = isMoved(e); throw e; }),
+      () => `${meta.title} is ${on ? "on" : "off"} for ${source.id}.`);
     if (r !== null) onClose();
+    else if (moved) {
+      // Show the new list, so the next save is for what it says.
+      load();
+      setError("The list changed. Check it again.");
+    }
   };
 
   return (

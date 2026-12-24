@@ -31,7 +31,7 @@ describe("partial gather diagnostics", () => {
       return original(sql, params);
     });
     try {
-      const r = await runThink(db.storage, { question: "Explain the plan", pagesFn: async () => [hit], sonnetFn,
+      const r = await runThink(db.storage, { fenceOwnerOnly: false, question: "Explain the plan", pagesFn: async () => [hit], sonnetFn,
         embedFn: async () => deterministicEmbed("plan"), withCalibration: true });
       expect(r.pagesGathered).toBe(1);
       expect(r.synthesisStatus).toBe("ok");
@@ -41,7 +41,7 @@ describe("partial gather diagnostics", () => {
   });
 
   it("propagates safe search arm failures without corpus-dependent reasons", async () => {
-    const r = await runThink(db.storage, { question: "unmatched phrase", sonnetFn, embedFn: null,
+    const r = await runThink(db.storage, { fenceOwnerOnly: false, question: "unmatched phrase", sonnetFn, embedFn: null,
       embedQuery: async () => { throw new Error("offline"); } });
     expect((r as any).gather_degraded).toContain("vector_arm_failed");
     expect((r as any).gather_degraded).not.toContain("keyword_zero");
@@ -64,7 +64,7 @@ describe("partial gather diagnostics", () => {
   });
 
   it("keeps successful response shapes free of failure metadata", async () => {
-    const r = await runThink(db.storage, { question: "Explain the plan", pagesFn: async () => [hit], sonnetFn, embedFn: null });
+    const r = await runThink(db.storage, { fenceOwnerOnly: false, question: "Explain the plan", pagesFn: async () => [hit], sonnetFn, embedFn: null });
     expect((r as any).gather_degraded).toBeUndefined();
   });
 });

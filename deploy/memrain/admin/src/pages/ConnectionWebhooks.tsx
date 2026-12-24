@@ -3,7 +3,7 @@ import { automationApi } from "../api-automation.ts";
 import { useAsync, useNow } from "../hooks.ts";
 import { CopyField } from "../components/CopyField.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
-import { fmtAgo } from "../lib/format.ts";
+import { fmtAgo, fmtTime } from "../lib/format.ts";
 import { withReauth } from "../lib/passkey-ceremony.ts";
 import {
   voicenotesEventLine,
@@ -102,7 +102,7 @@ function WebhookCard({ status: w, sources, preferred, overlapMinutes, onChanged,
         <p className="hint">
           Writes to <code>{w.source_id}</code>. Created {fmtAgo(w.created_at, now)}
           {w.rotated_at ? `, replaced ${fmtAgo(w.rotated_at, now)}` : ""}; last request {w.last_used_at ? fmtAgo(w.last_used_at, now) : "never"}.
-          {w.previous_valid_until ? ` The previous URL works until ${new Date(w.previous_valid_until).toLocaleTimeString()}.` : ""}
+          {w.previous_valid_until ? ` The previous URL works until ${fmtTime(w.previous_valid_until)}.` : ""}
         </p>
       ) : null}
       {w.integration === "voicenotes" && w.state !== "none" && <VoicenotesEvents now={now} />}
@@ -131,7 +131,7 @@ function WebhookCard({ status: w, sources, preferred, overlapMinutes, onChanged,
       )}
       {w.state === "active" && (
         <div className="row-actions">
-          <button className="btn" type="button" disabled={busy} onClick={() => void rotate()}>Rotate</button>
+          <button className="btn btn-secondary" type="button" disabled={busy} onClick={() => void rotate()}>Rotate</button>
           {confirmRevoke ? (
             <>
               <button className="btn btn-danger" type="button" disabled={busy} onClick={() => void revoke()}>Revoke now</button>

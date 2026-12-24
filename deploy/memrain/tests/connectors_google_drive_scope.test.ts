@@ -2,8 +2,8 @@
  * Google Drive folder exclusion in the adapter: a file is out of scope when
  * every chain of its parents reaches an excluded folder. The listing leaves it
  * out and the change feed reports it deleted. Parents are looked up once per
- * folder per run and count against the run's request allowance; a folder whose
- * parents Google does not return counts as not excluded. A changed
+ * folder per run and count against the run's request allowance; a file whose
+ * folders Google does not describe is held unread. A changed
  * drive_scope_revision turns the stream into a relist whose reconcile carries
  * the revision, also across an incomplete listing. No request leaves the
  * process.
@@ -105,14 +105,33 @@ describe("google drive folder exclusion", () => {
     expect(w.lookups).not.toContain("code");
   });
 
-  // Value: protects=fail open; fails_when=a refused or missing folder lookup drops the file.
-  it("keeps a file whose folder's parents Google does not return, refused or missing", async () => {
-    const w: World = {
-      lookups: [], refused: new Set(["locked"]), folders: { inner: ["locked"] },
-      files: [doc("behind-refused", ["inner"]), doc("behind-missing", ["gone"]), doc("shared-root", ["0ASharedDrive"], { driveId: "0ASharedDrive" })],
-    };
-    const r = ok(await page(w, { drive_excluded_folders: ["code"] }));
-    expect(listed(r)).toEqual(["gdrive:behind-missing", "gdrive:behind-refused", "gdrive:shared-root"]);
+  // Value: protects=a file of which it is not known whether it lies in an excluded folder being listed, so nothing takes
+  // it for gone, and not read; fails_when=a refused, missing or malformed folder drops the file or counts as the top of
+  // a drive, one chain that is read does not decide, or an account without exclusions is held up.
+  it("lists a file whose folders cannot be read as held, in a listing and in the change feed, unless another folder of it is read", async () => {
+    const files = [
+      doc("behind-refused", ["inner"]), doc("behind-missing", ["gone"]), doc("again", ["gone"]), doc("half-excluded", ["code", "gone"]),
+      doc("malformed", undefined, { parents: "?" }), doc("also-read", ["gone", "docs"]), doc("top"),
+    ];
+    const world = (): World => ({
+      lookups: [], refused: new Set(["locked"]), folders: { inner: ["locked"], docs: [] }, files,
+      changes: { newStartPageToken: "tok-2", changes: files.map((f) => ({ changeType: "file", fileId: f.id, file: f })) },
+    });
+    const delta = JSON.stringify({ v: 1, mode: "delta", token: "tok-1", pageToken: null, since: null, listedAt: new Date(T0).toISOString(), incomplete: false, formats: EXTRACT_FORMATS_REVISION });
+    for (const cursor of [null, delta]) {
+      const w = world();
+      const r = ok(await page(w, { drive_excluded_folders: ["code"] }, { cursor }));
+      expect(r.items.map((i) => [i.externalId, "failure" in i ? i.failure?.code : "read"])).toEqual([
+        ["gdrive:behind-refused", "folder_unread"], ["gdrive:behind-missing", "folder_unread"], ["gdrive:again", "folder_unread"],
+        ["gdrive:half-excluded", "folder_unread"], ["gdrive:malformed", "folder_unread"], ["gdrive:also-read", "read"], ["gdrive:top", "read"],
+      ]);
+      expect(r.deletions ?? []).toEqual([]);
+      expect(w.lookups).toEqual(["inner", "locked", "gone", "docs"]);
+
+      const all = world();
+      expect(ok(await page(all, {}, { cursor })).items.every((i) => !("failure" in i))).toBe(true);
+      expect(all.lookups).toEqual([]);
+    }
   });
 
   // Value: protects=a listed folder's parents being taken from the listing; fails_when=every folder is looked up
@@ -132,7 +151,7 @@ describe("google drive folder exclusion", () => {
   });
 
   // Value: protects=the lookups counting against the run's allowance; fails_when=a spent allowance is read as a
-  // lookup failure (fail open) and the excluded file is ingested.
+  // refused lookup, which holds the file and counts a try.
   it("stops the page when the run's request allowance is spent on lookups", async () => {
     const w: World = { lookups: [], folders: { a: ["b"], b: ["code"] }, files: [doc("x", ["a"])] };
     // startPageToken, the listing and one lookup.

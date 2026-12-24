@@ -82,6 +82,34 @@ async function connectorPage(storage: Storage, slug: string): Promise<void> {
 }
 
 for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) describe(`admin connection routes (${name})`, () => {
+  // Value: protects=an existing source from the connect form's "add"; fails_when=a taken id is rewritten, a member's id
+  // or an unknown kind is accepted, or the private choice is lost; why_new=sources were added only on the server; seam=none
+  it("adds an empty source for an account to save into, and never touches one that exists", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      await registerSource(e, { id: "inbox", kind: "mailbox", pathPrefix: "mail/" });
+      const add = async (body: unknown) => {
+        const res = await call(post("/admin/api/connectors/sources", body), deps(db.storage));
+        return { status: res.status, body: await res.json() };
+      };
+      const stored = async (id: string) => (await e.query(`SELECT kind, path_prefix, owner_only, collection_id FROM sources WHERE id = $1`, [id])).rows;
+
+      expect(await add({ id: "work-mail", kind: "mailbox" })).toEqual({ status: 200, body: { ok: true, id: "work-mail", kind: "mailbox" } });
+      expect(await stored("work-mail")).toEqual([{ kind: "mailbox", path_prefix: "connector:work-mail", owner_only: false, collection_id: null }]);
+      expect((await add({ id: "my-days", kind: "calendar", owner_only: true })).status).toBe(200);
+      expect((await stored("my-days"))[0]).toMatchObject({ owner_only: true });
+
+      expect(await add({ id: "inbox", kind: "calendar" })).toMatchObject({ status: 409, body: { error: "source_exists" } });
+      expect((await stored("inbox"))[0]).toMatchObject({ kind: "mailbox", path_prefix: "mail/" });
+      for (const id of ["m-anna-mailbox", "Work Mail", "-x", "", "__memrain_no_source__", 5]) expect(await add({ id, kind: "mailbox" })).toMatchObject({ status: 400, body: { error: "invalid_source_id" } });
+      expect(await add({ id: "code", kind: "code" })).toMatchObject({ status: 400, body: { error: "invalid_kind" } });
+      expect((await e.query(`SELECT detail->>'source_id' AS id FROM connector_audit WHERE action = 'source_added' ORDER BY id`)).rows).toEqual([{ id: "my-days" }, { id: "work-mail" }]);
+    } finally {
+      await db.close();
+    }
+  });
+
   it("list each account's held items, held deletions, open notices and credential scopes, with no secret", async () => {
     const db = await open();
     try {
@@ -104,20 +132,80 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
           id: string; services: string[]; service_kinds: Record<string, string[]>; auth: string; callback_uri: string | null;
           tenant_default: string | null; can_revoke: boolean; consent_urls: string[]; client_rejected: unknown;
         }>;
-        sources: Array<{ id: string; kind: string; collection_id: string | null }>;
+        sources: Array<{ id: string; kind: string; owner_only: boolean; collection_id: string | null }>;
         accounts: Array<ConnectorAccount & { held_items: number; held_deletes: number; notices: Array<{ kind: string; detail: string }>; credential: { scopes: string[] } | null }>;
       };
       expect(body.providers).toEqual([{
         id: "test", services: ["mail", "calendar"], service_kinds: { mail: ["mailbox"], calendar: ["calendar"] }, auth: "oauth",
         callback_uri: `${ORIGIN}/admin/connectors/callback/test`, tenant_default: null, can_revoke: true, consent_urls: [], client_rejected: null,
       }]);
-      expect(body.sources).toContainEqual({ id: "inbox", kind: "mailbox", collection_id: "personal" });
+      expect(body.sources).toContainEqual({ id: "inbox", kind: "mailbox", owner_only: false, collection_id: "personal" });
       expect(body.accounts).toHaveLength(1);
       expect(body.accounts[0]).toMatchObject({
         id: account.id, account_label: OWNER, held_items: 1, held_deletes: 2,
         notices: [{ kind: "mass_delete_held", detail: "run deletes 2 of 3 items" }],
         credential: { scopes: ["mail.read"] },
       });
+    } finally { await db.close(); }
+  });
+
+  it("counts the accounts that wait for the owner across every page, and lists only them on request", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      await registerSource(e, { id: "inbox", kind: "mailbox", pathPrefix: "mail/" });
+      const add = (n: number) => createAccount(e, { sourceId: "inbox", provider: "test", services: ["mail"], principalRef: "admin:operator", accountLabel: `user${n}@example.test` });
+      const accounts: ConnectorAccount[] = [];
+      for (let i = 0; i < 6; i++) accounts.push(await add(i));
+      await setAccountStatus(e, accounts[3]!.id, "needs_reconnect", "refused");
+      await e.query(`INSERT INTO connector_items (account_id, external_id, page_slug, fail_count, held_reason) VALUES ($1, 'a', 'mail/a', 3, 'item_error')`, [accounts[4]!.id]);
+      // Its sync is on and has failed, with no clean run ever.
+      await e.query(`UPDATE connector_accounts SET enabled = TRUE WHERE id = $1`, [accounts[5]!.id]);
+      await recordAccountRun(e, accounts[5]!.id, {
+        account_id: accounts[5]!.id, source_id: "inbox", status: "partial", stop_reason: "fetch_failed", streams: [], error_class: "server_error",
+        http_status: 500, error: "list failed",
+        counts: { items: 0, pages_written: 0, pages_unchanged: 0, duplicates: 0, items_failed: 0, items_held: 0, items_skipped: 0, items_skipped_held: 0,
+          deletions_seen: 0, deletions_applied: 0, deletions_held: 0, retention_deleted: 0, mirror_failures: 0 },
+      });
+      type List = { accounts: Array<{ id: string }>; next_cursor: string | null; attention_total: number };
+      const first = await (await call(get("/admin/api/connectors?limit=2"), deps(db.storage))).json() as List;
+      expect(first.accounts).toHaveLength(2);
+      expect(first.next_cursor).toBeString();
+      expect(first.attention_total).toBe(3);
+      const view = await (await call(get("/admin/api/connectors?limit=2&attention=1"), deps(db.storage))).json() as List;
+      expect(view.accounts).toHaveLength(2);
+      const rest = await (await call(get(`/admin/api/connectors?limit=2&attention=1&cursor=${view.next_cursor}`), deps(db.storage))).json() as List;
+      // Accounts made in one millisecond come in id order, so the two pages are compared as a set.
+      expect([...view.accounts, ...rest.accounts].map((a) => a.id).sort()).toEqual([accounts[3]!.id, accounts[4]!.id, accounts[5]!.id].sort());
+      expect(rest.next_cursor).toBeNull();
+    } finally { await db.close(); }
+  });
+
+  it("reaches the 230th account that waits, and counts them once a visit, not for each page or keystroke", async () => {
+    // Value: protects=every waiting account can be reached and the list stays cheap with hundreds of accounts; fails_when=the
+    // view is cut at a fixed length, the count is missing on the first read, or a page or a search counts again;
+    // why_new=the test above has three waiting accounts; seam=none
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      await registerSource(e, { id: "inbox", kind: "mailbox", pathPrefix: "mail/" });
+      await e.query(`INSERT INTO connector_accounts (id, source_id, provider, services, principal_ref, account_label, status, created_at)
+        SELECT gen_random_uuid(), 'inbox', 'test', '{mail}', 'admin:operator', 'user' || i || '@example.test',
+               CASE WHEN i <= 230 THEN 'needs_reconnect' ELSE 'active' END, now() + i * interval '1 second'
+          FROM generate_series(1, 260) i`);
+      type List = { accounts: Array<{ account_label: string }>; next_cursor: string | null; attention_total?: number };
+      const read = async (query: string) => await (await call(get(`/admin/api/connectors?${query}`), deps(db.storage))).json() as List;
+      const seen: string[] = [];
+      let next: string | null = "";
+      for (let n = 0; next !== null && n < 10; n++) {
+        const page: List = await read(`limit=100&attention=1${next === "" ? "" : `&cursor=${next}`}`);
+        expect(page.attention_total).toBe(next === "" ? 230 : undefined);
+        seen.push(...page.accounts.map((a) => a.account_label));
+        next = page.next_cursor;
+      }
+      expect(seen).toEqual(Array.from({ length: 230 }, (_, i) => `user${i + 1}@example.test`));
+      expect((await read("limit=100")).attention_total).toBe(230);
+      expect((await read("limit=100&q=user25")).attention_total).toBeUndefined();
     } finally { await db.close(); }
   });
 
@@ -546,6 +634,48 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(await getAccount(e, account.id)).toMatchObject({ status: "needs_reconnect" });
       expect((await e.query("SELECT kind FROM connector_notices WHERE account_id = $1 AND resolved_at IS NULL", [account.id])).rows)
         .toEqual([{ kind: "needs_reconnect" }]);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=the end date saved with the app, changed without the secret and cleared by a new secret; fails_when=a
+  // past, malformed or missing date is stored, or a provider whose secrets do not end takes one; why_new=new field; seam=none
+  it("keep the day a Microsoft secret ends, and take it for no provider whose secrets do not end", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const d = deps(db.storage, { providers: builtinProviders() });
+      const day = (n: number) => new Date(Date.now() + n * 86_400_000).toISOString().slice(0, 10);
+      const save = (body: Record<string, unknown>, provider = "microsoft") =>
+        call(post(`/admin/api/connectors/${provider}/client`, { client_id: "app-a", client_secret: "secret-1", ...body }), d);
+      const setEnds = (body: Record<string, unknown>, provider = "microsoft") => call(post(`/admin/api/connectors/${provider}/client/secret-ends`, body), d);
+      const view = async () => await (await call(get("/admin/api/connectors"), d)).json() as {
+        providers: Array<{ id: string; client_secret_ends?: boolean }>; clients: Array<{ provider: string; secret_ends_on: string | null }>;
+      };
+
+      expect((await setEnds({ secret_ends_on: day(100) })).status).toBe(404);
+      expect((await save({ secret_ends_on: day(100) })).status).toBe(200);
+      const seen = await view();
+      expect(seen.providers.filter((p) => p.client_secret_ends).map((p) => p.id)).toEqual(["microsoft"]);
+      expect(seen.clients).toMatchObject([{ provider: "microsoft", secret_ends_on: day(100) }]);
+
+      expect(await (await setEnds({ secret_ends_on: day(200) })).json()).toEqual({ ok: true, secret_ends_on: day(200) });
+      for (const bad of [day(-2), "2030-02-30", "16.11.2030", 20301116]) {
+        expect(await (await setEnds({ secret_ends_on: bad })).json()).toEqual({ error: "invalid_secret_ends_on" });
+        expect(await (await save({ secret_ends_on: bad })).json()).toEqual({ error: "invalid_secret_ends_on" });
+      }
+      expect((await setEnds({})).status).toBe(400);
+      expect((await view()).clients).toMatchObject([{ secret_ends_on: day(200) }]);
+      expect(await getOAuthClient(e, kek, "microsoft")).toMatchObject({ clientSecret: "secret-1" });
+      expect((await setEnds({ secret_ends_on: null })).status).toBe(200);
+      expect((await view()).clients).toMatchObject([{ secret_ends_on: null }]);
+      await setEnds({ secret_ends_on: day(200) });
+      expect((await save({ client_secret: "secret-2" })).status).toBe(200);
+      expect((await view()).clients).toMatchObject([{ secret_ends_on: null }]);
+
+      for (const provider of ["google", "slack"]) {
+        expect(await (await save({ secret_ends_on: day(100) }, provider)).json()).toEqual({ error: "secret_ends_unsupported" });
+        expect(await (await setEnds({ secret_ends_on: day(100) }, provider)).json()).toEqual({ error: "secret_ends_unsupported" });
+      }
     } finally { await db.close(); }
   });
 

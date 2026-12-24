@@ -10,11 +10,12 @@
  *   - `tag` / `date` read the chunk-scoped entities + entity_mentions tables,
  *     matched on the exact `(type, name)` entity id.
  */
-import { andFolderDoc, andFolderPage, andFolderSlug } from "./folder-access.ts";
+import { andFolderDoc, andFolderSlug } from "./folder-access.ts";
 import type { Storage } from "./storage.ts";
 import { andSourceScope } from "./source-scope.ts";
 import { entityId, type EntityType } from "./entities.ts";
 import { slugifyTarget } from "./links.ts";
+import { takePageOpenSql } from "./synthesis/takes-owner.ts";
 import { makeSlugResolver } from "./slug-canonicalize.ts";
 import { pageSourcePath } from "./page-index.ts";
 
@@ -100,6 +101,13 @@ async function findMentionBacklinks(
   // whenever a list is given; `[]` matches nothing.
   const scopeFilter = andSourceScope("d.source_id", sourceIds, params);
 
+  // A mention in a page's search mirror is that page's: closed with it, before anything is counted.
+  const open = takePageOpenSql("mp", excludeDiary);
+  // scope: upstream a fence over the mirrors of documents the scope filter above already narrowed
+  const mirroredPageOpen = open === "" ? "" : ` AND NOT EXISTS (SELECT 1 FROM pages mp
+      WHERE d.source_path ~* '^page(-truth)?://' AND mp.source_id = COALESCE(d.source_id, 'default')
+        AND mp.slug = memrain_doc_slug(d.source_id, d.source_path) AND NOT (TRUE${open}))`;
+
   const db = storage.raw();
   const result = await db.query<{
     document_id: string;
@@ -117,7 +125,7 @@ async function findMentionBacklinks(
      FROM entity_mentions em
      JOIN chunks c   ON c.id = em.chunk_id
      JOIN documents d ON d.id = c.document_id
-     WHERE em.entity_id = $1${scopeFilter}${andFolderDoc("d")}${excludeDiary ? " AND d.source_path NOT LIKE '%/life/diary/%'" : ''}
+     WHERE em.entity_id = $1${scopeFilter}${andFolderDoc("d")}${mirroredPageOpen}${excludeDiary ? " AND d.source_path NOT LIKE '%/life/diary/%'" : ''}
      GROUP BY d.id, d.source_path, d.title
      ORDER BY mention_count DESC, d.title NULLS LAST, d.source_path
      LIMIT $2`,
@@ -161,6 +169,10 @@ async function findPageBacklinks(
   const params: unknown[] = [targets, limit];
   const linkScope = andSourceScope("l.source_id", sourceIds, params);
   const pageScope = andSourceScope("p.source_id", sourceIds, params);
+  const tests = `${andFolderSlug("tp.source_id", "tp.slug")}${takePageOpenSql("tp", excludeDiary)}`;
+  // An edge into a closed page is closed with it: the answer names the target. A dangling target names no page.
+  // scope: upstream a fence over the targets of links the scope filter above already narrowed
+  const targetOpen = tests === "" ? "" : ` AND NOT EXISTS (SELECT 1 FROM pages tp WHERE tp.slug = l.target_slug AND NOT (TRUE${tests}))`;
   const db = storage.engine();
   const result = await db.query<{
     slug: string;
@@ -177,7 +189,7 @@ async function findPageBacklinks(
        MIN(l.target_slug) AS target_slug
      FROM links l
      JOIN pages p ON p.slug = l.source_slug AND p.source_id = l.source_id AND p.deleted_at IS NULL
-     WHERE l.target_slug = ANY($1::text[])${linkScope}${pageScope}${andFolderSlug("p.source_id", "p.slug")}${andFolderPage("p.slug")}${excludeDiary ? " AND p.slug NOT LIKE 'life/diary/%'" : ''}
+     WHERE l.target_slug = ANY($1::text[])${linkScope}${pageScope}${andFolderSlug("p.source_id", "p.slug")}${takePageOpenSql("p", excludeDiary)}${targetOpen}${excludeDiary ? " AND p.slug NOT LIKE 'life/diary/%'" : ''}
      GROUP BY p.slug, p.source_id, p.title
      ORDER BY mention_count DESC, max(l.id) DESC, p.slug, p.source_id
      LIMIT $2`,

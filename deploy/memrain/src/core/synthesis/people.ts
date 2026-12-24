@@ -9,9 +9,9 @@
  *               them by page. A member's mailbox or personal source never
  *               contributes (enrich-thin.ts ownerSourceSql), and a person the
  *               owner rejected is not proposed again.
- *   approve     the owner approves (or rejects) by slug, from the local CLI
- *               only (`memrain people approve|reject <slug>`). Only a current
- *               candidate can be approved.
+ *   approve     the owner approves (or rejects) by slug, on the admin's
+ *               Approvals page or with `memrain people approve|reject <slug>`.
+ *               Only a current candidate can be approved.
  *   synthesize  paid (about $0.02 a person), off by default
  *               (MEMRAIN_PEOPLE_SYNTH=1): for each approved person, one model
  *               call over the owner's pages that name them writes the person
@@ -77,8 +77,12 @@ export interface PeopleCandidate {
   mentions: number;
 }
 
-/** People named in at least two of the owner's mail or chat pages, with no page and no decision yet. */
-export async function listPeopleCandidates(engine: Engine, limit = 50): Promise<PeopleCandidate[]> {
+/** People named in at least two of the owner's mail or chat pages, with no page and no decision yet, most named first. */
+export function listPeopleCandidates(engine: Engine, limit = 50): Promise<PeopleCandidate[]> {
+  return readCandidates(engine, Math.max(1, Math.min(500, Math.trunc(limit))));
+}
+
+async function readCandidates(engine: Engine, limit: number): Promise<PeopleCandidate[]> {
   const { rows } = await engine.query<PeopleCandidate>(
     // scope: operator-only the owner's own mail and chat, for the owner's approval list on the brain host
     `SELECT w.target_slug AS slug, min(w.surface) AS name, count(DISTINCT w.from_slug)::int AS mentions
@@ -87,9 +91,102 @@ export async function listPeopleCandidates(engine: Engine, limit = 50): Promise<
         AND NOT EXISTS (SELECT 1 FROM people_candidates c WHERE c.slug = w.target_slug)
       GROUP BY w.target_slug HAVING count(DISTINCT w.from_slug) >= $1
       ORDER BY mentions DESC, slug LIMIT $2`,
-    [MIN_MENTIONS, Math.max(1, Math.min(500, Math.trunc(limit)))],
+    [MIN_MENTIONS, limit],
   );
   return rows;
+}
+
+/** How long one count of the owner's mail and chats serves the admin's list: its pages, searches and polls. */
+const CANDIDATES_TTL_MS = 60_000;
+// shortcut: the 20,000 most named people are searchable; keep the counts in a table when a brain has more.
+const CANDIDATES_MAX = 20_000;
+interface CandidateList { at: number; people: Promise<PeopleCandidate[]> }
+const candidateLists = new WeakMap<Engine, CandidateList>();
+
+function sharedCandidates(engine: Engine): CandidateList {
+  const kept = candidateLists.get(engine);
+  if (kept && Date.now() - kept.at < CANDIDATES_TTL_MS) return kept;
+  const entry = {
+    at: Date.now(),
+    people: readCandidates(engine, CANDIDATES_MAX).then((rows) =>
+      rows.sort((a, b) => b.mentions - a.mentions || (a.slug < b.slug ? -1 : 1))),
+  };
+  candidateLists.set(engine, entry);
+  // A failed count is not kept: the next look tries again.
+  entry.people.catch(() => { if (candidateLists.get(engine) === entry) candidateLists.delete(engine); });
+  return entry;
+}
+
+export interface PeopleCandidatesPage {
+  people: PeopleCandidate[];
+  /** Pass back as `cursor` for the next page; null on the last one. */
+  next_cursor: string | null;
+  /** The cursor belongs to an older count, whose order is gone: start again from the first page. */
+  expired?: true;
+}
+
+/**
+ * One page of the candidates for the admin's list, most named first, then by
+ * slug. `query` keeps those whose name or slug holds every word of it. The
+ * count behind it is shared for a minute, so paging, typing and polling do not
+ * read the mail again; a decision checks the database, never this list. A
+ * cursor pages only the count it came from; any other answers `expired`.
+ */
+export async function peopleCandidatesPage(
+  engine: Engine,
+  opts: { limit: number; cursor?: string | null; query?: string | null },
+): Promise<PeopleCandidatesPage> {
+  const words = (opts.query ?? "").toLowerCase().split(/\s+/).filter(Boolean);
+  const list = sharedCandidates(engine);
+  const after = /^(\d+)\|(\d{1,9})\|(people\/.+)$/.exec(Buffer.from(opts.cursor ?? "", "base64url").toString("utf8"));
+  if (opts.cursor && Number(after?.[1]) !== list.at) return { people: [], next_cursor: null, expired: true };
+  const [mentions, slug] = after ? [Number(after[2]), after[3]!] : [Infinity, ""];
+  const found = (await list.people).filter((c) =>
+    (c.mentions < mentions || (c.mentions === mentions && c.slug > slug))
+    && words.every((w) => c.slug.toLowerCase().includes(w) || c.name.toLowerCase().includes(w)));
+  const people = found.slice(0, opts.limit);
+  const last = people.at(-1);
+  return {
+    people,
+    next_cursor: found.length > people.length && last ? Buffer.from(`${list.at}|${last.mentions}|${last.slug}`).toString("base64url") : null,
+  };
+}
+
+export type PersonDecisionStatus = "approved" | "rejected" | "already_decided" | "has_page" | "not_found";
+
+/**
+ * The owner's answer from the admin's list: it decides only a person who still
+ * waits. A decision made meanwhile stays as it is, so a click on an old list
+ * never turns a no into a yes (`memrain people approve|reject` changes one).
+ */
+export async function decidePeopleCandidate(engine: Engine, slug: string, status: "approved" | "rejected"): Promise<PersonDecisionStatus> {
+  const done = await engine.query(
+    // scope: operator-only records the owner's answer about a candidate from the owner's own mail and chat
+    `INSERT INTO people_candidates (slug, status)
+     SELECT w.target_slug, $2 ${OWNER_MENTION_SQL}
+        AND w.target_slug = $1
+        AND NOT EXISTS (SELECT 1 FROM pages x WHERE x.slug = w.target_slug)
+      GROUP BY w.target_slug HAVING count(DISTINCT w.from_slug) >= $3
+     ON CONFLICT (slug) DO NOTHING
+     RETURNING slug`,
+    [slug, status, MIN_MENTIONS],
+  );
+  // Decided now or before, the person leaves the shared list at once.
+  const listed = await candidateLists.get(engine)?.people.catch(() => undefined);
+  const at = listed?.findIndex((c) => c.slug === slug) ?? -1;
+  if (at >= 0) listed!.splice(at, 1);
+  if (done.rows.length > 0) return status;
+  const { rows } = await engine.query<{ decided: boolean; has_page: boolean }>(
+    // scope: operator-only says why the owner's answer changed nothing
+    `SELECT EXISTS (SELECT 1 FROM people_candidates WHERE slug = $1) AS decided, EXISTS (SELECT 1 FROM pages WHERE slug = $1) AS has_page`, [slug]);
+  return rows[0]?.has_page ? "has_page" : rows[0]?.decided ? "already_decided" : "not_found";
+}
+
+/** What keeps an approved person's page from being written now: no owner-only source to write into, or the day's money is used up. */
+export async function peopleSynthBlocked(engine: Engine, env: NodeJS.ProcessEnv = process.env): Promise<"no_source" | "daily_limit" | null> {
+  const target = (env.MEMRAIN_PEOPLE_SYNTH_SOURCE ?? "").trim();
+  if (target === "" || !(await ownerOnlySource(engine, target))) return "no_source";
+  return (await roleDaySpendUsd(engine, PEOPLE_SYNTH_ROLE)) >= peopleSynthDailyCapUsd(env) ? "daily_limit" : null;
 }
 
 /** Approves current candidates by slug; returns the slugs approved (a slug that is no candidate is refused). */

@@ -26,7 +26,7 @@ import { classifyTelegramMessage, runTelegramUpdateJob } from "../src/core/teleg
 import { DeferJobError } from "../src/core/jobs/types.ts";
 import { setDaemonEnabled } from "../src/core/daemons/controls.ts";
 import { enqueueDueDaemons } from "../src/core/daemons/scheduler.ts";
-import { dayWindow, displayName, formatDigest, isAllDay, itemParts, readDigest, type DigestData, type DigestLoop } from "../src/core/digest/content.ts";
+import { dayWindow, displayName, formatDigest, itemParts, readDigest, type DigestData, type DigestLoop } from "../src/core/digest/content.ts";
 import { digestTargets, digestWanted } from "../src/core/digest/daemon.ts";
 import { digestStatus, registerDigestDaemon, runDigestJob, SendPacer, settleDelivery } from "../src/core/digest/job.ts";
 import { seedGroup, seedGroupLeave, seedGroupMember, seedMember } from "./helpers/member-seed.ts";
@@ -160,11 +160,9 @@ describe("digest text", () => {
     ].join("\n"));
   });
 
-  // Value: protects=an all-day event (stored as its date's UTC midnight) shown as "all day", first, not as 01:00;
+  // Value: protects=an all-day event shown as "all day", first, not as 01:00;
   // fails_when=an all-day event prints a Berlin clock time or sorts among the timed ones.
   it("shows all-day events as all day", () => {
-    expect(isAllDay("2026-12-11T00:00:00.000Z")).toBe(true);
-    expect(isAllDay("2026-12-11T00:30:00.000Z")).toBe(false);
     const events = [
       { at: "2026-12-11T07:00:00.000Z", allDay: false, title: "Standup", organizer: null },
       { at: "2026-12-11T00:00:00.000Z", allDay: true, title: "Holiday", organizer: null },
@@ -220,9 +218,9 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       [source, `k${n++}`, type, slug, summary, openedAt, dueAt],
     );
   };
-  const event = async (source: string, key: string, title: string, start: string, extra: Record<string, unknown> = {}) => {
+  const event = async (source: string, key: string, title: string, start: string, extra: Record<string, unknown> = {}, body = title) => {
     const slug = `calendar/acc/${ref(key)}`;
-    await putPage(db.storage, { slug, markdown_body: title, title, source_id: source, written_by: "connector-calendar" });
+    await putPage(db.storage, { slug, markdown_body: body, title, source_id: source, written_by: "connector-calendar" });
     const signals = { v: 1, kind: "calendar", threadRef: ref(key), title, start, status: "confirmed", organizerMine: false, organizer: "Anna", organizerKey: null, myResponse: "accepted", ...extra };
     const all = [start, ...((extra.occurrences as string[] | undefined) ?? [])].sort();
     await e.query(
@@ -429,6 +427,39 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(await digestOf("member:dana", "2026-03-30")).toContain("00:00  SPRING_MIDNIGHT");
   });
 
+  // Value: protects=an all-day event and a due date being the same day in every time zone, and a meeting at 00:00 UTC
+  // staying a meeting; fails_when=New York is shown tomorrow's holiday today, or "due today" a day early, or a call at
+  // 00:00 UTC reads "All day"; why_new=the Berlin case above has timed events only; seam=none
+  it("a date is the same day in New York, Berlin and Auckland; a meeting at midnight UTC keeps its time", async () => {
+    const day = "2026-11-10";
+    const midnight = `${day}T00:00:00.000Z`;
+    const next = "2026-11-11T00:00:00.000Z";
+    const page = (when: string) => `# X\n\nCalendar event · confirmed\n\nWhen: ${when}\n\nWhen: ${when.includes("T") ? day : midnight}`;
+    await event("person-dana", "holiday", "HOLIDAY_NEW", midnight, { allDay: true });
+    await event("person-dana", "holiday-old", "HOLIDAY_OLD", midnight, {}, page(`${day} to 2026-11-11`));
+    await event("person-dana", "holiday-next", "HOLIDAY_NEXT", next, { allDay: true });
+    await event("person-dana", "holiday-series", "HOLIDAY_SERIES", "2026-11-03T00:00:00.000Z", { allDay: true, occurrences: [midnight, "2026-11-17T00:00:00.000Z"] });
+    await event("person-dana", "call", "CALL_NEW", next, { allDay: false });
+    await event("person-dana", "call-old", "CALL_OLD", next, {}, page(`${next} to 2026-11-11T01:00:00.000Z`));
+    const read = async (tz: string) => formatDigest(await readDigest(e, await chatOwnerAccess(e, "member:dana"), day, tz), day, tz).split("\n").filter((l) => /_(?:NEW|OLD|NEXT|SERIES|DUE)/.test(l));
+    const holidays = ["All day  HOLIDAY_NEW · Anna", "All day  HOLIDAY_OLD · Anna", "All day  HOLIDAY_SERIES · Anna"];
+    expect(await read("America/New_York")).toEqual([...holidays, "19:00  CALL_NEW · Anna", "19:00  CALL_OLD · Anna"]);
+    expect(await read(BERLIN)).toEqual(holidays);
+    expect(await read("Pacific/Auckland")).toEqual(holidays);
+
+    await loop("person-dana", "notes/dana-due", "INVOICE promise", "2026-11-09T09:00:00.000Z", "commitment_owed_by_me", midnight);
+    await loop("person-dana", "notes/dana-call", "TIMED promise", "2026-11-09T09:00:00.000Z", "commitment_owed_by_me", next);
+    await e.query(`UPDATE open_loops SET detector = 'llm_extract' WHERE summary = 'INVOICE promise'`);
+    try {
+      const due = async (tz: string) => formatDigest(await readDigest(e, await chatOwnerAccess(e, "member:dana"), day, tz), day, tz).split("\n")
+        .flatMap((l, i, all) => (/(?:INVOICE|TIMED) promise/.test(l) && all[i + 1] ? [`${l.replace(/^\d+\. /, "")}: ${all[i + 1]!.replace(/<[^>]*>/g, "")}`] : []));
+      expect(await due("America/New_York")).toEqual(["INVOICE promise: due today", "TIMED promise: due today"]);
+      expect(await due(BERLIN)).toEqual(["INVOICE promise: due today", "TIMED promise: due tomorrow"]);
+    } finally {
+      await e.query(`DELETE FROM open_loops WHERE source_id = 'person-dana'`);
+    }
+  });
+
   // Value: protects=an outcome recorded only on a row still `sending`; fails_when=a late "failed" overwrites a chat
   // another run already recorded as sent, so a later run sends it again.
   it("settles only a sending row", async () => {
@@ -438,6 +469,20 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect((await e.query(`SELECT state, error FROM digest_deliveries WHERE day = '2026-12-20'`)).rows).toEqual([{ state: "sent", error: null }]);
     expect(await runDigestJob(e, { sourceId: "operator", window: `2026-12-20T07:00@${BERLIN}` }, { env: ENV, fetch: fakeTelegram().fetch, sleep: noSleep, pacer: fastPacer() }))
       .toMatchObject({ chats: { "11": "already" } });
+  });
+
+  // Value: protects=a chat Telegram may already have reached; fails_when=a call of unknown outcome stays `sending`, or a
+  // later run of the day sends it again; why_new=the crash case has no outcome at all; seam=none
+  it("ends a call of unknown outcome as uncertain and never repeats it that day", async () => {
+    const day = "2026-12-19";
+    const window = `${day}T07:00@${BERLIN}`;
+    const tg = fakeTelegram([{ status: 502, body: { ok: false, error_code: 502 } }]);
+    const go = () => runDigestJob(e, { sourceId: "operator", window }, { env: ENV, fetch: tg.fetch, sleep: noSleep, pacer: fastPacer() });
+    expect(await go()).toMatchObject({ chats: { "11": "unsure" } });
+    expect((await e.query(`SELECT state, error FROM digest_deliveries WHERE day = $1::date`, [day])).rows).toEqual([{ state: "failed", error: "uncertain" }]);
+    await e.query(`UPDATE digest_deliveries SET updated_at = now() - interval '5 minutes' WHERE day = $1::date`, [day]);
+    expect(await go()).toMatchObject({ chats: { "11": "already" } });
+    expect(tg.sent()).toHaveLength(1);
   });
 
   // Value: protects=a run stopped by a shutdown sending nothing further; fails_when=an aborted run keeps sending.

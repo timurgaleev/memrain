@@ -87,7 +87,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
 
   it("frames think evidence before the model and preserves the frame in its fallback", async () => {
     let prompt = "";
-    const result = await runThink(db.storage, { question: "garden", embedFn: null, embedQuery: deterministicEmbedQuery,
+    const result = await runThink(db.storage, { fenceOwnerOnly: false, question: "garden", embedFn: null, embedQuery: deterministicEmbedQuery,
       sonnetFn: async args => { prompt = args.user; throw new Error("test model unavailable"); },
     });
     expect(prompt).toContain('trust="external"');

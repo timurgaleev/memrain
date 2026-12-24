@@ -71,7 +71,7 @@ describe("GET /admin/api/notifications", () => {
     expect(body.digest).toEqual({ on: false, last_sent_at: null });
     expect(body.notifications).toHaveLength(1);
     expect(body.notifications[0]).toMatchObject({ kind: "needs_reconnect", ref: ACCOUNT, source_id: "acme" });
-    expect(body.notifications[0]!.hint).toContain("Connections page");
+    expect(body.notifications[0]!.hint).toContain("Sources page");
     const text = JSON.stringify(body);
     expect(text).not.toContain("invalid_grant");
     expect(text).not.toContain("owner@example.test");
@@ -132,9 +132,26 @@ describe("a reconnect notification for a Google Testing-mode grant", () => {
     expect(row.kind).toBe("needs_reconnect");
     expect(row.hint).toContain("7 days after consent");
     expect(row.hint).toContain("Testing");
-    expect(row.hint).toContain("Connections page");
+    expect(row.hint).toContain("Sources page");
     const other = body.notifications.find((n) => n.ref === ACCOUNT)!;
     expect(other.hint).not.toContain("Testing");
     expect(JSON.stringify(body)).not.toContain("owner@example.test");
+  });
+});
+
+describe("a notification for a client secret that is about to end", () => {
+  it("says the day and what to do, with no client id in it", async () => {
+    const e = storage.engine();
+    const day = new Date(Date.now() + 10 * 86_400_000);
+    await e.query(
+      `INSERT INTO connector_oauth_clients (provider, client_id, kek_id, nonce, ciphertext, secret_ends_on) VALUES ('microsoft', 'client-id-1', 'k', 'n', 'c', $1::date)`,
+      [day.toISOString().slice(0, 10)],
+    );
+    const text = await (await call("/admin/api/notifications", { headers: { cookie } }))!.text();
+    const row = (JSON.parse(text) as { notifications: Array<{ kind: string; ref: string; hint: string }> }).notifications.find((n) => n.kind === "client_secret_ending")!;
+    expect(row.ref).toBe("microsoft");
+    const shown = day.toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" });
+    expect(row.hint).toStartWith(`The client secret of your Microsoft app ends on ${shown}; its accounts stop syncing then. Create a new client secret`);
+    expect(text).not.toContain("client-id-1");
   });
 });

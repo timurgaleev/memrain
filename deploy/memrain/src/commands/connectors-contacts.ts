@@ -26,41 +26,16 @@
  * Exit codes: 0 dry run or applied; 1 refused (stale hash, incomplete
  * listing, provider error, not a contacts account); 2 usage.
  */
-import { createHash } from "node:crypto";
 import { loadConfig } from "../core/config.ts";
-import type { Engine } from "../core/engine/interface.ts";
 import { Storage } from "../core/storage.ts";
-import type { ConnectorClient, FetchFn } from "../core/connectors/client.ts";
+import type { FetchFn } from "../core/connectors/client.ts";
 import { getAccount, setAccountConfig } from "../core/connectors/accounts.ts";
-import { classifyContact, listContactReviews, type ContactReview } from "../core/connectors/contacts.ts";
-import { CONTACTS_CONFIRMED, CONTACTS_STREAM, GOOGLE_CONTACTS_SERVICE } from "../core/connectors/google/contacts.ts";
-import { OUTLOOK_CONTACTS_SERVICE } from "../core/connectors/microsoft/contacts.ts";
+import { confirmRefusal, isContactsAccount, MAX_CONTACT_PAGES, previewContacts, type ContactsPreview } from "../core/connectors/contacts-preview.ts";
+import { CONTACTS_CONFIRMED } from "../core/connectors/google/contacts.ts";
 import { builtinProviders, type ProviderRegistry } from "../core/connectors/providers.ts";
 import { connectorRuntime, toSyncAccount } from "../core/connectors/runtime.ts";
-import type { SyncAccount, SyncAdapter } from "../core/connectors/sync-engine.ts";
 import { loadKek, type Kek } from "../core/connectors/vault.ts";
 import { withStorage } from "./with-storage.ts";
-
-/** Listing pages read at most; past this the dry run is incomplete and cannot be applied. */
-export const MAX_CONTACT_PAGES = 100;
-
-export interface ContactsPreview {
-  account_id: string;
-  confirmed: boolean;
-  contacts: number;
-  would_create: number;
-  would_update: number;
-  would_link: number;
-  ambiguous: number;
-  no_match: number;
-  no_keys: number;
-  failed: number;
-  /** The provider listed an entry the adapter could not name: the counts may be short. */
-  incomplete: boolean;
-  truncated: boolean;
-  plan_hash: string;
-  reviews_waiting: ContactReview[];
-}
 
 export interface ContactsCmdOptions {
   accountId: string | undefined;
@@ -81,50 +56,6 @@ function refuse(msg: string, json: boolean | undefined, code: number, preview?: 
   if (json) console.log(JSON.stringify({ ok: false, error: msg, ...(preview ? { preview } : {}) }, null, 2));
   else console.error(`memrain connectors contacts: ${msg}`);
   return code;
-}
-
-/** List the address book through the account's own adapter and say what the first sync would do. */
-export async function previewContacts(engine: Engine, adapter: SyncAdapter, client: ConnectorClient, account: SyncAccount): Promise<ContactsPreview> {
-  const p: ContactsPreview = {
-    account_id: account.id, confirmed: account.config?.[CONTACTS_CONFIRMED] === true, contacts: 0, would_create: 0, would_update: 0,
-    would_link: 0, ambiguous: 0, no_match: 0, no_keys: 0, failed: 0, incomplete: false, truncated: true, plan_hash: "", reviews_waiting: [],
-  };
-  const plan: string[] = [];
-  let cursor: string | null = null;
-  for (let page = 0; page < MAX_CONTACT_PAGES; page++) {
-    const r = await adapter.page({ client, account, stream: CONTACTS_STREAM, cursor, page });
-    if (!r.ok) throw new Error(`the provider refused the listing (${r.response.error ?? `HTTP ${r.response.status}`})`);
-    for (const item of r.items) {
-      if (item.failure !== undefined) {
-        p.failed++;
-        continue;
-      }
-      if (item.unchanged || item.skipped !== undefined) continue;
-      p.contacts++;
-      const stored = await engine.query(`SELECT 1 FROM pages WHERE slug = $1 AND source_id = $2 AND deleted_at IS NULL`, [item.slug, account.sourceId]);
-      if (stored.rows.length > 0) p.would_update++;
-      else p.would_create++;
-      const truth = item.truth ?? {};
-      const v = await classifyContact(engine, Array.isArray(truth["emails"]) ? truth["emails"] : [], Array.isArray(truth["phones"]) ? truth["phones"] : []);
-      if (v.outcome === "linked") p.would_link++;
-      else if (v.outcome === "ambiguous") p.ambiguous++;
-      else if (v.outcome === "none") p.no_match++;
-      else p.no_keys++;
-      // The page as it would be written is part of what is approved, not only its identity.
-      const page = createHash("sha256").update(JSON.stringify([item.title, item.body, stored.rows.length > 0])).digest("hex");
-      plan.push(JSON.stringify([item.slug, page, v.outcome, v.outcome === "linked" ? v.person : v.outcome === "ambiguous" ? v.candidates : null]));
-    }
-    if (r.checkpoint !== null && (JSON.parse(r.checkpoint) as { incomplete?: unknown }).incomplete === true) p.incomplete = true;
-    if (r.done) {
-      p.truncated = false;
-      break;
-    }
-    cursor = r.checkpoint;
-  }
-  plan.sort();
-  p.plan_hash = createHash("sha256").update(plan.join("\n")).digest("hex").slice(0, 16);
-  p.reviews_waiting = await listContactReviews(engine, account.sourceId);
-  return p;
 }
 
 function printPreview(p: ContactsPreview, applied: boolean): void {
@@ -150,9 +81,7 @@ export async function runConnectorsContacts(opts: ContactsCmdOptions): Promise<n
     const engine = storage.engine();
     const account = await getAccount(engine, accountId);
     if (account === null) return refuse(`no connector account ${accountId}`, opts.json, 1);
-    const contacts = (account.provider === "google" && account.services.includes(GOOGLE_CONTACTS_SERVICE))
-      || (account.provider === "microsoft" && account.services.includes(OUTLOOK_CONTACTS_SERVICE));
-    if (!contacts) return refuse(`account ${accountId} is not a contacts account`, opts.json, 1);
+    if (!isContactsAccount(account)) return refuse(`account ${accountId} is not a contacts account`, opts.json, 1);
     const rt = connectorRuntime(storage, {
       kek, providers: opts.providers ?? builtinProviders(), env,
       ...(opts.fetch ? { fetch: opts.fetch } : {}), ...(opts.now ? { now: opts.now } : {}),
@@ -167,11 +96,8 @@ export async function runConnectorsContacts(opts: ContactsCmdOptions): Promise<n
       return refuse(e instanceof Error ? e.message : "the dry run failed", opts.json, 1);
     }
     if (opts.apply) {
-      if (preview.truncated) return refuse(`the listing is incomplete (over ${MAX_CONTACT_PAGES} pages); nothing was changed`, opts.json, 1, preview);
-      if (preview.incomplete || preview.failed > 0) {
-        return refuse("the listing held contacts the connector could not read; nothing was changed, run the dry run again later", opts.json, 1, preview);
-      }
-      if (preview.plan_hash !== opts.planHash) return refuse("stale plan hash: the address book or the brain changed since the dry run; run it again", opts.json, 1, preview);
+      const refusal = confirmRefusal(preview, opts.planHash);
+      if (refusal) return refuse(refusal.message, opts.json, 1, preview);
       await setAccountConfig(engine, account.id, { [CONTACTS_CONFIRMED]: true });
     }
     if (opts.json) console.log(JSON.stringify({ ok: true, dry_run: !opts.apply, applied: opts.apply === true, ...preview }, null, 2));

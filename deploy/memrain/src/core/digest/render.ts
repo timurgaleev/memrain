@@ -92,7 +92,7 @@ function slackBlocks(v: DigestView, links: RenderLinks): Array<Record<string, un
     if (s === null) continue;
     blocks.push(slackSection(title), ...s.items.map(i => slackItem(i, links)), ...more(s.more));
   }
-  if (v.unchecked !== null) blocks.push(slackSection(`_${escapeSlack(v.unchecked)}_`));
+  for (const n of v.notes) blocks.push(slackSection(`_${escapeSlack(n)}_`));
   blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: escapeSlack(closingLine(v)) }] });
   return blocks;
 }
@@ -141,7 +141,7 @@ function teamsCard(v: DigestView, links: RenderLinks): Record<string, unknown> {
       }
       body.push(...more(s.more));
     }
-    if (v.unchecked !== null) body.push(runs({ text: v.unchecked, italic: true }));
+    for (const n of v.notes) body.push(runs({ text: n, italic: true }));
     body.push(runs({ text: closingLine(v) }));
   }
   return {
@@ -190,7 +190,7 @@ function chatCard(v: DigestView, links: RenderLinks): Record<string, unknown> {
       });
       sections.push({ header, widgets: [...widgets, ...more(s.more)] });
     }
-    const tail = [...(v.unchecked !== null ? [`<i>${escapeHtml(v.unchecked)}</i>`] : []), escapeHtml(closingLine(v))];
+    const tail = [...v.notes.map(n => `<i>${escapeHtml(n)}</i>`), escapeHtml(closingLine(v))];
     sections.push({ widgets: [paragraph(tail.join("<br>"))] });
   }
   return {
@@ -252,9 +252,9 @@ export function emailDigest(v: DigestView, links: RenderLinks): { subject: strin
         text.push(`and ${s.more} more${list ? `: ${list}` : ""}`);
       }
     }
-    if (v.unchecked !== null) {
-      html.push(`<p><i>${escapeHtml(v.unchecked)}</i></p>`);
-      text.push("", v.unchecked);
+    for (const n of v.notes) {
+      html.push(`<p><i>${escapeHtml(n)}</i></p>`);
+      text.push("", n);
     }
     html.push(`<p style="margin-top:16px">${escapeHtml(closingLine(v))}</p>`);
     text.push("", closingLine(v));

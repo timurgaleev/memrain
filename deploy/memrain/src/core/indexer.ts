@@ -484,9 +484,11 @@ async function indexDocumentBody(
   // inside one document breaks the `<=>` scan. A vector stored with an input
   // hash (migration 187) is reused only while the hash of the chunk's current
   // embedding input matches, so a title or synopsis change re-embeds the chunks
-  // whose wrapped input it changed. A vector without one (written before the
-  // hash existed, or by a writer that does not stamp it) keeps the text rule.
-  const priorProse = new Map<string, { vec: number[]; tier: ContextualTier | undefined; hash: string | null }>();
+  // whose wrapped input it changed. Without a hash (written before it existed, or
+  // by a writer that does not stamp it), a raw vector keeps the text rule; a
+  // wrapped one was made from a prefix nobody recorded, so it is embedded again,
+  // and stamped, the next time its page is indexed.
+  const priorProse = new Map<string, { vec: number[]; tier: ContextualTier | undefined; wrapped: boolean; hash: string | null }>();
   const priorFence = new Map<string, { vec: number[]; hash: string | null }>();
   if (!skipEmbed) {
     try {
@@ -516,7 +518,7 @@ async function indexDocumentBody(
         if (vec.length !== EMBED_DIMENSIONS) continue;
         const hash = r.input_hash ?? null;
         if (fenced) priorFence.set(r.content, { vec, hash });
-        else priorProse.set(r.content, { vec, tier: r.contextual_tier ?? undefined, hash });
+        else priorProse.set(r.content, { vec, tier: r.contextual_tier ?? undefined, wrapped: r.contextual_embedded === true, hash });
       }
     } catch {
       // A read failure just means no reuse this pass — re-embed everything.
@@ -568,7 +570,8 @@ async function indexDocumentBody(
   const reusable = (i: number) => {
     const prior = priorProse.get(parsed.chunks[i]!);
     if (!prior) return null;
-    if (prior.hash === null || keywordOnly) return prior;
+    if (keywordOnly) return prior;
+    if (prior.hash === null) return prior.wrapped ? null : prior;
     if (prior.hash === llmHashOf(i)) return wrapActive ? prior : null;
     return !llmActive && prior.hash === baseHashOf(i) ? prior : null;
   };
@@ -884,12 +887,14 @@ export async function indexFile(
 export async function removeDocument(
   storage: Storage,
   sourcePath: string,
+  beforeCommit?: (tx: Engine) => Promise<void>,
 ): Promise<{ removed: boolean }> {
   if (!sourcePath) throw new Error("removeDocument: sourcePath is required");
   const id = docId(sourcePath);
   const engine = storage.raw();
   let removed = false;
   await engine.transaction(async (tx) => {
+    await beforeCommit?.(tx);
     const r = await tx.query<{ id: string }>(
       "DELETE FROM documents WHERE id = $1 RETURNING id",
       [id],

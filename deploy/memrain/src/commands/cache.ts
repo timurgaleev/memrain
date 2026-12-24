@@ -1,16 +1,16 @@
 /**
- * `memrain cache <subcommand>` — operator surface for the exact-match query
- * cache (migration 026). The cache is a pure optimization gated on the
- * document-generation clock; these commands let an operator see its health
+ * `memrain cache <subcommand>` — operator surface for the query cache
+ * (migration 026). The cache is a pure optimization gated on the
+ * document-generation clock and an age limit; these commands let an operator see its health
  * and reclaim space without restarting the daemon.
  *
  *   stats  — total / fresh / stale rows vs the current clock (read-only)
- *   prune  — drop only the stale rows (clock_value <> current clock)
+ *   prune  — drop only the stale rows (written before the last document change, or past the age limit)
  *   clear  — drop every cached row
  *
  * Clearing or pruning never changes search CORRECTNESS — a miss just
  * recomputes the ranking from the live tables. Stale rows are already
- * never served (getCachedQuery filters on the clock); prune only reclaims
+ * never served (both read arms apply the same rule); prune only reclaims
  * their space.
  */
 import { Storage } from "../core/storage.ts";

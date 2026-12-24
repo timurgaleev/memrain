@@ -13,7 +13,7 @@ import { currentIsolation } from "./member-isolation.ts";
 import { andFolderPage, andFolderSlug, andFolderTest } from "./folder-access.ts";
 import { auditSecrets, guardSecretsDeep, guardWrite, type SecretFinding } from "./secret-scan.ts";
 import type { Storage } from "./storage.ts";
-import { lockPageSlugsForWrite, validateSlug } from "./pages.ts";
+import { lockPageSlugForWrite, validateSlug } from "./pages.ts";
 import { wellFormJsonbValue } from "./well-form.ts";
 import { PageNotFoundError } from "./operation-error.ts";
 
@@ -70,7 +70,7 @@ export async function putRawData(
   if (scope !== null) ownerParams.push(scope);
   const r = await storage.engine().transaction(async (tx) => {
     // The slug lock first, as every page writer takes it (rename, merge).
-    await lockPageSlugsForWrite(tx, slug);
+    await lockPageSlugForWrite(tx, slug);
     const owns = await tx.query<{ source_id: string }>(
       `SELECT source_id FROM pages WHERE slug = $1 AND deleted_at IS NULL${scope !== null ? " AND source_id = $2" : ""}
         FOR KEY SHARE`,

@@ -92,6 +92,8 @@ export interface DeadlockRetryOptions {
   attempts?: number;
   rng?: () => number;
   onRetry?: (attempt: number, err: unknown) => void;
+  /** Another error worth a clean re-run: the transaction found the rows had moved under it. */
+  retryOn?: (err: unknown) => boolean;
 }
 
 /**
@@ -119,7 +121,7 @@ export async function withDeadlockRetry<T>(
     try {
       return await fn();
     } catch (err) {
-      if (attempt >= attempts || !isDeadlockError(err)) throw err;
+      if (attempt >= attempts || !(isDeadlockError(err) || opts.retryOn?.(err))) throw err;
       opts.onRetry?.(attempt, err);
       // A few ms of jitter, so two victims of the same cycle do not re-collide
       // in lockstep.

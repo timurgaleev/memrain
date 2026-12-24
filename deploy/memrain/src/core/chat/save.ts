@@ -3,7 +3,10 @@
  * the secret scanner and the caller's grant apply, and the page keeps the
  * lowest trust tier of the evidence the answer was written from, cited or
  * not. The citations become wikilinks, so the saved page links to its
- * evidence.
+ * evidence. What the answer was built from is stored with the page, in its
+ * transaction. The operator's page lands in the default source. When anybody
+ * else can read that source and may not see the answer in full, it goes to the
+ * owner's own source instead, and the result says so.
  */
 import type { Storage } from "../storage.ts";
 import type { Engine } from "../engine/interface.ts";
@@ -11,17 +14,21 @@ import { dispatchTool, type DispatchOptions } from "../../mcp/dispatch.ts";
 import type { AuthInfo } from "../auth-info.ts";
 import { documentRankSql, isTrustTier, lowerTier, pageRankSql, tierOfRank, type TrustTier } from "../trust-tier.ts";
 import { readTrustTiers } from "../trust-frame.ts";
-import { ownedAnswer, setSavedSlug, type ChatOwner } from "./store.ts";
-import { recordLineageRefs } from "../folder-rules.ts";
+import { ownedAnswer, setSavedSlug, type ChatCitation, type ChatOwner } from "./store.ts";
+import { readBrainAccess } from "../caller-access.ts";
+import { OWNER_BRAIN_SOURCE, readMemberSources } from "../member-isolation.ts";
+import type { DerivationInputs } from "../owner-only.ts";
+import { readByOthers } from "../source-readers.ts";
+import { answerReadable, folderClosedTo, openToReadersOf, savedPageReadable, storedEvidence } from "./chat-access.ts";
 
 const SLUG_WORDS_MAX = 60;
 const SLUG_ATTEMPTS = 9;
 
 /** What a refused save tells the client: a closed list, never the write's own text. */
-export type SaveError = "not_found" | "not_saveable" | "write_refused" | "slug_taken" | "busy";
+export type SaveError = "not_found" | "not_saveable" | "write_refused" | "slug_taken" | "busy" | "folder_closed" | "no_private_place";
 
 export type SaveAnswerResult =
-  | { ok: true; slug: string }
+  | { ok: true; slug: string; note?: string }
   | { ok: false; status: 404 | 409 | 422; error: SaveError; message: string };
 
 const SAVE_MESSAGES: Record<SaveError, string> = {
@@ -30,7 +37,11 @@ const SAVE_MESSAGES: Record<SaveError, string> = {
   write_refused: "The page write was refused. The server log says why.",
   slug_taken: "A page with this name already exists.",
   busy: "This answer is already being saved.",
+  folder_closed: "A folder rule closes the folder chat answers are saved in to you. Ask the brain owner for access.",
+  no_private_place: "Not everyone who reads the shared pages may see what this answer draws on, and you have no private source to save it in.",
 };
+
+const SAVED_PRIVATELY = "Saved to your private pages: not everyone who reads the shared pages may see what this answer draws on.";
 
 const refuse = (status: 404 | 409 | 422, error: SaveError): SaveAnswerResult => ({ ok: false, status, error, message: SAVE_MESSAGES[error] });
 
@@ -129,8 +140,9 @@ export interface SaveGrant {
   spendId: string;
 }
 
-function dispatchOptionsFor(grant: SaveGrant | undefined, tier: TrustTier): DispatchOptions {
-  if (!grant) return tier === "owner" ? {} : { trustCeiling: tier };
+function dispatchOptionsFor(grant: SaveGrant | undefined, tier: TrustTier, derivedFrom: DerivationInputs | null): DispatchOptions {
+  const lineage = derivedFrom ? { derivedFrom } : {};
+  if (!grant) return tier === "owner" ? lineage : { ...lineage, trustCeiling: tier };
   const authInfo: AuthInfo = {
     token: "",
     clientId: grant.spendId,
@@ -139,8 +151,10 @@ function dispatchOptionsFor(grant: SaveGrant | undefined, tier: TrustTier): Disp
     allowedSources: grant.allowedSources,
     budgetUsdPerDay: null,
     isPublic: false,
+    // The member's own folder rules and read set apply to the write.
+    memberId: grant.principal.slice("member:".length),
   };
-  return { authInfo, memberPrincipal: grant.principal, trustCeiling: lowerTier(tier, "member") };
+  return { ...lineage, authInfo, memberPrincipal: grant.principal, trustCeiling: lowerTier(tier, "member") };
 }
 
 export async function saveAnswerAsPage(storage: Storage, owner: ChatOwner, messageId: number, grant?: SaveGrant): Promise<SaveAnswerResult> {
@@ -153,13 +167,34 @@ export async function saveAnswerAsPage(storage: Storage, owner: ChatOwner, messa
   }
 }
 
-async function save(storage: Storage, owner: ChatOwner, messageId: number, grant: SaveGrant | undefined): Promise<SaveAnswerResult> {
+/** Where the operator's answer goes: the shared default source, the owner's own one, or nowhere (null). */
+async function operatorPlace(engine: Engine, owner: ChatOwner, messageId: number, citations: readonly ChatCitation[]): Promise<{ grant?: SaveGrant; note?: string } | null> {
+  const brain = await readBrainAccess(engine);
+  if (!(await readByOthers(engine, OWNER_BRAIN_SOURCE)) || (await openToReadersOf(engine, OWNER_BRAIN_SOURCE, messageId, citations))) return {};
+  const sources = await readMemberSources(engine, brain.serves.several);
+  const me = brain.ownerMember;
+  const own = me === null ? undefined : sources.personal.get(me);
+  if (own === undefined) return null;
+  return {
+    grant: { sourceId: own, allowedSources: owner.readSources ?? brain.allSources, principal: `member:${me}`, spendId: owner.spendId },
+    note: SAVED_PRIVATELY,
+  };
+}
+
+async function save(storage: Storage, owner: ChatOwner, messageId: number, memberGrant: SaveGrant | undefined): Promise<SaveAnswerResult> {
   const engine = storage.engine();
   const found = await ownedAnswer(engine, owner, messageId);
   if (!found) return refuse(404, "not_found");
   const { message, question, evidenceTier: shown } = found;
-  if (message.saved_slug) return { ok: true, slug: message.saved_slug };
   if (message.status !== "ok" || !message.content.trim()) return refuse(409, "not_saveable");
+  // An answer the brain withholds from its owner (core/chat/chat-access.ts) gives no copy either.
+  if (!(await answerReadable(engine, owner.key, messageId, message.citations))) return refuse(404, "not_found");
+  if (message.saved_slug) {
+    return (await savedPageReadable(engine, owner.key, message.saved_slug)) ? { ok: true, slug: message.saved_slug } : refuse(404, "not_found");
+  }
+  const place = memberGrant ? { grant: memberGrant } : await operatorPlace(engine, owner, messageId, message.citations);
+  if (place === null) return refuse(409, "no_private_place");
+  const { grant, note } = place;
   // Named by the answer's own day, so a retry on a later day tries the same names.
   const base = `chats/${message.created_at.slice(0, 10)}-${slugWords(question ?? message.content)}`;
   const title = (question ?? "Chat answer").replace(/\s+/g, " ").trim().slice(0, 200);
@@ -170,6 +205,9 @@ async function save(storage: Storage, owner: ChatOwner, messageId: number, grant
   });
   // What the model was shown but did not cite can be restated all the same; unknown evidence is not vouched for.
   const tier = lowerTier(cited, isTrustTier(shown) ? shown : "external");
+  // The next name would be closed too, so this is no name collision.
+  if (grant && (await folderClosedTo(engine, grant.principal, grant.sourceId, base))) return refuse(409, "folder_closed");
+  const derivedFrom = await storedEvidence(engine, messageId);
   for (let i = 1; i <= SLUG_ATTEMPTS; i++) {
     const slug = i === 1 ? base : `${base}-${i}`;
     // The write's receipt commits with the page: a save retried after the
@@ -178,15 +216,14 @@ async function save(storage: Storage, owner: ChatOwner, messageId: number, grant
     const res = await dispatchTool(storage, {
       name: "page_put",
       arguments: {
-        slug, title, markdown_body: body, type: "note", expected_version: 0, written_by: grant ? "app-chat" : "admin-chat", reason: "saved from chat",
+        slug, title, markdown_body: body, type: "note", expected_version: 0, written_by: memberGrant ? "app-chat" : "admin-chat", reason: "saved from chat",
         request_id: `chat-save:${messageId}:${slug}`,
       },
-    }, dispatchOptionsFor(grant, tier));
+    }, dispatchOptionsFor(grant, tier, derivedFrom));
     const text = res.content?.[0]?.text ?? "";
     if (!res.isError) {
-      await recordSavedAnswerRefs(engine, messageId, slug);
       await setSavedSlug(engine, messageId, slug);
-      return { ok: true, slug };
+      return { ok: true, slug, ...(note !== undefined ? { note } : {}) };
     }
     let env: ToolEnvelope = {};
     try {
@@ -201,16 +238,4 @@ async function save(storage: Storage, owner: ChatOwner, messageId: number, grant
     return refuse(422, "write_refused");
   }
   return refuse(409, "slug_taken");
-}
-
-/**
- * The saved page follows the folder rules of what its answer read
- * (core/folder-rules.ts). An answer with no evidence record leaves the page
- * unrecorded, which folder rules treat as built from anything in its source.
- */
-async function recordSavedAnswerRefs(engine: Engine, messageId: number, slug: string): Promise<void> {
-  const ev = (await engine.query<{ pages: string[]; takes: string[]; facts: Array<number | string>; events: Array<number | string> }>(
-    `SELECT pages, takes, facts, events FROM chat_answer_evidence WHERE message_id = $1`, [messageId])).rows[0];
-  if (!ev) return;
-  await recordLineageRefs(engine, "page", slug, { pages: ev.pages, takes: ev.takes, facts: ev.facts.map(Number), events: ev.events.map(Number) });
 }

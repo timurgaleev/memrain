@@ -158,6 +158,7 @@ export async function rerank<T extends ChunkPayloadForRerank>(
           seen.add(idx);
         }
       }
+      if (seen.size === 0) audit("parse", "no usable index in the model output");
       // Append any candidates the rerank missed in original order.
       for (let i = 0; i < hits.length; i++) {
         if (!seen.has(i)) {

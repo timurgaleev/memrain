@@ -36,7 +36,7 @@ import {
 } from "../../budget.ts";
 import { awsRegion, generationFields, responseText } from "../gateway.ts";
 import type { SonnetCallInput, SonnetCallResult, SonnetFn } from "../sonnet.ts";
-import { AwsCallError, awsBatchTransport, type BatchTransport } from "./aws.ts";
+import { AwsCallError, awsBatchTransport, type BatchTransport, type CreateJobRequest } from "./aws.ts";
 
 export const BEDROCK_BATCH_ENV = "MEMRAIN_BEDROCK_BATCH";
 export const BEDROCK_BATCH_ROLE_ENV = "MEMRAIN_BEDROCK_BATCH_ROLE_ARN";
@@ -49,7 +49,7 @@ export const BATCH_MIN_RECORDS = 100;
 export const BATCH_MAX_RECORDS = 10_000;
 /** Batches a request may ride before it returns to the normal route. */
 export const MAX_BATCH_ATTEMPTS = 2;
-/** A send never confirmed (no job ARN) is released after this long. */
+/** A send without a job ARN that Bedrock's own job list does not show is released after this long. */
 export const UNCONFIRMED_RELEASE_MS = 25 * 60 * 60 * 1000;
 /**
  * A job not ended this long after it was sent is asked to stop. It is never
@@ -110,10 +110,15 @@ export interface OpenLaneOptions {
   transport?: BatchTransport;
 }
 
+/** The batch ledger exists (migration 244). */
+async function hasLedger(engine: Engine): Promise<boolean> {
+  const r = await engine.query<{ t: string | null }>(`SELECT to_regclass('llm_batch_jobs')::text AS t`);
+  return Boolean(r.rows[0]?.t);
+}
+
 /** Batch jobs of `phase` sent and not yet collected (0 before migration 244). */
 export async function openBatchJobs(engine: Engine, phase: string): Promise<number> {
-  const ledger = await engine.query<{ t: string | null }>(`SELECT to_regclass('llm_batch_jobs')::text AS t`);
-  if (!ledger.rows[0]?.t) return 0;
+  if (!(await hasLedger(engine))) return 0;
   const r = await engine.query<{ n: number }>(
     `SELECT count(*)::int AS n FROM llm_batch_jobs WHERE phase = $1 AND status IN ('submitting', 'submitted')`,
     [phase],
@@ -121,13 +126,32 @@ export async function openBatchJobs(engine: Engine, phase: string): Promise<numb
   return r.rows[0]?.n ?? 0;
 }
 
+/**
+ * Requests still waiting on a job that is closed or gone go back for one more
+ * batch, then the normal route: nothing else will answer them. Needs only the
+ * database, so it also runs with the lane off (0 before migration 244).
+ */
+export async function returnStranded(engine: Engine, phase: string): Promise<number> {
+  if (!(await hasLedger(engine))) return 0;
+  const r = await engine.query<{ id: string }>(
+    `UPDATE llm_batch_items i
+        SET state = CASE WHEN attempts >= $2 THEN 'sync' ELSE 'retry' END,
+            batch_id = NULL, record_id = NULL, updated_at = now()
+      WHERE i.phase = $1 AND i.state = 'in_batch'
+        AND NOT EXISTS (SELECT 1 FROM llm_batch_jobs j
+                         WHERE j.id = i.batch_id AND j.status IN ('submitting', 'submitted'))
+      RETURNING i.id::text AS id`,
+    [phase, MAX_BATCH_ATTEMPTS],
+  );
+  return r.rows.length;
+}
+
 /** Open the lane for one phase run, or say why it cannot run. */
 export async function openBatchLane(engine: Engine, opts: OpenLaneOptions): Promise<BatchLane | { unavailable: string }> {
   const cfg = batchLaneConfig(opts.env);
   if (!cfg.ok) return { unavailable: cfg.reason };
   if (priceFor(opts.model) === null) return { unavailable: `${BEDROCK_BATCH_ENV} is on, but model '${opts.model}' has no price, so a batch hold cannot be bounded; nothing was sent` };
-  const ledger = await engine.query<{ t: string | null }>(`SELECT to_regclass('llm_batch_jobs')::text AS t`);
-  if (!ledger.rows[0]?.t) return { unavailable: `${BEDROCK_BATCH_ENV} is on, but migration 244 (the batch ledger) is not applied; nothing was sent` };
+  if (!(await hasLedger(engine))) return { unavailable: `${BEDROCK_BATCH_ENV} is on, but migration 244 (the batch ledger) is not applied; nothing was sent` };
   return new BatchLane(engine, opts.phase, opts.model, cfg.config, opts.transport ?? awsBatchTransport(cfg.config.region));
 }
 
@@ -143,7 +167,7 @@ export interface SubmitReport {
   submitted: number;
   /** Sent to the normal route instead: fewer than the minimum, or no budget for a batch. */
   toSync: number;
-  /** Left for a later run: over the record limit or the run's budget. */
+  /** Left for a later run: over the record limit or the run's budget, or taken by another run meanwhile. */
   deferred: number;
   reservedUsd: number;
   refused: string | null;
@@ -156,6 +180,8 @@ export interface PickupReport {
   answers: number;
   unanswered: number;
   released: number;
+  /** Sends Bedrock neither confirmed nor denied: kept with their hold, never sent again by themselves. */
+  unresolved: number;
   settledUsd: number;
   errors: string[];
 }
@@ -174,10 +200,56 @@ interface JobRow {
   created_at: string | Date;
   submitted_at: string | Date | null;
 }
+type SentJob = Pick<JobRow, "id" | "model" | "client_token" | "bucket" | "input_key" | "output_prefix" | "reservation_id">;
+
+/** Fewer than a batch's minimum were still free when the requests were claimed. */
+class TooFewClaimed extends Error {}
 
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 const ageMs = (t: string | Date | null) => (t ? Date.now() - new Date(t).getTime() : 0);
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e)).slice(0, 900);
+
+/** The key of one request: everything that decides its answer. */
+const requestHash = (model: string, input: SonnetCallInput) =>
+  sha256(JSON.stringify([model, input.system, input.user, input.maxTokens, input.temperature ?? 0]));
+
+/**
+ * `base` behind the batch ledger: a request with a stored answer gets it back, one
+ * in a batch throws BatchQueued, and any other goes to `capture`, or to `base`
+ * without one. `passThrough` requests always go to `base`. Needs only the
+ * database, so a request already paid for in a batch is not paid again because
+ * the lane was turned off or its settings are gone.
+ */
+export function behindLedger(
+  engine: Engine, phase: string, model: string, base: SonnetFn,
+  passThrough?: (input: SonnetCallInput) => boolean, capture?: (hash: string, input: SonnetCallInput) => void,
+): SonnetFn {
+  let ledger: Promise<boolean> | undefined;
+  return async (input: SonnetCallInput): Promise<SonnetCallResult> => {
+    if (passThrough?.(input)) return base(input);
+    ledger ??= hasLedger(engine);
+    if (!(await ledger)) return base(input);
+    const hash = requestHash(model, input);
+    const row = (await engine.query<{ state: string; result: StoredAnswer | string | null }>(
+      `SELECT state, result FROM llm_batch_items WHERE phase = $1 AND request_hash = $2`,
+      [phase, hash],
+    )).rows[0];
+    if (row?.state === "succeeded" && row.result) {
+      const a = (typeof row.result === "string" ? JSON.parse(row.result) : row.result) as StoredAnswer;
+      return {
+        text: a.text,
+        modelId: model,
+        // At the batch rate, so the phase's run cap counts what the answer cost.
+        usage: { inputTokens: Math.ceil(a.inputTokens * BATCH_RATE), outputTokens: Math.ceil(a.outputTokens * BATCH_RATE) },
+        ...(a.stopReason ? { stopReason: a.stopReason } : {}),
+      };
+    }
+    if (row?.state === "in_batch") throw new BatchQueued();
+    if (row?.state === "sync" || !capture) return base(input);
+    capture(hash, input);
+    throw new BatchQueued();
+  };
+}
 
 export class BatchLane {
   private readonly captured = new Map<string, SonnetCallInput>();
@@ -194,40 +266,14 @@ export class BatchLane {
     return this.captured.size;
   }
 
-  /** The key of one request: everything that decides its answer. */
-  requestHash(input: SonnetCallInput): string {
-    return sha256(JSON.stringify([this.model, input.system, input.user, input.maxTokens, input.temperature ?? 0]));
-  }
-
   /**
    * The phase's SonnetFn on the lane. `passThrough` requests (a follow-up
    * call whose answer the phase needs at once) and requests the lane sent
    * back to the normal route go to `base`.
    */
   wrap(base: SonnetFn, passThrough?: (input: SonnetCallInput) => boolean, opts: { capture?: boolean } = {}): SonnetFn {
-    const capture = opts.capture ?? true;
-    return async (input: SonnetCallInput): Promise<SonnetCallResult> => {
-      if (passThrough?.(input)) return base(input);
-      const hash = this.requestHash(input);
-      const row = (await this.engine.query<{ state: string; result: StoredAnswer | string | null }>(
-        `SELECT state, result FROM llm_batch_items WHERE phase = $1 AND request_hash = $2`,
-        [this.phase, hash],
-      )).rows[0];
-      if (row?.state === "succeeded" && row.result) {
-        const a = (typeof row.result === "string" ? JSON.parse(row.result) : row.result) as StoredAnswer;
-        return {
-          text: a.text,
-          modelId: this.model,
-          // At the batch rate, so the phase's run cap counts what the answer cost.
-          usage: { inputTokens: Math.ceil(a.inputTokens * BATCH_RATE), outputTokens: Math.ceil(a.outputTokens * BATCH_RATE) },
-          ...(a.stopReason ? { stopReason: a.stopReason } : {}),
-        };
-      }
-      if (row?.state === "in_batch") throw new BatchQueued();
-      if (row?.state === "sync" || !capture) return base(input);
-      this.captured.set(hash, input);
-      throw new BatchQueued();
-    };
+    return behindLedger(this.engine, this.phase, this.model, base, passThrough,
+      opts.capture ?? true ? (hash, input) => { this.captured.set(hash, input); } : undefined);
   }
 
   /** A request's most possible cost at the batch rate. */
@@ -246,7 +292,8 @@ export class BatchLane {
     await this.engine.query(
       `INSERT INTO llm_batch_items (phase, request_hash, state)
        SELECT $1, h, 'sync' FROM unnest($2::text[]) AS h
-       ON CONFLICT (phase, request_hash) DO UPDATE SET state = 'sync', batch_id = NULL, record_id = NULL, updated_at = now()`,
+       ON CONFLICT (phase, request_hash) DO UPDATE SET state = 'sync', batch_id = NULL, record_id = NULL, updated_at = now()
+         WHERE llm_batch_items.state NOT IN ('in_batch', 'succeeded')`,
       [this.phase, hashes],
     );
   }
@@ -288,7 +335,7 @@ export class BatchLane {
       return report;
     }
     const token = randomUUID().replace(/-/g, "");
-    const job = await this.engine.transaction(async (tx) => {
+    const claim = this.engine.transaction(async (tx) => {
       const ins = await tx.query<{ id: string }>(
         `INSERT INTO llm_batch_jobs (phase, model, client_token, bucket, input_key, output_prefix, records, reservation_id, reserved_usd)
          VALUES ($1, $2, $3, $4, '', '', $5, $6, $7) RETURNING id::text AS id`,
@@ -297,19 +344,36 @@ export class BatchLane {
       const id = ins.rows[0]!.id;
       const inputKey = `${this.cfg.prefix}${id}/input.jsonl`;
       const outputPrefix = `${this.cfg.prefix}${id}/out/`;
-      await tx.query(`UPDATE llm_batch_jobs SET input_key = $2, output_prefix = $3 WHERE id = $1`, [id, inputKey, outputPrefix]);
-      await tx.query(
+      // Only requests still free: one another run sent or got answered since the capture stays there.
+      const got = await tx.query<{ h: string }>(
         `INSERT INTO llm_batch_items (phase, request_hash, state, batch_id, record_id, attempts)
          SELECT $1, h, 'in_batch', $3, 'R' || lpad(n::text, 7, '0'), 1
            FROM unnest($2::text[]) WITH ORDINALITY AS u(h, n)
          ON CONFLICT (phase, request_hash) DO UPDATE
            SET state = 'in_batch', batch_id = $3, record_id = EXCLUDED.record_id,
-               attempts = llm_batch_items.attempts + 1, result = NULL, updated_at = now()`,
+               attempts = llm_batch_items.attempts + 1, result = NULL, updated_at = now()
+           WHERE llm_batch_items.state NOT IN ('in_batch', 'succeeded')
+         RETURNING request_hash AS h`,
         [this.phase, picked.map(([h]) => h), id],
       );
-      return { id, inputKey, outputPrefix };
+      if (got.rows.length < BATCH_MIN_RECORDS) throw new TooFewClaimed();
+      await tx.query(
+        `UPDATE llm_batch_jobs SET input_key = $2, output_prefix = $3, records = $4 WHERE id = $1`,
+        [id, inputKey, outputPrefix, got.rows.length],
+      );
+      return { id, inputKey, outputPrefix, claimed: new Set(got.rows.map((r) => r.h)) };
     });
-    const lines = picked.map(([, input], i) => JSON.stringify({
+    let job: Awaited<typeof claim>;
+    try {
+      job = await claim;
+    } catch (err) {
+      if (reservationId) await releaseReservation(this.engine, reservationId);
+      if (!(err instanceof TooFewClaimed)) throw err;
+      report.deferred = all.length;
+      return report;
+    }
+    report.deferred += picked.length - job.claimed.size;
+    const lines = picked.flatMap(([hash, input], i) => !job.claimed.has(hash) ? [] : JSON.stringify({
       recordId: `R${String(i + 1).padStart(7, "0")}`,
       modelInput: {
         system: [{ text: input.system }],
@@ -325,51 +389,109 @@ export class BatchLane {
       report.deferred = all.length;
       return report;
     }
-    await this.create(job.id, token, job.inputKey, job.outputPrefix, reservationId).catch((err) => {
+    await this.create({
+      id: job.id, client_token: token, model: this.model, bucket: this.cfg.bucket,
+      input_key: job.inputKey, output_prefix: job.outputPrefix, reservation_id: reservationId,
+    }).catch((err) => {
       report.error = errText(err);
     });
-    report.submitted = picked.length;
+    report.submitted = job.claimed.size;
     report.reservedUsd = Number(total.toFixed(6));
     return report;
   }
 
-  /** CreateModelInvocationJob under the job's fixed token. A definitive refusal fails the job; anything else leaves it for pickup. */
-  private async create(id: string, token: string, inputKey: string, outputPrefix: string, reservationId: string | null): Promise<void> {
+  /** The request of one job, the same on every send: the stored model and bucket, whatever this run is set to. */
+  private jobRequest(job: SentJob): CreateJobRequest {
+    return {
+      clientRequestToken: job.client_token,
+      jobName: `memrain-${this.phase.replace(/[^a-zA-Z0-9-]/g, "-")}-${job.id}`.slice(0, 63),
+      modelId: job.model,
+      roleArn: this.cfg.roleArn,
+      inputS3Uri: `s3://${job.bucket}/${job.input_key}`,
+      outputS3Uri: `s3://${job.bucket}/${job.output_prefix}`,
+    };
+  }
+
+  /**
+   * Settle a send whose job ARN was never stored. Time alone does not say that
+   * Bedrock refused it, so its job list decides: a job found there is taken
+   * over (returns its ARN); one it does not show is sent again under the same
+   * token, unless `collectOnly`, or released once old. Until one of these
+   * decides, the job keeps its hold and its requests and is reported as
+   * unresolved: also when the list cannot be read.
+   */
+  private async reconcile(job: JobRow, report: PickupReport, collectOnly: boolean): Promise<string | null> {
+    const keep = async (why: string): Promise<null> => {
+      const error = `unresolved: Bedrock never confirmed this send and ${why}`;
+      await this.engine.query(`UPDATE llm_batch_jobs SET error = $2 WHERE id = $1 AND status = 'submitting'`, [job.id, error.slice(0, 1000)]);
+      report.unresolved += 1;
+      report.errors.push(`batch job ${job.id}: ${error}`);
+      return null;
+    };
+    let arn: string | null;
     try {
-      const { jobArn } = await this.transport.createJob({
-        clientRequestToken: token,
-        jobName: `memrain-${this.phase.replace(/[^a-zA-Z0-9-]/g, "-")}-${id}`.slice(0, 63),
-        modelId: this.model,
-        roleArn: this.cfg.roleArn,
-        inputS3Uri: `s3://${this.cfg.bucket}/${inputKey}`,
-        outputS3Uri: `s3://${this.cfg.bucket}/${outputPrefix}`,
-      });
+      arn = await this.transport.findJob(this.jobRequest(job));
+    } catch (err) {
+      return keep(`its job list could not be read (${errText(err)}); kept, not sent again`);
+    }
+    if (arn) {
       await this.engine.query(
-        `UPDATE llm_batch_jobs SET job_arn = $2, status = 'submitted', submitted_at = now() WHERE id = $1 AND status = 'submitting'`,
-        [id, jobArn],
+        `UPDATE llm_batch_jobs SET job_arn = $2, status = 'submitted', submitted_at = created_at, error = NULL WHERE id = $1 AND status = 'submitting'`,
+        [job.id, arn],
+      );
+      return arn;
+    }
+    if (ageMs(job.created_at) <= UNCONFIRMED_RELEASE_MS) {
+      if (collectOnly) return keep("its job list does not show it; kept until 25 hours old, not sent again while the batch lane or the phase is off");
+      await this.create(job);
+    } else if (await this.failJob(job.id, job.reservation_id, "not in Bedrock's job list; released", "released")) {
+      await this.transport.deleteObject(job.bucket, job.input_key).catch((err) => report.errors.push(`batch job ${job.id}: ${errText(err)}`));
+      report.released += 1;
+    }
+    return null;
+  }
+
+  /** CreateModelInvocationJob under the job's fixed token. A definitive refusal fails the job; anything else leaves it for pickup. */
+  private async create(job: SentJob): Promise<void> {
+    try {
+      const { jobArn } = await this.transport.createJob(this.jobRequest(job));
+      await this.engine.query(
+        `UPDATE llm_batch_jobs SET job_arn = $2, status = 'submitted', submitted_at = now(), error = NULL WHERE id = $1 AND status = 'submitting'`,
+        [job.id, jobArn],
       );
     } catch (err) {
       if (err instanceof AwsCallError && !err.retryable) {
-        await this.failJob(id, reservationId, errText(err));
-        await this.transport.deleteObject(this.cfg.bucket, inputKey).catch(() => undefined);
+        if (await this.failJob(job.id, job.reservation_id, errText(err))) {
+          await this.transport.deleteObject(job.bucket, job.input_key).catch(() => undefined);
+        }
       }
       throw err;
     }
   }
 
-  /** The job never ran: release its hold, send its requests back (another batch or the normal route). */
-  private async failJob(id: string, reservationId: string | null, error: string, status: "failed" | "released" = "failed"): Promise<void> {
-    if (reservationId) await releaseReservation(this.engine, reservationId).catch(() => undefined);
-    await this.engine.query(
-      `UPDATE llm_batch_jobs SET status = $3, error = $2, ended_at = now(), settled_usd = 0 WHERE id = $1`,
-      [id, error.slice(0, 1000), status],
-    );
-    await this.returnUnanswered(id);
+  /**
+   * The job never ran: close it, release its hold and send its requests back
+   * (another batch or the normal route), all or nothing. A closed job is never
+   * looked at again, so a request left behind on one would wait for ever.
+   * False when the job is no longer unconfirmed: another run settled it.
+   */
+  private async failJob(id: string, reservationId: string | null, error: string, status: "failed" | "released" = "failed"): Promise<boolean> {
+    return this.engine.transaction(async (tx) => {
+      const closed = await tx.query<{ id: string }>(
+        `UPDATE llm_batch_jobs SET status = $3, error = $2, ended_at = now(), settled_usd = 0
+          WHERE id = $1 AND status = 'submitting' RETURNING id::text AS id`,
+        [id, error.slice(0, 1000), status],
+      );
+      if (closed.rows.length === 0) return false;
+      if (reservationId) await releaseReservation(tx, reservationId);
+      await this.returnUnanswered(tx, id);
+      return true;
+    });
   }
 
   /** Requests of job `id` with no answer: one more batch, then the normal route. */
-  private async returnUnanswered(id: string): Promise<number> {
-    const r = await this.engine.query<{ id: string }>(
+  private async returnUnanswered(tx: Engine, id: string): Promise<number> {
+    const r = await tx.query<{ id: string }>(
       `UPDATE llm_batch_items
           SET state = CASE WHEN attempts >= $2 THEN 'sync' ELSE 'retry' END,
               batch_id = NULL, record_id = NULL, updated_at = now()
@@ -380,14 +502,15 @@ export class BatchLane {
     return r.rows.length;
   }
 
-  /** Collect every ended job of this phase; confirm sends left unconfirmed. */
-  async pickup(): Promise<PickupReport> {
-    const report: PickupReport = { jobsChecked: 0, collected: 0, answers: 0, unanswered: 0, released: 0, settledUsd: 0, errors: [] };
+  /** Collect every ended job of this phase; confirm sends left unconfirmed. `collectOnly`: send nothing. */
+  async pickup({ collectOnly = false }: { collectOnly?: boolean } = {}): Promise<PickupReport> {
+    const report: PickupReport = { jobsChecked: 0, collected: 0, answers: 0, unanswered: 0, released: 0, unresolved: 0, settledUsd: 0, errors: [] };
     await this.engine.query(
       `DELETE FROM llm_batch_items
         WHERE phase = $1 AND state <> 'in_batch' AND updated_at < now() - ($2::int * interval '1 day')`,
       [this.phase, ITEM_RETENTION_DAYS],
     );
+    report.unanswered += await returnStranded(this.engine, this.phase);
     const jobs = (await this.engine.query<JobRow>(
       `SELECT id::text AS id, model, client_token, bucket, input_key, output_prefix, job_arn, status,
               reservation_id, reserved_usd, created_at, submitted_at
@@ -397,21 +520,13 @@ export class BatchLane {
     for (const job of jobs) {
       report.jobsChecked += 1;
       try {
-        if (job.status === "submitting") {
-          if (ageMs(job.created_at) > UNCONFIRMED_RELEASE_MS) {
-            await this.failJob(job.id, job.reservation_id, "never confirmed by Bedrock; released", "released");
-            await this.transport.deleteObject(job.bucket, job.input_key).catch((err) => report.errors.push(`batch job ${job.id}: ${errText(err)}`));
-            report.released += 1;
-          } else {
-            await this.create(job.id, job.client_token, job.input_key, job.output_prefix, job.reservation_id);
-          }
-          continue;
-        }
-        const jobId = (job.job_arn ?? "").split("/").pop() ?? "";
+        const arn = job.status === "submitting" ? await this.reconcile(job, report, collectOnly) : job.job_arn ?? "";
+        if (arn === null) continue;
+        const jobId = arn.split("/").pop() ?? "";
         const state = await this.transport.getJob(jobId);
         if (!ENDED.has(state.status)) {
           await this.engine.query(`UPDATE llm_batch_jobs SET provider_status = $2 WHERE id = $1`, [job.id, state.status]);
-          if (state.status !== "Stopping" && ageMs(job.submitted_at) > STOP_AFTER_MS) {
+          if (state.status !== "Stopping" && ageMs(job.submitted_at ?? job.created_at) > STOP_AFTER_MS) {
             await this.transport.stopJob(jobId);
             report.errors.push(`batch job ${job.id}: still ${state.status} 72 hours after it was sent; asked Bedrock to stop it`);
           }
@@ -490,19 +605,12 @@ export class BatchLane {
           RETURNING i.id::text AS id`,
         [job.id, ids, answers],
       );
-      const back = await tx.query<{ id: string }>(
-        `UPDATE llm_batch_items
-            SET state = CASE WHEN attempts >= $2 THEN 'sync' ELSE 'retry' END,
-                batch_id = NULL, record_id = NULL, updated_at = now()
-          WHERE batch_id = $1 AND state = 'in_batch'
-          RETURNING id::text AS id`,
-        [job.id, MAX_BATCH_ATTEMPTS],
-      );
+      const unanswered = await this.returnUnanswered(tx, job.id);
       const heldAt = (await tx.query<{ at: string | Date }>(
         `SELECT created_at AS at FROM mcp_spend_reservations WHERE reservation_id = $1`, [job.reservation_id],
       )).rows[0]?.at ?? job.created_at;
       await settleBatchSpend(tx, this.spendCall(job.model), job.reservation_id, Number(job.reserved_usd), new Date(heldAt), usage, actual);
-      return { answers: stored.rows.length, unanswered: back.rows.length };
+      return { answers: stored.rows.length, unanswered };
     });
     if (!booked) return;
     for (const key of [job.input_key, outKey, `${job.output_prefix}${jobId}/manifest.json.out`]) {

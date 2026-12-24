@@ -68,7 +68,7 @@ const COPY: Record<string, string> = {
   grant_lost: "Something interrupted the setup. Try the link again in 15 minutes, or ask for a new one.",
   no_grant: "This setup session has ended. Open the setup link again, or use a recovery code.",
   passkey_failed: "That passkey was not accepted. Try again, or use a recovery code.",
-  passkey_unconfigured: "Passkey sign-in is not set up on this server yet. The operator needs to set MEMRAIN_PUBLIC_URL.",
+  passkey_unconfigured: "Passkey sign-in is not set up on this server yet. The person who runs the server must first give it its public address.",
   credential_exists: "This device already has a passkey for this brain. Use it to sign in, or pick another device.",
   slowed: "Too many failed attempts from this network. Wait 15 minutes and try again.",
   rate_limited: "Too many attempts. Wait a few minutes and try again.",
@@ -91,7 +91,6 @@ export function errorCodeOf(status: number, body: unknown): string {
   const code = body && typeof body === "object" ? (body as { error?: unknown }).error : undefined;
   if (typeof code === "string" && code !== "") return code;
   if (status === 429) return "rate_limited";
-  if (status === 503) return "passkey_unconfigured";
   return `http_${status}`;
 }
 
@@ -114,6 +113,7 @@ const EVENT_LABELS: Record<string, string> = {
   "recovery.used": "Recovery code used",
   "recovery.failed": "Recovery code refused",
   "notice.acked": "Security notice dismissed",
+  "client.renamed": "App renamed",
   rate_limited: "Attempts slowed down",
 };
 

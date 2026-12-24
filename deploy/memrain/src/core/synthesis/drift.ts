@@ -38,6 +38,7 @@ import { callWithTruncationRetry } from "../llm/truncation.ts";
 import { parseModelJson } from "../llm/json-output.ts";
 import { quarantineFilterFragment } from "../quarantine.ts";
 import { modelReadableDocSql } from "../model-read-opt-out.ts";
+import { recordDerivationOrigins } from "../owner-only.ts";
 
 export interface DriftPhaseResult {
   ran: boolean;
@@ -118,6 +119,7 @@ function estimateUsage(chars: number, maxOutputTokens: number): SonnetUsage {
 
 interface DriftCandidate {
   takeId: number;
+  takeKey: string;
   claim: string;
   weight: number;
   sourceRef: string;
@@ -134,13 +136,14 @@ async function gatherCandidates(
   // current source text is stitched from the document's chunks (bounded).
   const { rows } = await engine.query<{
     take_id: number;
+    take_key: string;
     claim_text: string;
     weight: number;
     source_ref: string;
     source_path: string;
     evidence: string | null;
   }>(
-    `SELECT t.id AS take_id, t.claim_text, t.weight,
+    `SELECT t.id AS take_id, t.take_key, t.claim_text, t.weight,
             t.source_ref, d.source_path,
             (SELECT string_agg(c.content, E'\\n' ORDER BY c.chunk_index)
                FROM chunks c
@@ -162,6 +165,7 @@ async function gatherCandidates(
     .filter((r) => (r.evidence ?? "").trim().length > 0)
     .map((r) => ({
       takeId: Number(r.take_id),
+      takeKey: r.take_key,
       claim: String(r.claim_text),
       weight: Number(r.weight),
       sourceRef: String(r.source_ref),
@@ -350,6 +354,10 @@ export async function driftPhase(
       written_by: "drift",
       onlyOverwriteWriter: "drift",
       allowAdHocType: true,
+      withinWrite: async (tx, written) => {
+        if (written.held) return;
+        await recordDerivationOrigins(tx, "page", slug, sourceId, { pages: candidates.map((c) => c.sourceRef), takes: candidates.map((c) => c.takeKey), facts: [], events: [] });
+      },
     });
     if (pageWrite.held) base.pagesHeld += 1;
     else base.reportSlug = slug;

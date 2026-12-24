@@ -3,19 +3,17 @@ import { cardsApi, type RerankChoice, type RerankReport, type RerankTest } from 
 import { useAsync } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
-import { SettingSource } from "../components/SettingSource.tsx";
 import { saveSettings } from "../components/TurnOnSetting.tsx";
-import { stateText, type SettingView } from "../lib/settings.ts";
+import { RERANK_NAMES, rerankPrice } from "../lib/features.ts";
+import { lockText, stateText, type SettingView } from "../lib/settings.ts";
 
 type Choice = "off" | RerankChoice;
 
 const OPTIONS: ReadonlyArray<{ id: Choice; label: string; why: string }> = [
   { id: "off", label: "Off", why: "Results keep the order the search itself gives them: by meaning and keywords. Free." },
-  { id: "haiku", label: "Haiku (AI model)", why: "A small AI model reads the top results and puts the best first. Its order can vary a little between identical searches." },
-  { id: "bedrock", label: "Amazon Rerank (recommended)", why: "A model built for this one job scores each result against the question: the same order every time, at a fixed price per search." },
+  { id: "haiku", label: RERANK_NAMES.haiku, why: "A small AI model reads the top results and puts the best first. Its order can vary a little between identical searches." },
+  { id: "bedrock", label: `${RERANK_NAMES.bedrock} (recommended)`, why: "A model built for this one job scores each result against the question: the same order every time, at a fixed price per search." },
 ];
-
-const money = (usd: number | null) => (usd === null ? "price unknown" : usd === 0 ? "free" : `about $${usd.toFixed(2)} per 1000 searches`);
 
 /** What the saved settings choose: off unless reranking is on, then the provider. */
 export function storedChoice(rerank: SettingView | null, provider: SettingView | null): Choice {
@@ -41,11 +39,10 @@ export function SearchRankingCard() {
         <h2 className="panel-title" id="ranking-title">
           Search result ranking{" "}
           <InfoTip label="Search result ranking">
-            When an agent searches the brain, a second pass can reorder the results so the most useful come first. It applies to
-            agents' searches; this page's own searches skip it. A search mode or a single search can still ask for something else.
+            When an app searches your brain, a second look can put the most useful results first. Searches on this page skip it.
+            It is the same switch as <a className="info-link" href="#features">Better search order on Features</a>.
           </InfoTip>
         </h2>
-        <SettingSource s={report.data?.settings.rerank} />
       </div>
       <Section state={report}>
         {(d) => {
@@ -80,9 +77,11 @@ export function SearchRankingCard() {
               setBusy(null);
             }
           };
+          const lock = [rerank, provider].map((s) => s && lockText(s)).find(Boolean);
           return (
             <>
-              <p className="muted small">Now: {d.running === "off" ? "off" : OPTIONS.find((o) => o.id === d.running)?.label}.</p>
+              {lock && <p className="muted small">{lock}</p>}
+              {d.running !== saved && <p className="muted small">Running now: {OPTIONS.find((o) => o.id === d.running)?.label}.</p>}
               <fieldset className="choice-list" disabled={locked || busy !== null}>
                 <legend className="sr-only">How search results are ranked</legend>
                 {OPTIONS.map((o) => (
@@ -90,7 +89,7 @@ export function SearchRankingCard() {
                     <input type="radio" name={name} value={o.id} checked={choice === o.id}
                       onChange={() => { setPicked(o.id); setTested(null); setMessage(null); }} />
                     <span className="choice-label">{o.label}</span>
-                    <span className="muted small">{o.id === "off" ? "free" : money(d.cost_per_1000[o.id])}</span>
+                    <span className="muted small">{o.id === "off" ? "Free" : rerankPrice(d.cost_per_1000[o.id])}</span>
                     <InfoTip label={o.label}>
                       {o.why}
                       {o.id !== "off" && ` Runs as ${d[o.id].model} in ${d[o.id].region}.`}

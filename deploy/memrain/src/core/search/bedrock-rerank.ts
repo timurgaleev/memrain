@@ -171,7 +171,9 @@ export async function bedrockRerank<T extends ChunkPayloadForRerank>(
  * The hits in relevance order: highest score first, ties by input position, so
  * the same scores always give the same order. Candidates the response left out
  * follow in input order. Scores become rank scores (n..1), as the Haiku rerank
- * sets them, so the stages after the rerank see one shape from either provider.
+ * sets them, so the stages after the rerank see one shape from either provider;
+ * the model's own score stays readable as `relevance`. An answer without one
+ * usable result is reported through `onBad`: it ranked nothing.
  */
 export function orderByRelevance<T>(
   hits: readonly ChunkScore<T>[],
@@ -187,8 +189,14 @@ export function orderByRelevance<T>(
     }
     if (!best.has(i)) best.set(i, s);
   }
-  if (best.size === 0 && results.length > 0) onBad("no usable result in the rerank response");
+  if (best.size === 0) {
+    onBad("no usable result in the rerank response");
+    return [...hits];
+  }
   const ranked = [...best].sort((a, b) => b[1] - a[1] || a[0] - b[0]).map(([i]) => i);
   const order = [...ranked, ...[...hits.keys()].filter((i) => !best.has(i))];
-  return order.map((i, pos) => ({ ...hits[i]!, score: hits.length - pos }));
+  return order.map((i, pos) => {
+    const relevance = best.get(i);
+    return { ...hits[i]!, score: hits.length - pos, ...(relevance === undefined ? {} : { relevance }) };
+  });
 }

@@ -75,7 +75,7 @@ Follow `docs/connectors/ENABLE.md` in order; each gate is safe alone:
    `memrain sources register me-mail --kind mailbox --path-prefix mail/`
    (Gmail), a separate mailbox source for Outlook mail, and a `calendar`
    source per calendar.
-3. Connect each account from the admin panel's Connections page, with the
+3. Connect each account from the admin panel's Sources page, with the
    owner's own OAuth app: a Google Cloud client for Gmail and Google Calendar,
    a Microsoft Entra app for Outlook mail and calendar (personal and work
    accounts).
@@ -162,7 +162,7 @@ Never dump raw JSON at the user.
 ## When it fails
 
 - `stale: true`, or `waiting` refuses: name the account that is behind; the
-  owner checks the Connections page or `source_health`, and reconnects an
+  owner checks the Sources page or `source_health`, and reconnects an
   account in `needs_reconnect`.
 - No mail loops at all: a mail connector may not be connected yet (calendar
   alone gives only RSVP loops), or `loops_sweep` is off. Check `sources_list`

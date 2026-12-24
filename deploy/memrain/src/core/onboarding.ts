@@ -22,6 +22,7 @@ import { dispatchTool } from "../mcp/dispatch.ts";
 import type { AuthInfo } from "./auth-info.ts";
 import { priceFor, runWithSpendClient } from "./budget.ts";
 import { slugWords } from "./chat/save.ts";
+import { folderClosedTo } from "./chat/chat-access.ts";
 import { parseTranscriptExport } from "./transcripts/detect.ts";
 import { ingestSessions } from "./transcripts/ingest.ts";
 
@@ -151,7 +152,11 @@ export async function pasteNote(storage: Storage, g: OnboardingGrant, input: { t
     allowedSources: g.allowedSources,
     budgetUsdPerDay: null,
     isPublic: false,
+    memberId: g.memberId,
   };
+  if (await folderClosedTo(storage.engine(), `member:${g.memberId}`, g.sourceId, base)) {
+    throw new OnboardingError("folder_closed", 409, "A folder rule closes the notes/ folder to you. Ask the brain owner for access.");
+  }
   for (let i = 1; i <= SLUG_ATTEMPTS; i++) {
     const slug = i === 1 ? base : `${base}-${i}`;
     const res = await dispatchTool(storage, {

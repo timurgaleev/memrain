@@ -244,6 +244,28 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect((await slugsIn(e, "gh-owner")).length).toBe(250);
   });
 
+  // Value: protects=a change to an issue that shares its update time with a full page of others is read although an
+  // earlier listing ended past the first page; fails_when=the finished listing's page number is kept, so the next run
+  // starts behind issues that moved to an earlier page and then moves its cursor past them.
+  it("starts at the first page again after a listing that ended on a later one", async () => {
+    const w = world();
+    const same = "2026-11-01T00:00:00Z";
+    const repo = [1, 2, 3].map((number) => ({ number, title: `Issue ${number}`, updated_at: same }));
+    w.tokens[OWNER_TOKEN]!.repos["acme/bulk"] = repo;
+    const { account } = await connectApiKey(deps(e, githubFetch(w)), { provider: "github", sourceId: "gh-owner", apiKey: OWNER_TOKEN, principalRef: "admin:operator" });
+    await setAccountConfig(e, account.id, { repos: ["acme/bulk"] });
+    await setAccountEnabled(e, account.id, true);
+    const env = { ...ENV, MEMRAIN_CONNECTOR_MAX_ITEMS_PER_RUN: "2" };
+    for (let i = 0; i < 3; i++) await sync(db.storage, account.id, githubFetch(w), registry(), env);
+    expect((await slugsIn(e, "gh-owner")).length).toBe(3);
+    repo[0] = { number: 1, title: "Issue 1, reopened", updated_at: "2026-11-02T00:00:00Z" };
+    repo[1] = { number: 2, title: "Issue 2, closed", updated_at: "2026-11-03T00:00:00Z" };
+    for (let i = 0; i < 3; i++) await sync(db.storage, account.id, githubFetch(w), registry(), env);
+    const titles = (await e.query<{ title: string }>(`SELECT title FROM pages WHERE source_id = 'gh-owner' AND deleted_at IS NULL`)).rows.map((r) => r.title).join("|");
+    expect(titles).toContain("Issue 1, reopened");
+    expect(titles).toContain("Issue 2, closed");
+  });
+
   // Value: protects=a GitHub page that never answers ends the run within the configured request timeout, as a fetch
   // failure that moves no cursor and spends only the attempts sent, so the next run reads every item and nothing is
   // skipped; fails_when=the runtime ignores MEMRAIN_CONNECTOR_REQUEST_TIMEOUT_MS (the run hangs on the worker), or a

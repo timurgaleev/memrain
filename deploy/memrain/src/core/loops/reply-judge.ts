@@ -21,10 +21,13 @@
  *
  *   not needed  the loop is closed: dropped, closed_by `not_reply_needed`.
  *               The owner's `reopen` puts it back; the sweep reopens it on
- *               newer activity (upsertLoop).
+ *               newer activity, a promise on a newer promise (upsertLoop).
  *   needed      the loop stays open with its verdict.
- *   no verdict  (model error, unreadable answer, no budget) nothing is
- *               written, the loop stays open and the next run asks again.
+ *   no verdict  (model error, no budget) the loop stays open, the failure is
+ *               noted for the digest, which then lists the source's unchecked
+ *               loops, and the next run asks again. After an unreadable answer
+ *               the loop is asked about again some hours later
+ *               (UNREADABLE_RETRY_HOURS), not every run.
  *
  * A loop whose page opts out of model reads (model-read-opt-out.ts) is never
  * sent: it stays as the detector opened it.
@@ -38,7 +41,7 @@ import { isBudgetRefusal, reportedCostUsd } from "../budget.ts";
 import { resolveLlmFn, type LlmFn } from "../llm/haiku.ts";
 import { parseModelJson } from "../llm/json-output.ts";
 import { fenceAsData } from "../llm/sanitize.ts";
-import { judgedLoopSql, replyCheckKeySql } from "./daemon.ts";
+import { failedKeySql, judgedLoopSql, judgeDueSql, replyCheckKeySql, replyNeededSql, unreadableKeySql } from "./daemon.ts";
 import {
   CONTEXT_MAX_CHARS, gatherJudgeContext, judgeReaderFor, renderContext, type ContextItem, type JudgeReader,
 } from "./judge-context.ts";
@@ -278,7 +281,7 @@ export async function judgeReplyLoops(engine: Engine, sourceId: string, opts: Ju
        FROM open_loops l JOIN pages p ON p.slug = l.page_slug AND p.source_id = l.source_id AND p.deleted_at IS NULL
       WHERE l.source_id = $1 AND ${judgedLoopSql("l.")}
         AND ${modelReadablePageSql("p")}
-        AND l.reply_check_key IS DISTINCT FROM ${replyCheckKeySql("l.")}
+        AND ${judgeDueSql("l.")}
       ORDER BY l.last_activity_at DESC, l.id DESC
       LIMIT ${limit}`,
     [sourceId],
@@ -337,6 +340,7 @@ export async function judgeReplyLoops(engine: Engine, sourceId: string, opts: Ju
       verdict = parseReplyVerdict(resp.text);
     } catch (e) {
       if (isBudgetRefusal(e)) {
+        if (counted && !opts.dryRun) await storeNoVerdict(engine, sourceId, Number(row.id), row.check_key, failedKeySql(""));
         out.stopped = "budget";
         break;
       }
@@ -355,6 +359,7 @@ export async function judgeReplyLoops(engine: Engine, sourceId: string, opts: Ju
     }
     if (!verdict) {
       if (counted) out.errors++;
+      if (counted && !opts.dryRun) await storeNoVerdict(engine, sourceId, Number(row.id), row.check_key, threw ? failedKeySql("") : unreadableKeySql(""));
       // Only a failed call counts towards stopping: an unreadable answer is one loop's problem, not the model's.
       failedInRow = threw ? failedInRow + 1 : 0;
       if (failedInRow >= MAX_CONSECUTIVE_ERRORS) {
@@ -392,6 +397,17 @@ export function shownReason(stored: string | null): string | null {
   const cut = stored.endsWith("]") ? stored.lastIndexOf(" [evidence: ") : -1;
   const text = (cut >= 0 ? stored.slice(0, cut) : stored).trim();
   return text === "" ? null : text;
+}
+
+/** Note that asking about this state gave no verdict: the call failed, or its answer could not be read (judgeDueSql waits after that one). */
+async function storeNoVerdict(engine: Engine, sourceId: string, id: number, key: string, noteSql: string): Promise<void> {
+  await engine.query(
+    // A verdict an earlier judge version gave for this very state stays; one for an older state goes with its key.
+    `UPDATE open_loops SET reply_check_key = ${noteSql}, reply_checked_at = NOW(),
+            reply_check = CASE WHEN ${replyNeededSql("")} THEN reply_check END
+      WHERE id = $1 AND source_id = $2 AND status = 'open' AND ${replyCheckKeySql("")} = $3 AND reply_check_key IS DISTINCT FROM $3`,
+    [id, sourceId, key],
+  );
 }
 
 /** Write one verdict; a not-needed one closes the loop. False when the loop closed or moved since it was read. */

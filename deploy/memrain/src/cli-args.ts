@@ -36,6 +36,7 @@ export const VALUELESS_FLAGS: ReadonlySet<string> = new Set([
   "--enforce", "--entries",
   "--all",
   "--allow-dropped-columns",
+  "--resume",
   "--allow-mass-delete",
   "--allow-errors",
   "--accept-dropped",
@@ -345,7 +346,7 @@ export const COMMAND_FLAGS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
     "migrate-engine",
     new Set([
       "--allow-dropped-columns", "--batch-size", "--dry-run", "--from", "--pglite-path", "--postgres-url",
-      "--tables", "--to", "--to-pglite-path", "--verify-only",
+      "--resume", "--tables", "--to", "--to-pglite-path", "--verify-only",
     ]),
   ],
   ["admin", new Set(["--json", "--ttl"])],

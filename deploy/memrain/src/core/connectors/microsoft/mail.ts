@@ -61,10 +61,10 @@ import { renderMailThread } from "../render.ts";
 import { applyNoneTier, hasStoredPage, knownPersonAddresses, mailTiersSetting, privateSendersFromEnv } from "../mail-tiers.ts";
 import { retentionDays } from "../retention.ts";
 import { syncItemFromPage } from "../sync-item.ts";
-import { ownAddresses, shortHash, type ConnectorContext, type MailAttachment, type MailMessage, type MailThread, type Person } from "../model.ts";
+import { ownAddresses, refScope, shortHash, type ConnectorContext, type MailAttachment, type MailMessage, type MailThread, type Person } from "../model.ts";
 import type { Engine } from "../../engine/interface.ts";
 import type { AdapterContext, ProviderService } from "../providers.ts";
-import type { PageResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
+import type { PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
 import { GMAIL_MIME_LIMITS, isAutoSubmitted } from "../google/gmail-mime.ts";
 import { graphGet, graphLinkPath, isSyncStateLost, preferHeader } from "./graph-client.ts";
 
@@ -535,6 +535,22 @@ class Adapter implements SyncAdapter {
     return { ok: true, items, deletions, checkpoint: JSON.stringify(after), done: start.linkKind === "delta" && after.backfill === undefined };
   }
 
+  /** One held conversation by its id, kept from the earliest floor its folders' cursors hold. */
+  async refetch({ client, externalId, cursor }: RefetchContext): Promise<RefetchResult | null> {
+    const floors: number[] = [];
+    for (const stream of this.streams()) {
+      const st = parseOutlookMailCursor(await cursor(stream));
+      if (st !== null) floors.push(st.floorMs);
+    }
+    if (floors.length === 0) return null;
+    const resolved = await this.folders(client);
+    if (!("ids" in resolved)) return { kind: "failed", response: resolved };
+    const out = await this.readConversation(client, externalId, { ...resolved.folders, floorMs: Math.min(...floors) });
+    if (out.kind === "item") return { kind: "item", item: out.item };
+    if (out.kind === "stop") return { kind: "failed", response: out.response };
+    return { kind: out.kind === "gone" ? "deleted" : "released" };
+  }
+
   private conversationPath(conversationId: string): string {
     const filter = encodeURIComponent(`conversationId eq '${conversationId.replace(/'/g, "''")}'`);
     return `${API}/messages?$filter=${filter}&$select=${MESSAGE_SELECT}&$expand=${encodeURIComponent(ATTACHMENT_EXPAND)}&$top=${CONVERSATION_PAGE_SIZE}`;
@@ -568,7 +584,7 @@ class Adapter implements SyncAdapter {
     const label = this.account.accountLabel ?? "";
     const tiers = mailTiersSetting(this.account.config);
     const ctx: ConnectorContext = {
-      service: "outlook_mail", accountLabel: label, ownAddresses: ownAddresses(label, this.account.config), member: this.account.memberId ?? null,
+      service: "outlook_mail", accountLabel: label, ownAddresses: ownAddresses(label, this.account.config), member: this.account.memberId ?? null, refScope: refScope(this.account.config),
       privateSenders: privateSendersFromEnv(this.env), mailTiers: tiers,
       ...(tiers === "none" && this.engine ? { knownAddresses: await knownPersonAddresses(this.engine, normalized.thread.messages) } : {}),
     };

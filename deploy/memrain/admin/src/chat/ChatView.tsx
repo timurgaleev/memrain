@@ -310,7 +310,7 @@ function DisabledNote({ code, fix }: { code: string | null; fix: AskFix | null }
             Ask is on, but it answers only inside a daily limit on AI spending.{" "}
             <InfoTip label="Daily spending limit">
               The most Memrain may spend on AI in a day, for every paid feature together. An answer costs about two cents
-              at most. You can change the amount any time under Autonomy, Spend caps.
+              at most. You can change the amount any time under Background tasks, Spending limits.
             </InfoTip>
             {fix("limit")}
           </>
@@ -416,7 +416,7 @@ function Outcome({ code, pages, onRetry, live = false }: { code: string; pages: 
       <p className="chat-outcome-title">{c.title}</p>
       <p className="chat-outcome-detail">
         {c.detail}
-        {c.spendLink && <> <a href="#spend">Open Spend</a> for today's totals and caps.</>}
+        {c.spendLink && <> <a href="#spend">Open Spend</a> for today's totals and limits.</>}
         {c.enableHint && !fix && <> Ask the brain's owner to turn it on.</>}
         {c.limitHint && !fix && <> Ask the brain's owner to set one.</>}
       </p>
@@ -492,10 +492,13 @@ function AnswerView(p: {
 function SaveAnswer({ messageId, savedSlug, onSaved }: { messageId: string; savedSlug: string | null; onSaved: (id: string, slug: string) => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  // Where the server put the page when that is not the usual place.
+  const [note, setNote] = useState("");
   if (savedSlug) {
     return (
       <span className="chat-saved">
         Saved as <a className="mono" href={buildHash({ name: "page", param: savedSlug })}>{savedSlug}</a>
+        {note && <span className="small" role="status"> {note}</span>}
       </span>
     );
   }
@@ -503,7 +506,9 @@ function SaveAnswer({ messageId, savedSlug, onSaved }: { messageId: string; save
     setBusy(true);
     setError("");
     try {
-      onSaved(messageId, await chatApi.save(messageId));
+      const page = await chatApi.save(messageId);
+      setNote(page.note);
+      onSaved(messageId, page.slug);
     } catch (e) {
       setError(chatErrorText(e));
     } finally {

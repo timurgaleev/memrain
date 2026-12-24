@@ -15,7 +15,7 @@ import type { Engine } from "../src/core/engine/interface.ts";
 import { PGliteEngine } from "../src/core/engine/pglite.ts";
 import { runMigrations } from "../src/core/migrate.ts";
 import { legacyKey } from "../src/core/runtime-config.ts";
-import { assertNotStartedAsNewBrain } from "../src/commands/migrate-engine.ts";
+import { assertNotStartedAsNewBrain, runMigrateEngine } from "../src/commands/migrate-engine.ts";
 
 setDefaultTimeout(60_000);
 
@@ -153,5 +153,83 @@ describe("new-install defaults", () => {
       await src.close();
       await dst.close();
     }
+  });
+
+  // Value: protects=a copied brain never carries the destination's own "private origins recorded" row over rows nobody
+  // recorded; fails_when=the copy starts into a database an earlier start wrote its rows into; why_new=the case above
+  // covers only what serve and init write; seam=none
+  it("migrate-engine copies nothing into a destination whose first start wrote a row the source lacks", async () => {
+    const MARKER = "access.private_origins_followed_at";
+    const marker = async (e: Engine) => (await e.query<{ value: string }>(`SELECT value FROM config WHERE key = $1`, [MARKER])).rows.map((r) => r.value);
+    const [srcPath, startedPath, emptyPath] = [join(tmp, "src"), join(tmp, "started"), join(tmp, "empty")];
+    const copy = (to: string) => runMigrateEngine({ from: "pglite", to: "pglite", pgliteDbPath: srcPath, toPgliteDbPath: to });
+
+    const src = new Storage({ dbPath: srcPath });
+    await src.init();
+    await putPage(src, { slug: "notes/derived", type: "note", title: "Derived", markdown_body: "from a fact that is gone" });
+    await src.engine().query(`INSERT INTO derived_origin_refs (row_kind, row_id, ref_kind, ref_id) VALUES ('page', 'notes/derived', 'fact', '999999')`);
+    await src.engine().query(`DELETE FROM config WHERE key = $1`, [MARKER]);
+    await src.close();
+
+    const started = new Storage({ dbPath: startedPath });
+    await started.init();
+    expect(await marker(started.engine())).toHaveLength(1);
+    await started.close();
+    await expect(copy(startedPath)).rejects.toThrow("started as a new brain");
+
+    // Into an empty database the copy holds no marker either, so its first start records the origins.
+    expect((await copy(emptyPath)).ok).toBe(true);
+    const copied = new PGliteEngine({ dbPath: emptyPath });
+    await copied.ready();
+    expect(await marker(copied)).toEqual([]);
+    await copied.close();
+    const first = new Storage({ dbPath: emptyPath });
+    await first.init();
+    expect((await first.engine().query(`SELECT 1 FROM derived_origins WHERE row_kind = 'page' AND row_id = 'notes/derived'`)).rows).toHaveLength(1);
+    await first.engine().query(`UPDATE config SET value = 'source time' WHERE key = $1`, [MARKER]);
+    await first.close();
+
+    // A source that recorded them hands its own marker on, also over the one the destination wrote.
+    expect((await runMigrateEngine({ from: "pglite", to: "pglite", pgliteDbPath: emptyPath, toPgliteDbPath: startedPath })).ok).toBe(true);
+    const over = new PGliteEngine({ dbPath: startedPath });
+    await over.ready();
+    expect(await marker(over)).toEqual(["source time"]);
+    await over.close();
+  });
+
+  // Value: protects=what was changed or purged on the new database after the move; fails_when=a second copy from the old
+  // one writes the old version over it, or a purged page back; why_new=the cases above cover startup rows; seam=none
+  it("migrate-engine does not copy again into a database that holds pages, unless told to go on with a stopped copy", async () => {
+    const [srcPath, dstPath] = [join(tmp, "src"), join(tmp, "dst")];
+    const copy = (over: { resume?: boolean; tables?: string[] } = {}) =>
+      runMigrateEngine({ from: "pglite", to: "pglite", pgliteDbPath: srcPath, toPgliteDbPath: dstPath, ...over });
+    const src = new Storage({ dbPath: srcPath });
+    await src.init();
+    for (const slug of ["notes/kept", "notes/purged"]) await putPage(src, { slug, type: "note", title: slug, markdown_body: "before the move" });
+    await src.close();
+    expect((await copy()).ok).toBe(true);
+
+    const dst = new PGliteEngine({ dbPath: dstPath });
+    await dst.ready();
+    await dst.query(`DELETE FROM pages WHERE slug = 'notes/purged'`);
+    await dst.close();
+    await expect(copy()).rejects.toThrow("--resume");
+    const after = new PGliteEngine({ dbPath: dstPath });
+    await after.ready();
+    expect((await after.query<{ slug: string }>(`SELECT slug FROM pages`)).rows).toEqual([{ slug: "notes/kept" }]);
+    await after.close();
+    // Its page history alone, or a database whose last page was purged, is no different.
+    await expect(copy({ tables: ["page_versions"] })).rejects.toThrow("--resume");
+    const emptied = new PGliteEngine({ dbPath: dstPath });
+    await emptied.ready();
+    await emptied.query(`DELETE FROM pages`);
+    await emptied.query(`DELETE FROM page_versions`);
+    await emptied.query(`INSERT INTO page_purges (source_id, content_hash, slug) VALUES ('default', 'hash', 'notes/kept')`);
+    await emptied.close();
+    await expect(copy()).rejects.toThrow("--resume");
+    // A copy that stopped halfway, or left tables out, still goes on; what only the destination holds fails its check.
+    await copy({ tables: ["tags"], resume: true });
+    const resumed = await copy({ resume: true });
+    expect(resumed.failures.map((f) => f.table)).toEqual(["page_purges"]);
   });
 });

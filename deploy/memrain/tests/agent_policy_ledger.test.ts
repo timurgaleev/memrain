@@ -66,10 +66,67 @@ describe("policy decision table", () => {
     expect(decide(rules, { verb: "send", to: "self" }).decision).toBe("allow");
     expect(decide(rules, { verb: "send", to: "new" }).decision).toBe("ask");
   });
+
+  it("a missing recipient or merchant a stricter rule names turns allow into ask", () => {
+    const send = [rule({ id: 1, verb: "send" }), rule({ id: 2, verb: "send", decision: "ask", recipient: "new" })];
+    const noTo = decide(send, { verb: "send" });
+    expect([noTo.decision, noTo.requires_approval, noTo.rule?.id]).toEqual(["ask", true, 1]);
+    expect(noTo.reason).toContain("`to`");
+    expect(decide(send, { verb: "send", to: "known" }).decision).toBe("allow");
+
+    const shop = [rule({ id: 1 }), rule({ id: 2, decision: "deny", merchant: "Acme" })];
+    const noMerchant = decide(shop, { verb: "spend", merchant: " " });
+    expect(noMerchant.decision).toBe("ask");
+    expect(noMerchant.reason).toContain("`merchant`");
+    expect(decide(shop, { verb: "spend", merchant: "Other" }).decision).toBe("allow");
+    expect(decide(shop, { verb: "spend", merchant: "acme" }).decision).toBe("deny");
+
+    // Both missing: only the two together reach the deny.
+    const both = [rule({ id: 1 }), rule({ id: 2, decision: "deny", merchant: "Acme", recipient: "new" })];
+    expect(decide(both, { verb: "spend" }).decision).toBe("ask");
+    expect(decide(both, { verb: "spend", to: "self" }).decision).toBe("allow");
+  });
+
+  it("a missing detail that cannot make the answer stricter leaves allow alone", () => {
+    const laxer = [rule({ id: 1, verb: "send" }), rule({ id: 2, verb: "send", recipient: "self" })];
+    expect(decide(laxer, { verb: "send" }).decision).toBe("allow");
+    // An allow that names the caller beats a general rule about new recipients.
+    const outranked = [rule({ id: 1, verb: "send", member_id: "bob" }), rule({ id: 2, verb: "send", decision: "ask", recipient: "new" })];
+    expect(decide(outranked, { verb: "send" }).decision).toBe("allow");
+    expect(decide([rule({ id: 1 }), rule({ id: 2, verb: "send", decision: "deny", recipient: "new" })], { verb: "spend" }).decision).toBe("allow");
+  });
+
+  it("a merchant's cap or budget counts as stricter when the merchant is missing", () => {
+    const cap = [rule({ id: 1 }), rule({ id: 2, merchant: "Acme", currency: "USD", max_amount: 10 })];
+    expect(decide(cap, { verb: "spend", amount: { value: 50, currency: "USD" } }).decision).toBe("ask");
+    expect(decide(cap, { verb: "spend", amount: { value: 5, currency: "USD" } }).decision).toBe("allow");
+    const budget = [rule({ id: 1 }), rule({ id: 2, merchant: "Acme", currency: "USD", budget_window: "month", budget_amount: 30, enforce: true })];
+    expect(decide(budget, { verb: "spend", amount: { value: 5, currency: "USD" } }).decision).toBe("ask");
+    expect(decide(budget, { verb: "spend", amount: { value: 5, currency: "USD" }, merchant: "Other" }).decision).toBe("allow");
+  });
 });
 
 for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) describe(`agent ledger (${name})`, () => {
   const owner = (over: Partial<LedgerCaller> = {}): LedgerCaller => ({ principal: "pat:1", member: null, owner: true, readSources: undefined, writeSource: "default", ...over });
+
+  it("a hold whose merchant is missing is not recorded as approved by policy when a merchant rule could deny it", async () => {
+    const db = await open();
+    const e = db.storage.engine();
+    try {
+      const general = { verb: "spend", decision: "allow", merchant: null, recipient: null, currency: null, max_amount: null, budget_window: null, budget_amount: null, enforce: false, member_id: null } as const;
+      await addRule(e, general, "test");
+      await addRule(e, { ...general, decision: "deny", merchant: "Acme" }, "test");
+      const held = async (merchant?: string) => {
+        const r = await policyReserve(e, owner(), { verb: "spend", amount: { value: 5, currency: "USD" }, summary: "ink", ...(merchant ? { merchant } : {}) });
+        const row = await e.query<{ approval_by: string }>("SELECT approval_by FROM agent_actions WHERE action_id = $1", [r.reserved!.action_id]);
+        return [r.policy.decision, row.rows[0]!.approval_by];
+      };
+      expect(await held()).toEqual(["ask", "none"]);
+      expect(await held("Other")).toEqual(["allow", "policy"]);
+    } finally {
+      await db.close();
+    }
+  });
 
   it("holds the last unit of a budget once, settles holds, and totals by claim basis exactly", async () => {
     const db = await open();
