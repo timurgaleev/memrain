@@ -1214,6 +1214,8 @@ export interface ExtractForPageOptions {
   writtenBy?: string;
   /** Write gate fails closed for these facts (see writeExtractedFacts). A gate error is thrown. */
   gateOnError?: "throw";
+  /** Extractor calls a long page may take. Default: MEMRAIN_FACTS_MAX_WINDOWS. */
+  maxWindows?: number;
   /** `high-only` writes HIGH-notability facts and drops the rest (see writeExtractedFacts). */
   notabilityFilter?: "all" | "high-only";
 }
@@ -1488,7 +1490,7 @@ async function extractFactsForPageRun(
   const modelId = resolveFactsModel(opts.modelId, "facts_extract");
   const cap = opts.maxBudgetUsd ?? perWriteBudgetUsd();
   const budget = new BudgetTracker(cap, "facts-extract:on-write");
-  const windows = extractionWindows(opts.slug, opts.body, factsMaxWindows());
+  const windows = extractionWindows(opts.slug, opts.body, opts.maxWindows ?? factsMaxWindows());
   const sourceId = opts.sourceId ?? "default";
   const expectedHash = opts.expectedContentHash ?? createHash("sha256").update(opts.body, "utf8").digest("hex");
   const held = () => isQuarantinedPage(storage, opts.slug, sourceId, expectedHash);

@@ -198,6 +198,8 @@ export interface DriveCursor {
   scope?: number;
   /** A scope change's revision whose relist has not completed yet: its reconcile holds what it did not list. */
   retire?: number;
+  /** On a scope change's listing: `since` is when its first page was asked for, without the clock margin. */
+  exact?: boolean;
   /** On a full listing: files listed since it last began at the first page. */
   listed?: number;
   /** On a full listing: the most files listed before it had to start over. */
@@ -234,11 +236,17 @@ export function parseDriveCursor(cursor: string | null): DriveCursor | null {
   if (raw.formats !== undefined && !(Number.isSafeInteger(raw.formats) && (raw.formats as number) > 0)) return null;
   if (raw.reread !== undefined && typeof raw.reread !== "boolean") return null;
   for (const k of ["scope", "retire"] as const) if (raw[k] !== undefined && !(Number.isSafeInteger(raw[k]) && (raw[k] as number) > 0)) return null;
+  // A scope change's listing under way since an earlier version may count files a run under the former scope saw:
+  // it starts over from its first page, which stores nothing twice.
+  if (raw.mode === "full" && raw.retire !== undefined && pageToken !== null && raw.exact !== true) {
+    return { v: 1, mode: "full", token, pageToken: null, since, listedAt, incomplete: false, ...(raw.reread === true ? { reread: true } : {}), ...scopeOf(raw as Partial<DriveCursor>) };
+  }
   return {
     v: 1, mode: raw.mode, token, pageToken, since, listedAt, incomplete: raw.incomplete === true,
     ...(raw.formats !== undefined ? { formats: raw.formats as number } : {}),
     ...(raw.reread === true ? { reread: true } : {}),
     ...scopeOf(raw as Partial<DriveCursor>),
+    ...(raw.exact === true ? { exact: true } : {}),
     ...Object.fromEntries((["listed", "reached", "restarts"] as const).filter((k) => isCount(raw[k])).map((k) => [k, raw[k]])),
   };
 }
@@ -280,6 +288,22 @@ export function driveExcludedFolders(account: Pick<SyncAccount, "config">): Read
 export function driveScopeRevision(account: Pick<SyncAccount, "config">): number {
   const raw = account.config?.["drive_scope_revision"];
   return Number.isSafeInteger(raw) && (raw as number) > 0 ? raw as number : 0;
+}
+
+/**
+ * Since when an item must have been seen for its file to be known in scope, as
+ * a timestamptz literal: while a relist runs, only what it has listed so far
+ * counts, and a scope change of which no page is listed yet, or whose last
+ * listing came back incomplete, vouches for nothing. `-infinity` when nothing
+ * is open.
+ */
+export function driveSeenSince(account: Pick<SyncAccount, "config">, cursor: string | null): string {
+  const revision = driveScopeRevision(account);
+  const st = parseDriveCursor(cursor);
+  if (st === null) return revision > 0 ? "infinity" : "-infinity";
+  if ((st.scope ?? 0) !== revision) return "infinity";
+  if (st.retire !== undefined && (st.since === null || st.pageToken === null)) return "infinity";
+  return st.since ?? "-infinity";
 }
 
 /** Where a file lies against the account's excluded folders; `unknown` when what lies above it could not be read. */
@@ -592,6 +616,11 @@ class Adapter implements SyncAdapter {
 
   private async listPage(client: ConnectorClient, start: DriveCursor, budget: ItemBudget | undefined): Promise<PageResult> {
     let st = start;
+    if (st.pageToken === null && st.retire !== undefined) {
+      // A scope change's listing vouches for what it lists itself. With the margin, a file a run under the former
+      // scope saw minutes ago would pass as listed; after a clock step back a listed file is held, never deleted.
+      st = { ...st, since: new Date(this.now()).toISOString(), exact: true };
+    }
     let res = await client.get(this.listPath(st, budget));
     if (st.pageToken !== null && !this.listingRestarted && invalidPageToken(res, [400, 404, 410])) {
       // Once a run: a drive whose fresh tokens are refused too would list its first page for ever.
@@ -874,7 +903,10 @@ class Adapter implements SyncAdapter {
     const slug = driveFileSlug(this.ctx, externalId);
     if (this.engine !== null) {
       const row = await getItem(this.engine, this.account.id, externalId);
-      if (row !== null && row.external_version === version && settledOn(row, slug)) return { externalId, version, slug, unchanged: true };
+      // An unchanged file of unknown scope is held below like any other; a retention hold on it stays as it is.
+      if (row !== null && row.external_version === version && settledOn(row, slug) && (scope !== "unknown" || row.held_reason !== null)) {
+        return { externalId, version, slug, unchanged: true };
+      }
       // Tried often enough at this version: named without its body, and the engine leaves its hold as it is.
       if (row !== null && row.external_version === version && triesSpent(row)) return fail(row.held_reason!, "the file could not be read at this version");
     }

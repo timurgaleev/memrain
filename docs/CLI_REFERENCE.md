@@ -404,7 +404,7 @@ Commands:
   connectors status [--json]   every connector account and recipe connector: state, last run
   connectors redact-meetings [--source ID] [--apply --yes] [--json]
   connectors facts <account-id> [--enable --cap USD | --disable | --forget [--export F]] [--apply] [--json]
-                               paid facts from one account's mail, chat and meetings; dry run prices it
+                               paid facts from one account's mail, chats, meetings or documents; dry run prices it
                                remove meeting ids, passcodes, PINs and join links from stored connector
                                mail and calendar pages (dry run with counts per source unless --apply)
   connectors rotate-kek --old-file F --new-file F [--json]   re-seal connector secrets under a new key

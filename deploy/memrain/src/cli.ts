@@ -430,7 +430,7 @@ function printUsage(): void {
   console.log("  connectors status [--json]   every connector account and recipe connector: state, last run");
   console.log("  connectors redact-meetings [--source ID] [--apply --yes] [--json]");
   console.log("  connectors facts <account-id> [--enable --cap USD | --disable | --forget [--export F]] [--apply] [--json]");
-  console.log("                               paid facts from one account's mail, chat and meetings; dry run prices it");
+  console.log("                               paid facts from one account's mail, chats, meetings or documents; dry run prices it");
   console.log("                               remove meeting ids, passcodes, PINs and join links from stored connector");
   console.log("                               mail and calendar pages (dry run with counts per source unless --apply)");
   console.log("  connectors rotate-kek --old-file F --new-file F [--json]   re-seal connector secrets under a new key");

@@ -72,7 +72,7 @@ async function truthByThread(e: Engine, accountId: string): Promise<Map<string, 
 
 /** The thread ids the connector-facts phase would read next for this account. */
 async function selected(e: Engine, accountId: string, sourceId: string): Promise<string[]> {
-  const slugs = new Set((await eligibleConnectorPages(e, { id: accountId, source_id: sourceId }, HAIKU, 50)).map(p => p.slug));
+  const slugs = new Set((await eligibleConnectorPages(e, { id: accountId, source_id: sourceId, source_kind: "mailbox" }, HAIKU, 50)).map(p => p.slug));
   const rows = (await e.query<{ external_id: string; page_slug: string }>(
     `SELECT external_id, page_slug FROM connector_items WHERE account_id = $1`, [accountId])).rows;
   return rows.filter(r => slugs.has(r.page_slug)).map(r => r.external_id).sort();

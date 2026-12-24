@@ -5,8 +5,8 @@
  * `memrain connectors facts <account-id> --forget [--apply] [--export F] [--json]`
  *
  * The opt-in for paid fact extraction from one connector account's mail, chat
- * and meeting pages (cycle/connector-facts.ts). Every form is a preview until
- * `--apply`.
+ * and meeting pages, or a file account's documents (cycle/connector-facts.ts).
+ * Every form is a preview until `--apply`.
  *
  * The dry run prices what the account would read: eligible pages, their
  * characters, an input-token estimate (characters / 4 plus the extractor
@@ -36,7 +36,7 @@ import { loadConfig } from "../core/config.ts";
 import { Storage } from "../core/storage.ts";
 import { factsExtractionEnabled } from "../core/facts-extract.ts";
 import { forgetFact } from "../core/facts-recall.ts";
-import { CONNECTOR_FACTS_MAX_CAP_USD, connectorFactsWriter } from "../core/cycle/connector-facts.ts";
+import { CONNECTOR_FACTS_MAX_CAP_USD, connectorFactsWriter, isFileSource } from "../core/cycle/connector-facts.ts";
 import { enableRefusal, estimateConnectorFacts, factsUnavailable, setConnectorFacts, type ConnectorFactsEstimate } from "../core/connector-facts-settings.ts";
 import { cliActor } from "./auth.ts";
 import { withStorage } from "./with-storage.ts";
@@ -64,6 +64,7 @@ interface AccountRow {
   id: string;
   source_id: string;
   source_kind: string | null;
+  services: string[];
   facts_extraction: boolean;
   cap_usd: string | number;
 }
@@ -77,7 +78,7 @@ function fail(json: boolean | undefined, message: string): number {
 async function readAccount(storage: Storage, id: string): Promise<AccountRow | null> {
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) return null;
   const r = await storage.engine().query<AccountRow>(
-    `SELECT a.id::text AS id, a.source_id, s.kind AS source_kind, a.facts_extraction, a.facts_cap_usd_daily AS cap_usd
+    `SELECT a.id::text AS id, a.source_id, s.kind AS source_kind, a.services, a.facts_extraction, a.facts_cap_usd_daily AS cap_usd
        FROM connector_accounts a LEFT JOIN sources s ON s.id = a.source_id
       WHERE a.id = $1::uuid`,
     [id],
@@ -129,9 +130,9 @@ export async function runConnectorFacts(opts: ConnectorFactsCmdOptions): Promise
       if (refusal !== null) return fail(opts.json, refusal);
       const estimate = await estimateConnectorFacts(storage, { ...account, cap_usd: cap! }, env, opts.now?.());
       if (opts.apply) {
-        const set = await setConnectorFacts(storage, account.id, { enable: true, capUsd: cap! }, { actor: cliActor(env), via: "cli" }, env);
+        const set = await setConnectorFacts(storage, account.id, { enable: true, capUsd: cap!, documents: isFileSource(account.source_kind) }, { actor: cliActor(env), via: "cli" }, env);
         if (set === null) return fail(opts.json, `no connector account '${account.id}'`);
-        if (!set.ok) return fail(opts.json, set.code === "refused" ? set.refusal : set.code);
+        if (!set.ok) return fail(opts.json, set.code === "refused" ? set.refusal : set.code === "source_changed" ? "the account's source changed meanwhile: run it again" : set.code);
       }
       if (opts.json) console.log(JSON.stringify({ ok: true, applied: opts.apply === true, ...estimate, enabled: opts.apply === true || account.facts_extraction }));
       else {
@@ -142,7 +143,7 @@ export async function runConnectorFacts(opts: ConnectorFactsCmdOptions): Promise
       return 0;
     }
     const estimate = await estimateConnectorFacts(storage, account, env, opts.now?.());
-    const unavailable = factsUnavailable(account.source_kind);
+    const unavailable = factsUnavailable(account.source_kind, account.services);
     if (opts.json) console.log(JSON.stringify({ ok: true, ...estimate, unavailable }));
     else {
       printEstimate(estimate);

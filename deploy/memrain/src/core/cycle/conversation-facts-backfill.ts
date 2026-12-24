@@ -373,6 +373,8 @@ export interface ExtractPageOptions {
   /** Write gate fails closed: a gate error is thrown and nothing of the batch lands. */
   gateOnError?: "throw";
   notabilityFilter?: "all" | "high-only";
+  /** Extractor calls a long page may take; omitted → MEMRAIN_FACTS_MAX_WINDOWS. */
+  maxWindows?: number;
 }
 
 export interface ExtractPageOutcome {
@@ -406,6 +408,7 @@ export async function extractAndRecordPage(
     ...(opts.writtenBy ? { writtenBy: opts.writtenBy } : {}),
     ...(opts.gateOnError ? { gateOnError: opts.gateOnError } : {}),
     ...(opts.notabilityFilter ? { notabilityFilter: opts.notabilityFilter } : {}),
+    ...(opts.maxWindows ? { maxWindows: opts.maxWindows } : {}),
     maxBudgetUsd: opts.maxBudgetUsd,
   });
   const errors: string[] = [];

@@ -162,7 +162,7 @@ export const automationApi = {
   /** Fact extraction on one account: the switch, its cap, a priced dry run and why turning it on is refused. */
   facts: (id: string) => call<ConnectorFactsView>(account(id, "facts")),
   /** Turning it on or raising its cap needs a passkey step-up: the caller wraps it in withReauth. */
-  setFacts: (id: string, body: { enable: true; cap_usd: number } | { enable: false }) =>
+  setFacts: (id: string, body: { enable: true; cap_usd: number; documents: boolean } | { enable: false }) =>
     call<{ ok: true; facts_extraction: boolean; facts_cap_usd_daily: number }>(account(id, "facts"), post(body)),
   /** A mail account's bulk mail setting: kept unread by AI (`record`, the default) or not saved (`none`). */
   setMailTiers: (id: string, mailTiers: MailTiersSetting) =>

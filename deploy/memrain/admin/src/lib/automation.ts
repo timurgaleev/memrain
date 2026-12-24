@@ -361,6 +361,8 @@ export interface ConnectorFactsView {
   member_owned: boolean;
   facts_extraction: boolean;
   facts_cap_usd_daily: number;
+  /** The account holds files: its documents are read, not messages. */
+  documents: boolean;
   spend_cap_usd_daily: number;
   item_cap_daily: number;
   max_cap_usd: number;
@@ -392,13 +394,8 @@ export function parseFactsCap(text: string): number | string {
   return n;
 }
 
-const FILE_SERVICES: ReadonlySet<string> = new Set(["drive", "onedrive", "sharepoint"]);
-
-/** Why an account can have no facts read, as a sentence; null when it can. An older server does not say, so files are told by service. */
+/** Why an account can have no facts read, as a sentence; null when it can. */
 export function factsUnavailable(a: Pick<ConnectorAccountView, "services" | "facts_unavailable">): string | null {
-  if (a.services.length > 0 && a.services.every((s) => FILE_SERVICES.has(s))) {
-    return "Memrain does not read files for facts yet. The files are still searchable.";
-  }
   if (!a.facts_unavailable) return null;
   return a.services.some((s) => s.includes("calendar"))
     ? "Calendar events are not read for facts. The events are still searchable."
@@ -407,20 +404,20 @@ export function factsUnavailable(a: Pick<ConnectorAccountView, "services" | "fac
 
 /** Whether fact extraction is on for an account, in a few words. A switch left on where nothing can be read is not "On". */
 export function factsLine(a: Pick<ConnectorAccountView, "services" | "facts_extraction" | "facts_cap_usd_daily" | "facts_unavailable">): { on: boolean; text: string } {
-  if (factsUnavailable(a) !== null) return { on: false, text: a.services.some((s) => FILE_SERVICES.has(s)) ? "Not available for files yet" : "Not available" };
+  if (factsUnavailable(a) !== null) return { on: false, text: "Not available" };
   return a.facts_extraction === true
     ? { on: true, text: `On · up to ${fmtUsd(a.facts_cap_usd_daily ?? 0)} a day` }
     : { on: false, text: "Off" };
 }
 
 /** What reading an account's pages costs, and the most a cap lets it spend; `cap` null leaves the cap line out. */
-export function factsPreviewLines(e: FactsEstimate, cap: number | null): string[] {
+export function factsPreviewLines(e: FactsEstimate, cap: number | null, item: "page" | "document" = "page"): string[] {
   const priced = e.est_usd_typical !== null && e.est_usd_worst !== null;
   const lines = [
     e.eligible_pages === 0
-      ? "No pages waiting."
-      : `${fmtInt(e.eligible_pages)} ${e.eligible_pages === 1 ? "page" : "pages"} waiting.${priced ? ` Reading them all once costs about ${fmtUsd(e.est_usd_typical)} (at worst ${fmtUsd(e.est_usd_worst)}) on ${e.model}.` : ""}`,
-    e.pages_per_day_last7 > 0 ? `About ${e.pages_per_day_last7} new pages arrive a day.` : "No new pages arrived in the last 7 days.",
+      ? `No ${item}s waiting.`
+      : `${fmtInt(e.eligible_pages)} ${item}${e.eligible_pages === 1 ? "" : "s"} waiting.${priced ? ` Reading them all once costs about ${fmtUsd(e.est_usd_typical)} (at worst ${fmtUsd(e.est_usd_worst)}) on ${e.model}.` : ""}`,
+    e.pages_per_day_last7 > 0 ? `About ${e.pages_per_day_last7} new ${item}s arrive a day.` : `No new ${item}s arrived in the last 7 days.`,
   ];
   if (cap !== null) {
     const days = priced && e.eligible_pages > 0 ? (e.est_usd_typical as number) / cap : null;

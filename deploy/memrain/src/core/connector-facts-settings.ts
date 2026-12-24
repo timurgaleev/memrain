@@ -12,14 +12,18 @@ import { costUsd, priceFor } from "./budget.ts";
 import type { Storage } from "./storage.ts";
 import type { Engine } from "./engine/interface.ts";
 import { writeMemberAudit, type MemberActor } from "./members.ts";
-import { DEFAULT_EXTRACTION_MAX_TOKENS, EXTRACT_WINDOW_CHARS, FACTS_EXTRACT_VERSION, factsMaxWindows } from "./facts-extract.ts";
+import { DEFAULT_EXTRACTION_MAX_TOKENS, EXTRACT_WINDOW_CHARS, FACTS_EXTRACT_VERSION } from "./facts-extract.ts";
 import {
   CONNECTOR_FACTS_MAX_CAP_USD,
-  CONNECTOR_FACTS_TYPES,
   connectorFactsModel,
+  connectorFactsSeenSince,
   connectorFactsSetupRefusal,
   connectorFactsTier,
+  connectorFactsTypes,
+  connectorFactsWindows,
   eligibleConnectorPagesSql,
+  factsReadableFileSql,
+  isFileSource,
 } from "./cycle/connector-facts.ts";
 
 /** Typical answer size per call, in output tokens. */
@@ -54,12 +58,13 @@ export function validFactsCap(cap: unknown): cap is number {
 /** What a full pass over the account's eligible pages would cost; no call, no write. */
 export async function estimateConnectorFacts(
   storage: Storage,
-  account: { id: string; source_id: string; facts_extraction: boolean; cap_usd: number },
+  account: { id: string; source_id: string; source_kind: string | null; facts_extraction: boolean; cap_usd: number },
   env: NodeJS.ProcessEnv = process.env,
   now: Date = new Date(),
 ): Promise<ConnectorFactsEstimate> {
   const model = connectorFactsModel(env);
-  const maxWindows = factsMaxWindows(env["MEMRAIN_FACTS_MAX_WINDOWS"]);
+  const maxWindows = connectorFactsWindows(account.source_kind, env);
+  const types = connectorFactsTypes(account.source_kind);
   const readable = EXTRACT_WINDOW_CHARS * maxWindows;
   const engine = storage.engine();
   // A shared page counts for this account only when the phase would give it
@@ -71,14 +76,14 @@ export async function estimateConnectorFacts(
             sum(least(${maxWindows}, greatest(1, ceil(length(e.markdown_body)::numeric / ${EXTRACT_WINDOW_CHARS})))) AS windows,
             sum(CASE WHEN length(e.markdown_body) <= ${EXTRACT_WINDOW_CHARS} THEN 1 ELSE ${maxWindows} END) AS worst_windows
        FROM (${eligibleConnectorPagesSql()}) e`,
-    [account.id, account.source_id, [...CONNECTOR_FACTS_TYPES], FACTS_EXTRACT_VERSION, model, 1_000_000],
+    [account.id, account.source_id, types, FACTS_EXTRACT_VERSION, model, 1_000_000, await connectorFactsSeenSince(engine, account.id)],
   );
   const recent = await engine.query<{ n: string | number }>(
     `SELECT count(*) AS n FROM pages p
-      WHERE p.source_id = $2 AND p.deleted_at IS NULL AND p.type = ANY($3::text[])
+      WHERE p.source_id = $2 AND p.deleted_at IS NULL AND p.type = ANY($3::text[]) AND ${factsReadableFileSql("p")}
         AND p.updated_at >= $4::timestamptz - interval '7 days'
         AND EXISTS (SELECT 1 FROM connector_items ci WHERE ci.account_id = $1::uuid AND ci.page_slug = p.slug)`,
-    [account.id, account.source_id, [...CONNECTOR_FACTS_TYPES], now.toISOString()],
+    [account.id, account.source_id, types, now.toISOString()],
   );
   const pages = Number(totals.rows[0]?.pages ?? 0);
   const chars = Number(totals.rows[0]?.chars ?? 0);
@@ -110,27 +115,29 @@ export async function estimateConnectorFacts(
   };
 }
 
-/** Why an account of this source kind never yields facts, on or off, or null when it can. */
-export function factsUnavailable(sourceKind: string | null): string | null {
-  if (sourceKind === "drive") return "reading facts is not available for files yet; the files of this account are still searchable";
-  if (sourceKind === "calendar") return "calendar accounts carry no narrated claims; facts are read from mail, chat and meeting pages only";
+/** Why an account never yields facts, on or off, by its source's kind and its services, or null when it can. */
+export function factsUnavailable(sourceKind: string | null, services: readonly string[]): string | null {
+  if (sourceKind === "calendar") return "calendar accounts carry no narrated claims; facts are read from mail, chats, meetings and documents only";
+  if (isFileSource(sourceKind) && services.length > 0 && services.every((s) => s === "sharepoint")) {
+    return "SharePoint documents are not read for facts yet; they stay searchable";
+  }
   return null;
 }
 
 /** Why turning extraction on must refuse, or null when every precondition holds. */
 export async function enableRefusal(
   storage: Storage,
-  account: { source_id: string; source_kind: string | null },
+  account: { source_id: string; source_kind: string | null; services: readonly string[] },
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<string | null> {
-  const refusal = factsUnavailable(account.source_kind) ?? connectorFactsSetupRefusal(env);
+  const refusal = factsUnavailable(account.source_kind, account.services) ?? connectorFactsSetupRefusal(env);
   if (refusal !== null) return refusal;
   const model = connectorFactsModel(env);
   if (priceFor(model) === null) return `model '${model}' has no price, so its spend cannot be capped`;
   const tier = await connectorFactsTier(storage.engine(), account.source_id, null);
   if (tier !== "external") {
     return `facts from source '${account.source_id}' would be written at the ${tier ?? "unknown"} tier, not external; `
-      + "connector facts are outside text and the write gate must check them as such (give the account a mailbox, chat or meeting source)";
+      + "connector facts are outside text and the write gate must check them as such (give the account a mailbox, chat, meeting or drive source)";
   }
   return null;
 }
@@ -140,12 +147,13 @@ export interface ConnectorFactsState {
   facts_cap_usd_daily: number;
 }
 
-export type ConnectorFactsChange = { enable: true; capUsd: number } | { enable: false };
+/** `documents`: the reader was shown a file account's documents, not messages; absent, messages. */
+export type ConnectorFactsChange = { enable: true; capUsd: number; documents?: boolean } | { enable: false };
 
 export type SetConnectorFactsResult =
   | { ok: true; before: ConnectorFactsState; after: ConnectorFactsState }
   | { ok: false; code: "refused"; refusal: string }
-  | { ok: false; code: "reauth_required" | "member_source" };
+  | { ok: false; code: "reauth_required" | "member_source" | "source_changed" };
 
 /** What the admin's call may not do on its own, judged against the locked row. The CLI passes none. */
 export interface ConnectorFactsGuard {
@@ -155,7 +163,7 @@ export interface ConnectorFactsGuard {
   refuseMemberOwned?: boolean;
 }
 
-async function lockedState(tx: Engine, id: string): Promise<(ConnectorFactsState & { provider: string; member_owned: boolean; member_id: string | null }) | null> {
+async function lockedState(tx: Engine, id: string): Promise<(ConnectorFactsState & { provider: string; member_owned: boolean; member_id: string | null; documents: boolean }) | null> {
   const r = await tx.query<{ facts_extraction: boolean; cap: string | number; provider: string; member_id: string | null; held: boolean }>(
     // scope: operator-only the one named account's facts switch and whether a member holds its source, never what it read
     `SELECT a.facts_extraction, a.facts_cap_usd_daily AS cap, a.provider, a.member_id,
@@ -164,15 +172,22 @@ async function lockedState(tx: Engine, id: string): Promise<(ConnectorFactsState
     [id],
   );
   const row = r.rows[0];
-  return row
-    ? { facts_extraction: row.facts_extraction, facts_cap_usd_daily: Number(row.cap), provider: row.provider, member_id: row.member_id, member_owned: row.member_id !== null || row.held }
-    : null;
+  if (!row) return null;
+  // The source after the account, the order a reconnect takes them in: its kind cannot change until this commits.
+  const src = await tx.query<{ kind: string }>(
+    // scope: operator-only the kind of the one named account's own source
+    `SELECT kind FROM sources WHERE id = (SELECT source_id FROM connector_accounts WHERE id = $1::uuid) FOR SHARE`, [id]);
+  return {
+    facts_extraction: row.facts_extraction, facts_cap_usd_daily: Number(row.cap), provider: row.provider,
+    member_id: row.member_id, member_owned: row.member_id !== null || row.held, documents: isFileSource(src.rows[0]?.kind ?? null),
+  };
 }
 
 /**
  * Turn extraction on (with its cap) or off for one account, recorded in
  * connector_audit and, for a member's account, in its member's audit. Turning
- * it on re-checks enableRefusal first, and `guard` is judged under the row
+ * it on re-checks enableRefusal first, and `guard`, and whether the account
+ * still holds what the reader was shown (`documents`), are judged under the row
  * lock, so a change that landed meanwhile cannot be widened past. Null when
  * there is no such account.
  */
@@ -187,8 +202,8 @@ export async function setConnectorFacts(
   if (change.enable && !validFactsCap(change.capUsd)) throw new RangeError(`cap must be above 0 and at most ${CONNECTOR_FACTS_MAX_CAP_USD}`);
   const engine = storage.engine();
   if (change.enable) {
-    const src = await engine.query<{ source_id: string; source_kind: string | null }>(
-      `SELECT a.source_id, s.kind AS source_kind FROM connector_accounts a LEFT JOIN sources s ON s.id = a.source_id WHERE a.id = $1::uuid`,
+    const src = await engine.query<{ source_id: string; services: string[]; source_kind: string | null }>(
+      `SELECT a.source_id, a.services, s.kind AS source_kind FROM connector_accounts a LEFT JOIN sources s ON s.id = a.source_id WHERE a.id = $1::uuid`,
       [accountId],
     );
     if (!src.rows[0]) return null;
@@ -199,6 +214,7 @@ export async function setConnectorFacts(
     const before = await lockedState(tx, accountId);
     if (!before) return null;
     if (change.enable) {
+      if (before.documents !== (change.documents === true)) return { ok: false, code: "source_changed" };
       if (guard.refuseMemberOwned === true && before.member_owned) return { ok: false, code: "member_source" };
       const widens = !before.facts_extraction || change.capUsd > before.facts_cap_usd_daily;
       if (guard.fresh === false && widens) return { ok: false, code: "reauth_required" };

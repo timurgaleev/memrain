@@ -117,14 +117,19 @@ describe("connectors facts --enable", () => {
     expect(await accountRow(VAULT)).toEqual({ facts_extraction: false, cap: 0 });
   });
 
-  it("refuses a file account and notes on its dry run that files are not read", async () => {
+  it("prices a file account's documents, up to five windows each, and turns it on", async () => {
     await registerSource(storage.engine(), { id: "files", kind: "drive", pathPrefix: "/files" });
-    await storage.engine().query(`UPDATE connector_accounts SET source_id = 'files' WHERE id = $1`, [B]);
-    expect(await runConnectorFacts({ accountId: B, enable: true, cap: "1", apply: true, storage, env: SAFE_ENV })).toBe(1);
-    expect(out.at(-1)).toContain("not available for files yet");
-    expect(await accountRow(B)).toEqual({ facts_extraction: false, cap: 0 });
-    expect(await runConnectorFacts({ accountId: B, storage, env: SAFE_ENV })).toBe(0);
-    expect(out.at(-1)).toContain("not available for files yet");
+    await storage.engine().query(`UPDATE connector_accounts SET source_id = 'files', services = '{drive}' WHERE id = $1`, [B]);
+    const file = async (slug: string, format: string, body: string): Promise<void> => {
+      await putPage(storage, { slug, type: "connector-file", markdown_body: body, source_id: "files", written_by: "connector-google", allowAdHocType: true, compiled_truth: { origin: "connector", account: "ref-owner", format } });
+      await storage.engine().query(`INSERT INTO connector_items (account_id, external_id, page_slug) VALUES ($1, $2, $3)`, [B, `gdrive:${slug}`, slug]);
+    };
+    await file("files/contract", "pdf", "The lease of Acme Example ends in May. ".repeat(3_000));
+    await file("files/code", "text", "const lease = 1; ".repeat(3_000));
+    expect(await runConnectorFacts({ accountId: B, storage, env: SAFE_ENV, json: true })).toBe(0);
+    expect(lastJson()).toMatchObject({ eligible_pages: 1, total_chars: 60_000, est_input_tokens: 20_000, unavailable: null, pages_per_day_last7: 0.14 });
+    expect(await runConnectorFacts({ accountId: B, enable: true, cap: "1", apply: true, storage, env: SAFE_ENV })).toBe(0);
+    expect(await accountRow(B)).toEqual({ facts_extraction: true, cap: 1 });
   });
 
   it("refuses a cap outside (0, 20] and an --apply with nothing to apply", async () => {

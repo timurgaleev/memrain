@@ -224,7 +224,7 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
         ],
       },
       {
-        id: "account-facts", name: "Facts from an account's mail and chats", purpose: "Pulls names, dates and decisions out of one account's messages.",
+        id: "account-facts", name: "Facts from an account's mail, chats and documents", purpose: "Pulls names, dates and decisions out of one account's messages or files.",
         help: "Switched on per account, each with its own daily limit, on the account's row on Sources, under Manage. The facts are held for your review first.",
         needs: [{ kind: "limit" }, connectors, needSetting("MEMRAIN_FACTS_EXTRACTION", "facts from conversations"),
           needSetting("MEMRAIN_WRITE_GATE_ROWS", "new facts held for your review", ["quarantine"]),

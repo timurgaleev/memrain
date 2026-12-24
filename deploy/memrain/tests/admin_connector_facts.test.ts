@@ -71,10 +71,10 @@ async function admin(method: string, path: string, body?: unknown, fresh = true)
 }
 
 let n = 0;
-async function account(source = "mail"): Promise<string> {
+async function account(source = "mail", services = source === "files" ? ["drive"] : ["gmail"]): Promise<string> {
   n += 1;
   const a = await createAccount(storage.engine(), {
-    sourceId: source, provider: "google", services: ["gmail"], principalRef: "admin:operator", accountLabel: `facts-${n}@example.test`,
+    sourceId: source, provider: services[0] === "sharepoint" ? "microsoft" : "google", services, principalRef: "admin:operator", accountLabel: `facts-${n}@example.test`,
   });
   return a.id;
 }
@@ -159,23 +159,38 @@ describe("fact extraction on a connector account", () => {
     expect(await row(cal)).toMatchObject({ on: false, cap: 0 });
   });
 
-  // Value: protects=a file account cannot be switched on for facts nothing would read, and one switched on before says
-  // the same; fails_when=the switch is saved, or the panel and the list keep showing a working extraction.
-  it("says facts are not available for files, on and off", async () => {
+  // Value: protects=a file account is offered facts like a mailbox is; fails_when=the panel or the list still refuses it.
+  it("offers a file account the switch", async () => {
     const id = await account("files");
-    const res = await admin("POST", facts(id), { enable: true, cap_usd: 1 });
-    expect(res.status).toBe(409);
-    expect(((await res.json()) as { refusal: string }).refusal).toContain("not available for files yet");
-    expect(await row(id)).toMatchObject({ on: false, cap: 0 });
-
-    await storage.engine().query(`UPDATE connector_accounts SET facts_extraction = true, facts_cap_usd_daily = 1 WHERE id = $1`, [id]);
-    const view = await (await admin("GET", facts(id))).json() as { refusal: string; facts_extraction: boolean };
-    expect(view.facts_extraction).toBe(true);
-    expect(view.refusal).toContain("not available for files yet");
+    expect(await (await admin("GET", facts(id))).json()).toMatchObject({ refusal: null, facts_extraction: false });
     const list = await (await admin("GET", "/admin/api/connectors?q=facts-")).json() as { accounts: Array<{ id: string; facts_unavailable: string | null }> };
-    expect(list.accounts.find((a) => a.id === id)!.facts_unavailable).toBe(view.refusal);
-    expect((await admin("POST", facts(id), { enable: false })).status).toBe(200);
-    expect(await row(id)).toMatchObject({ on: false });
+    expect(list.accounts.find((a) => a.id === id)!.facts_unavailable).toBeNull();
+    expect((await admin("POST", facts(id), { enable: true, cap_usd: 1, documents: true })).status).toBe(200);
+    expect(await row(id)).toMatchObject({ on: true, cap: 1 });
+  });
+
+  // Value: protects=SharePoint documents are not offered for facts while an unticked site cannot be told; fails_when=
+  // the switch turns on and reads nothing, or the reason is missing.
+  it("does not offer an account that reads only SharePoint", async () => {
+    const id = await account("files", ["sharepoint"]);
+    expect(((await (await admin("GET", facts(id))).json()) as { refusal: string }).refusal).toContain("SharePoint");
+    expect((await admin("POST", facts(id), { enable: true, cap_usd: 1, documents: true })).status).toBe(409);
+    expect((await row(id)).on).toBe(false);
+  });
+
+  // Value: protects=an approval given for messages never turns on reading documents, nor the other way round;
+  // fails_when=a dialog left open while the account's source changed kind still switches it on.
+  it("refuses an approval given for what the account no longer holds", async () => {
+    const files = await account("files");
+    const mail = await account();
+    expect(await (await admin("GET", facts(files))).json()).toMatchObject({ documents: true });
+    expect(await (await admin("GET", facts(mail))).json()).toMatchObject({ documents: false });
+    for (const [id, body] of [[files, {}], [files, { documents: false }], [mail, { documents: true }]] as const) {
+      const res = await admin("POST", facts(id), { enable: true, cap_usd: 1, ...body });
+      expect(res.status).toBe(409);
+      expect(((await res.json()) as { refusal: string }).refusal).toContain("open it again");
+      expect((await row(id)).on).toBe(false);
+    }
   });
 
   it("turns on with a cap, audits it, and turns off without a step-up", async () => {

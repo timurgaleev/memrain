@@ -1163,6 +1163,24 @@ try {
     await manage(page, OWNER);
     assert.equal(await page.getByRole("button", { name: `Choose SharePoint sites for ${OWNER}` }).count(), 0);
   });
+  await check("A file account can have its documents read for facts, and the panel says which files count", "connections", async (page) => {
+    automation.reset(scenario({
+      providers: [MICROSOFT], sources: [{ id: "files", kind: "drive" }],
+      accounts: [account({ provider: "microsoft", services: ["onedrive"], source_id: "files", credential: null })],
+    }));
+    await manage(page, OWNER);
+    await page.getByRole("button", { name: `Fact extraction for ${OWNER}` }).click();
+    await page.getByText("Claude reads this account's documents", { exact: false }).waitFor();
+    await page.getByText("601 documents waiting.", { exact: false }).waitFor();
+    await page.getByLabel("Daily limit in USD (required)").fill("0.50");
+    await page.getByRole("button", { name: "About which files are read for facts" }).click();
+    await page.getByText("PDF, Word, PowerPoint, Google Docs and Slides", { exact: false }).waitFor();
+    await shoot(page, "file-facts");
+    // The approval says what was shown, so the server can refuse it once the account holds something else.
+    await page.getByRole("button", { name: "Turn on at $0.50 a day" }).click();
+    await page.getByText(`Fact extraction is on for ${OWNER}, at most $0.50 a day.`, { exact: false }).waitFor();
+    assert.deepEqual(automation.posts.map((p) => p.body), [{ enable: true, cap_usd: 0.5, documents: true }]);
+  });
   await check("The shared drive picker reads every drive by default, saves the ticked ones, and none ticked reads none", "connections", async (page) => {
     const drives = scenario({
       providers: [{ ...scenario().connectors.providers[0]!, services: ["calendar", "drive"], service_kinds: { calendar: ["calendar"], drive: ["drive"] } }],

@@ -27,6 +27,8 @@ interface World {
   refused?: Set<string>;
   changes?: Json;
   incomplete?: boolean;
+  /** Google no longer takes the change token. */
+  tokenRefused?: boolean;
   lookups: string[];
 }
 
@@ -36,6 +38,7 @@ function fetchFor(w: World): FetchFn {
     const p = url.pathname;
     if (p === "/drive/v3/changes/startPageToken") return Response.json({ startPageToken: "tok-1" });
     if (p === "/drive/v3/files") return Response.json({ files: w.files, incompleteSearch: w.incomplete === true });
+    if (p === "/drive/v3/changes" && w.tokenRefused === true) return Response.json({ error: { code: 400, errors: [{ location: "pageToken" }] } }, { status: 400 });
     if (p === "/drive/v3/changes") return Response.json(w.changes ?? { newStartPageToken: "tok-2", changes: [] });
     const m = /^\/drive\/v3\/files\/([^/]+)(\/export)?$/.exec(p);
     if (m?.[2]) return new Response(`Body of ${m[1]}`, { headers: { "content-type": "text/plain" } });
@@ -209,13 +212,35 @@ describe("google drive folder exclusion", () => {
     const r = ok(await page(w, { drive_excluded_folders: ["code"], drive_scope_revision: 2 }, { cursor: delta, at: T0 + 3_600_000 }));
     expect(listed(r)).toEqual(["gdrive:a"]);
     expect(r.done).toBe(true);
-    expect(r.reconcile).toEqual({ prefix: "gdrive:", unseenSince: new Date(T0 + 3_600_000 - 5 * 60_000).toISOString(), scopeRevision: 2 });
+    expect(r.reconcile).toEqual({ prefix: "gdrive:", unseenSince: new Date(T0 + 3_600_000).toISOString(), scopeRevision: 2 });
     const rest = parseDriveCursor(r.checkpoint)!;
     expect(rest).toMatchObject({ mode: "delta", token: "tok-9", scope: 2 });
     expect(rest.retire).toBeUndefined();
     // The same revision again reads changes, no relist.
     const next = ok(await page(w, { drive_excluded_folders: ["code"], drive_scope_revision: 2 }, { cursor: r.checkpoint, at: T0 + 7_200_000 }));
     expect(next.reconcile).toBeUndefined();
+  });
+
+  // Value: protects=the strict start also on the listing that replaces a change token Google no longer takes; fails_when=
+  // an open scope change's files seen in the last five minutes count as listed there.
+  it("starts strictly when an open scope change's change token is refused", async () => {
+    const st = { v: 1, mode: "delta", token: "gone", pageToken: null, since: null, listedAt: new Date(T0).toISOString(), incomplete: false, formats: EXTRACT_FORMATS_REVISION, scope: 2, retire: 2 };
+    const w: World = { lookups: [], folders: { docs: [] }, files: [doc("a", ["docs"])], tokenRefused: true };
+    const r = ok(await page(w, { drive_excluded_folders: ["code"], drive_scope_revision: 2 }, { cursor: JSON.stringify(st), at: T0 + 1000 }));
+    expect(r.reconcile).toEqual({ prefix: "gdrive:", unseenSince: new Date(T0 + 1000).toISOString(), scopeRevision: 2 });
+  });
+
+  // Value: protects=a relist an earlier version began not vouching for files seen under the former folders; fails_when=
+  // it goes on from its page instead of starting over, or one this version began starts over on every page.
+  it("starts a scope change's relist over when an earlier version began it", async () => {
+    const st = { v: 1, mode: "full", token: "tok-9", pageToken: "p7", since: new Date(T0 - 3_600_000).toISOString(), listedAt: null, incomplete: true, scope: 2, retire: 2, listed: 140 };
+    const config = { drive_excluded_folders: ["code"], drive_scope_revision: 2 };
+    expect(parseDriveCursor(JSON.stringify(st))).toMatchObject({ pageToken: null, incomplete: false });
+    expect(parseDriveCursor(JSON.stringify(st))!.listed).toBeUndefined();
+    const w: World = { lookups: [], folders: { docs: [] }, files: [doc("a", ["docs"])] };
+    const r = ok(await page(w, config, { cursor: JSON.stringify(st), at: T0 }));
+    expect(r.reconcile).toEqual({ prefix: "gdrive:", unseenSince: new Date(T0).toISOString(), scopeRevision: 2 });
+    expect(parseDriveCursor(JSON.stringify({ ...st, exact: true }))).toMatchObject({ pageToken: "p7", since: st.since, exact: true, listed: 140 });
   });
 
   // Value: protects=a scope change whose relist Google answered incompletely retiring nothing then, and carrying

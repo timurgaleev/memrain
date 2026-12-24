@@ -127,7 +127,7 @@ export async function registerSource(
   // A new code source is not federated: its chunks would crowd notes out of
   // every unscoped search. Re-registering keeps whatever federation the source
   // already has; `memrain sources federate|unfederate` changes it.
-  const r = await engine.query<RawSourceRow>(
+  const r = await changingKind(engine, opts.id, opts.kind, (tx) => tx.query<RawSourceRow>(
     `INSERT INTO sources (
        id, kind, path_prefix, sync_policy, indexed_policy,
        rate_limit_per_minute, respect_quiet_hours, boost_weight, description, federated
@@ -153,7 +153,7 @@ export async function registerSource(
       opts.boostWeight ?? 1.0,
       opts.description ?? null,
     ],
-  );
+  ));
   if (!r.rows[0]) throw new Error(`registerSource: insert returned no row for ${opts.id}`);
   return rowToSource(r.rows[0]);
 }
@@ -202,6 +202,31 @@ export interface UpdateSourceOptions {
   description?: string | null;
 }
 
+/**
+ * Write source `id` as `kind`. Fact extraction is turned on for messages or
+ * for files, never for both: a source that becomes a file source, or stops
+ * being one, turns its accounts' switches off in the same transaction, so no
+ * agreement to read one covers the other. The accounts are locked before the
+ * source, the order setConnectorFacts and a reconnect take them in.
+ */
+async function changingKind<T>(engine: Engine, id: string, kind: string, write: (tx: Engine) => Promise<T>): Promise<T> {
+  return engine.transaction(async (tx) => {
+    // scope: operator-only the accounts of the one source being changed
+    await tx.query(`SELECT id FROM connector_accounts WHERE source_id = $1 ORDER BY id FOR UPDATE`, [id]);
+    const before = (await tx.query<{ kind: string }>(`SELECT kind FROM sources WHERE id = $1`, [id])).rows[0];
+    const written = await write(tx);
+    if (before && (before.kind === "drive") !== (kind === "drive")) {
+      // After the write, so an account connected and turned on since the lock above is turned off too.
+      await tx.query(
+        // scope: operator-only the accounts of the one source being changed
+        `UPDATE connector_accounts SET facts_extraction = FALSE, updated_at = now() WHERE source_id = $1 AND facts_extraction`,
+        [id],
+      );
+    }
+    return written;
+  });
+}
+
 export async function updateSource(
   engine: Engine,
   opts: UpdateSourceOptions,
@@ -229,10 +254,11 @@ export async function updateSource(
   if (opts.boostWeight !== undefined) add("boost_weight", opts.boostWeight);
   if (opts.description !== undefined) add("description", opts.description);
   if (sets.length === 0) return getSource(engine, opts.id);
-  const r = await engine.query<RawSourceRow>(
+  const write = (e: Engine) => e.query<RawSourceRow>(
     `UPDATE sources SET ${sets.join(", ")} WHERE id = $1 RETURNING ${SELECT_COLS}`,
     params,
   );
+  const r = await (opts.kind === undefined ? write(engine) : changingKind(engine, opts.id, opts.kind, write));
   return r.rows[0] ? rowToSource(r.rows[0]) : null;
 }
 

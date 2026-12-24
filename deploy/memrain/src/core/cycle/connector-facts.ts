@@ -1,12 +1,15 @@
 /**
  * connector-facts — opt-in, paid cycle phase that extracts facts from the mail,
- * chat and meeting pages of the connector accounts that enabled it.
+ * chat and meeting pages, and the documents, of the connector accounts that
+ * enabled it.
  *
  * Every other paid fact phase leaves connector pages alone. An account opts in
  * per account (`connector_accounts.facts_extraction`, migration 196) with its
  * own daily dollar cap (`facts_cap_usd_daily`, at most $20): `memrain
  * connectors facts <account> --enable --cap <usd> --apply`. Calendar pages are
- * never read.
+ * never read. Of a file account (Google Drive, OneDrive) only
+ * documents people write are read (CONNECTOR_FACTS_FILE_FORMATS), each up to
+ * CONNECTOR_FACTS_FILE_WINDOWS windows from its start.
  *
  * Spend: each account's calls are booked to their own spend client
  * (`connector-facts:<account>`) at the account's cap, inside the
@@ -35,8 +38,10 @@
 import type { Engine } from "../engine/interface.ts";
 import type { Storage } from "../storage.ts";
 import { brainDailyCapUsd, daySpendUsd, paidPathWallet, runInWallet, runWithSpendClient } from "../budget.ts";
-import { FACTS_EXTRACT_VERSION, factsExtractionEnabled } from "../facts-extract.ts";
+import { FACTS_EXTRACT_VERSION, factsExtractionEnabled, factsMaxWindows } from "../facts-extract.ts";
 import { modelReadablePageSql } from "../model-read-opt-out.ts";
+import { DRIVE_STREAM, driveSeenSince } from "../connectors/google/drive.ts";
+import { readCursor } from "../connectors/sync-store.ts";
 import { DEFAULT_HAIKU_MODEL } from "../llm/haiku.ts";
 import type { SonnetFn } from "../llm/sonnet.ts";
 import { PAGE_MIRROR_PATH_SQL, notSynthesizedPageSql, pageSourcePath } from "../page-index.ts";
@@ -52,6 +57,68 @@ export const CONNECTOR_FACTS_PAGE_LIMIT = 50;
 
 /** The page kinds the phase reads. Calendar entries carry no narrated claims. */
 export const CONNECTOR_FACTS_TYPES: readonly string[] = ["connector-mail", "connector-chat", "connector-meeting"];
+
+/**
+ * The file formats read for facts, as the page's `format` names them: PDF, Word,
+ * PowerPoint and their twins, and `export` (a Google Doc or Slides). Plain text
+ * and Markdown are out: in a real drive most of them are source code, logs and
+ * package READMEs. Tables carry no narrated claims.
+ */
+export const CONNECTOR_FACTS_FILE_FORMATS: readonly string[] = ["pdf", "docx", "doc", "odt", "rtf", "pptx", "ppt", "odp", "export"];
+
+/** Windows read of one document (about 60,000 characters); the rest of a longer one is not read for facts. */
+export const CONNECTOR_FACTS_FILE_WINDOWS = 5;
+
+/** Whether an account on a source of this kind holds files (Google Drive, OneDrive, SharePoint). */
+export function isFileSource(sourceKind: string | null): boolean {
+  return sourceKind === "drive";
+}
+
+/** The page types read of an account on a source of this kind. A mailbox or chat account's files are not read. */
+export function connectorFactsTypes(sourceKind: string | null): string[] {
+  return isFileSource(sourceKind) ? ["connector-file"] : [...CONNECTOR_FACTS_TYPES];
+}
+
+/** Extractor calls one page of such an account may take. */
+export function connectorFactsWindows(sourceKind: string | null, env: NodeJS.ProcessEnv = process.env): number {
+  const windows = factsMaxWindows(env["MEMRAIN_FACTS_MAX_WINDOWS"]);
+  return isFileSource(sourceKind) ? Math.max(windows, CONNECTOR_FACTS_FILE_WINDOWS) : windows;
+}
+
+/**
+ * SQL: account `$1` still has page `p` in scope: its provider did not mark it
+ * gone, the item was seen since `seen` (driveSeenSince), and a file lies in no
+ * shared drive the owner left out, is neither failing nor held (one whose
+ * folders cannot be read may lie in an excluded folder), and comes from Google
+ * Drive or OneDrive while the account still reads it. A SharePoint file is
+ * never in: its item names a library, not the site the owner ticks.
+ */
+function inScopeSql(seen: string): string {
+  // `::text` first: a bare timestamptz parameter goes through postgres-js's `new Date(x)`, which throws on `infinity`.
+  // scope: operator-only the one account of `$1` and its items, joined to a page the caller scopes by source
+  return `EXISTS (
+               SELECT 1 FROM connector_items ci JOIN connector_accounts ca ON ca.id = ci.account_id
+                WHERE ci.account_id = $1::uuid AND ci.page_slug = p.slug
+                  AND ci.deleted_upstream_at IS NULL AND ci.last_seen_at >= ${seen}::text::timestamptz
+                  AND (p.type <> 'connector-file' OR (ci.fail_count = 0 AND ci.held_reason IS NULL
+                    AND CASE split_part(ci.external_id, ':', 1) WHEN 'gdrive' THEN 'drive' WHEN 'onedrive' THEN 'onedrive' END = ANY(ca.services)))
+                  AND (p.compiled_truth->>'drive_id' IS NULL
+                    OR jsonb_typeof(ca.config->'shared_drives') IS DISTINCT FROM 'array'
+                    OR ca.config->'shared_drives' @> to_jsonb(p.compiled_truth->>'drive_id'))
+             )`;
+}
+
+/** Since when `accountId`'s items must have been seen to be read (driveSeenSince). */
+export async function connectorFactsSeenSince(engine: Engine, accountId: string): Promise<string> {
+  // scope: operator-only the one named account's own settings and listing state
+  const r = await engine.query<{ config: Record<string, unknown> }>(`SELECT config FROM connector_accounts WHERE id = $1::uuid`, [accountId]);
+  return driveSeenSince({ config: r.rows[0]?.config ?? {} }, await readCursor(engine, accountId, DRIVE_STREAM));
+}
+
+/** SQL: page `alias` is not a file, or is a file in a format read for facts. */
+export function factsReadableFileSql(alias: string): string {
+  return `(${alias}.type <> 'connector-file' OR ${alias}.compiled_truth->>'format' IN (${CONNECTOR_FACTS_FILE_FORMATS.map((f) => `'${f}'`).join(", ")}))`;
+}
 
 /** Backoff phase, wallet path and lock prefix. */
 export const CONNECTOR_FACTS_PHASE = "connector-facts";
@@ -82,19 +149,20 @@ export function connectorFactsModel(env: NodeJS.ProcessEnv = process.env): strin
 export interface ConnectorFactsAccount {
   id: string;
   source_id: string;
+  source_kind: string | null;
   cap_usd: number;
 }
 
 /** Accounts with the phase enabled and a cap above zero, by id. */
 export async function enabledConnectorFactsAccounts(engine: Engine): Promise<ConnectorFactsAccount[]> {
   // scope: operator-only the cycle lists every opted-in account; each is then read in its own source
-  const r = await engine.query<{ id: string; source_id: string; cap_usd: string | number }>(
-    `SELECT id::text AS id, source_id, facts_cap_usd_daily AS cap_usd
-       FROM connector_accounts
-      WHERE facts_extraction AND facts_cap_usd_daily > 0
-      ORDER BY id`,
+  const r = await engine.query<{ id: string; source_id: string; source_kind: string | null; cap_usd: string | number }>(
+    `SELECT a.id::text AS id, a.source_id, s.kind AS source_kind, a.facts_cap_usd_daily AS cap_usd
+       FROM connector_accounts a LEFT JOIN sources s ON s.id = a.source_id
+      WHERE a.facts_extraction AND a.facts_cap_usd_daily > 0
+      ORDER BY a.id`,
   );
-  return r.rows.map((row) => ({ id: row.id, source_id: row.source_id, cap_usd: Number(row.cap_usd) }));
+  return r.rows.map((row) => ({ ...row, cap_usd: Number(row.cap_usd) }));
 }
 
 /**
@@ -127,10 +195,11 @@ export async function connectorFactsScheduled(engine: Engine, env: NodeJS.Proces
 
 /**
  * The live pages `accountId` may have read, newest first: its own mapped
- * mail, chat and meeting pages in its source, long enough to carry a claim,
+ * pages of the types `$3` in its source (a file only in a format read for
+ * facts) that the provider still has in scope, long enough to carry a claim,
  * that does not opt out of model reads (model-read-opt-out.ts), not quarantined, not read at this body, not parked, and not owned by a
  * lower-id account that has the phase enabled. `$1` account id, `$2` source,
- * `$3` types, `$4` extractor version, `$5` model, `$6` limit.
+ * `$3` types, `$4` extractor version, `$5` model, `$6` limit, `$7` seen since.
  */
 export function eligibleConnectorPagesSql(): string {
   return `SELECT p.slug, p.type, p.markdown_body, p.source_id, p.content_hash
@@ -138,17 +207,15 @@ export function eligibleConnectorPagesSql(): string {
            WHERE p.source_id = $2
              AND p.deleted_at IS NULL
              AND p.type = ANY($3::text[])
+             AND ${factsReadableFileSql("p")}
              AND length(btrim(p.markdown_body)) >= 80
              AND ${modelReadablePageSql("p")}
              AND ${notSynthesizedPageSql("p")}
-             AND EXISTS (
-               SELECT 1 FROM connector_items ci
-                WHERE ci.account_id = $1::uuid AND ci.page_slug = p.slug
-             )
+             AND ${inScopeSql("$7")}
              AND NOT EXISTS (
                SELECT 1 FROM connector_items lo
                  JOIN connector_accounts la ON la.id = lo.account_id
-                WHERE lo.page_slug = p.slug AND la.source_id = p.source_id
+                WHERE lo.page_slug = p.slug AND lo.deleted_upstream_at IS NULL AND la.source_id = p.source_id
                   AND la.facts_extraction AND la.facts_cap_usd_daily > 0
                   AND la.id < $1::uuid
              )
@@ -172,15 +239,34 @@ export function eligibleConnectorPagesSql(): string {
            LIMIT $6`;
 }
 
+/**
+ * The account's cap as it stands now, and whether its provider still has the
+ * page in scope; null when the switch is off, or the source has become
+ * a file source, or stopped being one, since the run began: an approval given
+ * after that is not for the pages this run holds. Asked before each page, so turning extraction off, lowering the cap or excluding a folder
+ * stops a run that is under way.
+ */
+async function currentAllowance(engine: Engine, account: { id: string; source_kind: string | null }, page: { slug: string; source_id: string }): Promise<{ capUsd: number; inScope: boolean } | null> {
+  const r = await engine.query<{ cap: string | number; source_kind: string | null; in_scope: boolean }>(
+    // scope: operator-only the one running account's own switch and its own item
+    `SELECT a.facts_cap_usd_daily AS cap, (SELECT s.kind FROM sources s WHERE s.id = a.source_id) AS source_kind,
+            EXISTS (SELECT 1 FROM pages p WHERE p.slug = $2 AND p.source_id = $3 AND p.deleted_at IS NULL AND ${inScopeSql("$4")}) AS in_scope
+       FROM connector_accounts a WHERE a.id = $1::uuid AND a.facts_extraction`,
+    [account.id, page.slug, page.source_id, await connectorFactsSeenSince(engine, account.id)],
+  );
+  const row = r.rows[0];
+  return row && isFileSource(row.source_kind) === isFileSource(account.source_kind) ? { capUsd: Number(row.cap), inScope: row.in_scope } : null;
+}
+
 /** The pages the next run of `account` would read, at most `limit`. */
 export async function eligibleConnectorPages(
   engine: Engine,
-  account: { id: string; source_id: string },
+  account: { id: string; source_id: string; source_kind: string | null },
   model: string,
   limit: number,
 ): Promise<FactsPageRow[]> {
   const r = await engine.query<FactsPageRow>(eligibleConnectorPagesSql(), [
-    account.id, account.source_id, [...CONNECTOR_FACTS_TYPES], FACTS_EXTRACT_VERSION, model, limit,
+    account.id, account.source_id, connectorFactsTypes(account.source_kind), FACTS_EXTRACT_VERSION, model, limit, await connectorFactsSeenSince(engine, account.id),
   ]);
   return r.rows;
 }
@@ -307,8 +393,12 @@ async function runAccount(
         out.locked = true;
         break;
       }
+      const allowed = await currentAllowance(engine, account, page);
+      if (allowed === null) break;
+      if (!allowed.inScope) continue;
+      const capUsd = allowed.capUsd;
       const spent = await daySpendUsd(engine, client, now());
-      if (spent >= account.cap_usd) {
+      if (spent >= capUsd) {
         out.capReached = true;
         break;
       }
@@ -322,16 +412,17 @@ async function runAccount(
         if (tier !== "external") {
           throw new RowGateError(`facts from ${page.slug} would be written at the ${tier ?? "unknown"} tier, not external`);
         }
-        const r = await runWithSpendClient({ clientId: client, capUsd: account.cap_usd }, () =>
+        const r = await runWithSpendClient({ clientId: client, capUsd }, () =>
           runInWallet(paidPathWallet(CONNECTOR_FACTS_PHASE), () => extractAndRecordPage(storage, page, {
             phase: CONNECTOR_FACTS_PHASE,
             model,
             modelId: model,
             ...(opts.sonnetFn ? { sonnetFn: opts.sonnetFn } : {}),
-            maxBudgetUsd: Math.max(account.cap_usd - spent, 0.000001),
+            maxBudgetUsd: Math.max(capUsd - spent, 0.000001),
             writtenBy: connectorFactsWriter(account.id),
             gateOnError: "throw",
             notabilityFilter: "high-only",
+            maxWindows: connectorFactsWindows(account.source_kind),
           })));
         out.factsWritten += r.result.factsWritten;
         out.pagesProcessed += 1;

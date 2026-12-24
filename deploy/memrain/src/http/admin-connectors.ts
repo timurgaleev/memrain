@@ -122,7 +122,7 @@ import { builtinProviders, normalizeTenant } from "../core/connectors/providers.
 import { connectorsStatus, connectorsSwitchOn, loadKek, VaultError, type ConnectorsStatus, type Kek } from "../core/connectors/vault.ts";
 import { completeAdminConsent, isAdminConsentState, readAdminConsent, startAdminConsent } from "../core/connectors/admin-consent.ts";
 import { enableRefusal, estimateConnectorFacts, factsUnavailable, setConnectorFacts, validFactsCap } from "../core/connector-facts-settings.ts";
-import { CONNECTOR_FACTS_MAX_CAP_USD } from "../core/cycle/connector-facts.ts";
+import { CONNECTOR_FACTS_MAX_CAP_USD, isFileSource } from "../core/cycle/connector-facts.ts";
 import { factsExtractionEnabled } from "../core/facts-extract.ts";
 import { brainDailyCapUsd } from "../core/budget.ts";
 
@@ -764,14 +764,14 @@ async function stepUpFresh(req: Request, deps: AdminConnectorDeps): Promise<bool
 /** The fact extraction switch and cap of a page of accounts, in one statement. */
 async function factsStates(engine: Engine, ids: readonly string[]): Promise<Map<string, { facts_extraction: boolean; facts_cap_usd_daily: number; facts_unavailable: string | null }>> {
   if (ids.length === 0) return new Map();
-  const r = await engine.query<{ id: string; on: boolean; cap: string | number; source_kind: string | null }>(
+  const r = await engine.query<{ id: string; on: boolean; cap: string | number; services: string[]; source_kind: string | null }>(
     // scope: operator-only the listed accounts' facts switches and source kinds, never what they read
-    `SELECT a.id::text AS id, a.facts_extraction AS on, a.facts_cap_usd_daily AS cap, s.kind AS source_kind
+    `SELECT a.id::text AS id, a.facts_extraction AS on, a.facts_cap_usd_daily AS cap, a.services, s.kind AS source_kind
        FROM connector_accounts a LEFT JOIN sources s ON s.id = a.source_id WHERE a.id = ANY($1::uuid[])`,
     [[...ids]],
   );
   // `facts_unavailable`: why an account never yields facts even while its switch is on.
-  return new Map(r.rows.map((row) => [row.id, { facts_extraction: row.on, facts_cap_usd_daily: Number(row.cap), facts_unavailable: factsUnavailable(row.source_kind) }]));
+  return new Map(r.rows.map((row) => [row.id, { facts_extraction: row.on, facts_cap_usd_daily: Number(row.cap), facts_unavailable: factsUnavailable(row.source_kind, row.services) }]));
 }
 
 /** One account's fact extraction switch and cap, as stored. */
@@ -834,12 +834,13 @@ async function factsAction(req: Request, id: string, deps: AdminConnectorDeps): 
     const account = await getAccount(engine, id);
     const state = account ? await factsState(engine, id) : null;
     if (!account || !state) return json({ error: "account_not_found" }, 404);
-    const refusal = await enableRefusal(deps.storage, { source_id: account.source_id, source_kind: state.source_kind }, env);
+    const refusal = await enableRefusal(deps.storage, { source_id: account.source_id, source_kind: state.source_kind, services: account.services }, env);
     return json({
       account_id: id,
       member_owned: await memberOwned(engine, account),
       facts_extraction: state.on,
       facts_cap_usd_daily: state.cap,
+      documents: isFileSource(state.source_kind),
       spend_cap_usd_daily: account.spend_cap_usd_daily,
       item_cap_daily: account.item_cap_daily,
       max_cap_usd: CONNECTOR_FACTS_MAX_CAP_USD,
@@ -847,7 +848,7 @@ async function factsAction(req: Request, id: string, deps: AdminConnectorDeps): 
       extraction_on: factsExtractionEnabled(env["MEMRAIN_FACTS_EXTRACTION"]),
       brain_daily_budget_usd: brainDailyCapUsd(env),
       refusal,
-      estimate: await estimateConnectorFacts(deps.storage, { id, source_id: account.source_id, facts_extraction: state.on, cap_usd: state.cap }, env),
+      estimate: await estimateConnectorFacts(deps.storage, { id, source_id: account.source_id, source_kind: state.source_kind, facts_extraction: state.on, cap_usd: state.cap }, env),
     });
   }
   const body = await readBody(req);
@@ -855,7 +856,7 @@ async function factsAction(req: Request, id: string, deps: AdminConnectorDeps): 
   if (body.enable && !validFactsCap(body.cap_usd)) {
     return json({ error: `cap_usd must be a number above 0 and at most ${CONNECTOR_FACTS_MAX_CAP_USD}, to four decimals` }, 400);
   }
-  const change = body.enable ? { enable: true as const, capUsd: body.cap_usd as number } : { enable: false as const };
+  const change = body.enable ? { enable: true as const, capUsd: body.cap_usd as number, documents: body.documents === true } : { enable: false as const };
   // Whether it widens, and whose account it is, are judged against the locked row in setConnectorFacts.
   const set = await setConnectorFacts(deps.storage, id, change, { actor: ADMIN_ACTOR, via: "admin_api" }, env, {
     fresh: await stepUpFresh(req, deps),
@@ -864,6 +865,8 @@ async function factsAction(req: Request, id: string, deps: AdminConnectorDeps): 
   if (!set) return json({ error: "account_not_found" }, 404);
   if (set.ok) return json({ ok: true, ...set.after });
   if (set.code === "refused") return json({ error: "refused", refusal: set.refusal }, 409);
+  // A dialog opened before the source became a file source, or stopped being one, priced something else.
+  if (set.code === "source_changed") return json({ error: "refused", refusal: "this account now holds something else than this page showed. Close it, open it again and check the price" }, 409);
   return set.code === "reauth_required" ? json({ error: "reauth_required" }, 403) : json(MEMBER_SOURCE, 409);
 }
 

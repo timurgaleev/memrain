@@ -181,7 +181,7 @@ Choose **Folders** on the Drive account to browse the folder tree from My
 Drive and tick **Don't index** on up to 200 folders (setting
 `drive_excluded_folders`). A file is left out when every folder it sits in lies
 under a ticked one; a file also placed in a folder that is read stays. While
-folders are ticked, a new or changed file whose folders Google does not let
+folders are ticked, any file whose folders Google does not let
 Memrain read is not fetched: it is held until they can be read, and the page it
 already had stays. Saving a
 changed set lists the drive again. The files that listing no longer shows are

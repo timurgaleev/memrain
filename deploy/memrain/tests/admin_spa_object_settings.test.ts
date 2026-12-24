@@ -23,10 +23,8 @@ describe("fact extraction on an account card", () => {
     expect(factsLine({ services: ["gmail"], facts_extraction: true, facts_cap_usd_daily: 0.5 })).toEqual({ on: true, text: "On · up to $0.50 a day" });
     expect(factsLine({ services: ["gmail"], facts_extraction: false, facts_cap_usd_daily: 0.5 })).toEqual({ on: false, text: "Off" });
     expect(factsLine({ services: ["gmail"] })).toEqual({ on: false, text: "Off" });
-    // A switch left on where facts cannot be read is never "On", with the server's reason or, from an older one, by service.
-    const files = { services: ["drive"], facts_extraction: true, facts_cap_usd_daily: 0.5 };
-    expect(factsLine({ ...files, facts_unavailable: "reading facts is not available for files yet" })).toEqual({ on: false, text: "Not available for files yet" });
-    expect(factsLine(files)).toEqual({ on: false, text: "Not available for files yet" });
+    expect(factsLine({ services: ["drive"], facts_extraction: true, facts_cap_usd_daily: 0.5, facts_unavailable: null })).toEqual({ on: true, text: "On · up to $0.50 a day" });
+    // A switch left on where facts cannot be read is never "On".
     expect(factsLine({ services: ["outlook_calendar"], facts_extraction: true, facts_unavailable: "calendar accounts carry no narrated claims" })).toEqual({ on: false, text: "Not available" });
   });
 

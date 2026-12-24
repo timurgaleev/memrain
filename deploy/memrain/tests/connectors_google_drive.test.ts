@@ -32,7 +32,7 @@ import { listAccountStatus } from "../src/core/connectors/account-status.ts";
 import { checkConnectorHealth } from "../src/core/connectors/health.ts";
 import { accountRef, shortHash } from "../src/core/connectors/model.ts";
 import { GOOGLE_DRIVE_READONLY, GOOGLE_GMAIL_READONLY, googleProvider } from "../src/core/connectors/google/provider.ts";
-import { changeDriveScope, DRIVE_STREAM, drivePlan, googleDriveAdapter, parseDriveCursor, sharedDriveAllowlist } from "../src/core/connectors/google/drive.ts";
+import { changeDriveScope, DRIVE_STREAM, drivePlan, driveSeenSince, googleDriveAdapter, parseDriveCursor, sharedDriveAllowlist } from "../src/core/connectors/google/drive.ts";
 import { _resetLimitersForTesting } from "../src/core/connectors/limiter.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
 import type { Storage } from "../src/core/storage.ts";
@@ -1232,6 +1232,23 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
+  // Value: protects=a file read moments before its folder is excluded being held like any other; fails_when=the
+  // relist's margin for clock steps counts it as listed, so it stays in the brain and may be sent to a model.
+  it("holds a file that was synced a minute before its folder was excluded", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const { world, account } = await foldersSynced(db.storage);
+      await changeDriveScope(e, account.id, ["code"], new Date(T0 + 60_000));
+      // Nothing is listed under the new folders yet, so nothing is known to be in scope.
+      expect(driveSeenSince((await getAccount(e, account.id))!, await readCursor(e, account.id, DRIVE_STREAM))).toBe("infinity");
+      expect((await run(db.storage, world, account.id, T0 + 120_000)).status).toBe("success");
+      for (const id of ["b", "c"]) expect(await heldState(e, account.id, id)).toEqual({ held_reason: "mass_delete", scope_revision: 1 });
+      expect(await heldState(e, account.id, "a")).toEqual({ held_reason: null, scope_revision: null });
+      expect(driveSeenSince((await getAccount(e, account.id))!, await readCursor(e, account.id, DRIVE_STREAM))).toBe("-infinity");
+    } finally { await db.close(); }
+  });
+
   // Value: protects=removing an exclusion before the confirm bringing the files back through the same transition;
   // fails_when=the removal leaves the held files held, or the old revision's holds can still be confirmed.
   it("brings back held files when the exclusion is removed, through another relist", async () => {
@@ -1465,6 +1482,26 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         expect((await heldState(e, account.id, id))!.held_reason).toBeNull();
         expect(await bodyOf(e, id)).toContain(`New body of ${id}`);
       }
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a file already in the brain counting as in scope only when its folders could be read; fails_when=
+  // it is reported unchanged without its folders known, so its text may be sent to a model.
+  it("holds an unchanged file whose folders cannot be read, keeps its page, and releases it once they can", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const { world, account } = await foldersSynced(db.storage);
+      const keep = world.files[0]!;
+      world.files = world.files.slice(1);
+      await changeDriveScope(e, account.id, ["code"], new Date(T0 + DAY));
+      await run(db.storage, world, account.id, T0 + DAY + 60_000);
+      expect(await heldState(e, account.id, "a")).toEqual({ held_reason: "folder_unread", scope_revision: null });
+      expect(await live(e, "a")).toBe(1);
+      world.files.push(keep);
+      expect((await run(db.storage, world, account.id, T0 + 3 * DAY)).status).toBe("success");
+      expect((await heldState(e, account.id, "a"))!.held_reason).toBeNull();
+      expect(await bodyOf(e, "a")).toContain("Body of a");
     } finally { await db.close(); }
   });
 

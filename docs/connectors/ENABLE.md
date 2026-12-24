@@ -239,11 +239,12 @@ re-indexed yet is re-indexed by the cycle's mirror-pages phase; until then
 search can still return its old text. A second dry run should report 0
 pages.
 
-## Optional: facts from mail, chat and meetings
+## Optional: facts from mail, chats, meetings and documents
 
 Connector pages are left out of fact extraction until an account opts in.
 The `connector-facts` cycle phase then extracts facts from that account's
-mail, chat and meeting pages (never calendar entries), at most 50 pages per
+mail, chat and meeting pages (never calendar entries), or from the documents
+of a Google Drive or OneDrive account (SharePoint not yet), at most 50 pages per
 account per run, on Haiku (`MEMRAIN_CONNECTOR_FACTS_MODEL`), under the
 account's own daily dollar cap. That cap is separate from the account's sync
 cap, so a spent facts cap never stops the sync; the brain-wide
@@ -251,6 +252,16 @@ cap, so a spent facts cap never stops the sync; the brain-wide
 notability only, written by `connector-facts:<account-id>`, and an
 instruction-like fact goes to the write gate's hold queue instead of the
 brain.
+
+Of a file account only PDF, Word, PowerPoint, OpenDocument text and slides,
+RTF, Google Docs and Google Slides are read, each through its first five
+windows (about 60,000 characters). Tables, plain text, Markdown, web pages and
+code are never read for facts; they stay searchable. An edited document is
+read again. While Google Drive is being listed again, for example after you
+changed the folders Memrain leaves out, only files that listing has already
+shown are read. Changing a source to or from the `drive` kind turns the switch
+of its accounts off. A file account whose switch was on before v0.46.0, when files were
+not read, is turned off by migration 254: turn it on again to start.
 
 ```bash
 docker exec deploy-memrain-1 bun run src/cli.ts connectors facts <account-id>                         # dry run: pages and estimated cost
@@ -261,8 +272,8 @@ docker exec deploy-memrain-1 bun run src/cli.ts connectors facts <account-id> --
 
 `--enable` refuses unless `MEMRAIN_WRITE_GATE_ROWS=quarantine` (and
 `MEMRAIN_WRITE_GATE_EXTERNAL` does not lower it), `MEMRAIN_DAILY_BUDGET_USD`
-is set, the model has a price, and the account's source is a mailbox, chat or
-meeting source, so its facts are written at the external tier the gate
+is set, the model has a price, and the account's source is a mailbox, chat,
+meeting or drive source, so its facts are written at the external tier the gate
 checks. The cap is at most $20 a day. The phase also needs
 `MEMRAIN_FACTS_EXTRACTION=1`. `--forget --apply` writes the account's facts to
 a 0600 JSON file (`--export F`, else one in the working directory) and then

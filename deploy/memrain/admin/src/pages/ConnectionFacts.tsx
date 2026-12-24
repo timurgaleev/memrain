@@ -60,7 +60,7 @@ export function FactsPanel({ account: a, onClose, onSaved }: {
   const never = factsUnavailable(a);
   const canTurnOn = !view.member_owned && view.refusal === null && never === null;
 
-  const save = async (body: { enable: true; cap_usd: number } | { enable: false }) => {
+  const save = async (body: { enable: true; cap_usd: number; documents: boolean } | { enable: false }) => {
     setBusy(true);
     setError("");
     try {
@@ -84,11 +84,18 @@ export function FactsPanel({ account: a, onClose, onSaved }: {
       ) : (
         <>
           <p className="dialog-text">
-            Claude reads this account's mail, chat and meeting pages and notes who said what, for a fee per page. It stops
-            for the day when it reaches the limit below.
+            {view.documents ? (
+              <>Claude reads this account's documents and notes the important facts in them, for a fee per document.{" "}
+                <InfoTip label="which files are read for facts">
+                  PDF, Word, PowerPoint, Google Docs and Slides, up to about 25 pages of each. Tables, plain text, Markdown,
+                  web pages and code, and anything on SharePoint, are not read for facts; you can still search them.
+                </InfoTip>
+              </>
+            ) : <>Claude reads this account's mail, chat and meeting pages and notes who said what, for a fee per page.</>}{" "}
+            It stops for the day when it reaches the limit below.
           </p>
           <ul className="facts-preview">
-            {factsPreviewLines(view.estimate, capValue).map((line) => <li key={line}>{line}</li>)}
+            {factsPreviewLines(view.estimate, capValue, view.documents ? "document" : "page").map((line) => <li key={line}>{line}</li>)}
           </ul>
         </>
       )}
@@ -107,7 +114,7 @@ export function FactsPanel({ account: a, onClose, onSaved }: {
         <div className="warning-bar" role="status">Cannot be turned on yet: {view.refusal}.</div>
       )}
 
-      <form className="connect-form" onSubmit={(e) => { e.preventDefault(); if (capValue !== null) void save({ enable: true, cap_usd: capValue }); }}>
+      <form className="connect-form" onSubmit={(e) => { e.preventDefault(); if (capValue !== null) void save({ enable: true, cap_usd: capValue, documents: view.documents }); }}>
         {canTurnOn && (
           <div className="field">
             <label htmlFor={`${id}-cap`}>Daily limit in USD (required)</label>
@@ -134,7 +141,7 @@ export function FactsPanel({ account: a, onClose, onSaved }: {
         {canTurnOn && (
           <p id={`${id}-cap-hint`} className="muted small basis-full">
             Above $0 and at most ${view.max_cap_usd} a day. Turning it on or raising the limit asks for your passkey. A change
-            applies from the next run; a run already under way finishes at the limit it started with.
+            applies at once; only the page being read at that moment is finished.
           </p>
         )}
       </form>

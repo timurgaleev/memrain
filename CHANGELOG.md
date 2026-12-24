@@ -48,6 +48,24 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.46.0] — 2026-12-24
+
+### Added
+
+- Facts from documents. A Google Drive or OneDrive account can now have its documents read for facts (SharePoint not yet): PDF, Word, PowerPoint, OpenDocument text and slides, RTF, Google Docs and Google Slides, each up to its first five windows (about 60,000 characters). Tables, plain text, Markdown, web pages and code are not read. It works like facts from mail: off until you turn it on for one account, with a price shown first, your own daily limit, and facts that are private and leave with the file. The switch is under Manage on the account's row on Sources, or `memrain connectors facts <account-id>`.
+
+### Changed
+
+- A file account whose fact extraction switch was still on from before is turned off (migration 254). The switch did nothing for files until now, so an update starts no paid reading by itself.
+- Turning an account's fact extraction off, or changing its daily limit, now takes effect at once: a run under way stops after the page it is reading. It used to finish at the limit it started with.
+
+### Fixed
+
+- A page whose original was deleted at the provider or moved out of the folders you let Memrain read is no longer sent to a model for facts while its removal waits for your confirmation.
+- A Google Drive file read less than five minutes before you excluded its folder was missed when that change listed the drive again: it stayed in the brain until a later listing. It is now held for your confirmation with the rest of the folder. A listing that was under way at the update starts over once; files already in the brain are not downloaded again.
+- With folders excluded, an unchanged Google Drive file whose own folders Google does not let Memrain check is now held like a new or changed one. Its page stays and is searchable, it is not read for facts, and it is tried again later.
+- Changing a source's kind between files and messages turns fact extraction off for its accounts, so an agreement to read mail never becomes one to read documents. A page left open from before the change cannot turn it on.
+
 ## [0.45.1] — 2026-12-24
 
 ### Fixed

@@ -323,6 +323,11 @@ export async function automationRoute(request: Request): Promise<Response | null
     }
     if (/\/accounts\/[^/]+\/sharepoint-sites$/.test(path)) return "status" in st.sites ? Response.json(st.sites.body, { status: st.sites.status }) : Response.json(st.sites);
     if (/\/accounts\/[^/]+\/shared-drives$/.test(path)) return Response.json(st.sharedDrives);
+    if (/\/accounts\/[^/]+\/facts$/.test(path)) return Response.json({
+      account_id: path.split("/").at(-2), documents: true, member_owned: false, facts_extraction: false, facts_cap_usd_daily: 0, spend_cap_usd_daily: 1,
+      item_cap_daily: 500, max_cap_usd: 20, extraction_on: true, brain_daily_budget_usd: 5, refusal: null,
+      estimate: { eligible_pages: 601, est_usd_typical: 2.4, est_usd_worst: 18.2, model: "claude-haiku", pages_per_day_last7: 1.5 },
+    });
     if (/\/accounts\/[^/]+\/repos$/.test(path)) return Response.json(st.repos);
     // The Connections page also renders the webhook, Telegram and Email cards; none is set up here.
     if (path === "/admin/api/webhooks") return Response.json({ webhooks: [], sources: [], preferred_source_id: null, rotate_overlap_seconds: 3600 });
@@ -386,6 +391,8 @@ export async function automationRoute(request: Request): Promise<Response | null
     const a = st.connectors.accounts.find((x) => x.id === acct[1]);
     if (!a) return Response.json({ error: "account_not_found" }, { status: 404 });
     switch (acct[2]) {
+      case "facts":
+        return Response.json({ ok: true, facts_extraction: body.enable, facts_cap_usd_daily: body.cap_usd ?? 0 });
       case "mail-tiers":
         if (body.mail_tiers !== "record" && body.mail_tiers !== "none") return Response.json({ error: "invalid_mail_tiers" }, { status: 400 });
         a.mail_tiers = body.mail_tiers;

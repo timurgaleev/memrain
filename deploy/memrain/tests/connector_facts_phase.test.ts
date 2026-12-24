@@ -7,18 +7,19 @@
  * touching its sync's spend client, a read page is not paid for again, instruction-like mail text is held, no fact of
  * a batch lands when the gate cannot assess it, calendar pages and other accounts' pages are never read, and a page two
  * accounts map is read once by the lowest enabled account; fails_when=any of those guards is dropped;
- * why_new=the phase is new; seam=connectorFactsPhase over PGLite with the model faked through the real spend
+ * why_new=the phase is new; seam=connectorFactsPhase over PGLite, and Postgres when MEMRAIN_TEST_POSTGRES_URL is set, with the model faked through the real spend
  * chokepoint (trackedInvoke), so the durable caps are the real ones;
  * no_claim=the sync run itself is not executed here: the test asserts the condition the sync's cap check reads (spend
  * booked to `connector:<id>`), and live Bedrock pricing is not exercised.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { Storage } from "../src/core/storage.ts";
+import { readFileSync } from "node:fs";
+import type { Storage } from "../src/core/storage.ts";
 import { putPage } from "../src/core/pages.ts";
-import { registerSource } from "../src/core/sources.ts";
+import { registerSource, updateSource } from "../src/core/sources.ts";
+import { setAccountConfig } from "../src/core/connectors/accounts.ts";
+import { changeDriveScope, DRIVE_STREAM } from "../src/core/connectors/google/drive.ts";
+import { readCursor, writeCursor } from "../src/core/connectors/sync-store.ts";
 import { daySpendUsd, setSpendLedgerEngine, trackedInvoke } from "../src/core/budget.ts";
 import { connectorSpendClient } from "../src/core/connectors/sync-engine.ts";
 import { hardDeleteConnectorPage } from "../src/core/connectors/retention.ts";
@@ -27,9 +28,11 @@ import {
   connectorFactsScheduled,
   connectorFactsSpendClient,
   connectorFactsWriter,
+  enabledConnectorFactsAccounts,
 } from "../src/core/cycle/connector-facts.ts";
 import { selectTickPhases } from "../src/recipes/cycle.ts";
 import type { SonnetFn } from "../src/core/llm/sonnet.ts";
+import { storageEngines } from "./helpers/storage-engines.ts";
 
 const HAIKU = "eu.anthropic.claude-haiku-5-5";
 const ACCOUNT_A = "00000000-0000-4000-8000-00000000000a";
@@ -41,8 +44,8 @@ const BODY = "From: Alice Example. Subject: the quarterly plan. Acme Example sig
 const ENV_KEYS = ["MEMRAIN_WRITE_GATE_ROWS", "MEMRAIN_WRITE_GATE_EXTERNAL", "MEMRAIN_FACTS_EXTRACTION", "MEMRAIN_FACTS_MAX_WINDOWS", "MEMRAIN_DAILY_BUDGET_USD", "MEMRAIN_CONNECTOR_FACTS_MODEL"] as const;
 const savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
 
-let tmp: string;
 let storage: Storage;
+let closeStorage: () => Promise<void>;
 
 beforeAll(() => {
   for (const k of ENV_KEYS) delete process.env[k];
@@ -56,33 +59,21 @@ afterAll(() => {
   }
   setSpendLedgerEngine(null);
 });
-beforeEach(async () => {
-  tmp = mkdtempSync(join(tmpdir(), "memrain-connfacts-"));
-  storage = new Storage({ dbPath: join(tmp, "db") });
-  await storage.init();
-  await registerSource(storage.engine(), { id: "mail", kind: "mailbox", pathPrefix: "/mail" });
-  await registerSource(storage.engine(), { id: "cal", kind: "calendar", pathPrefix: "/cal" });
-  await registerSource(storage.engine(), { id: "mail2", kind: "mailbox", pathPrefix: "/mail2" });
-});
-afterEach(async () => {
-  await storage.close();
-  rmSync(tmp, { recursive: true, force: true });
-});
 
 async function account(id: string, source: string, opts: { enabled?: boolean; cap?: number } = {}): Promise<void> {
   await storage.engine().query(
-    `INSERT INTO connector_accounts (id, source_id, provider, principal_ref, account_label, enabled, facts_extraction, facts_cap_usd_daily)
-     VALUES ($1, $2, 'google', 'admin:operator', $3, true, $4, $5)`,
+    `INSERT INTO connector_accounts (id, source_id, provider, principal_ref, account_label, enabled, facts_extraction, facts_cap_usd_daily, services)
+     VALUES ($1, $2, 'google', 'admin:operator', $3, true, $4, $5, '{drive}')`,
     [id, source, `owner-${id.slice(-1)}@example.test`, opts.enabled ?? false, opts.cap ?? 0],
   );
 }
 
-async function page(accountIds: string[], source: string, slug: string, body = `${BODY.repeat(2)}Thread ${slug}.`, type = "connector-mail"): Promise<void> {
-  await putPage(storage, { slug, type, markdown_body: body, source_id: source, written_by: "connector-google", allowAdHocType: true, compiled_truth: { origin: "connector", account: "ref-owner" } });
+async function page(accountIds: string[], source: string, slug: string, body = `${BODY.repeat(2)}Thread ${slug}.`, type = "connector-mail", truth: Record<string, unknown> = {}): Promise<void> {
+  await putPage(storage, { slug, type, markdown_body: body, source_id: source, written_by: "connector-google", allowAdHocType: true, compiled_truth: { origin: "connector", account: "ref-owner", ...truth } });
   for (const id of accountIds) {
     await storage.engine().query(
       `INSERT INTO connector_items (account_id, external_id, page_slug) VALUES ($1, $2, $3)`,
-      [id, `ext-${slug}`, slug],
+      [id, `${type === "connector-file" ? "gdrive:" : "ext-"}${slug}`, slug],
     );
   }
 }
@@ -112,7 +103,15 @@ async function facts(): Promise<Array<{ fact: string; written_by: string; source
   )).rows;
 }
 
-describe("connector-facts phase", () => {
+for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) describe(`connector-facts phase (${name})`, () => {
+  beforeEach(async () => {
+    ({ storage, close: closeStorage } = await open());
+    await registerSource(storage.engine(), { id: "mail", kind: "mailbox", pathPrefix: "/mail" });
+    await registerSource(storage.engine(), { id: "cal", kind: "calendar", pathPrefix: "/cal" });
+    await registerSource(storage.engine(), { id: "mail2", kind: "mailbox", pathPrefix: "/mail2" });
+  });
+  afterEach(() => closeStorage());
+
   it("is not scheduled and calls no model while every account is at the default", async () => {
     await account(ACCOUNT_A, "mail");
     await page([ACCOUNT_A], "mail", "mail/thread-1");
@@ -381,6 +380,159 @@ describe("connector-facts phase", () => {
     const { fn, users } = model(oneFact);
     await connectorFactsPhase(storage, { sonnetFn: fn });
     expect(users).toHaveLength(0);
+  });
+
+  // Value: protects=paid reading of a file account stays on documents people write and on a bounded part of each;
+  // fails_when=code, tables or text files are sent to the model, a long document is read past its fifth window or only
+  // through its first, or a mailbox account's files are read; why_new=files were never read before.
+  it("reads a file account's documents through at most five windows, and no other file", async () => {
+    await registerSource(storage.engine(), { id: "files", kind: "drive", pathPrefix: "/files" });
+    await account(ACCOUNT_A, "files", { enabled: true, cap: 1 });
+    await account(ACCOUNT_B, "mail", { enabled: true, cap: 1 });
+    const file = (format: string | null, slug: string, body?: string, acc = ACCOUNT_A, source = "files") =>
+      page([acc], source, slug, body, "connector-file", format === null ? {} : { format });
+    for (const f of ["text", "html", "csv", "xlsx", "msg", "svg", null]) await file(f, `files/no-${f}`);
+    await file("pdf", "mail/attached", undefined, ACCOUNT_B, "mail");
+    await file("export", "files/doc");
+    await file("pdf", "files/long", Array.from({ length: 8 }, (_, i) => `Part ${i + 1}. ${"The lease text goes on. ".repeat(480)}`).join("\n\n"));
+    const { fn, users } = model(() => [{ fact: "Acme Example signs the lease", entity: "companies/acme-example" }]);
+    const r = await connectorFactsPhase(storage, { sonnetFn: fn });
+    expect(r.errors).toEqual([]);
+    expect(r.accounts.map((a) => a.pagesProcessed)).toEqual([2, 0]);
+    expect(users).toHaveLength(6);
+    expect(users.filter((u) => /Part [1-5]\./.test(u))).toHaveLength(5);
+    expect(users.some((u) => /Part [6-8]\./.test(u))).toBe(false);
+    // Read once: the next run pays for nothing.
+    await connectorFactsPhase(storage, { sonnetFn: fn });
+    expect(users).toHaveLength(6);
+  });
+
+  // Value: protects=a file the owner took out of reach, and an account they switched off, send nothing more to the model;
+  // fails_when=a page the provider marked gone is read, or a run under way goes on after the switch is off.
+  it("reads no page the provider marked gone, and stops a run once the switch is off", async () => {
+    await account(ACCOUNT_A, "mail", { enabled: true, cap: 1 });
+    for (const n of [1, 2, 3]) await page([ACCOUNT_A], "mail", `mail/thread-${n}`);
+    await storage.engine().query(`UPDATE connector_items SET deleted_upstream_at = now() WHERE page_slug = 'mail/thread-3'`);
+    const { fn, users } = model(oneFact);
+    const off: SonnetFn = async (input) => {
+      const r = await fn(input);
+      await storage.engine().query(`UPDATE connector_accounts SET facts_extraction = false WHERE id = $1`, [ACCOUNT_A]);
+      return r;
+    };
+    await connectorFactsPhase(storage, { sonnetFn: off });
+    expect(users).toHaveLength(1);
+    await storage.engine().query(`UPDATE connector_accounts SET facts_extraction = true WHERE id = $1`, [ACCOUNT_A]);
+    await connectorFactsPhase(storage, { sonnetFn: fn });
+    expect(users).toHaveLength(2);
+    expect(users.some((u) => u.includes("thread-3"))).toBe(false);
+  });
+
+  // Value: protects=text of a file in a folder the owner just excluded never reaches the model while the drive is still
+  // being listed again; fails_when=a page the relist has not shown yet, or one of an unticked shared drive, is read.
+  it("reads only the files a running or unfinished scope relist has vouched for", async () => {
+    const e = storage.engine();
+    await registerSource(e, { id: "files", kind: "drive", pathPrefix: "/files" });
+    await account(ACCOUNT_A, "files", { enabled: true, cap: 1 });
+    for (const n of ["seen", "unseen"]) await page([ACCOUNT_A], "files", `files/${n}`, undefined, "connector-file", { format: "pdf" });
+    await page([ACCOUNT_A], "files", "files/dropped-drive", undefined, "connector-file", { format: "pdf", drive_id: "0AOther" });
+    await setAccountConfig(e, ACCOUNT_A, { shared_drives: ["0AKept"] });
+    await e.query(`UPDATE connector_items SET last_seen_at = now() - interval '2 days' WHERE page_slug = 'files/unseen'`);
+    await writeCursor(e, ACCOUNT_A, DRIVE_STREAM, JSON.stringify({ v: 1, mode: "delta", token: "t", listedAt: new Date().toISOString() }));
+    const { fn, users } = model(oneFact);
+
+    // An older cursor written back by a run in flight: no listing under the new scope has started.
+    await changeDriveScope(e, ACCOUNT_A, ["folder-1"], new Date());
+    const relist = (await readCursor(e, ACCOUNT_A, DRIVE_STREAM))!;
+    await writeCursor(e, ACCOUNT_A, DRIVE_STREAM, JSON.stringify({ ...JSON.parse(relist), scope: undefined }));
+    await connectorFactsPhase(storage, { sonnetFn: fn });
+    expect(users).toHaveLength(0);
+    // The last listing came back incomplete: what it left out is unknown.
+    await writeCursor(e, ACCOUNT_A, DRIVE_STREAM, JSON.stringify({ ...JSON.parse(relist), mode: "delta", since: null }));
+    await connectorFactsPhase(storage, { sonnetFn: fn });
+    expect(users).toHaveLength(0);
+    // Saved, but no page is listed yet: a file synced just before the save may lie in the folder left out.
+    await writeCursor(e, ACCOUNT_A, DRIVE_STREAM, relist);
+    await connectorFactsPhase(storage, { sonnetFn: fn });
+    expect(users).toHaveLength(0);
+    // Under way since an earlier version, which may count what a run under the former folders saw: it starts over.
+    const old = { ...JSON.parse(relist), pageToken: "p2", since: new Date(Date.now() - 86_400_000).toISOString() };
+    await writeCursor(e, ACCOUNT_A, DRIVE_STREAM, JSON.stringify(old));
+    await connectorFactsPhase(storage, { sonnetFn: fn });
+    expect(users).toHaveLength(0);
+    // Listed, but held because its folders could not be read, or failing: it may lie in the folder left out.
+    const now = { ...old, exact: true };
+    await writeCursor(e, ACCOUNT_A, DRIVE_STREAM, JSON.stringify(now));
+    for (const [held, fails] of [["folder_unread", 1], [null, 1]] as const) {
+      await e.query(`UPDATE connector_items SET held_reason = $1, fail_count = $2 WHERE page_slug = 'files/seen'`, [held, fails]);
+      await connectorFactsPhase(storage, { sonnetFn: fn });
+      expect(users).toHaveLength(0);
+    }
+    await e.query(`UPDATE connector_items SET held_reason = NULL, fail_count = 0`);
+    // Under way: only what it has listed since it began.
+    expect((await connectorFactsPhase(storage, { sonnetFn: fn })).accounts[0]!.pagesProcessed).toBe(1);
+    expect(users).toHaveLength(1);
+    expect((await facts()).map((f) => f.source_slug)).toEqual(["files/seen"]);
+  });
+
+  // Value: protects=documents of a SharePoint site the owner may have unticked, or of a drive the account no longer
+  // reads, never reach the model; fails_when=either is read because its page is still in the brain.
+  it("reads OneDrive documents, but none from SharePoint or from a service the account dropped", async () => {
+    const e = storage.engine();
+    await registerSource(e, { id: "files", kind: "drive", pathPrefix: "/files" });
+    await account(ACCOUNT_A, "files", { enabled: true, cap: 1 });
+    await e.query(`UPDATE connector_accounts SET services = '{onedrive,sharepoint}' WHERE id = $1`, [ACCOUNT_A]);
+    for (const n of ["onedrive:1", "sharepoint:lib:1", "gdrive:1"]) {
+      await page([ACCOUNT_A], "files", `files/${n[0]}`, undefined, "connector-file", { format: "pdf" });
+      await e.query(`UPDATE connector_items SET external_id = $1 WHERE page_slug = $2`, [n, `files/${n[0]}`]);
+    }
+    const { fn, users } = model(oneFact);
+    await connectorFactsPhase(storage, { sonnetFn: fn });
+    expect(users).toHaveLength(1);
+    expect((await facts()).map((f) => f.source_slug)).toEqual(["files/o"]);
+  });
+
+  // Value: protects=mail queued in a run never read under an approval given later for documents; fails_when=a run under
+  // way goes on because the switch is on again after the source became a file source.
+  it("stops a run whose source changed kind, even when the switch is on again", async () => {
+    const e = storage.engine();
+    await account(ACCOUNT_A, "mail", { enabled: true, cap: 1 });
+    for (const n of [1, 2]) await page([ACCOUNT_A], "mail", `mail/thread-${n}`);
+    const { fn, users } = model(oneFact);
+    const changed: SonnetFn = async (input) => {
+      const r = await fn(input);
+      await updateSource(e, { id: "mail", kind: "drive" });
+      await e.query(`UPDATE connector_accounts SET facts_extraction = true WHERE id = $1`, [ACCOUNT_A]);
+      return r;
+    };
+    await connectorFactsPhase(storage, { sonnetFn: changed });
+    expect(users).toHaveLength(1);
+  });
+
+  // Value: protects=an agreement to read mail never becomes one to read files; fails_when=a source changed to or from
+  // `drive` keeps its accounts' switch.
+  it("turns the switch off when a source becomes a file source or stops being one", async () => {
+    const e = storage.engine();
+    await account(ACCOUNT_A, "mail", { enabled: true, cap: 1 });
+    await updateSource(e, { id: "mail", kind: "chat", boostWeight: 2 });
+    expect(await enabledConnectorFactsAccounts(e)).toHaveLength(1);
+    await updateSource(e, { id: "mail", kind: "drive" });
+    expect(await enabledConnectorFactsAccounts(e)).toHaveLength(0);
+    await e.query(`UPDATE connector_accounts SET facts_extraction = true`);
+    await registerSource(e, { id: "mail", kind: "mailbox", pathPrefix: "/mail" });
+    expect(await enabledConnectorFactsAccounts(e)).toHaveLength(0);
+  });
+
+  // Value: protects=an upgrade starts no paid reading of files by itself; fails_when=migration 254 leaves a file
+  // account's old switch on, or touches a mail account's.
+  it("migration 254 turns off a switch a file account was left with, and no other", async () => {
+    await registerSource(storage.engine(), { id: "files", kind: "drive", pathPrefix: "/files" });
+    await account(ACCOUNT_A, "files", { enabled: true, cap: 1 });
+    await account(ACCOUNT_B, "mail", { enabled: true, cap: 1 });
+    await account(ACCOUNT_C, "mail2", { enabled: true, cap: 1 });
+    await storage.engine().query(`UPDATE connector_accounts SET services = '{sharepoint}' WHERE id = $1`, [ACCOUNT_C]);
+    await storage.engine().query(`UPDATE connector_accounts SET services = '{gmail,drive}' WHERE id = $1`, [ACCOUNT_B]);
+    await storage.engine().exec(readFileSync(new URL("../src/core/migrations/254_file_facts_opt_in.sql", import.meta.url), "utf8"));
+    expect((await enabledConnectorFactsAccounts(storage.engine())).map((a) => a.id)).toEqual([ACCOUNT_B]);
   });
 
   it("refuses to write facts that would land at the owner's tier", async () => {
