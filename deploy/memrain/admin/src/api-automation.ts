@@ -13,8 +13,10 @@ import type {
   DriveFoldersReport,
   DriveScopeReport,
   HoldDecisionStatus,
+  MailHistoryState,
   MailTiersSetting,
   LinksReview,
+  OlderMail,
   PausedSpendPath,
   PeopleReview,
   PersonDecisionStatus,
@@ -167,6 +169,12 @@ export const automationApi = {
   /** A mail account's bulk mail setting: kept unread by AI (`record`, the default) or not saved (`none`). */
   setMailTiers: (id: string, mailTiers: MailTiersSetting) =>
     call<{ ok: true; account_id: string; mail_tiers: MailTiersSetting }>(account(id, "mail-tiers"), post({ mail_tiers: mailTiers })),
+  mailHistory: (id: string) => call<MailHistoryState>(account(id, "mail-history")),
+  /** Counts what a longer history adds. A long count answers `done: false` with what it has so far: ask again. */
+  countOlderMail: (id: string, days: number) => call<OlderMail>(account(id, "mail-history/preview"), post({ days })),
+  /** Loading more needs a passkey step-up: the caller wraps it in withReauth. */
+  setMailHistory: (id: string, body: { days: number; revision?: string; keep_days?: number }) =>
+    call<{ ok: true; days: number; keep_days: number | null }>(account(id, "mail-history"), post(body)),
 
   webhooks: () => call<WebhooksReport>("/admin/api/webhooks"),
   /** The URL comes back once, here; afterwards only its state is shown. */

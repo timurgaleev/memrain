@@ -161,8 +161,22 @@ The window never reaches past mail retention: pages are hard-deleted 180 days
 after a thread's last message by default
 (`MEMRAIN_CONNECTOR_RETENTION_DAYS_MAIL`, see [PRIVACY.md](../../PRIVACY.md)).
 
-To reach further back later, widen the account's window from the container
-(it needs the account's token):
+To reach further back, open **Sources**, choose **Manage** on the account and
+then **Change** next to **Mail history**: 90 days, 1 year, 3 years or 10 years.
+Memrain first counts the older mail (message ids only, nothing is loaded; ten
+years can take a few minutes) and shows how many conversations that is, what
+making them searchable costs and how long the account's daily limits spread it
+over. Mail kept for less than the chosen time would be deleted again, so a
+longer history also keeps this one account's mail for that long, and the
+dialog says so before you start. It asks for your passkey, and the older mail
+comes in from the next sync on, newest first. Choosing a shorter time stops
+loading older mail and deletes nothing. Mail Memrain had already deleted for
+its age is counted and loaded again. The time an account keeps its mail
+(`gmail_retention_days` in its settings) wins over **How long we keep things** for
+that account's mail only. Outlook mail has no such choice.
+
+The same from the container, for any number of days (it needs the account's
+token, and it does not change how long mail is kept):
 
 ```sh
 memrain connectors gmail-widen <account-id> --days 180
@@ -179,7 +193,7 @@ cost, and a plan hash. Rerun it with `--apply --plan-hash <hash>` to set the
 account's `gmail_history_days`; a hash that no longer matches, a listing too
 large to count in full, or an account whose sync state predates the window
 floor is refused. The next runs backfill the older mail under the account's
-usual caps. This command is the only way to widen Gmail: the shared
+usual caps. Nothing else widens Gmail: the shared
 `history_days` setting (which the calendar picker saves) sets only the first
 sync's window. Do not roll back to a release before this one while that
 backfill is running: remove `gmail_history_days` first.

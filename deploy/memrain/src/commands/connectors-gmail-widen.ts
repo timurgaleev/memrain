@@ -1,8 +1,8 @@
 /**
  * `memrain connectors gmail-widen <account-id> --days N [--apply --plan-hash H] [--json]`
  *
- * Widen a Gmail account's history window (`config.gmail_history_days`, which
- * nothing else writes: the shared `history_days` never starts a backfill). The next
+ * Widen a Gmail account's history window (`config.gmail_history_days`, the
+ * setting behind the admin's Mail history choice: the shared `history_days` never starts a backfill). The next
  * sync then backfills the mail between the new window floor and what the
  * account's listings have covered (google/gmail.ts). Without `--apply` this
  * is a dry run: it lists the message ids in that gap (ids only, no message is
@@ -30,169 +30,16 @@
  * Exit codes: 0 dry run or applied; 1 refused (stale hash, incomplete listing,
  * no floor, Gmail error, not a Gmail account); 2 usage.
  */
-import { createHash } from "node:crypto";
 import { loadConfig } from "../core/config.ts";
-import { costUsd } from "../core/budget.ts";
-import { DEFAULT_MODEL_ID } from "../core/embedding.ts";
-import type { Engine } from "../core/engine/interface.ts";
 import { Storage } from "../core/storage.ts";
-import type { ConnectorClient, FetchFn } from "../core/connectors/client.ts";
-import { getAccount, setAccountConfig, type ConnectorAccount } from "../core/connectors/accounts.ts";
+import type { FetchFn } from "../core/connectors/client.ts";
+import { getAccount, setAccountConfig } from "../core/connectors/accounts.ts";
 import { builtinProviders, type ProviderRegistry } from "../core/connectors/providers.ts";
 import { connectorRuntime, toSyncAccount } from "../core/connectors/runtime.ts";
-import { readCursor } from "../core/connectors/sync-store.ts";
 import { loadKek, type Kek } from "../core/connectors/vault.ts";
-import {
-  GMAIL_HISTORY_DAYS,
-  GMAIL_LIST_EXCLUSIONS,
-  GMAIL_STREAM,
-  GOOGLE_GMAIL_SERVICE,
-  gmailHistoryDays,
-  gmailWindowLow,
-  MAX_MAIL_HISTORY_DAYS,
-  parseGmailCursor,
-} from "../core/connectors/google/gmail.ts";
+import { GMAIL_HISTORY_DAYS, GOOGLE_GMAIL_SERVICE, MAX_MAIL_HISTORY_DAYS } from "../core/connectors/google/gmail.ts";
+import { MAX_LIST_PAGES, previewGmailWiden, type GmailWidenPreview } from "../core/connectors/google/gmail-widen.ts";
 import { withStorage } from "./with-storage.ts";
-
-const DAY_MS = 86_400_000;
-/** Listing pages read at most; past this the preview is incomplete and cannot be applied. */
-export const MAX_LIST_PAGES = 200;
-const LIST_PAGE_SIZE = 500;
-/** Gmail quota units: a `messages.list` page, and a full thread read as the adapter paces for it (gmail.ts). */
-const LIST_UNITS = 5;
-const THREAD_READ_UNITS = 120;
-/** A pessimistic thread page size for embedding, in tokens (see the backfill cost test). */
-const EMBED_TOKENS_PER_THREAD = 3_000;
-const MONTH_SLUG = /\/(\d{4}-\d{2})\//;
-
-export interface GmailWidenPreview {
-  account_id: string;
-  days: number;
-  current_days: number;
-  /**
-   * `none` before the first sync (it reads the whole window), `no_floor` for
-   * a cursor written before the floor was kept (nothing can widen from it),
-   * `ok` otherwise.
-   */
-  cursor_state: "none" | "no_floor" | "ok";
-  /** The oldest mail the account's listings have covered, or null when the cursor keeps none. */
-  covered_low: string | null;
-  new_low: string;
-  threads_in_range: number;
-  already_stored_spanning: number;
-  would_add: number;
-  would_move_in_backfill: number;
-  list_pages: number;
-  quota_units: number;
-  est_embed_usd: number;
-  truncated: boolean;
-  plan_hash: string;
-}
-
-/** UTC month starts splitting [low, high) so each thread's oldest month in the gap is known. */
-function monthChunks(low: number, high: number): Array<{ from: number; to: number; month: string }> {
-  const out: Array<{ from: number; to: number; month: string }> = [];
-  let from = low;
-  while (from < high) {
-    const d = new Date(from);
-    const next = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1);
-    const to = Math.min(next, high);
-    out.push({ from, to, month: d.toISOString().slice(0, 7) });
-    from = to;
-  }
-  return out;
-}
-
-/** The thread ids with mail in [low, high), each with the oldest UTC month it has mail in; or why the listing stopped. */
-async function listGap(client: ConnectorClient, low: number, high: number): Promise<{ threads: Map<string, string>; pages: number; truncated: boolean }> {
-  const threads = new Map<string, string>();
-  let pages = 0;
-  // Oldest month first, so the first month a thread is seen in is its oldest.
-  for (const chunk of monthChunks(low, high)) {
-    let token: string | null = null;
-    do {
-      if (pages >= MAX_LIST_PAGES) return { threads, pages, truncated: true };
-      const q = new URLSearchParams({
-        maxResults: String(LIST_PAGE_SIZE),
-        q: `after:${Math.floor(chunk.from / 1000)} before:${Math.ceil(chunk.to / 1000)} ${GMAIL_LIST_EXCLUSIONS}`,
-      });
-      if (token !== null) q.set("pageToken", token);
-      const res = await client.get(`/gmail/v1/users/me/messages?${q.toString()}`);
-      pages++;
-      if (res.class !== "ok") throw new Error(`Gmail refused the listing (${res.error ?? res.class})`);
-      const body = res.body as { messages?: unknown; nextPageToken?: unknown } | null;
-      if (body === null || typeof body !== "object" || (body.messages !== undefined && !Array.isArray(body.messages))) {
-        throw new Error("Gmail answered the listing with an unexpected response");
-      }
-      for (const m of (body.messages ?? []) as unknown[]) {
-        const tid = m !== null && typeof m === "object" ? (m as { threadId?: unknown }).threadId : undefined;
-        if (typeof tid === "string" && tid !== "" && !threads.has(tid)) threads.set(tid, chunk.month);
-      }
-      token = typeof body.nextPageToken === "string" && body.nextPageToken !== "" ? body.nextPageToken : null;
-    } while (token !== null);
-  }
-  return { threads, pages, truncated: false };
-}
-
-/**
- * What widening `account` to `days` would backfill, read live from Gmail and
- * the stored items. Writes nothing to the brain; the token source may renew a
- * stale access token in the vault, as any sync does.
- */
-export async function previewGmailWiden(
-  engine: Engine,
-  client: ConnectorClient,
-  account: ConnectorAccount,
-  days: number,
-  opts: { env: NodeJS.ProcessEnv; now: number },
-): Promise<GmailWidenPreview> {
-  const cursor = parseGmailCursor(await readCursor(engine, account.id, GMAIL_STREAM));
-  const covered = cursor === null ? null : cursor.coveredLowMs ?? cursor.floorMs;
-  const newLow = gmailWindowLow(account.config, opts.env, opts.now, days);
-  // The adapter opens a backfill only when the window reaches more than a day below what is covered.
-  const gap = covered !== null && newLow < covered - DAY_MS;
-  const listed = gap ? await listGap(client, newLow, covered) : { threads: new Map<string, string>(), pages: 0, truncated: false };
-
-  const ids = [...listed.threads.keys()];
-  const stored = ids.length === 0
-    ? []
-    // scope: operator-only an operator CLI over one account's own items
-    : (await engine.query<{ external_id: string; page_slug: string | null }>(
-      `SELECT external_id, page_slug FROM connector_items WHERE account_id = $1 AND external_id = ANY($2::text[])`,
-      [account.id, ids],
-    )).rows;
-  const moves = stored.filter(r => {
-    const month = r.page_slug === null ? null : MONTH_SLUG.exec(r.page_slug)?.[1];
-    return month !== null && month !== undefined && month !== listed.threads.get(r.external_id);
-  }).length;
-  const wouldAdd = ids.length - stored.length;
-  // Everything the counts come from, not only the counts: a gap that changed under the same counts is stale.
-  const byId = (a: [string, string | null], b: [string, string | null]) => a[0].localeCompare(b[0]);
-  const planHash = createHash("sha256")
-    .update(JSON.stringify({
-      v: 1, account: account.id, days, covered_low_ms: covered, would_add: wouldAdd,
-      threads: [...listed.threads.entries()].sort(byId),
-      stored: stored.map((r): [string, string | null] => [r.external_id, r.page_slug]).sort(byId),
-    }))
-    .digest("hex");
-  return {
-    account_id: account.id,
-    days,
-    current_days: gmailHistoryDays(account.config),
-    cursor_state: cursor === null ? "none" : covered === null ? "no_floor" : "ok",
-    covered_low: covered === null ? null : new Date(covered).toISOString(),
-    new_low: new Date(newLow).toISOString(),
-    threads_in_range: ids.length,
-    already_stored_spanning: stored.length,
-    would_add: wouldAdd,
-    would_move_in_backfill: moves,
-    list_pages: listed.pages,
-    quota_units: listed.pages * LIST_UNITS + ids.length * THREAD_READ_UNITS,
-    est_embed_usd: Number(costUsd(DEFAULT_MODEL_ID, { inputTokens: ids.length * EMBED_TOKENS_PER_THREAD, outputTokens: 0 }).toFixed(6)),
-    truncated: listed.truncated,
-    plan_hash: planHash,
-  };
-}
 
 export interface GmailWidenOptions {
   accountId: string | undefined;

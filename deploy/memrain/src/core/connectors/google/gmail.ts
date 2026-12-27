@@ -27,8 +27,8 @@
  * Nothing older than the window floor is ever stored: the floor is kept in
  * the cursor, and a thread a recent reply brings in keeps only its messages
  * from the floor on. The floor moves only when the Gmail window is widened,
- * and only through `config.gmail_history_days`, which `connectors gmail-widen
- * --apply` alone writes after its dry run. The shared `history_days` (the
+ * and only through `config.gmail_history_days`, which the admin's Mail history
+ * choice and `connectors gmail-widen --apply` write, both after a dry run. The shared `history_days` (the
  * calendar picker saves it) sets the first sync's window and never starts a
  * backfill:
  *
@@ -40,7 +40,9 @@
  *     messages from the new window floor (`widenFloorMs`), so a reply to a
  *     backfilled thread never cuts it short again.
  *   - The floor itself drops only in the checkpoint that completes the
- *     backfill, together with `coveredLowMs`. Code that predates these fields
+ *     backfill, together with `coveredLowMs`. (The Mail history choice raises
+ *     that bound first when mail below it was deleted by age: gmail-widen.ts,
+ *     reopenDeletedMail.) Code that predates these fields
  *     keeps the old floor and drops the rest, so after such a rollback the
  *     next run of this code finds the gap still uncovered and reopens it.
  *   - A backfilled thread carries the version `<historyId>:f<floor day>`: a
@@ -85,7 +87,7 @@
 import type { ConnectorClient, ConnectorResponse } from "../client.ts";
 import { renderMailThread } from "../render.ts";
 import { applyNoneTier, hasStoredPage, knownPersonAddresses, mailTiersSetting, privateSendersFromEnv } from "../mail-tiers.ts";
-import { retentionDays } from "../retention.ts";
+import { accountMailDays, retentionDays } from "../retention.ts";
 import { syncItemFromPage } from "../sync-item.ts";
 import { ownAddresses, refScope, SENDAS_ALIASES, type ConnectorContext, type MailMessage, type MailThread } from "../model.ts";
 import type { PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
@@ -120,7 +122,7 @@ const DROPPED_LABELS = new Set(["SPAM", "TRASH", "DRAFT"]);
 const EXCLUDED_CATEGORIES = new Set(["CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL"]);
 /** Label flips that change nothing on the page. */
 const VOLATILE_LABELS = new Set(["UNREAD", "STARRED", "IMPORTANT"]);
-/** The account config key only `connectors gmail-widen --apply` writes: the window a backfill widens to. */
+/** The account config key the admin's Mail history choice and `connectors gmail-widen --apply` write: the window a backfill widens to. */
 export const GMAIL_HISTORY_DAYS = "gmail_history_days";
 
 /** What every listing leaves out: Spam, Trash, drafts, Promotions and Social. */
@@ -250,7 +252,7 @@ export function gmailHistoryDays(config: Readonly<Record<string, unknown>> | und
  */
 export function gmailWindowLow(config: Readonly<Record<string, unknown>> | undefined, env: NodeJS.ProcessEnv, now: number, historyDays?: number): number {
   const days = historyDays ?? gmailHistoryDays(config);
-  const keep = retentionDays("mail", configInt(config, "retention_days", 0, 100_000), env);
+  const keep = retentionDays("mail", accountMailDays(config), env);
   return now - (keep === null ? days : Math.min(days, keep)) * DAY_MS;
 }
 

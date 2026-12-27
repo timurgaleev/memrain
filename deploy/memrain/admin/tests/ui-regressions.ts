@@ -1020,6 +1020,28 @@ try {
     await page.getByText("Bulk mail no one you know wrote is no longer saved for mail@example.test", { exact: false }).waitFor();
     assert.deepEqual(automation.posts, [{ path: `/admin/api/connectors/accounts/${mail.id}/mail-tiers`, body: { mail_tiers: "none" } }]);
   });
+  await check("Connections counts a Gmail account's older mail, says its mail is also kept longer, and only then loads it", "connections", async (page) => {
+    const mail = account({ id: "2a3b4c5d-6e7f-4a8b-9c0d-1e2f3a4b5c6d", source_id: "mail", services: ["gmail"], account_label: "mail@example.test", mail_tiers: "record", mail_history_days: 90 });
+    automation.reset(scenario({ accounts: [mail] }));
+    await manage(page, "mail@example.test");
+    await page.getByRole("button", { name: "About Mail history" }).waitFor();
+    await page.getByRole("button", { name: "Change the mail history of mail@example.test" }).click();
+    const dialog = page.getByRole("dialog", { name: "Mail history of mail@example.test" });
+    await dialog.getByText("A conversation is deleted 180 days after its last message.", { exact: false }).waitFor();
+    assert.equal(await dialog.getByRole("button", { name: "Save", exact: true }).isDisabled(), true);
+    await dialog.getByLabel("Load mail from the last").selectOption({ label: "3 years" });
+    // The first answer is part of a long count; the dialog asks again on its own.
+    await dialog.getByText("2,727").waitFor();
+    await dialog.getByText("about $0.16").waitFor();
+    await dialog.getByText("keeps this account's mail for 3 years", { exact: false }).waitFor();
+    if (shots) await page.screenshot({ path: `${shots}/mail-history.png` });
+    const path = `/admin/api/connectors/accounts/${mail.id}/mail-history`;
+    assert.deepEqual(automation.posts, [{ path: `${path}/preview`, body: { days: 1095 } }, { path: `${path}/preview`, body: { days: 1095 } }]);
+    await dialog.getByRole("button", { name: "Load and keep 3 years" }).click();
+    await page.getByText("Mail of the last 3 years loads for mail@example.test from the next sync on", { exact: false }).waitFor();
+    assert.deepEqual(automation.posts.at(-1), { path, body: { days: 1095, revision: "rev-mail", keep_days: 1095 } });
+    await page.getByText(/^Last 3 years/).waitFor();
+  });
   await check("A bring-your-own app shows the callback to register and saves its client", "connections", async (page) => {
     automation.reset(scenario({ accounts: [] }));
     await openTab(page, "Add account");

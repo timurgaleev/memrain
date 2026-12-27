@@ -14,6 +14,8 @@ import { randomBytes } from "node:crypto";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { gmailFetch, plainMessage, threadCalls, type GmailWorld, type RawMessage } from "./helpers/gmail-fake.ts";
 import { GOOGLE_ACCESS_TOKEN } from "./helpers/google-calendar-fake.ts";
+import { putPage } from "../src/core/pages.ts";
+import { accountRef } from "../src/core/connectors/model.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { kekFromBytes } from "../src/core/connectors/vault.ts";
 import { createAccount, getAccount, setAccountConfig, setAccountEnabled, storeCredential } from "../src/core/connectors/accounts.ts";
@@ -24,6 +26,7 @@ import { connectorRuntime } from "../src/core/connectors/runtime.ts";
 import { GOOGLE_GMAIL_READONLY, googleProvider } from "../src/core/connectors/google/provider.ts";
 import { GMAIL_STREAM, parseGmailCursor, type GmailCursor } from "../src/core/connectors/google/gmail.ts";
 import { runGmailWiden } from "../src/commands/connectors-gmail-widen.ts";
+import { reopenDeletedMail } from "../src/core/connectors/google/gmail-widen.ts";
 import { _resetLimitersForTesting } from "../src/core/connectors/limiter.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
 import type { Storage } from "../src/core/storage.ts";
@@ -417,6 +420,59 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       // The backfill then adds exactly what the dry run counted.
       expect((await run(db.storage, w, id)).status).toBe("success");
       expect((await items(e, id)).length - before.items.length).toBe(25);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=old mail an account was told to load and keep is not deleted by the shorter shared window; fails_when=the sweep after a run ignores the account's own keep time; why_new=the adapters honoured the key, the sweep did not; seam=recorded Gmail fake through the real runtime. Regression proof: red before the runtime passed accountDays.
+  it("keeps loaded mail for the account's own time, and an account without one for the shared time", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const id = await connected(db.storage);
+      const w = world([...RECENT, one("y1", T0 - 300 * DAY)]);
+      await run(db.storage, w, id);
+      // An old file of the same account: files are kept as long as they exist, whatever its mail's time is.
+      await putPage(db.storage, {
+        slug: "mail/old-file", type: "note", allowAdHocType: true, title: "Old file", markdown_body: "Text.", written_by: "connector:google", source_id: SOURCE,
+        compiled_truth: { origin: "connector", account: accountRef(OWNER, "google"), kind: "file", last_activity_at: new Date(T0 - 500 * DAY).toISOString() },
+      });
+      await setAccountConfig(e, id, { gmail_history_days: 365, gmail_retention_days: 365 });
+      await run(db.storage, w, id);
+      await run(db.storage, w, id, ENV, T0 + HOUR);
+      expect(await bodyOf(e, id, "y1")).toHaveLength(1);
+      expect(await count(e, `SELECT count(*)::int AS n FROM pages WHERE slug = 'mail/old-file' AND deleted_at IS NULL`)).toBe(1);
+      // The account's own time gone, the shared 180 days apply again.
+      await setAccountConfig(e, id, { gmail_retention_days: null });
+      await run(db.storage, w, id, ENV, T0 + 2 * HOUR);
+      expect(await bodyOf(e, id, "y1")).toHaveLength(0);
+      expect(await bodyOf(e, id, "r0")).toHaveLength(1);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=mail deleted by age comes back when its owner chooses a longer history; fails_when=the covered bound still counts it as loaded, or its left-over item passes for unchanged; why_new=review finding; seam=recorded Gmail fake through the real runtime and the step the admin save runs. Regression proof: red without reopenDeletedMail.
+  it("a longer history loads mail again that was deleted by age, in search too", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const id = await connected(db.storage);
+      const aged = Array.from({ length: 4 }, (_, i) => one(`a${i}`, T0 - (210 + i) * DAY));
+      const live = Array.from({ length: 20 }, (_, i) => one(`l${i}`, T0 - (150 + i) * DAY));
+      const w = world([...aged, ...live]);
+      await run(db.storage, w, id, ENV, T0 - 140 * DAY);
+      expect((await cursorOf(e, id))!.coveredLowMs).toBe(T0 - 230 * DAY);
+      expect(await bodyOf(e, id, "a0")).toHaveLength(1);
+      await run(db.storage, w, id);
+      expect(await bodyOf(e, id, "a0")).toHaveLength(0);
+      expect(await items(e, id)).toContain("a0");
+
+      await reopenDeletedMail(e, (await getAccount(e, id))!, { env: ENV, now: T0 });
+      await setAccountConfig(e, id, { gmail_history_days: 365, gmail_retention_days: 365 });
+      w.calls.length = 0;
+      await run(db.storage, w, id, ENV, T0 + HOUR);
+      for (const m of aged) expect(await bodyOf(e, id, m.threadId)).toHaveLength(1);
+      expect(await count(e, `SELECT count(*)::int AS n FROM chunks c JOIN documents d ON d.id = c.document_id AND d.deleted_at IS NULL WHERE c.content LIKE '%Body of a0.%'`)).toBe(1);
+      expect(threadCalls(w).length).toBeLessThan(aged.length + live.length);
+      expect((await cursorOf(e, id))!).toMatchObject({ backfill: null, coveredLowMs: T0 + HOUR - 365 * DAY });
     } finally { await db.close(); }
   });
 

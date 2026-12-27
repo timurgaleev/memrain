@@ -35,6 +35,8 @@ export interface ConnectorAccountView {
   facts_unavailable?: string | null;
   /** A mail account's bulk mail setting (absent on accounts without mail). */
   mail_tiers?: MailTiersSetting;
+  /** A Gmail account's mail history in days (absent on others). */
+  mail_history_days?: number;
   /** A contacts account (absent on others): whether the owner has seen what its first sync does. Nothing syncs before. */
   contacts_confirmed?: boolean;
   last_success_at: string | null;
@@ -73,6 +75,34 @@ export interface GrantExpiryView {
   state: "upcoming" | "lapsed";
   due_soon: boolean;
 }
+
+/** How far back a Gmail account's mail goes (GET …/mail-history). */
+export interface MailHistoryState {
+  choices: number[];
+  days: number;
+  /** Days a conversation is kept after its last message; null keeps it. */
+  keep_days: number | null;
+  /** The oldest day loaded so far; null before the first sync. */
+  reached: string | null;
+  loading: boolean;
+  /** Nothing older can be added to this account. */
+  fixed: boolean;
+}
+
+/** A count of older mail (POST …/mail-history/preview): what it has so far, or the whole of it. */
+export type OlderMail =
+  | { done: false; threads: number }
+  | {
+    done: true;
+    threads: number;
+    new_threads: number;
+    est_embed_usd: number;
+    truncated: boolean;
+    /** Null when one of the account's daily limits is 0. */
+    days_at_limits: number | null;
+    /** Names what was counted; absent when the count was cut off, and nothing can start from it. */
+    revision?: string;
+  };
 
 /** What a contacts account's first sync would do (POST …/contacts/preview). */
 export interface ContactsLook {
@@ -974,6 +1004,9 @@ const CONNECT_ERRORS: Record<string, string> = {
   source_exists: "A source already has that name. Pick another one.",
   stale_plan: "The contacts changed since you looked. Check the new numbers, then start.",
   account_changed: "This account changed since you looked, so nothing was started. Check the numbers again, then start.",
+  history_fixed: "Older mail cannot be added to this account: it was connected before Memrain recorded how far back it had read.",
+  count_replaced: "This count was stopped because another one started for the same account. Count again.",
+  keep_too_short: "How long mail is kept changed since you looked, so nothing was started. Check the new numbers, then start.",
   incomplete: "Some contacts could not be read, so nothing was started. Try again later.",
   too_many: "This address book is too long to check in one go, so nothing was started.",
   identity_mismatch: "You signed in with a different account than the one this row belongs to (a personal and a work Microsoft account can even share one address). Nothing was changed. Choose Reconnect again and pick the account named on the row (for Microsoft: Personal account, or Work or school account).",

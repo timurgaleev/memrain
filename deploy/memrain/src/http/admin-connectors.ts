@@ -50,6 +50,9 @@ import {
   selectedCalendars,
   type GoogleCalendarEntry,
 } from "../core/connectors/google/calendar.ts";
+import { BACKFILL_DONE_KEY, BACKFILL_STARTED_KEY, backfillLimits, backfillStreams } from "../core/connectors/backfill.ts";
+import { GMAIL_HISTORY_DAYS, GMAIL_STREAM, GOOGLE_GMAIL_SERVICE, gmailHistoryDays } from "../core/connectors/google/gmail.ts";
+import { countOlderMail, MAIL_HISTORY_CHOICES, mailHistoryState, type OlderMailCount, reopenDeletedMail } from "../core/connectors/google/gmail-widen.ts";
 import { listOutlookCalendars, OUTLOOK_CALENDAR_SERVICE } from "../core/connectors/microsoft/calendar.ts";
 import { isSharepointSiteId, listSharepointSites, MAX_SITES, SHAREPOINT_SERVICE, type SharepointSiteEntry } from "../core/connectors/microsoft/drive.ts";
 import {
@@ -89,7 +92,7 @@ import { REPO_LIST_DEADLINE_MS, RepoListCache, sharedRepoListCache } from "../co
 import { parseRepoRef } from "../core/connectors/github.ts";
 import { deleteOAuthClient, listOAuthClients, readSecretEndsOn, setOAuthClient, setSecretEndsOn } from "../core/connectors/oauth-clients.ts";
 import { clearClientHold, listClientHolds, type ClientHold } from "../core/connectors/client-holds.ts";
-import { deleteAllConnectorData, previewConnectorData } from "../core/connectors/retention.ts";
+import { accountMailDays, deleteAllConnectorData, GMAIL_RETENTION_DAYS, previewConnectorData, retentionDays } from "../core/connectors/retention.ts";
 import {
   confirmHeldDeletes,
   confirmScopeDeletes,
@@ -391,6 +394,7 @@ function describeAccount(
     needs_reconnect: status?.needs_reconnect ?? account.status === "needs_reconnect",
     grant_expiry: status?.grant_expiry ?? null,
     ...(account.services.some((s) => MAIL_SERVICES.includes(s)) ? { mail_tiers: mailTiersSetting(account.config) } : {}),
+    ...(account.services.includes(GOOGLE_GMAIL_SERVICE) ? { mail_history_days: gmailHistoryDays(account.config) } : {}),
     ...(isContactsAccount(account) ? { contacts_confirmed: account.config[CONTACTS_CONFIRMED] === true } : {}),
   };
 }
@@ -481,6 +485,9 @@ export async function handleAdminConnectors(req: Request, url: URL, deps: AdminC
 
   const tiers = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/mail-tiers$/.exec(p);
   if (tiers) return mailTiersAction(req, tiers[1]!, deps);
+
+  const history = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/mail-history(\/preview)?$/.exec(p);
+  if (history) return mailHistoryAction(req, history[1]!, history[2] !== undefined, deps);
 
   const acct = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/(enable|disable|disconnect|preview|delete-data|retry-held|deletions\/confirm|deletions\/reject)$/.exec(p);
   if (acct) return accountAction(req, acct[1]!, acct[2]!, deps);
@@ -816,6 +823,132 @@ async function mailTiersAction(req: Request, id: string, deps: AdminConnectorDep
   });
   if (!saved) return json({ error: "account_not_found" }, 404);
   return json({ ok: true, account_id: id, mail_tiers: mailTiersSetting(saved.config) });
+}
+
+/** A count that takes longer than this answers with what it has so far; the page asks again. */
+const COUNT_WAIT_MS = 8_000;
+/** An answer nobody came back for is dropped after this. */
+const COUNT_KEEP_MS = 10 * 60_000;
+
+interface MailCount {
+  revision: string;
+  days: number;
+  stop: AbortController;
+  threads: number;
+  done: Promise<{ count: OlderMailCount } | { error: unknown }>;
+}
+
+/** The count running or just finished per account: a listing over years takes minutes, longer than one request may. */
+const mailCounts = new Map<string, MailCount>();
+
+function countMail(account: ConnectorAccount, days: number, revision: string, kek: Kek, deps: AdminConnectorDeps): MailCount {
+  const running = mailCounts.get(account.id);
+  if (running && running.revision === revision) return running;
+  running?.stop.abort();
+  const job: MailCount = { revision, days, stop: new AbortController(), threads: 0, done: Promise.resolve({ error: null }) };
+  job.done = (async () => {
+    const rt = connectorRuntime(deps.storage, { kek, providers: deps.providers, ...(deps.fetch ? { fetch: deps.fetch } : {}), ...(deps.env ? { env: deps.env } : {}) });
+    const sync = toSyncAccount(account);
+    const d = rt.depsFor(sync);
+    const client = d.client(sync, await d.tokenSource(sync, () => {}));
+    return { count: await countOlderMail(deps.storage.engine(), client, account, days, { env: deps.env ?? process.env, now: Date.now() }, { signal: job.stop.signal, onPage: (n) => { job.threads = n; } }) };
+  })().catch((error: unknown) => ({ error }));
+  mailCounts.set(account.id, job);
+  void job.done.then(() => setTimeout(() => { if (mailCounts.get(account.id) === job) mailCounts.delete(account.id); }, COUNT_KEEP_MS).unref());
+  return job;
+}
+
+/** What a count of older mail, and the choice made from it, depends on: the account, its access, and both settings. */
+async function mailHistoryRevision(engine: Engine, a: ConnectorAccount, days: number, env: NodeJS.ProcessEnv): Promise<string> {
+  const granted = (await credentialMeta(engine, a.id))?.granted_at ?? null;
+  const parts = [granted, a.source_id, a.account_label, a.member_id, a.status, gmailHistoryDays(a.config), retentionDays("mail", accountMailDays(a.config), env), days];
+  return createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 16);
+}
+
+/**
+ * How far back a Gmail account's mail goes:
+ * GET  …/mail-history                              the setting, how long the account's mail is kept, how far loading got
+ * POST …/mail-history/preview {days}               counts the older mail; `done: false` with what it has so far while it runs
+ * POST …/mail-history {days, revision, keep_days}  loads it, from the next sync on
+ * Mail kept for less than the chosen time would be deleted again, so a longer history also sets how long this one
+ * account keeps its mail: the caller names it in `keep_days`, or gets `keep_too_short`. Reading more needs a fresh
+ * passkey. A shorter history needs no count: it stops loading older mail and deletes nothing.
+ */
+async function mailHistoryAction(req: Request, id: string, look: boolean, deps: AdminConnectorDeps): Promise<Response | null> {
+  if (req.method !== "POST" && (look || req.method !== "GET")) return null;
+  if (!UUID_RE.test(id)) return json({ error: "invalid account id" }, 400);
+  const env = deps.env ?? process.env;
+  const engine = deps.storage.engine();
+  const account = await getAccount(engine, id);
+  if (!account) return json({ error: "account_not_found" }, 404);
+  if (!account.services.includes(GOOGLE_GMAIL_SERVICE)) return json({ error: "no_gmail", message: "Only a Gmail account has a mail history to choose." }, 400);
+  if (req.method === "GET") {
+    return json({ account_id: id, choices: MAIL_HISTORY_CHOICES, ...await mailHistoryState(engine, account, { env, now: Date.now() }) });
+  }
+  if (await memberOwned(engine, account)) return json(MEMBER_SOURCE, 409);
+  const body = await readBody(req);
+  const days = body?.days;
+  if (typeof days !== "number" || !MAIL_HISTORY_CHOICES.includes(days)) {
+    return json({ error: "invalid_days", message: `days is one of: ${MAIL_HISTORY_CHOICES.join(", ")}` }, 400);
+  }
+  const longer = days > gmailHistoryDays(account.config);
+  if (longer) {
+    const kek = deps.kek();
+    if (!deps.status().enabled || kek === null) return disabled(deps);
+    if (account.status !== "active") return json({ error: "not_connected", message: "Reconnect the account before loading older mail." }, 409);
+    const state = await mailHistoryState(engine, account, { env, now: Date.now() });
+    if (state.fixed) return json({ error: "history_fixed" }, 409);
+    if (look) {
+      const revision = await mailHistoryRevision(engine, account, days, env);
+      const job = countMail(account, days, revision, kek, deps);
+      const r = await Promise.race([job.done, new Promise<null>((resolve) => { setTimeout(resolve, COUNT_WAIT_MS, null).unref(); })]);
+      if (r === null) return json({ ok: true, done: false, threads: job.threads });
+      if (mailCounts.get(id) === job) mailCounts.delete(id);
+      if ("error" in r) {
+        if (job.stop.signal.aborted) return json({ error: "count_replaced" }, 409);
+        if (r.error instanceof ReauthRequiredError) return json({ error: "not_connected", message: "Google refused the account's access; reconnect it." }, 409);
+        console.error("[admin-connectors] mail count failed:", r.error instanceof Error ? r.error.name : "error");
+        return json({ error: "provider_unavailable" }, 502);
+      }
+      // How long the account's own daily limits spread it over; null when a limit of 0 stops it.
+      const { item_cap_daily: cap, spend_cap_usd_daily: spend } = account;
+      // The account's first listing has a daily limit of its own (backfill.ts).
+      const marked = (key: string) => backfillStreams(account.config, key)[GMAIL_STREAM] !== undefined;
+      const first = !marked(BACKFILL_DONE_KEY) && (marked(BACKFILL_STARTED_KEY) || state.reached === null);
+      const items = first ? Math.min(cap, backfillLimits(env).perDay) : cap;
+      const daysAtLimits = items > 0 && spend > 0 ? Math.max(1, Math.ceil(r.count.threads / items), Math.ceil(r.count.est_embed_usd / spend)) : null;
+      // Without the revision nothing can be started: the numbers of a listing that was cut off are not the whole.
+      return json({ ok: true, done: true, ...(r.count.truncated ? {} : { revision }), ...r.count, days_at_limits: daysAtLimits });
+    }
+    if (typeof body?.revision !== "string") return json({ error: "revision is required" }, 400);
+  } else if (look) {
+    return json({ error: "not_longer", message: "Only a longer history has older mail to count." }, 400);
+  }
+  const fresh = await stepUpFresh(req, deps);
+  const saved = await engine.transaction(async (tx) => {
+    const before = await lockAccountRow(tx, id);
+    if (!before) return json({ error: "account_not_found" }, 404);
+    const from = gmailHistoryDays(before.config);
+    const keep = retentionDays("mail", accountMailDays(before.config), env);
+    const patch: Record<string, number> = { [GMAIL_HISTORY_DAYS]: days };
+    if (days > from) {
+      if (!fresh) return json({ error: "reauth_required" }, 403);
+      if (body?.revision !== await mailHistoryRevision(tx, before, days, env)) return json({ error: "account_changed" }, 409);
+      if (keep !== null && keep < days) {
+        if (body?.keep_days !== days) return json({ error: "keep_too_short", keep_days: keep }, 409);
+        patch[GMAIL_RETENTION_DAYS] = days;
+      }
+      await reopenDeletedMail(tx, before, { env, now: Date.now() });
+    } else if (body?.revision !== undefined) {
+      // A longer history was counted, and someone else saved an even longer one since.
+      return json({ error: "account_changed" }, 409);
+    }
+    await setAccountConfig(tx, id, patch);
+    const kept = patch[GMAIL_RETENTION_DAYS] ?? keep;
+    await writeConnectorAudit(tx, { accountId: id, action: "account_mail_history", detail: { days: { from, to: days }, keep_days: { from: keep, to: kept } } });
+    return json({ ok: true, days, keep_days: kept });
+  });
+  return saved;
 }
 
 /**

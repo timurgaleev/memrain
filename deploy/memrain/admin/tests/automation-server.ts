@@ -24,6 +24,7 @@ interface Account {
   needs_reconnect: boolean;
   grant_expiry: { granted_at: string; expires_at: string; days: number; state: string; due_soon: boolean } | null;
   mail_tiers?: "record" | "none";
+  mail_history_days?: number;
   contacts_confirmed?: boolean;
 }
 
@@ -247,6 +248,8 @@ export const automation = {
   spendAsks: [] as string[],
   /** People in the contacts account's address book. */
   contacts: 42,
+  /** How many times a count of older mail was asked for since the last reset. */
+  mailCounts: 0,
   reset(next: AutomationState) {
     this.state = next;
     this.posts = [];
@@ -254,6 +257,7 @@ export const automation = {
     this.peopleAsks = [];
     this.spendAsks = [];
     this.contacts = 42;
+    this.mailCounts = 0;
   },
 };
 
@@ -315,6 +319,9 @@ export async function automationRoute(request: Request): Promise<Response | null
     }
     if (path === "/admin/api/connectors/member-connect") return Response.json(st.memberConnect);
     if (/\/accounts\/[^/]+\/preview$/.test(path)) return Response.json(PREVIEW);
+    if (/\/accounts\/[^/]+\/mail-history$/.test(path)) {
+      return Response.json({ choices: [90, 365, 1095, 3650], days: 90, keep_days: 180, reached: "2026-08-18T00:00:00Z", loading: false, fixed: false });
+    }
     if (/\/accounts\/[^/]+\/calendars$/.test(path)) return Response.json(st.calendars);
     const channelsOf = /\/accounts\/([^/]+)\/channels$/.exec(path);
     if (channelsOf) {
@@ -397,6 +404,15 @@ export async function automationRoute(request: Request): Promise<Response | null
         if (body.mail_tiers !== "record" && body.mail_tiers !== "none") return Response.json({ error: "invalid_mail_tiers" }, { status: 400 });
         a.mail_tiers = body.mail_tiers;
         return Response.json({ ok: true, account_id: a.id, mail_tiers: a.mail_tiers });
+      case "mail-history/preview":
+        // The first answer to a long count says how far it got.
+        automation.mailCounts += 1;
+        return automation.mailCounts === 1
+          ? Response.json({ ok: true, done: false, threads: 1240 })
+          : Response.json({ ok: true, done: true, threads: 2727, new_threads: 2700, est_embed_usd: 0.1636, truncated: false, days_at_limits: 1, revision: "rev-mail" });
+      case "mail-history":
+        a.mail_history_days = body.days as number;
+        return Response.json({ ok: true, days: body.days, keep_days: body.keep_days ?? 180 });
       case "contacts/preview":
         return Response.json({ ok: true, preview: contactsLook(automation.contacts), revision: "rev-1" });
       case "contacts":

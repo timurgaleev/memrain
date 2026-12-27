@@ -712,6 +712,15 @@ export const DEFAULT_RETENTION_DAYS: Readonly<Record<ConnectorDataKind, number |
   contact: null,
 };
 
+/** The account config key that keeps one Gmail account's mail, and nothing else of it, for its own number of days; 0 keeps it. */
+export const GMAIL_RETENTION_DAYS = "gmail_retention_days";
+
+/** The account's own window for mail (the general `retention_days` when it has no Gmail one), or null when the shared setting applies. */
+export function accountMailDays(config: Readonly<Record<string, unknown>> | undefined): number | null {
+  const v = config?.[GMAIL_RETENTION_DAYS] ?? config?.["retention_days"];
+  return typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 100_000 ? v : null;
+}
+
 /**
  * Days a page of this kind is kept after its last activity: the account's own
  * setting, else MEMRAIN_CONNECTOR_RETENTION_DAYS_<KIND>, else the default.
@@ -761,6 +770,17 @@ export interface RetentionSweepOptions {
 }
 
 type DueState = "fresh" | "orphan" | "upstream" | "held" | "confirmed" | "kept";
+
+/** When the oldest conversation still stored for a mail account was last active (ms); null when none is stored. */
+export async function oldestLiveMail(engine: Engine, scope: ConnectorScope): Promise<number | null> {
+  const r = await engine.query<{ at: string | null }>(
+    `SELECT min(p.compiled_truth->>'last_activity_at') AS at FROM pages p
+      WHERE ${ownedPageScope} AND p.compiled_truth->>'kind' = 'mail' AND p.compiled_truth->>'part_of' IS NULL AND p.deleted_at IS NULL`,
+    [scope.sourceId, scope.accountRef],
+  );
+  const at = Date.parse(r.rows[0]?.at ?? "");
+  return Number.isNaN(at) ? null : at;
+}
 
 /**
  * Hard-delete this account's pages whose last activity is older than their

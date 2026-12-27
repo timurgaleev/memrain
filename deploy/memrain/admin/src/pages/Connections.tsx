@@ -49,6 +49,7 @@ import { EmailCard } from "./ConnectionEmail.tsx";
 import { UnreadSourcesBanner } from "./ConnectionUnreadSources.tsx";
 import { FactsPanel, FactsSummary, OnOffBadge } from "./ConnectionFacts.tsx";
 import { KeepSettings } from "../components/KeepSettings.tsx";
+import { MailHistoryRow } from "./ConnectionMailHistory.tsx";
 import { MailTiersRow } from "./ConnectionMailTiers.tsx";
 import { PublicationsCard } from "./ConnectionPublications.tsx";
 import { withReauth } from "../lib/passkey-ceremony.ts";
@@ -549,6 +550,7 @@ function AccountRow({ account: a, grouped, connectorsOn, keyBased, onOpen, onDon
                 </button>
               )}
             </dd>
+            <MailHistoryRow account={a} onSaved={onDone} />
             <MailTiersRow account={a} onSaved={onDone} />
             <dt>Saved in</dt><dd>source <span className="mono">{a.source_id}</span></dd>
             <dt>Permissions</dt>
