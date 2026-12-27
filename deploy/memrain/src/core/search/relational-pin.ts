@@ -106,3 +106,26 @@ export function pinRelationalRows(
   if (order.every((h, i) => h === reranked[i])) return { hits: [...reranked], pinned: block.length };
   return { hits: order.map((h, i) => ({ ...h, score: order.length - i })), pinned: block.length };
 }
+
+/**
+ * The best page that names a person only by mail address (address-probe.ts)
+ * never ends below the place it had before the rerank: the reranker reads
+ * `first.last@…` as noise and drops the page a bare name asks for. One row
+ * moves, never above the `pinned` relational rows at the head.
+ */
+export function holdAddressPage(
+  reranked: readonly Hit[],
+  preRerank: readonly Hit[],
+  addressPages: ReadonlySet<string>,
+  pinned = 0,
+): Hit[] {
+  const before = preRerank.findIndex((h) => addressPages.has(hitPageKey(h)));
+  if (before === -1) return [...reranked];
+  const page = hitPageKey(preRerank[before]!);
+  const from = reranked.findIndex((h) => hitPageKey(h) === page);
+  const to = Math.max(before, pinned);
+  if (from <= to) return [...reranked];
+  const order = reranked.filter((_, i) => i !== from);
+  order.splice(to, 0, reranked[from]!);
+  return order.map((h, i) => ({ ...h, score: order.length - i }));
+}

@@ -197,7 +197,8 @@ read are used.
 When the embedding is unavailable (an outage, or `MEMRAIN_KEYWORD_ONLY=1`),
 search runs on words alone. If fewer passages than asked for hold every word,
 pages holding some of the words fill the remaining places, below the full
-matches, the pages with the rarest words first.
+matches, the pages with the rarest words first. A person's name also finds pages
+that hold only their mail address (`first.last@…`).
 
 A default search makes one Titan embedding call and no Claude call. Asking a
 model to classify the question (`MEMRAIN_INTENT_LLM=1`), expanding the query
@@ -396,7 +397,8 @@ What happens on each run:
    deleted in the brain too, but recoverably at first. If one run would delete
    an unusual amount, it holds the deletions and asks you instead. Old pages
    go after a retention window (180 days for mail and chats, 365 for calendars
-   and meetings), unless you edited them yourself.
+   and meetings), unless you edited them yourself. A Gmail account can load and
+   keep up to 10 years of mail when you choose that on its card.
 
 Embedding the new pages costs a little, so syncing needs a daily budget. The
 whole switch-on order is in [connectors/ENABLE.md](./connectors/ENABLE.md).

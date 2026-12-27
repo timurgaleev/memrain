@@ -20,6 +20,7 @@
  * same way. `plainto_tsquery` lowercases / strips operators so callers
  * can pass user input verbatim.
  */
+import { addressLocalParts } from "./address-probe.ts";
 import { scanIdentifierProbe } from "./identifier-probe.ts";
 import type { Engine } from "../engine/interface.ts";
 import { visibilityClause } from "../visibility.ts";
@@ -114,7 +115,7 @@ export async function keywordSearchAliasRequired(
   if (!/[\p{L}\p{N}]/u.test(name)) return [];
   const phrase = "phraseto_tsquery('simple', $1)";
   const rank = `(${[phrase, ...terms.map((_, i) => `plainto_tsquery('simple', $${i + 2})`)].join(" || ")})`;
-  const rows = await runKeywordQuery(engine, [name, ...terms], rank, limit, opts, undefined, phrase);
+  const rows = await runKeywordQuery(engine, [name, ...terms], rank, limit, opts, undefined, `c.search_vector @@ ${phrase}`);
   return rows.map((row) => row.id);
 }
 
@@ -198,6 +199,32 @@ export async function keywordSearchRelaxed(
   return [...first, ...rest.filter((r) => !seen.has(r.id))].slice(0, limit);
 }
 
+/**
+ * Chunks holding a mail address that spells a name in the query
+ * (`first.last@…`; address-probe.ts), which the words themselves never match.
+ * The ids come first, one index probe per address: a single OR over that many
+ * prefixes, or a join the planner may reorder, reads the whole table instead.
+ */
+export async function keywordAddressSearch(
+  engine: Engine,
+  query: string,
+  limit: number,
+  opts: KeywordSearchOptions = {},
+): Promise<KeywordRow[]> {
+  // `'…'` quotes a tsquery lexeme verbatim, and a local part holds only [a-z0-9._-].
+  const probes = addressLocalParts(query, RELAXED_STOPWORDS).map((p) => `'${p}@':*`);
+  if (probes.length === 0) return [];
+  const found = await engine.query<{ id: string }>(
+    // scope: upstream ids only, never returned; the ranked query below applies the caller's scope, filters and visibility
+    `SELECT DISTINCT h.id FROM unnest($1::text[]) AS u(q)
+       CROSS JOIN LATERAL (SELECT c.id FROM chunks c WHERE c.search_vector @@ u.q::tsquery OFFSET 0) h`,
+    [probes],
+  );
+  if (found.rows.length === 0) return [];
+  return runKeywordQuery(engine, [probes, found.rows.map((r) => r.id)], "array_to_string($1::text[], ' | ')::tsquery",
+    limit, opts, undefined, "c.id = ANY($2::text[])");
+}
+
 /** Chunks matching each lexeme, counted up to one past RARE_LEXEME_CHUNK_CAP, in the caller's scope and filters. */
 async function lexemeChunkCounts(
   engine: Engine,
@@ -266,17 +293,17 @@ export async function termPageCounts(
  * text params are `$1..$n` (`queryParams`); every other param is appended after
  * them. With `rare` (indexes into `queryParams` and their weights), only chunks
  * holding one of those lexemes match, ordered by the summed weight of the ones
- * they hold before the rank score. With `matchTsquery`, rows must match it
- * while `tsquery` only ranks them.
+ * they hold before the rank score. With `matchSql`, that predicate picks the
+ * rows while `tsquery` only ranks them.
  */
 async function runKeywordQuery(
   engine: Engine,
-  queryParams: readonly string[],
+  queryParams: readonly (string | readonly string[])[],
   tsquery: string,
   limit: number,
   opts: KeywordSearchOptions,
   rare?: ReadonlyArray<{ index: number; weight: number }>,
-  matchTsquery?: string,
+  matchSql?: string,
 ): Promise<KeywordRow[]> {
   // `undefined` is unscoped (operator, CLI, every pre-tenancy caller). An
   // EMPTY array is a caller granted nothing: the predicate still goes on and
@@ -300,12 +327,12 @@ async function runKeywordQuery(
   // shaping); '1.0' when disabled so the SQL shape stays uniform.
   const boostCase = opts.sourceBoost ? buildCurationBoostCaseSql("d.source_path") : "1.0";
   // The plain arm's SQL is unchanged when there is no rarity to rank by.
-  let match = matchTsquery ?? tsquery;
+  let match = matchSql ?? `c.search_vector @@ ${tsquery}`;
   let rarityCol = "";
   let byRarity = "";
   let byPooledRarity = "";
   if (rare && rare.length > 0) {
-    match = `(${rare.map((t) => `plainto_tsquery('simple', $${t.index + 1})`).join(" || ")})`;
+    match = `c.search_vector @@ (${rare.map((t) => `plainto_tsquery('simple', $${t.index + 1})`).join(" || ")})`;
     const rarity = rare.map((t) => {
       params.push(t.weight);
       return `CASE WHEN c.search_vector @@ plainto_tsquery('simple', $${t.index + 1}) THEN $${params.length}::float8 ELSE 0 END`;
@@ -331,7 +358,7 @@ async function runKeywordQuery(
                 ts_rank_cd(c.search_vector, ${tsquery}) * ${boostCase} AS score${rarityCol}
            FROM chunks c
            JOIN documents d ON d.id = c.document_id
-          WHERE c.search_vector @@ ${match}
+          WHERE ${match}
             AND ${vis}${sourceFilter}${filterClauses}${excludeClause}
           ORDER BY COALESCE(d.source_id, 'default'), c.document_id,
                    ${byRarity}score DESC, c.id COLLATE "C" ASC
@@ -342,7 +369,7 @@ async function runKeywordQuery(
               ts_rank_cd(c.search_vector, ${tsquery}) * ${boostCase} AS score${rarityCol}
          FROM chunks c
        JOIN documents d ON d.id = c.document_id
-       WHERE c.search_vector @@ ${match}
+       WHERE ${match}
          AND ${vis}${sourceFilter}${filterClauses}${excludeClause}
        ORDER BY ${byRarity}score DESC, c.id COLLATE "C" ASC
        LIMIT ${limitParam}`;

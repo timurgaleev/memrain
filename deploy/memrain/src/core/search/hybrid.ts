@@ -35,7 +35,7 @@ import { embedText } from "../embedding.ts";
 import { isStatementTimeoutError } from "../retry.ts";
 import { DEGRADED_REASONS } from "./search-meta.ts";
 import { vectorSearch } from "./vector.ts";
-import { keywordSearch, keywordSearchAliasRequired, keywordSearchRelaxed, keywordSearchScored, keywordIdentifierSearch } from "./keyword.ts";
+import { keywordSearch, keywordSearchAliasRequired, keywordSearchRelaxed, keywordSearchScored, keywordIdentifierSearch, keywordAddressSearch } from "./keyword.ts";
 import { resolveDateBoundary, pageFilterClauses, validatePageFilters } from "./filters.ts";
 import { visibilityClause } from "../visibility.ts";
 import { searchDiagnostics } from "./diagnostics.ts";
@@ -1088,6 +1088,9 @@ async function hybridSearchUnbounded(
   // Settle eagerly: no arm rejection is left unobserved while embedding runs.
   diagnostic?.mark("prepare_cache");
   const keywordOpts = { sourceIds: opts.sourceIds, filters: chunkFilters, maxPool: maxPoolOn, sourceBoost: armSourceBoost };
+  // Rows found only by an address: they vote, but say nothing about how well the words separate pages.
+  let addressRows = new Set<string>();
+  let addressFailed = false;
   // Rows the strict all-word pass returned; at the fanout, more all-word rows exist past the cut.
   let strictKeywordRows = 0;
   let fanoutPlan: AliasFanoutPlan | null = null;
@@ -1097,8 +1100,15 @@ async function hybridSearchUnbounded(
       strictKeywordRows = primary.length;
       const probe = await keywordIdentifierSearch(engine, trimmed, fanout, keywordOpts)
         .catch(error => { failArm(error, "identifier"); return []; });
-      const primaryIds = new Set(primary.map(row => row.id));
-      return [...primary, ...probe.filter(row => !primaryIds.has(row.id))];
+      // Pages that name a person only by address rank below every page that holds the words.
+      // Not after the keyword arm failed: another statement would only fail again.
+      const keywordFailed = degraded.some((r) => r === "keyword_timeout" || r === "keyword_arm_failed");
+      const addresses = keywordFailed || primary.length >= fanout ? [] : await keywordAddressSearch(engine, trimmed, fanout, keywordOpts)
+        .catch(error => { failArm(error, "identifier"); addressFailed = true; return []; });
+      const rows = new Map([...primary, ...probe].map(row => [row.id, row]));
+      addressRows = new Set(addresses.map(row => row.id).filter(id => !rows.has(id)));
+      for (const row of addresses) if (addressRows.has(row.id)) rows.set(row.id, row);
+      return [...rows.values()];
     })(),
     titleArmOn ? titleArmChunkIds(engine, trimmed, {
       onError: error => failArm(error, "title"), sourceIds: opts.sourceIds, limit: fanout, filters: chunkFilters,
@@ -1261,7 +1271,7 @@ async function hybridSearchUnbounded(
   //     pages fuses at half weight, title arm included. See arm-confidence.ts.
   if (
     downweightKeywordArm({
-      keywordRows: primaryKeywordRows,
+      keywordRows: primaryKeywordRows.filter(row => !addressRows.has(row.id)),
       vectorVoted: vectorIds.length > 0,
       relationalVoted: relationalIds.length > 0,
     })
@@ -1339,8 +1349,10 @@ async function hybridSearchUnbounded(
   // it cannot handle only fail again, and the empty result says so already. Nor
   // when the strict pass filled its fanout: the all-word rows past the cut
   // outrank any partial-word page, so a short list there is the page cap's doing.
-  const lexicalFailed = degraded.some((r) =>
-    r === "keyword_timeout" || r === "keyword_arm_failed" || r === "keyword_candidates_incomplete" || r === "title_arm_failed");
+  // An address probe that failed on its own leaves the word matches whole, so it does not count here.
+  const incomplete = degraded.filter((r) => r === "keyword_candidates_incomplete").length;
+  const lexicalFailed = incomplete > (addressFailed ? 1 : 0) || degraded.some((r) =>
+    r === "keyword_timeout" || r === "keyword_arm_failed" || r === "title_arm_failed");
   const anyWordFillOn = vectorIds.length === 0 && !structural && !lexicalFailed && strictKeywordRows < fanout;
   if (fused.length === 0) {
     // Zero-result broadened retry (once). The only lever that can turn an empty
@@ -1512,7 +1524,7 @@ async function hybridSearchUnbounded(
     }
   }
 
-  const gateArms = rerankGateArms(scored, vectorIds, primaryKeywordIds, relationalIds);
+  const gateArms = rerankGateArms(scored, vectorIds, primaryKeywordIds, relationalIds, addressRows);
   let rerankOutcome: RerankOutcome | undefined;
   // 5d–8b2. The post-fusion stages (stages/pipeline.ts): compiled-truth,
   //     source, recency/salience/title/chronicle, mattering, graph signals,
@@ -1775,6 +1787,7 @@ function rerankGateArms(
   vectorIds: readonly string[],
   keywordIds: readonly string[],
   relationalIds: readonly string[],
+  addressIds: ReadonlySet<string>,
 ): NonNullable<StageInput["rerankGate"]> {
   const pageOf = new Map(scored.map((h) => [h.chunkId, pageKeyFor(h.payload?.sourcePath, h.payload?.source_id, h.documentId)] as const));
   const firstPage = (ids: readonly string[]): string | undefined => {
@@ -1784,9 +1797,13 @@ function rerankGateArms(
     }
     return undefined;
   };
+  const pagesOf = (ids: readonly string[]) => new Set(ids.flatMap((id) => pageOf.get(id) ?? []));
+  // A page whose words matched too is not held: the reranker can read it.
+  const wordPages = pagesOf(keywordIds.filter((id) => !addressIds.has(id)));
   return {
     vectorTopPage: firstPage(vectorIds),
     keywordTopPage: firstPage(keywordIds),
-    relationalPages: new Set(relationalIds.flatMap((id) => pageOf.get(id) ?? [])),
+    relationalPages: pagesOf(relationalIds),
+    addressPages: new Set([...pagesOf([...addressIds])].filter((page) => !wordPages.has(page))),
   };
 }

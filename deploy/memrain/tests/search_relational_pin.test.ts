@@ -5,7 +5,7 @@
  * Bedrock, no module mocks.
  */
 import { describe, expect, it } from "bun:test";
-import { pinRelationalRows, RELATIONAL_PIN_MAX, relationalPinMax } from "../src/core/search/relational-pin.ts";
+import { holdAddressPage, pinRelationalRows, RELATIONAL_PIN_MAX, relationalPinMax } from "../src/core/search/relational-pin.ts";
 import { rerankConfident, rerankGateMode } from "../src/core/search/confidence-grade.ts";
 import { rerankWindow, stageContext } from "../src/core/search/stages/pipeline.ts";
 import type { Hit, RerankOutcome, StageInput } from "../src/core/search/stages/types.ts";
@@ -91,6 +91,31 @@ describe("pinRelationalRows", () => {
   });
 });
 
+describe("holdAddressPage", () => {
+  const pre = ["notes/a", "mail/x", "notes/b", "mail/y"].map((s, i) => hit(s, 1 - i / 10));
+  const mail = new Set([page("mail/x"), page("mail/y")]);
+
+  it("puts the best address page back to its place before the rerank, below the relational rows", () => {
+    const reranked = [pre[2]!, pre[0]!, pre[3]!, pre[1]!];
+    const out = holdAddressPage(reranked, pre, mail);
+    expect(slugs(out)).toEqual(["notes/b", "mail/x", "notes/a", "mail/y"]);
+    expect(out.map((h) => h.score)).toEqual([4, 3, 2, 1]);
+    expect(slugs(holdAddressPage(reranked, pre, mail, 2))).toEqual(["notes/b", "notes/a", "mail/x", "mail/y"]);
+  });
+
+  it("holds the page that was best before, also when the rerank lifted another address page", () => {
+    const reranked = [pre[3]!, pre[0]!, pre[2]!, pre[1]!];
+    expect(slugs(holdAddressPage(reranked, pre, mail))).toEqual(["mail/y", "mail/x", "notes/a", "notes/b"]);
+  });
+
+  it("leaves a page the rerank lifted, and a window without one, alone", () => {
+    const lifted = [pre[1]!, pre[0]!, pre[2]!, pre[3]!];
+    expect(slugs(holdAddressPage(lifted, pre, mail))).toEqual(slugs(lifted));
+    expect(slugs(holdAddressPage([...pre].reverse(), pre, new Set([page("elsewhere")])))).toEqual(slugs([...pre].reverse()));
+    expect(slugs(holdAddressPage([...pre].reverse(), pre, new Set()))).toEqual(slugs([...pre].reverse()));
+  });
+});
+
 describe("rerankConfident", () => {
   it("is strong on a whole-title match or both arms putting the top page first", () => {
     const base = { query: "ledger reconciliation", topTitle: "Other", topPage: page("a") };
@@ -123,6 +148,11 @@ describe("rerankWindow", () => {
     onRerank: (o) => outcomes.push(o),
   });
   const pool = ["people/alice", "notes/acme-1", "notes/acme-2", "notes/acme-3"].map((s, i) => hit(s, 1 - i / 10));
+
+  it("keeps the page that names a person only by address where it was", async () => {
+    const out = await rerankWindow(pool, ctxFor({ relationalPages: new Set<string>(), addressPages: new Set([page("notes/acme-1")]) }, []), reversed);
+    expect(slugs(out)).toEqual(["notes/acme-3", "notes/acme-1", "notes/acme-2", "people/alice"]);
+  });
 
   // Value: protects=a relational answer stays in the first k through a reranker that judges
   // text only; fails_when=the stage returns the reranker's order unpinned (alice falls to 4th).

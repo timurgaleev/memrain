@@ -34,7 +34,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const original = e.query.bind(e);
       const statements: string[] = [];
       const query = spyOn(e, "query").mockImplementation(async (sql, params) => {
-        if (sql.includes("search_vector")) statements.push(sql);
+        // The address probe (`::tsquery`) looks for people's mail addresses, not identifiers.
+        if (sql.includes("search_vector") && !sql.includes("::tsquery")) statements.push(sql);
         return original(sql, params);
       });
       try { await search("weekly digest progress"); }

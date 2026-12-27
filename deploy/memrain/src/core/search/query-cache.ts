@@ -117,9 +117,10 @@ export function cacheTtlSeconds(env: NodeJS.ProcessEnv = process.env): number {
  * keyword-arm confidence downweight, exact lookup and the rank priors as the
  * default ranking; `13` = source, rank-prior and feedback factors on the
  * reranked window, and no row stored after a failed rerank (rows of `12` may
- * hold one).
+ * hold one); `14` = pages that name a person only by mail address; `15` = the
+ * best such page keeps its place through the rerank.
  */
-const RANKING_VERSION = "13";
+const RANKING_VERSION = "15";
 
 /**
  * Signature of the ranking inputs that are NOT function arguments, so a change

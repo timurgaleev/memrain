@@ -27,7 +27,7 @@ import { isCanonicalQuery } from "../recency-gate.ts";
 import { dedupByDocument, dedupByTextSimilarity, enforceTypeDiversity, getMaxTypeRatio, getNearDupThreshold } from "../dedup.ts";
 import { rerank } from "../two-pass.ts";
 import { bedrockRerank, rerankProvider } from "../bedrock-rerank.ts";
-import { hitPageKey, pinRelationalRows, relationalPinMax } from "../relational-pin.ts";
+import { hitPageKey, holdAddressPage, pinRelationalRows, relationalPinMax } from "../relational-pin.ts";
 import { rerankConfident, rerankGateMode } from "../confidence-grade.ts";
 import { promoteExactLookup } from "../exact-lookup.ts";
 import { rankPriorFactors } from "../rank-priors.ts";
@@ -411,7 +411,8 @@ async function weighReranked(window: Hit[], ctx: StageContext): Promise<Hit[]> {
 //    promoted; the un-reranked tail keeps its fused order behind the window.
 //    The source, rank-prior and feedback factors are applied to the model's
 //    relevance scores (weighReranked), then the relational arm's pages go back
-//    to the head of the window (relational-pin.ts). With
+//    to the head of the window, and the best page naming a person only by
+//    address keeps the place it had (relational-pin.ts). With
 //    MEMRAIN_RERANK_GATE=shadow the head is graded first (rerankConfident) and
 //    the outcome says whether the call would have been skipped; it always runs.
 export async function rerankWindow(
@@ -445,7 +446,7 @@ export async function rerankWindow(
     pinned: pin.pinned,
     ...(graded ? { would_skip: graded.reason !== null, ...(graded.reason ? { gate_reason: graded.reason } : {}) } : {}),
   });
-  const reranked = [...pin.hits, ...hits.slice(size)];
+  const reranked = [...holdAddressPage(pin.hits, window, gate?.addressPages ?? new Set(), pin.pinned), ...hits.slice(size)];
   if (ctx.explainAcc) {
     const preRerankOrder = new Map(hits.map((h, i) => [h.chunkId, i] as const));
     reranked.forEach((h, i) => {

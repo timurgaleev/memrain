@@ -15,7 +15,7 @@
       {
         "text": "SELECT qc.intent, qc.result_ids FROM query_cache qc WHERE qc.cache_key = $1 AND (qc.clock_value = $2 AND qc.created_at > NOW() - INTERVAL '3600 seconds')",
         "params": [
-          "e50ca68a670c2bcee4c93ecf43690c2dbe8d9a573ca6744833b182192076e091",
+          "22eb18da64c72f0b5734655dc4175c9928a52c956e9a7d59c3f99e8310eef098",
           14
         ]
       },
@@ -196,7 +196,7 @@
       {
         "text": "SELECT qc.intent, qc.result_ids FROM query_cache qc WHERE qc.cache_key = $1 AND (qc.clock_value = $2 AND qc.created_at > NOW() - INTERVAL '3600 seconds')",
         "params": [
-          "e61db478cd4f37a1cb8ee5a9d26e30edfd24f119f2fd471496558158487aa362",
+          "50c2be5c90b4b5e6fd9bf1c04d406c6566fa66fc5a3e3e6febcf9b6c624dec75",
           14
         ]
       },
@@ -230,6 +230,37 @@
             "aardvark",
             "shared",
             "title"
+          ]
+        ]
+      },
+      {
+        "text": "SELECT DISTINCT h.id FROM unnest($1::text[]) AS u(q) CROSS JOIN LATERAL (SELECT c.id FROM chunks c WHERE c.search_vector @@ u.q::tsquery OFFSET 0) h",
+        "params": [
+          [
+            "'aardvark.shared@':*",
+            "'shared.aardvark@':*",
+            "'aardvark_shared@':*",
+            "'shared_aardvark@':*",
+            "'aardvark-shared@':*",
+            "'shared-aardvark@':*",
+            "'aardvarkshared@':*",
+            "'sharedaardvark@':*",
+            "'shared.title@':*",
+            "'title.shared@':*",
+            "'shared_title@':*",
+            "'title_shared@':*",
+            "'shared-title@':*",
+            "'title-shared@':*",
+            "'sharedtitle@':*",
+            "'titleshared@':*",
+            "'aardvark.title@':*",
+            "'title.aardvark@':*",
+            "'aardvark_title@':*",
+            "'title_aardvark@':*",
+            "'aardvark-title@':*",
+            "'title-aardvark@':*",
+            "'aardvarktitle@':*",
+            "'titleaardvark@':*"
           ]
         ]
       },
@@ -334,7 +365,7 @@
       {
         "text": "SELECT qc.intent, qc.result_ids FROM query_cache qc WHERE qc.cache_key = $1 AND (qc.clock_value = $2 AND qc.created_at > NOW() - INTERVAL '3600 seconds')",
         "params": [
-          "e50ca68a670c2bcee4c93ecf43690c2dbe8d9a573ca6744833b182192076e091",
+          "22eb18da64c72f0b5734655dc4175c9928a52c956e9a7d59c3f99e8310eef098",
           14
         ]
       },

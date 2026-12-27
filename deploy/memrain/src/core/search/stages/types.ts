@@ -66,11 +66,13 @@ export interface StageInput {
   onRerank?: (outcome: RerankOutcome) => void;
 }
 
-/** Page keys the arms put first, and the pages the relational arm returned. */
+/** Page keys the arms put first, and the pages the relational arm and the address probe returned. */
 export interface RerankGateArms {
   vectorTopPage?: string;
   keywordTopPage?: string;
   relationalPages: ReadonlySet<string>;
+  /** Pages found only by an address that spells a name in the query (address-probe.ts). */
+  addressPages?: ReadonlySet<string>;
 }
 
 /** Values every stage would otherwise recompute from the input. */
