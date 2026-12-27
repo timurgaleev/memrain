@@ -16,9 +16,10 @@
  *                          started, not done) is left alone while it is verifiably progressing: its
  *                          last run inside that window took items, or deferred the backfill under
  *                          backpressure, and did not report a stalled listing. Past the first
- *                          backfill only a clean run counts, except while a whole Google Drive is
- *                          listed again: a run that its item cap ended, with the listing moved in
- *                          the last 36 hours, opens nothing (relistingDrive).
+ *                          backfill only a clean run counts, except while a whole Google Drive,
+ *                          OneDrive or SharePoint library is listed again: a run that its item cap
+ *                          ended, with the listing moved in the last 36 hours, opens nothing
+ *                          (relistingDrive).
  *   telegram_webhook_lost  the connected bot's webhook, as Telegram last reported it, is missing,
  *                          set elsewhere, or failing (a delivery error in the last 30 minutes with
  *                          updates waiting). Checked by the notifications daemon at most every 15
@@ -52,7 +53,8 @@ import type { FetchFn } from "../connectors/client.ts";
 import { connectorsSwitchOn } from "../connectors/vault.ts";
 import { readAccountRuns } from "../connectors/account-status.ts";
 import { BACKFILL_DONE_KEY, BACKFILL_STARTED_KEY, backfillStreams } from "../connectors/backfill.ts";
-import { DRIVE_STREAM, GOOGLE_DRIVE_SERVICE, parseDriveCursor } from "../connectors/google/drive.ts";
+import { GOOGLE_DRIVE_SERVICE, parseDriveCursor } from "../connectors/google/drive.ts";
+import { ONEDRIVE_SERVICE, parseGraphDriveCursor, SHAREPOINT_SERVICE } from "../connectors/microsoft/drive.ts";
 import { endingSecrets, SECRET_REMIND_DAYS } from "../connectors/oauth-clients.ts";
 import { CONNECTOR_SYNC_DAEMON } from "../connectors/sync-daemon.ts";
 import { envSwitches, readControls, resolveControl } from "../daemons/controls.ts";
@@ -276,19 +278,25 @@ async function cursorMovedAt(engine: Engine, accountId: string): Promise<number>
   return at == null ? 0 : new Date(at).getTime();
 }
 
+/** Per provider, the services that read only files, and whether a cursor of theirs is listing a whole drive. */
+const DRIVES: Record<string, { services: readonly string[]; full: (cursor: string | null) => boolean }> = {
+  google: { services: [GOOGLE_DRIVE_SERVICE], full: (c) => parseDriveCursor(c)?.mode === "full" },
+  microsoft: { services: [ONEDRIVE_SERVICE, SHAREPOINT_SERVICE], full: (c) => parseGraphDriveCursor(c)?.full === true },
+};
+
 /**
- * An account that syncs only a Google Drive, now listing all of it again (excluded folders, more file types) with
- * the listing moved in the last 36 hours. At the daily item cap that takes days without one clean run.
+ * An account that syncs only files, now listing a whole drive again (excluded folders, more file types) with
+ * that listing moved in the last 36 hours. At the daily item cap that takes days without one clean run.
  */
 async function relistingDrive(engine: Engine, a: StalledAccount, now: Date): Promise<boolean> {
-  if (a.provider !== "google" || a.services.length !== 1 || a.services[0] !== GOOGLE_DRIVE_SERVICE) return false;
+  const drives = DRIVES[a.provider];
+  if (drives === undefined || a.services.length === 0 || !a.services.every((s) => drives.services.includes(s))) return false;
   const r = await engine.query<{ cursor: string | null; at: string | Date }>(
-    // scope: operator-only one account's Drive cursor, by its id
-    `SELECT cursor, updated_at AS at FROM connector_cursors WHERE account_id = $1 AND stream = $2`,
-    [a.id, DRIVE_STREAM],
+    // scope: operator-only one account's cursors, by its id
+    `SELECT cursor, updated_at AS at FROM connector_cursors WHERE account_id = $1`,
+    [a.id],
   );
-  const row = r.rows[0];
-  return row !== undefined && parseDriveCursor(row.cursor)?.mode === "full" && now.getTime() - new Date(row.at).getTime() <= 36 * HOUR_MS;
+  return r.rows.some((row) => drives.full(row.cursor) && now.getTime() - new Date(row.at).getTime() <= 36 * HOUR_MS);
 }
 
 async function connectorStalled(engine: Engine, c: AlertConfig, now: Date, env: NodeJS.ProcessEnv): Promise<HealthProblem[]> {

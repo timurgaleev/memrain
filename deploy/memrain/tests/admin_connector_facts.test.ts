@@ -39,6 +39,8 @@ beforeAll(async () => {
   const e = storage.engine();
   await registerSource(e, { id: "mail", kind: "mailbox", pathPrefix: "/mail" });
   await registerSource(e, { id: "cal", kind: "calendar", pathPrefix: "/cal" });
+  await registerSource(e, { id: "code", kind: "github", pathPrefix: "/code" });
+  await registerSource(e, { id: "people", kind: "contacts", pathPrefix: "/people" });
   await registerSource(e, { id: "files", kind: "drive", pathPrefix: "/files" });
 });
 afterAll(async () => {
@@ -176,6 +178,22 @@ describe("fact extraction on a connector account", () => {
     expect(((await (await admin("GET", facts(id))).json()) as { refusal: string }).refusal).toContain("SharePoint");
     expect((await admin("POST", facts(id), { enable: true, cap_usd: 1, documents: true })).status).toBe(409);
     expect((await row(id)).on).toBe(false);
+  });
+
+  // Value: protects=an account whose items are never read for facts says so instead of offering a paid switch;
+  // fails_when=a GitHub or contacts account shows the switch, or can be turned on; why_new=only calendars and
+  // SharePoint were covered; seam=none
+  it("does not offer a GitHub or a contacts account", async () => {
+    for (const [source, services, why] of [
+      ["code", ["github"], "issues and pull requests are not read for facts; they stay searchable"],
+      ["people", ["google_contacts"], "contacts are not read for facts; they stay searchable"],
+    ] as const) {
+      const id = await account(source, [...services]);
+      const list = await (await admin("GET", "/admin/api/connectors?q=facts-")).json() as { accounts: Array<{ id: string; facts_unavailable: string | null }> };
+      expect(list.accounts.find((a) => a.id === id)!.facts_unavailable).toBe(why);
+      expect((await admin("POST", facts(id), { enable: true, cap_usd: 1 })).status).toBe(409);
+      expect((await row(id)).on).toBe(false);
+    }
   });
 
   // Value: protects=an approval given for messages never turns on reading documents, nor the other way round;

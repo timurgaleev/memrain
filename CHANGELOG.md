@@ -48,6 +48,27 @@ keep their names.
 
 ## [Unreleased]
 
+### Added
+
+- How far back an account goes, for every service that reads by date. Until now only Gmail could go back years. Now Outlook mail, Google and Outlook calendars, Slack, Teams chats, Teams transcripts and Fireflies have the same choice: on Sources, under Manage on the account's row, choose **Change** next to **How far back**. The older items load from the next sync on, newest first, without holding up new ones and inside the account's daily limits. Where Memrain would delete them again for their age, it keeps this one account's items for as long as you chose, and says so first.
+
+### Changed
+
+- The number of days is gone from the calendar and Slack channel pickers. It only ever applied to a calendar's or channel's first sync; **How far back** replaces it and also works later. A number saved earlier still counts for what has not synced yet.
+
+### Fixed
+
+- Your own Teams chats no longer go into a source other people can read. They hold one-to-one conversations, yet Teams could be connected into any chat source. Now it connects only into a source that is for you alone, as your own Slack does, and that source cannot be opened again while the chats are in it. A Teams account that already reads into an open source keeps working while you are the only person in the brain.
+- A reply someone waits for in a Slack group message or a private channel now shows up. Until now an @mention of you there opened nothing. A message counts when it mentions you or answers in a thread you started or wrote in; talk between the others does not. This works for your own Slack, not for the workspace bot.
+- No more false "sync has not worked" alert while a whole OneDrive or SharePoint is read again, which can take days. Alerts also call SharePoint by its name instead of OneDrive.
+- Slack no longer loads days that are older than chat is kept, only to delete them again.
+- Outlook events Memrain deleted for their age are no longer taken for events deleted in Outlook, which could raise a false "many deletions" notice.
+- GitHub and contacts accounts no longer offer fact extraction, which read nothing there. They now say why it is not available.
+- Search and Ask are faster on a large brain. The vector part of a search read every stored embedding. Most searches now compare a one-bit copy of every embedding first and read the full embeddings of the best 4,000 only. On a brain with 177,000 embeddings on a small server, 36 test searches took 3.7 seconds on average instead of 8.1 and returned the same documents in the same order. Migration 255 builds the copies during the upgrade, about a minute for 200,000 embeddings, and they take about 50 MB there. With pgvector older than 0.7 nothing changes.
+- On a large brain, `list_takes`, `takes_scorecard`, `takes_calibration` and the nightly calibration ended in a timeout, and a search limited by a slug prefix or a trust floor took from half a minute to several minutes. To find the page behind a document, Memrain read every page of the source. It now looks the page up by its key and gives the same answers.
+- Nightly concept pages on a large brain: recording what a concept was built from could take longer than the 30 second limit. It then failed each time, and the same concepts were written and paid for again every night. It now takes well under a second, and a concept whose atoms did not change is left alone. Migration 256 replaces one database function; no stored row changes.
+- When a file, mail or meeting was deleted at the provider, the concept pages built from it were hidden and then left out of every nightly run until the 30 day purge, even when enough other notes still carried the topic. They now come back with the next nightly run, written from what is left. Their earlier versions go at that moment, because those held text of the deleted item. A concept page you deleted stays deleted, and one you edited keeps its text. Pages hidden by an earlier version come back the same way; nothing needs to be run by hand.
+
 ## [0.47.0] — 2026-12-27
 
 ### Added

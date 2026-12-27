@@ -15,7 +15,7 @@
  * - a disconnect that calls no Microsoft endpoint and drops the credential.
  */
 import { describe, expect, it } from "bun:test";
-import { collect } from "./helpers/collections.ts";
+import { collect, groupReads } from "./helpers/collections.ts";
 import { randomBytes } from "node:crypto";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import {
@@ -28,6 +28,9 @@ import {
   type MicrosoftWorld,
 } from "./helpers/microsoft-fake.ts";
 import { registerSource } from "../src/core/sources.ts";
+import { setSourceOwnerOnly } from "../src/core/owner-only.ts";
+import { accountRef, refScope } from "../src/core/connectors/model.ts";
+import { putPage } from "../src/core/pages.ts";
 import { kekFromBytes } from "../src/core/connectors/vault.ts";
 import { credentialMeta, getAccount, readCredential } from "../src/core/connectors/accounts.ts";
 import { listClientHolds } from "../src/core/connectors/client-holds.ts";
@@ -350,6 +353,70 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(renamed.account).toMatchObject({ id: first.account.id, account_label: first.account.account_label });
       expect(renamed.account.config).toMatchObject({ provider_user_id: "87d349ed-44d7-43e1-9a83-5f2406dee5bd", mailbox_address: "owner.new@example.test" });
       expect(await rowCount(e, "connector_accounts")).toBe(1);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=the owner's own Teams chats, one-to-one ones included, land only in a source nobody else reads, and
+  // it stays that way while they are there, as with their own Slack; fails_when=the connect, its callback, owner-only
+  // off or a group's collection lets them in or opens them; why_new=only Slack was held to it; seam=none
+  it("puts the owner's own Teams chats only into an owner-only source, and keeps it owner-only", async () => {
+    const db = await open();
+    const e = db.storage.engine();
+    try {
+      await registerSource(e, { id: "work-chat", kind: "chat", pathPrefix: "chat/" });
+      await collect(e, "personal", ["work-chat"]);
+      const d = deps(e, { calls: [], grantedScope: "Chat.Read User.Read openid email profile" });
+      const finish = (state: string) => completeConnect(d, { provider: "microsoft", state, code: "M.C5-auth-code", session: { kind: "admin", id: SESSION } });
+      expect(await code(begin(d, "work-chat", ["teams_chat"]))).toBe("source_not_owner_only");
+      await setSourceOwnerOnly(e, "work-chat", true);
+      const { state } = await begin(d, "work-chat", ["teams_chat"]);
+      // Switched off between the consent and its callback: still refused.
+      await setSourceOwnerOnly(e, "work-chat", false);
+      expect(await code(finish(state))).toBe("source_not_owner_only");
+      await setSourceOwnerOnly(e, "work-chat", true);
+      const { account } = await finish((await begin(d, "work-chat", ["teams_chat"])).state);
+
+      await expect(setSourceOwnerOnly(e, "work-chat", false)).rejects.toThrow(/own Teams.*disconnect/);
+      // No sync state beside the page: a delete that stopped part-way leaves it so.
+      const truth = { account: accountRef(account.account_label, "microsoft", refScope(account.config)), origin: "connector_detached" };
+      await putPage(db.storage, { slug: "chat/day", title: "Day", markdown_body: "Lunch?", source_id: "work-chat", compiled_truth: truth });
+      await disconnectAccount(d, account.id);
+      await expect(setSourceOwnerOnly(e, "work-chat", false)).rejects.toThrow(/own Teams.*erase/);
+      // From before the rule, open to others: no group reads it either.
+      await e.query(`UPDATE sources SET owner_only = FALSE WHERE id = 'work-chat'`);
+      await e.query(`INSERT INTO groups (id) VALUES ('sales')`);
+      await groupReads(e, "sales", []);
+      await expect(collect(e, "group-sales", ["work-chat"])).rejects.toThrow(/own Teams/);
+      await e.query(`UPDATE pages SET deleted_at = now() WHERE source_id = 'work-chat'`);
+      expect(await setSourceOwnerOnly(e, "work-chat", false)).toEqual({ source_id: "work-chat", owner_only: false });
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=an account connected before the rule can still be renewed where nobody else reads the brain;
+  // fails_when=a one-person brain's Teams stops at its next Reconnect, or a team's goes on; why_new=the rule is new for
+  // Teams; seam=none
+  it("renews a Teams account in an open source only on a brain that serves one person", async () => {
+    const db = await open();
+    const e = db.storage.engine();
+    try {
+      await registerSource(e, { id: "work-chat", kind: "chat", pathPrefix: "chat/" });
+      await collect(e, "personal", ["work-chat"]);
+      await setSourceOwnerOnly(e, "work-chat", true);
+      const d = deps(e, { calls: [], grantedScope: "Chat.Read User.Read openid email profile" });
+      const { account } = await connect(d, "work-chat", ["teams_chat"]);
+      await e.query(`UPDATE sources SET owner_only = FALSE WHERE id = 'work-chat'`);
+      const renew = () => startConnect(d, {
+        provider: "microsoft", sourceId: "work-chat", services: ["teams_chat"], principalRef: "admin:operator", session: { kind: "admin", id: SESSION }, redirectUri: REDIRECT, accountId: account.id,
+      });
+      const finish = (started: { authorizeUrl: string }) => completeConnect(d, {
+        provider: "microsoft", state: new URL(started.authorizeUrl).searchParams.get("state")!, code: "M.C5-auth-code", session: { kind: "admin", id: SESSION },
+      });
+      expect((await finish(await renew())).reconnected).toBe(true);
+      const pending = await renew();
+      // Members a team edition's database already holds.
+      await e.query(`INSERT INTO members (id) VALUES ('ann'), ('ben')`);
+      expect(await code(finish(pending))).toBe("source_not_owner_only");
+      expect(await code(renew())).toBe("source_not_owner_only");
     } finally { await db.close(); }
   });
 

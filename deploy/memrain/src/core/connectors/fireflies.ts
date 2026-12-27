@@ -33,12 +33,14 @@
 import { createHash } from "node:crypto";
 import type { ConnectorClient, ConnectorResponse, FetchFn } from "./client.ts";
 import type { Engine } from "../engine/interface.ts";
+import { BACKFILL_TODAY_KEY, itemsTakenOn } from "./backfill.ts";
 import { refScope, type MeetingSentence, type MeetingTranscript, type Person } from "./model.ts";
+import { firstFloor, type OlderPageContext, type OlderPageResult } from "./older.ts";
 import type { ApiKeyProvider } from "./providers.ts";
 import { renderMeeting } from "./render.ts";
 import type { ItemBudget, PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "./sync-engine.ts";
 import { syncItemFromPage } from "./sync-item.ts";
-import { HOLD_RETRY_MAX, liveItemIds, readCursor, settledItemVersions } from "./sync-store.ts";
+import { HOLD_RETRY_MAX, liveItemIds, readCursor, settledItemVersions, settledWithPage } from "./sync-store.ts";
 import type { ResponseClass } from "./types.ts";
 
 export const FIREFLIES_PROVIDER_ID = "fireflies";
@@ -58,8 +60,14 @@ export const FIREFLIES_DAILY_QUOTA = 500;
 export const LIST_PAGE_SIZE = 50;
 /** Ids listed per call when reconciling deletions: the provider's maximum. */
 export const ID_PAGE_SIZE = 50;
-/** First sync reads this far back. */
+/** The first sync reads this far back when nobody chose, and never further: a longer history is loaded behind it (olderPage). */
 export const BACKFILL_DAYS = 90;
+/**
+ * Transcripts a day's older loads may fetch, one request each, out of
+ * FIREFLIES_DAILY_QUOTA. The rest stays for new meetings: a run every 15
+ * minutes lists 96 times a day before it reads anything.
+ */
+export const OLDER_FETCHES_PER_DAY = 200;
 /**
  * Each incremental run re-lists this window before its cursor: a transcript is
  * created at the meeting's time but processed (and summarized) later, so a
@@ -547,6 +555,9 @@ function reconcileState(cursor: string | null): { at: number | null; probeAfter:
   }
 }
 
+/** An older load's place: the listing pass, the offset in it, and whether the pass has found anything not stored yet. */
+const OLDER_POS_RE = /^([0-2]):(\d{1,6}):([01])$/;
+
 /**
  * Of the listed `versions`, the ids held for failing at that very version and
  * not due again before `now`, or out of tries. One held before its version was
@@ -580,7 +591,8 @@ function idOf(row: unknown): string | null {
  *
  *   - `transcripts`: the listing over a creation-date window, fetching only
  *     the transcripts whose listed version is not already stored. The window
- *     starts BACKFILL_DAYS back on the first run and LOOKBACK_MS before the
+ *     starts BACKFILL_DAYS back on the first run (later when a shorter history
+ *     was chosen or meetings are kept for less) and LOOKBACK_MS before the
  *     cursor afterwards, and ends when the run started. It is walked to a
  *     fixed point: listing passes repeat until a pass finds no transcript the
  *     run had not seen, so an offset shift from an arrival or a deletion during
@@ -602,8 +614,14 @@ function idOf(row: unknown): string | null {
  *     deleted. A listing that merely misses an item deletes nothing, a
  *     deferred transcript is never probed, and the engine's mass-delete guard
  *     holds a large batch for the owner.
+ *
+ * A history longer than BACKFILL_DAYS is loaded behind the live window
+ * (older.ts), right after it closes, whether it was chosen before the first
+ * sync or later: a first window of ten years would be listed from its start on
+ * every run and spend the key's day before any new meeting is read. An older
+ * load fetches only what has no page, OLDER_FETCHES_PER_DAY a day at most.
  */
-export function firefliesAdapter(account: SyncAccount, ctx: { engine: Engine; now: () => number }): SyncAdapter {
+export function firefliesAdapter(account: SyncAccount, ctx: { engine: Engine; now: () => number; env?: NodeJS.ProcessEnv }): SyncAdapter {
   if (!account.accountLabel) throw new Error(`Fireflies account ${account.id} has no label`);
   const render = { service: "fireflies", accountLabel: account.accountLabel, refScope: refScope(account.config) } as const;
   // Fixed once per run, so every page of a window asks the same question.
@@ -621,6 +639,11 @@ export function firefliesAdapter(account: SyncAccount, ctx: { engine: Engine; no
     return Number.isFinite(created) && runAt - created < LOOKBACK_MS ? Math.floor(runAt / 86_400_000) : null;
   };
 
+  /** Transcripts this run asked for. */
+  let fetches = 0;
+  /** First-listing and older items the account took today before this run; read once. */
+  let takenBefore: number | null = null;
+
   type Fetched =
     | { kind: "item"; item: SyncItem }
     | { kind: "deferred"; startedAt: string; status: string | null }
@@ -634,6 +657,7 @@ export function firefliesAdapter(account: SyncAccount, ctx: { engine: Engine; no
    * final is deferred again only while younger than PENDING_MAX_AGE_MS.
    */
   async function fetchItem(client: ConnectorClient, id: string, version: string | null, deferredAt: number | null): Promise<Fetched> {
+    fetches++;
     const got = await firefliesQuery<{ transcript: unknown }>(client, TRANSCRIPT_QUERY, { id });
     const failed = (code: string, message: string): Fetched => ({ kind: "item", item: { externalId: id, version: version ?? UNLISTED_VERSION, failure: { code, message } } });
     if (!got.ok) {
@@ -723,6 +747,9 @@ export function firefliesAdapter(account: SyncAccount, ctx: { engine: Engine; no
     return { ok: true, items, checkpoint: serializeTranscriptsCursor(s), done: false };
   }
 
+  /** Where the first window starts (ms): the chosen history or the keep time when they are shorter than BACKFILL_DAYS. */
+  const firstWindow = () => Math.max(firstFloor(account, "meeting", BACKFILL_DAYS, ctx.env ?? process.env, runAt), runAt - BACKFILL_DAYS * 86_400_000);
+
   async function transcriptsPage(client: ConnectorClient, cursor: string | null, budget: ItemBudget | undefined): Promise<PageResult> {
     let s = state ?? parseTranscriptsCursor(cursor);
     state = s;
@@ -739,7 +766,7 @@ export function firefliesAdapter(account: SyncAccount, ctx: { engine: Engine; no
       } };
     }
     const since = timeOf(s.since);
-    const fromDate = new Date(since === null ? runAt - BACKFILL_DAYS * 86_400_000 : since - LOOKBACK_MS).toISOString();
+    const fromDate = new Date(since === null ? firstWindow() : since - LOOKBACK_MS).toISOString();
     const toDate = new Date(runAt).toISOString();
     const res = await firefliesQuery<{ transcripts?: unknown }>(client, LIST_QUERY, { fromDate, toDate, limit: LIST_PAGE_SIZE, skip: passPage * LIST_PAGE_SIZE });
     if (!res.ok) return { ok: false, response: res.response };
@@ -856,6 +883,51 @@ export function firefliesAdapter(account: SyncAccount, ctx: { engine: Engine; no
     return { ok: true, items: [], deletions, checkpoint, done: true };
   }
 
+  /**
+   * One listing page of what lies before the live window. The documentation
+   * names no order for the listing, so the range is walked by offset, and
+   * again until a pass finds nothing that was not stored (MAX_LISTING_PASSES).
+   */
+  async function olderPage({ client, from, to, pos, budget }: OlderPageContext): Promise<OlderPageResult> {
+    const at = OLDER_POS_RE.exec(pos ?? "");
+    const pass = Number(at?.[1] ?? 0);
+    const skip = Number(at?.[2] ?? 0);
+    let found = at?.[3] === "1";
+    const place = (p: number, s: number, f: boolean) => `${p}:${s}:${f ? 1 : 0}`;
+    takenBefore ??= await itemsTakenOn(ctx.engine, account.id, BACKFILL_TODAY_KEY, new Date(runAt).toISOString().slice(0, 10));
+    const left = OLDER_FETCHES_PER_DAY - takenBefore - fetches;
+    // Nothing is asked once the day's share is spent: the runs until midnight UTC cost it no request.
+    if (left <= 0) return { ok: true, items: [], pos: place(pass, skip, found), spent: true };
+
+    const res = await firefliesQuery<{ transcripts?: unknown }>(client, LIST_QUERY, {
+      fromDate: new Date(from).toISOString(), toDate: new Date(to).toISOString(), limit: LIST_PAGE_SIZE, skip,
+    });
+    if (!res.ok) return { ok: false, response: res.response };
+    const rows = rowsOf(res.data);
+    const versions = new Map(rows.filter((t): t is ListedTranscript => idOf(t) !== null).map(t => [t.id, transcriptVersion(t, refreshDayOf(t))]));
+    for (const id of await settledWithPage(ctx.engine, account.id, [...versions.keys()])) versions.delete(id);
+    for (const id of await heldIds(ctx.engine, account.id, versions, runAt)) versions.delete(id);
+    const items: SyncItem[] = [];
+    let asked = 0;
+    for (const [id, version] of versions) {
+      // The rest of this page is listed again; what is stored by then is passed over.
+      if (items.length >= budget.remaining || asked >= left) return { ok: true, items, pos: place(pass, skip, true) };
+      asked++;
+      // Older than any wait for a summary: stored as it is.
+      const got = await fetchItem(client, id, version, 0);
+      if (got.kind === "stop") {
+        // What was fetched is kept, so its requests are not spent twice; the next page meets the failure again.
+        return items.length > 0 ? { ok: true, items, pos: place(pass, skip, true) } : { ok: false, response: got.response };
+      }
+      if (got.kind === "item") items.push(got.item);
+    }
+    found ||= items.length > 0;
+    if (rows.length >= LIST_PAGE_SIZE && skip / LIST_PAGE_SIZE + 1 < MAX_LISTING_PAGES) return { ok: true, items, pos: place(pass, skip + LIST_PAGE_SIZE, found) };
+    // Nothing can shift under a single page; a longer walk is done once a pass found nothing new.
+    const again = skip > 0 && found && pass + 1 < MAX_LISTING_PASSES;
+    return { ok: true, items, pos: again ? place(pass + 1, 0, false) : null };
+  }
+
   /** One held transcript by its id, stored as it is now even while Fireflies still works on its summary. */
   async function refetch({ client, externalId, version }: RefetchContext): Promise<RefetchResult> {
     const got = await fetchItem(client, externalId, null, 0);
@@ -868,6 +940,16 @@ export function firefliesAdapter(account: SyncAccount, ctx: { engine: Engine; no
 
   return {
     refetch,
+    older: {
+      kind: "meeting",
+      // The cursor keeps only the end of the last closed window, not where the first one began. The window before
+      // that end is certainly read, so older loads start there: what the first sync stored is listed, not fetched again.
+      floor: (stream, cursor) => {
+        const since = stream === STREAM_TRANSCRIPTS ? timeOf(parseTranscriptsCursor(cursor).since) : null;
+        return since === null ? null : since - LOOKBACK_MS;
+      },
+      page: olderPage,
+    },
     streams: () => [STREAM_TRANSCRIPTS, STREAM_RECONCILE],
     page: async ({ client, stream, cursor, page, budget }) => {
       if (stream === STREAM_TRANSCRIPTS) return transcriptsPage(client, cursor, budget);
@@ -881,7 +963,7 @@ export function firefliesAdapter(account: SyncAccount, ctx: { engine: Engine; no
 export function firefliesProvider(): ApiKeyProvider {
   return {
     id: FIREFLIES_PROVIDER_ID,
-    services: { [FIREFLIES_SERVICE]: { scopes: [], sourceKinds: ["meeting"] } },
+    services: { [FIREFLIES_SERVICE]: { scopes: [], sourceKinds: ["meeting"], history: { kind: "meeting", defaultDays: BACKFILL_DAYS, choices: [90, 365, 1095, 3650] } } },
     verifyKey: verifyFirefliesKey,
     sync: {
       apiOrigin: FIREFLIES_API_ORIGIN,

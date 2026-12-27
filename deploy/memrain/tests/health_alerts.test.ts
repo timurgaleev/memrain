@@ -357,6 +357,61 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         expect(await state()).toBe(1);
       } finally { await db.close(); }
     });
+
+    // Value: protects=a OneDrive or SharePoint listed whole again opening no alert while a listing moves, and the
+    // alert naming the service that stalled; fails_when=a long relist pages the owner, a stopped one or another
+    // service on the account is hidden, or SharePoint is called OneDrive; why_new=only Google Drive was exempt.
+    it("leaves a OneDrive or SharePoint that is listed again alone, and calls each by its name", async () => {
+      const db = await open();
+      const e = db.storage.engine();
+      try {
+        await seed(e);
+        await e.query(`DELETE FROM connector_accounts WHERE id = $1`, [MAIL]);
+        await e.query(`UPDATE sources SET kind = 'drive' WHERE id = 'drive'`);
+        await e.query(`UPDATE connector_accounts SET provider = 'microsoft' WHERE id = $1`, [DRIVE]);
+        const services = (list: string[]) => e.query(`UPDATE connector_accounts SET services = $2 WHERE id = $1`, [DRIVE, list]);
+        const cursor = (stream: string, full: boolean, hoursAgo: number) => e.query(
+          `INSERT INTO connector_cursors (account_id, stream, cursor, updated_at) VALUES ($1, $2, $3, $4)
+           ON CONFLICT (account_id, stream) DO UPDATE SET cursor = EXCLUDED.cursor, updated_at = EXCLUDED.updated_at`,
+          [DRIVE, stream, JSON.stringify({ v: 1, link: "/v1.0/me/drive/root/delta?token=t", full, since: "2026-11-28T00:00:00Z", listedAt: null, incomplete: false }),
+            minutes(now, -60 * hoursAgo).toISOString()]);
+        await recordAccountRun(e, DRIVE, {
+          account_id: DRIVE, source_id: "drive", status: "partial", stop_reason: "item_cap_reached", streams: [], error_class: null, http_status: null, error: null,
+          counts: {
+            items: 500, pages_written: 0, pages_unchanged: 0, duplicates: 0, items_failed: 0, items_held: 0, items_skipped: 0, items_skipped_held: 0,
+            deletions_seen: 0, deletions_applied: 0, deletions_held: 0, retention_deleted: 0, mirror_failures: 0,
+          },
+        }, at("2026-11-30T13:45:00Z"));
+        const late = minutes(now, 4 * 60);
+        const state = async () => {
+          await syncNotifications(e, { now: late, env: SYNCING });
+          return (await openOf(e, "connector_stalled")).length;
+        };
+        await services(["onedrive"]);
+        await cursor("onedrive", true, 2);
+        expect(await state()).toBe(0);
+        await cursor("onedrive", false, 2);
+        expect(await state()).toBe(1);
+        // One library of several is still being listed.
+        await services(["onedrive", "sharepoint"]);
+        await cursor("sharepoint:b!lib1", true, 2);
+        expect(await state()).toBe(0);
+        await cursor("sharepoint:b!lib1", true, 48);
+        expect(await state()).toBe(1);
+        await cursor("sharepoint:b!lib1", true, 2);
+        expect(await state()).toBe(0);
+        await services(["sharepoint", "outlook_mail"]);
+        expect(await state()).toBe(1);
+
+        const said = async (list: string[]) => {
+          await services(list);
+          return notificationSentence(e, { kind: "connector_stalled", ref: DRIVE }, "recovery");
+        };
+        expect(await said(["onedrive"])).toBe("OneDrive sync works again");
+        expect(await said(["sharepoint"])).toBe("SharePoint sync works again");
+        expect(await said(["onedrive", "sharepoint"])).toBe("OneDrive and SharePoint sync works again");
+      } finally { await db.close(); }
+    });
   });
 
   // Value: protects=the minimum open time holding a flapping alert open; fails_when=a check that recovers a minute

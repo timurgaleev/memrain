@@ -24,7 +24,8 @@ interface Account {
   needs_reconnect: boolean;
   grant_expiry: { granted_at: string; expires_at: string; days: number; state: string; due_soon: boolean } | null;
   mail_tiers?: "record" | "none";
-  mail_history_days?: number;
+  history_days?: number;
+  history_since?: string | null;
   contacts_confirmed?: boolean;
 }
 
@@ -39,6 +40,24 @@ export interface MemberAccount {
   last_success_at: string | null;
   spend_cap_usd_daily: number;
   item_cap_daily: number;
+  history_days?: number;
+  history_since?: string | null;
+}
+
+type WithHistory = Pick<Account, "services" | "history_days" | "history_since">;
+/** The "How far back" answer: Gmail in days and countable, every other service from a date and up to its daily limit. */
+function historyOf(a: WithHistory): Record<string, unknown> {
+  const gmail = a.services.includes("gmail");
+  const days = a.history_days ?? 90;
+  const since = a.history_since ?? new Date(Date.now() - days * 86_400_000).toISOString();
+  return {
+    kind: a.services.some((s) => /mail/.test(s)) ? "mail" : a.services.some((s) => /calendar/.test(s)) ? "calendar" : "chat", limit: null, counted: gmail, items_per_day: 2000,
+    revision: "rev-now", choices: [90, 365, 1095, 3650], since, days: gmail ? days : null, keep_days: 180, reached: "2026-08-18T00:00:00Z", loading: false, fixed: false,
+  };
+}
+function setHistory(a: WithHistory, days: number): void {
+  if (a.services.includes("gmail")) a.history_days = days;
+  else a.history_since = new Date(Date.now() - days * 86_400_000).toISOString();
 }
 
 /** A member's account as /app lists it. */
@@ -65,7 +84,7 @@ export interface Provider {
 /** Microsoft as the server lists it: two services into sources of different kinds, a tenant, no upstream revoke. */
 export const MICROSOFT: Provider = {
   id: "microsoft", services: ["outlook_mail", "outlook_calendar", "teams_chat", "teams_transcripts"],
-  service_kinds: { outlook_mail: ["mailbox"], outlook_calendar: ["calendar"], teams_chat: ["chat"], teams_transcripts: ["meeting"] }, auth: "oauth",
+  service_kinds: { outlook_mail: ["mailbox"], outlook_calendar: ["calendar"], teams_chat: ["chat"], teams_transcripts: ["meeting"] }, private_services: ["teams_chat"], auth: "oauth",
   callback_uri: "https://brain.example.test/admin/connectors/callback/microsoft", tenant_default: "common", client_secret_ends: true, can_revoke: false,
 };
 
@@ -111,8 +130,8 @@ export interface AutomationState {
   unread?: Record<string, unknown>;
   /** Who a placement preview says gains the source. */
   placementGain?: Array<{ kind: string; id: string; member: string | null; sources: string[] }>;
-  calendars: { calendars: Calendar[]; history_days: number };
-  channels: { channels: Channel[]; history_days: number; private_channels: boolean };
+  calendars: { calendars: Calendar[] };
+  channels: { channels: Channel[]; private_channels: boolean };
   /** A person's own Slack (slack_user): every conversation she is in, and which are skipped. */
   conversations: { conversations: Array<{ id: string; name: string; kind: "channel" | "im" | "mpim"; private: boolean; excluded: boolean }>; complete: boolean };
   /** The SharePoint site list, or a refusal the server answers with instead. */
@@ -167,14 +186,12 @@ export function scenario(over: Partial<AutomationState["connectors"]> = {}): Aut
         { id: "team@group.calendar.example.test", summary: "Team", primary: false, access_role: "reader", selected: false },
         { id: "holidays@group.calendar.example.test", summary: "Holidays", primary: false, access_role: "reader", selected: true },
       ],
-      history_days: 90,
     },
     channels: {
       channels: [
         { id: "C0GENERAL1", name: "general", is_private: false, is_member: true, selected: false },
         { id: "C0RANDOM01", name: "random", is_private: false, is_member: false, selected: false },
       ],
-      history_days: 14,
       private_channels: false,
     },
     conversations: {
@@ -319,9 +336,7 @@ export async function automationRoute(request: Request): Promise<Response | null
     }
     if (path === "/admin/api/connectors/member-connect") return Response.json(st.memberConnect);
     if (/\/accounts\/[^/]+\/preview$/.test(path)) return Response.json(PREVIEW);
-    if (/\/accounts\/[^/]+\/mail-history$/.test(path)) {
-      return Response.json({ choices: [90, 365, 1095, 3650], days: 90, keep_days: 180, reached: "2026-08-18T00:00:00Z", loading: false, fixed: false });
-    }
+    if (/\/accounts\/[^/]+\/history$/.test(path)) return Response.json(historyOf(st.connectors.accounts.find((x) => x.id === path.split("/").at(-2))!));
     if (/\/accounts\/[^/]+\/calendars$/.test(path)) return Response.json(st.calendars);
     const channelsOf = /\/accounts\/([^/]+)\/channels$/.exec(path);
     if (channelsOf) {
@@ -404,14 +419,14 @@ export async function automationRoute(request: Request): Promise<Response | null
         if (body.mail_tiers !== "record" && body.mail_tiers !== "none") return Response.json({ error: "invalid_mail_tiers" }, { status: 400 });
         a.mail_tiers = body.mail_tiers;
         return Response.json({ ok: true, account_id: a.id, mail_tiers: a.mail_tiers });
-      case "mail-history/preview":
+      case "history/preview":
         // The first answer to a long count says how far it got.
         automation.mailCounts += 1;
         return automation.mailCounts === 1
           ? Response.json({ ok: true, done: false, threads: 1240 })
           : Response.json({ ok: true, done: true, threads: 2727, new_threads: 2700, est_embed_usd: 0.1636, truncated: false, days_at_limits: 1, revision: "rev-mail" });
-      case "mail-history":
-        a.mail_history_days = body.days as number;
+      case "history":
+        setHistory(a, body.days as number);
         return Response.json({ ok: true, days: body.days, keep_days: body.keep_days ?? 180 });
       case "contacts/preview":
         return Response.json({ ok: true, preview: contactsLook(automation.contacts), revision: "rev-1" });
@@ -445,8 +460,7 @@ export async function automationRoute(request: Request): Promise<Response | null
       case "calendars": {
         const chosen = new Set(Array.isArray(body.calendars) ? body.calendars as string[] : []);
         st.calendars.calendars = st.calendars.calendars.map((c) => ({ ...c, selected: c.primary || chosen.has(c.id) }));
-        if (typeof body.history_days === "number") st.calendars.history_days = body.history_days;
-        return Response.json({ ok: true, calendars: [...chosen], history_days: st.calendars.history_days });
+        return Response.json({ ok: true, calendars: [...chosen] });
       }
       case "channels": {
         if (Array.isArray(body.exclude)) {
@@ -456,8 +470,7 @@ export async function automationRoute(request: Request): Promise<Response | null
         }
         const chosen = new Set(Array.isArray(body.channels) ? body.channels as string[] : []);
         st.channels.channels = st.channels.channels.map((c) => ({ ...c, selected: chosen.has(c.id) }));
-        if (typeof body.history_days === "number") st.channels.history_days = body.history_days;
-        return Response.json({ ok: true, channels: [...chosen], history_days: st.channels.history_days });
+        return Response.json({ ok: true, channels: [...chosen] });
       }
       case "sharepoint-sites": {
         if ("status" in st.sites) return Response.json(st.sites.body, { status: st.sites.status });

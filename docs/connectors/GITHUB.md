@@ -88,7 +88,8 @@ they never clash with the command-line pages.
 
 Issue and pull request text is written by whoever can open one, so it is
 stored as outside text: the write gate reads it, and credentials in it are
-redacted.
+redacted. Issues and pull requests are not read for facts, so the account has
+no fact extraction to turn on; they stay searchable.
 
 A repository the token can no longer read (access removed, renamed, deleted)
 is skipped with a note and the other repositories go on. If GitHub refuses

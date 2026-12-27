@@ -174,7 +174,6 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         { id: "AAMkCalDefault01=", summary: "Calendar", primary: true, access_role: "writer", selected: true },
         { id: TEAM, summary: "Team", primary: false, access_role: "reader", selected: false },
       ],
-      history_days: 90,
     });
     // The list is read with the calendar service's Graph headers.
     expect(world.calls.find(c => c.url.pathname === "/v1.0/me/calendars")!.prefer).toContain("outlook.timezone=\"UTC\"");
@@ -182,13 +181,13 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const save = (origin: string) => b.send(`/admin/api/connectors/accounts/${id}/calendars`, {
       method: "POST",
       headers: { ...SPA, origin, "content-type": "application/json" },
-      body: JSON.stringify({ calendars: ["AAMkCalDefault01=", TEAM], history_days: 30 }),
+      body: JSON.stringify({ calendars: ["AAMkCalDefault01=", TEAM] }),
     });
     expect((await save("https://evil.example.test")).status).toBe(403);
     const saved = await save(PUBLIC);
     expect(saved.status).toBe(200);
     // The default calendar always syncs and is not stored.
-    expect(await saved.json()).toEqual({ ok: true, calendars: [TEAM], history_days: 30 });
+    expect(await saved.json()).toEqual({ ok: true, calendars: [TEAM] });
   });
 
   it("connects SharePoint and picks its sites, through every gate", async () => {

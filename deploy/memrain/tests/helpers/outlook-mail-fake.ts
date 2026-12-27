@@ -199,17 +199,18 @@ function deltaResponse(w: OutlookWorld, url: URL, prefer: string | null): Respon
   return json(200, body);
 }
 
-/** A folder's messages, newest first, filtered by receivedDateTime and paged by $top / $skip (no cap). */
+/** A folder's messages, newest first, filtered by receivedDateTime (from, and before) and paged by $top / $skip (no cap). */
 function folderListResponse(w: OutlookWorld, url: URL, name: string): Response {
   const folderId = FOLDERS[name] ?? name;
   const filter = url.searchParams.get("$filter") ?? "";
-  const f = /^receivedDateTime ge (\S+)$/.exec(filter);
+  const f = /^receivedDateTime ge (\S+)(?: and receivedDateTime lt (\S+))?$/.exec(filter);
   if (filter !== "" && !f) return json(400, { error: { code: "ErrorInvalidUrlQueryFilter", message: "unsupported filter" } });
+  if (!["", "receivedDateTime desc"].includes(url.searchParams.get("$orderby") ?? "")) return json(400, { error: { code: "InefficientFilter", message: "unsupported order" } });
   const select = (url.searchParams.get("$select") ?? "").split(",").filter(Boolean);
   const top = Number(url.searchParams.get("$top") ?? "10");
   const skip = Number(url.searchParams.get("$skip") ?? "0");
   const all = w.messages
-    .filter(m => m.parentFolderId === folderId && (!f || Date.parse(m.receivedDateTime) >= Date.parse(f[1]!)))
+    .filter(m => m.parentFolderId === folderId && (!f || Date.parse(m.receivedDateTime) >= Date.parse(f[1]!)) && (f?.[2] === undefined || Date.parse(m.receivedDateTime) < Date.parse(f[2])))
     .sort((a, b) => Date.parse(b.receivedDateTime) - Date.parse(a.receivedDateTime))
     .map(m => project(m, select, null));
   const body: Json = { value: all.slice(skip, skip + top) };

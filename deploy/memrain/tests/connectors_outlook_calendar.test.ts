@@ -6,7 +6,8 @@
  * first calendar-view delta whose delta link is committed only after the last
  * page, a delta round that updates, cancels and removes events, a lost sync
  * state that re-lists the window and deletes what is gone, a weekly relist
- * that moves the window forward, a vanished secondary calendar, a throttled
+ * that moves the window forward, a longer history or keep time that relists at
+ * once and deletes nothing, a vanished secondary calendar, a throttled
  * request waited out, and a refused refresh that parks the account. The
  * pure parts (time parsing, response mapping, recurrence, the join-URL
  * scrub) and render parity with Google Calendar are checked without a
@@ -23,7 +24,7 @@ import { getAccount, setAccountConfig, setAccountEnabled, type ConnectorAccount 
 import { completeConnect, ConnectError, connectorCallbackUri, disconnectAccount, startConnect, type ConnectDeps } from "../src/core/connectors/oauth-connect.ts";
 import { builtinProviders, normalizeTenant, oauthEndpoints, ProviderRegistry } from "../src/core/connectors/providers.ts";
 import { ConnectorClient } from "../src/core/connectors/client.ts";
-import { readCursor } from "../src/core/connectors/sync-store.ts";
+import { readCursor, writeCursor } from "../src/core/connectors/sync-store.ts";
 import { runConnectorSync, type SyncAccount } from "../src/core/connectors/sync-engine.ts";
 import { connectorRuntime } from "../src/core/connectors/runtime.ts";
 import { accountRef, shortHash, type ConnectorContext } from "../src/core/connectors/model.ts";
@@ -710,6 +711,164 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       listed = [graphEvent("AAMkNew=", uid(3), "ck-1", T0 + 20 * DAY, "Next")];
       await run(db.storage, world, account.id, ENV, T0 + 9 * DAY);
       expect([await live(e, pageSlug(uid(1))), await live(e, pageSlug(uid(2))), await live(e, pageSlug(uid(3)))]).toEqual([1, 0, 1]);
+    } finally { await db.close(); }
+  });
+
+  /** A calendar that lists the events of the range asked for, never more than 1,825 days, and answers a delta link with no change. */
+  const viewOf = (events: () => ReturnType<typeof graphEvent>[]): GraphWorld => {
+    const inside = (q: URLSearchParams) => {
+      const [from, to] = [Date.parse(q.get("startDateTime")!), Date.parse(q.get("endDateTime")!)];
+      if (to - from > 1825 * DAY) return null;
+      return events().filter(ev => Date.parse(`${ev.end.dateTime}Z`) > from && Date.parse(`${ev.start.dateTime}Z`) < to);
+    };
+    const refused = { status: 400, body: { error: { code: "ErrorInvalidRequest", message: "the range is too long" } } };
+    return {
+      calls: [],
+      delta: (_c, q) => {
+        const value = q.has("$deltatoken") ? [] : inside(q);
+        return value === null ? refused : deltaOf(value);
+      },
+      view: (_c, q) => {
+        const value = inside(q);
+        return value === null ? refused : { status: 200, body: { value } };
+      },
+    };
+  };
+  const past = (days: number) => graphEvent(`AAMkP${days}=`, `040000008200E00074C5B7101A82E008000000P${days}`, "ck-1", T0 - days * DAY, `P${days}`);
+  const back = (days: number) => ({ history_from: new Date(T0 - days * DAY).toISOString(), retention_days: days + 30 });
+  const stored = async (e: Engine) =>
+    (await e.query<{ title: string }>(`SELECT title FROM pages WHERE slug LIKE 'calendar/%' AND deleted_at IS NULL ORDER BY title`)).rows.map(r => r.title);
+  const listedBack = async (e: Engine, id: string) =>
+    outlookCalendarAdapter(syncAccount((await getAccount(e, id))!.config), { now: () => T0, env: ENV }).older!.floor(outlookCalendarStream("primary"), (await readCursor(e, id, outlookCalendarStream("primary")))!);
+
+  it("a longer history chosen later relists at once from its start, on every calendar, and deletes nothing", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const world = viewOf(() => [past(1), past(100), past(300), past(400)]);
+      const inner = world.view!;
+      world.view = (c, q) => (c === TEAM ? { status: 200, body: { value: Date.parse(q.get("startDateTime")!) < T0 - 200 * DAY ? [past(250)] : [] } } : inner(c, q));
+      const account = await connect(db.storage, world);
+      await setAccountConfig(e, account.id, { calendars: [TEAM] });
+      await run(db.storage, world, account.id);
+      expect(await stored(e)).toEqual(["P1"]);
+      expect(await listedBack(e, account.id)).toBe(T0 - 90 * DAY);
+
+      await setAccountConfig(e, account.id, back(365));
+      world.calls.length = 0;
+      // Within the hour, when a listed calendar is otherwise left alone.
+      const result = await run(db.storage, world, account.id, ENV, T0 + 60_000);
+      expect(deltaCalls(world).map(c => c.url.searchParams.get("startDateTime"))).toEqual([new Date(T0 - 365 * DAY).toISOString()]);
+      expect(result.counts.deletions_applied + result.counts.deletions_held).toBe(0);
+      expect(await stored(e)).toEqual(["P1", "P100", "P250", "P300"]);
+      expect(await listedBack(e, account.id)).toBe(T0 - 365 * DAY);
+
+      // Done once, and a shorter choice takes nothing away, weekly relist included.
+      await setAccountConfig(e, account.id, { history_from: new Date(T0 - 30 * DAY).toISOString() });
+      world.calls.length = 0;
+      await run(db.storage, world, account.id, ENV, T1);
+      expect(deltaCalls(world).map(c => c.url.searchParams.has("$deltatoken"))).toEqual([true]);
+      const weekly = await run(db.storage, world, account.id, ENV, T0 + 9 * DAY);
+      expect(weekly.counts.deletions_applied + weekly.counts.deletions_held).toBe(0);
+      expect(await stored(e)).toEqual(["P1", "P100", "P250", "P300"]);
+    } finally { await db.close(); }
+  });
+
+  it("lists the recent days of another calendar with years of history hourly, and all of it once a day, which alone deletes", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      let team = [past(1), past(300), past(410)];
+      const world = viewOf(() => team);
+      world.delta = () => deltaOf([]);
+      const account = await connect(db.storage, world);
+      await setAccountConfig(e, account.id, { calendars: [TEAM], ...back(500) });
+      const starts = () => world.calls.filter(c => c.url.pathname.includes("/calendars/")).map(c => (T0 - Date.parse(c.url.searchParams.get("startDateTime")!)) / DAY);
+      await run(db.storage, world, account.id);
+      expect(await stored(e)).toEqual(["P1", "P300", "P410"]);
+      expect(starts()).toEqual([500]);
+
+      // One is gone and one moved far back: the recent days cannot tell them apart, the day's whole listing can.
+      const moved = past(1);
+      Object.assign(moved, { changeKey: "ck-2", start: past(405).start, end: past(405).end });
+      team = [moved, past(410), past(2)];
+      world.calls.length = 0;
+      await run(db.storage, world, account.id, ENV, T0 + 2 * 3_600_000);
+      expect(starts()).toEqual([90 - 2 / 24]);
+      expect(await stored(e)).toEqual(["P1", "P2", "P300", "P410"]);
+      world.calls.length = 0;
+      await run(db.storage, world, account.id, ENV, T0 + DAY);
+      expect(starts()).toEqual([500]);
+      expect(await stored(e)).toEqual(["P1", "P2", "P410"]);
+
+      // A longer history chosen between two whole listings is read at once.
+      world.calls.length = 0;
+      await setAccountConfig(e, account.id, back(700));
+      await run(db.storage, world, account.id, ENV, T0 + DAY + 60_000);
+      expect(starts()).toEqual([700]);
+    } finally { await db.close(); }
+  });
+
+  it("a window past one view's range is listed in parts, resumes between them, and only its end reconciles", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      let events = [past(2900), past(2000), past(1500), past(1)];
+      const world = viewOf(() => events);
+      const account = await connect(db.storage, world);
+      await run(db.storage, world, account.id);
+      await setAccountConfig(e, account.id, back(3000));
+      const env = { ...ENV, MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "2" };
+      world.calls.length = 0;
+      expect((await run(db.storage, world, account.id, env, T1)).stop_reason).toBe("item_cap_reached");
+      expect(await stored(e)).toEqual(["P1", "P2000", "P2900"]);
+      expect(await cursor(e, account.id)).toMatchObject({ mode: "full", link: null, part: new Date(T1 + (90 - 1825) * DAY).toISOString() });
+      expect(await listedBack(e, account.id)).toBe(T0 - 90 * DAY);
+      await run(db.storage, world, account.id, env, T1 + 3_600_000);
+      expect(await stored(e)).toEqual(["P1", "P1500", "P2000", "P2900"]);
+      expect(world.calls.filter(c => c.url.pathname === "/v1.0/me/calendarView")).toHaveLength(1);
+      expect(await listedBack(e, account.id)).toBe(T0 - 3000 * DAY);
+      expect((await cursor(e, account.id))!.part).toBeUndefined();
+
+      events = events.filter(ev => ev.subject !== "P2000");
+      const weekly = await run(db.storage, world, account.id, ENV, T0 + 9 * DAY);
+      expect(weekly.counts.deletions_applied).toBe(1);
+      expect(await stored(e)).toEqual(["P1", "P1500", "P2900"]);
+    } finally { await db.close(); }
+  });
+
+  it("an event that age deleted comes back once the keep time is longer", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const world = viewOf(() => [past(-20), past(20)]);
+      const account = await connect(db.storage, world);
+      await setAccountConfig(e, account.id, { retention_days: 30 });
+      await run(db.storage, world, account.id);
+      expect(await stored(e)).toEqual(["P-20", "P20"]);
+      await run(db.storage, world, account.id, ENV, T0 + 12 * DAY);
+      await run(db.storage, world, account.id, ENV, T0 + 13 * DAY);
+      expect(await stored(e)).toEqual(["P-20"]);
+      await setAccountConfig(e, account.id, { retention_days: 365 });
+      const result = await run(db.storage, world, account.id, ENV, T0 + 14 * DAY);
+      expect(result.counts.deletions_applied).toBe(0);
+      expect(await stored(e)).toEqual(["P-20", "P20"]);
+    } finally { await db.close(); }
+  });
+
+  it("a cursor from before the listed start was kept relists nothing for an account that chose nothing", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const world = viewOf(() => [past(200)]);
+      const account = await connect(db.storage, world);
+      await writeCursor(e, account.id, outlookCalendarStream("primary"), JSON.stringify({
+        v: 1, mode: "delta", timeMin: new Date(T0 - 500 * DAY).toISOString(), timeMax: new Date(T0 + 89 * DAY).toISOString(), link: DELTA_ONE, atRest: true, since: null, listedAt: new Date(T0 - DAY).toISOString(),
+      }));
+      await run(db.storage, world, account.id);
+      await run(db.storage, world, account.id, ENV, T1);
+      expect(deltaCalls(world).map(c => c.url.searchParams.get("$deltatoken"))).toEqual(["delta-one", "rest"]);
+      expect(await stored(e)).toEqual([]);
     } finally { await db.close(); }
   });
 

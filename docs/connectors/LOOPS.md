@@ -63,7 +63,12 @@ These never open a loop:
 - anything whose last activity is older than 14 days.
 
 A chat conversation is judged only when the adapter marks it as a direct
-conversation and says which messages are yours; channels are never judged.
+conversation and says which messages are yours. That holds for one-to-one and
+group chats in Teams, and for the direct messages, group messages and private
+channels of a person's own Slack. In a group only a message that names you, or
+answers you (a quoted reply in Teams, a thread you started or wrote in on
+Slack), is one you owe a reply to. Public channels, and what the Slack
+workspace bot reads, are never judged.
 
 ## Turn it on
 

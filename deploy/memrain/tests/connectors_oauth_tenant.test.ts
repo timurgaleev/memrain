@@ -33,7 +33,7 @@ function dirProvider(over: Partial<ConnectorProvider> = {}): ConnectorProvider {
     tokenUrl: "https://login.provider.test/{tenant}/oauth2/v2.0/token",
     tenant: { default: "common" },
     baseScopes: ["openid"],
-    services: { mail: { scopes: ["mail.read"], sourceKinds: ["mailbox"] } },
+    services: { mail: { scopes: ["mail.read"], sourceKinds: ["mailbox"], history: "all" } },
     async identify({ fetch, accessToken }) {
       const res = await fetch("https://api.provider.test/me", { headers: { authorization: `Bearer ${accessToken}` } });
       return ((await res.json()) as { email: string }).email;

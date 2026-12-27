@@ -59,13 +59,14 @@
 import { readTextCapped, type FetchFn } from "../client.ts";
 import type { ConnectorProvider, ProviderConnectError, ProviderIdentity } from "../providers.ts";
 import type { SyncAccount } from "../sync-engine.ts";
-import { PROVIDER_TENANT_ID } from "../model.ts";
+import { LONG_HISTORY, PROVIDER_TENANT_ID } from "../model.ts";
+import { DEFAULT_HISTORY_DAYS } from "../google/calendar.ts";
 import { OUTLOOK_CALENDAR_SERVICE, outlookCalendarAdapter } from "./calendar.ts";
 import { GRAPH_API_ORIGIN } from "./graph-client.ts";
 import { microsoftDriveAdapter, ONEDRIVE_SERVICE, SHAREPOINT_SERVICE } from "./drive.ts";
 import { OUTLOOK_MAIL_SERVICE, outlookMailAdapter, outlookMailService } from "./mail.ts";
-import { TEAMS_CHAT_SERVICE, teamsChatAdapter } from "./teams-chat.ts";
-import { TEAMS_TRANSCRIPTS_SERVICE, teamsTranscriptsAdapter } from "./teams-transcripts.ts";
+import { TEAMS_CHAT_SERVICE, TEAMS_HISTORY_DAYS, teamsChatAdapter } from "./teams-chat.ts";
+import { MEMBER_HISTORY_DAYS, TEAMS_TRANSCRIPTS_SERVICE, teamsTranscriptsAdapter } from "./teams-transcripts.ts";
 import { MICROSOFT_CONTACTS_READ, OUTLOOK_CONTACTS_SERVICE, outlookContactsAdapter } from "./contacts.ts";
 
 export { GRAPH_API_ORIGIN } from "./graph-client.ts";
@@ -258,14 +259,17 @@ export function microsoftProvider(): ConnectorProvider {
     baseScopes: ["openid", "email", "offline_access", "User.Read"],
     services: {
       [OUTLOOK_MAIL_SERVICE]: outlookMailService,
-      [OUTLOOK_CALENDAR_SERVICE]: { scopes: [MICROSOFT_CALENDARS_READ], sourceKinds: ["calendar"] },
-      [TEAMS_CHAT_SERVICE]: { scopes: [TEAMS_CHAT_READ], sourceKinds: ["chat"] },
-      [TEAMS_TRANSCRIPTS_SERVICE]: { scopes: [MICROSOFT_CALENDARS_READ, ONLINE_MEETINGS_READ, MEETING_TRANSCRIPTS_READ], sourceKinds: ["meeting"] },
+      [OUTLOOK_CALENDAR_SERVICE]: { scopes: [MICROSOFT_CALENDARS_READ], sourceKinds: ["calendar"], history: { kind: "calendar", defaultDays: DEFAULT_HISTORY_DAYS, choices: LONG_HISTORY } },
+      [TEAMS_CHAT_SERVICE]: { scopes: [TEAMS_CHAT_READ], sourceKinds: ["chat"], history: { kind: "chat", defaultDays: TEAMS_HISTORY_DAYS, choices: [30, 90, 365, 1095] } },
+      [TEAMS_TRANSCRIPTS_SERVICE]: { scopes: [MICROSOFT_CALENDARS_READ, ONLINE_MEETINGS_READ, MEETING_TRANSCRIPTS_READ], sourceKinds: ["meeting"], history: {
+        kind: "meeting", defaultDays: TEAMS_HISTORY_DAYS, memberDefaultDays: MEMBER_HISTORY_DAYS, choices: [14, 30, 90, 365],
+        limit: "Microsoft deletes transcripts after a time your organization sets, so older ones may be gone.",
+      } },
       // Files are read only where the owner connected them: no other connect asks for these.
-      [ONEDRIVE_SERVICE]: { scopes: [FILES_READ_ALL], sourceKinds: ["drive"], explicitOnly: true },
-      [SHAREPOINT_SERVICE]: { scopes: [SITES_READ_ALL], sourceKinds: ["drive"], explicitOnly: true },
+      [ONEDRIVE_SERVICE]: { scopes: [FILES_READ_ALL], sourceKinds: ["drive"], history: "all", explicitOnly: true },
+      [SHAREPOINT_SERVICE]: { scopes: [SITES_READ_ALL], sourceKinds: ["drive"], history: "all", explicitOnly: true },
       // The address book, into an owner-only contacts source (migration 234).
-      [OUTLOOK_CONTACTS_SERVICE]: { scopes: [MICROSOFT_CONTACTS_READ], sourceKinds: ["contacts"], explicitOnly: true },
+      [OUTLOOK_CONTACTS_SERVICE]: { scopes: [MICROSOFT_CONTACTS_READ], sourceKinds: ["contacts"], history: "all", explicitOnly: true },
     },
     authorizeParams: { response_mode: "query", prompt: "select_account" },
     optionalGrantScopes: OIDC_SCOPES,

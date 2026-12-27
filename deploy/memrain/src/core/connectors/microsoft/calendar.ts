@@ -4,9 +4,9 @@
  * Graph's calendar view delta (learn.microsoft.com/graph/delta-query-events).
  *
  *   - A round starts with `GET .../calendarView/delta?startDateTime&endDateTime`
- *     over the window: from the first sync's floor (`config.history_days`,
- *     default 90, never past retention), or retention's edge once that is
- *     later, to 90 days ahead. Graph encodes the window into its state tokens,
+ *     over the window: from the first sync's floor (`config.history_from`,
+ *     else `config.history_days`, default 90, never past retention), or
+ *     retention's edge once that is later, to 90 days ahead. Graph encodes the window into its state tokens,
  *     so every later page and round follow the stored `@odata.nextLink` /
  *     `@odata.deltaLink` as is.
  *   - Between pages, and between runs when a run stops on its item cap, the
@@ -19,11 +19,23 @@
  *     re-lists a fresh window; once through, every stored event of the
  *     calendar it did not touch is deleted as gone upstream, under the
  *     engine's mass-delete guard.
+ *   - A longer history or keep time chosen later moves the floor back, by a
+ *     relist started at once instead of within the week (CalendarReach in
+ *     google/calendar.ts), under the backfill caps. The cursor keeps how far
+ *     back the last full pass that went through reached, so what age deleted
+ *     since is written again. A shorter choice moves nothing.
+ *   - One calendar view covers MAX_VIEW_MS at most. A longer window is listed
+ *     in parts, oldest first, through the plain calendar view; the last part
+ *     is the usual round, and only its end reconciles. A change to an event
+ *     before that last part comes in with the weekly relist.
  *   - Graph v1.0 documents the calendar view delta for the default calendar
  *     only. Any other selected calendar (one of the owner's own; calendars
  *     others share need Calendars.Read.Shared, which is not asked for) is
- *     listed whole through the plain calendar view at most once an hour, and
- *     reconciled the same way after each listing.
+ *     listed through the plain calendar view at most once an hour, and
+ *     reconciled the same way after each listing. A window past
+ *     WHOLE_HOURLY_DAYS is listed whole once a day; the listings between
+ *     cover the last RECENT_DAYS and what is ahead, and delete nothing: an
+ *     event missing there may have moved to an earlier day.
  *   - `@removed` and `isCancelled` report an event deleted upstream; the
  *     engine routes it through the upstream deletion path (a recoverable soft
  *     delete) and its guard. Graph also reports under `@removed` events that
@@ -55,12 +67,13 @@
  */
 import type { ConnectorClient, ConnectorResponse } from "../client.ts";
 import { renderCalendarEvent } from "../render.ts";
-import { retentionDays } from "../retention.ts";
+import type { OlderItems } from "../older.ts";
 import { refetchOutcome, syncItemFromPage } from "../sync-item.ts";
 import { ownAddresses, refScope, shortHash, type CalendarAttendee, type CalendarEvent, type CalendarOccurrence, type ConnectorContext, type Person } from "../model.ts";
+import type { Engine } from "../../engine/interface.ts";
 import type { ItemBudget, PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
 import type { AdapterContext } from "../providers.ts";
-import { calendarOfItem, calendarOrder, DEFAULT_HISTORY_DAYS, MAX_HISTORY_DAYS, selectedCalendars, type GoogleCalendarEntry } from "../google/calendar.ts";
+import { calendarOfItem, calendarOrder, CalendarReach, lastActive, listedWindow, newestOccurrences, selectedCalendars, type GoogleCalendarEntry, type ListedWindow, type Occurrences } from "../google/calendar.ts";
 import { graphGet, graphLinkPath, isGraphPath, isSyncStateLost } from "./graph-client.ts";
 
 /** The account service this adapter syncs. */
@@ -79,6 +92,8 @@ export const OUTLOOK_PREFER = outlookPrefer(PAGE_SIZE);
 const DAY_MS = 86_400_000;
 /** How far ahead a round's window, and a series' listed occurrences, reach. */
 const FORWARD_DAYS = 90;
+/** The longest range one calendar view answers: 1,825 days as users report it, Graph's documentation names no limit. */
+const MAX_VIEW_MS = 1825 * DAY_MS;
 const MAX_OCCURRENCES = 500;
 const MAX_INSTANCE_PAGES = 10;
 const MAX_LIST_PAGES = 10;
@@ -86,6 +101,10 @@ const RECONCILE_CLOCK_MARGIN_MS = 5 * 60_000;
 const RELIST_EVERY_MS = 7 * DAY_MS;
 /** How often a calendar other than the default one, which has no delta, is listed again. */
 const LIST_EVERY_MS = 3_600_000;
+/** A window past WHOLE_HOURLY_DAYS is listed whole once a day; the listings between start RECENT_DAYS back, so years of history are not read every hour. */
+const WHOLE_LIST_EVERY_MS = DAY_MS;
+const WHOLE_HOURLY_DAYS = 400;
+const RECENT_DAYS = 90;
 
 type Json = Record<string, unknown>;
 
@@ -132,11 +151,6 @@ function itemKey(calendarId: string, eventId: string): string {
 /** The Graph path a calendar's events hang under: the default calendar is `/me`'s own. */
 export function calendarBase(calendarId: string): string {
   return calendarId === "primary" ? "/v1.0/me" : `/v1.0/me/calendars/${encodeURIComponent(calendarId)}`;
-}
-
-function configInt(account: SyncAccount, key: string, min: number, max: number): number | null {
-  const v = account.config?.[key];
-  return typeof v === "number" && Number.isInteger(v) && v >= min && v <= max ? v : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -347,12 +361,17 @@ export function normalizeOutlookEvent(
  *   delta — a round following the last delta link.
  *
  * `timeMin` is the stream's floor (where the first sync's history window
- * began); `timeMax` the horizon the current round asked for. `link` is the
- * Graph path to request next: a next link mid-round, the delta link at rest
- * (`atRest`), or null before a round's first request. `listedAt` is when the
+ * began, or a longer history chosen since); `timeMax` the horizon the current
+ * round asked for. `link` is the Graph path to request next: a next link
+ * mid-round, the delta link at rest (`atRest`), or null before a round's first
+ * request. `listedAt` is when the
  * last full round finished, so the weekly relist knows when it is due.
+ * `part` is where the part of a window past MAX_VIEW_MS that is being listed
+ * starts; it is left out for a window one view covers. For a calendar listed
+ * without a delta, `wholeAt` is when its last listing of the whole window
+ * finished, and `recentFrom` where a listing of the recent days alone starts.
  */
-interface PassState {
+interface PassState extends ListedWindow {
   v: 1;
   mode: "full" | "delta";
   timeMin: string;
@@ -361,6 +380,9 @@ interface PassState {
   atRest: boolean;
   since: string | null;
   listedAt: string | null;
+  part?: string;
+  recentFrom?: string;
+  wholeAt?: string;
 }
 
 function isoOrNull(v: unknown): string | null | undefined {
@@ -383,9 +405,15 @@ export function parseOutlookCursor(cursor: string | null): PassState | null {
   const since = isoOrNull(raw.since);
   const listedAt = isoOrNull(raw.listedAt);
   if (typeof timeMin !== "string" || timeMax === undefined || since === undefined || listedAt === undefined) return null;
+  const part = raw.part === undefined ? undefined : isoOrNull(raw.part);
+  const listed = listedWindow(raw);
+  const recentFrom = raw.recentFrom === undefined ? undefined : isoOrNull(raw.recentFrom);
+  const wholeAt = raw.wholeAt === undefined ? undefined : isoOrNull(raw.wholeAt);
+  if (recentFrom === null || wholeAt === null || (raw.recentFrom !== undefined && recentFrom === undefined) || (raw.wholeAt !== undefined && wholeAt === undefined)) return null;
+  if (listed === null || part === null || (raw.part !== undefined && (part === undefined || timeMax === null))) return null;
   const link = raw.link === null ? null : isGraphPath(raw.link) ? raw.link : undefined;
   if (link === undefined || (raw.mode === "delta" && link === null) || (raw.atRest && (raw.mode !== "delta" || link === null))) return null;
-  return { v: 1, mode: raw.mode, timeMin, timeMax, link, atRest: raw.atRest, since, listedAt };
+  return { v: 1, mode: raw.mode, timeMin, timeMax, link, atRest: raw.atRest, since, listedAt, ...(part === undefined ? {} : { part }), ...(recentFrom === undefined ? {} : { recentFrom }), ...(wholeAt === undefined ? {} : { wholeAt }), ...listed };
 }
 
 function invalid(res: ConnectorResponse, what: string): PageResult {
@@ -406,26 +434,26 @@ function version(ev: Json): string | null {
 
 class Adapter implements SyncAdapter {
   private readonly calendars: Map<string, string>;
+  private readonly reach: CalendarReach;
   /** Series already fetched this run: two of its occurrences on different pages fetch it once. */
   private readonly seriesDone = new Set<string>();
 
-  constructor(private readonly account: SyncAccount, private readonly now: () => number, private readonly env: NodeJS.ProcessEnv) {
+  /** Widened by a relist in the stream's own cursor, so there is nothing for the older loader to read. */
+  readonly older: OlderItems = {
+    kind: "calendar",
+    floor: (_stream, cursor) => {
+      const st = parseOutlookCursor(cursor);
+      return st === null ? null : this.reach.covered(st, this.through(st));
+    },
+  };
+
+  constructor(private readonly account: SyncAccount, private readonly now: () => number, env: NodeJS.ProcessEnv, engine: Engine | null) {
     this.calendars = new Map(selectedCalendars(account).map(id => [outlookCalendarStream(id), id]));
+    this.reach = new CalendarReach(account, now, env, engine);
   }
 
   streams(): string[] {
     return (this.account.services ?? []).includes(OUTLOOK_CALENDAR_SERVICE) ? [...this.calendars.keys()] : [];
-  }
-
-  private retention(): number | null {
-    return retentionDays("calendar", configInt(this.account, "retention_days", 0, 100_000), this.env);
-  }
-
-  private historyDays(): number {
-    const days = configInt(this.account, "history_days", 1, MAX_HISTORY_DAYS) ?? DEFAULT_HISTORY_DAYS;
-    const keep = this.retention();
-    // Older events would be swept by retention as soon as they were stored.
-    return keep === null ? days : Math.min(days, keep);
   }
 
   private horizon(): string {
@@ -434,36 +462,77 @@ class Adapter implements SyncAdapter {
 
   /** The earliest time anything of this stream is kept from (ms): the floor, or retention's edge once later. */
   private windowLo(st: PassState): number {
-    const floor = Date.parse(st.timeMin);
-    const keep = this.retention();
-    return keep === null ? floor : Math.max(floor, this.now() - keep * DAY_MS);
+    return this.reach.within(Date.parse(st.timeMin));
+  }
+
+  /** Whether a full pass went through since: between rounds, or inside a delta round. */
+  private through(st: PassState): boolean {
+    return st.mode === "delta" || this.resting(st);
+  }
+
+  /** Between passes: at a delta link, or, for a listed calendar, at no link with its last listing's time. */
+  private resting(st: PassState): boolean {
+    return st.atRest || (st.link === null && st.listedAt !== null);
+  }
+
+  /** A full pass from its first request. */
+  private fullPass(timeMin: string, since: string | null, listed: ListedWindow): PassState {
+    const st: PassState = { v: 1, mode: "full", timeMin, timeMax: this.horizon(), link: null, atRest: false, since, listedAt: null, ...listed };
+    const lo = this.windowLo(st);
+    const passFrom = new Date(lo).toISOString();
+    return { ...st, passFrom, ...(Date.parse(st.timeMax!) - lo > MAX_VIEW_MS ? { part: passFrom } : {}) };
   }
 
   private firstPass(): PassState {
-    const timeMin = new Date(this.now() - this.historyDays() * DAY_MS).toISOString();
-    return { v: 1, mode: "full", timeMin, timeMax: this.horizon(), link: null, atRest: false, since: null, listedAt: null };
+    return this.fullPass(new Date(this.reach.firstFloor()).toISOString(), null, {});
   }
 
-  /** A new round over a fresh window; once through, whatever it did not touch is gone upstream. */
+  /** A new round over a fresh window, as far back as is wanted by now; once through, whatever it did not touch is gone upstream. */
   private relist(st: PassState): PassState {
     // Set early so a touch stamped after a small clock step back still reads as seen.
     const since = new Date(this.now() - RECONCILE_CLOCK_MARGIN_MS).toISOString();
-    return { v: 1, mode: "full", timeMin: st.timeMin, timeMax: this.horizon(), link: null, atRest: false, since, listedAt: null };
+    return this.fullPass(this.reach.floor(st.timeMin), since, this.reach.listedFrom(st, this.through(st)));
+  }
+
+  /** The next listing of a calendar without a delta: the recent days alone when the whole window was listed within the day, all of it otherwise. */
+  private nextListing(st: PassState): PassState {
+    const whole = this.relist(st);
+    const long = this.windowLo(whole) < this.now() - WHOLE_HOURLY_DAYS * DAY_MS;
+    if (!long || st.wholeAt === undefined || this.now() - Date.parse(st.wholeAt) >= WHOLE_LIST_EVERY_MS) return whole;
+    const { part: _part, passFrom: _from, ...pass } = whole;
+    return { ...pass, recentFrom: new Date(this.now() - RECENT_DAYS * DAY_MS).toISOString(), wholeAt: st.wholeAt };
   }
 
   private relistDue(st: PassState): boolean {
-    return st.atRest && st.listedAt !== null && this.now() - Date.parse(st.listedAt) >= RELIST_EVERY_MS;
+    if (!this.resting(st)) return false;
+    return (st.atRest && st.listedAt !== null && this.now() - Date.parse(st.listedAt) >= RELIST_EVERY_MS) || this.reach.widens(st, true);
+  }
+
+  /** A relist that reaches further back than the last one can bring in years of events: it takes the backfill caps. */
+  rereadListing(cursor: string): boolean {
+    const st = parseOutlookCursor(cursor);
+    if (st === null || (!this.resting(st) && (st.mode === "delta" || st.since === null))) return false;
+    return this.reach.widens(st, this.through(st));
+  }
+
+  /** Where the part of the window under way ends; null in its last part, or in a window one view covers. */
+  private partEnd(st: PassState): string | null {
+    if (st.part === undefined || st.timeMax === null) return null;
+    const start = Date.parse(st.part);
+    const last = Date.parse(st.timeMax) - MAX_VIEW_MS;
+    return start >= last ? null : new Date(Math.min(start + MAX_VIEW_MS, last)).toISOString();
   }
 
   private requestPath(calendarId: string, st: PassState): string {
     if (st.link !== null) return st.link;
+    const end = this.partEnd(st);
     const q = new URLSearchParams({
-      startDateTime: new Date(this.windowLo(st)).toISOString(),
-      endDateTime: st.timeMax ?? this.horizon(),
+      startDateTime: st.part ?? st.recentFrom ?? new Date(this.windowLo(st)).toISOString(),
+      endDateTime: end ?? st.timeMax ?? this.horizon(),
     });
     // Graph v1.0 documents the calendar view delta for the default calendar
     // only; any other calendar is listed whole (learn.microsoft.com/graph/api/event-delta).
-    return calendarId === "primary"
+    return calendarId === "primary" && end === null
       ? `/v1.0/me/calendarView/delta?${q.toString()}`
       : `${calendarBase(calendarId)}/calendarView?${q.toString()}`;
   }
@@ -494,12 +563,17 @@ class Adapter implements SyncAdapter {
     const prefer = this.pagePrefer(budget);
     let st = parseOutlookCursor(cursor) ?? this.firstPass();
     const listed = calendarId !== "primary";
-    if (listed && st.link === null && st.listedAt !== null) {
-      // A listed calendar rests between passes; within the hour nothing is asked.
-      if (this.now() - Date.parse(st.listedAt) < LIST_EVERY_MS) return { ok: true, items: [], deletions: [], checkpoint: null, done: true };
+    if (this.relistDue(st)) {
       st = this.relist(st);
+    } else if (listed && this.resting(st)) {
+      // A listed calendar rests between passes; within the hour nothing is asked.
+      if (this.now() - Date.parse(st.listedAt!) < LIST_EVERY_MS) {
+        // What age deletes meanwhile is not listed any more, also when the keep time grows again before the next listing.
+        const reached = this.reach.listedFrom(st, true);
+        return { ok: true, items: [], deletions: [], checkpoint: reached.listedFrom === st.listedFrom ? null : JSON.stringify({ ...st, ...reached }), done: true };
+      }
+      st = this.nextListing(st);
     }
-    if (this.relistDue(st)) st = this.relist(st);
     let res = await graphGet(client, this.requestPath(calendarId, st), { prefer, maxBytes: GRAPH_MAX_RESPONSE_BYTES });
     if (st.link !== null && isSyncStateLost(res)) {
       st = this.relist(st);
@@ -510,6 +584,7 @@ class Adapter implements SyncAdapter {
     if (!isRecord(res.body) || !Array.isArray(res.body.value)) return invalid(res, "calendar view delta");
     const full = st.mode === "full";
     const lo = this.windowLo(st);
+    if (full && st.passFrom !== undefined) st = { ...st, passFrom: new Date(Math.max(lo, Date.parse(st.passFrom))).toISOString() };
 
     const items: SyncItem[] = [];
     const deletions = new Set<string>();
@@ -556,19 +631,30 @@ class Adapter implements SyncAdapter {
       else items.push(out);
     }
 
+    // What was active only before the last listing's start may have been deleted by age.
+    const before = full && st.listedFrom !== undefined ? Date.parse(st.listedFrom) : Number.NEGATIVE_INFINITY;
+    const written = await this.reach.withAged(items, new Set(items.filter(i => lastActive(i) < before).map(i => i.externalId)));
+
     const nextRaw = res.body["@odata.nextLink"];
     if (nextRaw !== undefined) {
       const next = graphLinkPath(nextRaw);
       if (next === null) return invalid(res, "calendar view delta (next link off Graph or too long)");
-      return { ok: true, items, deletions: [...deletions], seen, checkpoint: JSON.stringify({ ...st, link: next, atRest: false }), done: false };
+      return { ok: true, items: written, deletions: [...deletions], seen, checkpoint: JSON.stringify({ ...st, link: next, atRest: false }), done: false };
+    }
+    const partEnd = this.partEnd(st);
+    if (partEnd !== null) {
+      return { ok: true, items: written, deletions: [...deletions], seen, checkpoint: JSON.stringify({ ...st, link: null, part: partEnd }), done: false };
     }
     // Graph was asked for the window only: an event that ended before it is missing from the list, not from the calendar.
-    const reconcile = full && st.since !== null
-      ? { prefix: `${calendarKey(calendarId)}:`, unseenSince: st.since, activeSince: new Date(lo).toISOString() }
+    const reconcile = full && st.since !== null && st.recentFrom === undefined
+      ? { prefix: `${calendarKey(calendarId)}:`, unseenSince: st.since, activeSince: st.passFrom ?? new Date(lo).toISOString() }
       : null;
-    const through = { items, deletions: [...deletions], seen, cleared: [`calendar:${calendarKey(calendarId)}`], ...(reconcile ? { reconcile } : {}) };
+    const through = { items: written, deletions: [...deletions], seen, cleared: [`calendar:${calendarKey(calendarId)}`], ...(reconcile ? { reconcile } : {}) };
+    const { part: _part, passFrom, recentFrom, wholeAt, listedFrom: _listed, ...pass } = st;
+    const reached: ListedWindow = !full || recentFrom !== undefined ? this.reach.listedFrom(st, true) : passFrom === undefined ? {} : { listedFrom: passFrom };
     if (listed) {
-      const rest: PassState = { ...st, link: null, atRest: false, since: null, listedAt: new Date(this.now()).toISOString() };
+      const listedAt = new Date(this.now()).toISOString();
+      const rest: PassState = { ...pass, link: null, atRest: false, since: null, listedAt, wholeAt: recentFrom === undefined ? listedAt : wholeAt, ...reached };
       return { ok: true, ...through, checkpoint: JSON.stringify(rest), done: true };
     }
     const delta = graphLinkPath(res.body["@odata.deltaLink"]);
@@ -577,6 +663,7 @@ class Adapter implements SyncAdapter {
     const rest: PassState = {
       v: 1, mode: "delta", timeMin: st.timeMin, timeMax: st.timeMax, link: delta, atRest: true, since: null,
       listedAt: full ? new Date(this.now()).toISOString() : st.listedAt,
+      ...reached,
     };
     return { ok: true, ...through, checkpoint: JSON.stringify(rest), done: true };
   }
@@ -637,7 +724,9 @@ class Adapter implements SyncAdapter {
     if (!isRecord(res.body)) return { response: { ...res, class: "challenge", body: null, error: "unexpected event response" } };
     const master = res.body;
     if (master.isCancelled === true) return { deleted: key };
-    const occ = await this.occurrences(client, base, master.isAllDay === true, lo, hi);
+    const allDay = master.isAllDay === true;
+    const occ = await newestOccurrences(lo, Date.parse(hi), Date.parse(graphTime(master.start, allDay) ?? ""),
+      (from, to) => this.occurrences(client, base, allDay, from, to));
     if ("response" in occ) {
       if (occ.response.class !== "forbidden") return occ;
       return { externalId: key, version: null, failure: { code: "instances_unavailable", message: occ.response.error ?? "instances unavailable" } };
@@ -652,12 +741,11 @@ class Adapter implements SyncAdapter {
     base: string,
     allDay: boolean,
     lo: number,
-    hi: string,
-  ): Promise<{ list: CalendarOccurrence[]; versions: string[]; truncated: boolean } | { response: ConnectorResponse }> {
-    const hiMs = Date.parse(hi);
+    hi: number,
+  ): Promise<Occurrences | { response: ConnectorResponse }> {
     const list: CalendarOccurrence[] = [];
     const versions: string[] = [];
-    let path: string | null = `${base}/instances?${new URLSearchParams({ startDateTime: new Date(lo).toISOString(), endDateTime: hi }).toString()}`;
+    let path: string | null = `${base}/instances?${new URLSearchParams({ startDateTime: new Date(lo).toISOString(), endDateTime: new Date(hi).toISOString() }).toString()}`;
     for (let page = 0; page < MAX_INSTANCE_PAGES && path !== null; page++) {
       const res = await graphGet(client, path, { prefer: OUTLOOK_PREFER, maxBytes: GRAPH_MAX_RESPONSE_BYTES });
       if (res.class !== "ok") return { response: res };
@@ -668,7 +756,7 @@ class Adapter implements SyncAdapter {
         const start = graphTime(inst.start, allDay);
         const s = start === null ? Number.NaN : Date.parse(start);
         // Graph bounds the expansion already; this keeps the window ours whatever it sends.
-        if (!Number.isFinite(s) || s < lo || s >= hiMs || inst.isCancelled === true) continue;
+        if (!Number.isFinite(s) || s < lo || s >= hi || inst.isCancelled === true) continue;
         if (list.length >= MAX_OCCURRENCES) return { list, versions, truncated: true };
         list.push({ start: start!, end: graphTime(inst.end, allDay), status: "confirmed" });
         versions.push(`${str(inst.id) ?? ""}@${version(inst) ?? ""}`);
@@ -683,7 +771,7 @@ class Adapter implements SyncAdapter {
 }
 
 export function outlookCalendarAdapter(account: SyncAccount, opts: Partial<AdapterContext> = {}): SyncAdapter {
-  return new Adapter(account, opts.now ?? Date.now, opts.env ?? process.env);
+  return new Adapter(account, opts.now ?? Date.now, opts.env ?? process.env, opts.engine ?? null);
 }
 
 /**

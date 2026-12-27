@@ -35,6 +35,8 @@ import { OperationError } from "../core/operation-error.ts";
 import type { ConnectorClient, ConnectorResponse, FetchFn } from "../core/connectors/client.ts";
 import { credentialMeta, credentialMetas, getAccount, listAccounts, listAccountsPage, setAccountConfig, type ConnectorAccount, type CredentialMeta } from "../core/connectors/accounts.ts";
 import { confirmRefusal, isContactsAccount, PLAN_HASH_RE, previewContacts, type ContactsPreview } from "../core/connectors/contacts-preview.ts";
+import type { RateLimiter } from "../mcp/rate_limit.ts";
+import { PRIVATE_CHAT_SERVICES } from "../core/connectors/private-chats.ts";
 import { CONTACTS_CONFIRMED } from "../core/connectors/google/contacts.ts";
 import { MAIL_SERVICES, MAIL_TIERS_CONFIG, MAIL_TIERS_SETTINGS, mailTiersSetting } from "../core/connectors/mail-tiers.ts";
 import { writeMemberAudit } from "../core/members.ts";
@@ -42,17 +44,13 @@ import { ApiKeyConnectError, connectApiKey } from "../core/connectors/api-key-co
 import { countAccountsNeedingOwner, listAccountsNeedingOwner, listAccountStatus, type AccountStatus } from "../core/connectors/account-status.ts";
 import { accountRef, ownAddresses, refScope } from "../core/connectors/model.ts";
 import {
-  DEFAULT_HISTORY_DAYS,
   GOOGLE_CALENDAR_SERVICE,
   listGoogleCalendars,
   MAX_CALENDARS,
-  MAX_HISTORY_DAYS,
   selectedCalendars,
   type GoogleCalendarEntry,
 } from "../core/connectors/google/calendar.ts";
-import { BACKFILL_DONE_KEY, BACKFILL_STARTED_KEY, backfillLimits, backfillStreams } from "../core/connectors/backfill.ts";
-import { GMAIL_HISTORY_DAYS, GMAIL_STREAM, GOOGLE_GMAIL_SERVICE, gmailHistoryDays } from "../core/connectors/google/gmail.ts";
-import { countOlderMail, MAIL_HISTORY_CHOICES, mailHistoryState, type OlderMailCount, reopenDeletedMail } from "../core/connectors/google/gmail-widen.ts";
+import { historySetting } from "../core/connectors/history.ts";
 import { listOutlookCalendars, OUTLOOK_CALENDAR_SERVICE } from "../core/connectors/microsoft/calendar.ts";
 import { isSharepointSiteId, listSharepointSites, MAX_SITES, SHAREPOINT_SERVICE, type SharepointSiteEntry } from "../core/connectors/microsoft/drive.ts";
 import {
@@ -72,13 +70,12 @@ import { heldByMember } from "../core/member-sources.ts";
 import { readAccessState } from "../core/collection-holders.ts";
 import { CollectionError, listCollections, type ConnectPlacement } from "../core/collections.ts";
 import { collectionErrorResponse } from "./admin-unread-sources.ts";
+import { historyCount, historyReport, saveHistory } from "./connector-history.ts";
 import {
   MAX_SLACK_CHANNELS,
-  MAX_SLACK_HISTORY_DAYS,
   selectedChannels,
   SLACK_PRIVATE_SERVICE,
   SLACK_SERVICE,
-  slackHistoryDays,
   isSlackConversationId,
   isSlackUserAccount,
   knownSlackName,
@@ -92,7 +89,7 @@ import { REPO_LIST_DEADLINE_MS, RepoListCache, sharedRepoListCache } from "../co
 import { parseRepoRef } from "../core/connectors/github.ts";
 import { deleteOAuthClient, listOAuthClients, readSecretEndsOn, setOAuthClient, setSecretEndsOn } from "../core/connectors/oauth-clients.ts";
 import { clearClientHold, listClientHolds, type ClientHold } from "../core/connectors/client-holds.ts";
-import { accountMailDays, deleteAllConnectorData, GMAIL_RETENTION_DAYS, previewConnectorData, retentionDays } from "../core/connectors/retention.ts";
+import { deleteAllConnectorData, previewConnectorData } from "../core/connectors/retention.ts";
 import {
   confirmHeldDeletes,
   confirmScopeDeletes,
@@ -144,12 +141,14 @@ export interface AdminConnectorDeps {
   siteCache?: SiteListCache;
   /** Shares and remembers each GitHub account's repository listing for a while. */
   repoCache?: RepoListCache;
+  /** How often an account's mail history is counted anew (connector-history.ts has the default). */
+  countLimiter?: RateLimiter;
   /** Whether the session holds a fresh passkey step-up; unwired, anything that can spend more is refused. */
   sessionFresh?: (req: Request) => Promise<boolean>;
 }
 
 /** What the calendar and SharePoint pickers need; /app hands the same to them for a member's own account. */
-export type PickerDeps = Pick<AdminConnectorDeps, "storage" | "status" | "kek" | "providers" | "fetch" | "env" | "siteCache" | "repoCache">;
+export type PickerDeps = Pick<AdminConnectorDeps, "storage" | "status" | "kek" | "providers" | "fetch" | "env" | "siteCache" | "repoCache" | "countLimiter">;
 
 export { RepoListCache, sharedRepoListCache };
 
@@ -273,6 +272,12 @@ function soloServices(services: Readonly<Record<string, ProviderService>>): { so
   return ids.length > 0 ? { solo_services: ids } : {};
 }
 
+/** Services that read a person's private chats: the owner's go only into an owner-only source. */
+function privateServices(services: Readonly<Record<string, ProviderService>>): { private_services?: string[] } {
+  const ids = Object.keys(services).filter((id) => PRIVATE_CHAT_SERVICES.includes(id));
+  return ids.length > 0 ? { private_services: ids } : {};
+}
+
 function clientRejected(hold: ClientHold | undefined) {
   return hold ? { reason: hold.reason, service_code: hold.service_code, since: hold.since, held_until: hold.held_until } : null;
 }
@@ -381,6 +386,7 @@ function describeAccount(
   owners: ReadonlyMap<string, string>,
   cred: CredentialMeta | undefined,
   held: { items: number; deletes: number } | undefined,
+  providers: ProviderRegistry,
 ) {
   return {
     ...account,
@@ -394,7 +400,7 @@ function describeAccount(
     needs_reconnect: status?.needs_reconnect ?? account.status === "needs_reconnect",
     grant_expiry: status?.grant_expiry ?? null,
     ...(account.services.some((s) => MAIL_SERVICES.includes(s)) ? { mail_tiers: mailTiersSetting(account.config) } : {}),
-    ...(account.services.includes(GOOGLE_GMAIL_SERVICE) ? { mail_history_days: gmailHistoryDays(account.config) } : {}),
+    ...historySetting(account, providers),
     ...(isContactsAccount(account) ? { contacts_confirmed: account.config[CONTACTS_CONFIRMED] === true } : {}),
   };
 }
@@ -445,6 +451,7 @@ export async function handleAdminConnectors(req: Request, url: URL, deps: AdminC
           ...(pr.pastedToken ? { pasted_token: true } : {}),
           ...optInServices(pr.services),
           ...soloServices(pr.services),
+          ...privateServices(pr.services),
         })),
         ...deps.providers.listApiKey().map((pr) => ({
           id: pr.id,
@@ -461,7 +468,7 @@ export async function handleAdminConnectors(req: Request, url: URL, deps: AdminC
       // A member's own sources are theirs to connect into from /app; the connect form offers the rest.
       ...(choices ?? {}),
       sources: await connectableSources(engine, choices !== null),
-      accounts: accounts.map((a) => ({ ...describeAccount(a, notices, statuses.get(a.id), owners, creds.get(a.id), held.get(a.id)), ...facts.get(a.id) })),
+      accounts: accounts.map((a) => ({ ...describeAccount(a, notices, statuses.get(a.id), owners, creds.get(a.id), held.get(a.id), deps.providers), ...facts.get(a.id) })),
       next_cursor: page.next_cursor,
       // How many accounts wait for the owner in the whole list, not on this page; `?attention=1` lists them.
       // A further page or a search does not change it, so neither counts again.
@@ -486,8 +493,8 @@ export async function handleAdminConnectors(req: Request, url: URL, deps: AdminC
   const tiers = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/mail-tiers$/.exec(p);
   if (tiers) return mailTiersAction(req, tiers[1]!, deps);
 
-  const history = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/mail-history(\/preview)?$/.exec(p);
-  if (history) return mailHistoryAction(req, history[1]!, history[2] !== undefined, deps);
+  const history = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/history(\/preview)?$/.exec(p);
+  if (history) return historyAction(req, history[1]!, history[2] !== undefined, deps);
 
   const acct = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/(enable|disable|disconnect|preview|delete-data|retry-held|deletions\/confirm|deletions\/reject)$/.exec(p);
   if (acct) return accountAction(req, acct[1]!, acct[2]!, deps);
@@ -825,130 +832,26 @@ async function mailTiersAction(req: Request, id: string, deps: AdminConnectorDep
   return json({ ok: true, account_id: id, mail_tiers: mailTiersSetting(saved.config) });
 }
 
-/** A count that takes longer than this answers with what it has so far; the page asks again. */
-const COUNT_WAIT_MS = 8_000;
-/** An answer nobody came back for is dropped after this. */
-const COUNT_KEEP_MS = 10 * 60_000;
-
-interface MailCount {
-  revision: string;
-  days: number;
-  stop: AbortController;
-  threads: number;
-  done: Promise<{ count: OlderMailCount } | { error: unknown }>;
-}
-
-/** The count running or just finished per account: a listing over years takes minutes, longer than one request may. */
-const mailCounts = new Map<string, MailCount>();
-
-function countMail(account: ConnectorAccount, days: number, revision: string, kek: Kek, deps: AdminConnectorDeps): MailCount {
-  const running = mailCounts.get(account.id);
-  if (running && running.revision === revision) return running;
-  running?.stop.abort();
-  const job: MailCount = { revision, days, stop: new AbortController(), threads: 0, done: Promise.resolve({ error: null }) };
-  job.done = (async () => {
-    const rt = connectorRuntime(deps.storage, { kek, providers: deps.providers, ...(deps.fetch ? { fetch: deps.fetch } : {}), ...(deps.env ? { env: deps.env } : {}) });
-    const sync = toSyncAccount(account);
-    const d = rt.depsFor(sync);
-    const client = d.client(sync, await d.tokenSource(sync, () => {}));
-    return { count: await countOlderMail(deps.storage.engine(), client, account, days, { env: deps.env ?? process.env, now: Date.now() }, { signal: job.stop.signal, onPage: (n) => { job.threads = n; } }) };
-  })().catch((error: unknown) => ({ error }));
-  mailCounts.set(account.id, job);
-  void job.done.then(() => setTimeout(() => { if (mailCounts.get(account.id) === job) mailCounts.delete(account.id); }, COUNT_KEEP_MS).unref());
-  return job;
-}
-
-/** What a count of older mail, and the choice made from it, depends on: the account, its access, and both settings. */
-async function mailHistoryRevision(engine: Engine, a: ConnectorAccount, days: number, env: NodeJS.ProcessEnv): Promise<string> {
-  const granted = (await credentialMeta(engine, a.id))?.granted_at ?? null;
-  const parts = [granted, a.source_id, a.account_label, a.member_id, a.status, gmailHistoryDays(a.config), retentionDays("mail", accountMailDays(a.config), env), days];
-  return createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 16);
-}
-
 /**
- * How far back a Gmail account's mail goes:
- * GET  …/mail-history                              the setting, how long the account's mail is kept, how far loading got
- * POST …/mail-history/preview {days}               counts the older mail; `done: false` with what it has so far while it runs
- * POST …/mail-history {days, revision, keep_days}  loads it, from the next sync on
- * Mail kept for less than the chosen time would be deleted again, so a longer history also sets how long this one
- * account keeps its mail: the caller names it in `keep_days`, or gets `keep_too_short`. Reading more needs a fresh
- * passkey. A shorter history needs no count: it stops loading older mail and deletes nothing.
+ * How far back an account goes (connector-history.ts), for the owner:
+ * GET …/history, POST …/history/preview, POST …/history. Reading more needs a
+ * fresh passkey. A member's account shows its state here; only the member changes it.
  */
-async function mailHistoryAction(req: Request, id: string, look: boolean, deps: AdminConnectorDeps): Promise<Response | null> {
+async function historyAction(req: Request, id: string, look: boolean, deps: AdminConnectorDeps): Promise<Response | null> {
   if (req.method !== "POST" && (look || req.method !== "GET")) return null;
   if (!UUID_RE.test(id)) return json({ error: "invalid account id" }, 400);
-  const env = deps.env ?? process.env;
   const engine = deps.storage.engine();
   const account = await getAccount(engine, id);
   if (!account) return json({ error: "account_not_found" }, 404);
-  if (!account.services.includes(GOOGLE_GMAIL_SERVICE)) return json({ error: "no_gmail", message: "Only a Gmail account has a mail history to choose." }, 400);
-  if (req.method === "GET") {
-    return json({ account_id: id, choices: MAIL_HISTORY_CHOICES, ...await mailHistoryState(engine, account, { env, now: Date.now() }) });
-  }
+  if (req.method === "GET") return historyReport(account, deps);
   if (await memberOwned(engine, account)) return json(MEMBER_SOURCE, 409);
   const body = await readBody(req);
-  const days = body?.days;
-  if (typeof days !== "number" || !MAIL_HISTORY_CHOICES.includes(days)) {
-    return json({ error: "invalid_days", message: `days is one of: ${MAIL_HISTORY_CHOICES.join(", ")}` }, 400);
-  }
-  const longer = days > gmailHistoryDays(account.config);
-  if (longer) {
-    const kek = deps.kek();
-    if (!deps.status().enabled || kek === null) return disabled(deps);
-    if (account.status !== "active") return json({ error: "not_connected", message: "Reconnect the account before loading older mail." }, 409);
-    const state = await mailHistoryState(engine, account, { env, now: Date.now() });
-    if (state.fixed) return json({ error: "history_fixed" }, 409);
-    if (look) {
-      const revision = await mailHistoryRevision(engine, account, days, env);
-      const job = countMail(account, days, revision, kek, deps);
-      const r = await Promise.race([job.done, new Promise<null>((resolve) => { setTimeout(resolve, COUNT_WAIT_MS, null).unref(); })]);
-      if (r === null) return json({ ok: true, done: false, threads: job.threads });
-      if (mailCounts.get(id) === job) mailCounts.delete(id);
-      if ("error" in r) {
-        if (job.stop.signal.aborted) return json({ error: "count_replaced" }, 409);
-        if (r.error instanceof ReauthRequiredError) return json({ error: "not_connected", message: "Google refused the account's access; reconnect it." }, 409);
-        console.error("[admin-connectors] mail count failed:", r.error instanceof Error ? r.error.name : "error");
-        return json({ error: "provider_unavailable" }, 502);
-      }
-      // How long the account's own daily limits spread it over; null when a limit of 0 stops it.
-      const { item_cap_daily: cap, spend_cap_usd_daily: spend } = account;
-      // The account's first listing has a daily limit of its own (backfill.ts).
-      const marked = (key: string) => backfillStreams(account.config, key)[GMAIL_STREAM] !== undefined;
-      const first = !marked(BACKFILL_DONE_KEY) && (marked(BACKFILL_STARTED_KEY) || state.reached === null);
-      const items = first ? Math.min(cap, backfillLimits(env).perDay) : cap;
-      const daysAtLimits = items > 0 && spend > 0 ? Math.max(1, Math.ceil(r.count.threads / items), Math.ceil(r.count.est_embed_usd / spend)) : null;
-      // Without the revision nothing can be started: the numbers of a listing that was cut off are not the whole.
-      return json({ ok: true, done: true, ...(r.count.truncated ? {} : { revision }), ...r.count, days_at_limits: daysAtLimits });
-    }
-    if (typeof body?.revision !== "string") return json({ error: "revision is required" }, 400);
-  } else if (look) {
-    return json({ error: "not_longer", message: "Only a longer history has older mail to count." }, 400);
-  }
-  const fresh = await stepUpFresh(req, deps);
-  const saved = await engine.transaction(async (tx) => {
-    const before = await lockAccountRow(tx, id);
-    if (!before) return json({ error: "account_not_found" }, 404);
-    const from = gmailHistoryDays(before.config);
-    const keep = retentionDays("mail", accountMailDays(before.config), env);
-    const patch: Record<string, number> = { [GMAIL_HISTORY_DAYS]: days };
-    if (days > from) {
-      if (!fresh) return json({ error: "reauth_required" }, 403);
-      if (body?.revision !== await mailHistoryRevision(tx, before, days, env)) return json({ error: "account_changed" }, 409);
-      if (keep !== null && keep < days) {
-        if (body?.keep_days !== days) return json({ error: "keep_too_short", keep_days: keep }, 409);
-        patch[GMAIL_RETENTION_DAYS] = days;
-      }
-      await reopenDeletedMail(tx, before, { env, now: Date.now() });
-    } else if (body?.revision !== undefined) {
-      // A longer history was counted, and someone else saved an even longer one since.
-      return json({ error: "account_changed" }, 409);
-    }
-    await setAccountConfig(tx, id, patch);
-    const kept = patch[GMAIL_RETENTION_DAYS] ?? keep;
-    await writeConnectorAudit(tx, { accountId: id, action: "account_mail_history", detail: { days: { from, to: days }, keep_days: { from: keep, to: kept } } });
-    return json({ ok: true, days, keep_days: kept });
+  if (look) return historyCount(account, deps, body);
+  return saveHistory(account, deps, body, {
+    fresh: await stepUpFresh(req, deps),
+    lock: (tx) => lockAccountRow(tx, id),
+    audit: (tx, detail) => writeConnectorAudit(tx, { accountId: id, action: "account_history", detail }),
   });
-  return saved;
 }
 
 /**
@@ -1157,11 +1060,6 @@ async function readableCalendars(account: ConnectorAccount, deps: PickerDeps): P
   return CALENDAR_LISTS[account.provider]!.list(client, ownAddresses(account.account_label, account.config));
 }
 
-function historyDays(account: ConnectorAccount): number {
-  const v = account.config["history_days"];
-  return typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= MAX_HISTORY_DAYS ? v : DEFAULT_HISTORY_DAYS;
-}
-
 /**
  * What a look at an account's contacts depends on, as one value: a change to
  * any of it asks for a new look. Not `updated_at`: renewing the credential for
@@ -1253,8 +1151,7 @@ async function contactsAction(req: Request, id: string, look: boolean, deps: Adm
 /**
  * The calendar picker: GET lists what the account can read and what syncs;
  * POST saves `calendars` (ids the provider lists for the account; primary always
- * syncs and is not stored) and `history_days` into the account's config.
- * A new window applies to calendars that have not had their first sync.
+ * syncs and is not stored) into the account's config.
  */
 async function calendarsAction(req: Request, id: string, deps: AdminConnectorDeps): Promise<Response | null> {
   if (req.method !== "GET" && req.method !== "POST") return null;
@@ -1286,10 +1183,6 @@ export async function calendarPicker(account: ConnectorAccount, deps: PickerDeps
     if (body.calendars !== undefined && (!Array.isArray(body.calendars) || !body.calendars.every((c) => typeof c === "string"))) {
       return json({ error: "calendars must be a list of calendar ids" }, 400);
     }
-    const days = body.history_days;
-    if (days !== undefined && !(typeof days === "number" && Number.isInteger(days) && days >= 1 && days <= MAX_HISTORY_DAYS)) {
-      return json({ error: "invalid_history_days", message: `history_days is a whole number from 1 to ${MAX_HISTORY_DAYS}.` }, 400);
-    }
   }
 
   let listed: GoogleCalendarEntry[];
@@ -1305,7 +1198,6 @@ export async function calendarPicker(account: ConnectorAccount, deps: PickerDeps
     const selected = new Set(selectedCalendars(toSyncAccount(account)));
     return json({
       calendars: listed.map((c) => ({ id: c.id, summary: c.summary, primary: c.primary, access_role: c.accessRole, selected: c.primary || selected.has(c.id) })),
-      history_days: historyDays(account),
     });
   }
 
@@ -1318,10 +1210,9 @@ export async function calendarPicker(account: ConnectorAccount, deps: PickerDeps
     if (secondary.length > MAX_CALENDARS - 1) return json({ error: "too_many_calendars", message: `At most ${MAX_CALENDARS - 1} calendars besides primary.` }, 400);
     patch.calendars = secondary;
   }
-  if (body!.history_days !== undefined) patch.history_days = body!.history_days;
   await setAccountConfig(engine, id, patch);
   const saved = (await getAccount(engine, id))!;
-  return json({ ok: true, calendars: Array.isArray(saved.config["calendars"]) ? saved.config["calendars"] : [], history_days: historyDays(saved) });
+  return json({ ok: true, calendars: Array.isArray(saved.config["calendars"]) ? saved.config["calendars"] : [] });
 }
 
 /** The channels a Slack account's bot can list, fetched with the account's own token. */
@@ -1350,8 +1241,7 @@ async function slackChannels(account: ConnectorAccount, deps: AdminConnectorDeps
  * The Slack channel picker: GET lists the channels the bot can see (private
  * ones only for an account granted them), whether the bot was invited to
  * each, and which sync; POST saves `channels` (ids Slack lists for the
- * account, the bot a member of each) and `history_days` (how far back a
- * channel's first sync reads) into the account's config.
+ * account, the bot a member of each) into the account's config.
  */
 /**
  * The conversations a person's own Slack account reads: GET lists every one
@@ -1430,10 +1320,6 @@ async function channelsAction(req: Request, id: string, deps: AdminConnectorDeps
     if (body.channels !== undefined && (!Array.isArray(body.channels) || !body.channels.every((c) => typeof c === "string"))) {
       return json({ error: "channels must be a list of channel ids" }, 400);
     }
-    const days = body.history_days;
-    if (days !== undefined && !(typeof days === "number" && Number.isInteger(days) && days >= 1 && days <= MAX_SLACK_HISTORY_DAYS)) {
-      return json({ error: "invalid_history_days", message: `history_days is a whole number from 1 to ${MAX_SLACK_HISTORY_DAYS}.` }, 400);
-    }
   }
 
   const listed = await slackChannels(account, deps);
@@ -1443,7 +1329,6 @@ async function channelsAction(req: Request, id: string, deps: AdminConnectorDeps
   if (req.method === "GET") {
     return json({
       channels: listed.map((c) => ({ id: c.id, name: c.name, is_private: c.isPrivate, is_member: c.isMember, selected: selected.has(c.id) })),
-      history_days: slackHistoryDays(toSyncAccount(account)),
       private_channels: account.services.includes(SLACK_PRIVATE_SERVICE),
     });
   }
@@ -1459,10 +1344,9 @@ async function channelsAction(req: Request, id: string, deps: AdminConnectorDeps
     if (chosen.length > MAX_SLACK_CHANNELS) return json({ error: "too_many_channels", message: `At most ${MAX_SLACK_CHANNELS} channels.` }, 400);
     patch.channels = chosen;
   }
-  if (body!.history_days !== undefined) patch.history_days = body!.history_days;
   await setAccountConfig(engine, id, patch);
   const saved = toSyncAccount((await getAccount(engine, id))!);
-  return json({ ok: true, channels: selectedChannels(saved), history_days: slackHistoryDays(saved) });
+  return json({ ok: true, channels: selectedChannels(saved) });
 }
 
 /** The SharePoint sites a Microsoft account can read, fetched with its own credential. */

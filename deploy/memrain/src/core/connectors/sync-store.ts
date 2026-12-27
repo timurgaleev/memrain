@@ -158,6 +158,32 @@ export async function settledItemVersions(engine: Engine, accountId: string, ext
   return new Map(r.rows.map(row => [row.external_id, row.external_version]));
 }
 
+/** Those of `slugs` that still have a page (a deleted one keeps its page until it is purged; age deletes it at once). */
+export async function livePages(engine: Engine, slugs: readonly string[]): Promise<Set<string>> {
+  if (slugs.length === 0) return new Set();
+  const r = await engine.query<{ slug: string }>(
+    // scope: operator-only pages of the one account this run syncs, by its items' own slugs
+    `SELECT slug FROM pages WHERE slug = ANY($1::text[])`, [[...slugs]],
+  );
+  return new Set(r.rows.map((row) => row.slug));
+}
+
+/**
+ * Of `externalIds`, those settled with their page still there, at any version:
+ * what an older load leaves alone. Age deletes the page and leaves the item's row.
+ */
+export async function settledWithPage(engine: Engine, accountId: string, externalIds: readonly string[]): Promise<Set<string>> {
+  const settled = await settledItemVersions(engine, accountId, externalIds);
+  if (settled.size === 0) return new Set();
+  const r = await engine.query<{ external_id: string }>(
+    // scope: operator-only the one account this run syncs, by its id
+    `SELECT ci.external_id FROM connector_items ci JOIN pages p ON p.slug = ci.page_slug
+      WHERE ci.account_id = $1 AND ci.external_id = ANY($2::text[])`,
+    [accountId, [...settled.keys()]],
+  );
+  return new Set(r.rows.map(row => row.external_id));
+}
+
 /** Ids of the account's items stored as pages and not deleted upstream: what a deletion reconcile checks. */
 export async function liveItemIds(engine: Engine, accountId: string): Promise<string[]> {
   const r = await engine.query<{ external_id: string }>(
@@ -437,7 +463,8 @@ export async function markDeletesPending(engine: Engine, accountId: string, exte
  * `scopeRevision` they skip the guard's count and are held for the owner at
  * once, tagged with the revision (confirmScopeDeletes). With `activeSince`
  * (where the listing's window began), an item whose page was last active
- * before it was never asked about: retention decides about that one.
+ * before it was never asked about: retention decides about that one, and one
+ * whose page age deleted already is gone for that reason, not at the provider.
  */
 export async function markUnseenDeletesPending(
   engine: Engine, accountId: string, prefix: string, since: Date, now: Date, scopeRevision?: number, activeSince?: string,
@@ -448,8 +475,9 @@ export async function markUnseenDeletesPending(
     `UPDATE connector_items SET deleted_upstream_at = $4, held_reason = $5, held_until = NULL, scope_revision = $6
       WHERE account_id = $1 AND left(external_id, length($2::text)) = $2::text AND last_seen_at < $3
         AND deleted_upstream_at IS NULL AND page_slug IS NOT NULL
-        AND ($7::text IS NULL OR NOT EXISTS (
-          SELECT 1 FROM pages p WHERE p.slug = connector_items.page_slug AND p.compiled_truth->>'last_activity_at' < $7::text))
+        AND ($7::text IS NULL OR EXISTS (
+          SELECT 1 FROM pages p WHERE p.slug = connector_items.page_slug
+            AND (p.compiled_truth->>'last_activity_at' IS NULL OR p.compiled_truth->>'last_activity_at' >= $7::text)))
       RETURNING external_id`,
     [accountId, prefix, since.toISOString(), now.toISOString(), scopeRevision === undefined ? DELETE_PENDING : MASS_DELETE, scopeRevision ?? null, activeSince ?? null],
   );

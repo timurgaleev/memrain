@@ -46,34 +46,52 @@
  * removed: 403 or 404) is one held item, not a stopped run; a refused chat
  * list stops the run as forbidden with the permission named.
  *
+ * A longer history chosen later (older.ts) is the same walk between two days,
+ * chat by chat, for the chats the list names. Its place is a chat (the chats
+ * go by chatKey, which no new message reorders) and the day it is read down
+ * to, so the live cursor is not touched. Both end days are rendered whole.
+ * Graph states no limit on how far back a chat's messages are listed. A change
+ * in a day loaded that way is followed like any other: the live stream still
+ * queues chats from its own floor, and looks for changed days from the longer
+ * history's start.
+ *
  * Everything in a message is outside text: meeting credentials (join links,
  * passcodes) are removed (meeting-redact.ts) before the shared renderer
  * secret-scans and neutralizes it.
  */
+import { readServesPolicy } from "../../caller-access.ts";
+import type { Engine } from "../../engine/interface.ts";
+import { ownerOnlySource } from "../../owner-only.ts";
 import type { ConnectorClient, ConnectorResponse } from "../client.ts";
 import { redactMeetingCredentials } from "../meeting-redact.ts";
 import { htmlToText, renderChatDay } from "../render.ts";
-import { retentionDays } from "../retention.ts";
+import { firstFloor, historyLow, type OlderItems, type OlderPageContext, type OlderPageResult } from "../older.ts";
+import { accountKeepDays, retentionDays } from "../retention.ts";
 import { syncItemFromPage } from "../sync-item.ts";
 import { PROVIDER_USER_ID, refScope, shortHash, type ChatMessage, type ConnectorContext } from "../model.ts";
-import type { ItemBudget, PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
+import type { ItemBudget, PageResult, RefetchContext, RefetchResult, StreamDiscovery, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
 import type { AdapterContext } from "../providers.ts";
 import { graphGet, graphLinkPath, isGraphPath } from "./graph-client.ts";
 
 /** The account service this adapter syncs. */
 export const TEAMS_CHAT_SERVICE = "teams_chat";
 export const TEAMS_CHAT_STREAM = "teams_chats";
-/** How far back the first sync reads, unless the account's `history_days` says otherwise. */
+/** How far back the first sync reads, unless the account's `history_from` or `history_days` says otherwise. */
 export const TEAMS_HISTORY_DAYS = 30;
 export const TEAMS_MAX_HISTORY_DAYS = 365;
 
 /** Graph's largest `$top` for chats and chat messages. */
 const PAGE_SIZE = 50;
 const MAX_CHAT_LIST_PAGES = 20;
+/** An older load needs the whole chat list at once: 10,000 chats. */
+const MAX_OLDER_LIST_PAGES = 200;
 const MAX_DETECT_PAGES = 10;
+/** The most days one detect step can name: one per message it reads. */
+const MAX_CHANGED_DAYS = MAX_DETECT_PAGES * PAGE_SIZE;
 const MAX_WALK_PAGES = 20;
 /** A single UTC day is read whole up to this many pages (10,000 messages). */
 const MAX_DAY_PAGES = 200;
+const CHAT_LIST_PATH = `/v1.0/me/chats?$expand=lastMessagePreview&$top=${PAGE_SIZE}`;
 /** Chats queued in one round; the rest wait for the next round. */
 const MAX_QUEUE = 500;
 const MAX_ID_CHARS = 512;
@@ -193,7 +211,7 @@ function parseQueued(raw: unknown): QueuedChat | null {
   if (typeof id !== "string" || id === "" || id.length > MAX_ID_CHARS || typeof type !== "string" || type.length > 32) return null;
   if (topic !== null && (typeof topic !== "string" || topic.length > MAX_TOPIC_CHARS)) return null;
   if (typeof detected !== "boolean" || mark === undefined || lo === undefined || hi === undefined) return null;
-  if (days !== null && (!Array.isArray(days) || days.length > TEAMS_MAX_HISTORY_DAYS + 1 || !days.every(d => typeof d === "string" && DAY_RE.test(d)))) return null;
+  if (days !== null && (!Array.isArray(days) || days.length > MAX_CHANGED_DAYS || !days.every(d => typeof d === "string" && DAY_RE.test(d)))) return null;
   if (detected && lo === null && (days === null || days.length > 0)) return null;
   return { id, type, topic: topic as string | null, detected, mark, days: days as string[] | null, lo, hi };
 }
@@ -239,7 +257,9 @@ function configInt(account: SyncAccount, key: string, min: number, max: number):
   return typeof v === "number" && Number.isInteger(v) && v >= min && v <= max ? v : null;
 }
 
-function invalid(res: ConnectorResponse, what: string): PageResult {
+interface Refused { ok: false; response: ConnectorResponse }
+
+function invalid(res: ConnectorResponse, what: string): Refused {
   return { ok: false, response: { ...res, class: "challenge", body: null, error: `unexpected ${what} response` } };
 }
 
@@ -277,31 +297,67 @@ function addressesOwner(m: Json, self: string): boolean {
   });
 }
 
+/** A chat of the list, with the times that say whether a range can hold any of it (NaN when Graph names none). */
+interface ListedChat {
+  key: string;
+  chat: QueuedChat;
+  created: number;
+  last: number;
+}
+
+/** An older load's place: the chat it is in (chatKey) and the day its walk has come down to, not yet read; no day at the chat's start. */
+const OLDER_POS_RE = /^([0-9a-f]{16})(?:@(\d{4}-\d{2}-\d{2}))?$/;
+
 /** A chat day's item id: the chat's id (which holds colons itself) and the day. */
 const CHAT_DAY_RE = /^(.+):(\d{4}-\d{2}-\d{2})$/;
 
 class ChatAdapter implements SyncAdapter {
-  constructor(private readonly account: SyncAccount, private readonly now: () => number, private readonly env: NodeJS.ProcessEnv) {}
+  readonly older: OlderItems = {
+    kind: "chat",
+    floor: (_stream, cursor) => {
+      const state = parseTeamsChatCursor(cursor);
+      return state === null ? null : Date.parse(state.floor);
+    },
+    page: (ctx) => this.olderPage(ctx),
+  };
+
+  /** The whole chat list, read once per run for an older load. */
+  private allChats: ListedChat[] | null = null;
+
+  constructor(private readonly account: SyncAccount, private readonly now: () => number, private readonly env: NodeJS.ProcessEnv, private readonly engine: Engine | null) {}
 
   streams(): string[] {
     return (this.account.services ?? []).includes(TEAMS_CHAT_SERVICE) ? [TEAMS_CHAT_STREAM] : [];
   }
 
+  /** No streams of its own: it ends the owner's run before anything is read when other people may read the source. */
+  async discoverStreams(): Promise<StreamDiscovery> {
+    if (this.account.memberId == null && this.engine !== null && !(await ownerOnlySource(this.engine, this.account.sourceId))
+      && (await readServesPolicy(this.engine)).several) {
+      return { ok: false, response: { class: "forbidden", status: 0, body: null, next: null, error: "the owner's own Teams chats sync only into an owner-only source; turn the source owner-only on" } };
+    }
+    return { ok: true, streams: [] };
+  }
+
   private retention(): number | null {
-    return retentionDays("chat", configInt(this.account, "retention_days", 0, 100_000), this.env);
+    return retentionDays("chat", accountKeepDays("chat", this.account.config), this.env);
   }
 
-  private historyDays(): number {
+  private firstFloor(): string {
     const days = configInt(this.account, "history_days", 1, TEAMS_MAX_HISTORY_DAYS) ?? TEAMS_HISTORY_DAYS;
-    const keep = this.retention();
-    return keep === null ? days : Math.min(days, keep);
+    return isoOf(firstFloor(this.account, "chat", days, this.env, this.now()));
   }
 
-  /** The earliest time anything is kept from: the first sync's floor, or retention's edge once later. */
+  /** The earliest time the live stream reads from: the first sync's floor, or retention's edge once later. */
   private floorMs(state: TeamsChatState): number {
     const keep = this.retention();
     const floor = Date.parse(state.floor);
     return keep === null ? floor : Math.max(floor, this.now() - keep * DAY_MS);
+  }
+
+  /** The earliest time a stored day may be from: the live floor, or the longer history chosen since. */
+  private renderFloorMs(state: TeamsChatState): number {
+    return Math.min(this.floorMs(state), historyLow(this.account, "chat", this.env, this.now()) ?? Number.POSITIVE_INFINITY);
   }
 
   private selfId(): string | null {
@@ -311,7 +367,7 @@ class ChatAdapter implements SyncAdapter {
 
   async page({ client, cursor, budget }: Parameters<SyncAdapter["page"]>[0]): Promise<PageResult> {
     const state = parseTeamsChatCursor(cursor)
-      ?? { v: 1 as const, floor: isoOf(this.now() - this.historyDays() * DAY_MS), marks: {}, queue: [], listing: null };
+      ?? { v: 1 as const, floor: this.firstFloor(), marks: {}, queue: [], listing: null };
     // A list still under way goes on while the queue has room for one more page of chats.
     if (state.queue.length === 0 || (state.listing !== null && state.queue.length + PAGE_SIZE <= MAX_QUEUE)) {
       const listed = await this.listChats(client, state);
@@ -348,7 +404,7 @@ class ChatAdapter implements SyncAdapter {
    * is gone) is one held item and leaves the queue; anything else ends the
    * run the way the engine reads it.
    */
-  private chatFailed(res: ConnectorResponse, chat: QueuedChat, through: (c: QueuedChat, items: SyncItem[]) => PageResult): PageResult {
+  private chatFailed<R>(res: ConnectorResponse, chat: QueuedChat, through: (c: QueuedChat, items: SyncItem[]) => R): R | Refused {
     if (res.class !== "forbidden" || res.status === 0) return res.class === "ok" ? invalid(res, "chat messages") : { ok: false, response: res };
     const item: SyncItem = {
       externalId: chatItemId(chat.id),
@@ -375,34 +431,20 @@ class ChatAdapter implements SyncAdapter {
     const editRound = fresh ? state.editsAt === undefined || now - Date.parse(state.editsAt) >= EDIT_CHECK_MS : state.editRound === true;
     const editsAt = fresh && editRound ? isoOf(now) : state.editsAt;
     const recent = now - EDIT_LOOKBACK_DAYS * DAY_MS;
-    let path: string | null = state.listing ?? `/v1.0/me/chats?$expand=lastMessagePreview&$top=${PAGE_SIZE}`;
+    let path: string | null = state.listing ?? CHAT_LIST_PATH;
     for (let p = 0; p < MAX_CHAT_LIST_PAGES && path !== null && queue.length + PAGE_SIZE <= MAX_QUEUE; p++) {
-      const res = await graphGet(client, path, { maxBytes: GRAPH_MAX_RESPONSE_BYTES });
-      if (res.class !== "ok") {
-        if (res.class !== "forbidden") return { response: res };
-        return {
-          response: {
-            ...res,
-            error: `Microsoft Graph refused the Teams chat list (HTTP ${res.status}): the app needs the delegated permission Chat.Read, `
-              + "consented for this account; see docs/connectors/MICROSOFT.md, Teams",
-          },
-        };
-      }
-      if (!isRecord(res.body) || !Array.isArray(res.body.value)) return { response: { ...res, class: "challenge", body: null, error: "unexpected chat list response" } };
-      for (const c of (res.body.value as unknown[]).filter(isRecord)) {
-        const id = str(c.id);
-        if (id === null || id.length > MAX_ID_CHARS || queued.has(id)) continue;
-        const last = timeMs(isRecord(c.lastMessagePreview) ? c.lastMessagePreview.createdDateTime : undefined);
+      const listed = await this.chatListPage(client, path);
+      if ("response" in listed) return listed;
+      for (const { key, chat, last } of listed.chats) {
+        if (queued.has(chat.id)) continue;
         if (!Number.isFinite(last) || last < floor) continue;
-        const mark = marks[chatKey(id)];
+        const mark = marks[key];
         if (mark !== undefined && last <= Date.parse(mark) && !(editRound && last >= recent)) continue;
-        queue.push(queuedChat(id, c));
-        queued.add(id);
+        queue.push(chat);
+        queued.add(chat.id);
         if (queue.length >= MAX_QUEUE) break;
       }
-      const next = res.body["@odata.nextLink"];
-      path = next === undefined ? null : graphLinkPath(next);
-      if (next !== undefined && path === null) return { response: { ...res, class: "challenge", body: null, error: "unexpected chat list next link" } };
+      path = listed.next;
     }
     // A full queue keeps the list's place: the listing resumes there once the queue drains.
     const listing = path;
@@ -413,13 +455,82 @@ class ChatAdapter implements SyncAdapter {
     };
   }
 
+  /** One page of the account's chat list, for the live rounds and the older loads alike. */
+  private async chatListPage(client: ConnectorClient, path: string): Promise<{ chats: ListedChat[]; next: string | null } | { response: ConnectorResponse }> {
+    const res = await graphGet(client, path, { maxBytes: GRAPH_MAX_RESPONSE_BYTES });
+    if (res.class !== "ok") {
+      if (res.class !== "forbidden") return { response: res };
+      return {
+        response: {
+          ...res,
+          error: `Microsoft Graph refused the Teams chat list (HTTP ${res.status}): the app needs the delegated permission Chat.Read, `
+            + "consented for this account; see docs/connectors/MICROSOFT.md, Teams",
+        },
+      };
+    }
+    if (!isRecord(res.body) || !Array.isArray(res.body.value)) return { response: { ...res, class: "challenge", body: null, error: "unexpected chat list response" } };
+    const chats: ListedChat[] = [];
+    for (const c of (res.body.value as unknown[]).filter(isRecord)) {
+      const id = str(c.id);
+      if (id === null || id.length > MAX_ID_CHARS) continue;
+      const last = timeMs(isRecord(c.lastMessagePreview) ? c.lastMessagePreview.createdDateTime : undefined);
+      chats.push({ key: chatKey(id), chat: queuedChat(id, c), created: timeMs(c.createdDateTime), last });
+    }
+    const link = res.body["@odata.nextLink"];
+    const next = link === undefined ? null : graphLinkPath(link);
+    if (link !== undefined && next === null) return { response: { ...res, class: "challenge", body: null, error: "unexpected chat list next link" } };
+    return { chats, next };
+  }
+
+  /** Every chat of the account by its key, an order no new message changes. */
+  private async listAllChats(client: ConnectorClient): Promise<ListedChat[] | { response: ConnectorResponse }> {
+    if (this.allChats !== null) return this.allChats;
+    const byKey = new Map<string, ListedChat>();
+    let path: string | null = CHAT_LIST_PATH;
+    for (let p = 0; path !== null; p++) {
+      if (p >= MAX_OLDER_LIST_PAGES) {
+        // Not read in part: the chats past the end would count as loaded.
+        return { response: { class: "challenge", status: 200, body: null, next: null, error: `the account lists more than ${MAX_OLDER_LIST_PAGES * PAGE_SIZE} chats` } };
+      }
+      const listed = await this.chatListPage(client, path);
+      if ("response" in listed) return listed;
+      for (const c of listed.chats) byKey.set(c.key, c);
+      path = listed.next;
+    }
+    return this.allChats = [...byKey.values()].sort((a, b) => (a.key < b.key ? -1 : 1));
+  }
+
+  /** One chat's days between `from` and `to`, or as many as the page has room for. */
+  private async olderPage({ client, from, to, pos, budget }: OlderPageContext): Promise<OlderPageResult> {
+    // The days both ends fall in are read whole, as a day page always holds its whole day.
+    const lo = dayStartMs(dayOf(from));
+    const top = dayStartMs(dayOf(to - 1)) + DAY_MS;
+    const all = await this.listAllChats(client);
+    if ("response" in all) return { ok: false, response: all.response };
+    const [, key, day] = OLDER_POS_RE.exec(pos ?? "") ?? [];
+    // A chat that ended before the range, or began after it, has nothing in it; one that is gone is not listed.
+    const [head, next] = all.filter(c => c.last >= lo && !(c.created >= top) && (key === undefined || c.key >= key));
+    const through = (items: SyncItem[]): OlderPageResult => ({ ok: true, items, pos: next?.key ?? null });
+    if (head === undefined) return through([]);
+    const at = head.key === key && day !== undefined ? dayStartMs(day) : Number.NaN;
+    const chat = { ...head.chat, detected: true, lo: isoOf(lo), hi: isoOf(at > lo && at < top ? at : top) };
+    const walked = await this.walk(client, chat, budget);
+    if ("response" in walked) {
+      if (walked.response.status === 404 || walked.response.status === 410) return through([]);
+      return this.chatFailed(walked.response, chat, (_chat, items) => through(items));
+    }
+    // A day with no message left to show is no deletion here: the live stream follows those.
+    // Nor is anything left below the range's first day, however much that day holds.
+    return walked.finished || Date.parse(walked.hi!) <= lo ? through(walked.items) : { ok: true, items: walked.items, pos: `${head.key}@${walked.hi!.slice(0, 10)}` };
+  }
+
   /** One held chat day: that day of the chat is read again whole. */
   async refetch({ client, externalId, cursor }: RefetchContext): Promise<RefetchResult | null> {
     const [, chatId, day] = CHAT_DAY_RE.exec(externalId) ?? [];
     const state = parseTeamsChatCursor(await cursor(TEAMS_CHAT_STREAM));
     if (chatId === undefined || day === undefined || state === null) return null;
     const lo = dayStartMs(day);
-    if (lo < dayStartMs(dayOf(this.floorMs(state)))) return { kind: "released" };
+    if (lo < dayStartMs(dayOf(this.renderFloorMs(state)))) return { kind: "released" };
     const res = await graphGet(client, `/v1.0/chats/${enc(chatId)}`, { maxBytes: GRAPH_MAX_RESPONSE_BYTES });
     if (res.class !== "ok") return { kind: "failed", response: res };
     if (!isRecord(res.body)) return { kind: "failed", response: { ...res, class: "challenge", body: null, error: "unexpected chat response" } };
@@ -430,11 +541,17 @@ class ChatAdapter implements SyncAdapter {
 
   /** Which days of a chat changed since its watermark, and the watermark to commit after. */
   private async detect(client: ConnectorClient, chat: QueuedChat, state: TeamsChatState): Promise<QueuedChat | { response: ConnectorResponse }> {
-    const floor = this.floorMs(state);
+    const liveFloor = this.floorMs(state);
+    const floor = this.renderFloorMs(state);
     const base = `/v1.0/chats/${enc(chat.id)}/messages?$top=`;
     const order = `&$orderby=${enc("lastModifiedDateTime desc")}`;
-    const since = state.marks[chatKey(chat.id)] ?? null;
-    const everything = (mark: string | null): QueuedChat => ({ ...chat, detected: true, mark, days: null, lo: isoOf(dayStartMs(dayOf(floor))), hi: null });
+    // A chat quiet since before the live floor has no watermark. Once older days of it may be stored, what
+    // changed since that floor is looked up, not all of it read down to the longer history's start.
+    const known = state.marks[chatKey(chat.id)];
+    const since = known ?? (floor < liveFloor ? state.floor : null);
+    // A chat read for the first time starts at the live floor; what lies before it is the older load's.
+    const lowest = known === undefined ? liveFloor : floor;
+    const everything = (mark: string | null): QueuedChat => ({ ...chat, detected: true, mark, days: null, lo: isoOf(dayStartMs(dayOf(lowest))), hi: null });
     if (since === null) {
       const res = await graphGet(client, `${base}1${order}`, { maxBytes: GRAPH_MAX_RESPONSE_BYTES });
       if (res.class !== "ok") return { response: res };
@@ -586,5 +703,5 @@ class ChatAdapter implements SyncAdapter {
 }
 
 export function teamsChatAdapter(account: SyncAccount, opts: Partial<AdapterContext> = {}): SyncAdapter {
-  return new ChatAdapter(account, opts.now ?? Date.now, opts.env ?? process.env);
+  return new ChatAdapter(account, opts.now ?? Date.now, opts.env ?? process.env, opts.engine ?? null);
 }

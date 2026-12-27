@@ -203,6 +203,15 @@ export async function conversationOwner(engine: Engine, sourceId: string, env: N
   return { member, voiceImportOnly, names: [...names], emails: [...new Set(identity.identifiers.map((i) => i.value))] };
 }
 
+/** Whether `sourceId` is the brain owner's, or nobody's in particular: MEMRAIN_OWNER_NAMES names the person writing there only then. */
+export async function brainOwnersSource(engine: Pick<Engine, "query">, sourceId: string): Promise<boolean> {
+  const holder = await sourceHolder(engine, sourceId);
+  if (holder !== null) return holder === await ownerMemberId(engine);
+  // scope: operator-only whether a member connected an account into this one source, by its id
+  const r = await engine.query(`SELECT 1 FROM connector_accounts WHERE source_id = $1 AND member_id IS NOT NULL LIMIT 1`, [sourceId]);
+  return sourceId === "default" || r.rows.length === 0;
+}
+
 /**
  * The legacy n8n import's principal, when it may stand for the owner's own
  * import: no principal (an internal or pre-principal write), the operator, or

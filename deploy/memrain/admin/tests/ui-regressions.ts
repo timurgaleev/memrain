@@ -1021,26 +1021,41 @@ try {
     assert.deepEqual(automation.posts, [{ path: `/admin/api/connectors/accounts/${mail.id}/mail-tiers`, body: { mail_tiers: "none" } }]);
   });
   await check("Connections counts a Gmail account's older mail, says its mail is also kept longer, and only then loads it", "connections", async (page) => {
-    const mail = account({ id: "2a3b4c5d-6e7f-4a8b-9c0d-1e2f3a4b5c6d", source_id: "mail", services: ["gmail"], account_label: "mail@example.test", mail_tiers: "record", mail_history_days: 90 });
+    const mail = account({ id: "2a3b4c5d-6e7f-4a8b-9c0d-1e2f3a4b5c6d", source_id: "mail", services: ["gmail"], account_label: "mail@example.test", mail_tiers: "record", history_days: 90 });
     automation.reset(scenario({ accounts: [mail] }));
     await manage(page, "mail@example.test");
-    await page.getByRole("button", { name: "About Mail history" }).waitFor();
-    await page.getByRole("button", { name: "Change the mail history of mail@example.test" }).click();
-    const dialog = page.getByRole("dialog", { name: "Mail history of mail@example.test" });
-    await dialog.getByText("A conversation is deleted 180 days after its last message.", { exact: false }).waitFor();
+    await page.getByRole("button", { name: "About How far back" }).waitFor();
+    await page.getByRole("button", { name: "Change how far back mail@example.test goes" }).click();
+    const dialog = page.getByRole("dialog", { name: "How far back mail@example.test goes" });
+    await dialog.getByText("Memrain deletes its copy 180 days after the last activity.", { exact: false }).waitFor();
     assert.equal(await dialog.getByRole("button", { name: "Save", exact: true }).isDisabled(), true);
-    await dialog.getByLabel("Load mail from the last").selectOption({ label: "3 years" });
+    await dialog.getByLabel("Load mail from").selectOption({ label: "The last 3 years" });
     // The first answer is part of a long count; the dialog asks again on its own.
     await dialog.getByText("2,727").waitFor();
     await dialog.getByText("about $0.16").waitFor();
-    await dialog.getByText("keeps this account's mail for 3 years", { exact: false }).waitFor();
-    if (shots) await page.screenshot({ path: `${shots}/mail-history.png` });
-    const path = `/admin/api/connectors/accounts/${mail.id}/mail-history`;
+    await dialog.getByText("keeps that copy for 3 years instead", { exact: false }).waitFor();
+    if (shots) await page.screenshot({ path: `${shots}/history-gmail.png` });
+    const path = `/admin/api/connectors/accounts/${mail.id}/history`;
     assert.deepEqual(automation.posts, [{ path: `${path}/preview`, body: { days: 1095 } }, { path: `${path}/preview`, body: { days: 1095 } }]);
     await dialog.getByRole("button", { name: "Load and keep 3 years" }).click();
-    await page.getByText("Mail of the last 3 years loads for mail@example.test from the next sync on", { exact: false }).waitFor();
+    await page.getByText("mail@example.test loads the last 3 years of mail from the next sync on", { exact: false }).waitFor();
     assert.deepEqual(automation.posts.at(-1), { path, body: { days: 1095, revision: "rev-mail", keep_days: 1095 } });
     await page.getByText(/^Last 3 years/).waitFor();
+  });
+  await check("Connections offers the same choice for Outlook mail, without a count, and names the date it goes back to", "connections", async (page) => {
+    const mail = account({ id: "2a3b4c5d-6e7f-4a8b-9c0d-1e2f3a4b5c6e", provider: "microsoft", source_id: "mail", services: ["outlook_mail"], account_label: "work@example.test", history_days: 90, history_since: null });
+    automation.reset(scenario({ accounts: [mail] }));
+    await manage(page, "work@example.test");
+    await page.getByText(/^Last 90 days/).waitFor();
+    await page.getByRole("button", { name: "Change how far back work@example.test goes" }).click();
+    const dialog = page.getByRole("dialog", { name: "How far back work@example.test goes" });
+    await dialog.getByLabel("Load mail from").selectOption({ label: "The last year" });
+    await dialog.getByText("up to 2,000 a day", { exact: false }).waitFor();
+    if (shots) await page.screenshot({ path: `${shots}/history-outlook.png` });
+    await dialog.getByRole("button", { name: "Load and keep 1 year" }).click();
+    await page.getByText("work@example.test loads the last year of mail", { exact: false }).waitFor();
+    assert.deepEqual(automation.posts, [{ path: `/admin/api/connectors/accounts/${mail.id}/history`, body: { days: 365, revision: "rev-now", keep_days: 365 } }]);
+    await page.getByText(/^Since /).waitFor();
   });
   await check("A bring-your-own app shows the callback to register and saves its client", "connections", async (page) => {
     automation.reset(scenario({ accounts: [] }));
@@ -1055,7 +1070,7 @@ try {
     assert.deepEqual(automation.posts, [{ path: "/admin/api/connectors/google/client", body: { client_id: "byo-client.apps.example.test", client_secret: "byo-secret" } }]);
     assert.equal(await page.getByLabel("Client secret").inputValue(), "");
   });
-  await check("The calendar picker keeps primary on and saves the chosen calendars and history window", "connections", async (page) => {
+  await check("The calendar picker keeps primary on and saves the chosen calendars", "connections", async (page) => {
     automation.reset(scenario());
     await manage(page, OWNER);
     await page.getByRole("button", { name: `Choose calendars for ${OWNER}` }).click();
@@ -1067,25 +1082,13 @@ try {
     assert.equal(await picker.getByRole("checkbox", { name: /^Holidays/ }).isChecked(), true);
     await picker.getByRole("checkbox", { name: /^Team/ }).check();
     await picker.getByRole("checkbox", { name: /^Holidays/ }).uncheck();
-    const days = page.getByLabel("History window in days");
-    assert.equal(await days.inputValue(), "90");
-    await days.fill("30");
     await page.getByRole("button", { name: "Save calendars" }).click();
     await page.getByText(`Saved: 2 calendars sync for ${OWNER}`, { exact: false }).waitFor();
     assert.deepEqual(automation.posts, [{
       path: `/admin/api/connectors/accounts/${account().id}/calendars`,
-      body: { calendars: ["team@group.calendar.example.test"], history_days: 30 },
+      body: { calendars: ["team@group.calendar.example.test"] },
     }]);
     assert.equal(await page.getByRole("group", { name: "Calendars to sync" }).count(), 0);
-  });
-  await check("The calendar picker refuses a history window outside 1 to 3650 days without posting", "connections", async (page) => {
-    automation.reset(scenario());
-    await manage(page, OWNER);
-    await page.getByRole("button", { name: `Choose calendars for ${OWNER}` }).click();
-    await page.getByLabel("History window in days").fill("0");
-    assert.equal(await page.getByRole("button", { name: "Save calendars" }).isDisabled(), true);
-    await page.getByRole("button", { name: "Cancel" }).click();
-    assert.deepEqual(automation.posts, []);
   });
   await check("Slack connects with a pasted bot token into a chat source, private channels left unticked", "connections", async (page) => {
     automation.reset(scenario({ providers: [SLACK], accounts: [], sources: [{ id: "default", kind: "other" }, { id: "team-chat", kind: "chat" }] }));
@@ -1114,10 +1117,9 @@ try {
     assert.equal(await picker.getByRole("checkbox", { name: /^#random/ }).isDisabled(), true);
     await picker.getByText("/invite", { exact: false }).first().waitFor();
     await general.check();
-    await page.getByLabel("History window in days").fill("30");
     await page.getByRole("button", { name: "Save channels" }).click();
     await page.getByText(`Saved: 1 channel syncs for ${team}`, { exact: false }).waitFor();
-    assert.deepEqual(automation.posts, [{ path: `/admin/api/connectors/accounts/${account().id}/channels`, body: { channels: ["C0GENERAL1"], history_days: 30 } }]);
+    assert.deepEqual(automation.posts, [{ path: `/admin/api/connectors/accounts/${account().id}/channels`, body: { channels: ["C0GENERAL1"] } }]);
   });
   await check("The owner's own Slack lists every conversation he is in and saves the ones he skips", "connections", async (page) => {
     const me = "Example Team (@owner)";
@@ -1404,9 +1406,9 @@ try {
       body: { source_id: "files", services: ["sharepoint", "onedrive"], account_id: account().id },
     }]);
   });
-  await check("Microsoft adds Teams chats or transcripts on their own, each into a source of its kind", "connections", async (page) => {
+  await check("Microsoft adds Teams chats or transcripts on their own, each into a source of its kind, chats only into one only for you", "connections", async (page) => {
     automation.reset(scenario({ providers: [MICROSOFT], accounts: [],
-      sources: [{ id: "me-mail", kind: "mailbox" }, { id: "work-teams", kind: "chat" }, { id: "work-transcripts", kind: "meeting" }] }));
+      sources: [{ id: "me-mail", kind: "mailbox" }, { id: "open-chats", kind: "chat", owner_only: false }, { id: "work-teams", kind: "chat", owner_only: true }, { id: "work-transcripts", kind: "meeting" }] }));
     await openTab(page, "Add account");
     const panel = page.getByRole("region", { name: "Microsoft" });
     const read = panel.getByRole("group", { name: "Read" });
@@ -1414,6 +1416,7 @@ try {
     assert.deepEqual(await panel.getByLabel("Save into").locator("option").allTextContents(), ["work-transcripts"]);
     await read.getByRole("radio", { name: "Teams chats" }).check();
     assert.deepEqual(await panel.getByLabel("Save into").locator("option").allTextContents(), ["work-teams"]);
+    await panel.getByText("It reads every chat you are in, one-to-one chats included, so it is saved only into a source nobody but you can read.").waitFor();
     await page.route("https://accounts.example.test/**", (r) => r.fulfill({ contentType: "text/html", body: "<p>Provider consent page</p>" }));
     await panel.getByRole("button", { name: "Add Teams" }).click();
     await page.waitForURL("https://accounts.example.test/**");

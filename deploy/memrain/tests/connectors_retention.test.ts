@@ -8,7 +8,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { storageEngines } from "./helpers/storage-engines.ts";
-import { putPage, restorePage } from "../src/core/pages.ts";
+import { deletePage, putPage, restorePage } from "../src/core/pages.ts";
 import { purgeDeletedPages } from "../src/core/pages-purge.ts";
 import { mirrorPage } from "../src/core/page-index.ts";
 import { registerSource } from "../src/core/sources.ts";
@@ -29,6 +29,7 @@ import {
   softDeleteUpstreamPage,
   sweepRetention,
 } from "../src/core/connectors/retention.ts";
+import { synthesizeConceptsPhase } from "../src/core/synthesis/concepts.ts";
 import { createAccount } from "../src/core/connectors/accounts.ts";
 import { confirmHeldDeletes, rejectHeldDeletes, RunEnded } from "../src/core/connectors/sync-store.ts";
 import { currentProblems } from "../src/core/notifications/store.ts";
@@ -592,6 +593,98 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     // After the purge only the retired fact still holds the text.
     await purgeDeletedPages(e, 0);
     expect(await rowsContaining(e, canary)).toEqual(["entity_facts"]);
+  });
+
+  describe("a concept page an upstream deletion hid", () => {
+    const slug = "concepts/pricing";
+    const pricingAtom = (ref: string, title: string) => db.storage.engine().query(
+      `INSERT INTO synth_atoms (atom_key, source_ref, source_kind, source_hash, title, body, concepts, model_id)
+       VALUES ($1, $2, 'document', 'abcdabcdabcdabcd', $3, $3, '["pricing"]', 'test-model')`, [`key ${title}`, ref, title]);
+    const ingestAtom = async (id: string, title: string) => {
+      const known = (await db.storage.engine().query<{ id: string }>("SELECT id FROM documents WHERE source_id = 'inbox'")).rows.map(r => r.id);
+      const page = await ingest(mailPage(id, "plainwords"));
+      const doc = (await db.storage.engine().query<{ id: string }>(
+        "SELECT id FROM documents WHERE source_id = 'inbox' AND source_path LIKE 'page://%' AND id <> ALL($1::text[])", [known])).rows[0]!.id;
+      await pricingAtom(doc, title);
+      return page;
+    };
+    const concepts = () => synthesizeConceptsPhase(db.storage.engine(), { storage: db.storage, maxConcepts: 0 });
+    const conceptPage = async () => (await db.storage.engine().query<{ deleted: boolean; markdown_body: string }>(
+      "SELECT deleted_at IS NOT NULL AS deleted, markdown_body FROM pages WHERE slug = $1", [slug])).rows[0];
+
+    it("comes back from the atoms left, with nothing of the deleted item, as often as items go", async () => {
+      const e = db.storage.engine();
+      const [first, second] = ["goneatomone11", "goneatomtwo22"];
+      for (const id of ["a", "b"]) {
+        await e.query("INSERT INTO documents (id, source_path, source_id) VALUES ($1, $2, 'default')", [`doc_${id}`, `/vault/${id}.md`]);
+        await pricingAtom(`doc_${id}`, `Kept ${id}`);
+      }
+      const one = await ingestAtom("c1", first);
+      const two = await ingestAtom("c2", second);
+      await concepts();
+      expect((await conceptPage())?.markdown_body).toContain(first);
+
+      for (const [page, gone] of [[one, first], [two, second]] as const) {
+        await softDeleteUpstreamPage(db.storage, scope, { slug: page.slug });
+        expect((await conceptPage())?.deleted).toBe(true);
+        const r = await concepts();
+        expect(r).toMatchObject({ skippedDeleted: 0, pagesHeld: 0, pagesWritten: 1 });
+        const back = await conceptPage();
+        expect(back?.deleted).toBe(false);
+        expect(back?.markdown_body).toContain("Kept a");
+        // The history the hidden page kept would hold the deleted item's text for good.
+        expect(await rowsContaining(e, gone)).toEqual([]);
+      }
+    });
+
+    it("stays deleted when a person deleted it, and kept when a person edited it", async () => {
+      const e = db.storage.engine();
+      for (const id of ["a", "b"]) {
+        await e.query("INSERT INTO documents (id, source_path, source_id) VALUES ($1, $2, 'default')", [`doc_${id}`, `/vault/${id}.md`]);
+        await pricingAtom(`doc_${id}`, `Kept ${id}`);
+      }
+      const page = await ingestAtom("c3", "Third");
+      await concepts();
+      await putPage(db.storage, { slug, markdown_body: "My own words.", written_by: "mcp", written_by_principal: "member:alice" });
+      await softDeleteUpstreamPage(db.storage, scope, { slug: page.slug });
+      expect((await concepts()).pagesHeld).toBe(1);
+      expect(await conceptPage()).toEqual({ deleted: false, markdown_body: "My own words." });
+      await deletePage(db.storage, slug, "mcp", undefined, { writtenByPrincipal: "member:alice" });
+      expect((await concepts()).skippedDeleted).toBe(1);
+      expect((await conceptPage())?.deleted).toBe(true);
+    });
+
+    it("stays deleted when a person's delete claims the connector's writer name", async () => {
+      const e = db.storage.engine();
+      for (const id of ["a", "b"]) {
+        await e.query("INSERT INTO documents (id, source_path, source_id) VALUES ($1, $2, 'default')", [`doc_${id}`, `/vault/${id}.md`]);
+        await pricingAtom(`doc_${id}`, `Kept ${id}`);
+      }
+      await concepts();
+      await deletePage(db.storage, slug, "connector-delete", undefined, { writtenByPrincipal: "member:alice" });
+      expect((await concepts()).skippedDeleted).toBe(1);
+      expect((await conceptPage())?.deleted).toBe(true);
+    });
+
+    it("leaves a page a person took back while the rebuild was being written", async () => {
+      const e = db.storage.engine();
+      for (const id of ["a", "b", "c", "d", "e"]) {
+        await e.query("INSERT INTO documents (id, source_path, source_id) VALUES ($1, $2, 'default')", [`doc_${id}`, `/vault/${id}.md`]);
+        await pricingAtom(`doc_${id}`, `Kept ${id}`);
+      }
+      const page = await ingestAtom("c4", "Fourth");
+      await concepts();
+      await softDeleteUpstreamPage(db.storage, scope, { slug: page.slug });
+      const model = "eu.anthropic.claude-haiku-4-5-20251001-v1:0";
+      const r = await synthesizeConceptsPhase(e, { storage: db.storage, modelId: model, llmFn: async () => {
+        await putPage(db.storage, { slug, markdown_body: "Mine now.", written_by: "connector-delete", written_by_principal: "member:alice" });
+        return { text: "Narrative", modelId: model, usage: { inputTokens: 20, outputTokens: 10 } };
+      } });
+      expect(r.pagesWritten).toBe(0);
+      expect(r.errors.join()).toContain("concepts/pricing");
+      expect(await conceptPage()).toEqual({ deleted: false, markdown_body: "Mine now." });
+      expect((await e.query("SELECT 1 FROM page_versions WHERE slug = $1", [slug])).rows.length).toBeGreaterThan(1);
+    });
   });
 
   it("takes the chronicle rows and chunk facts drawn from an item deleted upstream with its documents", async () => {

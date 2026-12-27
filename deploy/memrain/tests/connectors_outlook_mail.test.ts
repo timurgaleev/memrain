@@ -14,7 +14,8 @@
  *     the conversation is left, soft-deletes its page through the upstream
  *     deletion path and its mass-delete guard;
  *   - a lost sync state (410 syncStateNotFound) re-lists the window, writing
- *     nothing twice; a 429 past the wait cap stops the run with its cursor
+ *     nothing twice; a longer history chosen later is loaded beside the live
+ *     rounds, resumes, and never deletes; a 429 past the wait cap stops the run with its cursor
  *     kept; a refused refresh parks the account for a reconnect.
  */
 import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
@@ -31,6 +32,7 @@ import { ProviderRegistry } from "../src/core/connectors/providers.ts";
 import { readCursor } from "../src/core/connectors/sync-store.ts";
 import { runConnectorSync } from "../src/core/connectors/sync-engine.ts";
 import { connectorRuntime } from "../src/core/connectors/runtime.ts";
+import { olderStream } from "../src/core/connectors/older.ts";
 import { accountRef, shortHash } from "../src/core/connectors/model.ts";
 import { OUTLOOK_MAIL_MAX_CONVERSATION_BYTES, OUTLOOK_MAIL_SERVICE, outlookMailStream, parseOutlookMailCursor } from "../src/core/connectors/microsoft/mail.ts";
 import { _resetLimitersForTesting } from "../src/core/connectors/limiter.ts";
@@ -368,6 +370,162 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(`${held.held_reason} ${held.last_error}`).toContain("too_large");
       expect(await livePages(e)).not.toContain(SLUG_B);
       expect(await livePages(e)).toContain(SLUG_A);
+    } finally { await db.close(); }
+  });
+
+  /** A message of an invented conversation, received `days` before T0. */
+  const mail = (id: string, conv: string, days: number, text: string, folder = "inbox"): GraphMessage => ({
+    ...structuredClone(OUTLOOK_FIXTURES.newMail as GraphMessage), id, "conversationId": conv, "parentFolderId": FOLDERS[folder]!,
+    "receivedDateTime": gd(T0 - days * DAY), "sentDateTime": gd(T0 - days * DAY), "internetMessageId": `<${id}@example.net>`, "changeKey": `ck-${id}`,
+    "subject": `Subject ${conv}`, "body": { contentType: "text", content: text },
+  });
+  /** A chosen start, with a keep time past it. */
+  const back = (days: number) => ({ history_from: new Date(T0 - days * DAY).toISOString(), retention_days: days + 30 });
+  const olderCursor = async (e: Engine, id: string) => JSON.parse((await readCursor(e, id, olderStream(INBOX)))!) as { covered: number; range: unknown };
+  const bodyOf = async (e: Engine, conv: string) =>
+    (await e.query<{ markdown_body: string }>(`SELECT p.markdown_body FROM pages p JOIN connector_items i ON i.page_slug = p.slug WHERE i.external_id = $1 AND p.deleted_at IS NULL`, [conv])).rows[0]?.markdown_body ?? null;
+
+  it("a longer history chosen later loads the older conversations beside the live rounds, and deletes nothing", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const id = await connected(db.storage);
+      const w = outlookWorld();
+      w.messages.push(mail("p1", "conv-P", 200, "Older inbox text."), mail("q1", "conv-Q", 300, "Older sent text.", "sentitems"), mail("z1", "conv-Z", 400, "Before the chosen start."));
+      await run(db.storage, w, id);
+      expect(await items(e, id)).toEqual(STORED);
+      const live = [await readCursor(e, id, INBOX), await readCursor(e, id, SENT)];
+
+      await setAccountConfig(e, id, back(365));
+      const result = await run(db.storage, w, id);
+      expect(result.status).toBe("success");
+      expect(await items(e, id)).toEqual([...STORED, "conv-OLD", "conv-P", "conv-Q"].sort());
+      expect(result.counts.deletions_applied + result.counts.deletions_held).toBe(0);
+      expect([await readCursor(e, id, INBOX), await readCursor(e, id, SENT)]).toEqual(live);
+      expect(await olderCursor(e, id)).toMatchObject({ covered: T0 - 365 * DAY, range: null });
+      w.calls.length = 0;
+      expect((await run(db.storage, w, id)).status).toBe("nothing_new");
+      expect(w.calls.some(c => c.url.pathname.endsWith("/inbox/messages"))).toBe(false);
+    } finally { await db.close(); }
+  });
+
+  it("an older load cut short by the item cap goes on where it stopped and reads no conversation twice", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const id = await connected(db.storage);
+      const w = outlookWorld();
+      const older = Array.from({ length: 7 }, (_, i) => `conv-P${i}`);
+      older.forEach((conv, i) => w.messages.push(mail(`p${i}`, conv, 200 + i, `Older text ${i}.`), mail(`pp${i}`, conv, 220 + i, `Older start ${i}.`)));
+      await run(db.storage, w, id);
+      await setAccountConfig(e, id, back(365));
+      w.calls.length = 0;
+      const env = { ...ENV, MEMRAIN_CONNECTOR_MAX_ITEMS_PER_RUN: "3" };
+      const first = await run(db.storage, w, id, env);
+      expect(first.stop_reason).toBe("item_cap_reached");
+      expect(await olderCursor(e, id)).toMatchObject({ range: { from: T0 - 365 * DAY, pos: expect.stringMatching(/^\d+$/) } });
+      for (let i = 0; i < 5; i++) await run(db.storage, w, id, env);
+      expect(await olderCursor(e, id)).toMatchObject({ covered: T0 - 365 * DAY, range: null });
+      expect(await items(e, id)).toEqual([...STORED, "conv-OLD", ...older].sort());
+      expect(conversationCalls(w).sort()).toEqual(["conv-OLD", ...older].sort());
+    } finally { await db.close(); }
+  });
+
+  it("a stored conversation gets its older messages, and new mail on it keeps them", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const id = await connected(db.storage);
+      const w = outlookWorld();
+      w.messages.push(mail("m1", "conv-M", 200, "How it began."), mail("m2", "conv-M", 10, "How it went on."));
+      await run(db.storage, w, id);
+      expect(await bodyOf(e, "conv-M")).not.toContain("How it began.");
+      await setAccountConfig(e, id, back(365));
+      await run(db.storage, w, id);
+      expect(await bodyOf(e, "conv-M")).toContain("How it began.");
+      expect(await bodyOf(e, "conv-M")).toContain("How it went on.");
+      addMessage(w, mail("m3", "conv-M", -1, "The newest word."));
+      await run(db.storage, w, id, ENV, T0 + DAY);
+      for (const text of ["How it began.", "How it went on.", "The newest word."]) expect(await bodyOf(e, "conv-M")).toContain(text);
+      // A shorter history chosen later takes no stored text away.
+      await setAccountConfig(e, id, { history_from: new Date(T0 - 30 * DAY).toISOString() });
+      addMessage(w, mail("m4", "conv-M", -2, "One more word."));
+      await run(db.storage, w, id, ENV, T0 + 2 * DAY);
+      for (const text of ["How it began.", "One more word."]) expect(await bodyOf(e, "conv-M")).toContain(text);
+      // Nor does the keep time moving past the conversation's start while it goes on.
+      await run(db.storage, w, id, ENV, T0 + 249 * DAY);
+      addMessage(w, mail("m5", "conv-M", -250, "Much later."));
+      await run(db.storage, w, id, ENV, T0 + 250 * DAY);
+      for (const text of ["How it began.", "Much later."]) expect(await bodyOf(e, "conv-M")).toContain(text);
+    } finally { await db.close(); }
+  });
+
+  it("a shorter choice while the first listing runs leaves out what lies before it, and a longer one loads it", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const id = await connected(db.storage);
+      const w = outlookWorld();
+      w.messages.push(...Array.from({ length: 4 }, (_, i) => mail(`o${i}`, `conv-O${i}`, 200 + i, `Older text ${i}.`)));
+      await setAccountConfig(e, id, back(365));
+      const env = { ...ENV, MEMRAIN_CONNECTOR_MAX_ITEMS_PER_RUN: "1" };
+      await run(db.storage, w, id, env);
+      await setAccountConfig(e, id, { history_from: new Date(T0 - 30 * DAY).toISOString() });
+      for (let i = 0; i < 3; i++) await run(db.storage, w, id);
+      await setAccountConfig(e, id, back(365));
+      for (let i = 0; i < 2; i++) await run(db.storage, w, id);
+      expect(await items(e, id)).toEqual(expect.arrayContaining(["conv-O0", "conv-O1", "conv-O2", "conv-O3"]));
+      expect(await olderCursor(e, id)).toMatchObject({ covered: T0 - 365 * DAY, range: null });
+    } finally { await db.close(); }
+  });
+
+  it("a lost sync state after a longer choice starts at the stored floor, not at the chosen start", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const id = await connected(db.storage);
+      const w = outlookWorld();
+      await run(db.storage, w, id);
+      await setAccountConfig(e, id, back(365));
+      await run(db.storage, w, id);
+      w.delta = url => (url.searchParams.has("$deltatoken") ? { status: 410, body: OUTLOOK_FIXTURES.error410SyncState } : undefined);
+      w.calls.length = 0;
+      await run(db.storage, w, id, ENV, T0 + DAY);
+      const floor = `receivedDateTime ge ${gd(T0 - 90 * DAY)}`;
+      expect(deltaCalls(w).filter(u => u.searchParams.has("$filter")).map(u => u.searchParams.get("$filter"))).toEqual([floor, floor]);
+      expect(w.calls.filter(c => c.url.pathname.endsWith("/inbox/messages")).map(c => c.url.searchParams.get("$filter"))).toEqual([floor]);
+      expect((await cursorOf(e, id))!.floorMs).toBe(T0 - 90 * DAY);
+      expect(await items(e, id)).toEqual([...STORED, "conv-OLD"].sort());
+    } finally { await db.close(); }
+  });
+
+  it("a conversation that age deleted comes back once the keep time is longer", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const id = await connected(db.storage, { ...back(365), retention_days: 30 });
+      const w = outlookWorld();
+      await run(db.storage, w, id);
+      expect(deltaCalls(w)[0]!.searchParams.get("$filter")).toBe(`receivedDateTime ge ${gd(Math.ceil((T0 - 30 * DAY) / DAY) * DAY)}`);
+      await run(db.storage, w, id, ENV, T0 + 15 * DAY);
+      expect((await e.query(`SELECT slug FROM pages WHERE slug = $1`, [SLUG_B])).rows).toHaveLength(0);
+      await setAccountConfig(e, id, { retention_days: 365 });
+      const result = await run(db.storage, w, id, ENV, T0 + 15 * DAY);
+      expect(result.counts.deletions_applied).toBe(0);
+      expect(await livePages(e)).toContain(SLUG_B);
+      expect(await items(e, id)).toContain("conv-OLD");
+    } finally { await db.close(); }
+  });
+
+  it("a first sync after the choice reads from the chosen start", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const id = await connected(db.storage, back(365));
+      const w = outlookWorld();
+      await run(db.storage, w, id);
+      expect(deltaCalls(w)[0]!.searchParams.get("$filter")).toBe(`receivedDateTime ge ${gd(T0 - 365 * DAY)}`);
+      expect(await items(e, id)).toEqual([...STORED, "conv-OLD"].sort());
     } finally { await db.close(); }
   });
 

@@ -64,7 +64,8 @@ const SERVICE_NAMES: Record<string, string> = {
 };
 
 /** "Google Drive", "Gmail", or the provider's name: what the owner calls the connector. */
-export function connectorName(provider: string, sourceKind: string): string {
+export function connectorName(provider: string, sourceKind: string, services: readonly string[] = []): string {
+  if (provider === "microsoft" && services.includes("sharepoint")) return services.includes("onedrive") ? "OneDrive and SharePoint" : "SharePoint";
   return SERVICE_NAMES[`${provider}:${sourceKind}`] ?? PROVIDERS[provider] ?? "A connector";
 }
 
@@ -97,9 +98,9 @@ async function connectorParts(engine: Engine, accountId: string): Promise<Connec
   if (!/^[0-9a-f-]{36}$/i.test(accountId)) return null;
   // scope: operator-only the owner's alert names the connector by provider and kind and its member by name, never by address
   const r = await engine.query<{
-    provider: string; kind: string; member_id: string | null; display_name: string | null; since: string | null; last_success_at: string | null;
+    provider: string; kind: string; services: string[]; member_id: string | null; display_name: string | null; since: string | null; last_success_at: string | null;
   }>(
-    `SELECT a.provider, s.kind, a.member_id, m.display_name,
+    `SELECT a.provider, s.kind, a.services, a.member_id, m.display_name,
             GREATEST(a.last_success_at, a.updated_at, a.created_at)::text AS since,
             a.last_success_at::text AS last_success_at
        FROM connector_accounts a JOIN sources s ON s.id = a.source_id
@@ -112,7 +113,7 @@ async function connectorParts(engine: Engine, accountId: string): Promise<Connec
   // A display name goes out to chat channels as is, so only a plain one; otherwise the member's id.
   const shown = row.display_name?.trim() ?? "";
   const member = row.member_id === null ? null : PLAIN_NAME.test(shown) ? shown : row.member_id;
-  return { name: connectorName(row.provider, row.kind), member, since: row.since, synced: row.last_success_at !== null };
+  return { name: connectorName(row.provider, row.kind, row.services), member, since: row.since, synced: row.last_success_at !== null };
 }
 
 /** "Gmail", or "zoe's Gmail" for a member's account. */

@@ -36,7 +36,9 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
 import { getSource } from "../sources.ts";
+import { readServesPolicy } from "../caller-access.ts";
 import { ownerOnlySource } from "../owner-only.ts";
+import { readsPrivateChats } from "./private-chats.ts";
 import { heldByMember } from "../member-sources.ts";
 import { ownerMemberId } from "../brain-owner.ts";
 import { applyConnectPlacement, approveConnectPlacement, CollectionError, type ConnectPlacement } from "../collections.ts";
@@ -158,7 +160,7 @@ const MESSAGES: Record<ConnectErrorCode, string> = {
   service_not_allowed: "a member cannot connect this service",
   mixed_kinds: "one connect reads one kind of data; connect mail, calendar and files one at a time",
   service_combination: "a person's own token is connected on its own, never beside the app's services",
-  source_not_owner_only: "your own Slack reads your direct messages: connect it only into an owner-only source (memrain sources owner-only <source> on)",
+  source_not_owner_only: "your own Slack and your Teams chats hold your direct messages: connect them only into an owner-only source (memrain sources owner-only <source> on)",
   account_not_owned: "this account was connected by someone else; nothing was changed",
   member_source: "this source is a member's own; only that member connects accounts to it",
   prior_consent_scopes: "this account already granted the app permissions a member cannot connect with; an administrator must remove the app's extra permissions first",
@@ -187,6 +189,18 @@ export const MEMBER_SERVICES: Readonly<Record<string, readonly string[]>> = {
 /** Whether a connect of `services` asks for the signed-in person's own token (ProviderService.userToken). */
 function userTokenGrant(provider: ConnectorProvider, services: readonly string[]): boolean {
   return services.some((s) => Object.hasOwn(provider.services, s) && provider.services[s]!.userToken === true);
+}
+
+/**
+ * The owner's private chats go only into a source no grantee reads. A Teams
+ * account from before the rule is still renewed on a brain that serves one
+ * person, where its sync goes on too (teams-chat.ts); `renewing` names the
+ * services the account being renewed reads.
+ */
+async function assertPrivateChatsClosed(engine: Pick<Engine, "query">, sourceId: string, services: readonly string[], renewing: readonly string[], lock = false): Promise<void> {
+  if (!readsPrivateChats(services) || await ownerOnlySource(engine, sourceId, lock)) return;
+  if (renewing.includes(TEAMS_CHAT_SERVICE) && !(await readServesPolicy(engine)).several) return;
+  throw new ConnectError("source_not_owner_only");
 }
 
 /** Every scope a member's grant of this provider may hold: the base ones and those of its member services. */
@@ -526,18 +540,20 @@ export async function startConnect(deps: ConnectDeps, input: StartConnectInput):
   if (!source) throw new ConnectError("source_not_found");
   if (bound.adminHash !== null && await heldByMember(deps.engine, source.id)) throw new ConnectError("member_source");
   if (services.some((s) => !provider.services[s]!.sourceKinds.includes(source.kind))) throw new ConnectError("source_kind");
-  if (userGrant && bound.adminHash !== null && !(await ownerOnlySource(deps.engine, source.id))) throw new ConnectError("source_not_owner_only");
   let accountId: string | null = null;
+  let renewing: readonly string[] = [];
   if (input.accountId !== undefined) {
     const account = ACCOUNT_ID_RE.test(input.accountId) ? await getAccount(deps.engine, input.accountId) : null;
     if (!account || account.provider !== provider.id || account.source_id !== source.id) throw new ConnectError("account_not_found");
     // A member's account is renewed only by that member, whatever source it sits in.
     if (bound.adminHash !== null && account.member_id !== null) throw new ConnectError("member_source");
     accountId = account.id;
+    renewing = account.services;
     // Adding a service on the account's row asks for every service it will read, so the one grant covers them all.
     services = mergedServices(provider, account.services, services);
     if (userTokenGrant(provider, services) !== userGrant || (userGrant && services.length > 1)) throw new ConnectError("service_combination");
   }
+  if (bound.adminHash !== null) await assertPrivateChatsClosed(deps.engine, source.id, services, renewing);
   // The owner chose where a source in no collection goes, and approved who gains, before the provider is asked.
   const placement = bound.adminHash !== null && accountId === null
     ? await approveConnectPlacement(deps.engine, source.id, input.placement, CONNECT_PLACER)
@@ -1038,10 +1054,8 @@ async function persistGrant(
     if (st.account_id !== null && existing === null) throw new ConnectError("account_not_found");
     // A member renews only rows it connected itself; an operator's row on its source is not its to take over.
     if (st.member_id !== null && existing && existing.member_id !== st.member_id) throw new ConnectError("account_not_owned");
-    // The owner's own token reads his DMs: only into a source no grantee reads, checked again as the grant lands.
-    if (st.member_id === null && userTokenGrant(provider, st.services ?? []) && !(await ownerOnlySource(tx, st.source_id, true))) {
-      throw new ConnectError("source_not_owner_only");
-    }
+    // Checked again as the grant lands, under the source's lock.
+    if (st.member_id === null) await assertPrivateChatsClosed(tx, st.source_id, st.services ?? [], st.account_id === null ? [] : existing?.services ?? [], true);
     // A token per identity is that identity's own (a person's Slack user token): one person holds it, never two.
     if (provider.tokenPerIdentity === true && userId !== null && await identityHeldByAnother(tx, providerId, userId, st.member_id)) {
       throw new ConnectError("account_not_owned");

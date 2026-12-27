@@ -309,6 +309,11 @@ export class ConnectorClient {
     return out;
   }
 
+  /** Requests left of this client's allowance; null when it has none. */
+  allowanceLeft(): number | null {
+    return this.requestAllowance === null ? null : Math.max(0, this.requestAllowance - this.requestsSent);
+  }
+
   /** Whether this client sent its allowance; the sync engine then ends the account's run. */
   allowanceSpent(): boolean {
     return this.requestAllowance !== null && this.requestsSent >= this.requestAllowance;

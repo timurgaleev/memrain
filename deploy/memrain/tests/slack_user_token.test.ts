@@ -283,6 +283,82 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
+  // Value: protects=no Slack day is read that the chat keep time deletes again; fails_when=a first sync, or one after a
+  // long pause, starts before the keep time's edge, the brain's or the account's own; why_new=the start knew
+  // history_days only; seam=none
+  it("never reads a day older than chat is kept", async () => {
+    const db = await open();
+    const e = db.storage.engine();
+    try {
+      await team(e);
+      const w = world();
+      w.people![ALICE]!.conversations = [GENERAL];
+      const { id } = await memberConnect(e, w, "alice", ALICE);
+      const oldestRead = async (env: NodeJS.ProcessEnv, at = T0) => {
+        w.calls.length = 0;
+        expect(["success", "nothing_new"]).toContain((await sync(db.storage, w, id, env, at)).status);
+        return new Date(Math.min(...slackCalls(w, "conversations.history").map((p) => Number(p.get("oldest")))) * 1000).toISOString().slice(0, 10);
+      };
+      const again = () => e.query(`DELETE FROM connector_cursors WHERE account_id = $1`, [id]);
+      await setAccountConfig(e, id, { history_days: 60 });
+      const keep = { ...ENV, MEMRAIN_CONNECTOR_RETENTION_DAYS_CHAT: "30" };
+      expect(await oldestRead(keep)).toBe("2026-10-18");
+      // Off for two months: it goes on at the edge, not where it stopped.
+      expect(await oldestRead(keep, T0 + 60 * 86_400_000)).toBe("2026-12-17");
+      await again();
+      await setAccountConfig(e, id, { retention_days: 3 });
+      expect(await oldestRead(keep)).toBe("2026-11-14");
+      await again();
+      // Kept for good: as far as the chosen 60 days.
+      await setAccountConfig(e, id, { retention_days: 0 });
+      // A day later: the first run's window is still in the shared ones.
+      expect(await oldestRead(keep, T0 + 86_400_000)).toBe("2026-09-19");
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a message that names the person, or answers in a thread they are in, opens "reply owed" in a group
+  // DM and a private channel; fails_when=a mention is dropped as group talk, talk between the others counts, or a
+  // public channel is judged; why_new=only one-to-one DMs were covered; seam=none
+  it("counts a group message as to the person only when it mentions them or answers in their thread", async () => {
+    const db = await open();
+    const e = db.storage.engine();
+    try {
+      await team(e);
+      const w = world();
+      const at = (minute: number) => slackTs(`2026-11-15T13:${String(minute).padStart(2, "0")}:00Z`, minute);
+      const talk = [
+        { ts: at(1), user: BEN, text: `<@${BOB}> are you in today?` },
+        { ts: at(2), user: BOB, text: `<@${ALICE}|alice> can you check the draft?` },
+        { ts: at(3), user: ALICE, text: "Which room do we take?", reply_count: 2, latest_reply: at(9) },
+        { ts: at(4), user: BEN, text: "Budget?", reply_count: 3, latest_reply: at(8) },
+        { ts: at(10), user: BEN, text: "<!here> lunch?" },
+      ];
+      for (const id of [GROUP, SECRET, GENERAL]) {
+        w.messages[id] = talk;
+        w.replies = {
+          ...w.replies,
+          [`${id}:${at(3)}`]: [{ ts: at(5), user: BEN, text: "The small one?", thread_ts: at(3) }, { ts: at(9), user: BOB, text: "Or the big one?", thread_ts: at(3) }],
+          [`${id}:${at(4)}`]: [
+            { ts: at(6), user: BOB, text: "Whose budget?", thread_ts: at(4) },
+            { ts: at(7), user: ALICE, text: "Mine.", thread_ts: at(4) },
+            { ts: at(8), user: BEN, text: "How much?", thread_ts: at(4) },
+          ],
+        };
+      }
+      const alice = await memberConnect(e, w, "alice", ALICE);
+      expect((await sync(db.storage, w, alice.id)).status).toBe("success");
+      const toMe = Object.fromEntries((await e.query<{ title: string; signals: unknown }>(
+        `SELECT p.title, t.signals FROM pages p JOIN loop_threads t ON t.page_slug = p.slug WHERE p.source_id = 'm-alice-chat' AND p.title ~ '(secret|bob|general)'`,
+      )).rows.map((r) => {
+        const signals = (typeof r.signals === "string" ? JSON.parse(r.signals) : r.signals) as { messages: Array<{ mine: boolean; toMe: boolean }> };
+        return [r.title, signals.messages.map((m) => (m.mine ? "me" : m.toMe))];
+      }));
+      // Minutes 1 to 10: Ben to Bob, Bob names her, her own, Ben to all, two answers in and outside her threads.
+      const want: Array<boolean | "me"> = [false, true, "me", false, true, false, "me", true, true, false];
+      expect(toMe).toEqual({ "#ben, bob · 2026-11-15": want, "#secret · 2026-11-15": want });
+    } finally { await db.close(); }
+  });
+
   // Value: protects=a public channel window read for one person is reused for another only when it was read after
   // that person listed her own conversations (so her membership was checked first), never for a DM or private channel;
   // fails_when=a window read before her list (when she may not have been in the channel) is handed to her.
@@ -476,7 +552,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       w.replies = { [`${GENERAL}:${parent}`]: [{ ts: slackTs("2026-11-14T09:05:00Z", 3), user: BOB, text: "reply", thread_ts: parent }] };
       const alice = await memberConnect(e, w, "alice", ALICE);
       expect((await sync(db.storage, w, alice.id)).status).toBe("success");
-      const through = async () => (JSON.parse((await e.query<{ cursor: string }>(`SELECT cursor FROM connector_cursors WHERE account_id = $1`, [alice.id])).rows[0]!.cursor) as { through: string }).through;
+      const through = async () => (JSON.parse((await e.query<{ cursor: string }>(`SELECT cursor FROM connector_cursors WHERE account_id = $1 AND stream NOT LIKE 'older:%'`, [alice.id])).rows[0]!.cursor) as { through: string }).through;
       expect(await through()).toBe("2026-11-16");
 
       // A new reply rebuilds the 14th; the allowance (the list, one history window) is spent before its thread is read.
@@ -491,6 +567,36 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect((await sync(db.storage, w, alice.id, ENV, T0 + 7_200_000)).status).toBe("success");
       expect((await e.query(`SELECT 1 FROM connector_items WHERE account_id = $1 AND external_id = $2`, [alice.id, `${GENERAL}:access`])).rows).toEqual([]);
       expect((await pages(e, "m-alice-chat")).map((p) => p.title)).toEqual(["#general · 2026-11-13", "#general · 2026-11-14"]);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=an older load follows the same rules as the live read: private pages for DMs, the member's own words
+  // marked, nothing of an excluded conversation, nothing left for or taken from other people's windows; fails_when=older
+  // days take another code path; why_new=older items (older.ts); seam=none
+  it("loads older days of a person's conversations under the rules of the live read", async () => {
+    const db = await open();
+    const e = db.storage.engine();
+    try {
+      await team(e);
+      const w = world();
+      w.messages[DM]!.push({ ts: slackTs("2026-08-03T11:00:00Z", 21), user: BEN, text: "summer lunch?" }, { ts: slackTs("2026-08-03T11:01:00Z", 22), user: ALICE, text: "gladly" });
+      w.messages[SECRET]!.push({ ts: slackTs("2026-08-04T10:00:00Z", 23), user: ALICE, text: "the summer list" });
+      w.messages[GENERAL]!.push({ ts: slackTs("2026-08-05T10:00:00Z", 24), user: BOB, text: "summer standup" });
+      const alice = await memberConnect(e, w, "alice", ALICE);
+      await setAccountConfig(e, alice.id, { exclude_channels: [SECRET], retention_days: 0 });
+      await sync(db.storage, w, alice.id);
+      await setAccountConfig(e, alice.id, { history_from: "2026-07-01T00:00:00.000Z" });
+      const before = sharedWindowsOf(e, ENV).size().windows;
+      expect(await sync(db.storage, w, alice.id, ENV, T0 + 3_600_000)).toMatchObject({ status: "success", counts: { deletions_seen: 0 } });
+      const august = (await pages(e, "m-alice-chat")).filter((p) => p.title.includes("2026-08"));
+      expect(august.map((p) => p.title).sort()).toEqual(["#Ben Okafor · 2026-08-03", "#general · 2026-08-05"]);
+      const dm = august.find((p) => p.title.startsWith("#Ben"))!;
+      expect(dm.truth["private"]).toBe(true);
+      expect(august.find((p) => p.title.startsWith("#general"))!.truth["private"]).toBeUndefined();
+      expect(dm.truth["speaker_owner"]).toMatchObject({ label: "Alice Ng", member: "alice" });
+      expect(slackCalls(w, "conversations.history").filter((p) => p.get("channel") === SECRET)).toEqual([]);
+      // The live read of the public channel keeps its one window; the older one leaves none.
+      expect(sharedWindowsOf(e, ENV).size().windows).toBeLessThanOrEqual(before + 1);
     } finally { await db.close(); }
   });
 
@@ -528,7 +634,11 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await seedGroup(e, "sales");
       await groupReads(e, "sales", []);
       await expect(setSourceOwnerOnly(e, "owner-chat", false)).rejects.toThrow(/disconnect/);
-      await expect(collect(e, "group-sales", ["owner-chat"])).rejects.toThrow(/owner-only|Slack/);
+      await expect(collect(e, "group-sales", ["owner-chat"])).rejects.toThrow(/owner-only/);
+      // Open from before the rule: the chats alone keep it out.
+      await e.query(`UPDATE sources SET owner_only = FALSE WHERE id = 'owner-chat'`);
+      await expect(collect(e, "group-sales", ["owner-chat"])).rejects.toThrow(/own Slack/);
+      await e.query(`UPDATE sources SET owner_only = TRUE WHERE id = 'owner-chat'`);
       expect((await e.query(`SELECT collection_id FROM sources WHERE id = 'owner-chat'`)).rows).toEqual([{ collection_id: "owner-private" }]);
       await disconnectAccount(deps(e, w), account.id);
       await expect(setSourceOwnerOnly(e, "owner-chat", false)).rejects.toThrow(/erase/);

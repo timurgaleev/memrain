@@ -26,6 +26,7 @@ import { GOOGLE_GMAIL_READONLY, googleProvider } from "../src/core/connectors/go
 import { GMAIL_STREAM, parseGmailCursor } from "../src/core/connectors/google/gmail.ts";
 import { _resetLimitersForTesting } from "../src/core/connectors/limiter.ts";
 import { handleAdminConnectors } from "../src/http/admin-connectors.ts";
+import { RateLimiter } from "../src/mcp/rate_limit.ts";
 import type { Storage } from "../src/core/storage.ts";
 
 setDefaultTimeout(60_000);
@@ -56,16 +57,17 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     await writeCursor(e, a.id, GMAIL_STREAM, JSON.stringify({ v: 1, historyId: "120020", historyPage: null, pending: null, floorMs, walk: null }), new Date());
     return a.id;
   }
-  function client(storage: Storage, id: string, w: GmailWorld, env: NodeJS.ProcessEnv = {}) {
+  function client(storage: Storage, id: string, w: GmailWorld, env: NodeJS.ProcessEnv = {}, countLimiter?: RateLimiter) {
     const providers = new ProviderRegistry();
     providers.register(googleProvider());
     return async (method: string, path = "", body?: unknown, fresh = true) => {
-      const req = new Request(`https://brain.example.test/admin/api/connectors/accounts/${id}/mail-history${path}`, {
+      const req = new Request(`https://brain.example.test/admin/api/connectors/accounts/${id}/history${path}`, {
         method, ...(body === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }),
       });
       const res = await handleAdminConnectors(req, new URL(req.url), {
         storage, adminSessionId: () => "s", status: () => ({ enabled: true, reason: null, kekId: kek.id }) as never, kek: () => kek,
         providers, fetch: gmailFetch(w), env: { ...ENV, ...env }, sessionFresh: async () => fresh,
+        ...(countLimiter ? { countLimiter } : {}),
       });
       return { status: res!.status, body: await res!.json() as Record<string, unknown> };
     };
@@ -110,6 +112,21 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       // Back to a shorter history: no count, no passkey, and what is stored keeps its time.
       expect(await call("POST", "", { days: 90 }, false)).toEqual({ status: 200, body: { ok: true, days: 90, keep_days: 365 } });
       expect(await config(db.storage, id)).toEqual({ days: 90, keep: 365 });
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=an account's provider quota; fails_when=asking for one length after another lists years of mail
+  // each time without an end.
+  it("limits how often the mail is counted anew", async () => {
+    const db = await open();
+    try {
+      const id = await account(db.storage);
+      const w = world([mail("a", 200)]);
+      const call = client(db.storage, id, w, {}, new RateLimiter({ capacity: 1, refillPerSecond: 0.001, ttlMs: 60_000 }));
+      expect((await call("POST", "/preview", { days: 365 })).status).toBe(200);
+      const asked = w.calls.length;
+      expect(await call("POST", "/preview", { days: 1095 })).toEqual({ status: 429, body: { error: "rate_limited" } });
+      expect(w.calls.length).toBe(asked);
     } finally { await db.close(); }
   });
 
@@ -175,7 +192,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
-  it("refuses other lengths, an account without Gmail, a member's account and one whose start is unknown", async () => {
+  it("refuses other lengths, a member's account and one whose start is unknown", async () => {
     const db = await open();
     try {
       const w = world([]);
@@ -183,7 +200,6 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const call = client(db.storage, id, w);
       expect((await call("POST", "", { days: 400 })).body.error).toBe("invalid_days");
       expect((await call("POST", "/preview", { days: 90 })).body.error).toBe("not_longer");
-      expect((await client(db.storage, await account(db.storage, ["calendar"]), w)("GET")).body.error).toBe("no_gmail");
       await writeCursor(db.storage.engine(), id, GMAIL_STREAM, JSON.stringify({ v: 1, historyId: "1", historyPage: null, pending: null, floorMs: null, walk: null }), new Date());
       expect((await call("POST", "/preview", { days: 365 })).body.error).toBe("history_fixed");
       await addMember(db.storage.engine(), "bea", {}, { actor: "ops", via: "cli" });

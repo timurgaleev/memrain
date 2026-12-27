@@ -25,9 +25,10 @@ import type { ApiKeyConnectError} from "../src/core/connectors/api-key-connect.t
 import { connectApiKey } from "../src/core/connectors/api-key-connect.ts";
 import { disconnectAccount } from "../src/core/connectors/oauth-connect.ts";
 import { ProviderRegistry } from "../src/core/connectors/providers.ts";
-import { firefliesProvider, parseTranscriptsCursor, STREAM_RECONCILE, STREAM_TRANSCRIPTS } from "../src/core/connectors/fireflies.ts";
+import { BACKFILL_DAYS, firefliesProvider, OLDER_FETCHES_PER_DAY, parseTranscriptsCursor, STREAM_RECONCILE, STREAM_TRANSCRIPTS } from "../src/core/connectors/fireflies.ts";
 import { connectorRuntime } from "../src/core/connectors/runtime.ts";
 import { runConnectorSync, type SyncRunResult } from "../src/core/connectors/sync-engine.ts";
+import { olderStream, parseOlderCursor } from "../src/core/connectors/older.ts";
 import { readCursor, writeCursor } from "../src/core/connectors/sync-store.ts";
 import { _resetLimitersForTesting } from "../src/core/connectors/limiter.ts";
 import type { FetchFn } from "../src/core/connectors/client.ts";
@@ -874,6 +875,145 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(ops(fake.requests)).not.toContain("FirefliesTranscriptExists:ff-redo");
     expect(run.counts.deletions_seen).toBe(0);
     expect(await pageOf("ff-redo", account.id)).not.toBeNull();
+  });
+
+  // Value: protects=a longer history for Fireflies; fails_when=the adapter has no older load, moves the live cursor for it,
+  // reads twice what is stored, or spends the key's day on it; why_new=older items (older.ts); seam=the runtime over a listing filtered by date.
+  describe("older meetings", () => {
+    const DAY = 24 * HOUR;
+    const iso = (days: number) => new Date(T0 - days * DAY).toISOString();
+    /** Fireflies holding `ages` (days before T0), listed newest first between the asked dates. */
+    const holding = (ages: number[]) => {
+      const all = ages.map(d => listed(`ff-d${String(d).padStart(4, "0")}`, { date: T0 - d * DAY })).sort((a, b) => b.date - a.date);
+      const cut = <T>(rows: T[], vars: Record<string, unknown>) => rows.slice(Number(vars.skip), Number(vars.skip) + Number(vars.limit));
+      return firefliesFetch({
+        user: () => "user",
+        list: (vars) => listing(cut(all.filter(t => t.date > Date.parse(String(vars.fromDate)) && t.date < Date.parse(String(vars.toDate))), vars)),
+        ids: (vars) => listing(cut(all, vars).map(t => ({ id: t.id }))),
+        transcript: (id) => {
+          const date = all.find(t => t.id === id)!.date;
+          return transcript(id, [{ speaker_name: "Ana Lee", text: `Notes for ${id}.` }], { date, dateString: new Date(date).toISOString() });
+        },
+      });
+    };
+    const choose = (id: string, config: Record<string, unknown>) =>
+      e.query(`UPDATE connector_accounts SET config = config || $2::text::jsonb WHERE id = $1`, [id, JSON.stringify(config)]);
+    const run = async (fake: { fetch: FetchFn }, id: string, at: number, env: NodeJS.ProcessEnv = {}) => {
+      const runtime = connectorRuntime(db.storage, {
+        kek, providers: providers(), fetch: fake.fetch, env: { ...ENV, ...env }, now: () => at, sleep: async () => {}, embedFn: async (t: string) => deterministicEmbed(t),
+      });
+      const loaded = (await runtime.loadAccount(id))!;
+      return runConnectorSync(db.storage, loaded, runtime.depsFor(loaded));
+    };
+    const fetchedIds = (fake: { requests: FirefliesRequest[] }) => fake.requests.filter(r => r.operation === "FirefliesTranscript").map(r => String(r.variables.id));
+    const pages = async () => (await e.query<{ external_id: string }>(
+      `SELECT ci.external_id FROM connector_items ci JOIN pages p ON p.slug = ci.page_slug AND p.deleted_at IS NULL ORDER BY 1`)).rows.map(r => r.external_id);
+    const older = async (id: string) => parseOlderCursor(await readCursor(e, id, olderStream(STREAM_TRANSCRIPTS)));
+
+    it("loads them once a longer history is chosen, fetches nothing stored again and leaves the live cursor alone", async () => {
+      const fake = holding([3, 60, 200, 300, 500]);
+      const account = await connect(fake.fetch);
+      await choose(account.id, { retention_days: 0 });
+      await run(fake, account.id, T0);
+      expect(await pages()).toEqual(["ff-d0003", "ff-d0060"]);
+
+      await choose(account.id, { history_from: iso(365) });
+      fake.requests.length = 0;
+      const r = await run(fake, account.id, T0 + HOUR);
+      expect(r).toMatchObject({ status: "success", counts: { deletions_seen: 0 } });
+      expect(fetchedIds(fake)).toEqual(["ff-d0200", "ff-d0300"]);
+      expect(await pages()).toEqual(["ff-d0003", "ff-d0060", "ff-d0200", "ff-d0300"]);
+      // The plain form an older release reads: the window's end and nothing else.
+      expect(await readCursor(e, account.id, STREAM_TRANSCRIPTS)).toBe(new Date(T0 + HOUR).toISOString());
+      expect(await older(account.id)).toMatchObject({ covered: T0 - 365 * DAY, range: null });
+
+      fake.requests.length = 0;
+      await run(fake, account.id, T0 + 2 * HOUR);
+      expect(ops(fake.requests)).toEqual(["FirefliesTranscripts"]);
+    });
+
+    it("honours a history chosen before the first sync in that same run: a longer one behind the usual window, a shorter one as it is", async () => {
+      const fake = holding([3, 60, 200]);
+      const account = await connect(fake.fetch);
+      await choose(account.id, { retention_days: 0, history_from: iso(30) });
+      fake.requests.length = 0;
+      await run(fake, account.id, T0);
+      expect(fake.requests[0]!.variables.fromDate).toBe(iso(30));
+      expect(await pages()).toEqual(["ff-d0003"]);
+
+      await e.query(`DELETE FROM connector_cursors WHERE account_id = $1`, [account.id]);
+      await choose(account.id, { history_from: iso(365) });
+      fake.requests.length = 0;
+      await run(fake, account.id, T0 + HOUR);
+      expect(fake.requests[0]!.variables.fromDate).toBe(new Date(T0 + HOUR - BACKFILL_DAYS * DAY).toISOString());
+      expect(await pages()).toEqual(["ff-d0003", "ff-d0060", "ff-d0200"]);
+    });
+
+    it("goes on where a run stopped, over more than one listing page, and starts over from a place it cannot read", async () => {
+      const ages = Array.from({ length: 60 }, (_, i) => 100 + i);
+      const fake = holding([3, ...ages]);
+      const account = await connect(fake.fetch);
+      await choose(account.id, { retention_days: 0 });
+      await run(fake, account.id, T0);
+      await choose(account.id, { history_from: iso(365) });
+      fake.requests.length = 0;
+      const cap = { MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "25" };
+      expect((await run(fake, account.id, T0 + HOUR, cap)).stop_reason).toBe("item_cap_reached");
+      expect((await older(account.id))!.range).toEqual({ from: T0 - 365 * DAY, pos: "0:0:1" });
+      expect(await pages()).toHaveLength(26);
+      await e.query(`UPDATE connector_cursors SET cursor = replace(cursor, '0:0:1', 'nonsense') WHERE account_id = $1`, [account.id]);
+      for (let i = 2; i < 6; i++) await run(fake, account.id, T0 + i * HOUR, cap);
+      expect(await pages()).toHaveLength(61);
+      expect(new Set(fetchedIds(fake)).size).toBe(fetchedIds(fake).length);
+      expect((await older(account.id))!).toMatchObject({ covered: T0 - 365 * DAY, range: null });
+    });
+
+    it("leaves the key's day to new meetings: past the day's share an older load asks nothing until midnight UTC", async () => {
+      const fake = holding([100, 101, 102]);
+      const account = await connect(fake.fetch);
+      await run(fake, account.id, T0);
+      // What the day's earlier runs took, as the engine counts it on the account.
+      await choose(account.id, { retention_days: 0, history_from: iso(365), backfill_today: { day: iso(0).slice(0, 10), items: OLDER_FETCHES_PER_DAY - 2 } });
+      fake.requests.length = 0;
+      await run(fake, account.id, T0 + HOUR);
+      expect(fetchedIds(fake)).toEqual(["ff-d0100", "ff-d0101"]);
+      fake.requests.length = 0;
+      const spent = await run(fake, account.id, T0 + 2 * HOUR);
+      expect(spent.error).toBeNull();
+      expect(ops(fake.requests)).toEqual(["FirefliesTranscripts"]);
+      await run(fake, account.id, T0 + 13 * HOUR);
+      expect(await pages()).toEqual(["ff-d0100", "ff-d0101", "ff-d0102"]);
+    });
+
+    it("loads again what age deleted once meetings are kept longer", async () => {
+      const fake = holding([3, 200]);
+      const account = await connect(fake.fetch);
+      await choose(account.id, { history_from: iso(365), retention_days: 0 });
+      await run(fake, account.id, T0);
+      expect(await pages()).toEqual(["ff-d0003", "ff-d0200"]);
+      await choose(account.id, { retention_days: 100 });
+      await run(fake, account.id, T0 + HOUR);
+      expect(await pages()).toEqual(["ff-d0003"]);
+      await choose(account.id, { retention_days: 0 });
+      const r = await run(fake, account.id, T0 + 2 * HOUR);
+      expect(r.counts.deletions_seen).toBe(0);
+      expect(await pages()).toEqual(["ff-d0003", "ff-d0200"]);
+    });
+
+    it("keeps what it fetched when a transcript in the middle of a page cannot be read", async () => {
+      const fake = holding([100, 101, 102]);
+      let down = true;
+      const flaky: FetchFn = (url, init) => down && String(init.body).includes("ff-d0101") ? Promise.resolve(new Response("{}", { status: 503 })) : fake.fetch(url, init);
+      const account = await connect(fake.fetch);
+      await choose(account.id, { retention_days: 0 });
+      await run(fake, account.id, T0);
+      await choose(account.id, { history_from: iso(365) });
+      expect((await run({ fetch: flaky }, account.id, T0 + HOUR)).stop_reason).toBe("fetch_failed");
+      expect(await pages()).toEqual(["ff-d0100"]);
+      down = false;
+      await run({ fetch: flaky }, account.id, T0 + 2 * HOUR);
+      expect(await pages()).toEqual(["ff-d0100", "ff-d0101", "ff-d0102"]);
+    });
   });
 
   it("disconnects an API-key account by dropping its sealed key", async () => {

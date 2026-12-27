@@ -23,6 +23,7 @@ import { completeConnect, ConnectError, connectorCallbackUri, disconnectAccount,
 import { builtinProviders, ProviderRegistry } from "../src/core/connectors/providers.ts";
 import { connectorRuntime } from "../src/core/connectors/runtime.ts";
 import { runConnectorSync } from "../src/core/connectors/sync-engine.ts";
+import { olderStream, parseOlderCursor } from "../src/core/connectors/older.ts";
 import { heldItemCount, readCursor, recordItemSettled } from "../src/core/connectors/sync-store.ts";
 import { listAccountStatus } from "../src/core/connectors/account-status.ts";
 import { privateChatPagesInSharedSources } from "../src/core/connectors/slack/restamp.ts";
@@ -753,6 +754,216 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(after.get(account.id)).toBeUndefined();
       expect(accountStatusLine(status, after.get(account.id) ?? 0).join("\n")).not.toContain("page privacy is a label");
     } finally { await db.close(); }
+  });
+
+  // Value: protects=a longer history for Slack channels; fails_when=older days are not loaded, the live cursor moves for
+  // them, a day is stored in part or written twice, or a channel out of reach counts as loaded; why_new=older items
+  // (older.ts); seam=the runtime over the fake workspace.
+  describe("older days", () => {
+    const say = (day: string, text: string, seq: number, time = "09:00:00") => ({ ts: slackTs(`${day}T${time}Z`, seq), user: "U0ANA00001", text });
+    const syncWith = async (storage: Storage, w: SlackWorld, id: string, at: number, opts: { env?: NodeJS.ProcessEnv; fetch?: ReturnType<typeof slackFetch> } = {}) => {
+      const rt = connectorRuntime(storage, {
+        kek, providers: providers(), fetch: opts.fetch ?? slackFetch(w), env: { ...ENV, ...opts.env }, now: () => at, sleep: async () => {},
+        embedFn: async (t: string) => deterministicEmbed(t),
+      });
+      const account = (await rt.loadAccount(id))!;
+      return runConnectorSync(storage, account, rt.depsFor(account));
+    };
+    const daysOf = async (e: Engine, channel: string) => (await e.query<{ slug: string }>(
+      `SELECT slug FROM pages WHERE slug LIKE $1 AND deleted_at IS NULL ORDER BY slug`, [daySlug(channel, "%")])).rows.map(r => r.slug.slice(-10));
+    const olderOf = async (e: Engine, id: string, channel: string) => parseOlderCursor(await readCursor(e, id, olderStream(slackStream(channel))));
+    const historyCalls = (w: SlackWorld, channel: string) => slackCalls(w, "conversations.history").filter(q => q.get("channel") === channel);
+
+    it("loads them whole once a longer history is chosen, in few requests, and never writes one twice", async () => {
+      const db = await open();
+      try {
+        const e = db.storage.engine();
+        const w = world();
+        const thread = slackTs("2026-09-10T09:00:00Z", 11);
+        w.messages[GENERAL]!.push(
+          { ts: thread, user: "U0ANA00001", text: "autumn plan", reply_count: 1, latest_reply: slackTs("2026-10-02T08:00:00Z", 12) },
+          say("2026-09-10", "same day, later", 13, "15:00:00"), say("2026-03-05", "spring plan", 14));
+        w.replies![`${GENERAL}:${thread}`] = [{ ts: slackTs("2026-10-02T08:00:00Z", 12), user: "U0BEN00001", text: "agreed weeks later", thread_ts: thread }];
+        const account = await pasteToken(db.storage, w);
+        await setAccountConfig(e, account.id, { retention_days: 0 });
+        await syncWith(db.storage, w, account.id, T0);
+        expect(await daysOf(e, GENERAL)).toEqual(["2026-11-14", "2026-11-15"]);
+        const live = await readCursor(e, account.id, slackStream(GENERAL));
+
+        // Chosen in the middle of a day: that day is read whole.
+        await setAccountConfig(e, account.id, { history_from: "2026-09-10T12:00:00.000Z" });
+        w.calls.length = 0;
+        const r = await syncWith(db.storage, w, account.id, T0 + HOUR);
+        expect(r).toMatchObject({ status: "success", counts: { deletions_seen: 0, pages_written: 1 } });
+        const autumn = (await body(e, daySlug(GENERAL, "2026-09-10")))!;
+        for (const text of ["autumn plan", "agreed weeks later", "same day, later"]) expect(autumn).toContain(text);
+        expect(await readCursor(e, account.id, slackStream(GENERAL))).toBe(live);
+        // Four days live and two windows for two months; #random, with nothing that old, no more than that.
+        expect(historyCalls(w, GENERAL)).toHaveLength(6);
+        expect(historyCalls(w, RANDOM)).toHaveLength(6);
+
+        // The next day the loaded day is not read again, and a wider choice reads only what lies before it.
+        w.calls.length = 0;
+        expect((await syncWith(db.storage, w, account.id, T0 + DAY)).counts.pages_written).toBe(0);
+        expect(Math.min(...historyCalls(w, GENERAL).map(q => Number(q.get("oldest"))))).toBeGreaterThanOrEqual(Date.parse("2026-11-13T00:00:00Z") / 1000);
+        await setAccountConfig(e, account.id, { history_from: "2026-01-01T00:00:00.000Z" });
+        w.calls.length = 0;
+        await syncWith(db.storage, w, account.id, T0 + DAY + HOUR);
+        expect(await daysOf(e, GENERAL)).toEqual(["2026-03-05", "2026-09-10", "2026-11-14", "2026-11-15"]);
+        expect(await body(e, daySlug(GENERAL, "2026-09-10"))).toBe(autumn);
+        const old = historyCalls(w, GENERAL).filter(q => Number(q.get("oldest")) < Date.parse("2026-11-01T00:00:00Z") / 1000);
+        expect(Math.max(...old.map(q => Number(q.get("latest"))))).toBe(Date.parse("2026-09-10T00:00:00Z") / 1000);
+      } finally { await db.close(); }
+    });
+
+    it("starts the first sync at a shorter history, and loads a longer one behind the usual days in the same run", async () => {
+      const db = await open();
+      try {
+        const e = db.storage.engine();
+        const w = world();
+        w.messages[GENERAL]!.push(say("2026-09-10", "autumn plan", 11));
+        const account = await pasteToken(db.storage, w, [GENERAL]);
+        await setAccountConfig(e, account.id, { retention_days: 0, history_from: "2026-11-15T00:00:00.000Z" });
+        await syncWith(db.storage, w, account.id, T0);
+        expect(await daysOf(e, GENERAL)).toEqual(["2026-11-15"]);
+        await e.query(`DELETE FROM connector_cursors WHERE account_id = $1`, [account.id]);
+        await setAccountConfig(e, account.id, { history_from: "2026-09-01T00:00:00.000Z" });
+        await syncWith(db.storage, w, account.id, T0 + HOUR);
+        expect(await daysOf(e, GENERAL)).toEqual(["2026-09-10", "2026-11-14", "2026-11-15"]);
+      } finally { await db.close(); }
+    });
+
+    it("goes on where a run stopped, newest days first, and starts the range over from a place it cannot read", async () => {
+      const db = await open();
+      try {
+        const e = db.storage.engine();
+        const w = world();
+        const old = Array.from({ length: 12 }, (_, i) => `2026-10-${String(i + 10).padStart(2, "0")}`);
+        w.messages[GENERAL]!.push(...old.map((d, i) => say(d, `note of ${d}`, 20 + i)));
+        const account = await pasteToken(db.storage, w, [GENERAL]);
+        await setAccountConfig(e, account.id, { retention_days: 0 });
+        await syncWith(db.storage, w, account.id, T0);
+        await setAccountConfig(e, account.id, { history_from: "2026-10-01T00:00:00.000Z" });
+        const env = { MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "5" };
+        expect((await syncWith(db.storage, w, account.id, T0 + HOUR, { env })).stop_reason).toBe("item_cap_reached");
+        expect((await daysOf(e, GENERAL)).slice(0, -2)).toEqual(old.slice(-5));
+        expect((await olderOf(e, account.id, GENERAL))!.range!.pos).toBe("2026-10-17:7");
+        await e.query(`UPDATE connector_cursors SET cursor = replace(cursor, '2026-10-17:7', '2026-13-99:x') WHERE account_id = $1`, [account.id]);
+        let written = 0;
+        // A day later: the version of a day already stored would differ, and it is still left alone. Two runs of five are
+        // enough for the seven days left.
+        for (let i = 0; i < 2; i++) written += (await syncWith(db.storage, w, account.id, T0 + DAY + i * HOUR, { env })).counts.pages_written;
+        expect((await daysOf(e, GENERAL)).slice(0, -2)).toEqual(old);
+        expect(written).toBe(7);
+        expect((await olderOf(e, account.id, GENERAL))!.range).toBeNull();
+      } finally { await db.close(); }
+    });
+
+    it("loads again what age deleted once chat is kept longer", async () => {
+      const db = await open();
+      try {
+        const e = db.storage.engine();
+        const w = world();
+        w.messages[GENERAL]!.push(say("2026-09-10", "autumn plan", 11));
+        const account = await pasteToken(db.storage, w, [GENERAL]);
+        await setAccountConfig(e, account.id, { retention_days: 0, history_from: "2026-09-01T00:00:00.000Z" });
+        await syncWith(db.storage, w, account.id, T0);
+        expect(await daysOf(e, GENERAL)).toContain("2026-09-10");
+        await setAccountConfig(e, account.id, { retention_days: 30 });
+        await syncWith(db.storage, w, account.id, T0 + HOUR);
+        expect(await daysOf(e, GENERAL)).toEqual(["2026-11-14", "2026-11-15"]);
+        await setAccountConfig(e, account.id, { retention_days: 0 });
+        expect((await syncWith(db.storage, w, account.id, T0 + 2 * HOUR)).counts.deletions_seen).toBe(0);
+        expect(await daysOf(e, GENERAL)).toEqual(["2026-09-10", "2026-11-14", "2026-11-15"]);
+      } finally { await db.close(); }
+    });
+
+    it("asks for fewer days at once when Slack allows less or a window holds too much, without failing the run", async () => {
+      const db = await open();
+      try {
+        const e = db.storage.engine();
+        const w = world();
+        w.messages[GENERAL]!.push(say("2026-11-05", "early november", 11));
+        const account = await pasteToken(db.storage, w, [GENERAL]);
+        await setAccountConfig(e, account.id, { retention_days: 0 });
+        await syncWith(db.storage, w, account.id, T0);
+        await setAccountConfig(e, account.id, { history_from: "2026-10-01T00:00:00.000Z" });
+        // Nothing longer than ten days is answered; the wait asked for is past what a run waits.
+        const inner = slackFetch(w);
+        const fetch: typeof inner = async (raw, init) => {
+          const q = new URL(raw).searchParams;
+          if (raw.includes("conversations.history") && Number(q.get("latest")) - Number(q.get("oldest")) > 10 * 86_400) {
+            return new Response("{}", { status: 429, headers: { "retry-after": "3600" } });
+          }
+          return inner(raw, init);
+        };
+        for (let i = 1; i <= 2; i++) {
+          const r = await syncWith(db.storage, w, account.id, T0 + i * HOUR, { fetch });
+          expect(r.error).toBeNull();
+        }
+        expect((await olderOf(e, account.id, GENERAL))!.range!.pos).toBe("2026-11-14:7");
+        // An empty week doubles the span, which is refused again: the run after goes on from there.
+        for (let i = 3; i <= 4; i++) await syncWith(db.storage, w, account.id, T0 + i * HOUR, { fetch });
+        expect(await daysOf(e, GENERAL)).toContain("2026-11-05");
+
+        // A window past the 25 listing pages: seven days at a time, each day whole.
+        w.messages[GENERAL]!.push(...Array.from({ length: 30 }, (_, i) => say("2026-08-20", `line ${i}.`, 100 + i)), ...Array.from({ length: 3 }, (_, i) => say("2026-08-02", `other ${i}.`, 200 + i)));
+        w.historyPageSize = 2;
+        const twoPerPage = slackFetch(w);
+        await setAccountConfig(e, account.id, { history_from: "2026-08-01T00:00:00.000Z" });
+        w.messages[GENERAL]!.push(...Array.from({ length: 30 }, (_, i) => say("2026-08-10", `more ${i}.`, 300 + i)));
+        w.calls.length = 0;
+        for (let i = 5; i < 8; i++) await syncWith(db.storage, w, account.id, T0 + i * HOUR, { fetch: twoPerPage });
+        const oldSpans = historyCalls(w, GENERAL).filter(q => Number(q.get("latest")) < Date.parse("2026-10-02T00:00:00Z") / 1000)
+          .map(q => Math.round((Number(q.get("latest")) - Number(q.get("oldest"))) / 86_400));
+        expect(oldSpans).toContain(7);
+        expect(oldSpans).not.toContain(1);
+        const august = (await body(e, daySlug(GENERAL, "2026-08-20")))!;
+        for (const i of [0, 29]) expect(august).toContain(`line ${i}.`);
+        expect(await daysOf(e, GENERAL)).toEqual(expect.arrayContaining(["2026-08-02", "2026-08-10", "2026-08-20"]));
+      } finally { await db.close(); }
+    });
+
+    it("keeps its place in a channel the bot was removed from or that was unticked, and loads it once the bot is back", async () => {
+      const db = await open();
+      try {
+        const e = db.storage.engine();
+        const w = world();
+        w.messages[RANDOM]!.push(say("2026-09-10", "autumn lunch", 11));
+        const account = await pasteToken(db.storage, w, [RANDOM]);
+        await setAccountConfig(e, account.id, { retention_days: 0 });
+        await syncWith(db.storage, w, account.id, T0);
+        w.channels[RANDOM]!.is_member = false;
+        await setAccountConfig(e, account.id, { history_from: "2026-09-01T00:00:00.000Z" });
+        const r = await syncWith(db.storage, w, account.id, T0 + HOUR);
+        expect(r.error).toBeNull();
+        expect((await olderOf(e, account.id, RANDOM))!.range).not.toBeNull();
+        w.channels[RANDOM]!.is_member = true;
+        await syncWith(db.storage, w, account.id, T0 + 2 * HOUR);
+        expect(await daysOf(e, RANDOM)).toEqual(["2026-09-10", "2026-11-15"]);
+
+        // One channel out of reach does not hold up the next one.
+        w.messages[GENERAL]!.push(say("2026-08-10", "summer plan", 12));
+        w.channels[RANDOM]!.is_member = false;
+        await setAccountConfig(e, account.id, { channels: [RANDOM, GENERAL], history_from: "2026-08-01T00:00:00.000Z" });
+        for (let i = 0; i < 2; i++) await syncWith(db.storage, w, account.id, T0 + 2 * HOUR + (i + 1) * 60_000);
+        expect(await daysOf(e, GENERAL)).toContain("2026-08-10");
+        w.channels[RANDOM]!.is_member = true;
+        await setAccountConfig(e, account.id, { channels: [RANDOM] });
+
+        // Unticked while its older days load: the next window is not asked for.
+        await setAccountConfig(e, account.id, { history_from: "2026-01-01T00:00:00.000Z" });
+        const inner = slackFetch(w);
+        const old = () => historyCalls(w, RANDOM).filter(q => Number(q.get("latest")) <= Date.parse("2026-09-10T00:00:00Z") / 1000).length;
+        w.calls.length = 0;
+        await syncWith(db.storage, w, account.id, T0 + 3 * HOUR, { fetch: async (raw, init) => {
+          const res = await inner(raw, init);
+          if (old() === 1) await setAccountConfig(e, account.id, { channels: [GENERAL] });
+          return res;
+        } });
+        expect(old()).toBe(1);
+      } finally { await db.close(); }
+    });
   });
 
   it("a refused token parks the account for a reconnect and keeps its cursors", async () => {

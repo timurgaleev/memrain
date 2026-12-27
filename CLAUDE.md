@@ -40,6 +40,13 @@ must follow when editing this codebase.
   Discuss the idea in plain text first, agree on the approach, and only
   then build.
 
+### Every source, every role
+A capability ships for every source and every role that can have it in the same
+release: mail, chat, calendars, meetings and files, for whoever runs the brain.
+Before building, list them; where a provider cannot do it, the service's
+declaration says why (as `ProviderService.history` and its `limit` do) and the
+page says it too. "Only for Gmail" is an unfinished change, not a limitation to document.
+
 ### Compatibility code
 Memrain was called memex before 0.1.0, and the code keeps reading the old
 names on purpose: the `MEMEX_*` environment fallback, `memex:` fence markers in

@@ -8,7 +8,15 @@
  *     before it, so edits, deletions and new replies to recent threads
  *     converge, and reads each day up to today with one
  *     `conversations.history` window per day. The first sync starts
- *     `config.history_days` (default 14) days back.
+ *     `config.history_days` (default 14) days back, or later when a shorter
+ *     history was chosen, never past the days chat is kept for.
+ *   - A longer history (older.ts) is loaded behind that, newest days first,
+ *     right after the live read of the same run. Whole days only, rendered as
+ *     the live read renders them; a day that has a page is left alone. One
+ *     window covers many days: twice as many after an empty one, so a quiet
+ *     conversation costs a few requests for years, and half as many after a
+ *     rate limit, so an app Slack allows one short page a minute still moves
+ *     on. A conversation that cannot be read keeps its place.
  *   - A day's version is its fingerprint (text.ts) and the UTC day its
  *     threads were last read. A day whose version equals the one its stored
  *     page settled at costs that one history read: its threads are not read
@@ -54,16 +62,19 @@
  *
  * Coverage limits: an edit or deletion of a message older than the lookback is
  * not seen, nor is a reply to a thread that started before it unless it was
- * also sent to the channel; a channel day longer than 25
+ * also sent to the channel (a day an older load reads carries every reply its
+ * threads have by then); a channel day longer than 25
  * listing pages (5,000 messages) is stored with its newest 5,000, and a
  * thread that long with its first 5,000 replies.
  */
 import type { Engine } from "../../engine/interface.ts";
 import { getAccount } from "../accounts.ts";
 import type { ConnectorClient, ConnectorResponse } from "../client.ts";
+import { firstFloor, type OlderItems, type OlderPageContext, type OlderPageResult } from "../older.ts";
 import { renderChatDay } from "../render.ts";
+import { accountKeepDays, retentionDays } from "../retention.ts";
 import { refetchOutcome, syncItemFromPage } from "../sync-item.ts";
-import { settledItemVersions } from "../sync-store.ts";
+import { settledItemVersions, settledWithPage } from "../sync-store.ts";
 import type { ItemBudget, PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
 import { PROVIDER_USER_ID, refScope } from "../model.ts";
 import { ownerOnlySource } from "../../owner-only.ts";
@@ -74,7 +85,7 @@ import {
 } from "./api.ts";
 import { RESTAMP_PER_RUN, restampItems } from "./restamp.ts";
 import { _resetSharedWindowsForTesting, sharedWindowsOf } from "./shared-windows.ts";
-import { addDays, dayFingerprint, dayStartSec, isDay, skippedMessage, toChatDay, userIds, utcDay } from "./text.ts";
+import { addDays, addressedTo, dayFingerprint, dayStartSec, isDay, skippedMessage, toChatDay, userIds, utcDay } from "./text.ts";
 
 export const SLACK_SERVICE = "slack";
 export const SLACK_PRIVATE_SERVICE = "slack_private";
@@ -91,6 +102,9 @@ export const MAX_SLACK_CHANNELS = 100;
 const DAYS_PER_PAGE = 7;
 /** A person's page reads its days in one history window, so it may take more of them. */
 const USER_DAYS_PER_PAGE = 31;
+/** Days an older load's first window covers, and the most one ever does. */
+const OLDER_SPAN_DAYS = 31;
+const MAX_OLDER_SPAN_DAYS = 992;
 const CHANNEL_ID_RE = /^[CG][A-Z0-9]{2,30}$/;
 const CONVERSATION_ID_RE = /^[CDG][A-Z0-9]{2,30}$/;
 /** How often a person's run starts at another conversation. */
@@ -166,6 +180,14 @@ export function parseSlackCursor(raw: string | null): { through: string } | null
   }
 }
 
+/** An older load's place: the day everything from which on is read, and the days the next window covers. */
+function parseOlderPos(pos: string | null): { until: string; span: number } | null {
+  const [until, days, ...rest] = (pos ?? "").split(":");
+  const span = Number(days);
+  return isDay(until) && Number.isInteger(span) && span >= 1 && span <= MAX_OLDER_SPAN_DAYS && rest.length === 0 ? { until, span } : null;
+}
+
+const laterDay = (a: string, b: string) => (a > b ? a : b);
 const dayItemId = (channel: string, day: string) => `${channel}:${day}`;
 /** The item a channel the run cannot read is held under. */
 export const channelAccessItemId = (channel: string) => `${channel}:access`;
@@ -204,6 +226,22 @@ class Adapter implements SyncAdapter {
   private readonly readThrough = new Map<string, string>();
   /** Conversations whose page in progress was read from a shared window. */
   private readonly sharedTaken = new Set<string>();
+  /** The oldest day with a page, per conversation; read once a run. */
+  private oldestDays: Map<string, string> | null = null;
+
+  readonly older: OlderItems = {
+    kind: "chat",
+    // The cursor holds no floor. The live read left no gap between its first day and `through`, so everything from
+    // the oldest stored day on is read. With nothing stored (a quiet conversation, or age deleted it all) only
+    // `through` is sure: the days before it are listed once more, which finds them as empty as before or loads them.
+    floor: async (stream, cursor) => {
+      const through = parseSlackCursor(cursor)?.through;
+      if (through === undefined) return null;
+      const oldest = (await this.oldestStored()).get(stream.slice("slack:".length));
+      return dayStartSec(oldest !== undefined && oldest < through ? oldest : through) * 1000;
+    },
+    page: (ctx) => this.olderPage(ctx),
+  };
 
   constructor(private readonly account: SyncAccount, private readonly now: () => number, private readonly engine: Engine | null, private readonly env: NodeJS.ProcessEnv = process.env) {
     this.user = isSlackUserAccount(account);
@@ -268,9 +306,11 @@ class Adapter implements SyncAdapter {
     const today = utcDay(this.now());
     const parsed = parseSlackCursor(ctx.cursor);
     const through = parsed === null ? null : parsed.through > today ? today : parsed.through;
-    const start = through === null
-      ? addDays(today, 1 - slackHistoryDays(this.account))
+    const first = through === null
+      ? this.firstDay(today)
       : ctx.page === 0 ? addDays(through, -SLACK_LOOKBACK_DAYS) : addDays(this.readThrough.get(channelId) ?? through, 1);
+    // A day past the chat keep time would only be stored for the sweep to delete.
+    const start = this.keptFrom(first, today);
     const days: string[] = [];
     const perPage = this.user ? USER_DAYS_PER_PAGE : DAYS_PER_PAGE;
     for (let d = start; d <= today && days.length < perPage; d = addDays(d, 1)) days.push(d);
@@ -332,6 +372,96 @@ class Adapter implements SyncAdapter {
     };
   }
 
+  /** The first sync's first day; a history chosen longer than its days is loaded behind it (olderPage). */
+  private firstDay(today: string): string {
+    const days = slackHistoryDays(this.account);
+    const usual = addDays(today, 1 - days);
+    const chosen = utcDay(firstFloor(this.account, "chat", days, this.env, this.now()));
+    return laterDay(chosen, usual);
+  }
+
+  /** `day`, or the first day chat is still kept for when that is later. */
+  private keptFrom(day: string, today: string): string {
+    const keep = retentionDays("chat", accountKeepDays("chat", this.account.config), this.env);
+    return keep === null ? day : laterDay(day, addDays(today, 1 - keep));
+  }
+
+  private async oldestStored(): Promise<Map<string, string>> {
+    if (this.engine === null) return new Map();
+    this.oldestDays ??= new Map((await this.engine.query<{ channel: string; day: string }>(
+      // scope: operator-only the one account this run syncs, by its id
+      `SELECT split_part(ci.external_id, ':', 1) AS channel, min(split_part(ci.external_id, ':', 2)) AS day
+         FROM connector_items ci JOIN pages p ON p.slug = ci.page_slug
+        WHERE ci.account_id = $1 AND ci.deleted_upstream_at IS NULL AND ci.external_id ~ ':[0-9]{4}-[0-9]{2}-[0-9]{2}$'
+        GROUP BY 1`, [this.account.id],
+    )).rows.map((row) => [row.channel, row.day]));
+    return this.oldestDays;
+  }
+
+  /** Of these days, those stored with their page still there: age deletes the page and leaves the item's row. */
+  private async storedDays(channelId: string, days: readonly string[]): Promise<Set<string>> {
+    if (this.engine === null) return new Set();
+    return settledWithPage(this.engine, this.account.id, days.map((d) => dayItemId(channelId, d)));
+  }
+
+  /**
+   * One window of a conversation's days before the live read, newest day
+   * first. `from` and `to` stand for their whole days: the day of `to` was
+   * read whole by whatever loaded what comes after it.
+   */
+  private async olderPage({ client, stream, from, to, pos, budget }: OlderPageContext): Promise<OlderPageResult> {
+    const channelId = stream.slice("slack:".length);
+    const end = utcDay(to);
+    const first = this.keptFrom(utcDay(from), utcDay(this.now()));
+    const at = parseOlderPos(pos);
+    const until = at !== null && at.until < end ? at.until : end;
+    const span = at?.span ?? OLDER_SPAN_DAYS;
+    if (until <= first) return { ok: true, items: [], pos: null };
+
+    const items: SyncItem[] = [];
+    let done = until;
+    // The conversation cannot be read now: its place is kept, for when it can, and the others go on.
+    const stopped = (failure: PageResult): OlderPageResult => {
+      if (failure.ok) return { ok: true, items, pos: `${done}:${span}`, skip: true };
+      const { response } = failure;
+      const limited = response.class === "rate_limited";
+      // Whole days read before it are kept.
+      if (done !== until) return { ok: true, items, pos: `${done}:${span}`, ...(limited ? { spent: true } : {}) };
+      // Slack gave less than this window needs: the next run asks for a shorter one.
+      if (limited && response.allowanceSpent !== true && span > 1) return { ok: true, items, pos: `${until}:${Math.floor(span / 2)}`, spent: true };
+      return { ok: false, response };
+    };
+    const info = await this.channel(client, channelId);
+    if ("failure" in info) return stopped(info.failure);
+
+    const start = laterDay(addDays(until, -span), first);
+    const days: string[] = [];
+    for (let d = start; d < until; d = addDays(d, 1)) days.push(d);
+    const window = await this.windowMessages(client, channelId, days, false);
+    if (window !== null && "failure" in window) return stopped(window.failure);
+    // More than one listing holds: fewer days at once before going day by day.
+    if (window === null && days.length > DAYS_PER_PAGE) return { ok: true, items, pos: `${until}:${DAYS_PER_PAGE}` };
+    const stored = await this.storedDays(channelId, days);
+    let quiet = true;
+    for (const day of days.reverse()) {
+      if (items.length >= Math.min(budget.remaining, DAYS_PER_PAGE)) return { ok: true, items, pos: `${done}:${DAYS_PER_PAGE}` };
+      if (stored.has(dayItemId(channelId, day))) quiet = false;
+      else {
+        const read = window?.get(day) ?? await this.dayMessages(client, channelId, day);
+        if ("failure" in read) return stopped(read.failure);
+        if (read.messages.length > 0) {
+          quiet = false;
+          const version = `${dayFingerprint(info, read.messages)}${read.capped ? ":capped" : ""}@${utcDay(this.now())}`;
+          const item = await this.renderDay(client, info, day, read.messages, version, read.capped);
+          if ("response" in item) return stopped(item);
+          items.push(item);
+        }
+      }
+      done = day;
+    }
+    return { ok: true, items, pos: done <= first ? null : `${done}:${quiet ? Math.min(span * 2, MAX_OLDER_SPAN_DAYS) : DAYS_PER_PAGE}` };
+  }
+
   /** One held channel day read again; the hold of a channel itself ends with its next good read, or once unticked. */
   async refetch({ client, externalId }: RefetchContext): Promise<RefetchResult | null> {
     const at = externalId.lastIndexOf(":");
@@ -371,17 +501,18 @@ class Adapter implements SyncAdapter {
   /**
    * A person's days of one conversation in one history window, by day; null
    * when the window held more than one listing returns (read day by day then).
+   * Without `share` nothing is taken from or left for other people's reads.
    */
   private async windowMessages(client: ConnectorClient, channelId: string, days: readonly string[], share: boolean): Promise<Map<string, { messages: SlackApiMessage[]; capped: boolean }> | null | { failure: PageResult }> {
     const oldest = dayStartSec(days[0]!);
     const latest = dayStartSec(addDays(days.at(-1)!, 1));
     const conv = this.found.get(channelId);
     const team = slackTeamOf(this.account);
-    const windows = this.engine === null || team === null || conv?.kind !== "channel" || conv.isPrivate ? null : sharedWindowsOf(this.engine, this.env);
+    const windows = !share || this.engine === null || team === null || conv?.kind !== "channel" || conv.isPrivate ? null : sharedWindowsOf(this.engine, this.env);
     const channelKey = `${team}:${channelId}`;
     const windowKey = `${oldest}:${latest}`;
     const now = this.now();
-    const shared = windows === null || !share ? null : windows.get(channelKey, windowKey, this.listedAt, now);
+    const shared = windows === null ? null : windows.get(channelKey, windowKey, this.listedAt, now);
     let messages: SlackApiMessage[];
     if (shared !== null) {
       messages = shared;
@@ -489,14 +620,25 @@ class Adapter implements SyncAdapter {
     const users = await this.users(client, userIds([...messages, ...[...replies.values()].flat()]));
     if (!users.ok) return { ok: false, response: users.response };
     const id = dayItemId(info.id, day);
+    const self = this.user ? selfUserId(this.account) : null;
+    // A person's group DMs and private channels are group conversations, as in Teams; a public channel is not judged for loops.
+    const group = self !== null && info.isPrivate && this.found.get(info.id)?.kind !== "im";
     try {
+      const chat = toChatDay(this.account.accountLabel ?? "", info, day, messages, replies, users.body, self);
       const page = renderChatDay(
         { service: "slack", accountLabel: this.account.accountLabel ?? "", member: this.account.memberId ?? null, refScope: refScope(this.account.config) },
         {
-          ...toChatDay(this.account.accountLabel ?? "", info, day, messages, replies, users.body, this.user ? selfUserId(this.account) : null),
+          ...chat,
+          ...(group ? { direct: true } : {}),
           ...(truncated ? { truncated: true } : {}),
         },
       );
+      if (group && page.loop?.kind === "chat") {
+        // One signal per message, in time order: which of the others' messages are to the person.
+        const toPerson = addressedTo(self, messages, replies);
+        const inOrder = [...chat.messages].sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts));
+        page.loop.messages.forEach((m, i) => { m.toMe = m.mine || toPerson.has(inOrder[i]!.id); });
+      }
       return syncItemFromPage(page, version, { enrich: true });
     } catch (e) {
       return { externalId: id, version, failure: { code: "render_failed", message: e instanceof Error ? e.message.slice(0, 200) : "render failed" } };

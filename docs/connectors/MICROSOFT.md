@@ -356,14 +356,14 @@ console there.
 4. Choose **Finish connecting**, then **Turn sync on**.
 5. Repeat with **Outlook calendar** and `work-calendar`.
 
-### 13. Pick calendars and the history window (optional)
+### 13. Pick calendars (optional)
 
 Each calendar account syncs its default calendar, and its first sync reads
-the last 90 days and the next 90. To add your other calendars or change how
-far back the first sync reads, choose **Calendars** on the account's row,
-tick them, and choose **Save calendars**. Up to 19 calendars besides the
-default, and a window of 1 to 3,650 days, never past the calendar retention
-window.
+the last 90 days and the next 90. To add your other calendars, choose
+**Calendars** on the account's row, tick them, and choose **Save calendars**. Up
+to 19 calendars besides the default. To read further back, in mail as well as
+in calendars, choose **Change** next to **How far back** on the account's row
+([how that works](./ENABLE.md#how-far-back-an-account-goes)).
 
 Only calendars the account owns are offered. A calendar a colleague shares
 with you, or a group calendar, is not: reading another user's calendar needs
@@ -454,7 +454,14 @@ Grant admin consent once more whenever the app's permissions change.
 ```bash
 docker exec deploy-memrain-1 bun run src/cli.ts sources register work-teams --kind chat --path-prefix work-teams/
 docker exec deploy-memrain-1 bun run src/cli.ts sources register work-transcripts --kind meeting --path-prefix work-transcripts/
+docker exec deploy-memrain-1 bun run src/cli.ts sources owner-only work-teams on
 ```
+
+The last command makes `work-teams` readable by you alone. Your Teams chats
+include your one-to-one ones, so Memrain connects them only into an owner-only
+source. While the source holds that account or pages it read, it cannot be
+made shared again or given to a group: disconnect the account and erase its
+data (**Delete its data…**) first.
 
 As in [step 7](#7-look-at-the-sources-you-have), check `sources list` first
 and never register an id that exists.
@@ -465,7 +472,8 @@ Add `work-teams` and `work-transcripts` to the read sources of the clients
 and tokens that may see your work conversations, exactly as in
 [step 9](#9-decide-which-agents-may-read-them): preview with `--dry-run`,
 name every source the client reads today plus the new ones, and check that
-nothing else changes.
+nothing else changes. `work-teams` is owner-only, so it opens only to a client
+or token that is bound to you as the owner, whatever the others are given.
 
 ```bash
 docker exec deploy-memrain-1 bun run src/cli.ts auth rescope-client <client_id> --source <its write source> \
@@ -490,10 +498,18 @@ On your work computer, signed in to the Memrain admin console:
 
 The first chat sync reads the last 30 days, the first transcript sync the
 transcripts of the last 30 days' meetings. A transcript is read once its
-meeting's transcription has stopped, within 15 minutes of the next sync.
+meeting's transcription has stopped, within 15 minutes of the next sync. Both
+go further back with **How far back** on the account's row
+([how that works](./ENABLE.md#how-far-back-an-account-goes)): chats as far as
+Microsoft still holds them, transcripts only until their meeting expires.
 
 ### How Teams syncs, and its limits
 
+- A chats account that already reads into a source that is not owner-only
+  keeps syncing while you are the only person in the brain. Should a database
+  from the team edition hold other members, its syncs stop as `forbidden`, and
+  what is stored stays: `memrain sources owner-only <source> on` starts them
+  again.
 - Each chat keeps its own place: a sync reads only the chats with a message
   newer than the last one stored, and renders again only the days a new or
   changed message falls on. A day left with no message is deleted.
@@ -789,7 +805,8 @@ app set only in the server environment. To renew:
 
 ## What is stored
 
-- **Mail:** Inbox and Sent Items, from 90 days before the first sync on. One
+- **Mail:** Inbox and Sent Items, from 90 days before the first sync on, or as
+  far back as you chose under **How far back**. One
   page per conversation: subject, people, dates, the text of each message,
   and attachment names, types and sizes (never their contents). A
   conversation with a message in Inbox or Sent Items is read whole, and its
@@ -901,6 +918,7 @@ message.
 | The Sources page answers `no_client` | No app is saved for Microsoft | [Step 6](#6-save-the-app-in-memrain) |
 | The Sources page answers `redirect_uri` | `MEMRAIN_PUBLIC_URL` is unset or not `https` | Fix the domain in your stack settings and redeploy |
 | You lost the client secret | Microsoft shows the value only when it is created | [Renewing the secret](#renewing-the-secret) |
+| `source_not_owner_only` when you connect Teams chats, or a Teams chats account stops as `forbidden` and names an owner-only source | Its source can be read by other people, and your one-to-one chats would go into it | `memrain sources owner-only <source> on`, then connect again; a stopped account goes on with its next sync |
 | A Teams chats account stops as `forbidden` and names `Chat.Read` | The app lacks `Chat.Read`, or the account's grant does not hold it | [Step 14](#14-add-three-permissions-to-the-app), then **Reconnect** the account |
 | A Teams transcripts account stops as `forbidden` and names `GraphAccessToTranscriptsDisabled` | Your organization turned Graph access to transcripts off | [Step 15](#15-grant-admin-consent): a Teams administrator turns it back on. The account is asked again at each scheduled sync, once, and needs no reconnect |
 | Adding Teams says to ask your Microsoft 365 admin (`admin_consent_required`) | `OnlineMeetingTranscript.Read.All` has no admin consent yet | [Step 15](#15-grant-admin-consent), then **Add Teams** again |

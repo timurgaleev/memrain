@@ -113,6 +113,12 @@ below; miss one and the kind reads wrong somewhere.
 
 ## 4. Checklist
 
+A capability is for every source that can have it, from the first release:
+mail, chat, calendars, meetings and files alike. Where a provider cannot, its
+declaration says why (`ProviderService.history` and `limit` are the pattern),
+so the page can say it too. "Only for Gmail" is an unfinished change, not a
+limitation to document.
+
 Tick every box in the review round that closes the package. Each one is a bug
 a reviewer found in a shipped connector.
 
@@ -188,6 +194,9 @@ a reviewer found in a shipped connector.
       `EXTERNAL_SOURCE_KINDS`.
 - [ ] Personal data kinds are group-only (`GROUP_ONLY_SOURCE_KINDS`) or
       unshared; rows derived from them are covered by the lineage fence.
+- [ ] A service that reads a person's own one-to-one or group chats is named in
+      `src/core/connectors/private-chats.ts`, so the owner's go only into an
+      owner-only source.
 - [ ] The kind is importer-managed in the manual rename guard.
 - [ ] Every source-kind list in section 3 is updated, the ratchet and parity
       fixtures re-recorded and their diff reviewed.

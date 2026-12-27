@@ -42,6 +42,7 @@ import {
   tenantChoice,
   tenantFromForm,
   toggleService,
+  privateChosen,
   soloChosen,
   type ConnectorAccountView,
   type DaemonView,
@@ -355,6 +356,16 @@ describe("service picker", () => {
     expect(toggleService(slack, ["slack_user"], "slack", true)).toEqual(["slack"]);
     expect(soloChosen(slack, ["slack_user"])).toBe(true);
     expect(soloChosen(slack, ["slack", "slack_private"])).toBe(false);
+  });
+
+  // Value: protects=the form offers the owner's private chats only a source nobody else reads, for Teams as for Slack;
+  // fails_when=an open source is offered and the server refuses the connect as source_not_owner_only.
+  it("offers a service that reads private chats only the sources that are only for the owner", () => {
+    const teams = { private_services: ["teams_chat"] };
+    const sources = [{ id: "open-chats", kind: "chat", owner_only: false }, { id: "my-chats", kind: "chat", owner_only: true }];
+    expect(privateChosen(teams, ["teams_chat"])).toBe(true);
+    expect(privateChosen(teams, ["teams_transcripts"])).toBe(false);
+    expect(sourcesFor({ teams_chat: ["chat"] }, ["teams_chat"], sources, privateChosen(teams, ["teams_chat"])).map((s) => s.id)).toEqual(["my-chats"]);
   });
 });
 

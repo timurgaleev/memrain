@@ -1,6 +1,7 @@
 // Shapes and readings for the Connections, Autonomy and Approvals pages.
 // No DOM or React, so the root test runner can load it.
 import { fmtDate, fmtInt, fmtUsd } from "./format.ts";
+import type { HistorySetting } from "./history.ts";
 
 export type Tone = "ok" | "warn" | "error" | "idle";
 
@@ -13,7 +14,7 @@ export interface ConnectorNotice {
 /** What a mail account does with bulk mail no one known wrote: keep it unread by AI, or not save it. */
 export type MailTiersSetting = "record" | "none";
 
-export interface ConnectorAccountView {
+export interface ConnectorAccountView extends HistorySetting {
   id: string;
   source_id: string;
   provider: string;
@@ -35,8 +36,6 @@ export interface ConnectorAccountView {
   facts_unavailable?: string | null;
   /** A mail account's bulk mail setting (absent on accounts without mail). */
   mail_tiers?: MailTiersSetting;
-  /** A Gmail account's mail history in days (absent on others). */
-  mail_history_days?: number;
   /** A contacts account (absent on others): whether the owner has seen what its first sync does. Nothing syncs before. */
   contacts_confirmed?: boolean;
   last_success_at: string | null;
@@ -76,34 +75,6 @@ export interface GrantExpiryView {
   due_soon: boolean;
 }
 
-/** How far back a Gmail account's mail goes (GET …/mail-history). */
-export interface MailHistoryState {
-  choices: number[];
-  days: number;
-  /** Days a conversation is kept after its last message; null keeps it. */
-  keep_days: number | null;
-  /** The oldest day loaded so far; null before the first sync. */
-  reached: string | null;
-  loading: boolean;
-  /** Nothing older can be added to this account. */
-  fixed: boolean;
-}
-
-/** A count of older mail (POST …/mail-history/preview): what it has so far, or the whole of it. */
-export type OlderMail =
-  | { done: false; threads: number }
-  | {
-    done: true;
-    threads: number;
-    new_threads: number;
-    est_embed_usd: number;
-    truncated: boolean;
-    /** Null when one of the account's daily limits is 0. */
-    days_at_limits: number | null;
-    /** Names what was counted; absent when the count was cut off, and nothing can start from it. */
-    revision?: string;
-  };
-
 /** What a contacts account's first sync would do (POST …/contacts/preview). */
 export interface ContactsLook {
   confirmed: boolean;
@@ -129,11 +100,7 @@ export interface CalendarView {
 
 export interface CalendarsReport {
   calendars: CalendarView[];
-  history_days: number;
 }
-
-/** The longest history window the server accepts, in days. */
-export const MAX_HISTORY_DAYS = 3650;
 
 export interface ChannelView {
   id: string;
@@ -146,7 +113,6 @@ export interface ChannelView {
 
 export interface ChannelsReport {
   channels: ChannelView[];
-  history_days: number;
   /** The account was granted private channels. */
   private_channels: boolean;
 }
@@ -214,9 +180,6 @@ export interface DriveScopeReport {
   digest: string | null;
 }
 
-/** The longest Slack history window the server accepts, in days. */
-export const MAX_SLACK_HISTORY_DAYS = 365;
-
 export interface ConnectorProviderView {
   id: string;
   services: string[];
@@ -238,6 +201,8 @@ export interface ConnectorProviderView {
   opt_in_services?: string[];
   /** Services connected on their own, never ticked beside another (a person's own Slack). */
   solo_services?: string[];
+  /** Services that read the owner's private chats: saved only into a source only for them. */
+  private_services?: string[];
 }
 
 export interface ClientRejectedView {
@@ -948,6 +913,11 @@ export function soloChosen(p: Pick<ConnectorProviderView, "solo_services">, serv
   return services.some((s) => (p.solo_services ?? []).includes(s));
 }
 
+/** Whether the chosen services read the owner's own private chats (Slack signed in as themselves, Teams chats). */
+export function privateChosen(p: Pick<ConnectorProviderView, "private_services">, services: readonly string[]): boolean {
+  return services.some((s) => (p.private_services ?? []).includes(s));
+}
+
 /** The sources every chosen service may write into; `onlyMine`: a person's own messages go only where nobody else reads. */
 export function sourcesFor(serviceKinds: Record<string, string[]>, services: readonly string[], sources: readonly SourceView[], onlyMine = false): SourceView[] {
   if (services.length === 0) return [];
@@ -959,7 +929,7 @@ const CONNECT_ERRORS: Record<string, string> = {
   unknown_provider: "That provider is not installed on this server.",
   unknown_service: "Choose at least one thing to read.",
   service_combination: "Connect your own Slack on its own, without the workspace's channels ticked.",
-  source_not_owner_only: "Your own Slack reads your direct messages, so it goes only into a source that is only for you. Add a new one, or open Sharing, Access and make one only for you.",
+  source_not_owner_only: "Your own Slack and your Teams chats hold direct messages, so they go only into a source that is only for you. Add a new one, or open Sharing, Access and make one only for you.",
   source_not_found: "That source no longer exists.",
   source_kind: "That source cannot hold this kind of data. Pick another source.",
   redirect_uri: "This brain has no https web address set, so the provider cannot send you back. Whoever runs the server sets it.",
@@ -1003,10 +973,10 @@ const CONNECT_ERRORS: Record<string, string> = {
   invalid_source_id: "Pick a name with letters or numbers that does not start with “m-”.",
   source_exists: "A source already has that name. Pick another one.",
   stale_plan: "The contacts changed since you looked. Check the new numbers, then start.",
-  account_changed: "This account changed since you looked, so nothing was started. Check the numbers again, then start.",
+  account_changed: "This account changed since you looked, so nothing was changed. Check it again, then save.",
   history_fixed: "Older mail cannot be added to this account: it was connected before Memrain recorded how far back it had read.",
   count_replaced: "This count was stopped because another one started for the same account. Count again.",
-  keep_too_short: "How long mail is kept changed since you looked, so nothing was started. Check the new numbers, then start.",
+  keep_too_short: "How long this account's items are kept changed since you looked, so nothing was changed. Check it again, then save.",
   incomplete: "Some contacts could not be read, so nothing was started. Try again later.",
   too_many: "This address book is too long to check in one go, so nothing was started.",
   identity_mismatch: "You signed in with a different account than the one this row belongs to (a personal and a work Microsoft account can even share one address). Nothing was changed. Choose Reconnect again and pick the account named on the row (for Microsoft: Personal account, or Work or school account).",

@@ -217,6 +217,32 @@ docker exec deploy-memrain-1 bun run src/cli.ts spend --days 2     # where the m
 `connectors status --json` prints the same, with each account's last run
 (status, stop reason, HTTP status, counts) for a script to read.
 
+## How far back an account goes
+
+Every account that reads by date has a **How far back** row under **Manage** on
+the **Sources** page: mail, calendars, Slack, Teams chats and transcripts, and
+Fireflies. Drives, contacts and GitHub read everything that is there, so they
+have no such row.
+
+Choose **Change** to go further back or less far:
+
+- **Further back** loads the older items from the next sync on, newest first,
+  after the new ones and inside the daily limit for a first load
+  (`MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_DAY`) and the account's own daily limits. It
+  asks for your passkey.
+- Items are deleted once they are older than Memrain keeps them, so a longer
+  history also keeps this one account's items for that long. The dialog says so
+  before you start. That time wins over **How long we keep things** for this
+  account only, and choosing a shorter history later does not shorten it.
+- **Less far** stops loading older items and deletes nothing.
+- For Gmail, Memrain counts the older mail first and shows what making it
+  searchable costs. The other services cannot be counted without reading them,
+  so there the daily limits are what bounds the cost.
+
+What a service itself does not hand out stays out, whatever you choose: Slack's
+free plan hides messages older than 90 days, and Microsoft offers a meeting's
+transcript only until the meeting expires.
+
 ## Meeting credentials in pages stored earlier
 
 Mail, calendar, chat and meeting-summary pages are stored without online-meeting credentials: meeting
@@ -243,7 +269,8 @@ pages.
 
 Connector pages are left out of fact extraction until an account opts in.
 The `connector-facts` cycle phase then extracts facts from that account's
-mail, chat and meeting pages (never calendar entries), or from the documents
+mail, chat and meeting pages (never calendar entries, contacts or GitHub issues
+and pull requests), or from the documents
 of a Google Drive or OneDrive account (SharePoint not yet), at most 50 pages per
 account per run, on Haiku (`MEMRAIN_CONNECTOR_FACTS_MODEL`), under the
 account's own daily dollar cap. That cap is separate from the account's sync

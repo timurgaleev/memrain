@@ -2,18 +2,11 @@ import { useEffect, useId, useState } from "react";
 import { automationApi } from "../api-automation.ts";
 import { ApiError } from "../lib/passkey-fetch.ts";
 import { fmtInt } from "../lib/format.ts";
-import { conversationLabel, MAX_SLACK_HISTORY_DAYS, type ChannelsReport, type ConnectorAccountView, type ConversationsReport } from "../lib/automation.ts";
+import { conversationLabel, type ChannelsReport, type ConnectorAccountView, type ConversationsReport } from "../lib/automation.ts";
 import { actionError } from "./connection-actions.ts";
 
 /** Past this many channels the list gets a filter field. */
 const FILTER_FROM = 12;
-
-/** A whole number of days the server accepts, or null. */
-function parseDays(text: string): number | null {
-  if (!/^\d{1,3}$/.test(text.trim())) return null;
-  const n = Number(text.trim());
-  return n >= 1 && n <= MAX_SLACK_HISTORY_DAYS ? n : null;
-}
 
 /** The server's own sentence for a refusal it explained, else the shared copy. */
 function pickerError(e: unknown): string {
@@ -22,9 +15,8 @@ function pickerError(e: unknown): string {
 }
 
 /**
- * Which of a Slack account's channels sync, and how far back a channel's
- * first sync reads. The list comes from Slack with the account's own token;
- * only a channel the bot was invited to can be ticked.
+ * Which of a Slack account's channels sync. The list comes from Slack with the
+ * account's own token; only a channel the bot was invited to can be ticked.
  */
 export function ChannelPicker({ account, id, onClose, onSaved }: {
   account: ConnectorAccountView;
@@ -34,11 +26,9 @@ export function ChannelPicker({ account, id, onClose, onSaved }: {
 }) {
   const [report, setReport] = useState<ChannelsReport | null>(null);
   const [chosen, setChosen] = useState<Set<string>>(new Set());
-  const [days, setDays] = useState("");
   const [filter, setFilter] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const daysId = useId();
   const filterId = useId();
 
   useEffect(() => {
@@ -47,7 +37,6 @@ export function ChannelPicker({ account, id, onClose, onSaved }: {
       if (!live) return;
       setReport(r);
       setChosen(new Set(r.channels.filter((c) => c.selected).map((c) => c.id)));
-      setDays(String(r.history_days));
     }).catch((e: unknown) => { if (live) setError(pickerError(e)); });
     return () => { live = false; };
   }, [account.id]);
@@ -59,14 +48,13 @@ export function ChannelPicker({ account, id, onClose, onSaved }: {
     setChosen(next);
   };
 
-  const historyDays = parseDays(days);
   const save = async () => {
-    if (report === null || historyDays === null) return;
+    if (report === null) return;
     setBusy(true);
     setError("");
     try {
       const channels = report.channels.filter((c) => chosen.has(c.id)).map((c) => c.id);
-      await automationApi.saveChannels(account.id, channels, historyDays);
+      await automationApi.saveChannels(account.id, channels);
       onSaved(`Saved: ${fmtInt(channels.length)} ${channels.length === 1 ? "channel syncs" : "channels sync"} for ${account.account_label}. The next sync picks them up.`);
     } catch (e) {
       setError(pickerError(e));
@@ -112,28 +100,10 @@ export function ChannelPicker({ account, id, onClose, onSaved }: {
           {!report.private_channels && (
             <p className="hint">Private channels are not listed. To read them, reconnect with Private channels too ticked and invite the bot to each.</p>
           )}
-          <div className="field calendar-days">
-            <label htmlFor={daysId}>History window in days</label>
-            <input
-              id={daysId}
-              type="number"
-              inputMode="numeric"
-              min={1}
-              max={MAX_SLACK_HISTORY_DAYS}
-              value={days}
-              onChange={(e) => setDays(e.target.value)}
-              aria-invalid={historyDays === null}
-              aria-describedby={`${daysId}-hint`}
-            />
-          </div>
-          <p className="hint" id={`${daysId}-hint`}>
-            How far back a channel's first sync reads, from 1 to {fmtInt(MAX_SLACK_HISTORY_DAYS)} days. After that every sync re-reads the
-            last three days, so edits and deletions there come through.
-          </p>
           {error && <p className="error-text" role="alert">{error}</p>}
           <div className="dialog-actions">
             <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>Cancel</button>
-            <button type="submit" className="btn btn-primary btn-sm" disabled={busy || historyDays === null}>
+            <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>
               {busy ? "Saving…" : "Save channels"}
             </button>
           </div>

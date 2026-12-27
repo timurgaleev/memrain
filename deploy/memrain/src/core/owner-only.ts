@@ -18,6 +18,8 @@
  * source, the test is one InitPlan that reads false.
  */
 import type { Engine } from "./engine/interface.ts";
+import { accountRef, refScope } from "./connectors/model.ts";
+import { PRIVATE_CHAT_SERVICES, privateChatsName } from "./connectors/private-chats.ts";
 import { assertSqlAlias } from "./quarantine.ts";
 import { slugifyTitle } from "./synthesis/slugify-title.ts";
 import type { BrainAccess } from "./caller-access.ts";
@@ -112,29 +114,35 @@ export async function ownerOnlyPageSlugs(engine: Pick<Engine, "query">, slugs: r
 
 /**
  * Why the source must stay owner-only and unshared, or null when nothing holds
- * it: the owner's own Slack (a user token, which reads his direct messages)
- * syncs into it, or pages it read are still there.
+ * it: an account of the owner's own that reads their private chats (their Slack,
+ * their Teams chats) syncs into it, or pages it read are still there. The pages
+ * are asked for by the account they name, so one whose sync state is gone (a
+ * delete that stopped part-way) or that retention left to the owner counts.
  */
-export async function ownSlackHold(engine: Pick<Engine, "query">, sourceId: string): Promise<string | null> {
-  const r = await engine.query<{ account: boolean; pages: boolean }>(
-    // scope: operator-only whether a source holds the owner's own Slack or what it read, never the content
-    `SELECT EXISTS (SELECT 1 FROM connector_accounts a
-                     WHERE a.source_id = $1 AND 'slack_user' = ANY(a.services) AND a.status <> 'revoked') AS account,
-            EXISTS (SELECT 1 FROM connector_items ci
-                      JOIN connector_accounts a ON a.id = ci.account_id AND 'slack_user' = ANY(a.services)
-                      JOIN pages p ON p.slug = ci.page_slug AND p.source_id = $1 AND p.deleted_at IS NULL
-                     WHERE a.source_id = $1) AS pages`,
-    [sourceId],
-  );
-  const row = r.rows[0];
-  if (row?.account) return `source "${sourceId}" holds the owner's own Slack, which reads his direct messages: disconnect that account and erase what it read (Delete its data…) first`;
-  if (row?.pages) return `source "${sourceId}" still holds what the owner's own Slack read, his direct messages included: erase it (Delete its data… on the account) first`;
-  return null;
+export async function ownChatsHold(engine: Pick<Engine, "query">, sourceId: string): Promise<string | null> {
+  const accounts = (await engine.query<{ provider: string; account_label: string; services: string[]; status: string; config: Record<string, unknown> }>(
+    // scope: operator-only which accounts of the owner's own read private chats into the source, never what they hold
+    `SELECT a.provider, a.account_label, a.services, a.status, a.config FROM connector_accounts a
+      WHERE a.source_id = $1 AND a.services && $2::text[]`,
+    [sourceId, PRIVATE_CHAT_SERVICES],
+  )).rows;
+  const live = accounts.find((a) => a.status !== "revoked");
+  if (live) return `source "${sourceId}" holds the owner's own ${privateChatsName(live.services)}, which reads their direct messages: disconnect that account and erase what it read (Delete its data…) first`;
+  const byRef = new Map(accounts.map((a) => [accountRef(a.account_label, a.provider, refScope(a.config)), a]));
+  if (byRef.size === 0) return null;
+  const left = (await engine.query<{ ref: string }>(
+    // scope: operator-only whether a page those accounts wrote is still in the source, never the content
+    `SELECT p.compiled_truth->>'account' AS ref FROM pages p
+      WHERE p.source_id = $1 AND p.deleted_at IS NULL AND p.compiled_truth->>'account' = ANY($2::text[]) LIMIT 1`,
+    [sourceId, [...byRef.keys()]],
+  )).rows[0];
+  if (left === undefined) return null;
+  return `source "${sourceId}" still holds what the owner's own ${privateChatsName(byRef.get(left.ref)!.services)} read, their direct messages included: erase it (Delete its data… on the account, and any page of it you edited) first`;
 }
 
 /**
  * Lock the source row until the transaction ends. Turning owner-only off,
- * giving the source to a group and an owner's own Slack connect landing on it
+ * giving the source to a group and a connect of the owner's own chats landing on it
  * all take it, so none of them acts on what another is about to change.
  */
 export async function lockSourceRow(tx: Pick<Engine, "query">, sourceId: string): Promise<void> {
@@ -144,10 +152,10 @@ export async function lockSourceRow(tx: Pick<Engine, "query">, sourceId: string)
 
 export async function setSourceOwnerOnly(engine: Pick<Engine, "transaction">, sourceId: string, on: boolean): Promise<{ source_id: string; owner_only: boolean }> {
   return engine.transaction(async (tx) => {
-    // Either way, under the lock a group share and a Slack connect take, so neither acts on the old setting.
+    // Either way, under the lock a group share and a connect of the owner's own chats take, so neither acts on the old setting.
     await lockSourceRow(tx, sourceId);
     if (!on) {
-      const held = await ownSlackHold(tx, sourceId);
+      const held = await ownChatsHold(tx, sourceId);
       if (held !== null) throw new Error(`${held}; it stays owner-only until then`);
     }
     const r = await tx.query<{ id: string; owner_only: boolean }>(

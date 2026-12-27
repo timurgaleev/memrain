@@ -77,10 +77,10 @@ describe("contacts providers", () => {
   it("ask for read-only contacts scopes only when the owner connects contacts", () => {
     const google = builtinProviders().get("google")!;
     expect(google.services.contacts).toEqual({
-      scopes: [GOOGLE_CONTACTS_READONLY], sourceKinds: ["contacts"], apiOrigin: "https://people.googleapis.com", explicitOnly: true,
+      scopes: [GOOGLE_CONTACTS_READONLY], sourceKinds: ["contacts"], apiOrigin: "https://people.googleapis.com", history: "all", explicitOnly: true,
     });
     const ms = builtinProviders().get("microsoft")!;
-    expect(ms.services.outlook_contacts).toEqual({ scopes: [MICROSOFT_CONTACTS_READ], sourceKinds: ["contacts"], explicitOnly: true });
+    expect(ms.services.outlook_contacts).toEqual({ scopes: [MICROSOFT_CONTACTS_READ], sourceKinds: ["contacts"], history: "all", explicitOnly: true });
   });
 });
 

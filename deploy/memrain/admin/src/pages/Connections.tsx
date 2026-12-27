@@ -49,7 +49,7 @@ import { EmailCard } from "./ConnectionEmail.tsx";
 import { UnreadSourcesBanner } from "./ConnectionUnreadSources.tsx";
 import { FactsPanel, FactsSummary, OnOffBadge } from "./ConnectionFacts.tsx";
 import { KeepSettings } from "../components/KeepSettings.tsx";
-import { MailHistoryRow } from "./ConnectionMailHistory.tsx";
+import { HistoryRow, type HistoryCalls } from "../components/AccountHistory.tsx";
 import { MailTiersRow } from "./ConnectionMailTiers.tsx";
 import { PublicationsCard } from "./ConnectionPublications.tsx";
 import { withReauth } from "../lib/passkey-ceremony.ts";
@@ -69,6 +69,13 @@ function tabFromHash(hash: string): number | null {
 const needsYou = (a: ConnectorAccountView) => {
   const v = accountView(a);
   return v.canReconnect || v.attention.length > 0 || v.tone === "error";
+};
+
+const HISTORY_CALLS: HistoryCalls = {
+  load: (id) => automationApi.history(id),
+  count: (id, days) => automationApi.countOlder(id, days),
+  save: (id, choice) => withReauth(() => automationApi.setHistory(id, choice)),
+  errorText: actionError,
 };
 
 /** Every granted permission only reads: Google's "readonly" scopes, Microsoft's ".Read" ones. */
@@ -550,7 +557,12 @@ function AccountRow({ account: a, grouped, connectorsOn, keyBased, onOpen, onDon
                 </button>
               )}
             </dd>
-            <MailHistoryRow account={a} onSaved={onDone} />
+            <HistoryRow
+              account={{ ...a, label: a.account_label }}
+              calls={HISTORY_CALLS}
+              locked={a.member_id === null ? null : "A member connected this account, so only they can change it."}
+              onSaved={onDone}
+            />
             <MailTiersRow account={a} onSaved={onDone} />
             <dt>Saved in</dt><dd>source <span className="mono">{a.source_id}</span></dd>
             <dt>Permissions</dt>

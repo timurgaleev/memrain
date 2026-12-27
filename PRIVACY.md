@@ -144,8 +144,12 @@ history and what was derived from it for good.
 
 A connector page is hard-deleted once its last activity is older than its
 window: 365 days for calendar events and meetings, 180 for mail threads and
-chat days, set per kind with `MEMRAIN_CONNECTOR_RETENTION_DAYS_<KIND>`. A page
-deleted at the provider is soft-deleted in the brain and purged 30 days later.
+chat days, set per kind with `MEMRAIN_CONNECTOR_RETENTION_DAYS_<KIND>`. One
+account can have a longer time of its own, set when you choose to load older
+items for it (**How far back**). The sweep runs after each sync run, so an
+account whose sync is off or that is disconnected keeps what it has until it
+syncs again or you delete its data. A page deleted at the provider is
+soft-deleted in the brain and purged 30 days later.
 Disconnecting an account drops its stored credential; the synced pages stay
 until the operator deletes them from the Sources page.
 

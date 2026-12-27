@@ -102,7 +102,7 @@ function meetingAdapter(accountLabel: string): SyncAdapter {
 function provider(): ConnectorProvider {
   return {
     ...testProvider("test"),
-    services: { meetings: { scopes: ["meetings.read"], sourceKinds: ["meeting"] } },
+    services: { meetings: { scopes: ["meetings.read"], sourceKinds: ["meeting"], history: "all" } },
     sync: { apiOrigin: API, adapter: account => meetingAdapter(account.accountLabel ?? "") },
   };
 }

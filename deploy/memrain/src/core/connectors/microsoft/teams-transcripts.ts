@@ -29,11 +29,12 @@
  *
  * Each pass reads the calendar from the last scanned time less a 48-hour
  * lookback (a transcript is ready only after its meeting) to now, or from the
- * history floor on the first pass, one day per stream page; the cursor's
- * `pos` moves a day at a time, and `scannedTo` to the run's start once the
- * last day is through. A member's account reads at most the last
- * MEMBER_HISTORY_DAYS, so a team's first syncs stay small under the one
- * Graph budget their organization shares. A run fetches at most
+ * history floor (kept in the cursor as `floor`) on the first pass, one day per
+ * stream page; the cursor's `pos` moves a day at a time, and `scannedTo` to
+ * the run's start once the last day is through. A member's account reads at
+ * most the last MEMBER_HISTORY_DAYS unless they chose a longer history, so a
+ * team's first syncs stay small under the one Graph budget their organization
+ * shares. A run fetches at most
  * MAX_TRANSCRIPTS_PER_RUN transcripts; the slice it stopped in is listed
  * again by the next run. A transcript belongs to the day it was started in,
  * and is found through the meetings that start in that day or the day
@@ -47,6 +48,15 @@
  * or held by the engine, is not fetched again; one whose content has no cue
  * fails and is read again. A page cut by the item budget lists the same day
  * again.
+ *
+ * A longer history chosen later (older.ts) reads the same day slices between
+ * two times, newest day first, against the same per-run transcript limit; a
+ * member may choose more than MEMBER_HISTORY_DAYS that way. Graph's reference
+ * names no limit on how far back calendarView reads, but it lists a meeting's
+ * transcripts only until the meeting expires (a one-time meeting 60 days after
+ * its scheduled time, unless it is joined or changed again), and an
+ * organization may delete transcripts sooner: what Graph no longer has (404 or
+ * 410) is passed over there, neither an item nor a failure.
  *
  * The meeting page's compiled truth names the calendar event page
  * (`calendar_event`, the slug the Outlook calendar adapter of the same
@@ -63,9 +73,9 @@ import { ownerMemberId } from "../../brain-owner.ts";
 import type { ConnectorClient, ConnectorResponse } from "../client.ts";
 import { redactMeetingCredentials } from "../meeting-redact.ts";
 import { renderMeeting, type RenderedConnectorPage } from "../render.ts";
-import { retentionDays } from "../retention.ts";
+import { firstFloor, HISTORY_FROM, type OlderItems, type OlderPageContext, type OlderPageResult } from "../older.ts";
 import { refetchOutcome, syncItemFromPage } from "../sync-item.ts";
-import { getItem, holdStands, settledItemVersions } from "../sync-store.ts";
+import { getItem, holdStands, livePages, settledItemVersions } from "../sync-store.ts";
 import { accountRef, refScope, shortHash, type ConnectorContext, type MeetingSentence, type Person } from "../model.ts";
 import type { Engine } from "../../engine/interface.ts";
 import type { PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
@@ -241,6 +251,19 @@ interface TranscriptState {
   pos: string | null;
   /** In the slice at `pos`: the last meeting a run read through before its request allowance ran out. */
   after?: string;
+  /** Where the first pass began; absent in a cursor written before this was kept. */
+  floor?: string;
+}
+
+/** An older load's place: the end of the day slice it is in, and the last meeting read through in it. */
+const OLDER_POS_RE = /^(\d{4}-\d{2}-\d{2}T[0-9:.]{8,12}Z)(?:\|(meeting:[0-9a-f]{16}))?$/;
+
+/** What reading one day slice came to: read through, cut by the item or transcript limits, or out of requests. */
+interface SliceRead {
+  items: SyncItem[];
+  end: "through" | "cut" | "spent";
+  /** The last meeting read through, for a run that goes on in this slice. */
+  after: string | null;
 }
 
 function parseCursor(cursor: string | null): TranscriptState | null {
@@ -253,7 +276,8 @@ function parseCursor(cursor: string | null): TranscriptState | null {
     if (scannedTo !== null && !Number.isFinite(timeMs(scannedTo))) return null;
     if (pos !== null && !Number.isFinite(timeMs(pos))) return null;
     const after = typeof raw.after === "string" && raw.after.length <= 200 && pos !== null ? raw.after : null;
-    return { v: 1, scannedTo: scannedTo as string | null, pos: pos as string | null, ...(after === null ? {} : { after }) };
+    const floor = Number.isFinite(timeMs(raw.floor)) ? raw.floor as string : null;
+    return { v: 1, scannedTo: scannedTo as string | null, pos: pos as string | null, ...(after === null ? {} : { after }), ...(floor === null ? {} : { floor }) };
   } catch {
     return null;
   }
@@ -283,12 +307,29 @@ function unavailable(externalId: string, res: ConnectorResponse, what: string, v
   return { externalId, version, failure: { code: `${what}_unavailable`, message: `Graph did not show the ${what} (HTTP ${res.status})`, holdNow: true } };
 }
 
+/** Graph no longer has it: an expired meeting, a deleted transcript. */
+function isGone(res: ConnectorResponse): boolean {
+  return res.status === 404 || res.status === 410;
+}
+
 /** A response that ends the run (a rate limit, a server error, a lost credential), as opposed to one meeting's refusal. */
 function endsRun(res: ConnectorResponse): boolean {
   return res.class !== "forbidden" || res.status === 0 || graphInnerErrorCode(res) === TRANSCRIPTS_DISABLED;
 }
 
 class TranscriptsAdapter implements SyncAdapter {
+  readonly older: OlderItems = {
+    kind: "meeting",
+    floor: (_stream, cursor) => {
+      const st = parseCursor(cursor);
+      // The first pass is still under way.
+      if (st === null || st.scannedTo === null) return null;
+      // A cursor without its floor began at least as far back as a first pass without a choice would today.
+      return st.floor === undefined ? this.defaultFloorMs() : Date.parse(st.floor);
+    },
+    page: (ctx) => this.olderPage(ctx),
+  };
+
   /** Fixed once per run, so every page of a window asks the same question. */
   private readonly runAt: number;
   private readonly masters = new Map<string, string | null>();
@@ -314,11 +355,19 @@ class TranscriptsAdapter implements SyncAdapter {
     return (this.account.services ?? []).includes(TEAMS_TRANSCRIPTS_SERVICE) ? [TEAMS_TRANSCRIPTS_STREAM] : [];
   }
 
-  private floorMs(): number {
-    const keep = retentionDays("meeting", configInt(this.account, "retention_days", 0, 100_000), this.env);
+  private historyDays(): number {
     const configured = configInt(this.account, "history_days", 1, TEAMS_MAX_HISTORY_DAYS) ?? TEAMS_HISTORY_DAYS;
-    const days = this.account.memberId ? Math.min(configured, MEMBER_HISTORY_DAYS) : configured;
-    return this.runAt - (keep === null ? days : Math.min(days, keep)) * DAY_MS;
+    return this.account.memberId ? Math.min(configured, MEMBER_HISTORY_DAYS) : configured;
+  }
+
+  /** The earliest time a pass reads from: the chosen history, else this account's days back. */
+  private floorMs(): number {
+    return firstFloor(this.account, "meeting", this.historyDays(), this.env, this.runAt);
+  }
+
+  /** The same for an account nobody chose a history for. */
+  private defaultFloorMs(): number {
+    return firstFloor({ config: { ...this.account.config, [HISTORY_FROM]: undefined } }, "meeting", this.historyDays(), this.env, this.runAt);
   }
 
   async page({ client, cursor, budget }: Parameters<SyncAdapter["page"]>[0]): Promise<PageResult> {
@@ -327,7 +376,11 @@ class TranscriptsAdapter implements SyncAdapter {
     const start = st?.pos != null
       ? Math.max(floor, Date.parse(st.pos))
       : st?.scannedTo != null ? Math.max(floor, Date.parse(st.scannedTo) - LOOKBACK_MS) : floor;
-    const passDone = { ok: true as const, items: [], checkpoint: JSON.stringify({ v: 1, scannedTo: new Date(this.runAt).toISOString(), pos: null }), done: true };
+    // The first pass's floor stays with the cursor: a longer history chosen later is loaded up to it. A shorter
+    // one chosen during that pass skips days, so the pass starts where it went on.
+    const skips = st !== null && st.scannedTo === null && st.pos !== null && floor > Date.parse(st.pos);
+    const kept = st === null || skips ? { floor: new Date(floor).toISOString() } : st.floor === undefined ? {} : { floor: st.floor };
+    const passDone = { ok: true as const, items: [], checkpoint: JSON.stringify({ v: 1, scannedTo: new Date(this.runAt).toISOString(), pos: null, ...kept }), done: true };
     if (start >= this.runAt) return passDone;
     // One day at a time, so no listing cap can step over a meeting. A
     // transcript belongs to the day it was started in; its meeting may have
@@ -336,9 +389,47 @@ class TranscriptsAdapter implements SyncAdapter {
     const listed = await this.onlineEvents(client, start - DAY_MS, end);
     if ("response" in listed) return listed.response.allowanceSpent ? { ok: true, items: [], checkpoint: null, done: false, spent: true } : { ok: false, response: listed.response };
 
+    const read = await this.readSlice(client, listed, { start, end, after: st?.after ?? null, room: budget?.remaining ?? Number.POSITIVE_INFINITY, older: false });
+    if ("response" in read) return { ok: false, response: read.response };
+    const { items } = read;
+    if (read.end === "spent") {
+      return {
+        ok: true, items, done: false, spent: true,
+        checkpoint: JSON.stringify({ v: 1, scannedTo: st?.scannedTo ?? null, pos: new Date(start).toISOString(), ...(read.after === null ? {} : { after: read.after }), ...kept }),
+      };
+    }
+    // Cut by the budget: the same slice is listed again, and what was stored is skipped.
+    if (read.end === "cut") return { ok: true, items, checkpoint: null, done: false, ...(this.fetched >= MAX_TRANSCRIPTS_PER_RUN ? { spent: true } : {}) };
+    if (end >= this.runAt) return { ...passDone, items };
+    return { ok: true, items, checkpoint: JSON.stringify({ v: 1, scannedTo: st?.scannedTo ?? null, pos: new Date(end).toISOString(), ...kept }), done: false };
+  }
+
+  /** One day of an older range, the newest first. */
+  private async olderPage({ client, from, to, pos, budget }: OlderPageContext): Promise<OlderPageResult> {
+    const [, at, after] = OLDER_POS_RE.exec(pos ?? "") ?? [];
+    const known = at !== undefined && Date.parse(at) > from && Date.parse(at) <= to;
+    const end = known ? Date.parse(at) : to;
+    const start = Math.max(from, end - SLICE_MS);
+    const place = (time: number, meeting: string | null = null): string => `${new Date(time).toISOString()}${meeting === null ? "" : `|${meeting}`}`;
+    const listed = await this.onlineEvents(client, start - DAY_MS, end);
+    if ("response" in listed) return { ok: false, response: listed.response };
+    const read = await this.readSlice(client, listed, { start, end, after: known ? after ?? null : null, room: budget.remaining, older: true });
+    if ("response" in read) return { ok: false, response: read.response };
+    const { items } = read;
+    // Past the meetings read through: a transcript found gone leaves no trace, and would be asked for again each run.
+    if (read.end !== "through") {
+      return { ok: true, items, pos: place(end, read.after), ...(read.end === "spent" || this.fetched >= MAX_TRANSCRIPTS_PER_RUN ? { spent: true } : {}) };
+    }
+    return { ok: true, items, pos: start > from ? place(start) : null };
+  }
+
+  /** The transcripts started in [start, end) of the meetings in `listed`, going on after the meeting `after`. */
+  private async readSlice(
+    client: ConnectorClient, listed: readonly OnlineEvent[],
+    { start, end, after, room, older }: { start: number; end: number; after: string | null; room: number; older: boolean },
+  ): Promise<SliceRead | { response: ConnectorResponse }> {
     const byLink = new Map<string, OnlineEvent[]>();
     for (const ev of listed) byLink.set(ev.joinUrl, [...(byLink.get(ev.joinUrl) ?? []), ev]);
-    const room = budget?.remaining ?? Number.POSITIVE_INFINITY;
     const items: SyncItem[] = [];
     let cut = false;
     /** Room for one more item; false once the page is full. */
@@ -348,18 +439,15 @@ class TranscriptsAdapter implements SyncAdapter {
     };
     // A run that spent its request allowance in this slice goes on after the last meeting it read through.
     const keyOf = (joinUrl: string) => `meeting:${shortHash(`tmeet:${joinUrl}`)}`;
-    let skipping = st?.after !== undefined && [...byLink.keys()].some((j) => keyOf(j) === st.after);
-    let lastRead: string | null = st?.after ?? null;
+    let skipping = after !== null && [...byLink.keys()].some((j) => keyOf(j) === after);
+    let lastRead = after;
     let current: string | null = null;
-    const spentHere = (): PageResult => ({
-      ok: true, items, done: false, spent: true,
-      checkpoint: JSON.stringify({ v: 1, scannedTo: st?.scannedTo ?? null, pos: new Date(start).toISOString(), ...(lastRead === null ? {} : { after: lastRead }) }),
-    });
+    const spentHere = (): SliceRead => ({ items, end: "spent", after: lastRead });
     for (const [joinUrl, occurrences] of byLink) {
       if (cut) break;
       const meetingKey = keyOf(joinUrl);
       if (skipping) {
-        skipping = meetingKey !== st!.after;
+        skipping = meetingKey !== after;
         continue;
       }
       // Reaching the next meeting means the one before was read through.
@@ -368,7 +456,7 @@ class TranscriptsAdapter implements SyncAdapter {
       const meeting = await this.meetingId(client, joinUrl);
       if ("response" in meeting) {
         if (meeting.response.allowanceSpent) return spentHere();
-        if (endsRun(meeting.response)) return { ok: false, response: meeting.response };
+        if (endsRun(meeting.response)) return { response: meeting.response };
         if (!(await this.held(meetingKey, null)) && fits()) items.push(unavailable(meetingKey, meeting.response, "meeting"));
         continue;
       }
@@ -377,8 +465,9 @@ class TranscriptsAdapter implements SyncAdapter {
       if ("response" in transcripts) {
         const res = transcripts.response;
         if (res.allowanceSpent) return spentHere();
-        if (graphInnerErrorCode(res) === TRANSCRIPTS_DISABLED) return { ok: false, response: transcriptsDisabled(res) };
-        if (endsRun(res)) return { ok: false, response: res };
+        if (graphInnerErrorCode(res) === TRANSCRIPTS_DISABLED) return { response: transcriptsDisabled(res) };
+        if (endsRun(res)) return { response: res };
+        if (older && isGone(res)) continue;
         if (!(await this.held(meetingKey, null)) && fits()) items.push(unavailable(meetingKey, res, "meeting"));
         continue;
       }
@@ -390,22 +479,36 @@ class TranscriptsAdapter implements SyncAdapter {
         continue;
       }
       // A recurring meeting lists every occurrence's transcripts: only those started in this day are due here.
-      const due = transcripts.list.filter(t => t.created >= start && t.created < end && t.created >= floor);
-      const settled = this.engine === undefined ? new Map<string, string>()
-        : await settledItemVersions(this.engine, this.account.id, due.map(t => t.externalId));
+      const due = transcripts.list.filter(t => t.created >= start && t.created < end);
+      const settled = await this.settled(due.map(t => t.externalId), older);
       for (const t of due) {
         if (settled.get(t.externalId) === t.version || await this.held(t.externalId, t.version)) continue;
         if (!fits()) break;
         this.fetched++;
-        const item = await this.transcriptItem(client, meeting.id, t, occurrenceOf(t, occurrences));
-        if ("response" in item) return item.response.allowanceSpent ? spentHere() : { ok: false, response: item.response };
+        const item = await this.transcriptItem(client, meeting.id, t, occurrenceOf(t, occurrences), older);
+        if ("response" in item) {
+          if (older && isGone(item.response)) continue;
+          return item.response.allowanceSpent ? spentHere() : { response: item.response };
+        }
         items.push(item);
       }
     }
-    // Cut by the budget: the same slice is listed again, and what was stored is skipped.
-    if (cut) return { ok: true, items, checkpoint: null, done: false, ...(this.fetched >= MAX_TRANSCRIPTS_PER_RUN ? { spent: true } : {}) };
-    if (end >= this.runAt) return { ...passDone, items };
-    return { ok: true, items, checkpoint: JSON.stringify({ v: 1, scannedTo: st?.scannedTo ?? null, pos: new Date(end).toISOString() }), done: false };
+    return { items, end: cut ? "cut" : "through", after: lastRead };
+  }
+
+  /**
+   * The versions the engine has settled. In an older range one whose page is
+   * gone does not count: age deletes the page and leaves the item's row.
+   */
+  private async settled(externalIds: readonly string[], older: boolean): Promise<Map<string, string>> {
+    if (this.engine === undefined) return new Map();
+    const versions = await settledItemVersions(this.engine, this.account.id, externalIds);
+    if (!older) return versions;
+    for (const id of versions.keys()) {
+      const slug = (await getItem(this.engine, this.account.id, id))?.page_slug;
+      if (slug == null || !(await livePages(this.engine, [slug])).has(slug)) versions.delete(id);
+    }
+    return versions;
   }
 
   /**
@@ -415,7 +518,7 @@ class TranscriptsAdapter implements SyncAdapter {
   async refetch({ client, externalId, version }: RefetchContext): Promise<RefetchResult | null> {
     const created = Date.parse((version ?? "").split("|")[0]!);
     if (!externalId.startsWith("transcript:") || !Number.isFinite(created)) return null;
-    if (created < this.floorMs()) return { kind: "released" };
+    if (created < Math.min(this.floorMs(), this.defaultFloorMs())) return { kind: "released" };
     const events = await this.onlineEvents(client, created - DAY_MS, created + DAY_MS);
     if ("response" in events) return { kind: "failed", response: events.response };
     let refused: ConnectorResponse | null = null;
@@ -613,12 +716,13 @@ class TranscriptsAdapter implements SyncAdapter {
     return { uid };
   }
 
-  private async transcriptItem(client: ConnectorClient, meetingId: string, t: Transcript, ev: OnlineEvent): Promise<SyncItem | { response: ConnectorResponse }> {
+  /** A transcript as its page or its failure; the answer itself when it ends the run or, in an older range, when the transcript is gone. */
+  private async transcriptItem(client: ConnectorClient, meetingId: string, t: Transcript, ev: OnlineEvent, older = false): Promise<SyncItem | { response: ConnectorResponse }> {
     const got = await this.content(client, meetingId, t.id);
     if ("response" in got) {
       const res = got.response;
       if (graphInnerErrorCode(res) === TRANSCRIPTS_DISABLED) return { response: transcriptsDisabled(res) };
-      if (endsRun(res)) return { response: res };
+      if (endsRun(res) || (older && isGone(res))) return { response: res };
       // At the transcript's own version, so the held check before the next fetch matches it.
       return unavailable(t.externalId, res, "transcript", t.version);
     }

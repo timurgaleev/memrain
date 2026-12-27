@@ -171,8 +171,10 @@ then **Add apps**. For a private channel, invite the bot the same way.
    workspace) and choose **Channels**.
 2. Tick the channels to sync. A channel the bot is not in yet says so and
    cannot be ticked: invite the bot (step 4), then open **Channels** again.
-3. **History window in days**: how far back a channel's first sync reads, 1 to
-   365 days, 14 by default. Choose **Save channels**.
+3. Choose **Save channels**. A channel's first sync reads the last 14 days; to
+   go further back, choose **Change** next to **How far back** on the account's
+   row ([how that works](./ENABLE.md#how-far-back-an-account-goes)). On Slack's
+   free plan nothing older than 90 days can be read.
 4. Choose **Turn sync on**. The next sync run (every 15 minutes by default)
    reads the channels, provided `connector_sync` is enabled (see Prerequisites).
 
@@ -261,6 +263,10 @@ Connect button, so it is always tied to the Slack user who signed in.
   the other person's name, a group message with the others in it.
 - Your own messages are marked as yours, so answers from the brain know which
   speaker you are.
+- In a group message or a private channel, a message waits for your reply only
+  when it mentions you or answers in a thread you started or wrote in. An
+  `@here` or `@channel` does not count, and public channels are never judged
+  ([LOOPS.md](./LOOPS.md)).
 - **Conversations** next to the account lists every conversation you are in;
   untick one to skip it from the next run. What was already read stays.
 - New conversations are picked up on the next run, and one you leave is no

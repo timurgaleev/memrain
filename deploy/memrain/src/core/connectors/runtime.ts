@@ -35,7 +35,7 @@ import { accountRef, OAUTH_CLIENT_ID, ownAddresses, PASTED_TOKEN, PROVIDER_USER_
 import { clearClientHold, clientHeld, recordClientRejection } from "./client-holds.ts";
 import { renewalApp, resolveClient } from "./oauth-connect.ts";
 import { builtinProviders, oauthEndpoints, type ConnectorProvider, type ProviderRegistry } from "./providers.ts";
-import { accountMailDays, softDeleteUpstreamPage, sweepRetention } from "./retention.ts";
+import { accountKeepDays, softDeleteUpstreamPage, sweepRetention } from "./retention.ts";
 import { openNotice, resolveNotice, RunEnded } from "./sync-store.ts";
 import { queueRenewedUnderOldApp } from "./revocations.ts";
 import { accountScope, type SyncAccount, type SyncDeps } from "./sync-engine.ts";
@@ -391,8 +391,8 @@ export function connectorRuntime(storage: Storage, opts: ConnectorRuntimeOptions
           });
         },
         sweepRetention: async (st, fence) => {
-          // The account's own window for mail wins, as it does in the adapters: mail it loaded must not be deleted by the shorter default.
-          const accountDays = { mail: accountMailDays(account.config) };
+          // The account's own keep time wins, as it does in the adapters: what it loaded must not be deleted by the shorter default.
+          const accountDays = Object.fromEntries(RETENTION_KINDS.map((k) => [k, accountKeepDays(k, account.config)]));
           const swept = await sweepRetention(st, scope, { accountId: account.id, kinds: RETENTION_KINDS, accountDays, env, fence, ...(opts.now ? { now: opts.now } : {}) });
           // Contacts are never swept for age; their identity links are checked again instead.
           if (!swept.stopped && (account.services ?? []).some((s) => CONTACT_SERVICES.has(s))) {

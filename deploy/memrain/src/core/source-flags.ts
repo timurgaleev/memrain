@@ -21,7 +21,7 @@ import type { Engine } from "./engine/interface.ts";
 import { readBrainAccess } from "./caller-access.ts";
 import { tenantFailClosedEnabled } from "./auth-info.ts";
 import { credentialReadSetsAround, type CredentialReads } from "./unread-sources.ts";
-import { lockSourceRow, ownSlackHold, setSourceOwnerOnly } from "./owner-only.ts";
+import { lockSourceRow, ownChatsHold, setSourceOwnerOnly } from "./owner-only.ts";
 import { setSourceFederated } from "./sources.ts";
 import { GROUP_ONLY_SOURCE_KINDS, UNSHARED_SOURCE_KINDS } from "./groups.ts";
 import type { RuleActor } from "./folder-rules.ts";
@@ -163,8 +163,8 @@ export type SetSourceFlagResult =
  * access_rule_audit (action `flag`, the setting in its detail), in one
  * transaction under the source row lock: the change and its audit row land
  * together, and the recorded `from` is the value the change replaced. Turning
- * owner-only off while the owner's own Slack still reads into the source is
- * refused, and the refusal is audited too. `preview` is the one the caller
+ * owner-only off while the owner's own Slack or Teams still reads into the source
+ * is refused, and the refusal is audited too. `preview` is the one the caller
  * confirmed (sourceFlagReaders): a missing fingerprint, or one the same preview
  * no longer gives under the lock, is refused, so no change is applied blind.
  */
@@ -185,7 +185,7 @@ export async function setSourceFlag(
       [outcome, sourceId, JSON.stringify({ setting: flag, from: before[flag], to: on, ...extra }), who.actor, who.via],
     );
     if (flag === "owner_only" && !on) {
-      const held = await ownSlackHold(tx, sourceId);
+      const held = await ownChatsHold(tx, sourceId);
       if (held !== null) {
         await audit("refused", { reason: held });
         return { ok: false, code: "owner_slack", message: `${held}; it stays owner-only until then` } as const;

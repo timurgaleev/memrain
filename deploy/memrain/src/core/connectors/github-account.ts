@@ -352,7 +352,7 @@ export function githubAdapter(account: SyncAccount, ctx: { env: NodeJS.ProcessEn
 export function githubProvider(opts: { requestsPerRun?: number } = {}): ApiKeyProvider {
   return {
     id: GITHUB_PROVIDER,
-    services: { [GITHUB_SERVICE]: { scopes: [], sourceKinds: ["github"] } },
+    services: { [GITHUB_SERVICE]: { scopes: [], sourceKinds: ["github"], history: "all" } },
     refuseKey: refuseGithubKey,
     verifyKey: verifyGithubKey,
     oneAccountPerLogin: true,

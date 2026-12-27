@@ -1,4 +1,5 @@
 import { ApiError, expectOk, passkeyFetch } from "./lib/passkey-fetch.ts";
+import type { HistoryChoice, HistoryState, OlderMail } from "./lib/history.ts";
 import type {
   ConnectPlacementBody,
   PlacementPreview,
@@ -13,10 +14,8 @@ import type {
   DriveFoldersReport,
   DriveScopeReport,
   HoldDecisionStatus,
-  MailHistoryState,
   MailTiersSetting,
   LinksReview,
-  OlderMail,
   PausedSpendPath,
   PeopleReview,
   PersonDecisionStatus,
@@ -128,14 +127,12 @@ export const automationApi = {
   confirmContacts: (id: string, planHash: string, revision: string) =>
     call<{ ok: true; enabled: true }>(account(id, "contacts"), post({ plan_hash: planHash, revision })),
   calendars: (id: string) => call<CalendarsReport>(account(id, "calendars")),
-  saveCalendars: (id: string, calendars: string[], historyDays: number) =>
-    call<{ ok: true; calendars: string[]; history_days: number }>(account(id, "calendars"), post({ calendars, history_days: historyDays })),
+  saveCalendars: (id: string, calendars: string[]) => call<{ ok: true; calendars: string[] }>(account(id, "calendars"), post({ calendars })),
   channels: (id: string) => call<ChannelsReport>(account(id, "channels")),
   /** The owner's own Slack: every conversation he is in; `exclude` are the ones not read. */
   conversations: (id: string) => call<ConversationsReport>(account(id, "channels")),
   saveConversations: (id: string, exclude: string[]) => call<{ ok: true; exclude: string[] }>(account(id, "channels"), post({ exclude })),
-  saveChannels: (id: string, channels: string[], historyDays: number) =>
-    call<{ ok: true; channels: string[]; history_days: number }>(account(id, "channels"), post({ channels, history_days: historyDays })),
+  saveChannels: (id: string, channels: string[]) => call<{ ok: true; channels: string[] }>(account(id, "channels"), post({ channels })),
   sharepointSites: (id: string) => call<SharepointSitesReport>(account(id, "sharepoint-sites")),
   /** `untick` names saved sites the listing did not include that the owner unticked; the rest of them stay. */
   saveSharepointSites: (id: string, sites: string[], untick: string[] = []) =>
@@ -169,12 +166,12 @@ export const automationApi = {
   /** A mail account's bulk mail setting: kept unread by AI (`record`, the default) or not saved (`none`). */
   setMailTiers: (id: string, mailTiers: MailTiersSetting) =>
     call<{ ok: true; account_id: string; mail_tiers: MailTiersSetting }>(account(id, "mail-tiers"), post({ mail_tiers: mailTiers })),
-  mailHistory: (id: string) => call<MailHistoryState>(account(id, "mail-history")),
-  /** Counts what a longer history adds. A long count answers `done: false` with what it has so far: ask again. */
-  countOlderMail: (id: string, days: number) => call<OlderMail>(account(id, "mail-history/preview"), post({ days })),
+  history: (id: string) => call<HistoryState>(account(id, "history")),
+  /** Counts what a longer Gmail history adds. A long count answers `done: false` with what it has so far: ask again. */
+  countOlder: (id: string, days: number) => call<OlderMail>(account(id, "history/preview"), post({ days })),
   /** Loading more needs a passkey step-up: the caller wraps it in withReauth. */
-  setMailHistory: (id: string, body: { days: number; revision?: string; keep_days?: number }) =>
-    call<{ ok: true; days: number; keep_days: number | null }>(account(id, "mail-history"), post(body)),
+  setHistory: (id: string, choice: HistoryChoice) =>
+    call<{ ok: true; days: number; keep_days: number | null }>(account(id, "history"), post(choice)),
 
   webhooks: () => call<WebhooksReport>("/admin/api/webhooks"),
   /** The URL comes back once, here; afterwards only its state is shown. */

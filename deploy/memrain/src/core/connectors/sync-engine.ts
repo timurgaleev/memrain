@@ -101,6 +101,7 @@ import {
   ITEMS_TODAY_KEY, itemsTakenOn,
   markBackfill, markBackfillLast, waitingJobs,
 } from "./backfill.ts";
+import { accountCursors, currentCursor, historyFrom, historyLow, keepEdge, nextRange, olderCursorOf, olderFirst, olderStream, type OlderItems } from "./older.ts";
 import { ReauthRequiredError, type ConnectorRunStatus, type ResponseClass } from "./types.ts";
 import {
   DELETE_CONFIRMED,
@@ -115,6 +116,7 @@ import {
   openNotice,
   liveCopies,
   heldWithoutPage,
+  livePages,
   sharedPageCopies,
   pageSharedByLiveItem,
   readCursor,
@@ -403,6 +405,8 @@ export interface SyncAdapter {
    * could not be read at all): its stream settles that one (`PageResult.cleared`).
    */
   refetch?(ctx: RefetchContext): Promise<RefetchResult | null>;
+  /** Optional: how to read what lies before a stream's first sync, for a longer history chosen later (older.ts). */
+  older?: OlderItems;
 }
 
 export interface UpstreamDeletion {
@@ -816,6 +820,8 @@ class Run {
   /** The stream being synced, and the last backfilling one that took an item this run. */
   private current = "";
   private lastServed: string | null = null;
+  /** Whether what is being stored comes from an older range (older.ts). */
+  private loadingOlder = false;
 
   constructor(
     private readonly storage: Storage,
@@ -900,6 +906,10 @@ class Run {
       // The backfill caps are shared: each backfilling stream gets an equal share of what is left, in turn, and
       // the streams that spent their share go round again for what the others left, until nothing is left. The
       // turns start after the stream served last in the run before, in the backfilling streams' own places.
+      const older = this.deps.adapter.older?.page === undefined ? null : this.deps.adapter.older as Required<OlderItems>;
+      const left = client.allowanceLeft?.() ?? null;
+      const first = older !== null && left !== null && this.backfillingStreams.size === 0 && olderFirst(this.now());
+      const loaded = first && !this.fetchStopped && await this.loadOlder(client, streams, older, Math.floor(left / 2));
       const turns = backfillTurns(streams.filter((st) => this.backfillingStreams.has(st)), this.account.config?.[BACKFILL_LAST_KEY]);
       let pass = streams.map((st) => (this.backfillingStreams.has(st) ? turns.shift()! : st));
       while (pass.length > 0 && !this.fetchStopped) {
@@ -911,6 +921,7 @@ class Run {
         }
         pass = this.shareSpent;
       }
+      if (!this.fetchStopped && older !== null && !loaded) await this.loadOlder(client, streams, older);
     } finally {
       await addItemsTaken(this.engine, this.account.id, BACKFILL_TODAY_KEY, this.day(), this.backfillThisRun);
       if (this.lastServed !== null) await markBackfillLast(this.engine, this.account.id, this.lastServed);
@@ -1108,6 +1119,80 @@ class Run {
         return;
       }
       if (res.spent === true) return;
+    }
+  }
+
+  /**
+   * Load what lies before the live streams' first sync, as far back as the
+   * account's chosen history asks (older.ts), with what this run and this day
+   * have left of the backfill caps. `leave`: the requests of the run's
+   * allowance the live streams after it keep. Whether it asked for anything:
+   * a turn before the live streams' own first listing finds nothing to do yet.
+   */
+  private async loadOlder(client: ConnectorClient, streams: readonly string[], older: Required<OlderItems>, leave = 0): Promise<boolean> {
+    this.backfilling = true;
+    this.loadingOlder = true;
+    const before = this.result.streams.length;
+    try {
+      await this.olderPages(client, streams, older, leave);
+      return this.result.streams.length > before;
+    } finally {
+      this.backfilling = false;
+      this.loadingOlder = false;
+    }
+  }
+
+  private async olderPages(client: ConnectorClient, streams: readonly string[], older: Required<OlderItems>, leave: number): Promise<void> {
+    const low = historyLow(this.account, older.kind, this.env, this.now());
+    const edge = keepEdge(this.account, older.kind, this.env, this.now());
+    const cursors = await accountCursors(this.engine, this.account.id);
+    this.backfillBefore ??= await itemsTakenOn(this.engine, this.account.id, BACKFILL_TODAY_KEY, this.day());
+    this.shareEnd = Number.POSITIVE_INFINITY;
+    let pages = 0;
+    for (const stream of streams) {
+      const name = olderStream(stream);
+      const known = await olderCursorOf(cursors, stream, older);
+      // The live stream has not read anything yet: its first sync starts at the chosen history by itself.
+      if (known === null) continue;
+      let cursor = nextRange(currentCursor(known, edge, historyFrom(this.account.config)), low);
+      const save = (next: typeof cursor) => this.holds((tx) => writeCursor(tx, this.account.id, name, JSON.stringify(next), this.date()));
+      const before = cursors.get(name) ?? null;
+      // Written even when nothing is left to load: a later choice goes on from here, whatever age deleted by then.
+      if (JSON.stringify(cursor) !== before && !(await save(cursor))) return;
+      if (cursor.range === null) continue;
+      if (await this.backfillDeferred()) return;
+      const s: SyncStreamResult = { stream: name, cursor_before: before, cursor_after: JSON.stringify(cursor), pages: 0, clean: false };
+      this.result.streams.push(s);
+      this.current = stream;
+      while (cursor.range !== null) {
+        if (pages++ >= MAX_PAGES_PER_STREAM || this.replayedThisRun >= MAX_REPLAYS_PER_RUN) return this.stop("page_limit");
+        if (leave > 0 && client.allowanceLeft()! <= leave) return;
+        if (client.allowanceSpent()) {
+          this.fetchStopped = true;
+          return;
+        }
+        if (!(await this.holds())) return;
+        const budget = this.budget();
+        if (budget.remaining <= 0) return this.stop("item_cap_reached");
+        const { from, pos } = cursor.range;
+        const res = await older.page({ client, account: this.account, stream, from, to: cursor.covered, pos, budget });
+        if (!(await this.holds())) return;
+        if (!res.ok) {
+          this.fetchFailed(res.response);
+          break;
+        }
+        s.pages++;
+        // An item that keeps failing is held after a few runs; until then only its own stream waits for it.
+        if (!(await this.processPage(res.items)) || !(await this.linkStored())) break;
+        const next = res.pos === null && res.skip !== true ? nextRange({ ...cursor, covered: from, range: null }, low) : { ...cursor, range: { from, pos: res.pos } };
+        if (!(await save(next))) return;
+        cursor = next;
+        s.cursor_after = JSON.stringify(next);
+        if (res.spent === true) return;
+        if (res.skip === true) break;
+      }
+      s.clean = cursor.range === null;
+      if (this.fetchStopped) return;
     }
   }
 
@@ -1348,7 +1433,8 @@ class Run {
       takesPage: takesPage && this.deps.adapter.copyOrder !== undefined,
     }));
     // A retention hold rides on a live, unchanged item: seeing it again keeps the hold.
-    const settled = settledOn(row, item.slug);
+    // In an older range a page that age deleted comes back: its row outlived it.
+    const settled = settledOn(row, item.slug) && !(this.loadingOlder && (await livePages(this.engine, [item.slug])).size === 0);
     const writer = item.dedupeKey && row?.content_hash == null ? await this.writingCopy(item.externalId, item.dedupeKey, false) : undefined;
     // Without a version there is nothing to compare: the write below decides
     // by content hash. A copy whose writing copy is gone has never written the

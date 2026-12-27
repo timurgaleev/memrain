@@ -145,8 +145,8 @@ function messagesRoute(byChat: Record<string, Array<ReturnType<typeof msg>>>, op
 describe("microsoft provider: Teams services", () => {
   it("declares Teams chats and meeting transcripts as read-only services of their own source kinds", () => {
     const ms = microsoftProvider();
-    expect(ms.services.teams_chat).toEqual({ scopes: ["Chat.Read"], sourceKinds: ["chat"] });
-    expect(ms.services.teams_transcripts).toEqual({
+    expect(ms.services.teams_chat).toMatchObject({ scopes: ["Chat.Read"], sourceKinds: ["chat"] });
+    expect(ms.services.teams_transcripts).toMatchObject({
       scopes: ["Calendars.Read", "OnlineMeetings.Read", "OnlineMeetingTranscript.Read.All"],
       sourceKinds: ["meeting"],
     });
@@ -444,6 +444,113 @@ describe("teams chat adapter", () => {
   });
 });
 
+describe("teams history chosen by a person", () => {
+  const ago = (days: number) => T0 - days * 86_400_000;
+  const iso = (days: number) => new Date(ago(days)).toISOString();
+  const budget = { remaining: 500, perRun: 500 };
+
+  it("chats: a first sync starts at the chosen history, and the live floor never follows a later choice", async () => {
+    const g = graph(url => (url.pathname === "/v1.0/me/chats" ? { body: { value: [] } } : null));
+    const chosen = teamsChatAdapter(account("teams_chat", { history_from: iso(700), retention_days: 0 }), { now: () => T0, env: {} });
+    const { cursor } = await drain(chosen, g.client, TEAMS_CHAT_STREAM, null);
+    expect(chosen.older!.floor(TEAMS_CHAT_STREAM, cursor!)).toBe(ago(700));
+    const longer = teamsChatAdapter(account("teams_chat", { history_from: iso(1000), retention_days: 0 }), { now: () => T0, env: {} });
+    expect(longer.older!.floor(TEAMS_CHAT_STREAM, cursor!)).toBe(ago(700));
+  });
+
+  it("chats: renders the days both ends fall in whole, goes on at its place, and passes over a chat that is gone", async () => {
+    // Noon and evening of the last day, on both sides of `to`, and the same of the first day around `from`.
+    const list = [msg("n4", "2026-10-10T18:00:00.000Z", { text: "after the end" }), msg("n3", "2026-10-10T06:00:00.000Z", { text: "before the end" }),
+      msg("n2", "2026-09-10T18:00:00.000Z", { text: "after the start" }), msg("n1", "2026-09-10T06:00:00.000Z", { text: "before the start" }), msg("n0", "2026-09-09T06:00:00.000Z", { text: "too old" })];
+    const listed = [chat(CHAT_A, "group", "A", "2026-11-16T09:00:00.000Z"), chat(CHAT_B, "group", "B", "2026-10-10T18:00:00.000Z"),
+      { ...chat(CHAT_OLD, "group", "New", "2026-11-16T09:00:00.000Z"), createdDateTime: "2026-11-01T00:00:00Z" }];
+    const messages = messagesRoute({ [CHAT_B]: list });
+    const g = graph((url) => {
+      if (url.pathname === "/v1.0/me/chats") return { body: { value: listed } };
+      return url.pathname.includes(encodeURIComponent(CHAT_A)) ? { status: 404, body: { error: { code: "NotFound" } } } : messages(url);
+    });
+    const load = async (first: string | null) => {
+      const adapter = teamsChatAdapter(account("teams_chat"), { now: () => T0, env: {} });
+      const items: SyncItem[] = [];
+      let pos: string | null = first;
+      const places: string[] = [];
+      do {
+        const r = await adapter.older!.page!({ client: g.client, account: account("teams_chat"), stream: TEAMS_CHAT_STREAM,
+          from: Date.parse("2026-09-10T12:00:00Z"), to: Date.parse("2026-10-10T12:00:00Z"), pos, budget: { remaining: 1, perRun: 1 } });
+        if (!r.ok) throw new Error(r.response.error!);
+        items.push(...r.items);
+        pos = r.pos;
+        if (pos !== null) places.push(pos);
+      } while (pos !== null);
+      return { items, places };
+    };
+    const whole = await load(null);
+    expect(whole.items.map(i => i.externalId)).toEqual([`${CHAT_B}:2026-10-10`, `${CHAT_B}:2026-09-10`]);
+    const [last, first] = rendered(whole.items).map(i => i.body);
+    expect(last).toContain("after the end");
+    expect(last).toContain("before the end");
+    expect(first).toContain("after the start");
+    expect(first).toContain("before the start");
+    // A chat begun after the range is not asked for its messages.
+    expect(g.calls.some(c => c.url.pathname.includes(encodeURIComponent(CHAT_OLD)))).toBe(false);
+    const place = `${shortHash(`tchat:${CHAT_B}`)}@2026-10-10`;
+    expect(whole.places).toContain(place);
+    expect((await load(place)).items.map(i => i.externalId)).toEqual([`${CHAT_B}:2026-09-10`]);
+    // A place it cannot read starts the range over.
+    expect((await load("something else")).items).toHaveLength(2);
+  });
+
+  it("chats and transcripts: a held item of the longer history is fetched again, one before it is released", async () => {
+    const chosen = { history_from: iso(90), retention_days: 0 };
+    const day = iso(60).slice(0, 10);
+    const messages = messagesRoute({ [CHAT_A]: [msg("h1", `${day}T08:00:00.000Z`, { text: "held words" })] });
+    const g = graph(url => (url.pathname === `/v1.0/chats/${encodeURIComponent(CHAT_A)}` ? { body: { id: CHAT_A, chatType: "group", topic: "A" } }
+      : url.pathname === "/v1.0/me/calendarView" ? { body: { value: [] } } : messages(url)));
+    const chats = teamsChatAdapter(account("teams_chat", chosen), { now: () => T0, env: {} });
+    const transcripts = teamsTranscriptsAdapter(account("teams_transcripts", chosen), { now: () => T0, env: {} });
+    const again = async (adapter: SyncAdapter, externalId: string, version: string | null) => (await adapter.refetch!({
+      client: g.client, account: account("x"), externalId, version, holds: async () => true,
+      cursor: async () => JSON.stringify({ v: 1, floor: iso(30), marks: {}, queue: [], listing: null }) }))!.kind;
+    expect(await again(chats, `${CHAT_A}:${day}`, null)).toBe("item");
+    expect(await again(chats, `${CHAT_A}:${iso(100).slice(0, 10)}`, null)).toBe("released");
+    expect(await again(transcripts, "transcript:x", `${iso(60)}|${iso(60)}`)).toBe("failed");
+    expect(await again(transcripts, "transcript:x", `${iso(100)}|${iso(100)}`)).toBe("released");
+  });
+
+  it("chats: a cursor naming more changed days than a year has still reads, up to what one detect step can find", () => {
+    const days = Array.from({ length: 500 }, (_, i) => iso(i + 1).slice(0, 10)).reverse();
+    const queued = (d: string[]) => JSON.stringify({ v: 1, floor: iso(1000), marks: {}, listing: null,
+      queue: [{ id: CHAT_A, type: "group", topic: null, detected: true, mark: iso(0), days: d, lo: `${d[0]}T00:00:00.000Z`, hi: null }] });
+    expect(parseTeamsChatCursor(queued(days))?.queue[0]!.days).toHaveLength(500);
+    expect(parseTeamsChatCursor(queued(["2020-01-01", ...days]))).toBeNull();
+  });
+
+  it("transcripts: the live floor is the stored one, or for an older cursor the default window's, never the later choice", () => {
+    const at = (config: Record<string, unknown>, cursor: unknown, memberId: string | null = null) =>
+      teamsTranscriptsAdapter({ ...account("teams_transcripts", config), memberId }, { now: () => T0, env: {} }).older!.floor(TEAMS_TRANSCRIPTS_STREAM, JSON.stringify(cursor));
+    const done = { v: 1, scannedTo: iso(0), pos: null };
+    expect(at({ history_from: iso(200) }, { ...done, floor: iso(35) })).toBe(ago(35));
+    expect(at({ history_from: iso(200) }, done)).toBe(ago(30));
+    expect(at({ history_from: iso(200) }, done, "alice")).toBe(ago(14));
+    // Not known while the first pass is still reading.
+    expect(at({}, { v: 1, scannedTo: null, pos: iso(20), floor: iso(30) })).toBeNull();
+  });
+
+  it("transcripts: a tenant that turned them off stops an older load too", async () => {
+    const g = graph((url) => {
+      if (url.pathname === "/v1.0/me/calendarView") {
+        return { body: { value: [{ id: "e", iCalUId: "e", subject: "x", type: "singleInstance", start: { dateTime: "2026-10-01T08:00:00", timeZone: "UTC" }, end: { dateTime: "2026-10-01T09:00:00", timeZone: "UTC" }, onlineMeeting: { joinUrl: JOIN_LINK } }] } };
+      }
+      if (url.pathname === "/v1.0/me/onlineMeetings") return { body: { value: [{ id: "m" }] } };
+      return { status: 403, body: { error: { code: "Forbidden", innerError: { code: "GraphAccessToTranscriptsDisabled" } } } };
+    });
+    const acct = account("teams_transcripts");
+    const r = await teamsTranscriptsAdapter(acct, { now: () => T0, env: {} }).older!.page!({
+      client: g.client, account: acct, stream: TEAMS_TRANSCRIPTS_STREAM, from: Date.parse("2026-10-01T00:00:00Z"), to: Date.parse("2026-10-02T00:00:00Z"), pos: null, budget });
+    expect(r.ok).toBe(false);
+  });
+});
+
 describe("webvtt transcripts", () => {
   it("reads speakers from voice tags, joins a speaker's consecutive cues, and drops cue ids and inline tags", () => {
     const vtt = [
@@ -573,7 +680,7 @@ describe("teams transcripts adapter", () => {
     expect(encoded.url.search).toContain(encodeURIComponent(encodeURIComponent(joinOne).slice(0, 20)));
     // A transcript still being written is left for a later run.
     expect(g.calls.some(c => c.url.pathname.includes("tr-3"))).toBe(false);
-    expect(JSON.parse(out.cursor!)).toEqual({ v: 1, scannedTo: new Date(T0).toISOString(), pos: null });
+    expect(JSON.parse(out.cursor!)).toEqual({ v: 1, scannedTo: new Date(T0).toISOString(), pos: null, floor: "2026-10-17T10:00:00.000Z" });
     // The window is read one day at a time (with the day before, for meetings that ran late), so no listing cap can skip a meeting.
     const views = g.calls.filter(c => c.url.pathname === "/v1.0/me/calendarView");
     expect(views.length).toBeGreaterThanOrEqual(30);

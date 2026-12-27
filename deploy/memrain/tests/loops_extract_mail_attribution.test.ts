@@ -16,6 +16,7 @@
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { registerSource } from "../src/core/sources.ts";
+import { setOwner } from "../src/core/brain-owner.ts";
 import { putPage } from "../src/core/pages.ts";
 import { renderMailThread } from "../src/core/connectors/render.ts";
 import type { ConnectorContext, MailMessage } from "../src/core/connectors/model.ts";
@@ -263,6 +264,48 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         ["commitment_owed_to_me", "Shop checks with the supplier"],
         ["decision_pending", "Refund or wait for the restock"],
       ]);
+    } finally {
+      await db.close();
+    }
+  });
+
+  // Value: protects=a member's promise to the brain's owner opens a loop for the member; fails_when=MEMRAIN_OWNER_NAMES
+  // names the member's own mail too, so the sentence reads as one about the writer and is dropped; why_new=no mail test
+  // held a source by a member; seam=none
+  it("uses the owner's names on the owner's mail only, never on a member's", async () => {
+    const db = await open();
+    const e = db.storage.engine();
+    try {
+      await registerSource(e, { id: "person-dana", kind: "mailbox", pathPrefix: "/person-dana" });
+      await registerSource(e, { id: "held", kind: "mailbox", pathPrefix: "/held" });
+      await registerSource(e, { id: "team-mail", kind: "mailbox", pathPrefix: "/team-mail" });
+      await registerSource(e, { id: SRC, kind: "mailbox", pathPrefix: "/mail" });
+      // Members a team edition's database already holds.
+      await e.query(`INSERT INTO members (id, display_name, personal_source_id) VALUES ('mark', 'Mark Weber', NULL), ('dana', 'Dana Ortiz', 'person-dana')`);
+      await setOwner(e, "mark");
+      await e.query(`INSERT INTO member_sources (source_id, member_id, kind) VALUES ('held', 'dana', 'mailbox')`);
+      await e.query(
+        `INSERT INTO connector_accounts (id, source_id, provider, services, principal_ref, account_label, member_id)
+         VALUES (gen_random_uuid(), 'team-mail', 'google', '{gmail}', 'member:dana', 'dana@example.com', 'dana')`,
+      );
+      const quote = "I'll send the contract to Mark Weber on Friday.";
+      const sources = ["held", "person-dana", "team-mail", SRC];
+      for (const src of sources) {
+        const page = renderMailThread(CTX, { threadId: `promise-${src}`, messages: [msg(OWNER, CLIENT, 20, quote)] });
+        const slug = `${src}/${page.slug}`;
+        await putPage(db.storage, { slug, title: page.title, markdown_body: page.body, source_id: src, compiled_truth: page.truth });
+        await recordLoopThread(e, { sourceId: src, slug, signals: page.loop! });
+      }
+      const promise: LlmFn = async () => ({ text: JSON.stringify({
+        commitments: [{ direction: "owed_by_me", text: "Send the contract", counterparty_name: "Lee Park", counterparty_email: "lee@client.example", due_iso: null, quote }],
+        decisions_pending: [],
+      }), modelId: "stub" });
+      const dropped: Record<string, unknown> = {};
+      for (const src of sources) {
+        const run = await extractLoops(e, src, { llmFn: promise, dryRun: true, kinds: ["mail"], env: { MEMRAIN_OWNER_NAMES: "Mark Weber" } });
+        dropped[src] = run.pages!.flatMap((p) => p.items).map((i) => i.dropped ?? "kept");
+      }
+      expect(dropped).toEqual({ held: ["kept"], "person-dana": ["kept"], "team-mail": ["kept"], [SRC]: ["misattributed"] });
     } finally {
       await db.close();
     }

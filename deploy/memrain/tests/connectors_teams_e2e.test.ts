@@ -4,13 +4,16 @@
  * untrusted chat pages in their own chat source, transcripts as meeting
  * pages in their own meeting source, each with meeting credentials removed;
  * a transcript page links the calendar event page by its slug; and a second
- * run does not read a stored transcript again. No request leaves the process.
+ * run does not read a stored transcript again. A longer history chosen after
+ * the first sync loads what lies before it beside the live cursor, which stays
+ * as it was. No request leaves the process.
  */
 import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { OWNER_MEMBER_KEY } from "../src/core/brain-owner.ts";
 import { registerSource } from "../src/core/sources.ts";
+import { setSourceOwnerOnly } from "../src/core/owner-only.ts";
 import type { Storage } from "../src/core/storage.ts";
 import { kekFromBytes } from "../src/core/connectors/vault.ts";
 import { createAccount, setAccountEnabled, storeCredential } from "../src/core/connectors/accounts.ts";
@@ -18,8 +21,11 @@ import { ProviderRegistry } from "../src/core/connectors/providers.ts";
 import { runConnectorSync } from "../src/core/connectors/sync-engine.ts";
 import { connectorRuntime } from "../src/core/connectors/runtime.ts";
 import { microsoftProvider } from "../src/core/connectors/microsoft/provider.ts";
-import { calendarEventSlug } from "../src/core/connectors/microsoft/teams-transcripts.ts";
+import { calendarEventSlug, TEAMS_TRANSCRIPTS_STREAM } from "../src/core/connectors/microsoft/teams-transcripts.ts";
 import { accountRef, PROVIDER_USER_ID, REF_SCOPE, shortHash } from "../src/core/connectors/model.ts";
+import { olderStream } from "../src/core/connectors/older.ts";
+import { parseTeamsChatCursor, TEAMS_CHAT_STREAM } from "../src/core/connectors/microsoft/teams-chat.ts";
+import { readCursor, writeCursor } from "../src/core/connectors/sync-store.ts";
 import { _resetLimitersForTesting } from "../src/core/connectors/limiter.ts";
 import type { FetchFn } from "../src/core/connectors/client.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
@@ -76,13 +82,13 @@ function fakeGraph(paths: string[]): FetchFn {
 }
 
 /** Connect Microsoft accounts of OWNER and sync them against the fake Graph; each request's path goes to `paths`. */
-function teamsWorld(storage: Storage, paths: string[]) {
+function teamsWorld(storage: Storage, paths: string[], fetch: FetchFn = fakeGraph(paths)) {
   const e = storage.engine();
   const providers = new ProviderRegistry();
   providers.register(microsoftProvider());
-  const run = async (accountId: string) => {
+  const run = async (accountId: string, now = T0, env: NodeJS.ProcessEnv = {}) => {
     const rt = connectorRuntime(storage, {
-      kek, providers, fetch: fakeGraph(paths), env: ENV, now: () => T0, sleep: async () => {}, embedFn: async (t: string) => deterministicEmbed(t),
+      kek, providers, fetch, env: { ...ENV, ...env }, now: () => now, sleep: async () => {}, embedFn: async (t: string) => deterministicEmbed(t),
     });
     const loaded = (await rt.loadAccount(accountId))!;
     return runConnectorSync(storage, loaded, rt.depsFor(loaded));
@@ -143,6 +149,45 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
+  // Value: protects=on a brain other people use, the owner's Teams chats stop going into a source they may read, and
+  // what is stored stays as it is; fails_when=the sync goes on, deletes something, or stops a one-person brain's or a
+  // member's own account; why_new=only Slack stopped; seam=none
+  it("stops the owner's Teams chats into an open source once the brain has other members", async () => {
+    const db = await open();
+    try {
+      const e: Engine = db.storage.engine();
+      await registerSource(e, { id: "work-teams", kind: "chat", pathPrefix: "chat/" });
+      await registerSource(e, { id: "ann-teams", kind: "chat", pathPrefix: "ann/" });
+      const paths: string[] = [];
+      const { run, connect } = teamsWorld(db.storage, paths);
+      const stored = async () => (await e.query<{ slug: string; body: string }>(
+        `SELECT slug, markdown_body AS body FROM pages WHERE source_id = 'work-teams' AND deleted_at IS NULL ORDER BY slug`,
+      )).rows;
+      const account = await connect("work-teams", "teams_chat", ["Chat.Read"]);
+      expect((await run(account)).status).toBe("success");
+      const before = await stored();
+      expect(before).toHaveLength(1);
+
+      // Members a team edition's database already holds.
+      await e.query(`INSERT INTO members (id) VALUES ('ann'), ('ben')`);
+      paths.length = 0;
+      expect(await run(account)).toMatchObject({
+        status: "forbidden", stop_reason: "forbidden",
+        error: "the owner's own Teams chats sync only into an owner-only source; turn the source owner-only on",
+      });
+      expect(paths).toEqual([]);
+      expect(await stored()).toEqual(before);
+
+      const anns = await connect("ann-teams", "teams_chat", ["Chat.Read"]);
+      await e.query(`UPDATE connector_accounts SET member_id = 'ann' WHERE id = $1`, [anns]);
+      await e.query(`INSERT INTO member_sources (source_id, member_id, kind) VALUES ('ann-teams', 'ann', 'chat')`);
+      expect((await run(anns)).status).toBe("success");
+
+      await setSourceOwnerOnly(e, "work-teams", true);
+      expect((await run(account)).status).toBe("nothing_new");
+    } finally { await db.close(); }
+  });
+
   const TRANSCRIPT_SCOPES = ["Calendars.Read", "OnlineMeetings.Read", "OnlineMeetingTranscript.Read.All"];
   const PLAIN = calendarEventSlug(OWNER, "ical-e2e");
   const OWN = `calendar/${accountRef(OWNER, "microsoft", "work-calendar")}/${shortHash("ical:ical-e2e")}`;
@@ -181,6 +226,235 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       if (c.link !== null) expect(page.body).toContain(`[[${c.link}]]`);
       expect(page.body).not.toContain(PLAIN);
       expect(page.dedupe).toBe(shortHash("ical:ical-e2e"));
+    } finally { await db.close(); }
+  });
+});
+
+const DAY = 86_400_000;
+const at = (days: number, minutes = 0): string => new Date(T0 - days * DAY + minutes * 60_000).toISOString();
+const dayOf = (days: number): string => at(days).slice(0, 10);
+
+for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) describe(`Teams, a longer history (${name})`, () => {
+  const configure = (e: Engine, id: string, config: Record<string, unknown>) =>
+    e.query(`UPDATE connector_accounts SET config = config || $2::text::jsonb WHERE id = $1`, [id, JSON.stringify(config)]);
+  const covered = async (e: Engine, id: string, stream: string) => JSON.parse((await readCursor(e, id, olderStream(stream)))!) as { covered: number; range: { pos: string | null } | null };
+  const pages = async (e: Engine, source: string) => (await e.query<{ slug: string; title: string; body: string }>(
+    `SELECT slug, title, markdown_body AS body FROM pages WHERE source_id = $1 AND deleted_at IS NULL ORDER BY title`, [source])).rows;
+
+  type Message = ReturnType<typeof message>;
+  /** Two chats with a filterable message history; `box` may change between runs. */
+  const chatGraph = (box: Record<string, Message[]>, calls: URL[]): FetchFn => async (raw) => {
+    const url = new URL(raw);
+    calls.push(url);
+    const last = (list: Message[]) => list.map(m => m.createdDateTime).sort().at(-1);
+    if (url.pathname === "/v1.0/me/chats") {
+      return Response.json({ value: Object.entries(box).map(([id, list]) => ({ id, chatType: "group", topic: id.slice(3, 8), lastMessagePreview: { createdDateTime: last(list) } })) });
+    }
+    const id = decodeURIComponent(/^\/v1\.0\/chats\/([^/]+)\/messages$/.exec(url.pathname)![1]!);
+    const key = url.searchParams.get("$orderby")!.split(" ")[0] as "createdDateTime" | "lastModifiedDateTime";
+    const [prop, op, value] = (url.searchParams.get("$filter") ?? "").split(" ");
+    if (prop !== "" && prop !== key) throw new Error("Graph ignores a filter that does not match the order");
+    const keep = (m: Message) => prop === "" || (op === "lt" ? m[key] < value! : m[key] > value!);
+    return Response.json({ value: (box[id] ?? []).filter(keep).sort((a, b) => (a[key] < b[key] ? 1 : -1)).slice(0, Number(url.searchParams.get("$top"))) });
+  };
+  const BUSY = "19:busy0@thread.v2";
+  const QUIET = "19:quiet@thread.v2";
+  const history = (): Record<string, Message[]> => ({
+    [BUSY]: [message("b1", at(1), "recent words"), message("b2", at(60, 5), "sixty late"), message("b3", at(60), "sixty early"), message("b4", at(90), "ninety words")],
+    [QUIET]: [message("q1", at(100), "hundred words"), message("q2", at(100, 1), "hundred more")],
+  });
+
+  it("chats: loads the older days beside the live cursor, a page at a time, and deletes nothing", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      await registerSource(e, { id: "work-teams", kind: "chat", pathPrefix: "chat/" });
+      const calls: URL[] = [];
+      const { run, connect } = teamsWorld(db.storage, [], chatGraph(history(), calls));
+      const id = await connect("work-teams", "teams_chat", ["Chat.Read"], { retention_days: 0 });
+      expect((await run(id)).status).toBe("success");
+      expect(await pages(e, "work-teams")).toHaveLength(1);
+      const live = parseTeamsChatCursor(await readCursor(e, id, TEAMS_CHAT_STREAM))!;
+
+      await configure(e, id, { history_from: at(365) });
+      const one = { MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "1" };
+      const counts: number[] = [];
+      for (let i = 0; i < 4; i++) {
+        const r = await run(id, T0 + i * 1000, one);
+        expect(r.counts.deletions_seen).toBe(0);
+        counts.push((await pages(e, "work-teams")).length);
+      }
+      // One more stored day a run, from the place the run before ended.
+      expect(counts).toEqual([2, 3, 4, 4]);
+      expect(await covered(e, id, TEAMS_CHAT_STREAM)).toMatchObject({ covered: Date.parse(at(365)), range: null });
+      const bodies = (await pages(e, "work-teams")).map(p => p.body).join("\n");
+      for (const text of ["recent words", "sixty early", "sixty late", "ninety words", "hundred words", "hundred more"]) expect(bodies).toContain(text);
+      const now = parseTeamsChatCursor(await readCursor(e, id, TEAMS_CHAT_STREAM))!;
+      expect({ floor: now.floor, marks: now.marks, queue: now.queue, listing: now.listing }).toEqual({ floor: live.floor, marks: live.marks, queue: [], listing: null });
+
+      // Nothing left: no more message is asked for.
+      calls.length = 0;
+      await run(id, T0 + 10_000);
+      expect(calls.map(c => c.pathname)).toEqual(["/v1.0/me/chats"]);
+    } finally { await db.close(); }
+  });
+
+  it("chats: an edit in a day the longer history loaded is followed, with the day's other messages kept, also in a chat quiet until then", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      await registerSource(e, { id: "work-teams", kind: "chat", pathPrefix: "chat/" });
+      const box = history();
+      const calls: URL[] = [];
+      const { run, connect } = teamsWorld(db.storage, [], chatGraph(box, calls));
+      const id = await connect("work-teams", "teams_chat", ["Chat.Read"], { retention_days: 0 });
+      await run(id);
+      await configure(e, id, { history_from: at(365) });
+      await run(id, T0 + 1000);
+      expect(await pages(e, "work-teams")).toHaveLength(4);
+
+      box[BUSY]![1] = { ...box[BUSY]![1]!, lastModifiedDateTime: at(0, 5), body: { contentType: "text", content: "sixty corrected" } };
+      box[QUIET]![0] = { ...box[QUIET]![0]!, lastModifiedDateTime: at(0, 5), body: { contentType: "text", content: "hundred corrected" } };
+      for (const chat of [BUSY, QUIET]) box[chat]!.push(message(`${chat}-new`, at(0, 6), "today's words"));
+      calls.length = 0;
+      await run(id, T0 + 10 * 60_000);
+      const after = await pages(e, "work-teams");
+      expect(after).toHaveLength(6);
+      const day = (days: number) => after.find(p => p.title.endsWith(dayOf(days)))!.body;
+      expect(day(60)).toContain("sixty corrected");
+      expect(day(60)).toContain("sixty early");
+      expect(day(100)).toContain("hundred corrected");
+      expect(day(100)).toContain("hundred more");
+      // The quiet chat had no watermark: what changed since the live floor was asked for, not its whole past.
+      expect(calls.filter(c => c.pathname.includes(encodeURIComponent(QUIET)))[0]!.searchParams.get("$filter")).toBe(`lastModifiedDateTime gt ${at(30)}`);
+    } finally { await db.close(); }
+  });
+
+  it("chats: a day age deleted is loaded again once it is kept longer", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      await registerSource(e, { id: "work-teams", kind: "chat", pathPrefix: "chat/" });
+      const { run, connect } = teamsWorld(db.storage, [], chatGraph(history(), []));
+      const id = await connect("work-teams", "teams_chat", ["Chat.Read"], { retention_days: 0 });
+      await run(id);
+      await configure(e, id, { history_from: at(365) });
+      await run(id, T0 + 1000);
+      await e.query(`DELETE FROM pages WHERE source_id = 'work-teams' AND title LIKE $1`, [`%${dayOf(90)}`]);
+      await configure(e, id, { retention_days: 70 });
+      await run(id, T0 + 2000);
+      expect((await pages(e, "work-teams")).some(p => p.title.endsWith(dayOf(90)))).toBe(false);
+      await configure(e, id, { retention_days: 365 });
+      await run(id, T0 + 3000);
+      expect((await pages(e, "work-teams")).find(p => p.title.endsWith(dayOf(90)))?.body).toContain("ninety words");
+    } finally { await db.close(); }
+  });
+
+  interface Meeting { id: string; start: string; content?: number; list?: number }
+  const joinOf = (m: Meeting) => `https://teams.microsoft.com/l/meetup-join/19%3a${m.id}%40thread.v2/0?context=%7b%7d`;
+  const meetingGraph = (meetings: Meeting[], paths: string[]): FetchFn => async (raw) => {
+    const url = new URL(raw);
+    const p = url.pathname;
+    paths.push(p);
+    const end = (m: Meeting) => new Date(Date.parse(m.start) + 60_000).toISOString();
+    const utc = (iso: string) => ({ dateTime: iso.slice(0, -1), timeZone: "UTC" });
+    if (p === "/v1.0/me/calendarView") {
+      const [from, to] = [url.searchParams.get("startDateTime")!, url.searchParams.get("endDateTime")!];
+      return Response.json({ value: meetings.filter(m => m.start >= from && m.start < to).map(m => ({
+        id: m.id, iCalUId: m.id, subject: m.id, type: "singleInstance", start: utc(m.start), end: utc(end(m)), onlineMeeting: { joinUrl: joinOf(m) }, attendees: [],
+      })) });
+    }
+    if (p === "/v1.0/me/onlineMeetings") {
+      const m = meetings.find(x => url.searchParams.get("$filter") === `JoinWebUrl eq '${encodeURIComponent(joinOf(x))}'`)!;
+      return Response.json({ value: [{ id: m.id }] });
+    }
+    const [, id, content] = /^\/v1\.0\/me\/onlineMeetings\/([^/]+)\/transcripts(\/.+\/content)?$/.exec(p)!;
+    const m = meetings.find(x => x.id === id)!;
+    const status = content === undefined ? m.list : m.content;
+    if (status !== undefined) return Response.json({ error: { code: "NotFound" } }, { status });
+    if (content === undefined) return Response.json({ value: [{ id: `tr-${id}`, createdDateTime: m.start, endDateTime: end(m) }] });
+    return new Response(`WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n<v Ada>Words of ${id}</v>\n`, { headers: { "content-type": "text/vtt" } });
+  };
+  const contents = (paths: string[]) => paths.filter(p => p.endsWith("/content")).length;
+
+  it("transcripts: loads older days, 25 a run, passes over what Microsoft no longer has, and reads again what age deleted", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      await registerSource(e, { id: "work-transcripts", kind: "meeting", pathPrefix: "meeting/" });
+      const old = Array.from({ length: 27 }, (_, i): Meeting => ({ id: `old${String(i).padStart(2, "0")}`, start: at(40, i * 2) }));
+      const paths: string[] = [];
+      const meetings: Meeting[] = [{ id: "recent", start: at(1) }, ...old,
+        { id: "gone-content", start: at(45), content: 404 }, { id: "gone-list", start: at(46), list: 404 }, { id: "first", start: at(50) }];
+      const { run, connect } = teamsWorld(db.storage, paths, meetingGraph(meetings, paths));
+      const id = await connect("work-transcripts", "teams_transcripts", ["Calendars.Read", "OnlineMeetings.Read", "OnlineMeetingTranscript.Read.All"], { retention_days: 0 });
+      await run(id);
+      expect((await pages(e, "work-transcripts")).map(p => p.title)).toEqual(["recent"]);
+      const live = JSON.parse((await readCursor(e, id, TEAMS_TRANSCRIPTS_STREAM))!);
+      expect(live.floor).toBe(at(30));
+
+      await configure(e, id, { history_from: at(60) });
+      paths.length = 0;
+      await run(id, T0 + 1000);
+      expect(contents(paths)).toBe(25);
+      expect(await pages(e, "work-transcripts")).toHaveLength(26);
+      expect((await covered(e, id, TEAMS_TRANSCRIPTS_STREAM)).range!.pos).toMatch(/\|meeting:[0-9a-f]{16}$/);
+
+      const second = await run(id, T0 + 2000);
+      expect(second.counts).toMatchObject({ items_failed: 0, items_held: 0, deletions_seen: 0 });
+      expect(await pages(e, "work-transcripts")).toHaveLength(29);
+      expect((await covered(e, id, TEAMS_TRANSCRIPTS_STREAM)).range).toBeNull();
+      expect(JSON.parse((await readCursor(e, id, TEAMS_TRANSCRIPTS_STREAM))!).floor).toBe(live.floor);
+      paths.length = 0;
+      await run(id, T0 + 3000);
+      expect(contents(paths)).toBe(0);
+
+      await e.query(`DELETE FROM pages WHERE source_id = 'work-transcripts' AND title = 'first'`);
+      await configure(e, id, { retention_days: 48 });
+      await run(id, T0 + 4000);
+      await configure(e, id, { retention_days: 365 });
+      paths.length = 0;
+      await run(id, T0 + 5000);
+      expect((await pages(e, "work-transcripts")).map(p => p.title)).toContain("first");
+      // Only that one: what still has its page is not fetched again.
+      expect(paths.filter(p => p.endsWith("/content"))).toEqual(["/v1.0/me/onlineMeetings/first/transcripts/tr-first/content"]);
+    } finally { await db.close(); }
+  });
+
+  it("transcripts: days a shorter choice skipped during the first pass load once a longer one is chosen again", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      await registerSource(e, { id: "work-transcripts", kind: "meeting", pathPrefix: "meeting/" });
+      const meetings: Meeting[] = [{ id: "recent", start: at(1) }, { id: "forty", start: at(40) }, { id: "first", start: at(59) }];
+      const { run, connect } = teamsWorld(db.storage, [], meetingGraph(meetings, []));
+      const id = await connect("work-transcripts", "teams_transcripts", ["Calendars.Read", "OnlineMeetings.Read", "OnlineMeetingTranscript.Read.All"], { retention_days: 0 });
+      // As a run that stopped two days into a first pass over sixty leaves it.
+      await writeCursor(e, id, TEAMS_TRANSCRIPTS_STREAM, JSON.stringify({ v: 1, scannedTo: null, pos: at(58), floor: at(60) }), new Date(T0));
+      await configure(e, id, { history_from: at(10) });
+      await run(id);
+      expect((await pages(e, "work-transcripts")).map(p => p.title)).toEqual(["recent"]);
+      await configure(e, id, { history_from: at(60) });
+      await run(id, T0 + 1000);
+      expect((await pages(e, "work-transcripts")).map(p => p.title).sort()).toEqual(["first", "forty", "recent"]);
+    } finally { await db.close(); }
+  });
+
+  it("transcripts: a member's first sync keeps to 14 days, and the history they choose reaches further", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      await registerSource(e, { id: "m-alice-meetings", kind: "meeting", pathPrefix: "m-alice-meetings/" });
+      await e.query(`INSERT INTO members (id, display_name) VALUES ('alice', 'Alice')`);
+      const meetings: Meeting[] = [{ id: "recent", start: at(1) }, { id: "twenty", start: at(20) }, { id: "fifty", start: at(50) }];
+      const { run, connect } = teamsWorld(db.storage, [], meetingGraph(meetings, []));
+      const id = await connect("m-alice-meetings", "teams_transcripts", ["Calendars.Read", "OnlineMeetings.Read", "OnlineMeetingTranscript.Read.All"]);
+      await e.query(`UPDATE connector_accounts SET member_id = 'alice' WHERE id = $1`, [id]);
+      await run(id);
+      expect((await pages(e, "m-alice-meetings")).map(p => p.title)).toEqual(["recent"]);
+      await configure(e, id, { history_from: at(60) });
+      await run(id, T0 + 1000);
+      expect((await pages(e, "m-alice-meetings")).map(p => p.title)).toEqual(["fifty", "recent", "twenty"]);
     } finally { await db.close(); }
   });
 });

@@ -6,7 +6,8 @@
  * resumes across runs from its page token, a delta that updates, moves an
  * occurrence and hard-deletes a cancelled event, a 410 and a weekly relist of
  * the retention window that delete what Google no longer has (and survive a
- * failed reconcile), the mass-delete hold, a vanished secondary calendar,
+ * failed reconcile), a longer history or keep time that relists at once and
+ * deletes nothing, the mass-delete hold, a vanished secondary calendar,
  * and a refused refresh that parks the account.
  */
 import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, spyOn } from "bun:test";
@@ -17,7 +18,7 @@ import { eventListCalls, GOOGLE_ACCESS_TOKEN, GOOGLE_FIXTURES, googleFetch, type
 import { registerSource } from "../src/core/sources.ts";
 import { putPage } from "../src/core/pages.ts";
 import { kekFromBytes } from "../src/core/connectors/vault.ts";
-import { getAccount, setAccountEnabled, storeCredential, type ConnectorAccount } from "../src/core/connectors/accounts.ts";
+import { getAccount, setAccountConfig, setAccountEnabled, storeCredential, type ConnectorAccount } from "../src/core/connectors/accounts.ts";
 import { setOAuthClient } from "../src/core/connectors/oauth-clients.ts";
 import { completeConnect, ConnectError, connectorCallbackUri, startConnect, type ConnectDeps } from "../src/core/connectors/oauth-connect.ts";
 import { builtinProviders, ProviderRegistry } from "../src/core/connectors/providers.ts";
@@ -1144,6 +1145,144 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(await live("old00001")).toBe(1);
       expect(await live("old00002")).toBe(0);
       expect(await live("new00001")).toBe(1);
+    } finally { await db.close(); }
+  });
+
+  /** A calendar that answers a sync token with no change and lists `items` otherwise, `maxResults` a page. */
+  const calendarOf = (items: () => unknown[]): GoogleWorld => ({
+    calls: [],
+    events: (_c, q) => {
+      if (q.get("syncToken")) return list([]);
+      const at = Number(q.get("pageToken") ?? 0);
+      const size = Number(q.get("maxResults"));
+      const page = list(items().slice(at, at + size));
+      if (at + size < items().length) {
+        delete page.body.nextSyncToken;
+        page.body.nextPageToken = String(at + size);
+      }
+      return page;
+    },
+  });
+  const back = (days: number) => ({ history_from: new Date(T0 - days * DAY).toISOString(), retention_days: days + 30 });
+  const stored = async (e: Engine) =>
+    (await e.query<{ title: string }>(`SELECT title FROM pages WHERE slug LIKE 'calendar/%' AND deleted_at IS NULL ORDER BY title`)).rows.map(r => r.title);
+  /** What the history card reads: how far back the calendar is listed. */
+  const listedBack = async (e: Engine, id: string) =>
+    googleCalendarAdapter(syncAccount((await getAccount(e, id))!.config), { now: () => T0, env: ENV }).older!.floor(calendarStream("primary"), (await readCursor(e, id, calendarStream("primary")))!);
+  const PAST = [timed("p100", "1", T0 - 100 * DAY, "P100"), timed("p200", "1", T0 - 200 * DAY, "P200"), timed("p300", "1", T0 - 300 * DAY, "P300"), timed("p400", "1", T0 - 400 * DAY, "P400")];
+
+  it("a longer history chosen later relists at once from its start, and a shorter one afterwards takes nothing away", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const world = calendarOf(() => [...PAST, timed("now1", "1", T0 - DAY, "Now")]);
+      const account = await connect(db.storage, world);
+      await run(db.storage, world, account.id);
+      expect(await stored(e)).toEqual(["Now"]);
+      expect(await listedBack(e, account.id)).toBe(T0 - 90 * DAY);
+
+      await setAccountConfig(e, account.id, back(365));
+      world.calls.length = 0;
+      const result = await run(db.storage, world, account.id, ENV, T1);
+      expect(eventListCalls(world).map(q => q.get("syncToken"))).toEqual([null]);
+      expect(result.counts.deletions_applied + result.counts.deletions_held).toBe(0);
+      expect(result.counts.pages_written).toBe(3);
+      expect(await stored(e)).toEqual(["Now", "P100", "P200", "P300"]);
+      expect(await listedBack(e, account.id)).toBe(T0 - 365 * DAY);
+      // Done once: the next run is a delta again.
+      world.calls.length = 0;
+      await run(db.storage, world, account.id, ENV, T1 + DAY);
+      expect(eventListCalls(world).map(q => q.get("syncToken"))).toEqual(["next"]);
+
+      await setAccountConfig(e, account.id, { history_from: new Date(T0 - 30 * DAY).toISOString() });
+      world.calls.length = 0;
+      await run(db.storage, world, account.id, ENV, T1 + 2 * DAY);
+      expect(eventListCalls(world).map(q => q.get("syncToken"))).toEqual(["next"]);
+      const weekly = await run(db.storage, world, account.id, ENV, T1 + 9 * DAY);
+      expect(weekly.counts.deletions_applied + weekly.counts.deletions_held).toBe(0);
+      expect(await stored(e)).toEqual(["Now", "P100", "P200", "P300"]);
+    } finally { await db.close(); }
+  });
+
+  it("a longer listing cut short by the item cap resumes, takes the backfill caps, and until it is through reports the last one", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const world = calendarOf(() => [...PAST.slice(0, 3), timed("now1", "1", T0 - DAY, "Now")]);
+      const account = await connect(db.storage, world);
+      await run(db.storage, world, account.id);
+      await setAccountConfig(e, account.id, back(365));
+      const env = { ...ENV, MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "1" };
+      world.calls.length = 0;
+      const first = await run(db.storage, world, account.id, env, T1);
+      expect(first.stop_reason).toBe("item_cap_reached");
+      expect(await stored(e)).toEqual(["Now", "P100"]);
+      expect(await listedBack(e, account.id)).toBe(T0 - 90 * DAY);
+      for (let i = 1; i < 5; i++) await run(db.storage, world, account.id, env, T1 + i * 3_600_000);
+      expect(await stored(e)).toEqual(["Now", "P100", "P200", "P300"]);
+      expect(await listedBack(e, account.id)).toBe(T0 - 365 * DAY);
+      expect(eventListCalls(world).filter(q => q.get("syncToken") === null && q.get("pageToken") === null)).toHaveLength(1);
+      expect(await count(e, `SELECT count(*)::int AS n FROM connector_items WHERE deleted_upstream_at IS NOT NULL`)).toBe(0);
+    } finally { await db.close(); }
+  });
+
+  it("an event that age deleted comes back once the keep time is longer", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const world = calendarOf(() => [timed("p020", "1", T0 - 20 * DAY, "P020"), timed("now1", "1", T0 + 20 * DAY, "Now")]);
+      const account = await connect(db.storage, world);
+      await setAccountConfig(e, account.id, { retention_days: 30 });
+      await run(db.storage, world, account.id);
+      expect(await stored(e)).toEqual(["Now", "P020"]);
+      // Aged out, then a quiet delta, so the cursor knows what is not there any more.
+      await run(db.storage, world, account.id, ENV, T0 + 4 * DAY);
+      await run(db.storage, world, account.id, ENV, T0 + 12 * DAY);
+      await run(db.storage, world, account.id, ENV, T0 + 13 * DAY);
+      expect(await stored(e)).toEqual(["Now"]);
+      await setAccountConfig(e, account.id, { retention_days: 365 });
+      const result = await run(db.storage, world, account.id, ENV, T0 + 14 * DAY);
+      expect(result.counts.deletions_applied).toBe(0);
+      expect(await stored(e)).toEqual(["Now", "P020"]);
+    } finally { await db.close(); }
+  });
+
+  it("a cursor from before the listed start was kept relists nothing for an account that chose nothing", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const world = calendarOf(() => PAST);
+      const account = await connect(db.storage, world);
+      const at = new Date(T0 - DAY).toISOString();
+      for (const old of ["bare-token", JSON.stringify({ v: 1, mode: "delta", timeMin: new Date(T0 - 500 * DAY).toISOString(), token: "old-token", pageToken: null, since: null, listedAt: at })]) {
+        await writeCursor(e, account.id, calendarStream("primary"), old);
+        world.calls.length = 0;
+        await run(db.storage, world, account.id);
+        await run(db.storage, world, account.id, ENV, T1);
+        expect(eventListCalls(world).map(q => q.get("syncToken"))).toEqual([old === "bare-token" ? old : "old-token", "next"]);
+      }
+      expect(await stored(e)).toEqual([]);
+    } finally { await db.close(); }
+  });
+
+  it("a series with more occurrences than a page lists keeps the newest ones, so it stays as recent as it is", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const start = T0 - 900 * DAY;
+      const daily = { ...timed("daily1", "1", start, "Daily"), recurrence: ["RRULE:FREQ=DAILY"] };
+      const world = calendarOf(() => [daily]);
+      world.instances = (_c, _id, q) => {
+        const all = Array.from({ length: 1000 }, (_, i) => ({ ...timed(`daily1_${i}`, "1", start + i * DAY, "Daily"), recurringEventId: "daily1" }))
+          .filter(o => Date.parse(o.end.dateTime) > Date.parse(q.get("timeMin")!) && Date.parse(o.start.dateTime) < Date.parse(q.get("timeMax")!));
+        const at = Number(q.get("pageToken") ?? 0);
+        return { status: 200, body: { items: all.slice(at, at + 250), ...(at + 250 < all.length ? { nextPageToken: String(at + 250) } : {}) } };
+      };
+      const account = await connect(db.storage, world);
+      await setAccountConfig(e, account.id, back(1000));
+      await run(db.storage, world, account.id);
+      const truth = (await e.query<{ compiled_truth: Record<string, unknown> }>(`SELECT compiled_truth FROM pages WHERE title = 'Daily'`)).rows[0]!.compiled_truth;
+      expect(Date.parse(String(truth.last_activity_at))).toBeGreaterThan(T0 + 88 * DAY);
     } finally { await db.close(); }
   });
 

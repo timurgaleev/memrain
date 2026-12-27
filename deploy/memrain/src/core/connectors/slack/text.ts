@@ -76,6 +76,24 @@ export function userIds(messages: readonly SlackApiMessage[]): string[] {
   return [...ids];
 }
 
+/**
+ * The ids (ts) of a group's messages that are to `self`: those that mention
+ * them, and answers in a thread they started or had written in by then. An
+ * @here or @channel is to nobody in particular.
+ */
+export function addressedTo(self: string, messages: readonly SlackApiMessage[], replies: ReadonlyMap<string, readonly SlackApiMessage[]>): Set<string> {
+  const out = new Set<string>();
+  const root = (m: SlackApiMessage) => m.thread_ts ?? m.ts;
+  const all = [...messages, ...[...replies.values()].flat()];
+  // When they first wrote in each thread; the answers after that are to them.
+  const wrote = new Map<string, number>();
+  for (const m of all) if (m.user === self) wrote.set(root(m), Math.min(wrote.get(root(m)) ?? Number.POSITIVE_INFINITY, Number(m.ts)));
+  for (const m of all) {
+    if (Number(m.ts) > (wrote.get(root(m)) ?? Number.POSITIVE_INFINITY) || [...(m.text ?? "").matchAll(MENTION_RE)].some(x => x[1] === self)) out.add(m.ts);
+  }
+  return out;
+}
+
 export function dayFingerprint(channel: SlackChannelInfo, messages: readonly SlackApiMessage[]): string {
   const rows = messages.map(m => [
     m.ts, m.subtype ?? "", m.user ?? "", m.text ?? "", m.edited?.ts ?? "", m.reply_count ?? 0, m.latest_reply ?? "",

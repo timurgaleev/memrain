@@ -45,7 +45,7 @@ describe("google provider: gmail service", () => {
   });
 
   it("refuses to register a service whose API origin is not https", () => {
-    const bad = { ...googleProvider(), services: { gmail: { scopes: [GOOGLE_GMAIL_READONLY], sourceKinds: ["mailbox"] as const, apiOrigin: "http://gmail.googleapis.com" } } };
+    const bad = { ...googleProvider(), services: { gmail: { scopes: [GOOGLE_GMAIL_READONLY], sourceKinds: ["mailbox"] as const, history: "all" as const, apiOrigin: "http://gmail.googleapis.com" } } };
     expect(() => new ProviderRegistry().register(bad)).toThrow(/https/);
   });
 });

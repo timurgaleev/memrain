@@ -15,7 +15,7 @@
  * are read as they are, and nothing here writes them.
  */
 import type { Engine } from "./engine/interface.ts";
-import { ownSlackHold } from "./owner-only.ts";
+import { ownChatsHold } from "./owner-only.ts";
 import { MemberError } from "./members.ts";
 
 export const OWNER_SOURCE_ID = "default";
@@ -114,11 +114,11 @@ function refusalOf(src: Awaited<ReturnType<typeof sourceFacts>>): string | null 
 /**
  * Why a source may not be read by a group, as a sentence, or null: every refusal a group
  * share applies (the owner's own brain included, with no override) plus a
- * Slack workspace the owner holds. Collections apply it to a source placed
+ * Slack or Teams account of the owner's own. Collections apply it to a source placed
  * into, or sitting in, a collection a group is granted (core/collections.ts).
  */
 export async function shareRefusal(engine: Pick<Engine, "query">, sourceId: string): Promise<string | null> {
   if (sourceId === OWNER_SOURCE_ID) return `source "${sourceId}" is the owner's own brain`;
   const why = refusalOf(await sourceFacts(engine, sourceId));
-  return why === null ? ownSlackHold(engine, sourceId) : `source "${sourceId}" ${why}`;
+  return why === null ? ownChatsHold(engine, sourceId) : `source "${sourceId}" ${why}`;
 }

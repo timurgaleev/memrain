@@ -80,7 +80,7 @@ import type { LoopType } from "./detect.ts";
 import { counterpartyKey } from "./signals.ts";
 import { detectInstructionLike } from "../write-gate.ts";
 import {
-  attributionHolds, CONVERSATION_EXTRACT_SYSTEM_PROMPT, CONVERSATION_TEXT_CHARS, conversationActivitySql, conversationDateSql,
+  attributionHolds, brainOwnersSource, CONVERSATION_EXTRACT_SYSTEM_PROMPT, CONVERSATION_TEXT_CHARS, conversationActivitySql, conversationDateSql,
   conversationHeader, conversationKindSql, conversationOwner, conversationText, decisionHolds, loopRowKind, loopsExtractKinds, ownerLabels, pageKindSql,
   ownVoiceImportSql, pageOwner, pageThreadRefSql, type ConversationOwner, type ConversationPageKind, type ExtractKind, type PageOwner,
 } from "./conversations.ts";
@@ -417,6 +417,7 @@ async function extractLoopsLocked(engine: Engine, sourceId: string, opts: Extrac
   // A conversation is read only in a source that is someone's own: who "me" is must be known.
   const owner: ConversationOwner | null = conv.length > 0 ? await conversationOwner(engine, sourceId, opts.env ?? process.env) : null;
   const voiceOnly = owner?.voiceImportOnly ?? false;
+  const mailNamesEnv = kinds.includes("mail") && await brainOwnersSource(engine, sourceId) ? opts.env ?? process.env : {};
   const rows = [
     ...(kinds.includes("mail") ? (await engine.query<Candidate>(candidateSql(limit), [sourceId])).rows : []),
     ...(owner !== null ? (await engine.query<Candidate>(conversationSql(conv, limit, false, voiceOnly), [sourceId])).rows : []),
@@ -435,7 +436,7 @@ async function extractLoopsLocked(engine: Engine, sourceId: string, opts: Extrac
       : null;
     const mail = row.page_kind === null ? (() => {
       const turns = mailTurns(body, row.signals);
-      return { turns, names: turns === null ? [] : mailOwnerNames(turns, opts.env ?? process.env) };
+      return { turns, names: turns === null ? [] : mailOwnerNames(turns, mailNamesEnv) };
     })() : null;
     const transactional = row.page_kind === null && isTransactionalThread(row.signals, row.labels);
     // What an earlier revision of a thread now seen as automated opened goes too.

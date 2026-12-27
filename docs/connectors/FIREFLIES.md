@@ -63,6 +63,8 @@ account paused as `needs_reconnect` from where it stopped.
 
 With `connector_sync` enabled ([ENABLE.md](./ENABLE.md) step 6), the account
 syncs within 15 minutes. The first sync reads the last 90 days of meetings.
+To go further back, choose **Change** next to **How far back** on the account's row
+([how that works](./ENABLE.md#how-far-back-an-account-goes)).
 Every later run reads again the 48 hours before where it stopped. A meeting
 Fireflies is still processing waits until it has a summary (see below).
 

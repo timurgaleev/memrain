@@ -34,7 +34,7 @@ export type GraphAnswer = string | { status: number; body: Json | string; retryA
 export interface GraphWorld {
   /** Answer for a calendar view delta request: `calendar` is "primary" or the calendar id; `query` the request's query, `prefer` its Prefer header. */
   delta: (calendar: string, query: URLSearchParams, prefer: string | null) => GraphAnswer;
-  /** Answer for a plain calendar view of a calendar other than the default one. */
+  /** Answer for a plain calendar view: of a calendar other than the default one, or of an early part of a long window. */
   view?: (calendar: string, query: URLSearchParams) => GraphAnswer;
   /** Answer for GET of one event. */
   event?: (calendar: string, eventId: string) => GraphAnswer;
@@ -95,6 +95,7 @@ export function graphFetch(world: GraphWorld): FetchFn {
     if (p === "/v1.0/sites" && url.searchParams.get("search") === "*") return answer(world.sites ?? NOT_FOUND);
     // Graph v1.0 documents the calendar view delta for the default calendar only.
     if (p === "/v1.0/me/calendarView/delta") return answer(world.delta("primary", url.searchParams, headers.get("prefer")));
+    if (p === "/v1.0/me/calendarView") return answer(world.view?.("primary", url.searchParams) ?? NOT_FOUND);
     const list = /^\/v1\.0\/me\/calendars\/([^/]+)\/calendarView$/.exec(p);
     if (list) return answer(world.view?.(decodeURIComponent(list[1]!), url.searchParams) ?? NOT_FOUND);
     const ev = /^\/v1\.0\/me(?:\/calendars\/([^/]+))?\/events\/([^/]+)(\/instances)?$/.exec(p);

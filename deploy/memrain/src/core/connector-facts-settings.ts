@@ -118,6 +118,8 @@ export async function estimateConnectorFacts(
 /** Why an account never yields facts, on or off, by its source's kind and its services, or null when it can. */
 export function factsUnavailable(sourceKind: string | null, services: readonly string[]): string | null {
   if (sourceKind === "calendar") return "calendar accounts carry no narrated claims; facts are read from mail, chats, meetings and documents only";
+  if (sourceKind === "github") return "issues and pull requests are not read for facts; they stay searchable";
+  if (sourceKind === "contacts") return "contacts are not read for facts; they stay searchable";
   if (isFileSource(sourceKind) && services.length > 0 && services.every((s) => s === "sharepoint")) {
     return "SharePoint documents are not read for facts yet; they stay searchable";
   }

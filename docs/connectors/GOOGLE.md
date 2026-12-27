@@ -167,22 +167,22 @@ of `.env` files and shell history.)
 With `connector_sync` enabled ([ENABLE.md](./ENABLE.md) step 6), the first
 sync starts within 15 minutes.
 
-### 8. Pick calendars and the history window (optional)
+### 8. Pick calendars (optional)
 
 Memrain syncs your primary calendar and reads the last 90 days of it on the
-first sync. To add other calendars the account can read or change the window,
-choose **Calendars** on the account's row. It lists what Google lists for the
-account (busy-only calendars are not offered), with primary ticked and locked,
-and the history window in days. Choose **Save calendars**; the next sync
-picks them up. The button shows while connectors are on and the account is
+first sync. To add other calendars the account can read, choose **Calendars**
+on the account's row. It lists what Google lists for the account (busy-only
+calendars are not offered), with primary ticked and locked. Choose **Save
+calendars**; the next sync picks them up. The button shows while connectors are on and the account is
 connected.
 
-Up to 19 calendars besides primary, and a window of 1 to 3,650 days, never
-past the calendar retention window. A new window applies to calendars that
-have not had their first sync yet; one that already synced keeps its own.
+Up to 19 calendars besides primary. To read more than the last 90 days, choose
+**Change** next to **How far back** on the account's row
+([how that works](./ENABLE.md#how-far-back-an-account-goes)); it applies to all of
+the account's calendars, those already synced included.
 
 The page uses `GET` and `POST /admin/api/connectors/accounts/<account id>/calendars`
-(`{"calendars": ["<calendar id>", ...], "history_days": 365}`); a script needs
+(`{"calendars": ["<calendar id>", ...]}`); a script needs
 your admin session cookie and, on the `POST`, the brain's own `Origin`.
 
 ## The 7-day reconnect

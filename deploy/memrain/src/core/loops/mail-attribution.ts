@@ -81,7 +81,7 @@ export function mailTurns(body: string, signals: unknown): MailTurn[] | null {
   });
 }
 
-/** The names the owner goes by in this thread: the display names they send under, and MEMRAIN_OWNER_NAMES. */
+/** The names the mailbox's owner goes by in this thread: the display names they send under, and MEMRAIN_OWNER_NAMES (pass an `env` without it for a member's mailbox: it names the brain's owner). */
 export function mailOwnerNames(turns: readonly MailTurn[], env: NodeJS.ProcessEnv = process.env): string[] {
   const out = new Set(ownerNamesSetting(env[OWNER_NAMES_KEY]));
   for (const t of turns) {

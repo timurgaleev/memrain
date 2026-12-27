@@ -87,7 +87,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const body = await res.json() as { providers: Array<Record<string, unknown>> };
       expect(body.providers).toEqual([expect.objectContaining({
         id: "slack", auth: "oauth", services: ["slack", "slack_private", "slack_user"], pasted_token: true, opt_in_services: ["slack_private"],
-        solo_services: ["slack_user"],
+        solo_services: ["slack_user"], private_services: ["slack_user"],
         callback_uri: `${ORIGIN}/admin/connectors/callback/slack`, can_revoke: true,
       })]);
     } finally { await db.close(); }
@@ -128,7 +128,6 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
           { id: "C0GENERAL1", name: "general", is_private: false, is_member: true, selected: false },
           { id: "C0RANDOM01", name: "random", is_private: false, is_member: false, selected: false },
         ],
-        history_days: 14,
         private_channels: false,
       });
       expect(slackCalls(w, "conversations.list")[0]!.get("types")).toBe("public_channel");
@@ -154,10 +153,10 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const w = world();
       const account = await slackAccount(db.storage, w);
       const path = `/admin/api/connectors/accounts/${account.id}/channels`;
-      const saved = await call(post(path, { channels: ["C0GENERAL1"], history_days: 30 }), deps(db.storage, w));
+      const saved = await call(post(path, { channels: ["C0GENERAL1"] }), deps(db.storage, w));
       expect(saved.status).toBe(200);
-      expect(await saved.json()).toEqual({ ok: true, channels: ["C0GENERAL1"], history_days: 30 });
-      expect((await getAccount(e, account.id))!.config).toMatchObject({ channels: ["C0GENERAL1"], history_days: 30 });
+      expect(await saved.json()).toEqual({ ok: true, channels: ["C0GENERAL1"] });
+      expect((await getAccount(e, account.id))!.config).toMatchObject({ channels: ["C0GENERAL1"] });
 
       const uninvited = await call(post(path, { channels: ["C0RANDOM01"] }), deps(db.storage, w));
       expect(uninvited.status).toBe(400);
@@ -165,11 +164,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const unknown = await call(post(path, { channels: ["G0SECRET01"] }), deps(db.storage, w));
       expect(unknown.status).toBe(400);
       expect(await unknown.json()).toMatchObject({ error: "unknown_channel" });
-      for (const history_days of [0, 366, 2.5]) {
-        const bad = await call(post(path, { history_days }), deps(db.storage, w));
-        expect(bad.status).toBe(400);
-      }
-      expect((await getAccount(e, account.id))!.config).toMatchObject({ channels: ["C0GENERAL1"], history_days: 30 });
+      expect((await getAccount(e, account.id))!.config).toMatchObject({ channels: ["C0GENERAL1"] });
     } finally { await db.close(); }
   });
 

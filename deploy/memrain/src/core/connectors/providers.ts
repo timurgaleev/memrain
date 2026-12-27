@@ -19,6 +19,7 @@ import type { FetchFn } from "./client.ts";
 import type { ProviderLimiterOptions } from "./limiter.ts";
 import { firefliesProvider } from "./fireflies.ts";
 import { githubProvider } from "./github-account.ts";
+import type { ConnectorDataKind } from "./model.ts";
 import type { SourceKind } from "../sources.ts";
 import type { SyncAccount, SyncAdapter } from "./sync-engine.ts";
 import { assertConnectorName } from "./accounts.ts";
@@ -26,7 +27,27 @@ import { googleProvider } from "./google/provider.ts";
 import { microsoftProvider } from "./microsoft/provider.ts";
 import { slackProvider } from "./slack/provider.ts";
 
+/** How far back a service that reads by date can go: what its accounts may choose. */
+export interface HistoryWindow {
+  kind: ConnectorDataKind;
+  /** Days before the connect the first sync reads when nobody chose. */
+  defaultDays: number;
+  /** The same for a member's account, when it is less. */
+  memberDefaultDays?: number;
+  /** Days the owner and members choose from, shortest first. */
+  choices: readonly number[];
+  /** What the provider itself no longer has, in one plain sentence for the page where it is chosen. */
+  limit?: string;
+}
+
 export interface ProviderService {
+  /**
+   * How far back it reads, or "all" when everything there is read at once
+   * (files, contacts, repositories), so there is no depth to choose. Every
+   * service says so: the choice in the admin and in the member app, the
+   * endpoints behind it and the engine's older loads (older.ts) come from here.
+   */
+  history: HistoryWindow | "all";
   /** Read-only scopes this service needs. */
   scopes: readonly string[];
   /** Source kinds an account of this service may write into. */

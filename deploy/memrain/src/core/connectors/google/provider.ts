@@ -33,9 +33,10 @@
  */
 import type { FetchFn } from "../client.ts";
 import type { ConnectorProvider, ProviderIdentity } from "../providers.ts";
-import { googleCalendarAdapter, GOOGLE_API_ORIGIN } from "./calendar.ts";
+import { LONG_HISTORY } from "../model.ts";
+import { DEFAULT_HISTORY_DAYS, googleCalendarAdapter, GOOGLE_API_ORIGIN } from "./calendar.ts";
 import { googleDriveAdapter, GOOGLE_DRIVE_SERVICE } from "./drive.ts";
-import { googleGmailAdapter, GOOGLE_GMAIL_SERVICE } from "./gmail.ts";
+import { DEFAULT_MAIL_HISTORY_DAYS, googleGmailAdapter, GOOGLE_GMAIL_SERVICE } from "./gmail.ts";
 import { googleContactsAdapter, GOOGLE_CONTACTS_READONLY, GOOGLE_CONTACTS_SERVICE, PEOPLE_API_ORIGIN } from "./contacts.ts";
 
 export const GOOGLE_CALENDAR_READONLY = "https://www.googleapis.com/auth/calendar.readonly";
@@ -84,12 +85,12 @@ export function googleProvider(): ConnectorProvider {
     revokeUrl: "https://oauth2.googleapis.com/revoke",
     baseScopes: ["openid", "email"],
     services: {
-      calendar: { scopes: [GOOGLE_CALENDAR_READONLY], sourceKinds: ["calendar"] },
-      gmail: { scopes: [GOOGLE_GMAIL_READONLY], sourceKinds: ["mailbox"], apiOrigin: GMAIL_API_ORIGIN, minSpacingMs: GMAIL_MIN_SPACING_MS },
+      calendar: { scopes: [GOOGLE_CALENDAR_READONLY], sourceKinds: ["calendar"], history: { kind: "calendar", defaultDays: DEFAULT_HISTORY_DAYS, choices: LONG_HISTORY } },
+      gmail: { scopes: [GOOGLE_GMAIL_READONLY], sourceKinds: ["mailbox"], history: { kind: "mail", defaultDays: DEFAULT_MAIL_HISTORY_DAYS, choices: LONG_HISTORY }, apiOrigin: GMAIL_API_ORIGIN, minSpacingMs: GMAIL_MIN_SPACING_MS },
       // Drive is read only where the owner connected it: a Gmail or Calendar connect never asks for it.
-      [GOOGLE_DRIVE_SERVICE]: { scopes: [GOOGLE_DRIVE_READONLY], sourceKinds: ["drive"], explicitOnly: true },
+      [GOOGLE_DRIVE_SERVICE]: { scopes: [GOOGLE_DRIVE_READONLY], sourceKinds: ["drive"], history: "all", explicitOnly: true },
       // Contacts likewise, into an owner-only contacts source (migration 234).
-      [GOOGLE_CONTACTS_SERVICE]: { scopes: [GOOGLE_CONTACTS_READONLY], sourceKinds: ["contacts"], apiOrigin: PEOPLE_API_ORIGIN, explicitOnly: true },
+      [GOOGLE_CONTACTS_SERVICE]: { scopes: [GOOGLE_CONTACTS_READONLY], sourceKinds: ["contacts"], history: "all", apiOrigin: PEOPLE_API_ORIGIN, explicitOnly: true },
     },
     combinedGrants: true,
     learnsUserIdOnRenewal: true,

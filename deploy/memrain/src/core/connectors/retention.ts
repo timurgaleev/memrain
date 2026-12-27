@@ -9,7 +9,8 @@
  * — and what was derived from its documents goes with them: facts and
  * chronicle rows drawn from its chunks, its chronicle rows, and what synthesis
  * distilled, the atom and concept pages it published soft-deleted alongside
- * (all of it derived; a restored page back in search can be distilled again).
+ * (all of it derived; a restored page back in search can be distilled again,
+ * and the next concepts run rebuilds a concept page from the atoms left).
  * page_restore brings a page back until the purge hard-deletes it once it has
  * been deleted longer than PAGE_SOFT_DELETE_TTL_HOURS, retiring the facts
  * written on it then (softDeleteUpstreamPage). The parts a shrunk item no
@@ -62,6 +63,7 @@ import { logIngest } from "../ingest-log.ts";
 import { OperationError } from "../operation-error.ts";
 import { deadlockSafeTransaction } from "../retry.ts";
 import { slugifyTitle } from "../synthesis/atoms.ts";
+import { UPSTREAM_DELETE_WRITER } from "../synthesis/concepts.ts";
 import { deleteSynthesisDerived } from "../synthesis/derived-cleanup.ts";
 import { purgeSecretOriginals } from "../secret-store.ts";
 import { shortHash, SOURCE_KIND_FOR, type ConnectorDataKind } from "./model.ts";
@@ -554,7 +556,6 @@ export interface UpstreamDeleteResult {
   pages: number;
 }
 
-const UPSTREAM_DELETE_WRITER = "connector-delete";
 const UPSTREAM_DELETE_REASON = "the item was deleted at the provider";
 
 /**
@@ -715,11 +716,17 @@ export const DEFAULT_RETENTION_DAYS: Readonly<Record<ConnectorDataKind, number |
 /** The account config key that keeps one Gmail account's mail, and nothing else of it, for its own number of days; 0 keeps it. */
 export const GMAIL_RETENTION_DAYS = "gmail_retention_days";
 
-/** The account's own window for mail (the general `retention_days` when it has no Gmail one), or null when the shared setting applies. */
-export function accountMailDays(config: Readonly<Record<string, unknown>> | undefined): number | null {
-  const v = config?.[GMAIL_RETENTION_DAYS] ?? config?.["retention_days"];
+/**
+ * How long this one account keeps its items of `kind` (0 keeps them), or null
+ * when the brain's setting applies. An account holds one kind of data, so
+ * `retention_days` is that kind's; Gmail has a key of its own.
+ */
+export function accountKeepDays(kind: ConnectorDataKind, config: Readonly<Record<string, unknown>> | undefined): number | null {
+  const v = (kind === "mail" ? config?.[GMAIL_RETENTION_DAYS] : undefined) ?? config?.["retention_days"];
   return typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 100_000 ? v : null;
 }
+
+export const accountMailDays = (config: Readonly<Record<string, unknown>> | undefined): number | null => accountKeepDays("mail", config);
 
 /**
  * Days a page of this kind is kept after its last activity: the account's own

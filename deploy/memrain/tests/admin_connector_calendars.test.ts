@@ -70,7 +70,7 @@ async function googleAccount(engine: Engine, config: Record<string, unknown> = {
 const world = (): GoogleWorld => ({ calls: [], events: () => "eventsDelta" });
 
 for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) describe(`admin calendar picker (${name})`, () => {
-  it("lists the readable calendars, which of them sync, and the history window, with no token", async () => {
+  it("lists the readable calendars and which of them sync, with no token", async () => {
     const db = await open();
     try {
       const account = await googleAccount(db.storage.engine(), { calendars: [TEAM], history_days: 30 });
@@ -85,20 +85,19 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
           { id: OWNER, summary: OWNER, primary: true, access_role: "owner", selected: true },
           { id: TEAM, summary: "Team", primary: false, access_role: "reader", selected: true },
         ],
-        history_days: 30,
       });
       expect(w.calls.some(c => c.url.pathname === "/calendar/v3/users/me/calendarList")).toBe(true);
     } finally { await db.close(); }
   });
 
-  it("saves the chosen calendars and history window, keeping primary out of the stored list and other settings as they were", async () => {
+  it("saves the chosen calendars, keeping primary out of the stored list and other settings, how far back it goes among them, as they were", async () => {
     const db = await open();
     try {
       const e = db.storage.engine();
-      const account = await googleAccount(e, { keep: "me" });
-      const res = await call(post(`/admin/api/connectors/accounts/${account.id}/calendars`, { calendars: [OWNER, TEAM], history_days: 365 }), deps(db.storage, world()));
+      const account = await googleAccount(e, { keep: "me", history_days: 365 });
+      const res = await call(post(`/admin/api/connectors/accounts/${account.id}/calendars`, { calendars: [OWNER, TEAM] }), deps(db.storage, world()));
       expect(res.status).toBe(200);
-      expect(await res.json()).toEqual({ ok: true, calendars: [TEAM], history_days: 365 });
+      expect(await res.json()).toEqual({ ok: true, calendars: [TEAM] });
       expect((await getAccount(e, account.id))!.config).toEqual({ keep: "me", calendars: [TEAM], history_days: 365 });
 
       // Unselecting everything leaves primary alone.
@@ -107,7 +106,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
-  it("refuses a calendar Google does not list for the account and a history window out of range", async () => {
+  it("refuses a calendar Google does not list for the account", async () => {
     const db = await open();
     try {
       const e = db.storage.engine();
@@ -116,11 +115,6 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const busy = await call(post(path, { calendars: ["free0busy@group.calendar.google.com"] }), deps(db.storage, world()));
       expect(busy.status).toBe(400);
       expect(await busy.json()).toMatchObject({ error: "unknown_calendar" });
-      for (const history_days of [0, 3651, 1.5, "90"]) {
-        const bad = await call(post(path, { history_days }), deps(db.storage, world()));
-        expect(bad.status).toBe(400);
-        expect(await bad.json()).toMatchObject({ error: "invalid_history_days" });
-      }
       expect((await call(post(path, { calendars: "all" }), deps(db.storage, world()))).status).toBe(400);
       expect((await getAccount(e, account.id))!.config).toEqual({ calendars: [TEAM] });
     } finally { await db.close(); }

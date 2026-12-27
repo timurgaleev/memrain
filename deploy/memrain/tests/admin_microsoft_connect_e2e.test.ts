@@ -174,6 +174,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       consent_urls: ["https://myapplications.microsoft.com", "https://account.microsoft.com/privacy/app-access"],
       client_rejected: null,
       client_secret_ends: true,
+      private_services: ["teams_chat"],
     });
     expect(report.providers.find((p) => p.id === "google")).toMatchObject({ tenant_default: null, consent_urls: [] });
 

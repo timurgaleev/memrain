@@ -10,8 +10,8 @@
  *     because it filters on an event's end and a series' end is its first
  *     occurrence's, which would drop a series that began long ago and still
  *     runs. The first pass's window is the history window
- *     (`config.history_days`, default 90, never past retention). Only the last
- *     page carries `nextSyncToken`.
+ *     (`config.history_from`, else `config.history_days`, default 90, never
+ *     past retention). Only the last page carries `nextSyncToken`.
  *   - Later passes send the stored token as `syncToken` (Google refuses
  *     `timeMin`, `timeMax` and `updatedMin` next to it).
  *   - Between pages, and between runs when a run stops on its item cap, the
@@ -22,6 +22,11 @@
  *   - Every pass keeps the same window: from the first sync's floor, or from
  *     retention's edge once that is later. Nothing older is imported, and a
  *     delta that reports a change to an older event is skipped too.
+ *   - A longer history or keep time chosen later moves the floor back, by a
+ *     relist started at once instead of within the week (CalendarReach). The
+ *     cursor keeps how far back the last full pass that went through reached,
+ *     so what age deleted since is written again, and it takes the backfill
+ *     caps. A shorter choice moves nothing.
  *   - A relist covers that whole window, and once it is through,
  *     every stored event of the calendar it did not touch is deleted as gone
  *     upstream, under the same mass-delete guard; pages still there match by
@@ -37,7 +42,8 @@
  *     mass-delete guard.
  *   - A recurring series is one page. Its occurrences are expanded by Google
  *     (`events.instances`) inside that window and a 90-day horizon
- *     only, never the whole, possibly endless, series. A changed or cancelled
+ *     only, never the whole, possibly endless, series, the newest 500 of a
+ *     window longer than OCCURRENCE_SLICE_MS. A changed or cancelled
  *     single occurrence re-renders its series page instead of making a page
  *     of its own.
  *   - Working-location entries are not meetings and are not stored.
@@ -55,9 +61,12 @@
  */
 import type { ConnectorClient, ConnectorResponse } from "../client.ts";
 import { renderCalendarEvent } from "../render.ts";
-import { retentionDays } from "../retention.ts";
+import { firstFloor, historyFrom, keepEdge, type OlderItems } from "../older.ts";
+import { accountKeepDays, retentionDays } from "../retention.ts";
 import { refetchOutcome, syncItemFromPage } from "../sync-item.ts";
+import { livePages } from "../sync-store.ts";
 import { refScope, shortHash, type CalendarAttendee, type CalendarEvent, type CalendarOccurrence, type ConnectorContext, type Person } from "../model.ts";
+import type { Engine } from "../../engine/interface.ts";
 import type { ItemBudget, PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
 import type { AdapterContext } from "../providers.ts";
 
@@ -72,6 +81,8 @@ export const MAX_HISTORY_DAYS = 3650;
 /** How far ahead a series' occurrences are listed. */
 const FORWARD_DAYS = 90;
 const MAX_OCCURRENCES = 500;
+/** A longer window is expanded in parts of this length, newest first, so the occurrences kept are the newest. */
+const OCCURRENCE_SLICE_MS = 500 * DAY_MS;
 const MAX_INSTANCE_PAGES = 10;
 /** Calendars one account syncs, primary included. */
 export const MAX_CALENDARS = 20;
@@ -123,6 +134,122 @@ function configInt(account: SyncAccount, key: string, min: number, max: number):
   return typeof v === "number" && Number.isInteger(v) && v >= min && v <= max ? v : null;
 }
 
+/** What a calendar's cursor keeps about how far back it was listed; both are left out when unknown (a cursor from before they were kept). */
+export interface ListedWindow {
+  /** Where the last full pass that went through started (ISO). */
+  listedFrom?: string;
+  /** The latest start any page of the pass under way was judged by (ISO): what the pass has listed whole. */
+  passFrom?: string;
+}
+
+/** The ListedWindow fields of a stored cursor; null when one is malformed. */
+export function listedWindow(raw: Readonly<Record<string, unknown>>): ListedWindow | null {
+  const out: ListedWindow = {};
+  for (const key of ["listedFrom", "passFrom"] as const) {
+    const v = raw[key];
+    if (v === undefined) continue;
+    if (typeof v !== "string" || v.length > 64 || Number.isNaN(Date.parse(v))) return null;
+    out[key] = v;
+  }
+  return out;
+}
+
+const iso = (ms: number): string => new Date(ms).toISOString();
+
+/**
+ * How far back a calendar is listed, wanted and kept, for both calendar
+ * adapters. They widen inside their own cursor: a relist from the earlier
+ * start, never the older loader (older.ts).
+ */
+export class CalendarReach {
+  constructor(private readonly account: SyncAccount, private readonly now: () => number, private readonly env: NodeJS.ProcessEnv, private readonly engine: Engine | null) {}
+
+  firstFloor(): number {
+    const days = configInt(this.account, "history_days", 1, MAX_HISTORY_DAYS) ?? DEFAULT_HISTORY_DAYS;
+    return firstFloor(this.account, "calendar", days, this.env, this.now());
+  }
+
+  /** `floor` (ms), or retention's edge once that is later. */
+  within(floor: number): number {
+    const keep = retentionDays("calendar", accountKeepDays("calendar", this.account.config), this.env);
+    return keep === null ? floor : Math.max(floor, this.now() - keep * DAY_MS);
+  }
+
+  /** The floor of a new listing (ISO): the stored one, or a longer history chosen since. */
+  floor(timeMin: string | null): string {
+    return iso(Math.min(timeMin === null ? this.firstFloor() : Date.parse(timeMin), historyFrom(this.account.config) ?? Number.POSITIVE_INFINITY));
+  }
+
+  /**
+   * How far back everything is listed (ms); null when that is not known. What
+   * lies past the keep time was deleted by age, so it does not count. A cursor
+   * from before `listedFrom` was kept, past its first pass, was listed from its floor.
+   */
+  covered(st: ListedWindow & { timeMin: string | null }, through: boolean): number | null {
+    const from = st.listedFrom ?? (through ? st.timeMin : null);
+    return from === null ? null : Math.max(Date.parse(from), keepEdge(this.account, "calendar", this.env, this.now()));
+  }
+
+  /** `covered` as a cursor's field. */
+  listedFrom(st: ListedWindow & { timeMin: string | null }, through: boolean): ListedWindow {
+    const from = this.covered(st, through);
+    return from === null ? {} : { listedFrom: iso(from) };
+  }
+
+  /** Whether more is wanted than was listed, by over a day: retention's edge moves by less on every run. */
+  widens(st: ListedWindow & { timeMin: string | null }, through: boolean): boolean {
+    const covered = this.covered(st, through);
+    if (covered === null) return historyFrom(this.account.config) !== null;
+    return this.within(Date.parse(this.floor(st.timeMin))) < covered - DAY_MS;
+  }
+
+  /**
+   * `items` with those of `aged` whose page age deleted sent without a
+   * version, so that the engine writes them again: their rows outlived the pages.
+   */
+  async withAged(items: SyncItem[], aged: ReadonlySet<string>): Promise<SyncItem[]> {
+    if (this.engine === null || aged.size === 0) return items;
+    const r = await this.engine.query<{ external_id: string; page_slug: string }>(
+      `SELECT external_id, page_slug FROM connector_items WHERE account_id = $1 AND external_id = ANY($2::text[]) AND page_slug IS NOT NULL`,
+      [this.account.id, [...aged]],
+    );
+    const live = await livePages(this.engine, r.rows.map(row => row.page_slug));
+    const gone = new Set(r.rows.filter(row => !live.has(row.page_slug)).map(row => row.external_id));
+    return items.map(item => ("slug" in item && item.unchanged === undefined && gone.has(item.externalId) ? { ...item, version: null } : item));
+  }
+}
+
+/** When a rendered event was last active (ms), as the calendar renderer has it. */
+export function lastActive(item: SyncItem): number {
+  const at = "truth" in item ? item.truth?.["last_activity_at"] : undefined;
+  return typeof at === "string" ? Date.parse(at) : Number.NaN;
+}
+
+/** A series' occurrences in a window, oldest first, each with its version. */
+export interface Occurrences { list: CalendarOccurrence[]; versions: string[]; truncated: boolean }
+
+/** The newest of a series' occurrences between `lo` and `hi` (ms), read by `slice` a part of a long window at a time, newest part first. */
+export async function newestOccurrences(
+  lo: number, hi: number, startsAt: number, slice: (lo: number, hi: number) => Promise<Occurrences | { response: ConnectorResponse }>,
+): Promise<Occurrences | { response: ConnectorResponse }> {
+  let from = Math.max(lo, hi - OCCURRENCE_SLICE_MS);
+  const newest = await slice(from, hi);
+  if ("response" in newest) return newest;
+  let out: Occurrences = newest;
+  // Nothing lies before the series' own start; a day is left for one moved ahead of it.
+  const end = Number.isFinite(startsAt) ? Math.max(lo, startsAt - DAY_MS) : lo;
+  while (from > end && !out.truncated) {
+    const next = Math.max(lo, from - OCCURRENCE_SLICE_MS);
+    const part = await slice(next, from);
+    if ("response" in part) return part;
+    const list = [...part.list, ...out.list];
+    const versions = [...part.versions, ...out.versions];
+    out = { list: list.slice(-MAX_OCCURRENCES), versions: versions.slice(-MAX_OCCURRENCES), truncated: part.truncated || list.length > MAX_OCCURRENCES };
+    from = next;
+  }
+  return out;
+}
+
 /**
  * A pass part-way through its pages, stored as the stream's cursor. Google's
  * own sync tokens are opaque strings that never start with `{`, so a stored
@@ -134,12 +261,13 @@ function configInt(account: SyncAccount, key: string, min: number, max: number):
  *   delta — reading the changes after sync token `token`.
  *
  * `timeMin` is the stream's floor: where the first sync's history window
- * began. Every later pass carries it, so the window is never widened past
- * what the owner asked for, and retention only narrows it. `listedAt` is when
+ * began, or a longer history chosen since. Every later pass carries it, so the
+ * window is never widened past what the owner asked for, and retention only
+ * narrows it. `listedAt` is when
  * the last full pass finished, so the weekly relist knows when it is due.
  * Both are unknown for a bare token.
  */
-interface PassState {
+interface PassState extends ListedWindow {
   v: 1;
   mode: "full" | "delta";
   timeMin: string | null;
@@ -178,7 +306,8 @@ export function parsePassCursor(cursor: string | null): PassState | null {
   if (raw.mode === "full" ? timeMin === null : token === null) return null;
   if (timeMin !== null && Number.isNaN(Date.parse(timeMin))) return null;
   if ((since !== null && Number.isNaN(Date.parse(since))) || (listedAt !== null && Number.isNaN(Date.parse(listedAt)))) return null;
-  return { v: 1, mode: raw.mode, timeMin, token, pageToken, since, listedAt };
+  const listed = listedWindow(raw);
+  return listed === null ? null : { v: 1, mode: raw.mode, timeMin, token, pageToken, since, listedAt, ...listed };
 }
 
 const UNTIL_RE = /(?:^|;)UNTIL=(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})Z?)?(?:;|$)/;
@@ -294,59 +423,66 @@ export function calendarOrder(externalId: string, keys: readonly string[], held:
 
 class Adapter implements SyncAdapter {
   private readonly calendars: Map<string, string>;
+  private readonly reach: CalendarReach;
 
-  constructor(private readonly account: SyncAccount, private readonly now: () => number, private readonly env: NodeJS.ProcessEnv) {
+  /** Widened by a relist in the stream's own cursor, so there is nothing for the older loader to read. */
+  readonly older: OlderItems = {
+    kind: "calendar",
+    floor: (_stream, cursor) => {
+      const st = parsePassCursor(cursor);
+      return st === null ? null : this.reach.covered(st, st.mode === "delta");
+    },
+  };
+
+  constructor(private readonly account: SyncAccount, private readonly now: () => number, env: NodeJS.ProcessEnv, engine: Engine | null) {
     this.calendars = new Map(selectedCalendars(account).map(id => [calendarStream(id), id]));
+    this.reach = new CalendarReach(account, now, env, engine);
   }
 
   streams(): string[] {
     return (this.account.services ?? []).includes(GOOGLE_CALENDAR_SERVICE) ? [...this.calendars.keys()] : [];
   }
 
-  private retention(): number | null {
-    return retentionDays("calendar", configInt(this.account, "retention_days", 0, 100_000), this.env);
-  }
-
-  private historyDays(): number {
-    const days = configInt(this.account, "history_days", 1, MAX_HISTORY_DAYS) ?? DEFAULT_HISTORY_DAYS;
-    const keep = this.retention();
-    // Older events would be swept by retention as soon as they were stored.
-    return keep === null ? days : Math.min(days, keep);
-  }
-
-  private firstSyncFloor(): string {
-    return new Date(this.now() - this.historyDays() * DAY_MS).toISOString();
-  }
-
   /**
-   * The earliest time anything of this stream is kept from (ms): the first
-   * sync's floor, which never moves, or retention's edge once that is later.
-   * Nothing older than the floor is ever imported, whatever later passes see.
+   * The earliest time anything of this stream is kept from (ms): its floor, or
+   * retention's edge once that is later. Nothing older than the floor is ever
+   * imported, whatever later passes see.
    */
   private windowLo(st: PassState): number {
-    const floor = Date.parse(st.timeMin ?? this.firstSyncFloor());
-    const keep = this.retention();
-    return keep === null ? floor : Math.max(floor, this.now() - keep * DAY_MS);
+    return this.reach.within(st.timeMin === null ? this.reach.firstFloor() : Date.parse(st.timeMin));
   }
 
   /** A new full pass over the first-sync window. */
   private firstPass(): PassState {
-    return { v: 1, mode: "full", timeMin: this.firstSyncFloor(), token: null, pageToken: null, since: null, listedAt: null };
+    return this.fullPass(iso(this.reach.firstFloor()), null);
+  }
+
+  /** A full pass from its first page. */
+  private fullPass(timeMin: string, since: string | null): PassState {
+    return { v: 1, mode: "full", timeMin, token: null, pageToken: null, since, listedAt: null, passFrom: iso(this.reach.within(Date.parse(timeMin))) };
   }
 
   /**
-   * A relist over everything this stream keeps; once it is through, whatever
-   * it did not touch is gone upstream.
+   * A relist over everything this stream keeps, or is to keep from now on;
+   * once it is through, whatever it did not touch is gone upstream.
    */
   private relist(st: PassState): PassState {
     // Set early so a touch stamped after a small clock step back still reads
     // as seen; runs are much further apart than the margin.
-    const since = new Date(this.now() - RECONCILE_CLOCK_MARGIN_MS).toISOString();
-    return { v: 1, mode: "full", timeMin: st.timeMin ?? this.firstSyncFloor(), token: null, pageToken: null, since, listedAt: null };
+    const since = iso(this.now() - RECONCILE_CLOCK_MARGIN_MS);
+    return { ...this.fullPass(this.reach.floor(st.timeMin), since), ...this.reach.listedFrom(st, st.mode === "delta") };
   }
 
   private relistDue(st: PassState): boolean {
-    return st.mode === "delta" && st.pageToken === null && st.listedAt !== null && this.now() - Date.parse(st.listedAt) >= RELIST_EVERY_MS;
+    if (st.mode !== "delta" || st.pageToken !== null) return false;
+    return (st.listedAt !== null && this.now() - Date.parse(st.listedAt) >= RELIST_EVERY_MS) || this.reach.widens(st, true);
+  }
+
+  /** A relist that reaches further back than the last one can bring in years of events: it takes the backfill caps. */
+  rereadListing(cursor: string): boolean {
+    const st = parsePassCursor(cursor);
+    if (st === null || (st.mode === "full" ? st.since === null : st.pageToken !== null)) return false;
+    return this.reach.widens(st, st.mode === "delta");
   }
 
   /**
@@ -383,7 +519,7 @@ class Adapter implements SyncAdapter {
     let res = await client.get(this.listPath(calendarId, st, budget));
     if (st.pageToken !== null && (res.status === 400 || res.status === 410)) {
       // A page token Google no longer takes: that pass starts over.
-      st = { ...st, pageToken: null };
+      st = { ...st, pageToken: null, ...(st.mode === "full" ? { passFrom: iso(this.windowLo(st)) } : {}) };
       res = await client.get(this.listPath(calendarId, st, budget));
     }
     if (st.mode === "delta" && res.status === 410) {
@@ -396,6 +532,7 @@ class Adapter implements SyncAdapter {
     const events = ((res.body.items ?? []) as unknown[]).filter(isRecord);
     const full = st.mode === "full";
     const lo = this.windowLo(st);
+    if (full && st.passFrom !== undefined) st = { ...st, passFrom: iso(Math.max(lo, Date.parse(st.passFrom))) };
 
     const items: SyncItem[] = [];
     const deletions = new Set<string>();
@@ -444,10 +581,14 @@ class Adapter implements SyncAdapter {
       else items.push(out);
     }
 
+    // What was active only before the last listing's start may have been deleted by age.
+    const before = full && st.listedFrom !== undefined ? Date.parse(st.listedFrom) : Number.NEGATIVE_INFINITY;
+    const written = await this.reach.withAged(items, new Set(items.filter(i => lastActive(i) < before).map(i => i.externalId)));
+
     const nextPage = str(res.body.nextPageToken);
     if (nextPage !== null) {
       if (nextPage.length > MAX_CURSOR_FIELD) return invalid(res, "events (page token too long)");
-      return { ok: true, items, deletions: [...deletions], seen, checkpoint: JSON.stringify({ ...st, pageToken: nextPage }), done: false };
+      return { ok: true, items: written, deletions: [...deletions], seen, checkpoint: JSON.stringify({ ...st, pageToken: nextPage }), done: false };
     }
     const syncToken = str(res.body.nextSyncToken);
     // Without it the next run could only read this last page again.
@@ -455,10 +596,11 @@ class Adapter implements SyncAdapter {
     const next: PassState = {
       v: 1, mode: "delta", timeMin: st.timeMin, token: syncToken, pageToken: null, since: null,
       listedAt: full ? new Date(this.now()).toISOString() : st.listedAt,
+      ...(!full ? this.reach.listedFrom(st, true) : st.passFrom === undefined ? {} : { listedFrom: st.passFrom }),
     };
     const reconcile = full && st.since !== null ? { prefix: `${calendarKey(calendarId)}:`, unseenSince: st.since } : null;
     return {
-      ok: true, items, deletions: [...deletions], seen, checkpoint: JSON.stringify(next), done: true,
+      ok: true, items: written, deletions: [...deletions], seen, checkpoint: JSON.stringify(next), done: true,
       cleared: [`calendar:${calendarKey(calendarId)}`], ...(reconcile ? { reconcile } : {}),
     };
   }
@@ -505,7 +647,9 @@ class Adapter implements SyncAdapter {
    */
   private async seriesItem(client: ConnectorClient, calendarId: string, master: Json, lo: number): Promise<SyncItem | { response: ConnectorResponse } | null> {
     const id = str(master.id)!;
-    const occ = await this.occurrences(client, calendarId, id, lo);
+    const starts = when(master.start);
+    const occ = await newestOccurrences(lo, this.now() + FORWARD_DAYS * DAY_MS, starts === null ? Number.NaN : Date.parse(starts.at),
+      (from, to) => this.occurrences(client, calendarId, id, from, to));
     if ("response" in occ) {
       if (occ.response.class !== "forbidden") return occ;
       return { externalId: itemKey(calendarId, id), version: null, failure: { code: "instances_unavailable", message: occ.response.error ?? "instances unavailable" } };
@@ -539,8 +683,8 @@ class Adapter implements SyncAdapter {
     calendarId: string,
     seriesId: string,
     lo: number,
-  ): Promise<{ list: CalendarOccurrence[]; versions: string[]; truncated: boolean } | { response: ConnectorResponse }> {
-    const hi = this.now() + FORWARD_DAYS * DAY_MS;
+    hi: number,
+  ): Promise<Occurrences | { response: ConnectorResponse }> {
     const window = { timeMin: new Date(lo).toISOString(), timeMax: new Date(hi).toISOString() };
     const list: CalendarOccurrence[] = [];
     const versions: string[] = [];
@@ -570,7 +714,7 @@ class Adapter implements SyncAdapter {
 }
 
 export function googleCalendarAdapter(account: SyncAccount, opts: Partial<AdapterContext> = {}): SyncAdapter {
-  return new Adapter(account, opts.now ?? Date.now, opts.env ?? process.env);
+  return new Adapter(account, opts.now ?? Date.now, opts.env ?? process.env, opts.engine ?? null);
 }
 
 export interface GoogleCalendarEntry {

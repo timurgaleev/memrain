@@ -206,20 +206,18 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         { id: OWNER, summary: OWNER, primary: true, access_role: "owner", selected: true },
         { id: "team0abc123@group.calendar.google.com", summary: "Team", primary: false, access_role: "reader", selected: false },
       ],
-      history_days: 90,
     });
     const saveInit = (origin: string) => ({
       method: "POST",
       headers: { ...SPA, origin, "content-type": "application/json" },
-      body: JSON.stringify({ calendars: ["team0abc123@group.calendar.google.com"], history_days: 30 }),
+      body: JSON.stringify({ calendars: ["team0abc123@group.calendar.google.com"] }),
     });
     // Another site cannot ride the session cookie to change what syncs.
     expect((await b.send(`/admin/api/connectors/accounts/${id}/calendars`, saveInit("https://evil.example.test"))).status).toBe(403);
     const saved = await b.send(`/admin/api/connectors/accounts/${id}/calendars`, saveInit(PUBLIC));
     expect(saved.status).toBe(200);
-    expect(await saved.json()).toEqual({ ok: true, calendars: ["team0abc123@group.calendar.google.com"], history_days: 30 });
-    const again = await (await b.send(`/admin/api/connectors/accounts/${id}/calendars`, { headers: SPA })).json() as { calendars: Array<{ id: string; selected: boolean }>; history_days: number };
-    expect(again.history_days).toBe(30);
+    expect(await saved.json()).toEqual({ ok: true, calendars: ["team0abc123@group.calendar.google.com"] });
+    const again = await (await b.send(`/admin/api/connectors/accounts/${id}/calendars`, { headers: SPA })).json() as { calendars: Array<{ id: string; selected: boolean }> };
     expect(again.calendars.find((c) => c.id === "team0abc123@group.calendar.google.com")?.selected).toBe(true);
   });
 

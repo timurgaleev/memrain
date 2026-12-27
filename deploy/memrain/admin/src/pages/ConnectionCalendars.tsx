@@ -1,18 +1,11 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useState } from "react";
 import { automationApi } from "../api-automation.ts";
 import { ApiError } from "../lib/passkey-fetch.ts";
 import { fmtInt } from "../lib/format.ts";
-import { MAX_HISTORY_DAYS, providerLabel, type CalendarsReport, type ConnectorAccountView } from "../lib/automation.ts";
+import { providerLabel, type CalendarsReport, type ConnectorAccountView } from "../lib/automation.ts";
 import { actionError } from "./connection-actions.ts";
 
 const ROLE_LABELS: Record<string, string> = { owner: "you own it", writer: "you can edit it", reader: "read only" };
-
-/** A whole number of days the server accepts, or null. */
-function parseDays(text: string): number | null {
-  if (!/^\d{1,4}$/.test(text.trim())) return null;
-  const n = Number(text.trim());
-  return n >= 1 && n <= MAX_HISTORY_DAYS ? n : null;
-}
 
 /** The server's own sentence for a refusal it explained, else the shared copy. */
 function pickerError(e: unknown): string {
@@ -21,9 +14,9 @@ function pickerError(e: unknown): string {
 }
 
 /**
- * Which of a Google or Microsoft account's calendars sync, and how far back a
- * calendar's first sync reads. The list comes from the provider with the
- * account's own access; primary always syncs and cannot be unticked.
+ * Which of a Google or Microsoft account's calendars sync. The list comes from
+ * the provider with the account's own access; primary always syncs and cannot
+ * be unticked.
  */
 export function CalendarPicker({ account, id, onClose, onSaved }: {
   account: ConnectorAccountView;
@@ -33,10 +26,8 @@ export function CalendarPicker({ account, id, onClose, onSaved }: {
 }) {
   const [report, setReport] = useState<CalendarsReport | null>(null);
   const [chosen, setChosen] = useState<Set<string>>(new Set());
-  const [days, setDays] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const daysId = useId();
 
   useEffect(() => {
     let live = true;
@@ -44,7 +35,6 @@ export function CalendarPicker({ account, id, onClose, onSaved }: {
       if (!live) return;
       setReport(r);
       setChosen(new Set(r.calendars.filter((c) => c.selected && !c.primary).map((c) => c.id)));
-      setDays(String(r.history_days));
     }).catch((e: unknown) => { if (live) setError(pickerError(e)); });
     return () => { live = false; };
   }, [account.id]);
@@ -56,14 +46,13 @@ export function CalendarPicker({ account, id, onClose, onSaved }: {
     setChosen(next);
   };
 
-  const historyDays = parseDays(days);
   const save = async () => {
-    if (report === null || historyDays === null) return;
+    if (report === null) return;
     setBusy(true);
     setError("");
     try {
       const secondary = report.calendars.filter((c) => !c.primary && chosen.has(c.id)).map((c) => c.id);
-      await automationApi.saveCalendars(account.id, secondary, historyDays);
+      await automationApi.saveCalendars(account.id, secondary);
       const total = secondary.length + (report.calendars.some((c) => c.primary) ? 1 : 0);
       onSaved(`Saved: ${fmtInt(total)} ${total === 1 ? "calendar syncs" : "calendars sync"} for ${account.account_label}. The next sync picks them up.`);
     } catch (e) {
@@ -95,28 +84,10 @@ export function CalendarPicker({ account, id, onClose, onSaved }: {
               </label>
             ))}
           </fieldset>
-          <div className="field calendar-days">
-            <label htmlFor={daysId}>History window in days</label>
-            <input
-              id={daysId}
-              type="number"
-              inputMode="numeric"
-              min={1}
-              max={MAX_HISTORY_DAYS}
-              value={days}
-              onChange={(e) => setDays(e.target.value)}
-              aria-invalid={historyDays === null}
-              aria-describedby={`${daysId}-hint`}
-            />
-          </div>
-          <p className="hint" id={`${daysId}-hint`}>
-            How far back a calendar's first sync reads, from 1 to {fmtInt(MAX_HISTORY_DAYS)} days. A calendar that has
-            already synced keeps the window it started with.
-          </p>
           {error && <p className="error-text" role="alert">{error}</p>}
           <div className="dialog-actions">
             <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>Cancel</button>
-            <button type="submit" className="btn btn-primary btn-sm" disabled={busy || historyDays === null}>
+            <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>
               {busy ? "Saving…" : "Save calendars"}
             </button>
           </div>

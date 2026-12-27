@@ -17,8 +17,8 @@ export function testProvider(id = "test"): ConnectorProvider {
     revokeUrl: "https://auth.provider.test/revoke",
     baseScopes: ["openid"],
     services: {
-      mail: { scopes: ["mail.read"], sourceKinds: ["mailbox"] },
-      calendar: { scopes: ["calendar.read"], sourceKinds: ["calendar"] },
+      mail: { scopes: ["mail.read"], sourceKinds: ["mailbox"], history: "all" },
+      calendar: { scopes: ["calendar.read"], sourceKinds: ["calendar"], history: "all" },
     },
     authorizeParams: { access_type: "offline" },
     async identify({ fetch, accessToken }) {

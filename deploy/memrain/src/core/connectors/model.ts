@@ -31,6 +31,9 @@ export type ConnectorService =
 
 export type ConnectorDataKind = "mail" | "calendar" | "chat" | "meeting" | "file" | "contact";
 
+/** The history choices, in days, of a provider that keeps everything (mail, calendars). */
+export const LONG_HISTORY: readonly number[] = [90, 365, 1095, 3650];
+
 export const CONNECTOR_KINDS: readonly ConnectorDataKind[] = ["mail", "calendar", "chat", "meeting", "file", "contact"];
 
 /** The `sources.kind` a connector of each data kind writes into. */

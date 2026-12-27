@@ -56,10 +56,10 @@
 import type { FetchFn } from "../client.ts";
 import { readTextCapped } from "../client.ts";
 import { PROVIDER_USER_ID } from "../model.ts";
-import type { ConnectorProvider, ProviderIdentity } from "../providers.ts";
+import type { ConnectorProvider, HistoryWindow, ProviderIdentity } from "../providers.ts";
 import type { SyncAccount } from "../sync-engine.ts";
 import { SLACK_API_ORIGIN } from "./api.ts";
-import { SLACK_PRIVATE_SERVICE, SLACK_SERVICE, SLACK_USER_SERVICE, slackAdapter } from "./adapter.ts";
+import { DEFAULT_SLACK_HISTORY_DAYS, SLACK_PRIVATE_SERVICE, SLACK_SERVICE, SLACK_USER_SERVICE, slackAdapter } from "./adapter.ts";
 
 export { SLACK_API_ORIGIN };
 export const SLACK_PUBLIC_SCOPES = ["channels:history", "channels:read", "users:read"] as const;
@@ -224,6 +224,11 @@ async function revokeToken(fetch: FetchFn, token: string): Promise<boolean | "in
   }
 }
 
+const SLACK_HISTORY: HistoryWindow = {
+  kind: "chat", defaultDays: DEFAULT_SLACK_HISTORY_DAYS, choices: [14, 90, 365, 1095],
+  limit: "On Slack's free plan only the last 90 days can be read.",
+};
+
 export function slackProvider(): ConnectorProvider {
   return {
     id: "slack",
@@ -231,9 +236,9 @@ export function slackProvider(): ConnectorProvider {
     tokenUrl: "https://slack.com/api/oauth.v2.access",
     baseScopes: [],
     services: {
-      [SLACK_SERVICE]: { scopes: [...SLACK_PUBLIC_SCOPES], sourceKinds: ["chat"], minSpacingMs: SLACK_MIN_SPACING_MS },
-      [SLACK_PRIVATE_SERVICE]: { scopes: [...SLACK_PRIVATE_SCOPES], sourceKinds: ["chat"], minSpacingMs: SLACK_MIN_SPACING_MS, optIn: true },
-      [SLACK_USER_SERVICE]: { scopes: [...SLACK_USER_SCOPES], sourceKinds: ["chat"], minSpacingMs: SLACK_MIN_SPACING_MS, userToken: true },
+      [SLACK_SERVICE]: { scopes: [...SLACK_PUBLIC_SCOPES], sourceKinds: ["chat"], history: SLACK_HISTORY, minSpacingMs: SLACK_MIN_SPACING_MS },
+      [SLACK_PRIVATE_SERVICE]: { scopes: [...SLACK_PRIVATE_SCOPES], sourceKinds: ["chat"], history: SLACK_HISTORY, minSpacingMs: SLACK_MIN_SPACING_MS, optIn: true },
+      [SLACK_USER_SERVICE]: { scopes: [...SLACK_USER_SCOPES], sourceKinds: ["chat"], history: SLACK_HISTORY, minSpacingMs: SLACK_MIN_SPACING_MS, userToken: true },
     },
     pkce: false,
     scopeSeparator: ",",

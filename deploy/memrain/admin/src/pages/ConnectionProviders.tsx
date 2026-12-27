@@ -13,6 +13,7 @@ import {
   connectMergeNote,
   driveChoiceNote,
   exclusiveServices,
+  privateChosen,
   soloChosen,
   initialServices,
   keyPanelView,
@@ -70,7 +71,7 @@ export function providerKeyFieldId(provider: string): string {
 export function ProviderPanel({ provider: p, sources, accounts, client, adminConsent, connectorsOn, refresh, collections, onDone, onError }: Props) {
   const name = providerLabel(p.id);
   const [services, setServices] = useState<string[]>(() => initialServices(p));
-  const fitting = sourcesFor(p.service_kinds, services, sources, soloChosen(p, services));
+  const fitting = sourcesFor(p.service_kinds, services, sources, privateChosen(p, services));
   const [sourceId, setSourceId] = useState("");
   const [adding, setAdding] = useState(false);
   // A source just added stays the choice until the refreshed list holds it, so no other one takes its place unseen.
@@ -172,7 +173,7 @@ export function ProviderPanel({ provider: p, sources, accounts, client, adminCon
           <NewSource
             key={`${kinds[0]}:${sources.length}`}
             kind={kinds[0]}
-            ownerOnly={soloChosen(p, services)}
+            ownerOnly={privateChosen(p, services)}
             disabled={busy || !connectorsOn}
             onAdded={(id) => { setAdded({ id, kind: kinds[0]! }); setSourceId(id); setAdding(false); onDone(`Source ${id} is added. Now connect the account.`); }}
           />
@@ -248,10 +249,10 @@ export function ProviderPanel({ provider: p, sources, accounts, client, adminCon
           {busy ? (p.auth === "oauth" && !pasted ? "Opening…" : "Checking…") : p.auth === "api_key" ? keyView.submit : connectButtonLabel(p.id, services)}
         </button>
       </form>
-      {soloChosen(p, services) && (
+      {privateChosen(p, services) && (
         <p className="hint">
-          It reads every channel, group message and direct message you are in, private ones included, so it is saved only into a source
-          nobody but you can read. <a href="#access">See or change which sources are only for you</a>.{" "}
+          {soloChosen(p, services) ? "It reads every channel, group message and direct message you are in, private ones included" : "It reads every chat you are in, one-to-one chats included"}, so
+          it is saved only into a source nobody but you can read. <a href="#access">See or change which sources are only for you</a>.{" "}
           <InfoTip label={`your own ${name}`}>
             Signs you in to {name} as yourself and reads into the chat source you pick. Each person connects their own from their own page.
           </InfoTip>
