@@ -70,6 +70,7 @@ import {
   deletePage,
   renamePage,
   restorePage,
+  historyClosedByRules,
   revertPage,
   getPage,
   getPageExact,
@@ -335,6 +336,7 @@ import { andFolderRow, andFolderSlug, closedPlaceError, folderClosedPlaces, fold
 import { recordLineageRefs } from "../core/folder-rules.ts";
 import {
   andMemberLineage,
+  currentIsolation,
   isolationFor,
   closedWriteSlugs,
   lineageClosedPageSlugs,
@@ -507,9 +509,10 @@ export interface DispatchOptions {
  * `_meta.brain_hot_memory` payload (recent live facts, see core/hot-memory-meta.ts).
  *
  * The injection is gated hard: it runs ONLY for a successful, non-public,
- * UNSCOPED (operator / trusted-local, `authInfo === undefined`) call, and is a
- * no-op unless MEMRAIN_HOT_MEMORY_META=1. The payload carries raw fact text of
- * every visibility, so it must never reach a public or tenant-scoped caller.
+ * UNSCOPED (operator / trusted-local, `authInfo === undefined`) call that no
+ * member isolation or folder rule narrowed, and is a no-op unless
+ * MEMRAIN_HOT_MEMORY_META=1. The payload carries raw fact text of every
+ * visibility, so it must never reach a public or tenant-scoped caller.
  * Any error here is swallowed — the meta hook can NEVER fail a tool call.
  */
 /**
@@ -545,9 +548,14 @@ export async function dispatchTool(
         ...(auth.budgetUsdPerDay !== undefined ? { capUsd: auth.budgetUsdPerDay } : {}),
       }
     : null;
+  let narrowed = false;
   const { result: dispatched, cost } = await withRequestCost(() => runWithSpendClient(spendClient, () =>
     runAsMember(auth?.memberId, async () => {
-      const out = await withIsolationScope(() => dispatchToolInner(storage, req, opts));
+      const out = await withIsolationScope(async () => {
+        const inner = await dispatchToolInner(storage, req, opts);
+        narrowed = currentIsolation() !== null || folderRestricted();
+        return inner;
+      });
       // The member may have been disabled while this ran: its writes were checked
       // in their transactions; a read is checked once more before it leaves.
       const op = OP_BY_NAME.get(req.name);
@@ -594,6 +602,7 @@ export async function dispatchTool(
     !result.isError &&
     !(opts.isPublic ?? false) &&
     opts.authInfo === undefined &&
+    !narrowed &&
     !["context_delta", "quarantine_list", "extraction_review"].includes(req.name) &&
     opts.adminPanel !== true;
   if (injectable) {
@@ -756,16 +765,17 @@ async function dispatchToolInner(
     }
     // Private member data (core/member-isolation.ts): on a team brain every
     // caller but the operator CLI loses the other members' personal sources.
-    // The admin panel reads as the owner.
-    const panelAsOwner = opts.adminPanel === true && opts.authInfo === undefined && !(opts.isPublic ?? false);
-    if (!isOperator || panelAsOwner) {
-      // The admin panel is the operator path, which reads no settings; a failed read is refused as for any caller.
+    // The admin panel and the internal /mcp ingress (a peer holding the internal
+    // token, not the CLI on the brain host) read as the owner.
+    const readsAsOwner = isOperator && (opts.adminPanel === true || opts.mcpIngress === true);
+    if (!isOperator || readsAsOwner) {
+      // Both are the operator path, which reads no settings; a failed read is refused as for any caller.
       const brain = access.brain ?? (await resolveCallerAccess(() => storage.engine(), undefined, true)).brain;
       if (brain === null) throw new OperationError("storage_error", "the brain's access settings could not be read, so nothing was read");
       memberSources = await readMemberSources(storage.engine(), brain.serves.several);
       const reader = {
-        member: panelAsOwner ? brain.ownerMember : (opts.isPublic ?? false) ? null : opts.authInfo?.memberId ?? null,
-        owner: panelAsOwner || access.owner,
+        member: readsAsOwner ? brain.ownerMember : (opts.isPublic ?? false) ? null : opts.authInfo?.memberId ?? null,
+        owner: readsAsOwner || access.owner,
       };
       isolation = withClosedOrigins(isolationFor(memberSources, reader, grantedReadSources, brain.allSources), groupClosed, grantedReadSources ?? brain.allSources, opts.isPublic ?? false);
       grantedReadSources = narrowMemberScope(grantedReadSources, isolation, brain.allSources);
@@ -776,16 +786,9 @@ async function dispatchToolInner(
       const writer = reader.member ?? (opts.memberPrincipal !== undefined && !(opts.isPublic ?? false) ? opts.memberPrincipal.slice("member:".length) : null);
       if (!isOperator && memberSources.team) setWriteFence({ member: writer, holders: memberSources.holders });
       // Folder rules inside a source (core/folder-access.ts): every caller but the operator CLI.
-      setFolderAccess(brain.folderRulesActive ? await resolveFolderAccess(storage.engine(), reader) : null);
-    } else if (opts.mcpIngress === true) {
-      // The internal /mcp ingress (a peer holding the internal token) is not the
-      // CLI on the brain host: under folder rules it reads as the brain owner, so
-      // access.owner_reads_restricted decides what it passes.
-      const brain = (await resolveCallerAccess(() => storage.engine(), undefined, true)).brain;
-      if (brain === null) throw new OperationError("storage_error", "the brain's access settings could not be read, so nothing was read");
-      const folder = brain.folderRulesActive ? await resolveFolderAccess(storage.engine(), { member: brain.ownerMember, owner: true }) : null;
+      const folder = brain.folderRulesActive ? await resolveFolderAccess(storage.engine(), reader) : null;
       // Whole-brain counts would count what the rules close: those run from the brain host CLI only.
-      if (folder !== null && WHOLE_BRAIN_COUNT_TOOLS.has(req.name)) {
+      if (folder !== null && isOperator && opts.mcpIngress === true && WHOLE_BRAIN_COUNT_TOOLS.has(req.name)) {
         throw new OperationError("permission_denied", `${req.name}: folder rules are on, so whole-brain counts are read from the brain host CLI only`);
       }
       setFolderAccess(folder);
@@ -900,6 +903,13 @@ async function dispatchToolInner(
     ) {
       enforceSlugPrefixFence(req.name, args, boundPrefixes);
     }
+    // Folder rules, quarantine and lineage judge a page as it is now, not its history: an old body is read by the
+    // owner, by whoever holds the page's source and by whoever writes it, and only where no rule is closed to them.
+    const historyOpen = async (sources: string[]): Promise<boolean> => {
+      const writes = !(opts.isPublic ?? false) && hasScope(opts.authInfo?.scopes ?? [], "write") ? writeSource : undefined;
+      return (!remote || sources.every((s) => s === writes || isolation?.ownSources.includes(s) === true)) &&
+        !(await historyClosedByRules(storage.engine(), sources));
+    };
     switch (req.name) {
       case "context_delta":
         return jsonResult({ ok: true, ...await readContextDelta(storage, {
@@ -1030,12 +1040,12 @@ async function dispatchToolInner(
       case "page_revert":
         return await callPageRevert(storage, args, writeSource, opts.isPublic ?? false, writerPrincipal(opts));
       case "page_get":
-        return await callPageGet(storage, args, redact, readSources, remote, seesPrincipal(opts), opts.adminPanel !== true,
+        return await callPageGet(storage, args, historyOpen, redact, readSources, remote, seesPrincipal(opts), opts.adminPanel !== true,
           !(opts.adminPanel === true && isOperator), untrusted);
       case "page_list":
         return await callPageList(storage, args, redact, readSources, remote, untrusted);
       case "page_versions":
-        return await callPageVersions(storage, args, redact, readSources, remote, seesPrincipal(opts), opts.isPublic === true, untrusted);
+        return await callPageVersions(storage, args, historyOpen, redact, readSources, remote, seesPrincipal(opts), opts.isPublic === true, untrusted);
       case "link":
         return await callLink(storage, args, writeSource);
       case "unlink":
@@ -1132,7 +1142,7 @@ async function dispatchToolInner(
       case "find_experts":
         return await callFindExperts(storage, args, readSources, remote);
       case "find_contradictions":
-        return await callFindContradictions(storage, args, readSources, remote);
+        return await callFindContradictions(storage, args, readSources, takesHolders, remote);
       case "find_trajectory":
         return await callFindTrajectory(storage, args, readSources, remote);
       case "get_recent_salience":
@@ -2529,9 +2539,8 @@ type ChronicleKeyPage = Parameters<typeof chronicleJudgeKey>[0];
  * credential bound to the live owner member (`access.owner`) or the owner's
  * webhook job. On a team brain it must also land in a source the owner holds;
  * in a shared source no member holds, only a page_put counts, since an append
- * or an edit lands on a page members may have written. A credential bound to
- * no member keeps the old unscoped behaviour on a one-person brain only.
- * Members' credentials and webhooks never do.
+ * or an edit lands on a page members may have written. Members' credentials
+ * and webhooks never do, nor a credential bound to no member.
  */
 function chronicleTrustedWrite(
   opts: DispatchOptions,
@@ -2551,11 +2560,7 @@ function chronicleTrustedWrite(
   const owner = access.owner
     ? auth.memberId !== undefined && auth.memberId === ownerMember
     : opts.ownerWebhook === true && auth.memberId === undefined;
-  if (writeSource === undefined) {
-    if (owner) return !team || tool === "page_put";
-    return auth.memberId === undefined && !team;
-  }
-  if (!owner || auth.sourceId !== writeSource) return false;
+  if (!owner || writeSource === undefined || auth.sourceId !== writeSource) return false;
   if (!team) return true;
   const holder = memberSources?.holders.get(writeSource);
   if (holder !== undefined) return ownerMember !== null && holder === ownerMember;
@@ -2868,9 +2873,15 @@ async function callPageRevert(
   return jsonResult({ ok: true, ...r, ...(supersededRows.length ? { superseded_rows: supersededRows } : {}) });
 }
 
+function oldBodyRefused(what: string, suggestion: string): OperationError {
+  return new OperationError("permission_denied",
+    `${what} is for the brain owner and for the holder or writer of the page's source, read without folder restrictions`, suggestion);
+}
+
 async function callPageGet(
   storage: Storage,
   args: Record<string, unknown>,
+  historyOpen: (sources: string[]) => Promise<boolean>,
   redact = false,
   readSources?: string[],
   remote = false,
@@ -2964,6 +2975,9 @@ async function callPageGet(
         : `page version ${args["version"]} was not found`,
       "List available versions with page_versions, then pass one of their version_n values.",
     );
+    if (knownAsOf === undefined && !(await historyOpen([page.source_id ?? "default", snapshot.source_id ?? "default"]))) {
+      throw oldBodyRefused("page_get: `version`", "Read the current page without version.");
+    }
     page = { ...page, markdown_body: snapshot.body_snapshot, compiled_truth: snapshot.compiled_truth_snapshot,
       content_hash: snapshot.hash_new, version: Number(snapshot.version_n) };
     snapshotWrittenAt = snapshot.written_at;
@@ -3089,6 +3103,7 @@ async function callPageList(
 async function callPageVersions(
   storage: Storage,
   args: Record<string, unknown>,
+  historyOpen: (sources: string[]) => Promise<boolean>,
   redact = false,
   readSources?: string[],
   remote = false,
@@ -3113,10 +3128,15 @@ async function callPageVersions(
   const limit = typeof args["limit"] === "number" ? args["limit"] : 20;
   const sourceIds = readSources;
   const versions = await pageVersions(storage, args["slug"], limit, sourceIds, { withPrincipal, includeBody: args["include_body"] === true });
+  const open = versions.length === 0 || await historyOpen([...new Set(versions.map((v) => v.source_id ?? "default"))]);
+  if (args["include_body"] === true && !open) {
+    throw oldBodyRefused("page_versions: `include_body`", "List the versions without include_body.");
+  }
   // Version rows carry body snapshots; redact each through the same
   // page allowlist so public callers see metadata only.
   const visible = await applyQuarantineVisibility(storage.engine(), versions, untrusted);
-  const filtered = publicIngress ? visible.map(({ change_reason: _reason, ...row }) => row) : visible;
+  // A change reason quotes what the old text said, so it follows the old bodies.
+  const filtered = publicIngress || !open ? visible.map(({ change_reason: _reason, ...row }) => row) : visible;
   const out = redact ? filtered.map(redactQuarantinePage) : filtered;
   return jsonResult({ ok: true, versions: out });
 }
@@ -4175,6 +4195,7 @@ async function callFindContradictions(
   storage: Storage,
   args: Record<string, unknown>,
   readSources?: string[],
+  takesHolders?: string[],
   remote = false,
 ): Promise<ToolCallResult> {
   if (args.mode === "typed") {
@@ -4202,7 +4223,9 @@ async function callFindContradictions(
     sourceIds?: string[];
     severity?: "low" | "medium" | "high";
     remote?: boolean;
+    holderAllowList?: string[];
   } = remote ? { remote: true } : {};
+  if (takesHolders) probedOpts.holderAllowList = takesHolders;
   if (typeof args["limit"] === "number") probedOpts.limit = args["limit"];
   if (
     args["severity"] === "low" ||

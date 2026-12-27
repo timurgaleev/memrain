@@ -284,7 +284,14 @@ Of a file account only PDF, Word, PowerPoint, OpenDocument text and slides,
 RTF, Google Docs and Google Slides are read, each through its first five
 windows (about 60,000 characters). Tables, plain text, Markdown, web pages and
 code are never read for facts; they stay searchable. An edited document is
-read again. While Google Drive is being listed again, for example after you
+read again; a new name or date alone does not count as an edit. A file without
+text (a scan) and a copy of a file the same account already read cost no model
+call; the copy is read once the first file is deleted, held or changed.
+Documents have their own instructions, separate from the ones for mail and
+chats: each claim names its people and its contract, a period that ended is
+written as ended, and textbook pages, templates and standard clauses are left
+out. A claim without a date of its own is dated by the file's modified date.
+Documents read before v0.48.1 are not read again for this. While Google Drive is being listed again, for example after you
 changed the folders Memrain leaves out, only files that listing has already
 shown are read. Changing a source to or from the `drive` kind turns the switch
 of its accounts off. A file account whose switch was on before v0.46.0, when files were

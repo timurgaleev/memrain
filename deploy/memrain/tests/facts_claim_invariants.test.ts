@@ -199,6 +199,34 @@ describe("restating a claim", () => {
     expect(await listFacts(storage, E)).toHaveLength(0);
   });
 
+  it("never settles a claim on a row hidden with its page, on any path that finds one on file", async () => {
+    const FACT = "prefers tea";
+    const embed = async () => Array.from({ length: 1024 }, (_, i) => (i === 0 ? 1 : 0));
+    const paths: Array<[string, Partial<Parameters<typeof addFact>[1]>, Partial<Parameters<typeof addFact>[1]>]> = [
+      ["same claim", {}, {}],
+      ["claim without a speaker", {}, { attributed_to: "user" }],
+      ["near duplicate", { dedup: { embed } }, { dedup: { embed }, written_by: "another-writer" }],
+    ];
+    for (const [i, [name, first, second]] of paths.entries()) {
+      const entity_slug = `people/person-${i}`;
+      await putPage(storage, { slug: `notes/first-${i}`, markdown_body: "one" });
+      await putPage(storage, { slug: `notes/second-${i}`, markdown_body: "two" });
+      const old = await addFact(storage, { entity_slug, fact: FACT, written_by: "w", source_slug: `notes/first-${i}`, ...first });
+      await storage.engine().query("UPDATE pages SET deleted_at = now() WHERE slug = $1", [`notes/first-${i}`]);
+      const again = await addFact(storage, { entity_slug, fact: FACT, written_by: "w", source_slug: `notes/second-${i}`, ...second });
+      expect([name, again.inserted, again.id !== old.id]).toEqual([name, true, true]);
+      expect((await listFacts(storage, entity_slug)).map((f) => [f.fact, f.source_slug])).toEqual([[FACT, `notes/second-${i}`]]);
+    }
+  });
+
+  it("still finds a claim with no source page, or one whose page was never stored", async () => {
+    for (const source_slug of [undefined, "notes/never-stored"]) {
+      const claim = { entity_slug: E, fact: `prefers tea (${source_slug})`, written_by: "agent", ...(source_slug ? { source_slug } : {}) };
+      const first = await addFact(storage, claim);
+      expect(await addFact(storage, claim)).toMatchObject({ id: first.id, inserted: false });
+    }
+  });
+
   it("agrees with the consolidate phase about what is already on file", async () => {
     await seedSource("tenant-a");
     const take = await addFact(storage, {

@@ -12,7 +12,8 @@ import { costUsd, priceFor } from "./budget.ts";
 import type { Storage } from "./storage.ts";
 import type { Engine } from "./engine/interface.ts";
 import { writeMemberAudit, type MemberActor } from "./members.ts";
-import { DEFAULT_EXTRACTION_MAX_TOKENS, EXTRACT_WINDOW_CHARS, FACTS_EXTRACT_VERSION } from "./facts-extract.ts";
+import { slotTagWorstCase } from "./fact-slot-tagging.ts";
+import { DEFAULT_EXTRACTION_MAX_TOKENS, EXTRACT_WINDOW_CHARS } from "./facts-extract.ts";
 import {
   CONNECTOR_FACTS_MAX_CAP_USD,
   connectorFactsModel,
@@ -20,9 +21,11 @@ import {
   connectorFactsSetupRefusal,
   connectorFactsTier,
   connectorFactsTypes,
+  connectorFactsVersions,
   connectorFactsWindows,
   eligibleConnectorPagesSql,
   factsReadableFileSql,
+  inScopeSql,
   isFileSource,
 } from "./cycle/connector-facts.ts";
 
@@ -30,7 +33,7 @@ import {
 const TYPICAL_OUTPUT_TOKENS = 500;
 /** Characters per token for the estimate. */
 const CHARS_PER_TOKEN = 4;
-/** The extractor's system prompt (about 3.3K characters) and framing, in tokens, sent with every call. */
+/** The extractor's system prompt (3.3K characters for conversations, 3.9K for documents) and framing, in tokens, sent with every call. */
 const PROMPT_TOKENS = 1000;
 
 export interface ConnectorFactsEstimate {
@@ -65,6 +68,7 @@ export async function estimateConnectorFacts(
   const model = connectorFactsModel(env);
   const maxWindows = connectorFactsWindows(account.source_kind, env);
   const types = connectorFactsTypes(account.source_kind);
+  const seenSince = await connectorFactsSeenSince(storage.engine(), account.id);
   const readable = EXTRACT_WINDOW_CHARS * maxWindows;
   const engine = storage.engine();
   // A shared page counts for this account only when the phase would give it
@@ -76,14 +80,14 @@ export async function estimateConnectorFacts(
             sum(least(${maxWindows}, greatest(1, ceil(length(e.markdown_body)::numeric / ${EXTRACT_WINDOW_CHARS})))) AS windows,
             sum(CASE WHEN length(e.markdown_body) <= ${EXTRACT_WINDOW_CHARS} THEN 1 ELSE ${maxWindows} END) AS worst_windows
        FROM (${eligibleConnectorPagesSql()}) e`,
-    [account.id, account.source_id, types, FACTS_EXTRACT_VERSION, model, 1_000_000, await connectorFactsSeenSince(engine, account.id)],
+    [account.id, account.source_id, types, connectorFactsVersions(account.source_kind), model, 1_000_000, seenSince],
   );
   const recent = await engine.query<{ n: string | number }>(
     `SELECT count(*) AS n FROM pages p
       WHERE p.source_id = $2 AND p.deleted_at IS NULL AND p.type = ANY($3::text[]) AND ${factsReadableFileSql("p")}
         AND p.updated_at >= $4::timestamptz - interval '7 days'
-        AND EXISTS (SELECT 1 FROM connector_items ci WHERE ci.account_id = $1::uuid AND ci.page_slug = p.slug)`,
-    [account.id, account.source_id, types, now.toISOString()],
+        AND ${inScopeSql("$5")}`,
+    [account.id, account.source_id, types, now.toISOString(), seenSince],
   );
   const pages = Number(totals.rows[0]?.pages ?? 0);
   const chars = Number(totals.rows[0]?.chars ?? 0);
@@ -96,9 +100,14 @@ export async function estimateConnectorFacts(
   // Worst, per window: the model declines it at the output cap, then reads
   // both halves and each answer is cut at the cap and retried once at twice
   // the cap. That is the text three times over with five prompts, and seven
-  // caps out.
+  // caps out. The two halves' twenty facts at most are then tagged with slots
+  // in two more calls.
+  const slot = slotTagWorstCase();
   const worst = priced
-    ? costUsd(model, { inputTokens: textTokens * 3 + worstWindows * PROMPT_TOKENS * 5, outputTokens: worstWindows * DEFAULT_EXTRACTION_MAX_TOKENS * 7 })
+    ? costUsd(model, {
+        inputTokens: textTokens * 3 + worstWindows * (PROMPT_TOKENS * 5 + slot.inputTokens * 2),
+        outputTokens: worstWindows * (DEFAULT_EXTRACTION_MAX_TOKENS * 7 + slot.outputTokens * 2),
+      })
     : Number.NaN;
   return {
     account_id: account.id,

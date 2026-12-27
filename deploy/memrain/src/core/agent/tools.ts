@@ -7,7 +7,9 @@
  * advertises, so the model sees exactly the contract `validateParams` enforces.
  *
  * Calls run through `dispatchTool`. An operator job dispatches with no
- * AuthInfo and reads the whole brain; a tenant job dispatches as the tenant
+ * AuthInfo and reads as the brain owner, like the internal /mcp ingress: what it
+ * reads goes to a model, so closed folders stay shut and a forced tool surface
+ * applies; a tenant job dispatches as the tenant
  * (see authority.ts), so its source grant and every per-tool gate apply. A
  * tenant job's tools are the allowlist narrowed by the client's `bound_tools`.
  * Only the result's text content goes back to the model; `_meta` (the
@@ -68,7 +70,7 @@ export function isAgentTool(name: string): boolean {
 
 /**
  * Dispatch seam: production is `dispatchTool`, as the tenant when the job
- * carries one and as the operator (no AuthInfo) otherwise.
+ * carries one and as the brain owner otherwise.
  */
 export type AgentDispatch = (
   storage: Storage,
@@ -77,7 +79,7 @@ export type AgentDispatch = (
 ) => Promise<ToolCallResult>;
 
 const defaultDispatch: AgentDispatch = (storage, req, authInfo) =>
-  dispatchTool(storage, req, authInfo ? { authInfo } : {});
+  dispatchTool(storage, req, authInfo ? { authInfo } : { mcpIngress: true });
 
 export interface AgentToolOutput {
   text: string;

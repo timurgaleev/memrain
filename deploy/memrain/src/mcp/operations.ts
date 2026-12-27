@@ -600,7 +600,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "page_revert",
     scope: "write",
     description:
-      "Restore a prior body snapshot as a NEW version, retaining history. version names the target version_n from page_versions. Requires source-scoped write or internal token; static public bearer forbidden.",
+      "Restore a prior body snapshot as a NEW version, retaining history. version names the target version_n from page_versions. Requires source-scoped write or internal token; static public bearer forbidden. Refused where a folder rule in that source is closed to you.",
     params: {
       reason: str({ description: "Optional one-line reason, ≤500 code points, trimmed and secret-scanned; stored only with a new version." }),
       slug: str(req),
@@ -618,7 +618,7 @@ export const OPERATIONS: readonly Operation[] = [
     params: {
       slug: str(req),
       source_id: str({ description: "Owning source from a search result; narrows the caller's read grant, never expands it." }),
-      version: int({ minimum: 1, maximum: 2147483647, description: "Read stored body/truth/hash plus written_at; version differs from current_version. Identity/title stay current. Missing snapshot: version_not_found." }),
+      version: int({ minimum: 1, maximum: 2147483647, description: "Read stored body/truth/hash plus written_at; version differs from current_version. Identity/title stay current. Missing snapshot: version_not_found. Only for the owner, or a page in a source you hold or write with no folder closed to you." }),
       offset: int({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "UTF-8 byte offset for a body window; use the returned next_offset to continue." }),
       max_bytes: int({ minimum: 4, maximum: 262144, description: "Body window size in UTF-8 bytes (default 256 KiB). Windows return body_window instead of markdown_body; use page_edit or page_append to change a page." }),
       lines: str({ description: 'Body lines "N-M" (1-based, "N-" to the end); returns numbered body_lines and total_lines instead of the body.' }),
@@ -661,7 +661,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "page_versions",
     outputRedaction: "retrieval",
     description:
-      "Version history, newest first. Metadata by default; include_body:true adds authorized body/truth snapshots. Operator/admin callers also receive written_by_principal (null for legacy/internal versions).",
+      "Version history, newest first. Metadata by default; include_body:true adds body/truth snapshots, for the owner or a page in a source you hold or write with no folder closed to you. Operator/admin callers also receive written_by_principal (null for legacy/internal versions).",
     params: {
       slug: str(req),
       limit: int({ minimum: 1, maximum: 200 }),
@@ -1751,6 +1751,7 @@ export const OPERATIONS: readonly Operation[] = [
   {
     name: "think",
     scope: "write",
+    outputRedaction: "retrieval",
     description:
       "Multi-hop cited synthesis from pages, takes, graph and trajectories, with conflicts/gaps. Paid, budget-guarded Sonnet; off unless MEMRAIN_THINK=1 (ran:false). save writes synthesis/<slug> + evidence; take queues its anchor-pinned headline; both operator-only, else ignored. rounds 1..3 feeds gaps into scoped retrieval. synthesis_status: ok/empty_answer/not_json/output_truncated/no_llm/model_unusable/llm_error. A failed composition keeps synthesis:null and adds a cited extractive fallback (no model call, never saved).",
     params: {

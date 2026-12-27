@@ -172,7 +172,7 @@ describe("MCP loops_update", () => {
     // tools/list never offers it a call it would refuse.
     const names = visibleToolDefs({ isPublic: false, authInfo: orphan }, isPublicMcpToolForbidden).map(t => t.name);
     expect(names).not.toContain("loops_update");
-    expect(names).toContain("page_put");
+    expect(names).toContain("add_fact");
   });
 
   it("is hidden from and refused to the public bearer and a starter credential", async () => {

@@ -448,11 +448,13 @@ export async function automationRoute(request: Request): Promise<Response | null
       case "delete-data":
         return Response.json({ ok: true, deleted: PREVIEW.pages, changed: 0 });
       case "deletions/confirm": {
+        if (body.count !== a.held_deletes) return Response.json({ error: "stale_preview", message: "server words" }, { status: 409 });
         const confirmed = a.held_deletes;
         a.held_deletes = 0;
         return Response.json({ ok: true, confirmed });
       }
       case "deletions/reject": {
+        if (body.count !== a.held_deletes) return Response.json({ error: "stale_preview", message: "server words" }, { status: 409 });
         const kept = a.held_deletes;
         a.held_deletes = 0;
         return Response.json({ ok: true, kept });

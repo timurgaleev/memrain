@@ -103,6 +103,7 @@ describe("transport fail-visible logging (OAuth path, flag OFF)", () => {
       token: "t",
       clientId: "oauth-client",
       scopes: ["read"],
+      sourceId: "default",
       isPublic: false,
       ...over,
     } as AuthInfo,

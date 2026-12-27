@@ -16,6 +16,8 @@ import { dispatchTool, type ToolCallResult } from "../src/mcp/dispatch.ts";
 import type { AuthInfo } from "../src/core/auth-info.ts";
 import { putPage } from "../src/core/pages.ts";
 import { registerSource } from "../src/core/sources.ts";
+import { writeDocumentTransaction } from "../src/core/indexer-tx.ts";
+import { deterministicEmbed, deterministicEmbedQuery } from "./det-embed.ts";
 
 const EXEMPT = new Set([
   "whoami",
@@ -53,11 +55,11 @@ describe("outputRedaction policy", () => {
 
   it("no mutating tool is tagged unless its response echoes stored text", () => {
     // page_edit quotes stored lines; timeline retries return the original row;
-    // loops_update returns the closed loop's summary.
+    // loops_update returns the closed loop's summary; think quotes gathered pages.
     const tagged = OPERATIONS.filter((op) => !operationAnnotations(op).readOnlyHint && op.outputRedaction).map(
       (op) => op.name,
     );
-    expect(tagged).toEqual(["page_edit", "add_timeline_event", "loops_update", "learned", "takes_add", "takes_update", "takes_resolve"]);
+    expect(tagged).toEqual(["page_edit", "add_timeline_event", "loops_update", "learned", "takes_add", "takes_update", "takes_resolve", "think"]);
   });
 });
 
@@ -72,6 +74,8 @@ const tenant: AuthInfo = {
   allowedSources: [SOURCE],
   isPublic: false,
 };
+
+const writer: AuthInfo = { ...tenant, scopes: ["read", "write"] };
 
 let tmp: string;
 let storage: Storage;
@@ -123,8 +127,33 @@ describe("dispatchTool output redaction", () => {
       ["page_versions", { slug: SLUG, include_body: true }],
       ["page_list", {}],
     ] as const) {
-      const r = await dispatchTool(storage, { name, arguments: args }, { authInfo: tenant });
+      const r = await dispatchTool(storage, { name, arguments: args }, { authInfo: writer });
+      expect(payload(r).redacted_secrets).toBeGreaterThan(0);
       expect(r.content[0]!.text).not.toContain(GH);
+    }
+  });
+
+  // Value: protects=think redacts a stored credential it quotes, as search does; fails_when=the think operation loses
+  // its outputRedaction tag; no_claim=a composed answer: the budget stops the model call, so this reads the fallback.
+  it("redacts the pages think quotes for a tenant", async () => {
+    const saved = { think: process.env.MEMRAIN_THINK, budget: process.env.MEMRAIN_THINK_BUDGET_USD };
+    process.env.MEMRAIN_THINK = "1";
+    process.env.MEMRAIN_THINK_BUDGET_USD = "0.0000001";
+    try {
+      const body = `quokkaharbor deploy token ${GH}`;
+      await writeDocumentTransaction(storage, { documentId: "leaky-doc", sourcePath: "/redact-a/harbor.md", title: "Harbor",
+        frontmatter: {}, embeddingModel: "deterministic-test", sourceId: SOURCE }, [{ text: body, entities: [], embedding: deterministicEmbed(body) }]);
+      const ask = (authInfo?: AuthInfo) => dispatchTool(storage, { name: "think", arguments: { question: "quokkaharbor" } },
+        { ...(authInfo ? { authInfo } : {}), embedQuery: deterministicEmbedQuery });
+      expect(payload(await ask()).fallback.answer).toContain(GH);
+      const out = payload(await ask(writer));
+      expect(out.fallback.answer).toContain("[REDACTED:github-token:");
+      expect(JSON.stringify(out)).not.toContain(GH);
+    } finally {
+      for (const [k, v] of [["MEMRAIN_THINK", saved.think], ["MEMRAIN_THINK_BUDGET_USD", saved.budget]] as const) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
     }
   });
 

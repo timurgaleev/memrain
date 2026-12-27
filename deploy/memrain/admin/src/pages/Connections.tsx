@@ -10,6 +10,7 @@ import { TurnOnSetting } from "../components/TurnOnSetting.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
 import { Tabs } from "../components/Tabs.tsx";
 import { accountKind, fmtAgo, fmtInt, fmtUsd } from "../lib/format.ts";
+import { ApiError } from "../lib/passkey-fetch.ts";
 import {
   accountsByOwner,
   accountView,
@@ -149,7 +150,11 @@ export function ConnectionsPage() {
     setFlash({ ok: true, message });
     report.reload();
   };
-  const failed = (e: unknown) => setFlash({ ok: false, message: actionError(e) });
+  const failed = (e: unknown) => {
+    setFlash({ ok: false, message: actionError(e) });
+    // The held items changed since the page showed them: show the new number under the message.
+    if (e instanceof ApiError && e.code === "stale_preview") report.reload();
+  };
 
   return (
     <>
@@ -397,11 +402,11 @@ function AccountRow({ account: a, grouped, connectorsOn, keyBased, onOpen, onDon
   });
   const confirmDeletes = () => run(async () => {
     setAskDeletes(false);
-    const r = await automationApi.confirmDeletes(a.id);
+    const r = await automationApi.confirmDeletes(a.id, a.held_deletes);
     return `Confirmed: ${fmtInt(r.confirmed)} items gone upstream are deleted on the next sync.`;
   });
   const keepDeletes = () => run(async () => {
-    const r = await automationApi.rejectDeletes(a.id);
+    const r = await automationApi.rejectDeletes(a.id, a.held_deletes);
     return `Kept ${fmtInt(r.kept)} items. A later sync asks again only if they are still gone.`;
   });
   const retryHeld = () => run(async () => {

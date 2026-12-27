@@ -15,13 +15,15 @@ import { deterministicEmbed, deterministicEmbedQuery } from "./det-embed.ts";
 
 const slug = "notes/canary";
 const secret = (kind: string) => `PRIVATE_CANARY_${kind}_753`;
-const rows: Array<{ name: string; args?: Record<string, unknown>; canary?: string }> = [
+const rows: Array<{ name: string; args?: Record<string, unknown>; canary?: string; refused?: boolean }> = [
   { name: "search", args: { q: "garden" }, canary: "CHUNK" },
   { name: "backlinks", args: { name: "CanaryTarget" }, canary: "WIKILINK" },
   { name: "source_health" },
   { name: "page_get", args: { slug }, canary: "BODY" },
   { name: "page_list", args: { include_body: true }, canary: "BODY" },
-  { name: "page_versions", args: { slug, include_body: true }, canary: "BODY" },
+  { name: "page_versions", args: { slug } },
+  // Old bodies are refused to the public bearer, not redacted.
+  { name: "page_versions", args: { slug, include_body: true }, canary: "BODY", refused: true },
   { name: "graph_neighbors", args: { slug }, canary: "LINK_PROVENANCE" },
   { name: "graph_query", args: { type: "mentions", source_slug: slug }, canary: "LINK_PROVENANCE" },
   { name: "traverse_graph", args: { start_slug: slug } },
@@ -71,10 +73,10 @@ describe("default public bearer canary sweep", () => {
   });
 
   it("requires an explicit test row for every public operation", () => {
-    expect(rows.map(r => r.name).sort()).toEqual(OPERATIONS.filter(op => !isPublicMcpToolForbidden(op.name)).map(op => op.name).sort());
+    expect([...new Set(rows.map(r => r.name))].sort()).toEqual(OPERATIONS.filter(op => !isPublicMcpToolForbidden(op.name)).map(op => op.name).sort());
   });
 
-  for (const row of rows) it(`${row.name} never returns any private canary`, async () => {
+  for (const row of rows) it(`${row.name}${row.refused ? " (refused)" : ""} never returns any private canary`, async () => {
     const args = row.args ?? {};
     const req = new Request("https://brain.example.com/mcp", { method: "POST",
       headers: { "Cf-Connecting-Ip": "192.0.2.1", Authorization: "Bearer canary-test-bearer" },
@@ -83,7 +85,7 @@ describe("default public bearer canary sweep", () => {
     expect(guard).toMatchObject({ allow: true, isPublic: true });
     if (!guard.allow) throw new Error("test public bearer was refused");
     const pub = await dispatchTool(db.storage, { name: row.name, arguments: args }, { isPublic: guard.isPublic, embedQuery: deterministicEmbedQuery });
-    expect(pub.isError).toBeFalsy();
+    expect(pub.isError ?? false).toBe(row.refused ?? false);
     expect(JSON.stringify(pub)).not.toContain("PRIVATE_CANARY_");
     const internal = await dispatchTool(db.storage, { name: row.name, arguments: args }, { embedQuery: deterministicEmbedQuery });
     expect(internal.isError).toBeFalsy();

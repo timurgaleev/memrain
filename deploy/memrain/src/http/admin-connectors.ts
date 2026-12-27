@@ -1,10 +1,16 @@
 /**
  * Admin routes for connector accounts: status, OAuth connect,
  * bring-your-own OAuth clients, saving a provider API key (Fireflies) or a
- * pasted bot token (Slack), the calendar, Slack channel, SharePoint site,
- * Google shared drive and GitHub repository pickers, and the
- * Connections page's account actions (sync on/off, disconnect, preview and
- * delete everything, held deletions and held items) and an account's daily caps.
+ * pasted bot token (Slack), sync on/off, disconnect, an account's daily caps,
+ * its fact extraction and the first look at its contacts. What is done to one
+ * account besides that is in files of its own, routed from here once the
+ * account is checked:
+ *
+ *   connector-pickers.ts          calendars, Slack channels and conversations, SharePoint sites, repositories
+ *   connector-drive-pickers.ts    Google shared drives and the Drive folders left out
+ *   connector-mail-settings.ts    bulk mail
+ *   connector-history.ts          how far back a mailbox, a calendar or a chat goes
+ *   connector-account-actions.ts  held items, held deletions, preview and delete everything
  *
  * `/admin/api/connectors*` is dispatched from handleAdminApi after its gates
  * (admin session, same-origin on writes, post-enroll cooldown), so this file
@@ -32,75 +38,41 @@ import { createHash } from "node:crypto";
 import type { Storage } from "../core/storage.ts";
 import type { Engine } from "../core/engine/interface.ts";
 import { OperationError } from "../core/operation-error.ts";
-import type { ConnectorClient, ConnectorResponse, FetchFn } from "../core/connectors/client.ts";
-import { credentialMeta, credentialMetas, getAccount, listAccounts, listAccountsPage, setAccountConfig, type ConnectorAccount, type CredentialMeta } from "../core/connectors/accounts.ts";
+import { credentialMeta, credentialMetas, getAccount, listAccountsPage, setAccountConfig, type ConnectorAccount, type CredentialMeta } from "../core/connectors/accounts.ts";
 import { confirmRefusal, isContactsAccount, PLAN_HASH_RE, previewContacts, type ContactsPreview } from "../core/connectors/contacts-preview.ts";
-import type { RateLimiter } from "../mcp/rate_limit.ts";
 import { PRIVATE_CHAT_SERVICES } from "../core/connectors/private-chats.ts";
 import { CONTACTS_CONFIRMED } from "../core/connectors/google/contacts.ts";
-import { MAIL_SERVICES, MAIL_TIERS_CONFIG, MAIL_TIERS_SETTINGS, mailTiersSetting } from "../core/connectors/mail-tiers.ts";
+import { MAIL_SERVICES, mailTiersSetting } from "../core/connectors/mail-tiers.ts";
 import { writeMemberAudit } from "../core/members.ts";
 import { ApiKeyConnectError, connectApiKey } from "../core/connectors/api-key-connect.ts";
 import { countAccountsNeedingOwner, listAccountsNeedingOwner, listAccountStatus, type AccountStatus } from "../core/connectors/account-status.ts";
-import { accountRef, ownAddresses, refScope } from "../core/connectors/model.ts";
-import {
-  GOOGLE_CALENDAR_SERVICE,
-  listGoogleCalendars,
-  MAX_CALENDARS,
-  selectedCalendars,
-  type GoogleCalendarEntry,
-} from "../core/connectors/google/calendar.ts";
 import { historySetting } from "../core/connectors/history.ts";
-import { listOutlookCalendars, OUTLOOK_CALENDAR_SERVICE } from "../core/connectors/microsoft/calendar.ts";
-import { isSharepointSiteId, listSharepointSites, MAX_SITES, SHAREPOINT_SERVICE, type SharepointSiteEntry } from "../core/connectors/microsoft/drive.ts";
-import {
-  changeDriveScope,
-  driveExcludedFolders,
-  driveScopeRevision,
-  GOOGLE_DRIVE_SERVICE,
-  isSharedDriveId,
-  listDriveFolders,
-  listSharedDrives,
-  MAX_EXCLUDED_FOLDERS,
-  MAX_SHARED_DRIVES,
-} from "../core/connectors/google/drive.ts";
 import { connectorRuntime, toSyncAccount } from "../core/connectors/runtime.ts";
-import { listChannels, userConversations, type SlackChannelEntry } from "../core/connectors/slack/api.ts";
 import { heldByMember } from "../core/member-sources.ts";
 import { readAccessState } from "../core/collection-holders.ts";
 import { CollectionError, listCollections, type ConnectPlacement } from "../core/collections.ts";
 import { collectionErrorResponse } from "./admin-unread-sources.ts";
-import { historyCount, historyReport, saveHistory } from "./connector-history.ts";
 import {
-  MAX_SLACK_CHANNELS,
-  selectedChannels,
-  SLACK_PRIVATE_SERVICE,
-  SLACK_SERVICE,
-  isSlackConversationId,
-  isSlackUserAccount,
-  knownSlackName,
-  MAX_SLACK_CONVERSATIONS,
-  readsConversation,
-  slackTeamOf,
-} from "../core/connectors/slack/adapter.ts";
+  ACCOUNT_NOT_FOUND,
+  confirmDeletions,
+  confirmsAccount,
+  deleteAccountData,
+  isDisconnected,
+  keepDeletions,
+  operationRefused,
+  previewAccountData,
+  retryHeld,
+  type AccountActor,
+} from "./connector-account-actions.ts";
+import { confirmDriveScope, driveFolders, driveScope, saveDriveFolders, sharedDrivePicker } from "./connector-drive-pickers.ts";
+import { historyCount, historyReport, saveHistory } from "./connector-history.ts";
+import { mailTiers, noMail, saveMailTiers } from "./connector-mail-settings.ts";
+import { calendarPicker, githubRepoPicker, sharedSiteListCache, sharepointSitePicker, SiteListCache, slackChannelPicker, type PickerDeps } from "./connector-pickers.ts";
 import { ReauthRequiredError } from "../core/connectors/types.ts";
-import { githubMaxRepos, listGithubRepos, type GithubRepoList } from "../core/connectors/github-account.ts";
-import { REPO_LIST_DEADLINE_MS, RepoListCache, sharedRepoListCache } from "../core/connectors/repo-list-cache.ts";
-import { parseRepoRef } from "../core/connectors/github.ts";
+import { RepoListCache, sharedRepoListCache } from "../core/connectors/repo-list-cache.ts";
 import { deleteOAuthClient, listOAuthClients, readSecretEndsOn, setOAuthClient, setSecretEndsOn } from "../core/connectors/oauth-clients.ts";
 import { clearClientHold, listClientHolds, type ClientHold } from "../core/connectors/client-holds.ts";
-import { deleteAllConnectorData, previewConnectorData } from "../core/connectors/retention.ts";
-import {
-  confirmHeldDeletes,
-  confirmScopeDeletes,
-  forgetSyncState,
-  heldCounts,
-  listOpenNotices,
-  rejectHeldDeletes,
-  retryHeldItems,
-  scopeHeldPreview,
-  type OpenNotice,
-} from "../core/connectors/sync-store.ts";
+import { heldCounts, listOpenNotices, type OpenNotice } from "../core/connectors/sync-store.ts";
 import {
   accountsRenewingWith,
   completeConnect,
@@ -119,75 +91,23 @@ import {
 } from "../core/connectors/oauth-connect.ts";
 import type { ConnectorProvider, ProviderRegistry, ProviderService } from "../core/connectors/providers.ts";
 import { builtinProviders, normalizeTenant } from "../core/connectors/providers.ts";
-import { connectorsStatus, connectorsSwitchOn, loadKek, VaultError, type ConnectorsStatus, type Kek } from "../core/connectors/vault.ts";
+import { connectorsStatus, connectorsSwitchOn, loadKek, VaultError, type Kek } from "../core/connectors/vault.ts";
 import { completeAdminConsent, isAdminConsentState, readAdminConsent, startAdminConsent } from "../core/connectors/admin-consent.ts";
 import { enableRefusal, estimateConnectorFacts, factsUnavailable, setConnectorFacts, validFactsCap } from "../core/connector-facts-settings.ts";
 import { CONNECTOR_FACTS_MAX_CAP_USD, isFileSource } from "../core/cycle/connector-facts.ts";
 import { factsExtractionEnabled } from "../core/facts-extract.ts";
 import { brainDailyCapUsd } from "../core/budget.ts";
 
-export interface AdminConnectorDeps {
-  storage: Storage;
+/** What these routes need besides what the actions on one account do. */
+export interface AdminConnectorDeps extends PickerDeps {
   publicUrl?: string;
   /** The live admin session's id; the connect state is bound to it. */
   adminSessionId: (req: Request) => string | null;
-  status: () => ConnectorsStatus;
-  /** The loaded connector key, or null; read only when `status().enabled`. */
-  kek: () => Kek | null;
-  providers: ProviderRegistry;
-  fetch?: FetchFn;
-  env?: NodeJS.ProcessEnv;
-  /** Remembers each account's SharePoint site listing for a while; without one every picker load asks Graph again. */
-  siteCache?: SiteListCache;
-  /** Shares and remembers each GitHub account's repository listing for a while. */
-  repoCache?: RepoListCache;
-  /** How often an account's mail history is counted anew (connector-history.ts has the default). */
-  countLimiter?: RateLimiter;
   /** Whether the session holds a fresh passkey step-up; unwired, anything that can spend more is refused. */
   sessionFresh?: (req: Request) => Promise<boolean>;
 }
 
-/** What the calendar and SharePoint pickers need; /app hands the same to them for a member's own account. */
-export type PickerDeps = Pick<AdminConnectorDeps, "storage" | "status" | "kek" | "providers" | "fetch" | "env" | "siteCache" | "repoCache" | "countLimiter">;
-
-export { RepoListCache, sharedRepoListCache };
-
-const SITE_CACHE_TTL_MS = 10 * 60_000;
-const SITE_CACHE_MAX = 1000;
-
-/**
- * Each account's SharePoint site listing, kept SITE_CACHE_TTL_MS: Graph's
- * site search is the costly call of the picker and is shared by every
- * account of the organization, so loading and saving the picker asks it once.
- * A sync never lists sites (microsoft/drive.ts reads only the saved ones).
- */
-export class SiteListCache {
-  private readonly entries = new Map<string, { at: number; value: { sites: SharepointSiteEntry[]; complete: boolean } }>();
-
-  constructor(private readonly now: () => number = Date.now) {}
-
-  get(accountId: string): { sites: SharepointSiteEntry[]; complete: boolean } | null {
-    const hit = this.entries.get(accountId);
-    if (hit === undefined) return null;
-    if (this.now() - hit.at < SITE_CACHE_TTL_MS) return hit.value;
-    this.entries.delete(accountId);
-    return null;
-  }
-
-  set(accountId: string, value: { sites: SharepointSiteEntry[]; complete: boolean }): void {
-    this.entries.delete(accountId);
-    this.entries.set(accountId, { at: this.now(), value });
-    while (this.entries.size > SITE_CACHE_MAX) this.entries.delete(this.entries.keys().next().value!);
-  }
-
-  /** A disconnected or reconnected account lists its sites afresh. */
-  forget(accountId: string): void {
-    this.entries.delete(accountId);
-  }
-}
-
-/** The process's site listings, shared by /admin and /app. */
-export const sharedSiteListCache = new SiteListCache();
+export { RepoListCache, SiteListCache };
 
 /** Production wiring: flag and key from the environment, the shipped providers. */
 export function defaultConnectorDeps(
@@ -499,26 +419,11 @@ export async function handleAdminConnectors(req: Request, url: URL, deps: AdminC
   const acct = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/(enable|disable|disconnect|preview|delete-data|retry-held|deletions\/confirm|deletions\/reject)$/.exec(p);
   if (acct) return accountAction(req, acct[1]!, acct[2]!, deps);
 
-  const calendars = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/calendars$/.exec(p);
-  if (calendars) return calendarsAction(req, calendars[1]!, deps);
-
   const contacts = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/contacts(\/preview)?$/.exec(p);
   if (contacts) return contactsAction(req, contacts[1]!, contacts[2] !== undefined, deps);
 
-  const channels = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/channels$/.exec(p);
-  if (channels) return channelsAction(req, channels[1]!, deps);
-
-  const sites = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/sharepoint-sites$/.exec(p);
-  if (sites) return sharepointSitesAction(req, sites[1]!, deps);
-
-  const repos = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/repos$/.exec(p);
-  if (repos) return reposAction(req, repos[1]!, deps);
-
-  const sharedDrives = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/shared-drives$/.exec(p);
-  if (sharedDrives) return sharedDrivesAction(req, sharedDrives[1]!, deps);
-
-  const driveScope = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/(drive-folders|drive-scope|drive-scope\/confirm)$/.exec(p);
-  if (driveScope) return driveScopeAction(req, url, driveScope[1]!, driveScope[2]!, deps);
+  const picker = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/(calendars|channels|sharepoint-sites|repos|shared-drives|drive-folders|drive-scope|drive-scope\/confirm)$/.exec(p);
+  if (picker) return pickerAction(req, url, picker[1]!, picker[2]!, deps);
 
   const clientDelete = /^\/admin\/api\/connectors\/([^/]+)\/client\/delete$/.exec(p);
   if (clientDelete && req.method === "POST") {
@@ -800,36 +705,18 @@ async function factsState(engine: Engine, id: string): Promise<{ on: boolean; ca
   return row ? { on: row.on, cap: Number(row.cap), source_kind: row.source_kind } : null;
 }
 
-/**
- * A mail account's tiers setting (connectors/mail-tiers.ts): `record` (the
- * default) keeps bulk mail no model reads; `none` leaves bulk mail no one
- * known wrote unstored from the next sync on. Saved in the account's config.
- */
+/** A mail account's bulk mail setting (connector-mail-settings.ts), for the owner: GET, POST …/mail-tiers. */
 async function mailTiersAction(req: Request, id: string, deps: AdminConnectorDeps): Promise<Response | null> {
   if (req.method !== "GET" && req.method !== "POST") return null;
   if (!UUID_RE.test(id)) return json({ error: "invalid account id" }, 400);
   const engine = deps.storage.engine();
   const account = await getAccount(engine, id);
   if (!account) return json({ error: "account_not_found" }, 404);
-  if (!account.services.some((s) => MAIL_SERVICES.includes(s))) {
-    return json({ error: "no_mail", message: "Only a Gmail or Outlook mail account has mail tiers." }, 400);
-  }
-  if (req.method === "GET") return json({ account_id: id, mail_tiers: mailTiersSetting(account.config) });
+  if (req.method === "GET") return mailTiers(account);
+  const refused = noMail(account);
+  if (refused) return refused;
   if (await memberOwned(engine, account)) return json(MEMBER_SOURCE, 409);
-  const body = await readBody(req);
-  const value = body?.mail_tiers;
-  if (typeof value !== "string" || !(MAIL_TIERS_SETTINGS as readonly string[]).includes(value)) {
-    return json({ error: "invalid_mail_tiers", message: `mail_tiers is one of: ${MAIL_TIERS_SETTINGS.join(", ")}` }, 400);
-  }
-  const saved = await engine.transaction(async (tx) => {
-    const before = await lockAccountRow(tx, id);
-    if (!before) return null;
-    await setAccountConfig(tx, id, { [MAIL_TIERS_CONFIG]: value });
-    await writeConnectorAudit(tx, { accountId: id, action: "account_mail_tiers", detail: { from: mailTiersSetting(before.config), to: value } });
-    return (await getAccount(tx, id))!;
-  });
-  if (!saved) return json({ error: "account_not_found" }, 404);
-  return json({ ok: true, account_id: id, mail_tiers: mailTiersSetting(saved.config) });
+  return saveMailTiers(account, deps, await readBody(req), await notMembers(req, id, "account_mail_tiers", deps));
 }
 
 /**
@@ -847,11 +734,7 @@ async function historyAction(req: Request, id: string, look: boolean, deps: Admi
   if (await memberOwned(engine, account)) return json(MEMBER_SOURCE, 409);
   const body = await readBody(req);
   if (look) return historyCount(account, deps, body);
-  return saveHistory(account, deps, body, {
-    fresh: await stepUpFresh(req, deps),
-    lock: (tx) => lockAccountRow(tx, id),
-    audit: (tx, detail) => writeConnectorAudit(tx, { accountId: id, action: "account_history", detail }),
-  });
+  return saveHistory(account, deps, body, await notMembers(req, id, "account_history", deps));
 }
 
 /**
@@ -907,45 +790,36 @@ async function factsAction(req: Request, id: string, deps: AdminConnectorDeps): 
 }
 
 async function lockAccountRow(tx: Engine, id: string): Promise<ConnectorAccount | null> {
-  // scope: operator-only the admin changes one named account's caps
+  // scope: operator-only the admin changes one named account
   await tx.query(`SELECT id FROM connector_accounts WHERE id = $1 FOR UPDATE`, [id]);
   return getAccount(tx, id);
 }
 
-/** The typed confirmation must name the account exactly (surrounding spaces aside). */
-function confirmsAccount(body: Record<string, unknown> | null, account: ConnectorAccount): boolean {
-  return typeof body?.confirm_label === "string" && body.confirm_label.trim() === account.account_label;
+/** The owner as the one who acts on an account; `action` names the audit row. */
+async function owner(req: Request, id: string, action: string, deps: AdminConnectorDeps): Promise<AccountActor> {
+  return {
+    fresh: await stepUpFresh(req, deps),
+    lock: (tx) => lockAccountRow(tx, id),
+    audit: (tx, detail) => writeConnectorAudit(tx, { accountId: id, action, detail }),
+  };
 }
 
-/** Deleting everything is for an account that can no longer sync it back. */
-function isDisconnected(account: ConnectorAccount): boolean {
-  return account.status === "revoked" || (account.status === "error" && account.status_reason === "revoke_failed");
+/** The owner changing what an account reads: not one that is a member's by the time it is locked (memberOwned). */
+async function notMembers(req: Request, id: string, action: string, deps: AdminConnectorDeps): Promise<AccountActor> {
+  return {
+    ...await owner(req, id, action, deps),
+    lock: async (tx) => {
+      const account = await lockAccountRow(tx, id);
+      return account === null || await memberOwned(tx, account) ? null : account;
+    },
+  };
 }
-
-/**
- * Connector pages name their owner by accountRef: a hash of the lowercased
- * label, with the provider only for providers keyed that way (model.ts).
- * Another account in the same source under the same ref (the address in other
- * case, or the same mailbox through another label-only provider) owns pages
- * the scope cannot tell apart, so deleting by it would take that account's
- * pages too.
- */
-async function sharesOwner(engine: Engine, account: ConnectorAccount, ref: string): Promise<boolean> {
-  return (await listAccounts(engine, { sourceId: account.source_id }))
-    .some((other) => other.id !== account.id && accountRef(other.account_label, other.provider, refScope(other.config)) === ref);
-}
-
-const SHARED_OWNER = {
-  error: "shared_owner",
-  message: "Another account in this source writes pages under the same name, so they cannot be told apart. Remove that account first.",
-};
 
 /**
  * A member's account: one a member connected, or one in a source a member
  * holds. The admin does not change what it reads (services, calendars,
- * channels, sites, drives); /app offers no picker for these either, so it
- * reads its defaults. The admin may still pause, disconnect, cap it and
- * delete its data.
+ * conversations, sites, drives, repositories, history), but may pause,
+ * disconnect, cap it, settle what its sync holds and delete its data.
  */
 async function memberOwned(engine: Engine, account: ConnectorAccount): Promise<boolean> {
   if (account.member_id !== null) return true;
@@ -971,93 +845,54 @@ async function accountAction(req: Request, id: string, action: string, deps: Adm
   const engine = deps.storage.engine();
   const account = await getAccount(engine, id);
   if (!account) return json({ error: "account_not_found" }, 404);
-  const scope = { sourceId: account.source_id, accountRef: accountRef(account.account_label, account.provider, refScope(account.config)) };
 
   try {
     switch (action) {
       case "enable":
       case "disable":
-        // A disconnected account has no credential to sync with; switching it on would read as on while nothing runs.
-        if (action === "enable" && isDisconnected(account)) {
-          return json({ error: "not_connected", message: "Reconnect the account before switching its sync on." }, 409);
-        }
-        await engine.transaction((tx) => switchSync(tx, id, action === "enable"));
-        return json({ ok: true, enabled: action === "enable" });
+        return await engine.transaction(async (tx) => {
+          const before = await lockAccountRow(tx, id);
+          if (before === null) return json(ACCOUNT_NOT_FOUND, 404);
+          // A disconnected account has no credential to sync with; switching it on would read as on while nothing runs.
+          if (action === "enable" && isDisconnected(before)) {
+            return json({ error: "not_connected", message: "Reconnect the account before switching its sync on." }, 409);
+          }
+          await switchSync(tx, id, action === "enable");
+          await writeConnectorAudit(tx, { accountId: id, action: "account_sync", detail: { from: before.enabled, to: action === "enable" } });
+          return json({ ok: true, enabled: action === "enable" });
+        });
       case "retry-held":
-        return json({ ok: true, retried: await retryHeldItems(engine, id) });
+        return await retryHeld(account, deps, await owner(req, id, "account_retry_held", deps));
       case "deletions/confirm":
-        return json({ ok: true, confirmed: await confirmHeldDeletes(engine, id) });
+        return await confirmDeletions(account, deps, await readBody(req), await owner(req, id, "account_deletions_confirmed", deps));
       case "deletions/reject":
-        return json({ ok: true, kept: await rejectHeldDeletes(engine, id) });
+        return await keepDeletions(account, deps, await readBody(req), await owner(req, id, "account_deletions_kept", deps));
       case "preview":
-        if (await sharesOwner(engine, account, scope.accountRef)) return json(SHARED_OWNER, 409);
-        return json(await previewConnectorData(deps.storage, scope));
+        return await previewAccountData(account, deps);
       case "disconnect": {
         if (!confirmsAccount(await readBody(req), account)) return json({ error: "confirm_mismatch" }, 400);
         if (!deps.status().enabled || deps.kek() === null) return disabled(deps);
         const r = await disconnectAccount(connectDeps(deps), id);
         deps.siteCache?.forget(id);
         deps.repoCache?.forget(id);
+        // It is disconnected: a row that cannot be written must not read as a disconnect that failed.
+        await writeConnectorAudit(engine, { accountId: id, action: "account_disconnect", detail: { provider: account.provider, revoked: r.revoked, credential_kept: r.credentialKept } })
+          .catch((e: unknown) => console.error("[admin-connectors] disconnect audit failed:", e instanceof Error ? e.name : "error"));
         // A provider Memrain cannot revoke at keeps the consent (or the key); say where the owner withdraws it.
         const consentUrls = deps.providers.get(account.provider)?.consentUrls ?? deps.providers.getApiKey(account.provider)?.consentUrls;
         return json({ ok: true, revoked: r.revoked, credential_kept: r.credentialKept, ...(consentUrls ? { consent_urls: [...consentUrls] } : {}) });
       }
-      case "delete-data": {
-        const body = await readBody(req);
-        if (!confirmsAccount(body, account)) return json({ error: "confirm_mismatch" }, 400);
-        if (typeof body?.plan_hash !== "string" || !PLAN_HASH_RE.test(body.plan_hash)) return json({ error: "plan_hash is required" }, 400);
-        if (!isDisconnected(account)) {
-          return json({ error: "still_connected", message: "Disconnect the account first, so a sync cannot bring the pages back." }, 409);
-        }
-        if (await sharesOwner(engine, account, scope.accountRef)) return json(SHARED_OWNER, 409);
-        // The pages go one transaction each, so a run can stop part-way. The
-        // sync state is cleared first, in one transaction, while the pages it
-        // describes still exist: a failure at any point leaves either every
-        // page and its state, or state already gone with the remaining pages
-        // still listed by a new preview, so deleting again finishes the job.
-        // A disconnected account syncs nothing, so nothing reads the state.
-        if ((await previewConnectorData(deps.storage, scope)).plan_hash !== body.plan_hash) {
-          return json({ error: "conflict", message: "The account's data changed since the preview." }, 409);
-        }
-        let r: Awaited<ReturnType<typeof deleteAllConnectorData>>;
-        try {
-          await forgetSyncState(engine, id);
-          r = await deleteAllConnectorData(deps.storage, scope, { expectedPlanHash: body.plan_hash });
-        } catch (e) {
-          if (e instanceof OperationError) throw e;
-          console.error("[admin-connectors] delete-data stopped part-way:", e instanceof Error ? e.name : "error");
-          return json({ error: "delete_incomplete", message: "Deleting stopped part-way. Preview again and delete what is left." }, 500);
-        }
-        return json({ ok: true, deleted: r.deleted.length, changed: r.changed.length });
-      }
+      case "delete-data":
+        return await deleteAccountData(account, deps, await readBody(req), await owner(req, id, "account_delete_data", deps));
       default:
         return null;
     }
   } catch (e) {
     if (e instanceof ConnectError) return json({ error: e.code }, e.code === "account_not_found" ? 404 : 409);
-    if (e instanceof OperationError) {
-      return json({ error: e.code, message: e.message, suggestion: e.suggestion }, e.code === "conflict" ? 409 : 400);
-    }
+    if (e instanceof OperationError) return operationRefused(e);
     console.error(`[admin-connectors] ${action} failed:`, e instanceof Error ? e.name : "error");
     return json({ error: "internal error" }, 500);
   }
-}
-
-/** How each calendar provider lists the calendars an account can read. */
-const CALENDAR_LISTS: Readonly<Record<string, { service: string; name: string; list: (client: ConnectorClient, own: readonly string[]) => Promise<GoogleCalendarEntry[]> }>> = {
-  google: { service: GOOGLE_CALENDAR_SERVICE, name: "Google", list: (client) => listGoogleCalendars(client) },
-  microsoft: { service: OUTLOOK_CALENDAR_SERVICE, name: "Microsoft", list: listOutlookCalendars },
-};
-
-/** The calendars a calendar account can read, fetched with its own credential. */
-async function readableCalendars(account: ConnectorAccount, deps: PickerDeps): Promise<GoogleCalendarEntry[]> {
-  const runtime = connectorRuntime(deps.storage, {
-    kek: deps.kek()!, providers: deps.providers, ...(deps.fetch ? { fetch: deps.fetch } : {}), ...(deps.env ? { env: deps.env } : {}),
-  });
-  const sync = toSyncAccount(account);
-  const wiring = runtime.depsFor(sync);
-  const client = wiring.client(sync, await wiring.tokenSource(sync, () => {}));
-  return CALENDAR_LISTS[account.provider]!.list(client, ownAddresses(account.account_label, account.config));
 }
 
 /**
@@ -1148,592 +983,56 @@ async function contactsAction(req: Request, id: string, look: boolean, deps: Adm
   return done ? json({ ok: true, enabled: true }) : json(ACCOUNT_CHANGED, 409);
 }
 
+/** What each picker route takes, and the audit row its save writes; anything else is no route of ours. */
+const PICKERS: Readonly<Record<string, { methods: readonly string[]; action: string }>> = {
+  calendars: { methods: ["GET", "POST"], action: "account_calendars" },
+  channels: { methods: ["GET", "POST"], action: "account_channels" },
+  "sharepoint-sites": { methods: ["GET", "POST"], action: "account_sharepoint_sites" },
+  repos: { methods: ["GET", "POST", "PUT"], action: "account_repos" },
+  "shared-drives": { methods: ["GET", "POST"], action: "account_shared_drives" },
+  "drive-folders": { methods: ["GET", "POST"], action: "account_drive_folders" },
+  "drive-scope": { methods: ["GET"], action: "" }, // Saves nothing.
+  "drive-scope/confirm": { methods: ["POST"], action: "account_scope_deletions_confirmed" },
+};
+
 /**
- * The calendar picker: GET lists what the account can read and what syncs;
- * POST saves `calendars` (ids the provider lists for the account; primary always
- * syncs and is not stored) into the account's config.
+ * What an account reads, for the owner (connector-pickers.ts,
+ * connector-drive-pickers.ts): GET lists, POST (or PUT, for repositories)
+ * saves. A member's account is refused, listing included: what it could read
+ * is not the owner's to see.
  */
-async function calendarsAction(req: Request, id: string, deps: AdminConnectorDeps): Promise<Response | null> {
-  if (req.method !== "GET" && req.method !== "POST") return null;
+async function pickerAction(req: Request, url: URL, id: string, picker: string, deps: AdminConnectorDeps): Promise<Response | null> {
+  const { methods, action } = PICKERS[picker]!;
+  if (!methods.includes(req.method)) return null;
   if (!UUID_RE.test(id)) return json({ error: "invalid account id" }, 400);
   if (!deps.status().enabled || deps.kek() === null) return disabled(deps);
   const engine = deps.storage.engine();
   const account = await getAccount(engine, id);
   if (!account) return json({ error: "account_not_found" }, 404);
   if (await memberOwned(engine, account)) return json(MEMBER_SOURCE, 409);
-  return calendarPicker(account, deps, req.method === "POST" ? { body: await readBody(req) } : null);
-}
-
-/**
- * The calendar picker for an account its caller may change: `save` null
- * lists, otherwise saves its body (null when it could not be read).
- */
-export async function calendarPicker(account: ConnectorAccount, deps: PickerDeps, save: { body: Record<string, unknown> | null } | null): Promise<Response> {
-  const engine = deps.storage.engine();
-  const id = account.id;
-  const calendarProvider = Object.hasOwn(CALENDAR_LISTS, account.provider) ? CALENDAR_LISTS[account.provider]! : null;
-  if (calendarProvider === null || !account.services.includes(calendarProvider.service) || !deps.providers.get(account.provider)) {
-    return json({ error: "no_calendars", message: "Only a Google or Outlook calendar account has calendars to pick." }, 400);
+  const save = req.method === "GET" ? null : { body: await readBody(req), by: await notMembers(req, id, action, deps) };
+  switch (picker) {
+    case "calendars":
+      return calendarPicker(account, deps, save);
+    case "channels":
+      return slackChannelPicker(account, deps, save);
+    case "sharepoint-sites":
+      return sharepointSitePicker(account, deps, save);
+    case "repos":
+      return githubRepoPicker(account, deps, save);
+    case "shared-drives":
+      return sharedDrivePicker(account, deps, save);
+    case "drive-folders":
+      return save === null
+        ? driveFolders(account, deps, url.searchParams.get("parent") ?? "root")
+        : saveDriveFolders(account, deps, save.body, save.by);
+    case "drive-scope":
+      return driveScope(account, deps);
+    case "drive-scope/confirm":
+      return confirmDriveScope(account, deps, save!.body, save!.by);
+    default:
+      return null;
   }
-  if (account.status !== "active") return json({ error: "not_connected", message: "Reconnect the account before picking its calendars." }, 409);
-
-  const body = save?.body ?? null;
-  if (save !== null) {
-    if (!body) return json({ error: "invalid body" }, 400);
-    if (body.calendars !== undefined && (!Array.isArray(body.calendars) || !body.calendars.every((c) => typeof c === "string"))) {
-      return json({ error: "calendars must be a list of calendar ids" }, 400);
-    }
-  }
-
-  let listed: GoogleCalendarEntry[];
-  try {
-    listed = await readableCalendars(account, deps);
-  } catch (e) {
-    if (e instanceof ReauthRequiredError) return json({ error: "not_connected", message: `${calendarProvider.name} refused the account's access; reconnect it.` }, 409);
-    console.error("[admin-connectors] calendar list failed:", e instanceof Error ? e.name : "error");
-    return json({ error: "provider_unavailable" }, 502);
-  }
-
-  if (save === null) {
-    const selected = new Set(selectedCalendars(toSyncAccount(account)));
-    return json({
-      calendars: listed.map((c) => ({ id: c.id, summary: c.summary, primary: c.primary, access_role: c.accessRole, selected: c.primary || selected.has(c.id) })),
-    });
-  }
-
-  const patch: Record<string, unknown> = {};
-  if (Array.isArray(body!.calendars)) {
-    const readable = new Map(listed.map((c) => [c.id, c]));
-    const chosen = [...new Set(body!.calendars as string[])];
-    if (chosen.some((c) => !readable.has(c))) return json({ error: "unknown_calendar", message: "Pick calendars from the list this account can read." }, 400);
-    const secondary = chosen.filter((c) => !readable.get(c)!.primary);
-    if (secondary.length > MAX_CALENDARS - 1) return json({ error: "too_many_calendars", message: `At most ${MAX_CALENDARS - 1} calendars besides primary.` }, 400);
-    patch.calendars = secondary;
-  }
-  await setAccountConfig(engine, id, patch);
-  const saved = (await getAccount(engine, id))!;
-  return json({ ok: true, calendars: Array.isArray(saved.config["calendars"]) ? saved.config["calendars"] : [] });
-}
-
-/** The channels a Slack account's bot can list, fetched with the account's own token. */
-async function slackChannels(account: ConnectorAccount, deps: AdminConnectorDeps): Promise<SlackChannelEntry[] | Response> {
-  const runtime = connectorRuntime(deps.storage, {
-    kek: deps.kek()!, providers: deps.providers, ...(deps.fetch ? { fetch: deps.fetch } : {}), ...(deps.env ? { env: deps.env } : {}),
-  });
-  const sync = toSyncAccount(account);
-  const wiring = runtime.depsFor(sync);
-  let res: Awaited<ReturnType<typeof listChannels>>;
-  try {
-    const client = wiring.client(sync, await wiring.tokenSource(sync, () => {}));
-    res = await listChannels(client, account.services.includes(SLACK_PRIVATE_SERVICE));
-  } catch (e) {
-    if (e instanceof ReauthRequiredError) return json({ error: "not_connected", message: "Slack refused the account's token; reconnect it." }, 409);
-    console.error("[admin-connectors] slack channel list failed:", e instanceof Error ? e.name : "error");
-    return json({ error: "provider_unavailable" }, 502);
-  }
-  if (res.ok) return res.body;
-  if (res.response.reauth === true) return json({ error: "not_connected", message: "Slack refused the account's token; reconnect it." }, 409);
-  if (res.response.class === "forbidden") return json({ error: "missing_scope", message: "The Slack app lacks a scope listing channels needs (channels:read); add it and reinstall the app." }, 409);
-  return json({ error: "provider_unavailable" }, 502);
-}
-
-/**
- * The Slack channel picker: GET lists the channels the bot can see (private
- * ones only for an account granted them), whether the bot was invited to
- * each, and which sync; POST saves `channels` (ids Slack lists for the
- * account, the bot a member of each) into the account's config.
- */
-/**
- * The conversations a person's own Slack account reads: GET lists every one
- * she is in (Slack's list, with her own token) and whether it is skipped; PUT
- * (or POST) saves `exclude`, ids from that list, into `config.exclude_channels`.
- * Everything not skipped is read.
- */
-export async function slackConversationPicker(account: ConnectorAccount, deps: PickerDeps, save: { body: Record<string, unknown> | null } | null): Promise<Response> {
-  if (account.provider !== "slack" || !isSlackUserAccount(toSyncAccount(account)) || !deps.providers.get("slack")) {
-    return json({ error: "no_conversations", message: "Only a person's own Slack account has conversations to pick." }, 400);
-  }
-  if (account.status !== "active") return json({ error: "not_connected", message: "Reconnect the account before picking its conversations." }, 409);
-  const body = save?.body ?? null;
-  if (save !== null && (!body || !Array.isArray(body.exclude) || !body.exclude.every(isSlackConversationId))) {
-    return json({ error: "invalid_body", message: "Send exclude: a list of conversation ids." }, 400);
-  }
-  const runtime = connectorRuntime(deps.storage, {
-    kek: deps.kek()!, providers: deps.providers, ...(deps.fetch ? { fetch: deps.fetch } : {}), ...(deps.env ? { env: deps.env } : {}),
-  });
-  const sync = toSyncAccount(account);
-  const wiring = runtime.depsFor(sync);
-  let res: Awaited<ReturnType<typeof userConversations>>;
-  try {
-    res = await userConversations(wiring.client(sync, await wiring.tokenSource(sync, () => {})));
-  } catch (e) {
-    if (e instanceof ReauthRequiredError) return json({ error: "not_connected", message: "Slack refused the account's token; reconnect it." }, 409);
-    console.error("[admin-connectors] slack conversation list failed:", e instanceof Error ? e.name : "error");
-    return json({ error: "provider_unavailable" }, 502);
-  }
-  if (!res.ok) {
-    if (res.response.reauth === true) return json({ error: "not_connected", message: "Slack refused the account's token; reconnect it." }, 409);
-    return json({ error: "provider_unavailable" }, 502);
-  }
-  // The same conversations, in the same order, as the sync's own list (adapter.ts discoverStreams).
-  const listed = res.body.filter((c) => !c.isArchived && isSlackConversationId(c.id)).sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)).slice(0, MAX_SLACK_CONVERSATIONS);
-  if (save !== null) {
-    const known = new Set(listed.map((c) => c.id));
-    const chosen = [...new Set(body!.exclude as string[])];
-    if (chosen.some((c) => !known.has(c))) return json({ error: "unknown_channel", message: "Pick conversations from the list Slack shows for this account." }, 400);
-    await setAccountConfig(deps.storage.engine(), account.id, { exclude_channels: chosen });
-    return json({ ok: true, exclude: chosen });
-  }
-  const team = slackTeamOf(sync);
-  return json({
-    conversations: listed.map((c) => ({
-      id: c.id,
-      name: c.kind === "im" ? knownSlackName(team, c.user ?? "") ?? `Direct message (${c.user ?? c.id})` : c.name,
-      kind: c.kind,
-      private: c.isPrivate,
-      excluded: !readsConversation(sync, c.id),
-    })),
-    complete: res.capped !== true && res.body.length <= MAX_SLACK_CONVERSATIONS,
-  });
-}
-
-async function channelsAction(req: Request, id: string, deps: AdminConnectorDeps): Promise<Response | null> {
-  if (req.method !== "GET" && req.method !== "POST") return null;
-  if (!UUID_RE.test(id)) return json({ error: "invalid account id" }, 400);
-  if (!deps.status().enabled || deps.kek() === null) return disabled(deps);
-  const engine = deps.storage.engine();
-  const account = await getAccount(engine, id);
-  if (!account) return json({ error: "account_not_found" }, 404);
-  if (await memberOwned(engine, account)) return json(MEMBER_SOURCE, 409);
-  // The owner's own Slack: every conversation he is in, less the ones he skips.
-  if (account.provider === "slack" && isSlackUserAccount(toSyncAccount(account))) {
-    return slackConversationPicker(account, deps, req.method === "POST" ? { body: await readBody(req) } : null);
-  }
-  if (account.provider !== "slack" || !account.services.includes(SLACK_SERVICE) || !deps.providers.get("slack")) {
-    return json({ error: "no_channels", message: "Only a Slack account has channels to pick." }, 400);
-  }
-  if (account.status !== "active") return json({ error: "not_connected", message: "Reconnect the account before picking its channels." }, 409);
-
-  const body = req.method === "POST" ? await readBody(req) : null;
-  if (req.method === "POST") {
-    if (!body) return json({ error: "invalid body" }, 400);
-    if (body.channels !== undefined && (!Array.isArray(body.channels) || !body.channels.every((c) => typeof c === "string"))) {
-      return json({ error: "channels must be a list of channel ids" }, 400);
-    }
-  }
-
-  const listed = await slackChannels(account, deps);
-  if (listed instanceof Response) return listed;
-  const selected = new Set(selectedChannels(toSyncAccount(account)));
-
-  if (req.method === "GET") {
-    return json({
-      channels: listed.map((c) => ({ id: c.id, name: c.name, is_private: c.isPrivate, is_member: c.isMember, selected: selected.has(c.id) })),
-      private_channels: account.services.includes(SLACK_PRIVATE_SERVICE),
-    });
-  }
-
-  const patch: Record<string, unknown> = {};
-  if (Array.isArray(body!.channels)) {
-    const visible = new Map(listed.map((c) => [c.id, c]));
-    const chosen = [...new Set(body!.channels as string[])];
-    if (chosen.some((c) => !visible.has(c))) return json({ error: "unknown_channel", message: "Pick channels from the list Slack shows for this account." }, 400);
-    if (chosen.some((c) => !visible.get(c)!.isMember)) {
-      return json({ error: "not_in_channel", message: "Invite the bot to each channel first: type /invite @<your app> in it, then pick it here." }, 400);
-    }
-    if (chosen.length > MAX_SLACK_CHANNELS) return json({ error: "too_many_channels", message: `At most ${MAX_SLACK_CHANNELS} channels.` }, 400);
-    patch.channels = chosen;
-  }
-  await setAccountConfig(engine, id, patch);
-  const saved = toSyncAccount((await getAccount(engine, id))!);
-  return json({ ok: true, channels: selectedChannels(saved) });
-}
-
-/** The SharePoint sites a Microsoft account can read, fetched with its own credential. */
-async function readableSites(account: ConnectorAccount, deps: PickerDeps): Promise<{ sites: SharepointSiteEntry[]; complete: boolean } | Response> {
-  const cached = deps.siteCache?.get(account.id);
-  if (cached) return cached;
-  const runtime = connectorRuntime(deps.storage, {
-    kek: deps.kek()!, providers: deps.providers, ...(deps.fetch ? { fetch: deps.fetch } : {}), ...(deps.env ? { env: deps.env } : {}),
-  });
-  const sync = toSyncAccount(account);
-  const wiring = runtime.depsFor(sync);
-  let res: Awaited<ReturnType<typeof listSharepointSites>>;
-  try {
-    const client = wiring.client(sync, await wiring.tokenSource(sync, () => {}));
-    res = await listSharepointSites(client);
-  } catch (e) {
-    if (e instanceof ReauthRequiredError) return json({ error: "not_connected", message: "Microsoft refused the account's access; reconnect it." }, 409);
-    console.error("[admin-connectors] sharepoint site list failed:", e instanceof Error ? e.name : "error");
-    return json({ error: "provider_unavailable" }, 502);
-  }
-  if (res.ok) {
-    const listed = { sites: res.sites, complete: res.complete };
-    deps.siteCache?.set(account.id, listed);
-    return listed;
-  }
-  if (res.response.reauth === true) return json({ error: "not_connected", message: "Microsoft refused the account's access; reconnect it." }, 409);
-  if (res.response.class === "forbidden") {
-    return json({ error: "missing_scope", message: "Microsoft refused to list SharePoint sites for this account (Sites.Read.All); reconnect it with SharePoint ticked." }, 409);
-  }
-  return json({ error: "provider_unavailable" }, 502);
-}
-
-/** A site id or URL as the account's config lists it, compared without case or a trailing slash. */
-function siteKey(v: string): string {
-  let key = v.trim().toLowerCase();
-  while (key.endsWith("/")) key = key.slice(0, -1);
-  return key;
-}
-
-const MAX_UNTICK = 200;
-const MAX_UNTICK_CHARS = 2048;
-
-/** A list of strings the owner unticked: values from an earlier save that the current listing did not include. */
-function untickList(v: unknown): string[] | null {
-  if (v === undefined) return [];
-  if (!Array.isArray(v) || v.length > MAX_UNTICK || !v.every((x) => typeof x === "string" && x.length <= MAX_UNTICK_CHARS)) return null;
-  return v as string[];
-}
-
-/** The account's saved `sharepoint_sites` entries (site ids or URLs). */
-function savedSites(account: ConnectorAccount): string[] {
-  const raw = account.config["sharepoint_sites"];
-  return Array.isArray(raw) ? raw.filter((v): v is string => typeof v === "string") : [];
-}
-
-/** Saved site entries the listing did not include, once each. */
-function unlistedSites(saved: readonly string[], listed: readonly SharepointSiteEntry[]): string[] {
-  const known = new Set(listed.flatMap((s) => [siteKey(s.id), ...(s.webUrl !== null ? [siteKey(s.webUrl)] : [])]));
-  const out = new Map<string, string>();
-  for (const v of saved) if (!known.has(siteKey(v)) && !out.has(siteKey(v))) out.set(siteKey(v), v);
-  return [...out.values()];
-}
-
-/**
- * The SharePoint site picker: GET lists the sites Graph's site search finds
- * for the account and which of them it reads (`config.sharepoint_sites`, by
- * site id or URL), plus the saved sites the listing did not include
- * (`listed: false`), and whether the listing is complete. POST saves `sites`
- * (Graph site ids from a fresh listing) as that list. A saved site the listing
- * did not include is kept unless it is named in `untick`: a listing capped at
- * 200 sites must not drop a site it never showed. An empty list reads no site.
- */
-async function sharepointSitesAction(req: Request, id: string, deps: AdminConnectorDeps): Promise<Response | null> {
-  if (req.method !== "GET" && req.method !== "POST") return null;
-  if (!UUID_RE.test(id)) return json({ error: "invalid account id" }, 400);
-  if (!deps.status().enabled || deps.kek() === null) return disabled(deps);
-  const engine = deps.storage.engine();
-  const account = await getAccount(engine, id);
-  if (!account) return json({ error: "account_not_found" }, 404);
-  if (await memberOwned(engine, account)) return json(MEMBER_SOURCE, 409);
-  return sharepointSitePicker(account, deps, req.method === "POST" ? { body: await readBody(req) } : null);
-}
-
-/**
- * The SharePoint site picker for an account its caller may change: `save`
- * null lists, otherwise saves its body (null when it could not be read).
- */
-export async function sharepointSitePicker(account: ConnectorAccount, deps: PickerDeps, save: { body: Record<string, unknown> | null } | null): Promise<Response> {
-  const engine = deps.storage.engine();
-  const id = account.id;
-  if (account.provider !== "microsoft" || !account.services.includes(SHAREPOINT_SERVICE) || !deps.providers.get("microsoft")) {
-    return json({ error: "no_sharepoint", message: "Only a Microsoft account connected with SharePoint has sites to pick." }, 400);
-  }
-  if (account.status !== "active") return json({ error: "not_connected", message: "Reconnect the account before picking its sites." }, 409);
-
-  const body = save?.body ?? null;
-  let untick: string[] = [];
-  if (save !== null) {
-    if (!body) return json({ error: "invalid body" }, 400);
-    if (!Array.isArray(body.sites) || !body.sites.every(isSharepointSiteId)) {
-      return json({ error: "sites must be a list of SharePoint site ids" }, 400);
-    }
-    if (new Set(body.sites.map(siteKey)).size > MAX_SITES) return json({ error: "too_many_sites", message: `At most ${MAX_SITES} sites.` }, 400);
-    const u = untickList(body.untick);
-    if (u === null) return json({ error: "untick must be a list of saved site entries" }, 400);
-    untick = u;
-  }
-
-  const listed = await readableSites(account, deps);
-  if (listed instanceof Response) return listed;
-  const saved = savedSites(account);
-  const unlisted = unlistedSites(saved, listed.sites);
-
-  if (save === null) {
-    const configured = new Set(saved.map(siteKey));
-    return json({
-      sites: [
-        ...listed.sites.map((s) => ({
-          id: s.id, name: s.name, web_url: s.webUrl, listed: true,
-          selected: configured.has(siteKey(s.id)) || (s.webUrl !== null && configured.has(siteKey(s.webUrl))),
-        })),
-        ...unlisted.map((v) => ({ id: v, name: v, web_url: v.startsWith("https://") ? v : null, listed: false, selected: true })),
-      ],
-      complete: listed.complete,
-    });
-  }
-
-  const readable = new Map(listed.sites.map((s) => [siteKey(s.id), s.id]));
-  const chosen = [...new Set((body!.sites as string[]).map(siteKey))];
-  if (chosen.some((s) => !readable.has(s))) return json({ error: "unknown_site", message: "Pick sites from the list this account can read." }, 400);
-  const dropped = new Set(untick.map(siteKey));
-  const next = [...chosen.map((s) => readable.get(s)!), ...unlisted.filter((v) => !dropped.has(siteKey(v)))];
-  if (next.length > MAX_SITES) {
-    return json({ error: "too_many_sites", message: `At most ${MAX_SITES} sites, counting the saved sites not in the current list; untick some.` }, 400);
-  }
-  await setAccountConfig(engine, id, { sharepoint_sites: next });
-  const after = (await getAccount(engine, id))!.config["sharepoint_sites"];
-  return json({ ok: true, sites: Array.isArray(after) ? after : [] });
-}
-
-/** The shared drives a Google account is a member of, fetched with its own credential. */
-/** One Drive listing with the account's own credential; a refusal becomes the response the picker shows. */
-async function driveRead<T extends { ok: true }>(
-  account: ConnectorAccount,
-  deps: AdminConnectorDeps,
-  what: string,
-  list: (client: ConnectorClient) => Promise<T | { ok: false; response: ConnectorResponse }>,
-): Promise<T | Response> {
-  const runtime = connectorRuntime(deps.storage, {
-    kek: deps.kek()!, providers: deps.providers, ...(deps.fetch ? { fetch: deps.fetch } : {}), ...(deps.env ? { env: deps.env } : {}),
-  });
-  const sync = toSyncAccount(account);
-  const wiring = runtime.depsFor(sync);
-  let res: T | { ok: false; response: ConnectorResponse };
-  try {
-    const client = wiring.client(sync, await wiring.tokenSource(sync, () => {}));
-    res = await list(client);
-  } catch (e) {
-    if (e instanceof ReauthRequiredError) return json({ error: "not_connected", message: "Google refused the account's access; reconnect it." }, 409);
-    console.error(`[admin-connectors] ${what} list failed:`, e instanceof Error ? e.name : "error");
-    return json({ error: "provider_unavailable" }, 502);
-  }
-  if (res.ok) return res;
-  if (res.response.reauth === true) return json({ error: "not_connected", message: "Google refused the account's access; reconnect it." }, 409);
-  if (res.response.class === "forbidden") {
-    return json({ error: "missing_scope", message: `Google refused to list ${what} for this account (drive.readonly); reconnect it with Drive ticked.` }, 409);
-  }
-  return json({ error: "provider_unavailable" }, 502);
-}
-
-function readableSharedDrives(account: ConnectorAccount, deps: AdminConnectorDeps) {
-  return driveRead(account, deps, "shared drives", listSharedDrives);
-}
-
-/**
- * The Google shared drive picker: GET lists the shared drives the account is
- * a member of and which of them it reads, plus the saved drives the listing
- * did not include (`listed: false`), and whether the listing is complete.
- * POST saves `drives` (ids from a fresh listing) as `config.shared_drives`,
- * or `drives: null` to read every shared drive again. A saved drive the
- * listing did not include is kept unless it is named in `untick`: a listing
- * capped at 200 drives must not drop a drive it never showed. `all` is true
- * while no list is saved: every shared drive is read. An empty list reads no
- * shared drive; the account's own drive and files shared with it are read
- * either way.
- */
-/**
- * The repositories a GitHub account syncs: GET lists every repository its own
- * token reads (GitHub's list, read with that token only) and which are
- * picked; PUT (or POST) saves `repos`, names from that list, at most
- * githubMaxRepos of them, into `config.repos`. Nothing else is read.
- */
-export async function githubRepoPicker(account: ConnectorAccount, deps: PickerDeps, save: { body: Record<string, unknown> | null } | null): Promise<Response> {
-  if (account.provider !== "github" || !deps.providers.getApiKey("github")) {
-    return json({ error: "no_repos", message: "Only a GitHub account has repositories to pick." }, 400);
-  }
-  if (account.status !== "active") return json({ error: "not_connected", message: "Paste a working token before picking repositories." }, 409);
-  const body = save?.body ?? null;
-  if (save !== null && (!body || !Array.isArray(body.repos) || !body.repos.every((r) => typeof r === "string" && parseRepoRef(r) !== null))) {
-    return json({ error: "invalid_body", message: "Send repos: a list of owner/name repositories." }, 400);
-  }
-  const env = deps.env ?? process.env;
-  const max = githubMaxRepos(env);
-  const runtime = connectorRuntime(deps.storage, {
-    kek: deps.kek()!, providers: deps.providers, ...(deps.fetch ? { fetch: deps.fetch } : {}), env,
-  });
-  const sync = toSyncAccount(account);
-  const wiring = runtime.depsFor(sync);
-  const run = async (deadlineMs: number) => listGithubRepos(wiring.client(sync, await wiring.tokenSource(sync, () => {})), { deadlineMs });
-  let res: GithubRepoList;
-  try {
-    res = deps.repoCache ? await deps.repoCache.list(account.id, run) : await run(REPO_LIST_DEADLINE_MS);
-  } catch (e) {
-    console.error("[admin-connectors] github repository list failed:", e instanceof Error ? e.name : "error");
-    return json({ error: "provider_unavailable" }, 502);
-  }
-  if (!res.ok) {
-    if (res.response.reauth === true || res.response.class === "auth_required") {
-      return json({ error: "not_connected", message: "GitHub refused the account's token; paste a new one." }, 409);
-    }
-    return json({ error: "provider_unavailable" }, 502);
-  }
-  const listed = new Map(res.repos.map((r) => [r.full_name.toLowerCase(), r]));
-  if (save !== null) {
-    const chosen = [...new Map((body!.repos as string[]).map((r) => [r.toLowerCase(), r])).keys()];
-    if (chosen.length > max) return json({ error: "too_many_repos", message: `Pick at most ${max} repositories.` }, 400);
-    if (chosen.some((r) => !listed.has(r))) return json({ error: "unknown_repo", message: "Pick repositories from the list GitHub shows for this token." }, 400);
-    const names = chosen.map((r) => listed.get(r)!.full_name);
-    await setAccountConfig(deps.storage.engine(), account.id, { repos: names });
-    return json({ ok: true, repos: names });
-  }
-  const picked = new Set((Array.isArray(account.config["repos"]) ? account.config["repos"] as unknown[] : [])
-    .filter((r): r is string => typeof r === "string").map((r) => r.toLowerCase()));
-  return json({
-    repos: res.repos.map((r) => ({ ...r, selected: picked.has(r.full_name.toLowerCase()) })),
-    complete: res.complete,
-    ...(res.partial ? { partial: true } : {}),
-    max,
-  });
-}
-
-async function reposAction(req: Request, id: string, deps: AdminConnectorDeps): Promise<Response | null> {
-  if (req.method !== "GET" && req.method !== "POST" && req.method !== "PUT") return null;
-  if (!UUID_RE.test(id)) return json({ error: "invalid account id" }, 400);
-  if (!deps.status().enabled || deps.kek() === null) return disabled(deps);
-  const engine = deps.storage.engine();
-  const account = await getAccount(engine, id);
-  if (!account) return json({ error: "account_not_found" }, 404);
-  // A member's token lists her repositories only for her, from /app.
-  if (await memberOwned(engine, account)) return json(MEMBER_SOURCE, 409);
-  return githubRepoPicker(account, deps, req.method === "GET" ? null : { body: await readBody(req) });
-}
-
-async function sharedDrivesAction(req: Request, id: string, deps: AdminConnectorDeps): Promise<Response | null> {
-  if (req.method !== "GET" && req.method !== "POST") return null;
-  if (!UUID_RE.test(id)) return json({ error: "invalid account id" }, 400);
-  if (!deps.status().enabled || deps.kek() === null) return disabled(deps);
-  const engine = deps.storage.engine();
-  const account = await getAccount(engine, id);
-  if (!account) return json({ error: "account_not_found" }, 404);
-  if (await memberOwned(engine, account)) return json(MEMBER_SOURCE, 409);
-  if (account.provider !== "google" || !account.services.includes(GOOGLE_DRIVE_SERVICE) || !deps.providers.get("google")) {
-    return json({ error: "no_drive", message: "Only a Google account connected with Drive has shared drives to pick." }, 400);
-  }
-  if (account.status !== "active") return json({ error: "not_connected", message: "Reconnect the account before picking its shared drives." }, 409);
-
-  const body = req.method === "POST" ? await readBody(req) : null;
-  let untick: string[] = [];
-  if (req.method === "POST") {
-    if (!body) return json({ error: "invalid body" }, 400);
-    if (body.drives !== null && (!Array.isArray(body.drives) || !body.drives.every(isSharedDriveId))) {
-      return json({ error: "drives must be a list of shared drive ids, or null for every shared drive" }, 400);
-    }
-    if (Array.isArray(body.drives) && new Set(body.drives).size > MAX_SHARED_DRIVES) {
-      return json({ error: "too_many_drives", message: `At most ${MAX_SHARED_DRIVES} shared drives.` }, 400);
-    }
-    const u = untickList(body.untick);
-    if (u === null) return json({ error: "untick must be a list of saved shared drive ids" }, 400);
-    untick = u;
-  }
-
-  const listed = await readableSharedDrives(account, deps);
-  if (listed instanceof Response) return listed;
-  const raw = account.config["shared_drives"];
-  const all = !Array.isArray(raw);
-  const saved = [...new Set(Array.isArray(raw) ? raw.filter(isSharedDriveId) : [])];
-  const known = new Set(listed.drives.map((d) => d.id));
-  const unlisted = saved.filter((d) => !known.has(d));
-
-  if (req.method === "GET") {
-    const configured = new Set(saved);
-    return json({
-      all,
-      complete: listed.complete,
-      drives: [
-        ...listed.drives.map((d) => ({ id: d.id, name: d.name, listed: true, selected: all || configured.has(d.id) })),
-        ...unlisted.map((d) => ({ id: d, name: d, listed: false, selected: true })),
-      ],
-    });
-  }
-
-  if (body!.drives === null) {
-    await setAccountConfig(engine, id, { shared_drives: null });
-    return json({ ok: true, all: true, drives: [] });
-  }
-  const chosen = [...new Set(body!.drives as string[])];
-  if (chosen.some((d) => !known.has(d))) return json({ error: "unknown_drive", message: "Pick shared drives from the list this account can read." }, 400);
-  const dropped = new Set(untick);
-  const next = [...chosen, ...unlisted.filter((d) => !dropped.has(d))];
-  if (next.length > MAX_SHARED_DRIVES) {
-    return json({ error: "too_many_drives", message: `At most ${MAX_SHARED_DRIVES} shared drives, counting the saved drives not in the current list; untick some.` }, 400);
-  }
-  await setAccountConfig(engine, id, { shared_drives: next });
-  const after = (await getAccount(engine, id))!.config["shared_drives"];
-  return json({ ok: true, all: false, drives: Array.isArray(after) ? after : [] });
-}
-
-/**
- * The Google Drive folders an account leaves out. GET drive-folders lists the
- * folders under `parent` (a folder id, or "root" for My Drive) and which are
- * excluded; POST drive-folders saves `folders`, the whole excluded set, as a
- * scope change (changeDriveScope) when it differs from the saved set. GET
- * drive-scope reports the revision, how many items it holds and a `digest` of
- * which; POST drive-scope/confirm with that `revision`, `count` and `digest`
- * lets the next run delete exactly those items, or answers 409.
- */
-async function driveScopeAction(req: Request, url: URL, id: string, action: string, deps: AdminConnectorDeps): Promise<Response | null> {
-  const allowed = action === "drive-folders" ? ["GET", "POST"] : [action === "drive-scope" ? "GET" : "POST"];
-  if (!allowed.includes(req.method)) return null;
-  if (!UUID_RE.test(id)) return json({ error: "invalid account id" }, 400);
-  if (!deps.status().enabled || deps.kek() === null) return disabled(deps);
-  const engine = deps.storage.engine();
-  const account = await getAccount(engine, id);
-  if (!account) return json({ error: "account_not_found" }, 404);
-  if (await memberOwned(engine, account)) return json(MEMBER_SOURCE, 409);
-  if (account.provider !== "google" || !account.services.includes(GOOGLE_DRIVE_SERVICE) || !deps.providers.get("google")) {
-    return json({ error: "no_drive", message: "Only a Google account connected with Drive has folders to leave out." }, 400);
-  }
-  const excluded = [...driveExcludedFolders(account)];
-  const revision = driveScopeRevision(account);
-
-  if (action === "drive-scope") {
-    const preview = revision > 0 ? await scopeHeldPreview(engine, id, revision) : null;
-    return json({ revision, excluded, held: preview?.held ?? 0, digest: preview?.digest ?? null });
-  }
-  if (action === "drive-scope/confirm") {
-    const body = await readBody(req);
-    const rev = body?.revision;
-    const count = body?.count;
-    const digest = body?.digest;
-    const valid = typeof rev === "number" && rev > 0 && Number.isSafeInteger(count) && (count as number) >= 0
-      && typeof digest === "string" && /^[0-9a-f]{64}$/.test(digest);
-    const confirmed = valid ? await confirmScopeDeletes(engine, id, rev, { held: count as number, digest }) : null;
-    if (confirmed === null) {
-      return json({ error: "stale_preview", message: "The held items changed since this was shown; check the count again." }, 409);
-    }
-    return json({ ok: true, confirmed });
-  }
-
-  if (account.status !== "active") return json({ error: "not_connected", message: "Reconnect the account before picking its folders." }, 409);
-  if (req.method === "GET") {
-    const parent = url.searchParams.get("parent") ?? "root";
-    if (!isSharedDriveId(parent)) return json({ error: "parent must be a folder id or root" }, 400);
-    const listed = await driveRead(account, deps, "folders", (client) => listDriveFolders(client, parent));
-    if (listed instanceof Response) return listed;
-    const out = new Set(excluded);
-    return json({
-      parent,
-      complete: listed.complete,
-      folders: listed.folders.map((f) => ({ ...f, excluded: out.has(f.id) })),
-      excluded,
-      revision,
-      max: MAX_EXCLUDED_FOLDERS,
-    });
-  }
-  const body = await readBody(req);
-  if (!body || !Array.isArray(body.folders) || !body.folders.every(isSharedDriveId)) {
-    return json({ error: "folders must be a list of folder ids" }, 400);
-  }
-  const chosen = [...new Set(body.folders as string[])];
-  if (chosen.length > MAX_EXCLUDED_FOLDERS) return json({ error: "too_many_folders", message: `Leave out at most ${MAX_EXCLUDED_FOLDERS} folders.` }, 400);
-  if (chosen.length === excluded.length && chosen.every((f) => excluded.includes(f))) {
-    return json({ ok: true, folders: excluded, revision, changed: false });
-  }
-  const next = await changeDriveScope(engine, id, chosen, new Date());
-  if (next === null) return json({ error: "account_not_found" }, 404);
-  return json({ ok: true, folders: chosen, revision: next, changed: true });
 }
 
 /**

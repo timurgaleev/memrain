@@ -20,6 +20,7 @@
  * a row that DOES exist under the other source.
  */
 import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -38,10 +39,13 @@ import { recallFact, forgetFact } from "../src/core/facts-recall.ts";
 import { purgeDeletedPages } from "../src/core/pages-purge.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { indexDocument } from "../src/core/indexer.ts";
+import { OAuthProvider } from "../src/core/oauth-provider.ts";
 import * as embedding from "../src/core/embedding.ts";
 import { writeDocumentTransaction } from "../src/core/indexer-tx.ts";
+import { syncTakesFromFence } from "../src/core/synthesis/takes-canon.ts";
 import { dispatchTool } from "../src/mcp/dispatch.ts";
 import type { AuthInfo } from "../src/core/auth-info.ts";
+import { readsExactly } from "./helpers/collections.ts";
 
 const A = "tenanta";
 const B = "tenantb";
@@ -491,13 +495,14 @@ describe("index `path` form is operator-only", () => {
 });
 
 describe("inline index strips gate-owned markers from every token holder", () => {
-  it("a token with no write source cannot plant embed_skip", async () => {
+  it("a token writing to the default source cannot plant embed_skip", async () => {
     const embed = spyOn(embedding, "embedText").mockImplementation(async () => new Array(1024).fill(0.1));
     try {
       const unscoped: AuthInfo = {
         token: "tok-unscoped",
         clientId: "client-unscoped",
         scopes: ["read", "write"],
+        sourceId: "default",
         isPublic: false,
       };
       const res = await dispatchTool(
@@ -517,6 +522,93 @@ describe("inline index strips gate-owned markers from every token holder", () =>
       expect(embed).toHaveBeenCalled();
     } finally {
       embed.mockRestore();
+    }
+  });
+});
+
+// Value: protects=a credential with no write source cannot replace the text of another source's indexed document;
+// fails_when=inline index runs unfenced for such a caller; why_new=only callers that name a source were covered.
+describe("inline index with no write source", () => {
+  it("leaves another source's document as it was", async () => {
+    const embed = spyOn(embedding, "embedText").mockImplementation(async () => new Array(1024).fill(0.1));
+    try {
+      const authInfo: AuthInfo = { token: "tok-none", clientId: "client-none", scopes: ["read", "write"], isPublic: false };
+      await indexDocument(storage, { sourcePath: "shared/report.md", text: "Original text of B.", sourceId: B });
+      await dispatchTool(storage, { name: "index", arguments: { sourcePath: "shared/report.md", text: "Overwritten text." } }, { authInfo });
+      const { rows } = await storage.engine().query<{ content: string }>(
+        `SELECT c.content FROM chunks c JOIN documents d ON d.id = c.document_id WHERE d.source_path = 'shared/report.md'`);
+      expect(rows.map((x) => x.content).join("")).toContain("Original text of B.");
+    } finally {
+      embed.mockRestore();
+    }
+  });
+});
+
+// Value: protects=a credential with no write source cannot delete, restore, revert, overwrite, append to, tag, untag,
+// unlink, forget, or change a take in another source's rows, while an ordinary key still can on its own; fails_when=one of these tools leaves the fail-closed
+// list, or the list starts refusing keys minted without a source; why_new=page_edit and page_rename alone were covered.
+describe("tools that change existing rows, over MCP with no write source", () => {
+  const TAKES = ["Prose", "<!--- memrain:takes:begin -->", "| # | claim | kind | who | weight | since | source |",
+    "|---|---|---|---|---|---|---|", "| 1 | First claim | take | world | 0.5 | | |", "<!--- memrain:takes:end -->"].join("\n");
+  async function seed(prefix: string, source: string): Promise<Array<[string, Record<string, unknown>]>> {
+    const slug = (name: string) => `${prefix}/${name}`;
+    for (const name of ["delete", "restore", "revert", "tagged", "put", "append"]) await putPage(storage, { slug: slug(name), markdown_body: "first", source_id: source });
+    await putPage(storage, { slug: slug("revert"), markdown_body: "second", source_id: source });
+    await deletePage(storage, slug("restore"), undefined, source);
+    await addTag(storage, slug("tagged"), "keep", source);
+    await addLink(storage, { source_slug: slug("tagged"), target_slug: slug("delete"), type: "mentions", source_id: source });
+    const fact = await addFact(storage, { entity_slug: slug("tagged"), fact: `${prefix} fact`, source_id: source, visibility: "world", written_by: "agent", written_by_principal: "client:other" });
+    await putPage(storage, { slug: slug("takes"), markdown_body: TAKES, source_id: source });
+    await syncTakesFromFence(storage.engine(), slug("takes"), TAKES);
+    const take = await storage.engine().query<{ take_key: string }>(`SELECT take_key FROM synth_takes WHERE source_ref = $1`, [slug("takes")]);
+    return [
+      ["page_put", { slug: slug("put"), markdown_body: "over" }],
+      ["page_append", { slug: slug("append"), content: "over" }],
+      ["add_tag", { slug: slug("put"), tag: "over" }],
+      ["put_raw_data", { slug: slug("put"), source: "x", data: { a: 1 } }],
+      ["set_take_status", { take_key: take.rows[0]!.take_key, status: "rejected" }],
+      ["takes_add", { slug: slug("takes"), expected_version: 1, claim: "Added", kind: "take", holder: "world" }],
+      ["takes_resolve", { slug: slug("takes"), expected_version: 2, row_num: 1, quality: "correct", value: 1 }],
+      ["takes_update", { slug: slug("takes"), expected_version: 3, row_num: 1, claim: "Revised" }],
+      ["remove_tag", { slug: slug("tagged"), tag: "keep" }],
+      ["unlink", { source_slug: slug("tagged"), target_slug: slug("delete"), type: "mentions" }],
+      ["forget_fact", { id: Number(fact.id) }],
+      ["page_revert", { slug: slug("revert"), version: 1 }],
+      ["page_restore", { slug: slug("restore") }],
+      ["page_delete", { slug: slug("delete") }],
+    ];
+  }
+
+  it("refuses each of them, naming the missing write source", async () => {
+    const authInfo: AuthInfo = { token: "tok-none", clientId: "client-none", scopes: ["read", "write"], isPublic: false };
+    for (const [name, args] of await seed("no-source", B)) {
+      const text = (await dispatchTool(storage, { name, arguments: args }, { authInfo })).content[0]!.text;
+      expect({ name, refused: text.includes("no write source") }).toEqual({ name, refused: true });
+    }
+    expect((await getPage(storage, "no-source/delete", [B]))?.deleted_at).toBeNull();
+    expect((await getPage(storage, "no-source/revert", [B]))?.markdown_body).toBe("second");
+    expect((await getPage(storage, "no-source/put", [B]))?.markdown_body).toBe("first");
+    expect(await getPage(storage, "no-source/restore", [B])).toBeNull();
+  });
+
+  it("lets a key and an OAuth client minted without naming a source change their own pages", async () => {
+    const provider = new OAuthProvider({ engine: storage.raw() });
+    await storage.raw().query(
+      `INSERT INTO access_tokens (name, token_hash, scopes, permissions) VALUES ('laptop', $1, ARRAY['read','write'], '{}'::jsonb)`,
+      [createHash("sha256").update("memrain_laptop").digest("hex")]);
+    const client = await provider.registerClientManual("desktop", ["client_credentials"], "read write", []);
+    const oauth = await provider.exchangeClientCredentials(client.clientId, client.clientSecret!, "read write");
+    // A take is changed only on a page its key also reads.
+    await readsExactly(storage.engine(), { kind: "token", id: "laptop" }, ["default"]);
+    await readsExactly(storage.engine(), { kind: "client", id: client.clientId }, ["default"]);
+    for (const [prefix, token] of [["pat", "memrain_laptop"], ["oauth", oauth.access_token]] as const) {
+      const authInfo: AuthInfo = { ...await provider.verifyAccessToken(token), isPublic: false };
+      for (const [name, args] of await seed(prefix, "default")) {
+        const r = await dispatchTool(storage, { name, arguments: args }, { authInfo });
+        expect({ prefix, name, text: r.isError ? r.content[0]!.text : "ok" }).toEqual({ prefix, name, text: "ok" });
+      }
+      expect((await getPage(storage, `${prefix}/revert`))?.markdown_body).toBe("first");
+      expect(await getPage(storage, `${prefix}/delete`)).toBeNull();
     }
   });
 });

@@ -395,10 +395,17 @@ What happens on each run:
    and anything that reads like instructions to an AI is marked.
 5. **It follows deletions, carefully.** A mail you delete at the provider is
    deleted in the brain too, but recoverably at first. If one run would delete
-   an unusual amount, it holds the deletions and asks you instead. Old pages
+   an unusual amount, it holds the deletions and asks you instead. Confirming
+   deletes the number the page showed you; if more arrived in the meantime,
+   nothing is deleted and the page shows the new number. Old pages
    go after a retention window (180 days for mail and chats, 365 for calendars
    and meetings), unless you edited them yourself. A Gmail account can load and
    keep up to 10 years of mail when you choose that on its card.
+
+What you do with an account on the Sources page (sync on or off, retry,
+confirm or keep held deletions, disconnect, delete its data, change what it
+reads) leaves a row in the `connector_audit` table. The rows hold counts and
+settings, never the name of a calendar, channel, site, repository or folder.
 
 Embedding the new pages costs a little, so syncing needs a daily budget. The
 whole switch-on order is in [connectors/ENABLE.md](./connectors/ENABLE.md).
@@ -585,7 +592,13 @@ A few that are easy to miss:
 - `page_get` with `version` reads that stored body, compiled truth and hash,
   with `written_at` and `current_version` identifying the snapshot. Page title
   and identity metadata remain current; current access and quarantine rules
-  still apply. A missing snapshot returns `version_not_found`.
+  still apply. A missing snapshot returns `version_not_found`. An old body
+  is read by the owner, and by a caller for a page in a source it holds or
+  writes. Nobody whom a folder rule in that source closes may read one: the
+  rules judge a page by where it is now, and a version does not say where it
+  was written. `page_versions` with `include_body` follows the same rule, and
+  `page_revert` is refused under such a folder rule. The public bearer reads
+  no old body.
   `known_as_of` (an ISO time) instead reads the latest version written by
   then; a time before the first version returns `version_not_found`. Only the
   owner reading without folder restrictions may use it.
@@ -618,7 +631,8 @@ A few that are easy to miss:
   within your write grant. CLI: `memrain rename <from> <to> --expected-version N
   [--source ID]`.
 - `page_versions` returns version metadata by default; `include_body:true`
-  adds authorized snapshots. `page_list` keeps its full-body default and
+  adds the snapshots, for the callers who may read an old body (above).
+  `page_list` keeps its full-body default and
   accepts `include_body:false` for metadata only. `get_chunks` returns at most
   200 chunks; when `truncated` is true, increase `from_index` by the number
   returned to read the next portion.

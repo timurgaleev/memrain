@@ -39,6 +39,7 @@ import { connectorPageSql } from "../connectors/page-kind.ts";
 import {
   EXTRACTION_ELIGIBLE_TYPES,
   FACTS_EXTRACT_VERSION,
+  factsReadVersion,
   ON_WRITE_WRITER,
   extractFactsForPage,
   factsExtractionEnabled,
@@ -431,20 +432,21 @@ export async function extractAndRecordPage(
       docId, phase: opts.phase, contentHash: page.content_hash, model: opts.model, kind: parkKind,
     });
   }
-  if (r.absorbed === null && declined === 0) await clearSynthFailure(storage.engine(), docId, opts.phase);
+  if (r.absorbed === null && declined === 0 && !r.held) await clearSynthFailure(storage.engine(), docId, opts.phase);
   // Facts that failed to write were never persisted: the page is not
   // empty, so it must stay open for the next run rather than be memoized.
   if (r.factsFailed > 0) errors.push(`${r.factsFailed} extracted fact(s) failed to write`);
   // A clean read is watermarked against the body it read, so an edit
-  // re-opens the page; `zero_yield` when it wrote nothing new.
-  if (r.absorbed !== null || r.factsFailed > 0 || declined > 0) return { result: r, errors, recorded: null, parked: parkKind !== null };
+  // re-opens the page; `zero_yield` when it wrote nothing new. A held page was
+  // not read, or its facts were dropped: it stays open until it is released.
+  if (r.held || r.absorbed !== null || r.factsFailed > 0 || declined > 0) return { result: r, errors, recorded: null, parked: parkKind !== null };
   const outcome = r.factsWritten === 0 ? "zero_yield" : "extracted";
   await storage.engine().query(
     `INSERT INTO facts_backfill_scans
        (source_id, slug, content_hash, extractor_version, outcome, facts_skipped, model_id)
      VALUES ($1, $2, $3, $4, $5, $6, $7)
      ON CONFLICT DO NOTHING`,
-    [page.source_id, page.slug, page.content_hash, FACTS_EXTRACT_VERSION, outcome, r.factsSkipped, opts.model],
+    [page.source_id, page.slug, page.content_hash, factsReadVersion(page.type), outcome, r.factsSkipped, opts.model],
   );
   return { result: r, errors, recorded: outcome, parked: false };
 }

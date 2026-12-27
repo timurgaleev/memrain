@@ -34,7 +34,6 @@ import {
   effectiveWriteSourceIdForIngress,
   isNoSourceSentinel,
   parsePrincipalRef,
-  tenantFailClosedEnabled,
 } from "../core/auth-info.ts";
 import { InvalidTokenError, OAuthProvider, type PrincipalGrant } from "../core/oauth-provider.ts";
 import { LEGACY_HEADER_PREFIX } from "../core/brand.ts";
@@ -304,7 +303,7 @@ export async function handleIngestRoute(
     !("ambiguous" in headers) &&
     (headers["content-type"] || req.headers.get("content-type") || "").toLowerCase().startsWith(TRANSCRIPT_PUSH_CONTENT_TYPE);
   // The larger cap is buffered only for a client that may write somewhere.
-  if (pushingTranscript && isNoSourceSentinel(effectiveWriteSourceIdForIngress(auth, { failClosed: tenantFailClosedEnabled() }))) {
+  if (pushingTranscript && isNoSourceSentinel(effectiveWriteSourceIdForIngress(auth, { failClosed: true }))) {
     return err(403, "permission_denied", "no write source is granted to this client for POST /ingest");
   }
   if (pushingTranscript) {
@@ -386,12 +385,11 @@ export async function handleIngestRoute(
   }
 
   // Tenancy: the event is stamped with the CALLER's write source — a webhook
-  // client can never direct a capture into another tenant's source. Same
-  // fail-closed floor as the MCP write path: under MEMRAIN_TENANT_FAIL_CLOSED a
-  // scopeless authenticated client is rejected instead of falling through to
-  // the shared 'default' tenant.
+  // client can never direct a capture into another tenant's source. Fails closed
+  // as page_put does: a client with no write source is refused here, not later
+  // in the job.
   const writeSourceRaw = effectiveWriteSourceIdForIngress(auth, {
-    failClosed: tenantFailClosedEnabled(),
+    failClosed: true,
   });
   if (isNoSourceSentinel(writeSourceRaw)) {
     return err(
@@ -601,7 +599,7 @@ async function handleTranscriptPush(deps: IngestRouteDeps, auth: AuthInfo, buf: 
   if (looksBinary(buf)) {
     return err(415, "binary_content", "a transcript push takes a JSONL session log; the body is a binary file");
   }
-  const writeSourceRaw = effectiveWriteSourceIdForIngress(auth, { failClosed: tenantFailClosedEnabled() });
+  const writeSourceRaw = effectiveWriteSourceIdForIngress(auth, { failClosed: true });
   if (isNoSourceSentinel(writeSourceRaw)) {
     return err(403, "permission_denied", "no write source is granted to this client for POST /ingest");
   }
@@ -736,7 +734,7 @@ async function liveWriteAuth(storage: Storage, rawPrincipal: unknown, sourceId: 
   if (!hasScope(auth.scopes, "write")) {
     throw new UnrecoverableJobError(`refused: ${job}: the credential no longer holds the write scope`);
   }
-  const writeSource = effectiveWriteSourceIdForIngress(auth, { failClosed: tenantFailClosedEnabled() });
+  const writeSource = effectiveWriteSourceIdForIngress(auth, { failClosed: true });
   if (isNoSourceSentinel(writeSource) || (writeSource ?? "default") !== sourceId) {
     throw new UnrecoverableJobError(`refused: ${job}: the credential no longer writes to the job's source`);
   }

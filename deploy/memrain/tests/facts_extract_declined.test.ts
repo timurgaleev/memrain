@@ -110,6 +110,27 @@ describe("declined windows", () => {
     expect(r.absorbed).toBeNull();
   });
 
+  // Value: protects=the backoff's retry of a page with a declined passage pays for that passage only; fails_when=the
+  // declined window and its readable half are sent again, or the page never counts as read once the passage is accepted;
+  // why_new=the cases above read a page once.
+  it("on the retry reads only the half the model declined", async () => {
+    const body = `${QUIET}\n\n${TOUCHY}`;
+    await putPage(storage, { slug: "notes/mixed", markdown_body: body });
+    const read = (sonnetFn: SonnetFn) => extractFactsForPage(storage, { slug: "notes/mixed", type: "note", body, sonnetFn, observationDate: null, modelId: MODEL });
+    await read(filtering().fn);
+    const again = filtering();
+    expect((await read(again.fn)).declinedRanges).toHaveLength(1);
+    expect(again.users).toHaveLength(1);
+    expect(again.users[0]).toContain("SENSITIVE PASSAGE");
+    expect(again.users[0]).not.toContain("Alice reviewed");
+    // The model takes the passage: the page is read, and nothing of it is sent again.
+    let calls = 0;
+    const accepting: SonnetFn = async () => { calls += 1; return answer("The passage was read."); };
+    expect((await read(accepting)).declinedRanges).toBeUndefined();
+    await read(accepting);
+    expect(calls).toBe(1);
+  });
+
   // Value: protects=extract_facts says why a refused text came back empty; fails_when=a refusal reads as a quiet turn.
   it("reports a declined on-demand extraction as model_declined", async () => {
     const { fn } = filtering();
@@ -136,10 +157,10 @@ describe("declined windows", () => {
     // Parked: the next run does not pay for it again.
     await conversationFactsBackfillPhase(storage, { sonnetFn: fn, modelId: MODEL });
     expect(users).toHaveLength(3);
-    // After the backoff the page is read again, despite the fact the partial read wrote.
+    // After the backoff the declined half is asked for again, despite the fact the partial read wrote.
     await storage.engine().query("UPDATE synth_failures SET next_eligible_at = now() - interval '1 minute' WHERE phase = 'facts-backfill'");
     await conversationFactsBackfillPhase(storage, { sonnetFn: fn, modelId: MODEL });
-    expect(users).toHaveLength(6);
+    expect(users).toHaveLength(4);
   });
 
   it("splits at the paragraph break nearest the middle", () => {

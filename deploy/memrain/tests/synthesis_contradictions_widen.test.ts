@@ -19,6 +19,13 @@ import {
   wilsonInterval,
   type CandidatePair,
 } from "../src/core/synthesis/contradictions.ts";
+import { dispatchTool } from "../src/mcp/dispatch.ts";
+import { listProbedContradictions } from "../src/core/insights.ts";
+import { putPage } from "../src/core/pages.ts";
+import { registerSource } from "../src/core/sources.ts";
+import { addMember } from "../src/core/members.ts";
+import { addRule, setFolderRulesEnabled } from "../src/core/folder-rules.ts";
+import { runWithIsolation } from "../src/core/member-isolation.ts";
 import type { SonnetFn } from "../src/core/llm/sonnet.ts";
 
 let tmp: string;
@@ -62,7 +69,7 @@ async function seedTake(key: string, docId: string, claim: string, domain: strin
 }
 
 async function seedDoc(id: string): Promise<void> {
-  await engine.query(`INSERT INTO documents (id, source_path) VALUES ($1, $2)`, [
+  await engine.query(`INSERT INTO documents (id, source_path, source_id) VALUES ($1, $2, 'default')`, [
     id,
     `/vault/${id}.md`,
   ]);
@@ -151,6 +158,98 @@ describe("widened default pairs", () => {
     expect(rows[0]?.a_kind).toBe("take");
     expect(rows[0]?.b_kind).toBe("fact");
     expect(rows[0]?.resolution_kind).toBe("supersede");
+  });
+});
+
+describe("the source of a take", () => {
+  const CLAIM = "acme corp will dominate the market";
+
+  /** A canonical take: its source_ref is a page slug, and no document has that id. */
+  async function seedPageTake(key: string, slug: string, claim = CLAIM, domain: string | null = null): Promise<string> {
+    await putPage(storage, { slug, markdown_body: "the page of a take", source_id: "team-x" });
+    const r = await engine.query<{ id: string }>(
+      `INSERT INTO synth_takes (take_key, source_ref, source_hash, prompt_version, claim_text, domain, model_id, row_num)
+       VALUES ($1, $2, 'h', 'v1', $3, $4, 'm', 1) RETURNING id::text AS id`, [key, slug, claim, domain]);
+    return r.rows[0]!.id;
+  }
+  const seedFact = (sourceId: string) => engine.query(
+    `INSERT INTO entity_facts (entity_slug, fact, written_by, source_id, visibility) VALUES ('companies/acme-corp', $1, 'test', $2, 'world')`,
+    [`acme corp shut down (${sourceId})`, sourceId]);
+  const stored = async () => (await engine.query<{ source_id: string; b_text: string }>(
+    `SELECT source_id, b_text FROM synth_contradictions ORDER BY id`)).rows;
+
+  beforeEach(async () => { await registerSource(engine, { id: "team-x", kind: "vault", pathPrefix: "/team-x" }); });
+
+  // Value: protects=a take is paired only inside the source that owns it; fails_when=the owner is read from a document
+  // named like the take's page slug, so every page take counts as the default source's; why_new=the takes above name documents.
+  it("pairs a page's take with facts of the page's own source only", async () => {
+    await seedPageTake("tk-page", "notes/acme-view");
+    await seedFact("default");
+    expect((await probeContradictionsPhase(engine, { sonnetFn: countingSonnet(POSITIVE).fn })).pairsScanned).toBe(0);
+    await seedFact("team-x");
+    await probeContradictionsPhase(engine, { sonnetFn: countingSonnet(POSITIVE).fn });
+    expect(await stored()).toEqual([{ source_id: "team-x", b_text: "acme corp shut down (team-x)" }]);
+    expect(await listProbedContradictions(storage, { sourceIds: ["team-x"] })).toHaveLength(1);
+  });
+
+  it("skips a take that has no owner source, and stamps a pair of page takes with their source", async () => {
+    await seedTake("tk-gone", "no-such-document", CLAIM, "business");
+    await seedTake("tk-gone-2", "no-such-document-2", "acme corp will fade", "business");
+    await seedFact("default");
+    expect((await probeContradictionsPhase(engine, { sonnetFn: countingSonnet(POSITIVE).fn })).pairsScanned).toBe(0);
+    await seedPageTake("tk-p1", "notes/one", "rates will fall", "macro");
+    await seedPageTake("tk-p2", "notes/two", "rates will rise", "macro");
+    await probeContradictionsPhase(engine, { sonnetFn: countingSonnet(POSITIVE).fn });
+    expect((await stored()).map((r) => r.source_id)).toEqual(["team-x"]);
+  });
+
+  // Value: protects=a finding the old rule stored under the wrong source is neither served nor kept; fails_when=the
+  // reader trusts the stored source_id of a take side, or the probe leaves the row for other readers.
+  it("does not serve a stored finding whose take belongs to another source, and the next probe removes it", async () => {
+    await seedPageTake("tk-old", "notes/acme-view");
+    await engine.query(`INSERT INTO entity_facts (id, entity_slug, fact, written_by, visibility) VALUES (1, 'people/x', 'one', 't', 'world'), (2, 'people/y', 'two', 't', 'world')`);
+    await engine.query(
+      `INSERT INTO synth_contradictions (pair_key, a_ref, a_kind, a_text, b_ref, b_kind, b_text, severity, axis, confidence, resolution_command, source_id, prompt_version, model_id)
+       VALUES ('old', 'tk-old', 'take', $1, '1', 'fact', 'acme corp shut down', 'high', 'x', 0.9, '', 'default', 'v0', 'm'),
+              ('facts', '1', 'fact', 'one', '2', 'fact', 'two', 'high', 'x', 0.9, '', 'default', 'v0', 'm')`, [CLAIM]);
+    for (const opts of [{}, { sourceIds: ["default"] }, { sourceIds: ["default"], remote: true }]) {
+      expect((await listProbedContradictions(storage, opts)).map((r) => r.a_text)).toEqual(["one"]);
+    }
+    await probeContradictionsPhase(engine, { sonnetFn: countingSonnet(NEGATIVE).fn });
+    expect((await stored()).map((r) => r.b_text)).toEqual(["two"]);
+  });
+
+  // Value: protects=a take side passes the folder rules and the owner-only lineage as a fact side does; fails_when=the
+  // reader tests fact and page sides alone, or passes a take_key where the SQL tests want a row id.
+  it("withholds a take side a folder rule or an owner-only origin closes to the caller", async () => {
+    const id = await seedPageTake("tk-shut", "closed/acme-view");
+    await seedFact("team-x");
+    await probeContradictionsPhase(engine, { sonnetFn: countingSonnet(POSITIVE).fn });
+    const read = (remote: boolean) => listProbedContradictions(storage, { sourceIds: ["team-x"], ...(remote ? { remote } : {}) });
+    expect(await read(true)).toHaveLength(1);
+
+    // A take held by a person is read by the credentials that may read that holder, as in list_takes.
+    const found = async (takesHolders?: string[]) => (JSON.parse((await dispatchTool(storage, { name: "find_contradictions", arguments: {} }, {
+      authInfo: { token: "t", clientId: "c", scopes: ["read"], isPublic: false, sourceId: "team-x", ...(takesHolders ? { takesHolders } : {}) },
+    })).content[0]!.text) as { probed: unknown[] }).probed.length;
+    expect(await found()).toBe(1);
+    await engine.query(`UPDATE synth_takes SET holder = 'people/alice' WHERE id = $1`, [id]);
+    expect(await found()).toBe(0);
+    expect(await found(["world", "people/alice"])).toBe(1);
+
+    const who = { actor: "test", via: "cli" } as const;
+    await addMember(engine, "alice", {}, who);
+    await addRule(engine, { source: "team-x", prefix: "closed/", readers: ["member:alice"] }, who);
+    await setFolderRulesEnabled(engine, true, who, { MEMRAIN_INTERNAL_TOKEN: "test-internal" });
+    const as = (identity: string[]) => runWithIsolation(null, { identity, revision: 1 }, () => read(true));
+    expect(await as(["member:alice"])).toHaveLength(1);
+    expect(await as([])).toHaveLength(0);
+
+    await registerSource(engine, { id: "vault-o", kind: "vault", pathPrefix: "/vault-o" });
+    await engine.query(`UPDATE sources SET owner_only = true WHERE id = 'vault-o'`);
+    await engine.query(`INSERT INTO derived_origins (row_kind, row_id, origin_source_id) VALUES ('take', $1, 'vault-o')`, [id]);
+    expect(await read(true)).toHaveLength(0);
+    expect(await read(false)).toHaveLength(1);
   });
 });
 

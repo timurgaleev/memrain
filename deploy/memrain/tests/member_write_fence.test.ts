@@ -4,7 +4,8 @@
  * putPage only judges a caller that names a write source, so a key with no
  * write source (an unbound PAT, the owner's unscoped key, the public bearer)
  * used to overwrite, append to, delete, restore and revert a member's page it
- * cannot even read. The local operator path (no authInfo) keeps writing.
+ * cannot even read. Such a key now has no page write at all. The local operator
+ * path (no authInfo) keeps writing.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { storageEngines } from "./helpers/storage-engines.ts";
@@ -33,7 +34,6 @@ const cred = (clientId: string, extra: Partial<AuthInfo> = {}): AuthInfo => ({
 const unbound = cred("old-pat");
 const ownerUnscoped = cred("tom-laptop", { memberId: "tom" });
 const ownerDefault = cred("claude-web", { memberId: "tom", sourceId: "default", allowedSources: ["default"] });
-const zoeUnscoped = cred("zoe-phone", { memberId: "zoe" });
 const zoeScoped = cred("zoe-laptop", { memberId: "zoe", sourceId: "person-zoe", allowedSources: ["person-zoe"] });
 
 for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) describe(`member write fence (${engine.name})`, () => {
@@ -111,10 +111,10 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     refused(await call("link", { source_slug: "notes/shared", target_slug: "Notes/Zoe Secret", type: "mentions" }, { authInfo: unbound }));
     const links = async () => (await db.storage.engine().query(`SELECT 1 FROM links WHERE target_slug = $1`, [SLUG])).rows;
     expect(await links()).toHaveLength(0);
-    // One the operator made stays, and unlink says no more than that it removed nothing.
+    // One the operator made stays: a key with no write source has no unlink.
     await addLink(db.storage, { source_slug: "notes/shared", target_slug: SLUG, type: "mentions" });
     const un = await call("unlink", { source_slug: "notes/shared", target_slug: "Notes/Zoe Secret", type: "mentions" }, { authInfo: unbound });
-    expect(un).toMatchObject({ isError: false, body: { removed: 0 } });
+    refused(un);
     expect(await links()).toHaveLength(1);
   });
 
@@ -203,9 +203,10 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
   });
 
   it("lets the member's own keys write its pages", async () => {
-    const put = await call("page_put", { slug: SLUG, markdown_body: "BY-ZOE" }, { authInfo: zoeUnscoped });
+    const put = await call("page_put", { slug: SLUG, markdown_body: "BY-ZOE" }, { authInfo: zoeScoped });
     expect(put.isError).toBe(false);
-    const append = await call("page_append", { slug: CONNECTOR_SLUG, content: "MORE" }, { authInfo: zoeUnscoped });
+    const append = await call("page_append", { slug: CONNECTOR_SLUG, content: "MORE" },
+      { authInfo: cred("zoe-mail", { memberId: "zoe", sourceId: connectorSource, allowedSources: [connectorSource] }) });
     expect(append.isError).toBe(false);
     const scoped = await call("page_append", { slug: SLUG, content: "SCOPED" }, { authInfo: zoeScoped });
     expect(scoped.isError).toBe(false);
@@ -214,7 +215,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
   });
 
   it("leaves an unbound key's writes to shared pages alone", async () => {
-    const put = await call("page_put", { slug: "notes/shared", markdown_body: "SHARED" }, { authInfo: unbound });
+    const put = await call("page_put", { slug: "notes/shared", markdown_body: "SHARED" }, { authInfo: { ...unbound, sourceId: "default" } });
     expect(put.isError).toBe(false);
     expect((await row("notes/shared"))?.source_id).toBe("default");
   });

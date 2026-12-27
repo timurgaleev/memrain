@@ -972,6 +972,7 @@ const CONNECT_ERRORS: Record<string, string> = {
   service_not_granted: "Microsoft no longer grants a service this account already reads (its consent was withdrawn), so nothing was changed. Use Add OneDrive or Add SharePoint on the account's row: it asks again for every service the account reads.",
   invalid_source_id: "Pick a name with letters or numbers that does not start with “m-”.",
   source_exists: "A source already has that name. Pick another one.",
+  stale_preview: "More changes arrived while you were looking. The number is updated; check it and choose again.",
   stale_plan: "The contacts changed since you looked. Check the new numbers, then start.",
   account_changed: "This account changed since you looked, so nothing was changed. Check it again, then save.",
   history_fixed: "Older mail cannot be added to this account: it was connected before Memrain recorded how far back it had read.",

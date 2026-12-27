@@ -173,9 +173,13 @@ export function ingressRefusal(
 /**
  * Write tools that refuse an authenticated caller with no write source
  * whatever MEMRAIN_TENANT_FAIL_CLOSED says: their unscoped fallback would
- * reach every source's rows.
+ * reach every source's rows. An ordinary key or OAuth client carries `default` when none is named.
  */
-const FAIL_CLOSED_WRITE_TOOLS: ReadonlySet<string> = new Set(["loops_update", "correct"]);
+const FAIL_CLOSED_WRITE_TOOLS: ReadonlySet<string> = new Set([
+  "loops_update", "correct", "page_put", "page_append", "page_delete", "page_restore", "page_revert", "index",
+  "unlink", "add_tag", "remove_tag", "put_raw_data", "forget_fact",
+  "set_take_status", "takes_add", "takes_update", "takes_resolve",
+]);
 
 /**
  * The per-credential gates dispatch applies before any handler runs, in the

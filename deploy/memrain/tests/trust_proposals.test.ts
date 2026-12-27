@@ -119,7 +119,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
 
   it("add_fact reports the contested replacement to the agent", async () => {
     const old = await addFact(db.storage, { entity_slug: "people/hal", fact: "Hal lives in Oslo", written_by_principal: "operator", visibility: "world" });
-    const auth = { token: "t", clientId: "bot", scopes: ["read", "write"], isPublic: false };
+    const auth = { token: "t", clientId: "bot", scopes: ["read", "write"], isPublic: false, sourceId: "default" };
     const r = await dispatchTool(db.storage, { name: "add_fact", arguments: { entity_slug: "people/hal", fact: "Hal lives in Bergen", visibility: "world", replaces: old.id } }, { authInfo: auth as never });
     const body = JSON.parse(r.content[0]!.text);
     expect(body.replaced).toBe(false);
@@ -130,7 +130,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
 
   it("an agent's forget of an owner fact files a forget proposal and forgets nothing; accepting forgets it", async () => {
     const owned = await addFact(db.storage, { entity_slug: "people/ivy", fact: "Ivy lives in Rome", written_by_principal: "operator", visibility: "world" });
-    const auth = { token: "t", clientId: "bot", scopes: ["read", "write"], isPublic: false };
+    const auth = { token: "t", clientId: "bot", scopes: ["read", "write"], isPublic: false, sourceId: "default" };
     const forget = async () => {
       const r = await dispatchTool(db.storage, { name: "forget_fact", arguments: { id: owned.id, reason: "wrong" } }, { authInfo: auth as never });
       return { isError: r.isError === true, body: JSON.parse(r.content[0]!.text) };
@@ -157,7 +157,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
   });
 
   it("an agent forgetting its own copy of a claim the owner also wrote files a proposal on the owner's copy and withdraws nothing", async () => {
-    const auth = { token: "t", clientId: "bot", scopes: ["read", "write"], isPublic: false };
+    const auth = { token: "t", clientId: "bot", scopes: ["read", "write"], isPublic: false, sourceId: "default" };
     const owned = await addFact(db.storage, { entity_slug: "people/kai", fact: "Kai lives in Oslo", written_by_principal: "operator", visibility: "world" });
     const mine = await addFact(db.storage, { entity_slug: "people/kai", fact: "kai lives  in Oslo", written_by_principal: "client:bot", visibility: "world", source_slug: "notes/kai-bot" });
     expect(mine.id).not.toBe(owned.id);
@@ -190,7 +190,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
   });
 
   it("an agent forgets its own fact at once, and rejecting a forget proposal keeps the fact", async () => {
-    const auth = { token: "t", clientId: "bot", scopes: ["read", "write"], isPublic: false };
+    const auth = { token: "t", clientId: "bot", scopes: ["read", "write"], isPublic: false, sourceId: "default" };
     const mine = await addFact(db.storage, { entity_slug: "people/jo", fact: "Jo likes jazz", written_by_principal: "client:bot", visibility: "world" });
     const r = await dispatchTool(db.storage, { name: "forget_fact", arguments: { id: mine.id } }, { authInfo: auth as never });
     expect(JSON.parse(r.content[0]!.text).forgotten).toBe(true);
@@ -209,7 +209,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const hidden = await addFact(db.storage, { entity_slug: "people/max", fact: "Max moved to Riga", written_by_principal: "operator", visibility: "world" });
     await e.query(`INSERT INTO derived_origins (row_kind, row_id, origin_source_id) VALUES ('fact', $1, 'own-mail')`, [String(hidden.id)]);
     const mine = await addFact(db.storage, { entity_slug: "people/max", fact: "max moved to riga", written_by_principal: "client:bot", visibility: "world" });
-    const auth = { token: "t", clientId: "bot", scopes: ["read", "write"], isPublic: false };
+    const auth = { token: "t", clientId: "bot", scopes: ["read", "write"], isPublic: false, sourceId: "default" };
     const r = await dispatchTool(db.storage, { name: "forget_fact", arguments: { id: mine.id } }, { authInfo: auth as never });
     expect(r.isError).toBeFalsy();
     expect(r.content[0]!.text).not.toContain(String(hidden.id));

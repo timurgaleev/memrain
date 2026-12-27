@@ -45,15 +45,16 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { query.mockRestore(); }
   });
 
-  it("returns explicit version bodies only inside the existing read grant", async () => {
-    const r = await call("page_versions", { slug: "notes/versions", include_body: true }, { authInfo: auth });
+  it("returns explicit version bodies only inside the existing write source", async () => {
+    const r = await call("page_versions", { slug: "notes/versions", include_body: true }, { authInfo: { ...auth, scopes: ["read", "write"] } });
     expect(r.versions[0]).toMatchObject({ body_snapshot: "Second version", compiled_truth_snapshot: { summary: "Second version" } });
     const foreign = await call("page_versions", { slug: "notes/versions", include_body: true }, {
       authInfo: { ...auth, sourceId: "bounds-b", allowedSources: ["bounds-b"] },
     });
     expect(foreign.versions).toEqual([]);
-    const redacted = await call("page_versions", { slug: "notes/versions", include_body: true }, { isPublic: true });
-    expect(JSON.stringify(redacted)).not.toContain("Second version");
+    const pub = await dispatchTool(db.storage, { name: "page_versions", arguments: { slug: "notes/versions", include_body: true } }, { isPublic: true });
+    expect(JSON.stringify(pub)).toContain("permission_denied");
+    expect(JSON.stringify(pub)).not.toContain("Second version");
   });
 
   it("keeps listing bodies by default but can omit them in the database read", async () => {

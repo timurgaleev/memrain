@@ -4,19 +4,21 @@
  * The operator's chat (admin panel) reads as the brain owner; a member's
  * chat reads its personal source and its groups' sources (in collections mode:
  * every source placed in its ceiling). Either loses the
- * other members' personal sources. A stored answer and a share link quote
+ * other members' personal sources, and a member that is not the owner loses
+ * the owner-only sources, also off a team brain. A stored answer and a share link quote
  * rows read at answer time, so both are checked again against the owner's
  * current access before they are shown: an answer that cites a row the owner
  * can no longer read is withheld.
  *
- * On a brain that is not a team brain nothing here narrows or withholds.
+ * On a brain that is not a team brain and holds no owner-only source nothing
+ * here narrows or withholds.
  */
 import type { Engine } from "../engine/interface.ts";
 import { readBrainAccess } from "../caller-access.ts";
 import { memberAccess } from "../members.ts";
 import { ACCESS_STATE_COLUMN, memberAppSources, parseAccessState } from "../collection-access.ts";
 import { andMemberLineage, isolationFor, narrowMemberScope, readMemberSources, runWithIsolation, worldOrOwnSql, type MemberIsolation } from "../member-isolation.ts";
-import { closedPageSlugs, fenceOwnerOnlyHits } from "../owner-only.ts";
+import { closedPageSlugs, fenceOwnerOnlyHits, narrowOwnerOnlyScope, ownerOnlyLineageSql } from "../owner-only.ts";
 import { andFolderDoc, andFolderSlug, folderClosedPlaces, resolveFolderAccess, type FolderAccess } from "../folder-access.ts";
 import { takeOwnerFilterSql } from "../synthesis/takes-owner.ts";
 import type { ChatCitation, ChatOwner } from "./store.ts";
@@ -29,6 +31,8 @@ export interface ChatOwnerAccess {
   readSources: string[] | undefined;
   /** The owner reads as a member (remote), not as the brain owner. */
   remote: boolean;
+  /** An owner-only source is closed to this owner, so its stored answers are checked off a team brain too. */
+  ownerOnlyClosed?: boolean;
   /** False when the owner is a member that may no longer read at all (disabled, removed, missing). */
   live: boolean;
 }
@@ -54,11 +58,12 @@ export async function chatOwnerAccess(engine: Engine, key: string): Promise<Chat
   // Collections are the only access model; an unreadable or other state reads nothing (fail closed).
   const state = parseAccessState(row.rows[0]?.access_state);
   if (state?.model !== "collections") return { isolation: null, folder: null, readSources: [], remote: true, live: false };
-  const granted = await memberAppSources(engine, id);
   const owner = id === brain.ownerMember;
+  // A source marked owner-only after it was shared leaves the member's set here, as in MCP dispatch.
+  const granted = narrowOwnerOnlyScope(await memberAppSources(engine, id), brain, !owner);
   const isolation = isolationFor(ms, { member: id, owner }, granted, brain.allSources);
   const folder = brain.folderRulesActive ? await resolveFolderAccess(engine, { member: id, owner }) : null;
-  return { isolation, folder, readSources: narrowMemberScope(granted, isolation, brain.allSources), remote: !owner, live: true };
+  return { isolation, folder, readSources: narrowMemberScope(granted, isolation, brain.allSources), remote: !owner, ownerOnlyClosed: !owner && brain.ownerOnlySources.length > 0, live: true };
 }
 
 /**
@@ -89,10 +94,10 @@ export function isolatedChatOwner(owner: ChatOwner, access: ChatOwnerAccess): Ch
   return access.readSources === undefined ? owner : { ...owner, readSources: access.readSources };
 }
 
-/**
- * Whether every row an answer cites is still readable by its owner. Always
- * true off a team brain (stored answers there show as they always have).
- */
+/** Nothing narrows this owner, so its stored answers show as they always have. */
+const unrestricted = (a: ChatOwnerAccess): boolean => a.isolation === null && a.folder === null && a.ownerOnlyClosed !== true;
+
+/** Whether every row an answer cites is still readable by its owner. Always true for an unrestricted owner. */
 export async function citationsReadable(
   engine: Engine,
   key: string,
@@ -101,7 +106,7 @@ export async function citationsReadable(
 ): Promise<boolean> {
   const access = known ?? await chatOwnerAccess(engine, key);
   if (!access.live) return false;
-  if (access.isolation === null && access.folder === null) return true;
+  if (unrestricted(access)) return true;
   return runWithIsolation(access.isolation, access.folder, async () => {
     const pages = [...new Set(citations.filter((c) => c.kind === "page").map((c) => c.slug))];
     const takes = [...new Set(citations.filter((c) => c.kind === "take").map((c) => c.slug))];
@@ -216,8 +221,8 @@ export async function recordAnswerEvidence(engine: Pick<Engine, "query">, messag
 
 /**
  * Whether an owner can still read everything a stored answer was built from:
- * its citations and its whole recorded evidence. Always true off a team brain.
- * On a team brain an answer with no evidence record (stored before it was
+ * its citations and its whole recorded evidence. Always true for an
+ * unrestricted owner. For any other an answer with no evidence record (stored before it was
  * kept) is withheld.
  */
 export async function answerReadable(
@@ -229,7 +234,7 @@ export async function answerReadable(
 ): Promise<boolean> {
   const access = known ?? await chatOwnerAccess(engine, key);
   if (!access.live) return false;
-  if (access.isolation === null && access.folder === null) return true;
+  if (unrestricted(access)) return true;
   const ev = (await engine.query<{ pages: string[]; takes: string[]; facts: Array<number | string>; events: Array<number | string> }>(
     `SELECT pages, takes, facts, events FROM chat_answer_evidence WHERE message_id = $1`, [messageId],
   )).rows[0];
@@ -347,7 +352,7 @@ async function evidenceReadable(engine: Engine, access: ChatOwnerAccess, ev: Ans
     const found = await engine.query<{ id: number }>(
       // scope: upstream the fact ids the owner's own answer read, within the owner's current read set
       `SELECT f.id FROM entity_facts f WHERE f.id = ANY($1::bigint[]) AND f.forgotten_at IS NULL${scope("f.source_id", params)}
-          ${access.remote ? `AND ${worldOrOwnSql("f")}` : ""}${andMemberLineage("fact", "f.id")}`,
+          ${access.remote ? `AND ${worldOrOwnSql("f")} AND ${ownerOnlyLineageSql("fact", "f.id")}` : ""}${andMemberLineage("fact", "f.id")}`,
       params,
     );
     if (found.rows.length !== facts.length) return false;
@@ -357,7 +362,8 @@ async function evidenceReadable(engine: Engine, access: ChatOwnerAccess, ev: Ans
     const params: unknown[] = [events];
     const found = await engine.query<{ id: number }>(
       // scope: upstream the timeline ids the owner's own answer read, within the owner's current read set
-      `SELECT e.id FROM timeline_events e WHERE e.id = ANY($1::bigint[])${scope("e.source_id", params)}${andMemberLineage("timeline", "e.id")}`,
+      `SELECT e.id FROM timeline_events e WHERE e.id = ANY($1::bigint[])${scope("e.source_id", params)}
+          ${access.remote ? `AND ${ownerOnlyLineageSql("timeline", "e.id")}` : ""}${andMemberLineage("timeline", "e.id")}`,
       params,
     );
     if (found.rows.length !== events.length) return false;

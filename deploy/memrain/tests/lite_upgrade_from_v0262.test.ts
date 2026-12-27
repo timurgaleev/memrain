@@ -287,7 +287,8 @@ for (const { name, open } of ENGINES) describe(`Lite v0.26.2 brain upgraded to t
         .toEqual([{ client_id: "cl-bob" }, { client_id: "cl-floor" }]);
 
       const storage = new Storage(e);
-      // A write through the path a client uses (verify, then dispatch): allowed exactly where v0.26.2 accepted the key.
+      // A write through the path a client uses (verify, then dispatch): allowed where v0.26.2 accepted the key, except
+      // for the client that names no source: it has nowhere to write until `auth rescope-client` gives it one.
       // Keyword-only, so the page index never reaches for an embedding provider.
       const keywordOnly = process.env.MEMRAIN_KEYWORD_ONLY;
       process.env.MEMRAIN_KEYWORD_ONLY = "1";
@@ -303,13 +304,14 @@ for (const { name, open } of ENGINES) describe(`Lite v0.26.2 brain upgraded to t
         } catch (err) {
           outcome = `auth refused: ${err instanceof Error ? err.message : String(err)}`;
         }
-        expect({ token, outcome }).toEqual({ token, outcome: want === null ? expect.stringMatching(/^auth refused/) : "written" });
+        expect({ token, outcome }).toEqual({ token, outcome: want === null ? expect.stringMatching(/^auth refused/)
+          : token === "cl-open-access" ? expect.stringContaining("no write source is granted") : "written" });
       } } finally {
         if (keywordOnly === undefined) delete process.env.MEMRAIN_KEYWORD_ONLY;
         else process.env.MEMRAIN_KEYWORD_ONLY = keywordOnly;
       }
       expect((await e.query(`SELECT slug FROM pages WHERE slug LIKE 'notes/w-%' ORDER BY slug`)).rows.map((r) => (r as { slug: string }).slug))
-        .toEqual(writers.filter(([, w]) => w !== null).map(([t]) => `notes/w-${t}`).sort());
+        .toEqual(writers.filter(([t, w]) => w !== null && t !== "cl-open-access").map(([t]) => `notes/w-${t}`).sort());
       const call = async (token: string, tool: string, args: Record<string, unknown>) => {
         const authInfo = { ...await provider.verifyAccessToken(bearer(token)), isPublic: false };
         const r = await dispatchTool(storage, { name: tool, arguments: args }, { authInfo });

@@ -571,7 +571,7 @@
   },
   {
     "name": "page_revert",
-    "description": "Restore a prior body snapshot as a NEW version, retaining history. version names the target version_n from page_versions. Requires source-scoped write or internal token; static public bearer forbidden.",
+    "description": "Restore a prior body snapshot as a NEW version, retaining history. version names the target version_n from page_versions. Requires source-scoped write or internal token; static public bearer forbidden. Refused where a folder rule in that source is closed to you.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -628,7 +628,7 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 2147483647,
-          "description": "Read stored body/truth/hash plus written_at; version differs from current_version. Identity/title stay current. Missing snapshot: version_not_found."
+          "description": "Read stored body/truth/hash plus written_at; version differs from current_version. Identity/title stay current. Missing snapshot: version_not_found. Only for the owner, or a page in a source you hold or write with no folder closed to you."
         },
         "offset": {
           "type": "integer",
@@ -750,7 +750,7 @@
   },
   {
     "name": "page_versions",
-    "description": "Version history, newest first. Metadata by default; include_body:true adds authorized body/truth snapshots. Operator/admin callers also receive written_by_principal (null for legacy/internal versions).",
+    "description": "Version history, newest first. Metadata by default; include_body:true adds body/truth snapshots, for the owner or a page in a source you hold or write with no folder closed to you. Operator/admin callers also receive written_by_principal (null for legacy/internal versions).",
     "inputSchema": {
       "type": "object",
       "properties": {

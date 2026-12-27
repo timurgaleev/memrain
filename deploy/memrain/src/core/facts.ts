@@ -398,6 +398,8 @@ async function fetchDedupCandidates(
         AND source_id = $3
         -- dimensional ontology rows have their own read path; never a dedup match.
         AND dimension IS NULL
+        -- a row hidden with its page would swallow the new claim (findLiveClaim).
+        AND ${factSourceEligibleSql()}
         -- one speaker's claim never collapses onto another's (mig130).
         AND attributed_to IS NOT DISTINCT FROM $5::text${andMemberLineage("fact", "entity_facts.id")}
       ORDER BY embedding <=> $2::vector
@@ -454,8 +456,10 @@ type Queryable = Pick<Engine, "query">;
  * never quietly resurrects the row the operator retired (the withdrawal ledger,
  * migration 112, keeps it from landing live at all). Nor is a row closed to
  * the caller by a folder rule or its lineage: that one is neither refreshed nor
- * told of, and the caller's claim lands beside it. Dimensional ontology rows (mig097) have their own write path and are
- * never a match here.
+ * told of, and the caller's claim lands beside it. Nor is a row no read shows
+ * because its source page is deleted or held (factSourceEligibleSql): settled
+ * on it, the claim would be lost; a row that names no page is unaffected.
+ * Dimensional ontology rows (mig097) have their own write path and are never a match here.
  */
 export async function findLiveClaim(
   q: Queryable,
@@ -466,7 +470,7 @@ export async function findLiveClaim(
       WHERE entity_slug = $1 AND source_id = $2 AND fact = $3 AND written_by = $4
         AND attributed_to IS NOT DISTINCT FROM $5::text
         AND forgotten_at IS NULL
-        AND dimension IS NULL${andMemberLineage("fact", "entity_facts.id")}
+        AND dimension IS NULL AND ${factSourceEligibleSql()}${andMemberLineage("fact", "entity_facts.id")}
       ORDER BY id
       LIMIT 1`,
     [id.entity_slug, id.source_id, id.fact, id.written_by, id.attributed_to ?? null],
@@ -497,7 +501,7 @@ export async function adoptUnattributedClaim(
              AND (e.written_by = $4 OR ($6::text IS NOT NULL AND e.source_chunk_id = $6))
              AND e.attributed_to IS NULL
              AND e.forgotten_at IS NULL
-             AND e.dimension IS NULL${andMemberLineage("fact", "e.id")}
+             AND e.dimension IS NULL AND ${factSourceEligibleSql("e")}${andMemberLineage("fact", "e.id")}
              -- never take a chunk tuple this speaker already holds
              AND NOT EXISTS (
                SELECT 1 FROM entity_facts o

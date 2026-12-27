@@ -94,6 +94,8 @@ describe("parseJudgment", () => {
 
 describe("probeContradictionsPhase", () => {
   it("stores a suspected contradiction and reads it back scoped", async () => {
+    await engine.query(`INSERT INTO sources (id, kind, path_prefix) VALUES ('tenantA', 'other', '/tenant-a') ON CONFLICT DO NOTHING`);
+    await engine.query(`INSERT INTO entity_facts (id, entity_slug, fact, written_by, source_id) VALUES (1, 'people/x', 'claim 1', 't', 'tenantA'), (2, 'people/x', 'claim 2', 't', 'tenantA')`);
     const r = await probeContradictionsPhase(engine, {
       sonnetFn: fakeSonnet(CONTRADICTS),
       pairsFn: async () => [pair("1", "2")],
@@ -266,9 +268,9 @@ describe("probeContradictionsPhase", () => {
          VALUES ($1, $2, 'h', 'v1', $3, 'markets', 'm')`,
         [key, doc, claim],
       );
-    await engine.query(`INSERT INTO documents (id, source_path) VALUES ('q1', '/vault/q1.md'), ('q2', '/vault/q2.md')`);
+    await engine.query(`INSERT INTO documents (id, source_path, source_id) VALUES ('q1', '/vault/q1.md', 'default'), ('q2', '/vault/q2.md', 'default')`);
     await engine.query(
-      `INSERT INTO documents (id, source_path, frontmatter) VALUES ('q3', '/vault/q3.md', '{"quarantine": {"patterns": ["x"]}}'::jsonb)`,
+      `INSERT INTO documents (id, source_path, source_id, frontmatter) VALUES ('q3', '/vault/q3.md', 'default', '{"quarantine": {"patterns": ["x"]}}'::jsonb)`,
     );
     await insertTake("t-1", "q1", "rates will fall next year");
     await insertTake("t-2", "q2", "rates will rise next year");
@@ -340,7 +342,7 @@ describe("probeContradictionsPhase", () => {
         [key, doc, claim],
       );
     for (const id of ["d1", "d2", "d3", "d4", "d5"]) {
-      await engine.query(`INSERT INTO documents (id, source_path) VALUES ($1, $2)`, [id, `/vault/${id}.md`]);
+      await engine.query(`INSERT INTO documents (id, source_path, source_id) VALUES ($1, $2, 'default')`, [id, `/vault/${id}.md`]);
     }
     await insertTake("t-live-1", "d1", "rates will fall next year");
     await insertTake("t-live-2", "d2", "rates will rise next year");

@@ -24,7 +24,7 @@ import { extractAliasNorms, setPageAliases } from "./page-aliases.ts";
 import { reconnectWantedLinks } from "./wanted-links.ts";
 import { resolveSlugWithAlias, setSlugAlias } from "./slug-aliases.ts";
 import { OperationError, PageNotFoundError, type PublicErrorEnvelope } from "./operation-error.ts";
-import { andMemberLineage, assertMemberWritable, closedWriteSlugs, currentWriteFence, writerRestricted } from "./member-isolation.ts";
+import { andMemberLineage, assertMemberWritable, closedWriteSlugs, currentFolderAccess, currentWriteFence, writerRestricted } from "./member-isolation.ts";
 import { ownerOnlyLineageSql } from "./owner-only.ts";
 import { closedPlaceError, folderClosedPlaces } from "./folder-access.ts";
 import { assertPageBodyWithinCap } from "./page-size.ts";
@@ -1459,6 +1459,25 @@ export async function pageVersions(
   return r.rows;
 }
 
+/**
+ * True when a folder rule or participant mode closes any part of these
+ * sources to the caller. The rules judge a page by where it is now, and a
+ * stored version does not say which folder it was written in, so an old body
+ * is open only where the caller passes every rule of the source.
+ */
+export async function historyClosedByRules(engine: Pick<Engine, "query">, sources: readonly string[]): Promise<boolean> {
+  const access = currentFolderAccess();
+  if (access === null) return false;
+  const r = await engine.query<{ closed: boolean }>(
+    // scope: operator-only rule test over the sources of rows the caller's read already returned
+    `SELECT EXISTS (SELECT 1 FROM unnest($1::text[]) AS s(id)
+       WHERE EXISTS (SELECT 1 FROM access_rules r WHERE r.source_id = s.id AND NOT COALESCE(r.readers && $2::text[], false))
+          OR memrain_participant_denied(s.id, '', $2::text[])) AS closed`,
+    [[...sources], [...access.identity]],
+  );
+  return r.rows[0]?.closed !== false;
+}
+
 export interface DeleteResult {
   slug: string;
   /** True if the row was already soft-deleted (or absent) — call is idempotent. */
@@ -1693,6 +1712,10 @@ export async function revertPage(
   const page = await getPageExact(storage, slug, scope !== null ? [scope] : undefined);
   if (!page || (await closedWriteSlugs(storage.engine(), [slug])).has(slug)) {
     return { slug, reverted: false, from_version: null, new_version: null, reason: "page not found or deleted" };
+  }
+  if (await historyClosedByRules(storage.engine(), [page.source_id ?? "default"])) {
+    throw new OperationError("permission_denied", "page_revert: a folder rule in this page's source is closed to you, and an old version may come from that folder",
+      "Write the text you want with page_put or page_edit, or ask the brain owner to revert it.");
   }
   const snapParams: unknown[] = [slug, targetVersion];
   let snapFilter = "";

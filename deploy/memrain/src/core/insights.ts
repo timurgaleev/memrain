@@ -17,17 +17,19 @@
  * Tables: pages (015), links (016), timeline_events (017), entity_facts (018 +
  * 037 metadata). No schema change — all columns queried already exist.
  */
-import { andMemberLineage, worldOrOwnSql } from "./member-isolation.ts";
+import { andMemberLineage, andMemberLinkEnds, worldOrOwnSql } from "./member-isolation.ts";
 import { andFolderLinkEnds, andFolderPage, andFolderTest } from "./folder-access.ts";
 import { ownerOnlyLineageSql } from "./owner-only.ts";
 import { factRemoteEligibleSql } from "./fact-visibility.ts";
 import { factSourceEligibleSql } from "./quarantine.ts";
+import { timelineNotHeldSql } from "./chronicle.ts";
 import type { Storage } from "./storage.ts";
 import { orphanExclusionSql } from "./orphan-policy.ts";
 import { hybridSearch, type SearchHit, type SearchOptions } from "./search/hybrid.ts";
 import { PAGE_MIRROR_PATH_SQL, isPageSourcePath } from "./page-index.ts";
 import { normalizeScope } from "./source-scope.ts";
 import { liveEndpointSql } from "./links.ts";
+import { takeOwnerSourceSql } from "./synthesis/takes-owner.ts";
 
 // Shared kebab-case slug grammar (matches links.ts / pages.ts — keep the three
 // copies in sync). Word chars cover lowercase/caseless letters of any script
@@ -424,7 +426,7 @@ export interface ContradictionRow {
  * already asserted in the graph; it does NOT run a fresh probe or call an LLM.
  * The source side is gated to a live page (FK + deleted_at); the target is a
  * soft reference, so its title is LEFT-joined and may be null when the target
- * page doesn't exist yet.
+ * page doesn't exist yet or lies outside the read scope.
  */
 export async function findContradictions(
   storage: Storage,
@@ -445,9 +447,11 @@ export async function findContradictions(
   }
   const sources = normalizeScope(opts.sourceIds);
   let sourceFilter = "";
+  let targetScope = "";
   if (sources !== undefined) {
     params.push(sources);
-    sourceFilter = ` AND l.source_id = ANY($${params.length}::text[])`;
+    sourceFilter = ` AND l.source_id = ANY($${params.length}::text[]) AND sp.source_id = ANY($${params.length}::text[])`;
+    targetScope = ` AND tp.source_id = ANY($${params.length}::text[])`;
   }
   params.push(limit);
   const r = await storage.engine().query<ContradictionRow>(
@@ -457,8 +461,8 @@ export async function findContradictions(
             l.written_at::text AS written_at
        FROM links l
        JOIN pages sp ON sp.slug = l.source_slug AND sp.deleted_at IS NULL
-       LEFT JOIN pages tp ON tp.slug = l.target_slug AND tp.deleted_at IS NULL
-       WHERE l.type = 'contradicts'${slugFilter}${sourceFilter}${andFolderLinkEnds("l")}
+       LEFT JOIN pages tp ON tp.slug = l.target_slug AND tp.deleted_at IS NULL${targetScope}
+       WHERE l.type = 'contradicts'${slugFilter}${sourceFilter}${andMemberLinkEnds("l")}
        ORDER BY l.written_at DESC
        LIMIT $${params.length}`,
     params,
@@ -496,7 +500,7 @@ export interface ProbedContradictionRow {
  */
 export async function listProbedContradictions(
   storage: Storage,
-  opts: { limit?: number; sourceIds?: string[]; severity?: "low" | "medium" | "high"; remote?: boolean } = {},
+  opts: { limit?: number; sourceIds?: string[]; severity?: "low" | "medium" | "high"; remote?: boolean; holderAllowList?: string[] } = {},
 ): Promise<ProbedContradictionRow[]> {
   const limit = clampLimit(opts.limit, 20, 200);
   const params: unknown[] = [];
@@ -519,11 +523,24 @@ export async function listProbedContradictions(
   // A pair quotes a fact or a page on each side: both pass the folder rules.
   sourceFilter += andFolderTest((id) => `((COALESCE(a_kind, 'fact') IN ('fact', 'page') AND memrain_folder_row_denied(COALESCE(a_kind, 'fact'), a_ref, ${id}))
       OR (COALESCE(b_kind, 'fact') IN ('fact', 'page') AND memrain_folder_row_denied(COALESCE(b_kind, 'fact'), b_ref, ${id})))`);
+  // A take side is named by its key, a fact side by its id: the row must stand in the finding's own source and be open to the caller.
+  const holder = opts.holderAllowList === undefined ? "" : ` AND t.holder = ANY($${params.push(opts.holderAllowList)}::text[])`;
+  for (const side of ["a", "b"]) {
+    sourceFilter += ` AND (COALESCE(c.${side}_kind, 'fact') <> 'take' OR EXISTS (
+      SELECT 1 FROM synth_takes t
+       WHERE t.take_key = c.${side}_ref AND ${takeOwnerSourceSql("t", opts.remote)} = c.source_id${holder}
+         ${opts.remote ? `AND ${ownerOnlyLineageSql("take", "t.id")}` : ""}${andMemberLineage("take", "t.id")}))
+      AND (COALESCE(c.${side}_kind, 'fact') <> 'fact' OR EXISTS (
+      SELECT 1 FROM entity_facts f
+       WHERE f.id = CASE WHEN c.${side}_ref ~ '^[0-9]{1,18}$' THEN c.${side}_ref::bigint END
+         AND f.source_id = c.source_id AND f.forgotten_at IS NULL AND ${factSourceEligibleSql("f")}
+         ${opts.remote ? `AND ${worldOrOwnSql("f")} AND ${factRemoteEligibleSql("f")}` : ""}${andMemberLineage("fact", "f.id")}))`;
+  }
   params.push(limit);
   const r = await storage.engine().query<ProbedContradictionRow>(
     `SELECT a_ref, a_text, b_ref, b_text, severity, axis,
             confidence, resolution_command, generated_at::text AS generated_at
-       FROM synth_contradictions
+       FROM synth_contradictions c
       WHERE 1 = 1${sourceFilter}
       ORDER BY
         CASE severity WHEN 'high' THEN 3 WHEN 'medium' THEN 2 ELSE 1 END DESC,
@@ -645,7 +662,7 @@ export async function findTrajectory(
   // Dimensional ontology rows (mig097) have their own read path (getOntology);
   // keep them out of the free-text fact-trajectory arm.
   let factBounds = ` AND f.dimension IS NULL AND ${factSourceEligibleSql("f")}`;
-  let eventBounds = "";
+  let eventBounds = ` AND ${timelineNotHeldSql("ev")}`;
   if (opts.since !== undefined) {
     if (typeof opts.since !== "string" || opts.since.length === 0) {
       throw new Error("findTrajectory: since must be a non-empty ISO string");

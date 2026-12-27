@@ -48,6 +48,30 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.48.1] — 2026-12-27
+
+### Security
+
+- The text of an old page version, and the reason of a change, are shown only to you and to keys that hold or write the page's source.
+- Suspected contradictions no longer quote a private or forgotten fact, or a page or claim from a source the key cannot read. Findings filed under the wrong source are hidden, and removed at the next run. The learned note follows the same rule.
+- `think` answers hide secrets the same way search results do.
+- Events drawn from a document held in quarantine are hidden in the timeline, chronicle, last seen and trajectory, and a held meeting no longer adds events to its attendees' timelines.
+- Writing, tagging, deleting, restoring or reverting a page, `index`, `put_raw_data`, `unlink`, `forget_fact`, `set_take_status` and the `takes_*` tools are refused for a client that has no source to write to, and so is a capture sent to `/ingest`. Personal tokens and clients registered with a source are not affected. If a client is refused, give it a source: `memrain auth rescope-client <id> --source SRC`.
+- A database moved over from Memrain Pro keeps its access rules in more places. The internal `/mcp` address and the agent jobs started through it read as the owner, folder rules included. A source marked owner-only leaves the chats, digests and stored answers of everyone else at once. An old page version is closed, and `page_revert` refused, where a folder rule closes the source.
+
+### Changed
+
+- Facts from documents cost less and say more. A file without text, and a copy of a file already read, no longer cost a model call. Documents have their own instructions: a claim names the people and the contract it is about, a period that ended is written as ended, and textbook pages, templates and standard clauses are left out. The file's modified date dates claims that carry none, for Google Drive and OneDrive, and your own name in a document leads to your page. Documents already read are not read again.
+- What you do with an account on Sources now leaves a row in the `connector_audit` table: retry, confirm or keep held deletions, sync on or off, disconnect, delete everything, and what a calendar, channel, site, repository or folder choice changed. The rows hold counts, no names.
+
+### Fixed
+
+- Confirming held deletions deletes the number the page showed. If more arrived in the meantime, nothing is deleted and the page shows the new number.
+- After the first copy of a document was deleted, a fact stated in the second copy was paid for and then not stored.
+- A passage the model declined was read again in full on the next run, the part already read included; the worst-case price left out the tagging calls; pages a day counted SharePoint files.
+- One file that could not be looked up stopped fact extraction for all later accounts of that run.
+- A disconnect that worked but could not be written to the audit log was shown as an error.
+
 ## [0.48.0] — 2026-12-27
 
 ### Added

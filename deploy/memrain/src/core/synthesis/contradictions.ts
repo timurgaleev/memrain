@@ -30,6 +30,7 @@ import { parseModelJson } from "../llm/json-output.ts";
 import { excludeEmptyExtractionTombstone } from "./takes.ts";
 import { quarantineFilterFragment } from "../quarantine.ts";
 import { takeSourceOptOutSql } from "../model-read-opt-out.ts";
+import { takeOwnerSourceSql } from "./takes-owner.ts";
 
 export const PROBE_CONTRADICTIONS_PROMPT_VERSION = "v3-sonnet";
 
@@ -358,7 +359,7 @@ async function defaultPairs(
     const { rows } = await engine.query<CandidatePair>(
       `SELECT t1.take_key AS a_ref, t1.claim_text AS a_text,
               t2.take_key AS b_ref, t2.claim_text AS b_text,
-              d1.source_id AS source_id,
+              ${takeOwnerSourceSql("t1")} AS source_id,
               'take' AS a_kind, 'take' AS b_kind,
               t1.generated_at::date::text AS a_date, t2.generated_at::date::text AS b_date
          FROM synth_takes t1
@@ -367,10 +368,9 @@ async function defaultPairs(
           AND t2.id > t1.id
           AND t2.source_ref <> t1.source_ref
           AND t2.claim_text <> t1.claim_text
-         LEFT JOIN documents d1 ON d1.id = t1.source_ref
-         LEFT JOIN documents d2 ON d2.id = t2.source_ref
         WHERE t1.domain IS NOT NULL
-          AND d2.source_id IS NOT DISTINCT FROM d1.source_id
+          -- "=" also drops a take no live page or document owns.
+          AND ${takeOwnerSourceSql("t2")} = ${takeOwnerSourceSql("t1")}
           AND t1.generated_at >= now() - ($1 * interval '1 day')
           AND t2.generated_at >= now() - ($1 * interval '1 day')
           AND ${liveTake("t1")} AND ${liveTake("t2")}
@@ -399,11 +399,7 @@ async function defaultPairs(
               t.generated_at::date::text AS a_date, ${factDate("f")} AS b_date,
               ${factDateRecorded("f")} AS b_date_recorded
          FROM synth_takes t
-         LEFT JOIN documents d ON d.id = t.source_ref
-         JOIN entity_facts f
-           -- Facts default to the 'default' legacy tenant while an unstamped
-           -- document reads NULL — coalesce so the legacy world still pairs.
-           ON f.source_id IS NOT DISTINCT FROM COALESCE(d.source_id, 'default')
+         JOIN entity_facts f ON f.source_id = ${takeOwnerSourceSql("t")}
         WHERE t.generated_at >= now() - ($1 * interval '1 day')
           AND f.written_at >= now() - ($1 * interval '1 day')
           -- dimensional ontology rows have their own read path, not the probe.
@@ -422,6 +418,20 @@ async function defaultPairs(
     /* stream fail-soft */
   }
   return out.slice(0, maxPairs);
+}
+
+/**
+ * Drops findings with a take side whose take the row's source does not own: the probe once read a page's
+ * take as the default source's. The verdict goes too, so a pair that is valid today is judged again.
+ */
+async function dropMisplacedTakeFindings(engine: Engine): Promise<void> {
+  const misplaced = (side: "a" | "b") => `(c.${side}_kind = 'take' AND NOT EXISTS (
+    SELECT 1 FROM synth_takes t WHERE t.take_key = c.${side}_ref AND ${takeOwnerSourceSql("t")} = c.source_id))`;
+  await engine.query(
+    // scope: operator-only cycle cleanup over every source; it returns no row
+    `WITH gone AS (DELETE FROM synth_contradictions c WHERE ${misplaced("a")} OR ${misplaced("b")} RETURNING c.pair_key)
+     DELETE FROM synth_contradiction_verdicts WHERE pair_key IN (SELECT pair_key FROM gone)`,
+  );
 }
 
 function probeEnabled(): boolean {
@@ -596,6 +606,11 @@ export async function probeContradictionsPhase(
 
   const ttlDays = verdictTtlDays();
   const startedAt = Date.now();
+  try {
+    await dropMisplacedTakeFindings(engine);
+  } catch (e) {
+    result.errors.push(`misplaced findings: ${e instanceof Error ? e.message : String(e)}`);
+  }
   const pairs = await pairsFn(engine, maxPairs, lookbackDays);
   result.pairsScanned = pairs.length;
 

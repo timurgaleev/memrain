@@ -39,6 +39,7 @@ import type { Engine } from "../engine/interface.ts";
 import type { Storage } from "../storage.ts";
 import { brainDailyCapUsd, daySpendUsd, paidPathWallet, runInWallet, runWithSpendClient } from "../budget.ts";
 import { FACTS_EXTRACT_VERSION, factsExtractionEnabled, factsMaxWindows } from "../facts-extract.ts";
+import { copyScanVersion, DOCUMENT_PAGE_TYPE, DOCUMENT_READ_VERSIONS, documentHasNoText, documentParts, FACTS_DOCUMENT_VERSION, readCopyOf, recordEarlierTexts, scanCountsSql } from "../facts-document.ts";
 import { modelReadablePageSql } from "../model-read-opt-out.ts";
 import { DRIVE_STREAM, driveSeenSince } from "../connectors/google/drive.ts";
 import { readCursor } from "../connectors/sync-store.ts";
@@ -79,6 +80,11 @@ export function connectorFactsTypes(sourceKind: string | null): string[] {
   return isFileSource(sourceKind) ? ["connector-file"] : [...CONNECTOR_FACTS_TYPES];
 }
 
+/** The versions a page of such an account counts as read at (`$4` of eligibleConnectorPagesSql). */
+export function connectorFactsVersions(sourceKind: string | null): string[] {
+  return isFileSource(sourceKind) ? [...DOCUMENT_READ_VERSIONS] : [FACTS_EXTRACT_VERSION];
+}
+
 /** Extractor calls one page of such an account may take. */
 export function connectorFactsWindows(sourceKind: string | null, env: NodeJS.ProcessEnv = process.env): number {
   const windows = factsMaxWindows(env["MEMRAIN_FACTS_MAX_WINDOWS"]);
@@ -93,7 +99,7 @@ export function connectorFactsWindows(sourceKind: string | null, env: NodeJS.Pro
  * Drive or OneDrive while the account still reads it. A SharePoint file is
  * never in: its item names a library, not the site the owner ticks.
  */
-function inScopeSql(seen: string): string {
+export function inScopeSql(seen: string): string {
   // `::text` first: a bare timestamptz parameter goes through postgres-js's `new Date(x)`, which throws on `infinity`.
   // scope: operator-only the one account of `$1` and its items, joined to a page the caller scopes by source
   return `EXISTS (
@@ -197,9 +203,9 @@ export async function connectorFactsScheduled(engine: Engine, env: NodeJS.Proces
  * The live pages `accountId` may have read, newest first: its own mapped
  * pages of the types `$3` in its source (a file only in a format read for
  * facts) that the provider still has in scope, long enough to carry a claim,
- * that does not opt out of model reads (model-read-opt-out.ts), not quarantined, not read at this body, not parked, and not owned by a
+ * that does not opt out of model reads (model-read-opt-out.ts), not quarantined, not read at this body (scanCountsSql), not parked, and not owned by a
  * lower-id account that has the phase enabled. `$1` account id, `$2` source,
- * `$3` types, `$4` extractor version, `$5` model, `$6` limit, `$7` seen since.
+ * `$3` types, `$4` extractor versions (connectorFactsVersions), `$5` model, `$6` limit, `$7` seen since.
  */
 export function eligibleConnectorPagesSql(): string {
   return `SELECT p.slug, p.type, p.markdown_body, p.source_id, p.content_hash
@@ -227,7 +233,7 @@ export function eligibleConnectorPagesSql(): string {
              AND NOT EXISTS (
                SELECT 1 FROM facts_backfill_scans s
                 WHERE s.source_id = p.source_id AND s.slug = p.slug
-                  AND s.content_hash = p.content_hash AND s.extractor_version = $4
+                  AND s.content_hash = p.content_hash AND ${scanCountsSql("s", "p", "$4")}
              )
              AND NOT EXISTS (
                SELECT 1 FROM synth_failures f
@@ -266,7 +272,7 @@ export async function eligibleConnectorPages(
   limit: number,
 ): Promise<FactsPageRow[]> {
   const r = await engine.query<FactsPageRow>(eligibleConnectorPagesSql(), [
-    account.id, account.source_id, connectorFactsTypes(account.source_kind), FACTS_EXTRACT_VERSION, model, limit, await connectorFactsSeenSince(engine, account.id),
+    account.id, account.source_id, connectorFactsTypes(account.source_kind), connectorFactsVersions(account.source_kind), model, limit, await connectorFactsSeenSince(engine, account.id),
   ]);
   return r.rows;
 }
@@ -285,7 +291,7 @@ export interface ConnectorFactsOptions {
   /** Test seam — inject a fake model; bypasses the MEMRAIN_FACTS_EXTRACTION gate. */
   sonnetFn?: SonnetFn;
   modelId?: string;
-  /** Pages per account per run. Default CONNECTOR_FACTS_PAGE_LIMIT. */
+  /** Paid pages per account per run. Default CONNECTOR_FACTS_PAGE_LIMIT. */
   maxPagesPerAccount?: number;
   now?: () => Date;
 }
@@ -338,6 +344,20 @@ export async function connectorFactsPhase(storage: Storage, opts: ConnectorFacts
   return result;
 }
 
+/**
+ * Files one run looks at per paid page it may read: a file without text or a
+ * copy costs no call and does not count against the limit.
+ */
+const FREE_PAGES_FACTOR = 10;
+
+/** The version to record a file page at without reading it: it has no text, or is a copy of a file read before; null when it must be read. */
+async function readWithoutCall(engine: Engine, accountId: string, page: FactsPageRow): Promise<string | null> {
+  if (page.type !== DOCUMENT_PAGE_TYPE) return null;
+  if (documentHasNoText(documentParts(page.markdown_body).text)) return FACTS_DOCUMENT_VERSION;
+  const copied = await readCopyOf(engine, accountId, page);
+  return copied ? copyScanVersion(copied) : null;
+}
+
 async function runAccount(
   storage: Storage,
   account: ConnectorFactsAccount,
@@ -385,8 +405,27 @@ async function runAccount(
   }, (LOCK_TTL_SEC * 1000) / 3);
   beat.unref?.();
   try {
-    const pages = await eligibleConnectorPages(engine, account, model, opts.maxPagesPerAccount ?? CONNECTOR_FACTS_PAGE_LIMIT);
-    for (const page of pages) {
+    const limit = opts.maxPagesPerAccount ?? CONNECTOR_FACTS_PAGE_LIMIT;
+    const seen = new Set<string>();
+    let paid = 0;
+    let batch: FactsPageRow[] = [];
+    let more = true;
+    const nextPage = async (): Promise<FactsPageRow | undefined> => {
+      if (paid >= limit || seen.size >= limit * FREE_PAGES_FACTOR) return undefined;
+      if (batch.length === 0 && more) {
+        const found = await eligibleConnectorPages(engine, account, model, limit);
+        more = found.length === limit;
+        batch = found.filter((p) => !seen.has(p.slug));
+      }
+      return batch.shift();
+    };
+    if (isFileSource(account.source_kind)) {
+      // Without it a copy of a file read long ago is paid for: worth an error line, not the run.
+      await recordEarlierTexts(engine, account.source_id).catch((e: unknown) =>
+        errors.push({ slug: CONNECTOR_FACTS_PHASE, message: `texts read before could not be recorded: ${e instanceof Error ? e.message : String(e)}` }));
+    }
+    for (let page = await nextPage(); page !== undefined; page = await nextPage()) {
+      seen.add(page.slug);
       await phaseFenceCheck();
       // Another run took the account over: stop before paying for another page.
       if (lockLost || !(await heartbeatWorkerLock(engine, lockId, holder))) {
@@ -396,6 +435,25 @@ async function runAccount(
       const allowed = await currentAllowance(engine, account, page);
       if (allowed === null) break;
       if (!allowed.inScope) continue;
+      try {
+        const free = await readWithoutCall(engine, account.id, page);
+        if (free !== null) {
+          await engine.query(
+            `INSERT INTO facts_backfill_scans (source_id, slug, content_hash, extractor_version, outcome, facts_skipped, model_id)
+             VALUES ($1, $2, $3, $4, 'zero_yield', 0, $5) ON CONFLICT DO NOTHING`,
+            [page.source_id, page.slug, page.content_hash, free, model],
+          );
+          out.pagesConsidered += 1;
+          out.pagesProcessed += 1;
+          out.zeroYieldRecorded += 1;
+          continue;
+        }
+      } catch (e) {
+        // Nothing was paid, so nothing is parked: the next run asks again.
+        out.pagesConsidered += 1;
+        errors.push({ slug: page.slug, message: e instanceof Error ? e.message : String(e) });
+        continue;
+      }
       const capUsd = allowed.capUsd;
       const spent = await daySpendUsd(engine, client, now());
       if (spent >= capUsd) {
@@ -403,6 +461,7 @@ async function runAccount(
         break;
       }
       out.pagesConsidered += 1;
+      paid += 1;
       const docId = pageSourcePath(page.slug, page.source_id);
       try {
         // Fails closed: facts drawn from outside text are written at the
@@ -425,7 +484,7 @@ async function runAccount(
             maxWindows: connectorFactsWindows(account.source_kind),
           })));
         out.factsWritten += r.result.factsWritten;
-        out.pagesProcessed += 1;
+        if (!r.result.held) out.pagesProcessed += 1;
         if (r.recorded === "zero_yield") out.zeroYieldRecorded += 1;
         for (const message of r.errors) errors.push({ slug: page.slug, message });
         // The cap refused the call: the page waits for the next UTC day.

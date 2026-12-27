@@ -21,7 +21,8 @@ import { addFact } from "../src/core/facts.ts";
 import { runConnectorFacts } from "../src/commands/connectors-facts.ts";
 import { runConnectors } from "../src/commands/connectors.ts";
 import { connectorFactsWriter } from "../src/core/cycle/connector-facts.ts";
-import { setSpendLedgerEngine } from "../src/core/budget.ts";
+import { costUsd, setSpendLedgerEngine } from "../src/core/budget.ts";
+import { slotTagWorstCase } from "../src/core/fact-slot-tagging.ts";
 
 const A = "00000000-0000-4000-8000-00000000000a";
 const B = "00000000-0000-4000-8000-00000000000b";
@@ -130,6 +131,27 @@ describe("connectors facts --enable", () => {
     expect(lastJson()).toMatchObject({ eligible_pages: 1, total_chars: 60_000, est_input_tokens: 20_000, unavailable: null, pages_per_day_last7: 0.14 });
     expect(await runConnectorFacts({ accountId: B, enable: true, cap: "1", apply: true, storage, env: SAFE_ENV })).toBe(0);
     expect(await accountRow(B)).toEqual({ facts_extraction: true, cap: 1 });
+  });
+
+  // Value: protects=the pages a day the owner is shown are the ones the phase reads, and the worst price is a ceiling;
+  // fails_when=SharePoint files or files the provider marked gone are counted, or a paid call of a window is left out;
+  // why_new=the case above has no file out of scope.
+  it("counts only the files it reads as pages a day, and prices every call a window may take", async () => {
+    await registerSource(storage.engine(), { id: "files", kind: "drive", pathPrefix: "/files" });
+    await storage.engine().query(`UPDATE connector_accounts SET source_id = 'files', services = '{drive,sharepoint}' WHERE id = $1`, [B]);
+    for (const [slug, ext] of [["files/mine", "gdrive"], ["files/site", "sharepoint"], ["files/gone", "gdrive"]] as const) {
+      await putPage(storage, { slug, type: "connector-file", markdown_body: "The lease of Acme Example ends in May. ".repeat(10), source_id: "files", written_by: "connector-google", allowAdHocType: true, compiled_truth: { origin: "connector", account: "ref-owner", format: "pdf" } });
+      await storage.engine().query(`INSERT INTO connector_items (account_id, external_id, page_slug, deleted_upstream_at) VALUES ($1, $2, $3, $4::text::timestamptz)`,
+        [B, `${ext}:${slug}`, slug, slug === "files/gone" ? new Date().toISOString() : null]);
+    }
+    expect(await runConnectorFacts({ accountId: B, storage, env: SAFE_ENV, json: true })).toBe(0);
+    const est = lastJson() as { eligible_pages: number; pages_per_day_last7: number; est_usd_worst: number; model: string };
+    expect(est).toMatchObject({ eligible_pages: 1, pages_per_day_last7: 0.14 });
+    // One window: seven answers at the output cap, and two slot calls of ten facts each.
+    const answers = costUsd(est.model, { inputTokens: 0, outputTokens: 7 * 4000 });
+    const slots = costUsd(est.model, { inputTokens: 2 * slotTagWorstCase().inputTokens, outputTokens: 2 * slotTagWorstCase().outputTokens });
+    expect(est.est_usd_worst).toBeGreaterThan(answers + slots);
+    expect(est.est_usd_worst).toBeLessThan(answers + slots + costUsd(est.model, { inputTokens: 5 * 2_000, outputTokens: 0 }));
   });
 
   it("refuses a cap outside (0, 20] and an --apply with nothing to apply", async () => {

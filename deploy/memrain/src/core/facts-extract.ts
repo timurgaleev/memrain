@@ -22,7 +22,9 @@ import {
   resolveValidFrom,
 } from "./llm/date-grounding.ts";
 import { stripPastedContent } from "./transcripts/pasted-content.ts";
-import { inferSubject, resolveOwnerEntity } from "./facts-owner.ts";
+import { buildDocumentUserMessage, DOCUMENT_EXTRACTOR_SYSTEM, DOCUMENT_PAGE_TYPE, documentParts, FACTS_DOCUMENT_VERSION } from "./facts-document.ts";
+import { inferSubject, matchesOwnerName, resolveOwnerEntity } from "./facts-owner.ts";
+import { conversationOwner } from "./loops/conversations.ts";
 import { readSpeakerOwner, type SpeakerOwnerBasis } from "./speaker-owner.ts";
 import { ownerIdentity } from "./owner-identity.ts";
 import { ownerMemberId } from "./brain-owner.ts";
@@ -525,6 +527,8 @@ export interface ExtractTurnOptions {
    * first-person claims there.
    */
   owner?: { label: string; entity: string };
+  /** The text is a document's (facts-document.ts), not a conversation's: it is read with the document prompt. */
+  document?: { title: string | null };
 }
 
 /** Cap + sanitize caller-supplied entity hints before they reach the prompt:
@@ -577,15 +581,18 @@ export interface ExtractTurnResult {
  */
 export function buildExtractorUserMessage(
   turnText: string,
-  opts: { observationDate?: string | null; entityHints?: string[]; owner?: { label: string; entity: string } } = {},
+  opts: Pick<ExtractTurnOptions, "observationDate" | "entityHints" | "owner" | "document"> = {},
 ): string {
-  const { text: unpasted } = stripPastedContent(turnText);
-  const { text: clean } = sanitizeForPrompt(unpasted, EXTRACT_WINDOW_CHARS);
   const hints = sanitizeEntityHints(opts.entityHints);
   const hintBlock =
     hints.length > 0
       ? `Known canonical entity slugs (prefer these over inventing new names): ${hints.join(", ")}\n`
       : "";
+  if (opts.document) {
+    return buildDocumentUserMessage(turnText, EXTRACT_WINDOW_CHARS, { ...opts.document, observationDate: opts.observationDate ?? null, hintLine: hintBlock });
+  }
+  const { text: unpasted } = stripPastedContent(turnText);
+  const { text: clean } = sanitizeForPrompt(unpasted, EXTRACT_WINDOW_CHARS);
   const ownerLine = opts.owner
     ? `The brain's owner is the speaker labelled ${JSON.stringify(opts.owner.label)} in this conversation. Set entity to ${JSON.stringify(opts.owner.entity)} for that speaker's first-person claims about themselves.\n`
     : "";
@@ -611,10 +618,11 @@ export async function extractFactsFromTurn(
     observationDate: opts.observationDate ?? null,
     ...(opts.entityHints ? { entityHints: opts.entityHints } : {}),
     ...(opts.owner ? { owner: opts.owner } : {}),
+    ...(opts.document ? { document: opts.document } : {}),
   });
   const maxTokens = opts.maxTokens ?? DEFAULT_EXTRACTION_MAX_TOKENS;
   const call = (cap: number) =>
-    fn({ system: EXTRACTOR_SYSTEM, user, maxTokens: cap });
+    fn({ system: opts.document ? DOCUMENT_EXTRACTOR_SYSTEM : EXTRACTOR_SYSTEM, user, maxTokens: cap });
 
   let resp = await call(maxTokens);
   let usage = resp.usage;
@@ -1105,6 +1113,11 @@ export const ON_WRITE_WRITER = "facts-extract";
  *  backfill memoized as zero-yield are scanned again. */
 export const FACTS_EXTRACT_VERSION = "2";
 
+/** The version a page of `type` is read at now: documents have a prompt, and a version, of their own. */
+export function factsReadVersion(type: string): string {
+  return type === DOCUMENT_PAGE_TYPE ? FACTS_DOCUMENT_VERSION : FACTS_EXTRACT_VERSION;
+}
+
 /**
  * Page types whose body is prose worth extracting conversation-shaped facts
  * from. Entity pages (person/company/concept) and structured stubs (task/event)
@@ -1245,6 +1258,12 @@ export interface ExtractForPageResult {
    * page counts as read, so a declined span does not set `absorbed`.
    */
   declinedRanges?: DeclinedRange[];
+  /**
+   * The page was held (from search, or out of model reads), or no longer held
+   * this body, before or while it was read: no fact was written, and the page
+   * does not count as read.
+   */
+  held?: true;
 }
 
 /** A character range of a page body, `end` exclusive. */
@@ -1377,15 +1396,40 @@ async function pageSpeakerOwner(storage: Storage, slug: string, sourceId: string
   }
 }
 
+/**
+ * The document's facts with every entity that is a name of the person whose
+ * own source this is set to that person's page, else to their full name as
+ * configured; and that page. A source that is nobody's own changes nothing.
+ */
+async function withDocumentOwner(storage: Storage, sourceId: string, facts: ExtractedFact[]): Promise<{ facts: ExtractedFact[]; owner: { entity: string; label: string } | null }> {
+  if (facts.length === 0) return { facts, owner: null };
+  try {
+    const engine = storage.engine();
+    const person = await conversationOwner(engine, sourceId);
+    const label = person?.names.find((n) => matchesOwnerName(n, [n]));
+    if (!person || label === undefined || !facts.some((f) => f.entity && matchesOwnerName(f.entity, person.names))) return { facts, owner: null };
+    const { entity } = await ownerIdentity(engine, {});
+    const page = entity && (entity.source_id === null || entity.source_id === sourceId) ? entity.slug : null;
+    return {
+      facts: facts.map((f) => f.entity && matchesOwnerName(f.entity, person.names) ? { ...f, entity: page ?? label } : f),
+      owner: page === null ? null : { entity: page, label },
+    };
+  } catch (e) {
+    console.error(`[facts-extract] owner names unreadable, a document's names are kept as written: ${errorClass(e)}`);
+    return { facts, owner: null };
+  }
+}
+
 export async function pageObservationDate(
   storage: Storage,
   slug: string,
   sourceId: string | undefined,
 ): Promise<string | null> {
   try {
-    const r = await storage.engine().query<{ truth_date: string | null; published: string | null; doc_date: string | null }>(
+    const r = await storage.engine().query<{ truth_date: string | null; published: string | null; modified: string | null; doc_date: string | null }>(
       `SELECT p.compiled_truth->>'date' AS truth_date,
               p.compiled_truth->>'published' AS published,
+              CASE WHEN p.type = '${DOCUMENT_PAGE_TYPE}' THEN p.compiled_truth->>'modified_time' END AS modified,
               (SELECT to_char(d.effective_date AT TIME ZONE 'UTC', 'YYYY-MM-DD')
                  FROM documents d
                 WHERE d.source_path = ${PAGE_MIRROR_PATH_SQL}
@@ -1400,7 +1444,7 @@ export async function pageObservationDate(
     );
     const row = r.rows[0];
     if (!row) return null;
-    return calendarDay(row.truth_date ?? undefined) ?? calendarDay(row.published ?? undefined) ?? calendarDay(row.doc_date ?? undefined);
+    return calendarDay(row.truth_date ?? undefined) ?? calendarDay(row.published ?? undefined) ?? calendarDay(row.modified ?? undefined) ?? calendarDay(row.doc_date ?? undefined);
   } catch {
     return null;
   }
@@ -1490,7 +1534,9 @@ async function extractFactsForPageRun(
   const modelId = resolveFactsModel(opts.modelId, "facts_extract");
   const cap = opts.maxBudgetUsd ?? perWriteBudgetUsd();
   const budget = new BudgetTracker(cap, "facts-extract:on-write");
-  const windows = extractionWindows(opts.slug, opts.body, opts.maxWindows ?? factsMaxWindows());
+  // A document is read without the header its page adds; its title goes along with every window.
+  const document = opts.type === DOCUMENT_PAGE_TYPE ? documentParts(opts.body) : null;
+  const windows = extractionWindows(opts.slug, document?.text ?? opts.body, opts.maxWindows ?? factsMaxWindows());
   const sourceId = opts.sourceId ?? "default";
   const expectedHash = opts.expectedContentHash ?? createHash("sha256").update(opts.body, "utf8").digest("hex");
   const held = () => isQuarantinedPage(storage, opts.slug, sourceId, expectedHash);
@@ -1504,6 +1550,7 @@ async function extractFactsForPageRun(
       absorbed: null,
       windowsRun: 0,
       junkSkipped: 0,
+      held: true,
     };
   }
   const observationDate =
@@ -1514,9 +1561,10 @@ async function extractFactsForPageRun(
   const speaker = await pageSpeakerOwner(storage, opts.slug, sourceId);
   // Windows a run already read cleanly (facts-window-reads.ts) are not paid for again.
   const owner = speaker ? { label: speaker.label, entity: speaker.entity } : undefined;
+  // A document's key is its text alone: a new name or modified date of the file is no reason to pay for the same text.
   const readKeyOf = (text: string) => windowReadKey(
-    buildExtractorUserMessage(text, { observationDate, entityHints, ...(owner ? { owner } : {}) }),
-    { extractorVersion: FACTS_EXTRACT_VERSION, modelId,
+    document ? text : buildExtractorUserMessage(text, { observationDate, entityHints, ...(owner ? { owner } : {}) }),
+    { extractorVersion: factsReadVersion(opts.type), modelId,
       writer: opts.writtenBy ?? ON_WRITE_WRITER, notability: opts.notabilityFilter ?? "all" },
   );
   const doneKeys = await loadWindowReads(storage, opts.slug, sourceId);
@@ -1542,6 +1590,7 @@ async function extractFactsForPageRun(
         observationDate,
         entityHints,
         ...(speaker ? { owner: { label: speaker.label, entity: speaker.entity } } : {}),
+        ...(document ? { document: { title: document.title } } : {}),
         // The truncation retry widens the SAME hold taken above — nothing
         // here bills past `cap`.
         canAffordRetry: (projected) => budget.widen(hold, modelId, projected),
@@ -1599,9 +1648,13 @@ async function extractFactsForPageRun(
   let capped = false;
   let nonEmpty = 0;
   let covered = 0;
+  let heldMidway = false;
   for (const window of windows) {
     if (stopped) break;
-    if (readThrough > 0 && await held()) break;
+    if (readThrough > 0 && await held()) {
+      heldMidway = true;
+      break;
+    }
     const start = opts.body.indexOf(window, readThrough);
     const windowStart = start < 0 ? readThrough : start;
     const windowEnd = windowStart + Math.min(window.length, EXTRACT_WINDOW_CHARS);
@@ -1616,7 +1669,10 @@ async function extractFactsForPageRun(
       covered += 1;
       continue;
     }
-    const result = await callWindow(window);
+    // A half read earlier means the model declined the whole window then: only what is left of it is sent.
+    const halves = splitDeclinedWindow(window.slice(0, EXTRACT_WINDOW_CHARS))?.map((h) => ({ ...h, key: readKeyOf(h.text) })) ?? null;
+    const resumed = halves?.some((h) => doneKeys.has(h.key)) ?? false;
+    const result = resumed ? null : await callWindow(window);
     if (result === "refused") {
       await refusedLog(windowsRun);
       if (windowsRun === 0 && absorbed === null) {
@@ -1635,15 +1691,15 @@ async function extractFactsForPageRun(
       capped = true;
       break;
     }
-    if ("error" in result) {
+    if (result !== null && "error" in result) {
       // A failed call ends the run: the facts read so far are kept, and the
       // page, holding no watermark, is picked up again by the backfill.
       absorbed ??= result.error;
       break;
     }
-    windowsRun += 1;
+    if (result !== null) windowsRun += 1;
     readThrough = windowEnd;
-    if (result.outcome !== "declined") {
+    if (result !== null && result.outcome !== "declined") {
       await take(window, result);
       if (outcomeAbsorbReason(result.outcome) === null) {
         reads.push({ key, facts: result.facts.length });
@@ -1654,14 +1710,17 @@ async function extractFactsForPageRun(
     // Declined (a refusal or a content filter): read the window once more as
     // two halves, so one passage does not cost the facts around it. No
     // further splitting.
-    const halves = splitDeclinedWindow(window.slice(0, EXTRACT_WINDOW_CHARS));
     if (halves === null) {
-      await declined(windowStart, windowEnd, result.modelId);
+      await declined(windowStart, windowEnd, result?.modelId ?? modelId);
       continue;
     }
     let halvesRead = 0;
     let halvesFacts = 0;
     for (const half of halves) {
+      if (doneKeys.has(half.key)) {
+        halvesRead += 1;
+        continue;
+      }
       const r = await callWindow(half.text);
       if (r === "refused") {
         await refusedLog(windowsRun);
@@ -1679,7 +1738,11 @@ async function extractFactsForPageRun(
       if (r.outcome === "declined") await declined(windowStart + half.offset, windowStart + half.offset + half.text.length, r.modelId);
       else {
         await take(half.text, r);
-        if (outcomeAbsorbReason(r.outcome) === null) { halvesRead += 1; halvesFacts += r.facts.length; }
+        if (outcomeAbsorbReason(r.outcome) === null) {
+          halvesRead += 1;
+          halvesFacts += r.facts.length;
+          reads.push({ key: half.key, facts: r.facts.length });
+        }
       }
     }
     // Both halves read cleanly: the window counts as read.
@@ -1700,8 +1763,8 @@ async function extractFactsForPageRun(
       junkSkipped: 0,
     };
   }
-  if (await held()) {
-    return { factsWritten: 0, factsSkipped: facts.length, factsFailed: 0,
+  if (heldMidway || await held()) {
+    return { held: true, factsWritten: 0, factsSkipped: facts.length, factsFailed: 0,
       spentUsd: Number(budget.totalSpent().toFixed(6)), absorbed, windowsRun, junkSkipped,
       truncated_chars: Math.max(0, opts.body.length - readThrough) };
   }
@@ -1717,7 +1780,8 @@ async function extractFactsForPageRun(
   const attributedFacts = attribution.agent
     ? facts.map(f => ({ ...f, attributed_to: f.attributed_to === "assistant" ? "assistant" as const : "other" as const }))
     : facts;
-  const w = await writeExtractedFacts(storage, attributedFacts, {
+  const named = document ? await withDocumentOwner(storage, sourceId, attributedFacts) : { facts: attributedFacts, owner: null };
+  const w = await writeExtractedFacts(storage, named.facts, {
     sourceSlug: opts.slug,
     writtenBy: opts.writtenBy ?? ON_WRITE_WRITER,
     ...(opts.gateOnError ? { gateOnError: opts.gateOnError } : {}),
@@ -1727,6 +1791,7 @@ async function extractFactsForPageRun(
     // Only a trusted marker says so: an unmarked transcript maps no claim to the owner.
     firstParty: speaker?.basis === "session_user" || speaker?.basis === "export_user",
     ...(speaker ? { ownerEntity: speaker.entity, ownerLabel: speaker.label } : {}),
+    ...(named.owner ? { ownerEntity: named.owner.entity, ownerLabel: named.owner.label } : {}),
     ...(opts.sourceId ? { sourceId: opts.sourceId } : {}),
     tagSlots: budgetedSlotTagger(budget, modelId, opts.sonnetFn),
     // A newer write of the page wins: this run's facts land only while the

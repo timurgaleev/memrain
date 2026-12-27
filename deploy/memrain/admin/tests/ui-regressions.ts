@@ -960,6 +960,23 @@ try {
     await page.waitForFunction(() => !document.body.textContent?.includes("2 deletions held"));
     assert.deepEqual(automation.posts.map((p) => p.path), [`/admin/api/connectors/accounts/${account().id}/deletions/confirm`]);
   });
+  await check("Held deletions that grew while the owner looked are shown again, not settled", "connections", async (page) => {
+    automation.reset(scenario({ accounts: [account({ held_deletes: 2 })] }));
+    const held = automation.state.connectors.accounts[0]!;
+    const again = page.getByText("More changes arrived while you were looking. The number is updated; check it and choose again.");
+    await page.getByRole("button", { name: "Delete the 2 items" }).click();
+    held.held_deletes = 5;
+    await page.getByRole("dialog").getByRole("button", { name: "Delete 2 items" }).click();
+    await again.waitFor();
+    await page.getByRole("button", { name: "Delete the 5 items" }).waitFor();
+    held.held_deletes = 6;
+    await page.getByRole("button", { name: "Keep them" }).click();
+    await page.getByRole("button", { name: "Delete the 6 items" }).waitFor();
+    await again.waitFor();
+    await page.getByRole("button", { name: "Keep them" }).click();
+    await page.getByText("Kept 6 items.", { exact: false }).waitFor();
+    assert.deepEqual(automation.posts.map((p) => [p.path.split("/").pop(), p.body]), [["confirm", { count: 2 }], ["reject", { count: 5 }], ["reject", { count: 6 }]]);
+  });
   await check("With connectors off, connecting waits while sync switches still work", "connections", async (page) => {
     automation.reset(scenario({ enabled: false, reason: "MEMRAIN_CONNECTORS_ENABLED is not set", accounts: [account({ status: "needs_reconnect" })] }));
     await page.getByText("Connected accounts are off.", { exact: false }).waitFor();

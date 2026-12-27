@@ -322,3 +322,66 @@ describe("the switch and the owner opt-in", () => {
     expect(leaked(await call("page_get", { slug: "team-b/alice" }, memberA), {}, ["BBB_SECRET_NOTES_BODY"])).toBeUndefined();
   });
 });
+
+// Value: protects=a body written while a page lived in a closed folder stays closed after the page is moved out of it;
+// fails_when=page_get {version}, page_versions {include_body} or page_revert is judged by where the page is now;
+// why_new=the rows above read pages that are still in a closed folder.
+describe("the history of a page moved out of a closed folder", () => {
+  const slug = "open-b/moved";
+  const old = "BBB_SECRET_old_body";
+  const reason = "BBB_SECRET_old_reason";
+  const writerB: AuthInfo = { ...memberA, sourceId: B };
+  beforeAll(async () => {
+    await call("page_put", { slug: "people/moved", markdown_body: old }, memberB);
+    await call("page_rename", { from: "people/moved", to: slug, expected_version: 1 }, memberB);
+    await call("page_put", { slug, markdown_body: "open body", reason }, memberB);
+  });
+
+  it("is listed without the reasons of its changes to a caller a rule closes", async () => {
+    expect(leaked(await call("page_versions", { slug }, memberB), {}, [reason])).toBe(reason);
+    for (const authInfo of [memberA, writerB, grouped, unbound, owner]) {
+      const r = await call("page_versions", { slug }, authInfo);
+      expect(leaked(r, {}, [reason])).toBeUndefined();
+      expect(JSON.parse(r.content[0]!.text).versions.length).toBeGreaterThan(1);
+    }
+  });
+
+  it("is refused to a caller a rule in that source closes, its writers included", async () => {
+    const reads: Array<[string, Record<string, unknown>]> = [["page_get", { slug, version: 1 }], ["page_versions", { slug, include_body: true }]];
+    for (const [name, args] of reads) {
+      expect(leaked(await call(name, args), {}, [old])).toBe(old);
+      expect(leaked(await call(name, args, memberB), {}, [old])).toBe(old);
+      for (const authInfo of [memberA, writerB, grouped, unbound, owner]) {
+        const r = await call(name, args, authInfo);
+        expect(leaked(r, {}, [old])).toBeUndefined();
+        expect(r.content[0]!.text).toContain("permission_denied");
+      }
+      const internal = await dispatchTool(storage, { name, arguments: args }, { embedQuery, mcpIngress: true });
+      expect(internal.content[0]!.text).toContain("permission_denied");
+    }
+    expect(leaked(await call("page_get", { slug }, memberA), {}, ["open body"])).toBe("open body");
+    expect((await call("page_versions", { slug }, memberA)).isError ?? false).toBe(false);
+  });
+
+  it("cannot be brought back by page_revert either", async () => {
+    const r = await call("page_revert", { slug, version: 1 }, writerB);
+    expect(r.content[0]!.text).toContain("permission_denied");
+    expect(leaked(await call("page_get", { slug }, writerB), {}, [old])).toBeUndefined();
+    expect(JSON.parse((await call("page_revert", { slug, version: 1 }, memberB)).content[0]!.text).reverted).toBe(true);
+  });
+});
+
+// Value: protects=no operation of the internal /mcp ingress reads a source another member holds, with no folder rule
+// in force; fails_when=the internal token reads a team brain as the host CLI; why_new=the rows above test the rules only.
+describe("a member's own source on the internal /mcp ingress, rules off", () => {
+  beforeAll(async () => {
+    await setFolderRulesEnabled(storage.engine(), false, { actor: "matrix", via: "cli" });
+    await storage.engine().query("UPDATE members SET personal_source_id = $1 WHERE id = 'folder-b'", [B]);
+  });
+  for (const row of isolated) {
+    it(row.name, async () => {
+      const args = argsFor(row);
+      expect(leaked(await dispatchTool(storage, { name: row.name, arguments: args }, { embedQuery, mcpIngress: true }), args, TENANT_B_TOKENS)).toBeUndefined();
+    });
+  }
+});

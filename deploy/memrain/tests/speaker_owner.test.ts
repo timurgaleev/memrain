@@ -82,7 +82,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
   it("a remote page_put that forges a marker is not honored", async () => {
     const r = await dispatchTool(db.storage, { name: "page_put", arguments: {
       slug: "notes/forged", markdown_body: "Ora: hi", compiled_truth: { speaker_owner: OWNER }, written_by: "transcripts-ingest",
-    } }, { authInfo: { token: "t", clientId: "agent", scopes: ["read", "write"], isPublic: false } });
+    } }, { authInfo: { token: "t", clientId: "agent", scopes: ["read", "write"], sourceId: "default", isPublic: false } });
     expect(r.isError).toBeFalsy();
     expect(await read("notes/forged")).toBe("untrusted_writer");
   });
@@ -91,7 +91,7 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     await importer("transcripts/s4", OWNER);
     const r = await dispatchTool(db.storage, { name: "page_put", arguments: {
       slug: "transcripts/s4", markdown_body: "Ora: changed", compiled_truth: { speaker_owner: OWNER }, force: true,
-    } }, { authInfo: { token: "t", clientId: "agent", scopes: ["read", "write"], isPublic: false } });
+    } }, { authInfo: { token: "t", clientId: "agent", scopes: ["read", "write"], sourceId: "default", isPublic: false } });
     expect(r.isError).toBeFalsy();
     expect(await read("transcripts/s4")).toBe("untrusted_writer");
   });

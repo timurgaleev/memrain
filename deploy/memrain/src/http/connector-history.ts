@@ -23,7 +23,7 @@ import { ReauthRequiredError } from "../core/connectors/types.ts";
 import type { Kek } from "../core/connectors/vault.ts";
 import type { Engine } from "../core/engine/interface.ts";
 import { RateLimiter } from "../mcp/rate_limit.ts";
-import type { PickerDeps } from "./admin-connectors.ts";
+import type { PickerDeps } from "./connector-pickers.ts";
 
 export interface HistorySaver {
   /** Whether the caller may make the account read more now (a fresh passkey). */

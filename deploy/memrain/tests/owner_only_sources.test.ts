@@ -97,6 +97,11 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     expect(await visible("mail/thread-1", { authInfo: auth() })).toBe(false);
     expect(await visible("concepts/relocation", { authInfo: auth() })).toBe(false);
     expect(await visible("notes/team", { authInfo: auth() })).toBe(true);
+    // Neither does a key that writes the derived page's source read its old bodies.
+    const history = async (memberId?: string) => (await call("page_versions", { slug: "concepts/relocation", include_body: true },
+      { authInfo: { ...auth(memberId), scopes: ["read", "write"], sourceId: "default" } })).body.versions as unknown[];
+    expect(await history()).toEqual([]);
+    expect(await history("ora")).toHaveLength(1);
     expect(await facts({ authInfo: auth("ora") })).toEqual(["from mail", "from team notes"]);
     expect(await visible("mail/thread-1", { authInfo: auth("ora") })).toBe(true);
   });
@@ -175,10 +180,11 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     expect(await carol({ authInfo: auth("alice") })).toBe(0);
     expect(await carol({ authInfo: auth("ora") })).toBeGreaterThan(0);
 
+    const other = await addFact(db.storage, { entity_slug: "people/erin", fact: "other", visibility: "world", source_id: "shared" });
     await e.query(
       `INSERT INTO synth_contradictions (pair_key, a_ref, a_kind, a_text, b_ref, b_kind, b_text, severity, axis, confidence, source_id, prompt_version, model_id)
-       VALUES ('pk1', $1, 'fact', 'from mail', 'x', 'fact', 'other', 'high', 'place', 0.9, 'shared', 'v1', 'm')`,
-      [String(mailFactId)],
+       VALUES ('pk1', $1, 'fact', 'from mail', $2, 'fact', 'other', 'high', 'place', 0.9, 'shared', 'v1', 'm')`,
+      [String(mailFactId), String(other.id)],
     );
     const probed = async (opts: Parameters<typeof dispatchTool>[2]) =>
       JSON.stringify((await call("find_contradictions", {}, opts)).body);

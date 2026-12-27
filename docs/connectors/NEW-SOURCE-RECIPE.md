@@ -53,7 +53,7 @@ or agree on a read-only replica the brain can reach.
 | `src/core/connectors/providers.ts` | Register the provider in `builtinProviders()` |
 | `src/core/connectors/model.ts` | Add the service to `ConnectorService` and `SERVICE_PROVIDER`; the compiler then names every other per-service table |
 | `src/core/connectors/render.ts` | Reuse a renderer (`renderDriveFile` for documents, `renderChatDay`, `renderMeeting`, ...). Add a label to `DRIVE_LABELS` if the page should say where the file came from. A new data kind needs its own renderer and the source-kind work in section 3 |
-| `src/http/admin-connectors.ts`, `admin/src/pages/` | Only when the account must be scoped (sites, drives, channels, projects): a picker, section 4 |
+| `src/http/connector-pickers.ts`, its routes in `src/http/admin-connectors.ts`, `admin/src/pages/` | Only when the account must be scoped (sites, drives, channels, projects): a picker, section 4. It saves through `saveList`, on the locked row and with an audit row |
 | `docs/README.md`, `CHANGELOG.md` | The guide in the Connectors table; one `[Unreleased]` line |
 
 ### Step by step
@@ -206,9 +206,10 @@ a reviewer found in a shipped connector.
 - [ ] `connector_stalled` fires for the new account kind (it does for any
       active account whose runs are recorded; check the backfill markers
       keep a slow first listing from alerting while it progresses).
-- [ ] Scoping (sites, drives, channels, projects) uses the admin picker
-      pattern: list what the account can read, save the owner's choice in the
-      account's `config`, read nothing that is not listed.
+- [ ] Scoping (sites, drives, channels, projects) uses the picker pattern
+      (`src/http/connector-pickers.ts`): list what the account can read, save
+      the owner's choice in the account's `config`, read nothing that is not
+      listed.
 - [ ] `memrain doctor` and the Sources page show the account and its
       last run without new code; if not, say why.
 - [ ] The owner's guide covers: what syncs, what is skipped or held, how

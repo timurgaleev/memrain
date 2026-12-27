@@ -25,7 +25,7 @@ import { startServer, type ServerHandle } from "../src/http/server.ts";
 import type { AuthInfo } from "../src/core/auth-info.ts";
 
 const auth = (minTrust?: AuthInfo["minTrust"]): AuthInfo => ({
-  token: "t", clientId: "reader", scopes: ["read", "write"], isPublic: false, ...(minTrust ? { minTrust } : {}),
+  token: "t", clientId: "reader", scopes: ["read", "write"], sourceId: "default", isPublic: false, ...(minTrust ? { minTrust } : {}),
 });
 
 describe("read floor classification", () => {

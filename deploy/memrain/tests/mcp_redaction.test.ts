@@ -166,16 +166,19 @@ describe("dispatchTool page_list redaction", () => {
 });
 
 describe("dispatchTool page_versions redaction", () => {
-  it("public ingress strips body_snapshot from version rows", async () => {
-    const res = await dispatchTool(
-      storage,
-      { name: "page_versions", arguments: { slug: SLUG, include_body: true } },
-      { isPublic: true },
-    );
+  it("public ingress lists versions without bodies and refuses include_body", async () => {
+    const res = await dispatchTool(storage, { name: "page_versions", arguments: { slug: SLUG } }, { isPublic: true });
     const out = payload(res);
     expect(out.versions.length).toBeGreaterThan(0);
     for (const v of out.versions) expect(v).not.toHaveProperty("body_snapshot");
     expectNoLeak(res);
+    const refused = await dispatchTool(
+      storage,
+      { name: "page_versions", arguments: { slug: SLUG, include_body: true } },
+      { isPublic: true },
+    );
+    expect(refused.isError).toBe(true);
+    expectNoLeak(refused);
   });
 
   it("internal ingress keeps body_snapshot", async () => {

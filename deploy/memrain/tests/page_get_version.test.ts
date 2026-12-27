@@ -93,7 +93,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     await e.query(`DELETE FROM page_version_prunes`);
   });
 
-  it("withholds historical bodies and headings under current quarantine and public redaction", async () => {
+  it("withholds historical bodies and headings under current quarantine", async () => {
     const held = await read({ slug: "notes/held-history", version: 1, max_bytes: 10 }, { authInfo: auth });
     expect(held.isError).toBeFalsy();
     const r = JSON.parse(held.content[0]!.text);
@@ -101,12 +101,31 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(r.headings).toBeUndefined();
     expect(JSON.stringify(r)).not.toContain("Private old heading");
     expect(r.page.markdown_body).toBeUndefined();
-    const publicRead = await read({ slug: "notes/history", version: 1 }, { isPublic: true });
-    expect(publicRead.isError).toBeFalsy();
-    const publicPage = JSON.parse(publicRead.content[0]!.text);
-    expect(publicPage.page.markdown_body).toBeUndefined();
-    expect(publicPage.page.body_window).toBeUndefined();
-    expect(publicPage.headings).toBeUndefined();
+  });
+
+  // Value: protects=an old body is read only by a caller that owns or writes its source; fails_when=any grant that
+  // reads the page today reads its history; why_new=known_as_of above is refused to every remote caller.
+  it("refuses an old body and the reasons of changes to a remote caller that does not write the page's source", async () => {
+    await db.storage.engine().query("UPDATE page_versions SET change_reason = 'dropped the old figure' WHERE slug = 'notes/history'");
+    const callers: DispatchOptions[] = [
+      { authInfo: { ...auth, scopes: ["read"] } },
+      { authInfo: { ...auth, sourceId: "version-b", allowedSources: ["version-a", "version-b"] } },
+      { authInfo: { token: "t", clientId: "unscoped", scopes: ["read", "write"], isPublic: false } },
+      { isPublic: true },
+    ];
+    for (const opts of callers) {
+      const old = await read({ slug: "notes/history", version: 1 }, opts);
+      expect(old.content[0]!.text).toContain("permission_denied");
+      expect(old.content[0]!.text).not.toContain("Old content");
+      const versions = async (args: Record<string, unknown>) =>
+        (await dispatchTool(db.storage, { name: "page_versions", arguments: { slug: "notes/history", ...args } }, opts)).content[0]!.text;
+      expect(await versions({ include_body: true })).toContain("permission_denied");
+      expect(JSON.parse(await versions({})).versions).toHaveLength(2);
+      expect(await versions({})).not.toContain("dropped the old figure");
+    }
+    const own = await dispatchTool(db.storage, { name: "page_versions", arguments: { slug: "notes/history", include_body: true } }, { authInfo: auth });
+    expect(own.content[0]!.text).toContain("Old content");
+    expect(own.content[0]!.text).toContain("dropped the old figure");
   });
 
   it("windows a large historical body while retaining the current stored page", async () => {

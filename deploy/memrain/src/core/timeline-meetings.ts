@@ -34,6 +34,7 @@
 import type { Storage } from "./storage.ts";
 import { makeSlugResolver } from "./slug-canonicalize.ts";
 import { addTimelineEvent } from "./timeline.ts";
+import { readQuarantineVerdict } from "./quarantine.ts";
 import { extractDates } from "./entities.ts";
 import { isJunkEntityName, isJunkEntitySlug } from "./entity-junk.ts";
 
@@ -165,6 +166,7 @@ export async function extractMeetingTimelinePhase(
 
     const date = resolveMeetingDate(m.compiled_truth, m.slug);
     if (!date || date > new Date().toISOString().slice(0, 10)) continue;
+    if ((await readQuarantineVerdict(storage.engine(), m.slug, m.source_id)) !== null) continue;
     const title = ((m.title && m.title.trim()) || m.slug).slice(0, MAX_TITLE_LEN);
 
     // 1. The meeting's own occurrence, on the meeting page.

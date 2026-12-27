@@ -63,6 +63,14 @@ export function holdCode(code: string): string {
   return CODE_RE.test(code) && !DELETION_STATES.includes(code) ? code : "item_error";
 }
 
+/**
+ * Run `fn` in the caller's transaction when `engine` is a transaction handle,
+ * else in one of its own. Postgres refuses a nested transaction (PGLite joins it).
+ */
+export function inTransaction<T>(engine: Engine, fn: (tx: Engine) => Promise<T>): Promise<T> {
+  return engine.root ? fn(engine) : engine.transaction(fn);
+}
+
 export type NoticeKind = "needs_reconnect" | "mass_delete_held" | "items_held" | "identity_changed";
 
 export interface ItemRow {
@@ -686,15 +694,15 @@ export async function scopeHeldPreview(engine: Engine, accountId: string, revisi
 
 /**
  * The owner confirmed the scope change of `revision` as previewed: exactly
- * the previewed holds are applied by the next run. In one transaction the
- * account row is locked (no folder save lands in between), the held rows are
- * locked, and they are released only when they are the very set the preview
- * showed. Null, with nothing changed, when `revision` is no longer the
- * account's or the set differs in any row; a hold a later sync added waits
- * for a new preview.
+ * the previewed holds are applied by the next run. In one transaction (the
+ * caller's, when `engine` is one) the account row is locked (no folder save
+ * lands in between), the held rows are locked, and they are released only when
+ * they are the very set the preview showed. Null, with nothing changed, when
+ * `revision` is no longer the account's or the set differs in any row; a hold
+ * a later sync added waits for a new preview.
  */
 export async function confirmScopeDeletes(engine: Engine, accountId: string, revision: number, preview: ScopePreview): Promise<number | null> {
-  return engine.transaction(async (tx) => {
+  return inTransaction(engine, async (tx) => {
     // scope: operator-only the operator's folder confirm route locks the one account it names
     const cur = await tx.query<{ rev: number | string | null }>(
       `SELECT (config->>'drive_scope_revision')::int AS rev FROM connector_accounts WHERE id = $1 FOR UPDATE`,
@@ -849,7 +857,7 @@ export interface OpenNotice {
  * later reconnect backfills instead of skipping items it remembers storing.
  */
 export async function forgetSyncState(engine: Engine, accountId: string): Promise<void> {
-  await engine.transaction(async (tx) => {
+  await inTransaction(engine, async (tx) => {
     await tx.query(`DELETE FROM connector_items WHERE account_id = $1`, [accountId]);
     await tx.query(`DELETE FROM connector_cursors WHERE account_id = $1`, [accountId]);
     await tx.query(`DELETE FROM connector_notices WHERE account_id = $1`, [accountId]);

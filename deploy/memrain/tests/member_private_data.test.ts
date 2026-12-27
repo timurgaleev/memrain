@@ -17,6 +17,7 @@ import type { MemberActor } from "../src/core/members.ts";
 import { groupReads } from "./helpers/collections.ts";
 import { setOwner } from "../src/core/brain-owner.ts";
 import { dispatchTool } from "../src/mcp/dispatch.ts";
+import { dispatchAgentTool } from "../src/core/agent/tools.ts";
 import type { AuthInfo } from "../src/core/auth-info.ts";
 import { andMemberLineage, assertProvenanceForTeam, isolationFor, memberPrivateSources, PROVENANCE_COMPLETE_KEY, readMemberSources, runWithIsolation, setOwnerReadsMembers, type MemberSources } from "../src/core/member-isolation.ts";
 import { queryCacheKey } from "../src/core/search/query-cache.ts";
@@ -111,6 +112,58 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     expect(((await call("search_exact", { phrase: "Porto" }, as(alice))).body.hits as Array<{ slug: string }>).map((h) => h.slug)).toEqual(["notes/alice-plan"]);
   });
 
+  // Value: protects=a peer holding the internal token reads a team brain as the owner, like the admin panel, and the
+  // hot-memory payload adds nothing past that; fails_when=/mcp with the internal token is exempted like the host CLI;
+  // why_new=folder_rules_matrix covers folder rules on that ingress, not members' sources.
+  it("the internal /mcp ingress reads the owner's sources and no other member's", async () => {
+    const e = db.storage.engine();
+    const ingress: Opts = { mcpIngress: true };
+    await registerSource(e, { id: "alice-mail", kind: "other", pathPrefix: "/alice-mail" });
+    await e.query(`INSERT INTO member_sources (member_id, source_id, kind) VALUES ('alice', 'alice-mail', 'mailbox')`);
+    await putPage(db.storage, { slug: "mail/alice-rent", markdown_body: "Rent in Porto", source_id: "alice-mail" });
+    await putPage(db.storage, { slug: "notes/ora-own", markdown_body: "Ora's own notes", source_id: "person-ora" });
+    await putPage(db.storage, { slug: "notes/plain", markdown_body: "The owner's brain" });
+    const hot = process.env.MEMRAIN_HOT_MEMORY_META;
+    process.env.MEMRAIN_HOT_MEMORY_META = "1";
+    try {
+      for (const slug of ["notes/alice-plan", "mail/alice-rent", "notes/bob-own", "concepts/relocation"]) {
+        expect({ slug, open: await readable(slug, ingress) }).toEqual({ slug, open: false });
+        expect({ slug, open: await readable(slug, {}) }).toEqual({ slug, open: true });
+      }
+      for (const slug of ["notes/ora-own", "notes/plain", "people/carol"]) expect({ slug, open: await readable(slug, ingress) }).toEqual({ slug, open: true });
+      expect(await facts(ingress)).toEqual(["carol from team"]);
+      expect((await call("search_exact", { phrase: "Porto" }, ingress)).body.hits).toEqual([]);
+      const meta = async (opts: Opts) => JSON.stringify((await dispatchTool(db.storage, { name: "page_get", arguments: { slug: "people/carol" } }, opts))._meta ?? {});
+      expect(await meta({})).toContain("alice private on carol");
+      expect(await meta(ingress)).not.toContain("alice");
+    } finally {
+      if (hot === undefined) delete process.env.MEMRAIN_HOT_MEMORY_META;
+      else process.env.MEMRAIN_HOT_MEMORY_META = hot;
+      await e.query(`DELETE FROM pages WHERE slug IN ('mail/alice-rent', 'notes/ora-own', 'notes/plain')`);
+      await e.query(`DELETE FROM member_sources WHERE source_id = 'alice-mail'`);
+      await e.query(`DELETE FROM sources WHERE id = 'alice-mail'`);
+    }
+  });
+
+  // Value: protects=an operator's agent job puts no other member's page before the model, and still reads the owner's
+  // brain; fails_when=a job with no AuthInfo is dispatched as the host CLI; why_new=agent tests inject their dispatch.
+  it("an operator's agent job reads the owner's sources and no other member's", async () => {
+    await putPage(db.storage, { slug: "notes/ora-own", markdown_body: "Ora's own notes", source_id: "person-ora" });
+    await putPage(db.storage, { slug: "notes/plain", markdown_body: "The owner's brain" });
+    try {
+      const opens: string[] = [];
+      for (const slug of ["notes/alice-plan", "notes/bob-own", "concepts/relocation", "notes/ora-own", "notes/plain", "people/carol"]) {
+        if (!(await dispatchAgentTool(db.storage, "page_get", { slug })).isError) opens.push(slug);
+      }
+      expect(opens).toEqual(["notes/ora-own", "notes/plain", "people/carol"]);
+      const recalled = (await dispatchAgentTool(db.storage, "entity_facts", { entity_slug: "people/carol" })).text;
+      expect(recalled).toContain("carol from team");
+      expect(recalled).not.toContain("alice private on carol");
+    } finally {
+      await db.storage.engine().query(`DELETE FROM pages WHERE slug IN ('notes/ora-own', 'notes/plain')`);
+    }
+  });
+
   // Value: protects=a remote member reads the private facts of its own personal source and nobody else does;
   // rows derived from its source stay its own; fails_when=a member cannot read back its private fact, or
   // another member, the owner or the admin panel reads it or a fact derived from it.
@@ -126,6 +179,86 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     for (const opts of [as(bob), as(owner), panel]) expect({ who: label(opts), t: await timeline(opts) }).toEqual({ who: label(opts), t: ["team event"] });
     for (const opts of [as(bob), as(owner), panel]) expect(await links(opts)).not.toContain("alice-plan");
     expect(await links(as(alice))).toContain("notes/alice-plan");
+  });
+
+  // Value: protects=find_contradictions quotes a fact, and names a page, only to a caller that may read it;
+  // fails_when=a side's private visibility, member lineage, source or forgotten state is not tested, or an asserted
+  // pair is judged by the link's source alone; why_new=only owner-only facts, folder rules and take sides were covered.
+  it("find_contradictions shows a side only to those who may read it", async () => {
+    const e = db.storage.engine();
+    const fact = async (text: string, visibility: "world" | "private", source_id: string, source_slug?: string) =>
+      Number((await addFact(db.storage, { entity_slug: "people/dana", fact: text, visibility, source_id, ...(source_slug ? { source_slug } : {}) })).id);
+    const plain = await fact("dana stays", "world", "team");
+    const sides = {
+      open: await fact("dana moves", "world", "team"),
+      private: await fact("dana may leave", "private", "team"),
+      lineage: await fact("dana told alice", "world", "team", "notes/alice-plan"),
+      alice: await fact("dana is ill", "private", "person-alice"),
+      foreign: await fact("dana elsewhere", "world", "person-bob"),
+      gone: await fact("dana forgotten", "world", "team"),
+    };
+    await e.query(`UPDATE entity_facts SET forgotten_at = now() WHERE id = $1`, [sides.gone]);
+    const own = await fact("dana is well", "world", "person-alice");
+    const pair = (name: string, a: number | string, b: number, source: string) => e.query(
+      `INSERT INTO synth_contradictions (pair_key, a_ref, a_kind, a_text, b_ref, b_kind, b_text, severity, axis, confidence, source_id, prompt_version, model_id)
+       VALUES ($1, $2, 'fact', $1, $3, 'fact', 'dana', 'high', 'place', 0.9, $4, 'v1', 'm')`, [name, String(a), String(b), source]);
+    for (const [name, id] of Object.entries(sides)) await pair(name, id, name === "alice" ? own : plain, name === "alice" ? "person-alice" : "team");
+    await pair("no-id", "x", plain, "team");
+    await pair("huge-id", "99999999999999999999", plain, "team");
+    await addLink(db.storage, { source_slug: "people/carol", target_slug: "notes/alice-plan", type: "contradicts", source_id: "team" });
+    try {
+      const read = async (opts: Opts) => {
+        const { body } = await call("find_contradictions", { limit: 50 }, opts);
+        return { who: label(opts), probed: (body.probed as Array<{ a_text: string }>).map((p) => p.a_text).sort(), asserted: JSON.stringify(body.contradictions).includes("alice-plan") };
+      };
+      expect(await read(as(bob))).toEqual({ who: "bob", probed: ["open"], asserted: false });
+      for (const opts of [as(owner), panel]) expect(await read(opts)).toEqual({ who: label(opts), probed: ["open", "private"], asserted: false });
+      expect(await read(as(alice))).toEqual({ who: "alice", probed: ["alice", "lineage", "open"], asserted: true });
+      expect(await read({})).toEqual({ who: "operator", probed: ["alice", "lineage", "open", "private"], asserted: true });
+    } finally {
+      await e.query(`DELETE FROM synth_contradictions`);
+      await e.query(`DELETE FROM links WHERE type = 'contradicts'`);
+      await e.query(`DELETE FROM entity_facts WHERE entity_slug = 'people/dana'`);
+    }
+  });
+
+  // Value: protects=the owner's learned note quotes no fact or take read out of a member's source, and no take filed
+  // under another source than the finding; fails_when=a side or a proposed take is joined by its key alone;
+  // why_new=mcp_learned runs on a one-person brain.
+  it("the learned note leaves out what was read out of a member's source", async () => {
+    const e = db.storage.engine();
+    await e.query(`INSERT INTO documents (id, source_path, source_id) VALUES ('doc-team', '/team/doc.md', 'team'), ('doc-ora', '/person-ora/doc.md', 'person-ora')`);
+    const take = async (key: string, doc: string) => (await e.query<{ id: string }>(
+      `INSERT INTO synth_takes (take_key, source_ref, source_hash, prompt_version, claim_text, model_id) VALUES ($1, $2, 'h', 'v1', $1, 'm') RETURNING id::text AS id`, [key, doc])).rows[0]!.id;
+    await take("take-open", "doc-team");
+    await take("take-elsewhere", "doc-ora");
+    const closed = await take("take-alice", "doc-team");
+    await e.query(`INSERT INTO derived_origins (row_kind, row_id, origin_source_id) VALUES ('take', $1, 'person-alice')`, [closed]);
+    const fact = async (text: string, source_slug?: string) =>
+      String((await addFact(db.storage, { entity_slug: "people/dana", fact: text, visibility: "world", source_id: "team", written_by: "facts-extract", ...(source_slug ? { source_slug } : {}) })).id);
+    const open = await fact("fact-open");
+    const lineage = await fact("fact-alice", "notes/alice-plan");
+    const pair = (name: string, kind: string, ref: string) => e.query(
+      `INSERT INTO synth_contradictions (pair_key, a_ref, a_kind, a_text, b_ref, b_kind, b_text, source_id, prompt_version, model_id)
+       VALUES ($1, $2, $3, $1, $4, 'fact', 'dana', 'team', 'v1', 'm')`, [name, ref, kind, open]);
+    await pair("pair-open", "take", "take-open");
+    await pair("pair-elsewhere", "take", "take-elsewhere");
+    await pair("pair-take-alice", "take", "take-alice");
+    await pair("pair-fact-alice", "fact", lineage);
+    try {
+      const read = async (opts: Opts) => ((await call("learned", { limit: 100, kinds: ["fact_added", "take_proposed", "conflict_found"] }, opts)).body.items as Array<{ summary: string }>)
+        .map((i) => i.summary.split(" | ")[0]!).filter((s) => /^(pair|take|fact)-/.test(s)).sort();
+      // The operator's read files every item, so the owner's read meets the ones it would not file itself.
+      expect(await read({})).toEqual(["fact-alice", "fact-open", "pair-fact-alice", "pair-open", "pair-take-alice", "take-alice", "take-elsewhere", "take-open"]);
+      expect(await read(as(owner))).toEqual(["fact-open", "pair-open", "take-elsewhere", "take-open"]);
+    } finally {
+      await e.query(`DELETE FROM learned_items`);
+      await e.query(`DELETE FROM synth_contradictions`);
+      await e.query(`DELETE FROM synth_takes`);
+      await e.query(`DELETE FROM derived_origins WHERE row_kind = 'take'`);
+      await e.query(`DELETE FROM documents WHERE id IN ('doc-team', 'doc-ora')`);
+      await e.query(`DELETE FROM entity_facts WHERE entity_slug = 'people/dana'`);
+    }
   });
 
   // Value: protects=a page derived from a member's source (a concept page) is closed with its history and raw

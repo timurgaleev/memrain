@@ -116,8 +116,8 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     expect(await jobsFor("meetings/unbound-pat")).toBe(0);
   });
 
-  it("queues nothing for a credential bound to no member and no source on a team brain", async () => {
-    const r = await put("meetings/unbound-unscoped", { token: "tok-x", clientId: "pat-x", scopes: ["read", "write"], isPublic: false });
+  it("queues nothing for a credential bound to no member on a team brain, writing to the default source", async () => {
+    const r = await put("meetings/unbound-unscoped", { token: "tok-x", clientId: "pat-x", scopes: ["read", "write"], sourceId: "default", isPublic: false });
     expect(r.ok).toBe(true);
     expect(await jobsFor("meetings/unbound-unscoped")).toBe(0);
   });
@@ -201,29 +201,5 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     expect(JSON.parse(r.content[0]!.text).ok).toBe(true);
     expect(await jobsFor("meetings/owner-pat")).toBe(1);
     expect(await jobsFor("meetings/alice-pat")).toBe(0);
-  });
-});
-
-for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) describe(`chronicle on a one-person brain (${engine.name})`, () => {
-  it("keeps the backstop for a credential bound to no member, as before", async () => {
-    const db = await engine.open();
-    const saved = process.env["MEMRAIN_AUTO_CHRONICLE"];
-    process.env["MEMRAIN_AUTO_CHRONICLE"] = "1";
-    try {
-      const r = await dispatchTool(
-        db.storage,
-        { name: "page_put", arguments: { slug: "meetings/solo", type: "meeting", markdown_body: BODY } },
-        { authInfo: { token: "tok-solo", clientId: "pat-solo", scopes: ["read", "write"], isPublic: false } },
-      );
-      expect(JSON.parse(r.content[0]!.text).ok).toBe(true);
-      const n = await db.storage.engine().query<{ n: number }>(
-        `SELECT count(*)::int AS n FROM jobs WHERE kind = 'chronicle_extract' AND payload->>'slug' = 'meetings/solo'`,
-      );
-      expect(n.rows[0]!.n).toBe(1);
-    } finally {
-      if (saved === undefined) delete process.env["MEMRAIN_AUTO_CHRONICLE"];
-      else process.env["MEMRAIN_AUTO_CHRONICLE"] = saved;
-      await db.close();
-    }
   });
 });

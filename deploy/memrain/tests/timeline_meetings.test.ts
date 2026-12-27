@@ -139,6 +139,28 @@ describe("extractMeetingTimelinePhase", () => {
     expect(await timelineFor("people/alice")).toHaveLength(1);
   });
 
+  // Value: protects=the title of a held meeting reaches no attendee's timeline, and rows written before the hold go;
+  // fails_when=the phase reads pages without the quarantine test; why_new=no other test holds a meeting page.
+  it("writes nothing for a held meeting and drops what it wrote before", async () => {
+    await putPage(storage, { slug: "people/alice", type: "person", title: "Alice" });
+    await putPage(storage, {
+      slug: "meetings/2026-05-18-standup",
+      type: "meeting",
+      title: "Standup",
+      compiled_truth: { attendees: ["Alice"] },
+    });
+    await extractMeetingTimelinePhase(storage);
+    expect(await timelineFor("people/alice")).toHaveLength(1);
+    await storage.engine().query(
+      `INSERT INTO documents (id, source_path, frontmatter)
+       VALUES ('held-mirror', 'page://meetings/2026-05-18-standup', '{"quarantine":{"reason":"junk_pattern"}}'::jsonb)`,
+    );
+    const res = await extractMeetingTimelinePhase(storage);
+    expect(res).toMatchObject({ meetings_scanned: 1, entries_written: 0 });
+    expect(await timelineFor("people/alice")).toEqual([]);
+    expect(await timelineFor("meetings/2026-05-18-standup")).toEqual([]);
+  });
+
   it("reflects a corrected date (old event does not linger)", async () => {
     await putPage(storage, { slug: "people/alice", type: "person", title: "Alice" });
     await putPage(storage, {

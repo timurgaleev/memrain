@@ -95,7 +95,7 @@ describe("the tool surface", () => {
   // Value: protects=a starter-surface credential sees only starter tools that exist and that it may call;
   // fails_when=the surface filter stops applying, or a starter name outlives its tool; why_new=same; seam=none
   it("a starter-surface token sees the starter set minus the operator-only tools", () => {
-    const auth: AuthInfo = { token: "t", clientId: "starter-client", scopes: ["read", "write"], toolSurface: "starter", isPublic: false };
+    const auth: AuthInfo = { token: "t", clientId: "starter-client", scopes: ["read", "write"], toolSurface: "starter", isPublic: false, sourceId: "default" };
     const visible = visibleToolDefs({ isPublic: false, authInfo: auth }, isPublicMcpToolForbidden).map((t) => t.name).sort();
     const expected = [...STARTER_TOOLS].filter((n) => TOOLS.includes(n) && !OPERATOR_ONLY_TOOLS.has(n)).sort();
     expect(visible).toEqual(expected);

@@ -13,6 +13,7 @@
 import { andMemberLineage } from "./member-isolation.ts";
 import { ownerOnlyLineageSql } from "./owner-only.ts";
 import type { Storage } from "./storage.ts";
+import { quarantineFilterFragment } from "./quarantine.ts";
 import { finalizeLastSeen } from "./chronicle/last-seen.ts";
 import { guardFields } from "./secret-scan.ts";
 import type {
@@ -45,6 +46,22 @@ function scopeClause(n: number): string {
   );
 }
 
+/**
+ * True for a timeline row (`alias`) with nothing held in quarantine behind it:
+ * its own page, its event page, the page its chunk key names, and the document
+ * of a real chunk. A page is held through its search mirror (core/quarantine.ts).
+ */
+export function timelineNotHeldSql(alias: string): string {
+  const source = `COALESCE(${alias}.source_id, 'default')`;
+  return `NOT EXISTS (SELECT 1 FROM documents tq
+        WHERE tq.source_path IN (SELECT CASE WHEN ${source} = 'default' THEN 'page://' || s.slug ELSE 'page://' || ${source} || '/' || s.slug END
+                                   FROM (SELECT ${alias}.slug UNION SELECT ${alias}.event_slug
+                                         UNION SELECT memrain_chunk_pages(${alias}.source_chunk_id)) AS s(slug))
+          AND COALESCE(tq.source_id, 'default') = ${source} AND NOT ${quarantineFilterFragment("tq")})
+      AND NOT EXISTS (SELECT 1 FROM chunks tc JOIN documents td ON td.id = tc.document_id
+        WHERE tc.id = ${alias}.source_chunk_id AND NOT ${quarantineFilterFragment("td")})`;
+}
+
 // The projected columns, shared by every windowed read. `date` is the UTC
 // calendar day of the event; `summary`/`detail` come off the timeline row;
 // `kind` is read from the projecting event page's compiled_truth.
@@ -60,7 +77,8 @@ const ROW_JOINS = `
   FROM timeline_events te
   JOIN pages p ON p.slug = te.slug AND p.deleted_at IS NULL
   LEFT JOIN pages ep ON ep.slug = te.event_slug
-  WHERE (te.event_slug IS NULL OR ep.deleted_at IS NULL)`;
+  WHERE (te.event_slug IS NULL OR ep.deleted_at IS NULL)
+      AND ${timelineNotHeldSql("te")}`;
 
 // Drop any row whose DEPTH page (p) or EVENT page (ep) is diary interiority —
 // either type diary/journal or a life/diary/ slug. Static (no bound param), so
@@ -181,6 +199,7 @@ export async function getLastSeen(
     JOIN pages p ON p.slug = te.slug AND p.deleted_at IS NULL
     LEFT JOIN pages ep ON ep.slug = te.event_slug
     WHERE (te.event_slug IS NULL OR ep.deleted_at IS NULL)
+      AND ${timelineNotHeldSql("te")}
       AND (te.occurred_at AT TIME ZONE 'UTC')::date <= ${seenThrough}
       AND ${scopeClause(3)}${opts.excludeDiary ? DIARY_EXCLUSION : ""}${andMemberLineage("timeline", "te.id")}
       AND (

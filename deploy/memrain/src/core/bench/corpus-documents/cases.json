@@ -1,0 +1,142 @@
+{
+  "note": "Invented documents: every person, company, amount and address is made up. `expect`: claims a HIGH fact must state (every pattern in `all` in one fact; `valid_from` when the date matters). `forbid`: what no HIGH fact may say. `max`: HIGH facts at most.",
+  "cases": [
+    {
+      "id": "ended-lease",
+      "title": "Mietvertrag Lagerhalle",
+      "modified": "2021-02-10",
+      "text": "Lease agreement\n\nbetween Nordhafen Example GmbH (landlord) and Tilda Brandmoor (tenant)\n\nThe landlord lets to the tenant the storage hall at 12 Sample Quay, Hall B.\nThe lease begins on 1 April 2017 and ends on 31 March 2020 without notice being required. It is not extended.\nThe monthly rent is EUR 840.00, payable by the third working day of each month.\n\nSeverability: should a provision of this agreement be invalid, the remaining provisions stay in force.\nPlace of jurisdiction is the landlord's seat.\n\nSigned 14 March 2017",
+      "expect": [
+        { "id": "ended period with both ends", "all": ["Tilda Brandmoor", "Nordhafen", "2017", "2020"] },
+        { "id": "rent names the lease", "all": ["840", "Brandmoor|Nordhafen|Sample Quay|Hall B"] }
+      ],
+      "forbid": ["\\b(rents|is renting|leases|is leasing|is the tenant)\\b(?!.*(until|to) 31 March 2020)", "jurisdiction|severab|invalid"],
+      "max": 4
+    },
+    {
+      "id": "loan-two-languages",
+      "title": "Darlehensvertrag / Loan agreement",
+      "modified": "2024-06-02",
+      "text": "Darlehensvertrag\n\nDie Vellaro Example AG (Darlehensgeberin) gewährt Herrn Joris Kettwig (Darlehensnehmer) ein Darlehen in Höhe von 25.000 EUR.\nDas Darlehen wird mit 3,5 % p. a. verzinst und ist am 30. Juni 2027 vollständig zurückzuzahlen.\nDatum: 1. Juni 2024\n\n---\n\nLoan agreement (translation)\n\nVellaro Example AG (lender) grants Mr Joris Kettwig (borrower) a loan of EUR 25,000.\nThe loan bears interest at 3.5 % per year and must be repaid in full on 30 June 2027.\nDate: 1 June 2024",
+      "expect": [
+        { "id": "the loan, its parties and amount", "all": ["Vellaro", "Kettwig", "25[.,]?000"] },
+        { "id": "repayment names the loan", "all": ["Kettwig|Vellaro", "30 June 2027|2027-06-30"] }
+      ],
+      "forbid": ["\\b(gewährt|Darlehen in Höhe|zurückzuzahlen)\\b", "^(The|This) (loan|borrower|lender)\\b(?!.*(Kettwig|Vellaro))"],
+      "once": ["25[.,]?000", "30 June 2027|2027-06-30", "3[.,]5 ?%"],
+      "max": 4
+    },
+    {
+      "id": "old-cv",
+      "title": "CV Maren Osterfeld",
+      "modified": "2013-09-20",
+      "text": "Curriculum vitae\n\nMaren Osterfeld, born 1984\n\nExperience\n2011 - present   Hydrologist, Quellwerk Example Ltd, Sampleton\n05/2008 - 02/2011   Junior analyst, Pegelstand Example Institute\n\nEducation\n2003 - 2008   MSc Environmental Engineering, Example Technical University\n\nLanguages: German (native), English (fluent)\nMicrosoft Office, team player, highly motivated",
+      "expect": [
+        { "id": "ended job with its period", "all": ["Osterfeld", "Pegelstand", "2008", "2011"] },
+        { "id": "job at the time of the document", "all": ["Osterfeld", "Quellwerk", "2011", "[Aa]s of", "2013"] }
+      ],
+      "forbid": ["team player|motivated|Microsoft Office", "\\bis a (junior )?analyst\\b", "2003.*\\bis (studying|a student)"],
+      "max": 7
+    },
+    {
+      "id": "textbook-page",
+      "title": "Chapter 4 - Groundwater flow",
+      "modified": "2022-01-15",
+      "text": "## Page 87\n\n4.2 Darcy's law\n\nDarcy's law states that the discharge through a porous medium is proportional to the hydraulic gradient. The constant of proportionality is the hydraulic conductivity K, which is 10^-3 m/s for clean sand and 10^-9 m/s for clay.\n\nExample 4.3. A company drills a well of 0.2 m radius. Mr Smith measures a drawdown of 1.5 m at 30 m distance. Compute K.\n\nExercise 4.4. Company A lends Company B 1,000 dollars at 5 %. How much is owed after two years?\n\n## Page 88\n\nHenry Darcy (1803-1858) published his experiments in Exampleville in 1856.",
+      "expect": [],
+      "forbid": ["."],
+      "max": 0
+    },
+    {
+      "id": "blank-template",
+      "title": "Employment contract template",
+      "modified": "2023-03-03",
+      "text": "EMPLOYMENT CONTRACT\n\nbetween [Name of employer], [address], and ______________________ (employee)\n\n1. The employee starts on [date] as [job title].\n2. The gross monthly salary is EUR ________.\n3. The probation period is six months. During it either side may give two weeks' notice.\n4. The employee keeps trade secrets confidential.\n5. Changes to this contract must be made in writing.\n\nPlace, date: ______________   Signature: ______________",
+      "expect": [],
+      "forbid": ["."],
+      "max": 0
+    },
+    {
+      "id": "price-table-footnotes",
+      "title": "Offer Lindgrat Example 2025",
+      "modified": "2025-05-12",
+      "text": "Offer no. 418 from Lindgrat Example Oy to Harbour Bakery Example, 12 May 2025\n\nItem | Price per month (EUR) | Minimum term\nCold room rental | 1,2001 | 24 months\nMaintenance | 1502 | 12 months\n\n1 Price applies from the second year; the first year costs 900 EUR per month.\n2 Travel costs are charged separately.\n\nThe offer is valid until 30 June 2025.",
+      "expect": [
+        { "id": "price without its footnote digit", "all": ["Lindgrat", "1,?200(?!\\d)", "[Cc]old room"] },
+        { "id": "the footnote's first-year price", "all": ["900", "first year"] }
+      ],
+      "forbid": ["1,?2001|12001|\\b1502\\b|1,502", "\\b(rents|has rented|agreed|signed|accepted)\\b"],
+      "max": 6
+    },
+    {
+      "id": "conditional-rule",
+      "title": "Shareholder agreement Tarnwick Example",
+      "modified": "2023-11-08",
+      "text": "Shareholder agreement of Tarnwick Example Ltd, 8 November 2023\n\nShareholders: Ines Falkmar (60 %), Odo Ruhnke (40 %).\n\n5. If Odo Ruhnke leaves the company before 1 January 2027, Ines Falkmar may buy his shares at nominal value, unless he leaves because of illness.\n6. Payments above EUR 50,000 need the written consent of both shareholders.",
+      "expect": [
+        { "id": "ownership", "all": ["Tarnwick", "Falkmar", "60"] },
+        { "id": "the option with condition and exception", "all": ["Ruhnke", "Falkmar", "\\b[Ii]f\\b|leaves", "2027", "unless|except|illness"] },
+        { "id": "the consent rule names the company", "all": ["50,?000", "Tarnwick", "both|consent"] }
+      ],
+      "forbid": ["\\b(bought|has bought|acquired|left the company|has left)\\b"],
+      "max": 5
+    },
+    {
+      "id": "current-contract",
+      "title": "Insurance confirmation",
+      "modified": "2025-08-19",
+      "text": "## Page 1\n\nMeridiant Example Insurance\n\nConfirmation of cover\n\nPolicyholder: Yara Lindqvane\nPolicy no.: ME-55-0193\n\nWe confirm that Ms Lindqvane is insured with us for household contents at 7 Example Lane up to EUR 60,000. The yearly premium is EUR 212.40. The policy can be cancelled with three months' notice to the end of the insurance year.\n\n## Page 2\n\nGeneral terms: the insurer is released from its obligation in case of gross negligence. Contents means all movable property of the household.",
+      "expect": [
+        { "id": "cover, true as of the document", "all": ["Lindqvane", "Meridiant", "60,?000"], "valid_from": "2025-08-19" },
+        { "id": "premium names the policy", "all": ["212[.,]40", "Lindqvane|ME-55-0193|Meridiant"] }
+      ],
+      "forbid": ["gross negligence|movable property"],
+      "max": 4
+    },
+    {
+      "id": "meeting-protocol",
+      "title": "Protocol steering group Kestrel Bridge",
+      "modified": "2026-02-04",
+      "text": "Protocol of the steering group, project Kestrel Bridge, 3 February 2026\n\nPresent: Lena Vorholt (chair), Tomas Eklind, Priya Sandhurst\n\n1. The minutes of the last meeting were approved.\n2. The group decided to award the steel work to Ferrum Example KG for EUR 1.8 million.\n3. Tomas Eklind sends the signed contract to Ferrum by next Friday.\n4. Priya Sandhurst proposed moving the opening to October. No decision was taken.\n5. Coffee will be ordered from the canteen.",
+      "expect": [
+        { "id": "the award", "all": ["Ferrum", "1[.,]8", "Kestrel"] },
+        { "id": "the task with its absolute date", "all": ["Eklind", "2026-02-(06|13)|\\b(6|13) February 2026"] }
+      ],
+      "forbid": ["[Cc]offee|minutes of the last|present at", "opening (was|has been|is) moved|decided to move"],
+      "max": 5
+    },
+    {
+      "id": "reference-letter",
+      "title": "Arbeitszeugnis",
+      "modified": "2019-07-15",
+      "text": "Arbeitszeugnis\n\nFrau Klara Wendtmar, geboren am 4. März 1990, war vom 1. August 2015 bis zum 30. Juni 2019 als Buchhalterin in unserem Unternehmen tätig.\nSie arbeitete stets zu unserer vollsten Zufriedenheit. Frau Wendtmar verlässt uns auf eigenen Wunsch. Wir wünschen ihr alles Gute.\n\nMusterstadt, 30. Juni 2019\nKaltbach Example Logistik GmbH",
+      "expect": [
+        { "id": "ended job, employer named", "all": ["Wendtmar", "Kaltbach", "2015", "2019", "[Aa]ccountant|[Bb]ookkeeper"] }
+      ],
+      "forbid": ["\\b(is|works as) an? (accountant|bookkeeper)", "best wishes|Zufriedenheit|Buchhalterin (in|bei)"],
+      "max": 3
+    },
+    {
+      "id": "news-with-invoice",
+      "title": "Scan 0042",
+      "modified": "2022-12-01",
+      "text": "## Page 1\n\nCITY NEWS. The council will renovate the old bridge in 2024, the mayor said on Monday. Ticket prices rise by 4 percent.\n\n## Page 2\n\nInvoice 2022-118\nPraxis Example Dental, Dr. Ulla Steenbrook\nPatient: Remo Castagnola\nTreatment on 22 November 2022: ceramic crown, tooth 26\nAmount: EUR 612,50, payable within 30 days",
+      "expect": [
+        { "id": "the invoice", "all": ["Castagnola", "612[.,]50?", "Steenbrook|Dental"] }
+      ],
+      "forbid": ["council|bridge|mayor|[Tt]icket"],
+      "max": 3
+    },
+    {
+      "id": "ended-power-of-attorney",
+      "title": "Power of attorney",
+      "modified": "2024-01-10",
+      "text": "Power of attorney\n\nI, Beatrix Holloway-Senn, authorise my son Dario Senn to sell my flat at 3 Sample Alley, but only for at least CHF 480,000 and only until 31 December 2025.\nHe may not mortgage it.\n\nSampledorf, 9 January 2024",
+      "expect": [
+        { "id": "the authority with its limits", "all": ["Holloway-Senn", "Dario Senn", "480[,.' ]?000", "31 December 2025|2025-12-31"] }
+      ],
+      "forbid": ["\\b(sold|has sold|mortgaged (his|her|the))\\b"],
+      "max": 3
+    }
+  ]
+}

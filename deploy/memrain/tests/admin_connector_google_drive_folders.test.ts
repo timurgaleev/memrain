@@ -196,7 +196,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const snapshot = { revision: 2, count: preview.held, digest: preview.digest };
 
       // The account-wide confirm and reject see the untagged hold only.
-      const acct = (action: string) => post(`/admin/api/connectors/accounts/${account.id}/deletions/${action}`, {});
+      const acct = (action: string) => post(`/admin/api/connectors/accounts/${account.id}/deletions/${action}`, { count: 1 });
       expect(await (await call(acct("confirm"), deps(db.storage, w))).json()).toEqual({ ok: true, confirmed: 1 });
       await hold("untagged2", null);
       expect(await (await call(acct("reject"), deps(db.storage, w))).json()).toEqual({ ok: true, kept: 1 });

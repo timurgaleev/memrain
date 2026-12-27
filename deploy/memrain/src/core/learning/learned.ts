@@ -25,6 +25,7 @@ import type { Engine } from "../engine/interface.ts";
 import { OperationError } from "../operation-error.ts";
 import { andSourceScope } from "../source-scope.ts";
 import { findDuplicateGroups, readRejections, scanEntityPages } from "../entity-duplicates.ts";
+import { andMemberLineage } from "../member-isolation.ts";
 import { takeOwnerFilterSql, takeOwnerSourceSql } from "../synthesis/takes-owner.ts";
 
 export const LEARNED_KINDS = ["fact_added", "conflict_found", "take_proposed", "page_filled", "duplicate_to_confirm"] as const;
@@ -168,10 +169,13 @@ async function deriveDuplicates(engine: Engine, since: Date, sourceIds: string[]
   }
 }
 
-/** A side of contradiction `c` that still stands: not a fact, or a fact nobody withdrew, in the finding's source when it has one. */
+/** A side of contradiction `c` that still stands: a page, or a fact nobody withdrew or a take, open to the reader and in the finding's source when it has one. */
 const liveSide = (k: "a" | "b") => `(c.${k}_kind <> 'fact' OR EXISTS (
   SELECT 1 FROM entity_facts f WHERE f.id = CASE WHEN c.${k}_ref ~ '^[0-9]{1,18}$' THEN c.${k}_ref::bigint END
-     AND f.source_id = COALESCE(c.source_id, f.source_id) AND f.forgotten_at IS NULL))`;
+     AND f.source_id = COALESCE(c.source_id, f.source_id) AND f.forgotten_at IS NULL${andMemberLineage("fact", "f.id")}))
+  AND (c.${k}_kind <> 'take' OR EXISTS (
+  SELECT 1 FROM (SELECT t.id, ${takeOwnerSourceSql("t")} AS owner FROM synth_takes t WHERE t.take_key = c.${k}_ref) t
+   WHERE t.owner = COALESCE(c.source_id, t.owner)${andMemberLineage("take", "t.id")}))`;
 
 const ITEM_COLUMNS = `li.id::int AS id, li.kind, li.source_id, li.target_key, li.subject_slug, li.detail, li.happened_at::text AS happened_at, li.state`;
 
@@ -185,8 +189,9 @@ export async function readLearned(
     // scope: the reader's sources via andSourceScope; each target joined live
     `SELECT ${ITEM_COLUMNS},
             CASE li.kind
-              WHEN 'fact_added' THEN (SELECT f.fact FROM entity_facts f WHERE f.id = li.target_key::bigint AND f.source_id = li.source_id AND f.forgotten_at IS NULL)
-              WHEN 'take_proposed' THEN (SELECT t.claim_text FROM synth_takes t WHERE t.take_key = li.target_key AND t.status = 'queued')
+              WHEN 'fact_added' THEN (SELECT f.fact FROM entity_facts f WHERE f.id = li.target_key::bigint AND f.source_id = li.source_id AND f.forgotten_at IS NULL${andMemberLineage("fact", "f.id")})
+              WHEN 'take_proposed' THEN (SELECT t.claim_text FROM synth_takes t WHERE t.take_key = li.target_key AND t.status = 'queued'
+                                          AND ${takeOwnerSourceSql("t")} = li.source_id${andMemberLineage("take", "t.id")})
               WHEN 'conflict_found' THEN (SELECT c.a_text || ' | vs | ' || c.b_text FROM synth_contradictions c
                                            WHERE c.id = li.target_key::bigint AND ${liveSide("a")} AND ${liveSide("b")})
               WHEN 'page_filled' THEN (SELECT COALESCE(NULLIF(v.change_reason, ''), 'filled in by the enrichment pass') FROM page_versions v

@@ -117,8 +117,9 @@ export const automationApi = {
   deleteData: (id: string, confirmLabel: string, planHash: string) =>
     call<{ ok: true; deleted: number; changed: number }>(account(id, "delete-data"), post({ confirm_label: confirmLabel, plan_hash: planHash })),
   retryHeld: (id: string) => call<{ ok: true; retried: number }>(account(id, "retry-held"), post()),
-  confirmDeletes: (id: string) => call<{ ok: true; confirmed: number }>(account(id, "deletions/confirm"), post()),
-  rejectDeletes: (id: string) => call<{ ok: true; kept: number }>(account(id, "deletions/reject"), post()),
+  /** `count` is the number of held deletions the page showed; when another number waits, the server settles none (stale_preview). */
+  confirmDeletes: (id: string, count: number) => call<{ ok: true; confirmed: number }>(account(id, "deletions/confirm"), post({ count })),
+  rejectDeletes: (id: string, count: number) => call<{ ok: true; kept: number }>(account(id, "deletions/reject"), post({ count })),
   addSource: (id: string, kind: string, ownerOnly: boolean) =>
     call<{ ok: true; id: string }>("/admin/api/connectors/sources", post({ id, kind, ...(ownerOnly ? { owner_only: true } : {}) })),
   /** A POST, because the look can renew the account's sign-in. `revision` names the account as it was looked at. */

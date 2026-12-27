@@ -263,7 +263,7 @@ Read a page or error on absence. fuzzy:true resolves a unique fuzzy miss; multip
 |---|---|---|---|
 | `slug` | string | yes |  |
 | `source_id` | string | no | Owning source from a search result; narrows the caller's read grant, never expands it. |
-| `version` | integer (1–2147483647) | no | Read stored body/truth/hash plus written_at; version differs from current_version. Identity/title stay current. Missing snapshot: version_not_found. |
+| `version` | integer (1–2147483647) | no | Read stored body/truth/hash plus written_at; version differs from current_version. Identity/title stay current. Missing snapshot: version_not_found. Only for the owner, or a page in a source you hold or write with no folder closed to you. |
 | `offset` | integer (0–9007199254740991) | no | UTF-8 byte offset for a body window; use the returned next_offset to continue. |
 | `max_bytes` | integer (4–262144) | no | Body window size in UTF-8 bytes (default 256 KiB). Windows return body_window instead of markdown_body; use page_edit or page_append to change a page. |
 | `lines` | string | no | Body lines "N-M" (1-based, "N-" to the end); returns numbered body_lines and total_lines instead of the body. |
@@ -298,7 +298,7 @@ List pages; sort defaults to updated_desc (newest first). tag is normalized; sin
 
 Scope: read. Effect: read-only. Pack: core.
 
-Version history, newest first. Metadata by default; include_body:true adds authorized body/truth snapshots. Operator/admin callers also receive written_by_principal (null for legacy/internal versions).
+Version history, newest first. Metadata by default; include_body:true adds body/truth snapshots, for the owner or a page in a source you hold or write with no folder closed to you. Operator/admin callers also receive written_by_principal (null for legacy/internal versions).
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -1300,7 +1300,7 @@ Undelete a soft-deleted page (clears deleted_at). The inverse of page_delete; no
 
 Scope: write. Effect: writes, destructive. Pack: core.
 
-Restore a prior body snapshot as a NEW version, retaining history. version names the target version_n from page_versions. Requires source-scoped write or internal token; static public bearer forbidden.
+Restore a prior body snapshot as a NEW version, retaining history. version names the target version_n from page_versions. Requires source-scoped write or internal token; static public bearer forbidden. Refused where a folder rule in that source is closed to you.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

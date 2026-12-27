@@ -520,7 +520,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await openNotice(e, account.id, "mass_delete_held", "held");
       const d = deps(db.storage);
 
-      const confirmed = await call(post(`/admin/api/connectors/accounts/${account.id}/deletions/confirm`), d);
+      const confirmed = await call(post(`/admin/api/connectors/accounts/${account.id}/deletions/confirm`, { count: 2 }), d);
       expect(await confirmed.json()).toEqual({ ok: true, confirmed: 2 });
       const states = (await e.query<{ held_reason: string | null }>(
         "SELECT held_reason FROM connector_items WHERE account_id = $1 ORDER BY external_id", [account.id])).rows.map((r) => r.held_reason);
@@ -551,7 +551,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const listed = await (await call(get("/admin/api/connectors"), d)).json() as { accounts: Array<{ held_deletes: number }> };
       expect(listed.accounts[0]!.held_deletes).toBe(3);
 
-      expect(await (await call(post(`/admin/api/connectors/accounts/${account.id}/deletions/confirm`), d)).json()).toEqual({ ok: true, confirmed: 3 });
+      expect(await (await call(post(`/admin/api/connectors/accounts/${account.id}/deletions/confirm`, { count: listed.accounts[0]!.held_deletes }), d)).json()).toEqual({ ok: true, confirmed: 3 });
       const states = async () => (await e.query<{ held_reason: string | null }>(
         "SELECT held_reason FROM connector_items WHERE account_id = $1 ORDER BY external_id", [account.id])).rows.map((r) => r.held_reason);
       expect(await states()).toEqual(["delete_confirmed", "retention_confirmed", "retention_confirmed"]);

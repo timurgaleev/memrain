@@ -469,7 +469,7 @@ that stops making calls once the budget is spent. All default OFF.
 
 | Variable | Default | What it does | Cost |
 |---|---|---|---|
-| `MEMRAIN_TENANT_FAIL_CLOSED` | off (`=1` on) | When on, an authenticated PUBLIC principal with no source grant reads/writes **nothing** instead of the redacted whole brain. The static bearer (no `authInfo`) is unaffected. Flip once a real remote OAuth client with a grant exists. | free |
+| `MEMRAIN_TENANT_FAIL_CLOSED` | off (`=1` on) | When on, an authenticated PUBLIC principal with no source grant reads/writes **nothing** instead of the redacted whole brain. The static bearer (no `authInfo`) is unaffected. The tools that write pages, tags, facts and takes, and `POST /ingest`, refuse a principal with no write source either way. Flip once a real remote OAuth client with a grant exists. | free |
 | `MEMRAIN_OPERATOR` | unset (falls back to `USER`, then `cli`) | Name recorded as the actor on grant changes made with `memrain auth rescope-client`. Audit data only; it grants nothing. A self-chosen label, not an authenticated identity. | free |
 | `MEMRAIN_PUBLIC_WRITE` | `0` | When `1`, the public `/mcp` path may call the constructive write tools (`index`, `page_put`, `page_append`, `add_fact`, `add_timeline_event`, `add_tag`, `link`). Destructive ops + privacy-sensitive reads stay internal-only regardless. The static bearer is permanent, so anyone holding it can then write; prefer scoped PATs or OAuth clients for writers. | free |
 | `MEMRAIN_ASSUME_PUBLIC` | off (`=1` on) | Treat every HTTP request as public ingress. Public detection otherwise keys on the `Cf-Connecting-Ip` header a Cloudflare Tunnel injects; behind another proxy that does not add it, set this (or inject the header) or remote callers are judged as internal peers. Allowlisted. | free |
@@ -534,7 +534,7 @@ shapes mean different things:
 
 | `sourceIds` | Who | Reads |
 |---|---|---|
-| `undefined` | the local CLI, the internal token, the operator | the whole brain — no predicate at all (unqualified searches narrow to federated sources first, see below) |
+| `undefined` | the local CLI, the internal token, the operator | the whole brain — no predicate at all (unqualified searches narrow to federated sources first, see below). In a database moved over from Memrain Pro the internal token and the admin panel read as the owner, so its folder rules apply and other people's own sources are left out; the CLI on the brain host reads everything |
 | `[]` | an authenticated caller granted nothing | **nothing** |
 | `[NO_SOURCE_SENTINEL]` | the write-side floor; a read helper that meets it treats it as `[]` | nothing (same as `[]`) |
 | `['a', 'b']` | a scoped or federated grant | only those sources |

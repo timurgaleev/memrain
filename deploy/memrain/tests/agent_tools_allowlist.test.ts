@@ -52,7 +52,7 @@ describe("AGENT_READ_TOOLS", () => {
 
   it("reaches no tool the public ingress forbids except the pinned content reads", () => {
     // These four are forbidden publicly because they return note content or
-    // slugs; the operator's agent reads the whole brain anyway. Anything else
+    // slugs; the operator's agent reads as the brain owner. Anything else
     // from the forbidden set — every destructive write among it — stays out.
     const PINNED_CONTENT_READS = ["get_chunks", "get_links", "get_tags", "resolve_slugs"];
     const forbidden = PUBLIC_GUARD_INTERNALS.FORBIDDEN_MCP_TOOLS_FROM_PUBLIC;

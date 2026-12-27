@@ -76,7 +76,7 @@ import { extname } from "node:path";
 import type { ConnectorClient, ConnectorResponse } from "../client.ts";
 import { driveFileSlug, renderDriveFile } from "../render.ts";
 import { refetchOutcome, syncItemFromPage } from "../sync-item.ts";
-import { getItem, oversizeSkipMessage, priorSkip, readCursor, releaseScopeHolds, skipStillHolds, triesSpent, writeCursor } from "../sync-store.ts";
+import { getItem, inTransaction, oversizeSkipMessage, priorSkip, readCursor, releaseScopeHolds, skipStillHolds, triesSpent, writeCursor } from "../sync-store.ts";
 import { refScope, shortHash, type ConnectorContext, type DriveFile } from "../model.ts";
 import { settledOn, type FailedSyncItem, type ItemBudget, type PageResult, type RefetchContext, type RefetchResult, type SyncAccount, type SyncAdapter, type SyncItem } from "../sync-engine.ts";
 import type { AdapterContext } from "../providers.ts";
@@ -334,9 +334,9 @@ export function scopeRelistCursor(cursor: string | null, revision: number, now: 
 }
 
 /**
- * Save the account's excluded folders as a scope change, in one transaction:
- * the set and a raised drive_scope_revision go into its config, the earlier
- * changes' holds read as live again (releaseScopeHolds), and a stored gdrive
+ * Save the account's excluded folders as a scope change, in one transaction
+ * (the caller's, when `engine` is one): the set and a raised
+ * drive_scope_revision go into its config, the earlier changes' holds read as live again (releaseScopeHolds), and a stored gdrive
  * cursor becomes a relist (scopeRelistCursor), which holds again under the new
  * revision what is still out of scope. A run in flight that
  * writes its older cursor back is caught by the adapter, which starts the
@@ -344,7 +344,7 @@ export function scopeRelistCursor(cursor: string | null, revision: number, now: 
  * new revision, or null for no such account.
  */
 export async function changeDriveScope(engine: Engine, accountId: string, folders: readonly string[], now: Date): Promise<number | null> {
-  return engine.transaction(async (tx) => {
+  return inTransaction(engine, async (tx) => {
     const r = await tx.query<{ rev: number | string }>(
       `UPDATE connector_accounts
           SET config = config || jsonb_build_object('drive_excluded_folders', $2::text::jsonb,

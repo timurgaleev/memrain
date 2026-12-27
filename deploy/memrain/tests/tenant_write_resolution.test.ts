@@ -223,14 +223,12 @@ describe("HOLE 3 — write fail-closed + appendPage never adopts a victim source
     }
   });
 
-  it("with the flag OFF, the same scopeless principal is NOT rejected (default-neutral)", async () => {
-    const res = await dispatchTool(
-      storage,
-      { name: "page_delete", arguments: { slug: "nope/y" } },
-      { isPublic: true, authInfo: auth(undefined, true) },
-    );
-    expect(res.isError).toBeUndefined();
-    expect(JSON.parse(res.content[0]!.text).already_deleted).toBe(true);
+  it("with the flag OFF, the same scopeless principal may add a new row, not change an existing page", async () => {
+    const opts = { isPublic: true, authInfo: auth(undefined, true) };
+    const added = await dispatchTool(storage, { name: "add_fact", arguments: { entity_slug: "nope/x", fact: "Added by a key with no source" } }, opts);
+    expect(added.isError).toBeUndefined();
+    const res = await dispatchTool(storage, { name: "page_delete", arguments: { slug: "nope/y" } }, opts);
+    expect(res.content[0]!.text).toContain("permission_denied");
   });
 });
 

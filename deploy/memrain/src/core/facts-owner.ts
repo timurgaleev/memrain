@@ -71,6 +71,33 @@ export function inferSubject(text: string, entries: GazetteerEntry[]): string | 
   return best.slug;
 }
 
+/** A word written in capitals, two letters at least: an initial is none. */
+const CAPITALS_RE = /^(?=.*\p{Lu}.*\p{Lu})[^\p{Ll}]+$/u;
+
+/**
+ * A name as its words, given name first; case, accents and hyphens do not
+ * count. The surname is taken from the front only where the writing says so,
+ * by one comma ("Martin, Thomas") or by capitals ("MARTIN Thomas"): "Martin
+ * Thomas" is another person. Only a slug ("people/thomas-martin") has a path.
+ */
+function nameWords(name: string): string {
+  const said = (/[\s\p{Lu}]/u.test(name) ? name : name.split("/").pop()!).normalize("NFKD").replace(/\p{M}/gu, "").trim();
+  const [last, first, more] = said.split(",");
+  let parts = first?.trim() && more === undefined ? [first, last!] : said.split(/\s+/);
+  const given = parts.findIndex((w) => !CAPITALS_RE.test(w));
+  if (first === undefined && given > 0) parts = [...parts.slice(given), ...parts.slice(0, given)];
+  return parts.join(" ").toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean).join(" ");
+}
+
+/**
+ * Whether a document's entity is one of the owner's configured names. Only a
+ * whole name counts: a first name alone may be anybody's in a document.
+ */
+export function matchesOwnerName(entity: string, names: readonly string[]): boolean {
+  const words = nameWords(entity);
+  return words.includes(" ") && names.some((n) => nameWords(n) === words);
+}
+
 /** Speaker labels a first-party importer gives the operator. */
 const OWNER_SPEAKER_RE = /^(?:user|me)$/i;
 

@@ -26,11 +26,13 @@ import { runDeepSynthPhase } from "../src/core/synthesis/deep-synth.ts";
 import { saveAnswerAsPage } from "../src/core/chat/save.ts";
 import { addRule, applyPlan, previewPlan, removeRule, setFolderRulesEnabled } from "../src/core/folder-rules.ts";
 import { pasteNote } from "../src/core/onboarding.ts";
-import { chatOwnerAccess, isolatedChatOwner, memberChatOwnerFor } from "../src/core/chat/chat-access.ts";
+import { answerReadable, chatOwnerAccess, isolatedChatOwner, memberChatOwnerFor } from "../src/core/chat/chat-access.ts";
 import { PROVENANCE_COMPLETE_KEY, runWithIsolation } from "../src/core/member-isolation.ts";
 import { setSourceOwnerOnly } from "../src/core/owner-only.ts";
 import { indexPageIntoSearch } from "../src/core/page-index.ts";
 import { putPage } from "../src/core/pages.ts";
+import { addFact } from "../src/core/facts.ts";
+import { addTimelineEvent } from "../src/core/timeline.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { Storage } from "../src/core/storage.ts";
 import { handleChatRoutes } from "../src/http/chat-api.ts";
@@ -452,5 +454,67 @@ describe("think takes", () => {
     expect(await gathered({ takesHolders: ["world", "alice"] }, stream)).toEqual(["TAKE_OPEN", "TAKE_OTHER_HOLDER"]);
     prompt = "";
     expect(await gathered({ fenceOwnerOnly: false }, stream)).toHaveLength(4);
+  });
+});
+
+describe("a source marked owner-only after it was shared", () => {
+  beforeAll(async () => {
+    const e = storage.engine();
+    await registerSource(e, { id: "team-plans", kind: "other", pathPrefix: "/team-plans" });
+    await groupReads(e, "team", ["team-plans"]);
+    const p = { slug: "plans/orchard", markdown_body: "The orchard plan names PLAN_TEXT for spring.", title: "Orchard plan", source_id: "team-plans" };
+    await putPage(storage, p);
+    await indexPageIntoSearch(storage, p as never, { embedFn: deterministicEmbedQuery });
+  });
+
+  /** Whether bob's chat and digest, which share this read set, still take anything from the source. */
+  const reads = async () => (await chatOwnerAccess(storage.engine(), "member:bob")).readSources!.includes("team-plans");
+  const answer = async (thread: string) => (JSON.parse(await chat("bob", `/threads/${thread}`)).messages as Array<Record<string, unknown>>)[1]!;
+
+  // Value: protects=an owner-only source leaves the read set of chat and digest, and the stored answers, of every person but the owner;
+  // fails_when=the chat's read set is the grant alone; why_new=owner_only_sources.test.ts covers MCP callers only; seam=none.
+  it.each([["with several people", false], ["when the brain serves one person", true]] as const)(
+    "leaves the chat and stored answers of anyone but the owner %s, and comes back when the mark is lifted", async (_name, alone) => {
+      const e = storage.engine();
+      prompt = "";
+      const a = await ask("bob", "What does the orchard plan name for spring?");
+      expect(prompt).toContain("PLAN_TEXT");
+      expect(await reads()).toBe(true);
+      expect((await answer(a.thread_id)).withheld).toBeUndefined();
+      if (alone) await e.query("UPDATE members SET status = 'disabled' WHERE id <> 'bob'");
+      await setSourceOwnerOnly(e, "team-plans", true);
+      try {
+        expect((await chatOwnerAccess(e, "member:bob")).isolation === null).toBe(alone);
+        expect(await reads()).toBe(false);
+        expect(await answer(a.thread_id)).toMatchObject({ withheld: true, citations: [] });
+        prompt = "";
+        await ask("bob", "What does the orchard plan name for spring?");
+        expect(prompt).not.toContain("PLAN_TEXT");
+      } finally {
+        await setSourceOwnerOnly(e, "team-plans", false);
+        await e.query("UPDATE members SET status = 'enabled'");
+      }
+      expect(await reads()).toBe(true);
+    });
+
+  it("withholds an answer built only on a row derived from the source", async () => {
+    const e = storage.engine();
+    const a = await ask("bob", "What does the orchard plan name for spring?");
+    await putPage(storage, { slug: "notes/orchard-log", markdown_body: "Log.", title: "Log", source_id: "person-bob" });
+    const fact = await addFact(storage, { entity_slug: "people/carol", fact: "Plans an orchard", visibility: "world", source_id: "person-bob", source_slug: "plans/orchard" });
+    const event = await addTimelineEvent(storage, { slug: "notes/orchard-log", occurred_at: "2026-01-02T10:00:00Z", event: "Orchard planned", source_id: "person-bob" });
+    await e.query("INSERT INTO derived_origins (row_kind, row_id, origin_source_id) VALUES ('timeline', $1, 'team-plans')", [String(event.id)]);
+    const built = async (facts: number[], events: number[]) => {
+      await e.query("UPDATE chat_answer_evidence SET pages = '{}', takes = '{}', facts = $2::bigint[], events = $3::bigint[] WHERE message_id = $1", [a.message_id, facts, events]);
+      return answerReadable(e, "member:bob", a.message_id, []);
+    };
+    await setSourceOwnerOnly(e, "team-plans", true);
+    try {
+      expect(await built([], [])).toBe(true);
+      expect(await built([Number(fact.id)], [])).toBe(false);
+      expect(await built([], [Number(event.id)])).toBe(false);
+    } finally {
+      await setSourceOwnerOnly(e, "team-plans", false);
+    }
   });
 });
