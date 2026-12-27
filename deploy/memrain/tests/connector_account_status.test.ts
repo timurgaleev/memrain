@@ -244,7 +244,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const line = accountStatusLine(row!).join("\n");
       expect(line).toContain(`microsoft owner@example.test (${a.id.slice(0, 8)}) into mail: sync on`);
       expect(line).toContain("services mail, calendar");
-      expect(line).toContain("12 items, 3 written, 6 unchanged, 1 failed, 2 held, 1 deletion(s) applied, 4 held for confirmation");
+      expect(line).toContain("12 items, 3 written, 6 unchanged, 1 failed, 2 held, 1 deletion(s) applied, 4 held back from deletion");
       // No other provider's grant rules leak onto it.
       expect(line).not.toContain("Google");
 

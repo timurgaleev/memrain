@@ -87,6 +87,7 @@ export const VALUELESS_FLAGS: ReadonlySet<string> = new Set([
   "--pglite",
   "--postgres",
   "--preview",
+  "--prove",
   "--probe",
   "--promote",
   "--purge",
@@ -399,7 +400,7 @@ export const COMMAND_FLAGS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
       "--source", "--token-file", "--url", "--plan-hash",
     ]),
   ],
-  ["connectors", new Set(["--apply", "--cap", "--days", "--disable", "--dry-run", "--enable", "--expect", "--export", "--forget", "--full", "--json", "--new-file", "--old-file", "--plan-hash", "--preview", "--source", "--token-file", "--yes"])],
+  ["connectors", new Set(["--apply", "--cap", "--days", "--disable", "--dry-run", "--enable", "--expect", "--export", "--forget", "--full", "--json", "--limit", "--new-file", "--old-file", "--plan-hash", "--preview", "--prove", "--source", "--token-file", "--yes"])],
   ["daemons", new Set(["--json", "--reason", "--source"])],
   ["waiting", new Set(["--dry-run", "--include-closed", "--json", "--kind", "--limit", "--source", "--stale", "--type"])],
   ["version", new Set(["--json"])],
@@ -456,7 +457,7 @@ export class UnknownFlagError extends Error {}
 export const SUBCOMMAND_FLAGS: ReadonlyMap<string, ReadonlyMap<string, string>> = new Map([
   ["skillpack", new Map([["--fix", "check"], ["--strict", "check"]])],
   ["config", new Map([["--apply", "import-env"], ["--dry-run", "import-env"], ["--overwrite", "import-env"], ["--unpin", "import-env"], ["--pattern", "unset"]])],
-  ["connectors", new Map([["--preview", "tiers"], ["--expect", "tiers"]])],
+  ["connectors", new Map([["--preview", "tiers"], ["--expect", "tiers"], ["--prove", "deletions"], ["--limit", "deletions"]])],
 ]);
 
 /**

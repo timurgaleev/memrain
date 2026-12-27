@@ -62,12 +62,15 @@
  * would read it again and stop at the same place.
  *
  * A thread is one page (render.ts renderMailThread), its version the thread's
- * `historyId`. Drafts, spam and trash never reach it. A thread none of whose
- * remaining messages are left once those are dropped, or whose every message is
- * in Promotions or Social, is gone as far as the brain is concerned: when it
- * had a page, the page goes through the upstream deletion path (a recoverable
- * soft delete, under the mass-delete guard). Attachments are receipts only;
- * nothing is downloaded. Every header and body is outside text.
+ * `historyId`. Drafts, spam and trash never reach it. A thread whose every
+ * message is in Trash or Spam is deleted: when it had a page, the page goes
+ * through the upstream deletion path (a recoverable soft delete, under the
+ * mass-delete guard). One Gmail does not find is missing, and asked about by
+ * its id (proveGone); the mailbox is the account's own, so a 404 there, while
+ * the mailbox itself answers, is a deletion. A thread with any other message
+ * left (only drafts, only Promotions or Social, only mail below the floor)
+ * exists: it gets no page, and one it already has stays. Attachments are
+ * receipts only; nothing is downloaded. Every header and body is outside text.
  *
  * The account's own addresses are its label and its send-as aliases
  * (send-as.ts, refreshed at most daily on a run's first page): mail to an
@@ -91,6 +94,7 @@ import { accountMailDays, retentionDays } from "../retention.ts";
 import { syncItemFromPage } from "../sync-item.ts";
 import { ownAddresses, refScope, SENDAS_ALIASES, type ConnectorContext, type MailMessage, type MailThread } from "../model.ts";
 import type { PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
+import { containerOpen, proofRefusal, type ContainerVerdict, type ProofContext, type ProofVerdict } from "../settle-held.ts";
 import type { AdapterContext } from "../providers.ts";
 import type { Engine } from "../../engine/interface.ts";
 import { decodeEncodedWords } from "../mime-text.ts";
@@ -319,6 +323,11 @@ export function normalizeGmailThread(threadId: string, messages: readonly unknow
   };
 }
 
+/** Whether a message is in Trash or Spam, in any format Gmail answers in. */
+function binned(m: unknown): boolean {
+  return isRecord(m) && Array.isArray(m.labelIds) && (m.labelIds.includes("TRASH") || m.labelIds.includes("SPAM"));
+}
+
 /** Whether a history record changes anything a page shows. */
 function touchesPage(rec: Json): boolean {
   if (Array.isArray(rec.messagesAdded) && rec.messagesAdded.length > 0) return true;
@@ -353,10 +362,17 @@ function touchedThreads(records: readonly unknown[]): string[] {
 
 type ThreadOutcome =
   | { kind: "item"; item: SyncItem; listedAt: number[] }
-  /** Not there (`response`: Gmail's 404), or with nothing left to keep. */
-  | { kind: "gone"; threadId: string; response?: ConnectorResponse }
-  | { kind: "old" }
+  /** Every message is in Trash or Spam. */
+  | { kind: "gone" }
+  /** Gmail's 404. */
+  | { kind: "missing"; response: ConnectorResponse }
+  /** It exists, with nothing to store: its page, if it has one, stays as it is. */
+  | { kind: "left" }
   | { kind: "stop"; response: ConnectorResponse };
+
+/** The ids of threads that gave no item, as a page reports them. */
+type Unstored = Record<"deletions" | "missing" | "seen", string[]>;
+const UNSTORED = { gone: "deletions", missing: "missing", left: "seen" } as const;
 
 class Adapter implements SyncAdapter {
   /** The account's send-as aliases for this run (send-as.ts); the stored list until the run's first page refreshes it. */
@@ -495,17 +511,17 @@ class Adapter implements SyncAdapter {
     return { ok: true, items: [], checkpoint: JSON.stringify(next), done: false };
   }
 
-  /** Read up to one batch of `threads`: items, deletions, or the response that stopped it. */
-  private async readBatch(client: ConnectorClient, st: GmailCursor, threads: readonly string[]): Promise<{ items: SyncItem[]; deletions: string[] } | { stop: ConnectorResponse }> {
+  /** Read up to one batch of `threads`: what became of each, or the response that stopped it. */
+  private async readBatch(client: ConnectorClient, st: GmailCursor, threads: readonly string[]): Promise<{ items: SyncItem[] } & Unstored | { stop: ConnectorResponse }> {
     const items: SyncItem[] = [];
-    const deletions: string[] = [];
+    const unstored: Unstored = { deletions: [], missing: [], seen: [] };
     for (const tid of threads) {
       const out = await this.readThread(client, st, tid, true);
       if (out.kind === "stop") return { stop: out.response };
-      if (out.kind === "gone") deletions.push(out.threadId);
-      else if (out.kind === "item") items.push(out.item);
+      if (out.kind === "item") items.push(out.item);
+      else unstored[UNSTORED[out.kind]].push(tid);
     }
-    return { items, deletions };
+    return { items, ...unstored };
   }
 
   /** The cursor once a history page's threads are all read. */
@@ -608,17 +624,16 @@ class Adapter implements SyncAdapter {
     }
 
     const items: SyncItem[] = [];
-    const deletions: string[] = [];
+    const unstored: Unstored = { deletions: [], missing: [], seen: [] };
     let oldest = walk.resumeFloorMs;
     const suffix = lane === "backfill" ? `:f${Math.floor((st.widenFloorMs ?? walk.lowMs) / DAY_MS)}` : undefined;
     for (const [tid, ids] of listed) {
       const out = await this.readThread(client, st, tid, false, ids, suffix);
       if (out.kind === "stop") return { ok: false, response: out.response };
-      if (out.kind === "gone") deletions.push(out.threadId);
       if (out.kind === "item") {
         items.push(out.item);
         for (const at of out.listedAt) oldest = Math.min(oldest, at);
-      }
+      } else unstored[UNSTORED[out.kind]].push(tid);
     }
 
     const nextPage = str(res.body.nextPageToken);
@@ -627,7 +642,7 @@ class Adapter implements SyncAdapter {
     const next: GmailCursor = lane === "walk"
       ? { ...st, walk: nextWalk }
       : nextWalk === null ? this.closeBackfill(st, walk.lowMs) : { ...st, backfill: nextWalk };
-    return { ok: true, items, deletions, checkpoint: JSON.stringify(next), done: !this.more(next) };
+    return { ok: true, items, ...unstored, checkpoint: JSON.stringify(next), done: !this.more(next) };
   }
 
   /** One held thread by its id, kept from the floor its cursor holds. */
@@ -636,13 +651,29 @@ class Adapter implements SyncAdapter {
     if (st === null) return null;
     const out = await this.readThread(client, st, externalId, true);
     if (out.kind === "item") return { kind: "item", item: out.item };
-    if (out.kind === "old") return { kind: "released" };
-    return out.response === undefined ? { kind: "deleted" } : { kind: "failed", response: out.response };
+    if (out.kind === "gone") return { kind: "deleted" };
+    if (out.kind === "left") return { kind: "released" };
+    // Gmail's own 404 and nothing else: missing, and asked about by proveGone.
+    return out.kind === "missing" && proofRefusal(out.response) === null ? { kind: "missing" } : { kind: "failed", response: out.response };
+  }
+
+  /** The mailbox itself. */
+  async proveContainer({ client }: ProofContext): Promise<ContainerVerdict> {
+    return containerOpen(await client.get(`${API}/profile`));
+  }
+
+  async proveGone({ client, externalId }: ProofContext): Promise<ProofVerdict> {
+    const res = await client.get(`${API}/threads/${encodeURIComponent(externalId)}?format=minimal`);
+    const refused = proofRefusal(res);
+    if (refused !== null) return refused;
+    if (res.class !== "ok") return { verdict: "gone" };
+    if (!isRecord(res.body) || res.body.id !== externalId || !Array.isArray(res.body.messages) || res.body.messages.length === 0) return { verdict: "postponed", why: "unreadable" };
+    return { verdict: res.body.messages.every(binned) ? "gone" : "alive" };
   }
 
   /**
    * Read one thread. `fromHistory` threads older than the window are left
-   * alone unless they are gone (a stored page may still need deleting).
+   * alone unless they are deleted (a stored page may still need deleting).
    * `versionSuffix` marks a backfill read (see the header).
    */
   private async readThread(
@@ -653,19 +684,19 @@ class Adapter implements SyncAdapter {
       const message = `the thread is larger than ${GMAIL_MAX_THREAD_BYTES / (1024 * 1024)} MiB and was not read`;
       return { kind: "item", item: { externalId: threadId, version: null, failure: { code: "too_large", message, holdNow: true } }, listedAt: [] };
     }
-    if (res.status === 404) return { kind: "gone", threadId, response: res };
+    if (res.status === 404) return { kind: "missing", response: res };
     if (res.class !== "ok") return { kind: "stop", response: res };
     if (!isRecord(res.body) || !Array.isArray(res.body.messages)) return { kind: "stop", response: { ...res, class: "challenge", body: null, error: "unexpected thread response" } };
     const historyId = str(res.body.historyId);
     const version = historyId !== null && versionSuffix !== undefined ? `${historyId}${versionSuffix}` : historyId;
     const messages = res.body.messages as unknown[];
-    // An unreadable message must not read as a gone thread: that would delete its page.
+    // An unreadable message must not read as a deleted thread.
     if (messages.length === 0 || messages.some(m => rawMessage(m)?.payload === undefined)) {
       return { kind: "stop", response: { ...res, class: "challenge", body: null, error: "unexpected thread response" } };
     }
     const normalized = normalizeGmailThread(threadId, messages, this.floorOf(st));
-    if (normalized === null) return { kind: "gone", threadId };
-    if (fromHistory && normalized.newestMs < this.windowLow()) return { kind: "old" };
+    if (normalized === null) return { kind: messages.every(binned) ? "gone" : "left" };
+    if (fromHistory && normalized.newestMs < this.windowLow()) return { kind: "left" };
     const listedAt = listedIds === undefined
       ? []
       : messages.map(rawMessage).filter((m): m is RawMessage => m !== null && listedIds.has(m.id)).map(m => m.internalDateMs);

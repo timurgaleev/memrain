@@ -33,7 +33,7 @@ a Docker install). `memrain <command> --help` prints a command's own help where 
 | `collections` | `list`, `show`, `create`, `place`, `grant`, `revoke`, `visibility`, `mode`, `plan`, `switch`, `rollback` | `--accept-dropped`, `--accept-no-open-collection`, `--accept-unbound-owner-ceiling`, `--apply`, `--client`, `--dry-run`, `--enrollment`, `--expected-revision`, `--group`, `--json`, `--name`, `--open`, `--oracle-hash`, `--restricted`, `--token` |
 | `config` | `show`, `get`, `set`, `unset`, `effective`, `import-env` | `--apply` (import-env), `--dry-run` (import-env), `--force`, `--json`, `--overwrite` (import-env), `--pattern` (unset), `--unpin` (import-env) |
 | `connect` | `claude-code`, `codex` | `--issuer`, `--json`, `--token-file` |
-| `connectors` | `github`, `gmail-widen`, `facts`, `revocations`, `tiers`, `contacts` | `--apply`, `--cap`, `--days`, `--disable`, `--dry-run`, `--enable`, `--expect` (tiers), `--export`, `--forget`, `--full`, `--json`, `--new-file`, `--old-file`, `--plan-hash`, `--preview` (tiers), `--source`, `--token-file`, `--yes` |
+| `connectors` | `github`, `gmail-widen`, `facts`, `revocations`, `tiers`, `contacts`, `deletions` | `--apply`, `--cap`, `--days`, `--disable`, `--dry-run`, `--enable`, `--expect` (tiers), `--export`, `--forget`, `--full`, `--json`, `--limit` (deletions), `--new-file`, `--old-file`, `--plan-hash`, `--preview` (tiers), `--prove` (deletions), `--source`, `--token-file`, `--yes` |
 | `cycle` |  | `--phases`, `--stale-days` |
 | `daemons` | `status`, `pause`, `resume`, `enable`, `disable` | `--json`, `--reason`, `--source` |
 | `dedupe` | `preview`, `reject`, `confirm`, `classes`, `auto`, `merges`, `undo` | `--apply`, `--expect`, `--group`, `--id-field`, `--json`, `--kind`, `--preview`, `--sample`, `--seed`, `--source` |
@@ -416,6 +416,8 @@ Commands:
                                pages each model-reading phase leaves out, mail tiers, and the restamp plan ($0)
   connectors contacts <account-id> [--apply --plan-hash H] [--json]
                                dry run of a contacts account (people pages it would create and link); --apply lets its sync start
+  connectors deletions <account-id> --prove [--limit N] [--json]
+                               asks the provider about held deletions as the next sync would, and writes no page
   daemons status [--json]      background daemons: schedule, pauses, last run, scheduler leader
   daemons pause|resume <name|all> [--source ID] [--reason TEXT] [--json]
   daemons enable|disable <name> [--source ID] [--json]

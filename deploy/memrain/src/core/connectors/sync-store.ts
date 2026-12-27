@@ -11,9 +11,13 @@
  *     row on the same version and waits out a back-off instead of blocking its
  *     stream's cursor. The held row is what names the item to fetch again once
  *     it is due (dueHeldItems), since its stream may never list it again;
- *   - a deletion state: `delete_pending` (seen deleted upstream, not applied
- *     yet), `mass_delete` (over the threshold, waiting for the owner) and
- *     `delete_confirmed` (the owner said yes; the next run applies it);
+ *   - a deletion state: `delete_pending` (the provider called it deleted, not
+ *     applied yet), `mass_delete` (missing at the provider, over the threshold
+ *     or left out by a folder change: it waits) and `delete_confirmed` (shown
+ *     to be gone, or the owner said yes; the next run applies it). What a
+ *     `mass_delete` row waits for is in migration 258's columns:
+ *     `deletion_evidence` says what it was marked on, `proof_state` what came
+ *     of asking the provider (settle-held.ts), HELD_KINDS whom it waits for;
  *   - a retention state, for a live item whose page aged out of its window in
  *     a sweep past the mass-delete guard: `retention_held` (waiting for the
  *     owner), `retention_confirmed` (the owner said yes; the next sweep
@@ -40,6 +44,24 @@ export const RETENTION_KEPT = "retention_kept";
 export const RETENTION_STATES: readonly string[] = [RETENTION_HELD, RETENTION_CONFIRMED, RETENTION_KEPT];
 /** Every hold that is not an item failing: none of these is retried, counted as held, or a hold code. */
 export const DELETION_STATES: readonly string[] = [DELETE_PENDING, MASS_DELETE, DELETE_CONFIRMED, DELETE_APPLYING, ...RETENTION_STATES];
+
+/** `deletion_evidence`: the provider called the item deleted, or it was only missing. */
+export const EXPLICIT = "explicit";
+export const ABSENT = "absent";
+/** `proof_state`: the provider does not say whether the item is gone, so a person decides. */
+export const ACCESS_LOST = "access_lost";
+/** `proof_state`: a person said to keep the page. Its deletion stands, so no relisting marks it again, until the item is seen again. */
+export const KEPT = "kept";
+/** A hold of no failure: the item turned out to be still there and is read again by its id, now. */
+export const READ_AGAIN = "read_again";
+/**
+ * Sets a stored item to be written again by its next read. A count above 0 never
+ * reads as settled, whatever the version; the version stays, because an adapter
+ * may keep in it what the page holds (microsoft/mail.ts filedMessages).
+ */
+export const READ_UNSETTLED = "fail_count = 1";
+const markedOn = (evidence: string): string => `deletion_evidence = ${evidence}, proof_state = NULL, proof_tries = 0`;
+const NOT_MARKED = markedOn("NULL");
 
 /** The item's container is left out and its page stays: what is not read any more is never taken for deleted. */
 export const LEFT_OUT_KEPT = "left_out_kept";
@@ -278,11 +300,11 @@ export async function heldWithoutPage(engine: Engine, accountId: string): Promis
   return new Set(r.rows.map((row) => row.external_id));
 }
 
-/** True when another item of the account, not deleted upstream, is stored as `pageSlug`. */
+/** True when another item of the account is stored as `pageSlug`: a live one, or one whose deletion still waits for an answer that may keep the page. */
 export async function pageSharedByLiveItem(engine: Engine, accountId: string, pageSlug: string, externalId: string): Promise<boolean> {
   const r = await engine.query(
     `SELECT 1 FROM connector_items
-      WHERE account_id = $1 AND page_slug = $2 AND external_id <> $3 AND deleted_upstream_at IS NULL
+      WHERE account_id = $1 AND page_slug = $2 AND external_id <> $3 AND (deleted_upstream_at IS NULL OR held_reason IN ('${MASS_DELETE}', '${RETENTION_HELD}'))
       LIMIT 1`,
     [accountId, pageSlug, externalId],
   );
@@ -322,7 +344,7 @@ export async function recordItemSettled(engine: Engine, s: SettledItem): Promise
      ON CONFLICT (account_id, external_id) DO UPDATE SET
        external_version = EXCLUDED.external_version, page_slug = EXCLUDED.page_slug,
        dedupe_key = EXCLUDED.dedupe_key, content_hash = EXCLUDED.content_hash,
-       last_seen_at = EXCLUDED.last_seen_at, deleted_upstream_at = NULL,
+       last_seen_at = EXCLUDED.last_seen_at, deleted_upstream_at = NULL, ${NOT_MARKED},
        fail_count = CASE WHEN EXCLUDED.last_error IS NOT NULL
                           AND connector_items.external_version IS NOT DISTINCT FROM EXCLUDED.external_version
                          THEN connector_items.fail_count ELSE 0 END,
@@ -352,6 +374,17 @@ export async function touchItems(engine: Engine, accountId: string, externalIds:
   await engine.query(
     `UPDATE connector_items SET last_seen_at = $3 WHERE account_id = $1 AND external_id = ANY($2::text[])`,
     [accountId, [...externalIds], now.toISOString()],
+  );
+}
+
+/** Named by a listing that left it out by design (older than its window): it is there, so a deletion that waits is over. A folder change's hold is not. */
+export async function markSeen(engine: Engine, accountId: string, externalIds: readonly string[], now: Date): Promise<void> {
+  if (externalIds.length === 0) return;
+  await touchItems(engine, accountId, externalIds, now);
+  await engine.query(
+    `UPDATE connector_items SET held_reason = NULL, held_until = NULL, deleted_upstream_at = NULL, ${NOT_MARKED}
+      WHERE account_id = $1 AND external_id = ANY($2::text[]) AND held_reason IN ('${MASS_DELETE}', '${DELETE_PENDING}') AND scope_revision IS NULL`,
+    [accountId, [...externalIds]],
   );
 }
 
@@ -471,7 +504,7 @@ export async function recordItemFailure(
 export async function markScopeHeld(engine: Engine, accountId: string, externalIds: readonly string[], now: Date, revision: number): Promise<number> {
   if (externalIds.length === 0) return 0;
   const r = await engine.query<{ external_id: string }>(
-    `UPDATE connector_items SET deleted_upstream_at = $3, held_reason = '${MASS_DELETE}', held_until = NULL, scope_revision = $4,
+    `UPDATE connector_items SET deleted_upstream_at = $3, held_reason = '${MASS_DELETE}', held_until = NULL, scope_revision = $4, ${NOT_MARKED},
             last_error = CASE WHEN last_error IN (${LEFT_OUT_MARKS}) THEN NULL ELSE last_error END
       WHERE account_id = $1 AND external_id = ANY($2::text[]) AND deleted_upstream_at IS NULL AND page_slug IS NOT NULL
       RETURNING external_id`,
@@ -480,49 +513,62 @@ export async function markScopeHeld(engine: Engine, accountId: string, externalI
   return r.rows.length;
 }
 
-/** Record upstream deletions as pending. Unknown ids, rows already deleted and pages kept from a container left out are ignored. */
+/** Record as pending what the provider called deleted. Unknown ids, rows already deleted and pages kept from a container left out are ignored. */
 export async function markDeletesPending(engine: Engine, accountId: string, externalIds: readonly string[], now: Date): Promise<number> {
+  return markDeleted(engine, accountId, externalIds, now, DELETE_PENDING, EXPLICIT);
+}
+
+/** Record items that are only missing, by the same rules: they wait until the provider shows them gone (settle-held.ts), whatever their number. */
+export async function markMissing(engine: Engine, accountId: string, externalIds: readonly string[], now: Date): Promise<number> {
+  return markDeleted(engine, accountId, externalIds, now, MASS_DELETE, ABSENT);
+}
+
+/** Record items that lie only in what the person left out with "remove": confirmed by that choice, and never counted as deleted at the provider. */
+export async function markLeftOut(engine: Engine, accountId: string, externalIds: readonly string[], now: Date): Promise<number> {
+  return markDeleted(engine, accountId, externalIds, now, DELETE_CONFIRMED, EXPLICIT, `, last_error = '${LEFT_OUT_REMOVED}'`);
+}
+
+async function markDeleted(engine: Engine, accountId: string, externalIds: readonly string[], now: Date, state: string, evidence: string, also = ""): Promise<number> {
   if (externalIds.length === 0) return 0;
   const r = await engine.query<{ external_id: string }>(
-    `UPDATE connector_items SET deleted_upstream_at = $3, held_reason = '${DELETE_PENDING}', held_until = NULL, scope_revision = NULL
+    `UPDATE connector_items SET deleted_upstream_at = $3, held_reason = $4, held_until = NULL, scope_revision = NULL, ${markedOn("$5")}${also}
       WHERE account_id = $1 AND external_id = ANY($2::text[]) AND deleted_upstream_at IS NULL
         AND last_error IS DISTINCT FROM '${LEFT_OUT_KEPT}'
       RETURNING external_id`,
-    [accountId, [...externalIds], now.toISOString()],
+    [accountId, [...externalIds], now.toISOString(), state, evidence],
   );
   return r.rows.length;
 }
 
 /**
- * After a complete relisting of one stream: record as pending deletions the
- * stored items under `prefix` that the listing did not touch since `since`.
+ * After a complete relisting of one stream: record as missing (markMissing)
+ * the stored items under `prefix` that the listing did not touch since `since`.
  * Every item a listing returns is touched, a held or failing one included
  * (the engine marks a held item seen while it waits out its back-off, and a
  * failure records the time it was seen), so an item left untouched was not
  * listed, held or not. An item that never made a page is never taken for gone,
  * nor one of a container that is left out with its pages kept.
- * The caller runs this only for a complete listing, and the deletions it
- * records still pass the mass-delete guard. After a scope change of
- * `scopeRevision` they skip the guard's count and are held for the owner at
- * once, tagged with the revision (confirmScopeDeletes). With `activeSince`
+ * The caller runs this only for a complete listing. After a scope change of
+ * `scopeRevision` they are held for the owner instead, tagged with the
+ * revision (confirmScopeDeletes). With `activeSince`
  * (where the listing's window began), an item whose page was last active
  * before it was never asked about: retention decides about that one, and one
  * whose page age deleted already is gone for that reason, not at the provider.
  */
-export async function markUnseenDeletesPending(
+export async function markUnseenMissing(
   engine: Engine, accountId: string, prefix: string, since: Date, now: Date, scopeRevision?: number, activeSince?: string,
 ): Promise<number> {
   if (prefix === "" || Number.isNaN(since.getTime())) throw new Error("reconcile needs a prefix and a valid start time");
   const r = await engine.query<{ external_id: string }>(
     // scope: operator-only the sync worker reads the pages of the one account it syncs
-    `UPDATE connector_items SET deleted_upstream_at = $4, held_reason = $5, held_until = NULL, scope_revision = $6
+    `UPDATE connector_items SET deleted_upstream_at = $4, held_reason = '${MASS_DELETE}', held_until = NULL, ${markedOn("$5")}, scope_revision = $6
       WHERE account_id = $1 AND left(external_id, length($2::text)) = $2::text AND last_seen_at < $3
         AND deleted_upstream_at IS NULL AND page_slug IS NOT NULL AND last_error IS DISTINCT FROM '${LEFT_OUT_KEPT}'
         AND ($7::text IS NULL OR EXISTS (
           SELECT 1 FROM pages p WHERE p.slug = connector_items.page_slug
             AND (p.compiled_truth->>'last_activity_at' IS NULL OR p.compiled_truth->>'last_activity_at' >= $7::text)))
       RETURNING external_id`,
-    [accountId, prefix, since.toISOString(), now.toISOString(), scopeRevision === undefined ? DELETE_PENDING : MASS_DELETE, scopeRevision ?? null, activeSince ?? null],
+    [accountId, prefix, since.toISOString(), now.toISOString(), scopeRevision === undefined ? ABSENT : null, scopeRevision ?? null, activeSince ?? null],
   );
   return r.rows.length;
 }
@@ -546,14 +592,25 @@ export async function itemsInDeletionState(engine: Engine, accountId: string, st
   return r.rows.map(toItem);
 }
 
-/** Move every pending deletion of the account to `mass_delete`, waiting for the owner. */
-export async function holdPendingDeletes(engine: Engine, accountId: string): Promise<number> {
+/** Have pending deletions wait until the provider shows them gone: `all` of them, or those it never called deleted (marked before that was recorded). */
+export async function holdPendingDeletes(engine: Engine, accountId: string, all: boolean): Promise<number> {
   const r = await engine.query<{ external_id: string }>(
     `UPDATE connector_items SET held_reason = '${MASS_DELETE}'
-      WHERE account_id = $1 AND held_reason = '${DELETE_PENDING}' RETURNING external_id`,
-    [accountId],
+      WHERE account_id = $1 AND held_reason = '${DELETE_PENDING}' AND ($2::boolean OR deletion_evidence IS DISTINCT FROM '${EXPLICIT}') RETURNING external_id`,
+    [accountId, all],
   );
   return r.rows.length;
+}
+
+/** A deletion that waits has nothing left to decide once its page is gone (deleted by hand, by age, or purged): it ends as one that ran. */
+export async function endHoldsWithoutPage(engine: Engine, accountId: string): Promise<void> {
+  await engine.query(
+    // scope: operator-only the sync worker looks at the pages of the one account it syncs
+    `UPDATE connector_items SET held_reason = NULL, held_until = NULL
+      WHERE account_id = $1 AND held_reason = '${MASS_DELETE}' AND scope_revision IS NULL
+        AND NOT EXISTS (SELECT 1 FROM pages p WHERE p.slug = page_slug AND p.deleted_at IS NULL)`,
+    [accountId],
+  );
 }
 
 /**
@@ -589,17 +646,22 @@ export async function recordDeleteApplied(engine: Engine, accountId: string, ext
   );
 }
 
+/** An item whose page stays although it may be gone at its provider, without anyone having said to keep it: age decides about it as about a live one. */
+export const STAYS_BY_ITSELF = `held_reason = '${MASS_DELETE}' AND scope_revision IS NULL AND proof_state IS DISTINCT FROM '${KEPT}'
+  AND (proof_state = '${ACCESS_LOST}' OR last_error IN (${LEFT_OUT_MARKS}))`;
+
 /**
- * Mark the live items behind `pageSlugs` as held by a retention sweep past the
- * guard. An item already in a deletion or retention state keeps it; an item
- * failure hold gives way, as the page it would retry is the aged one.
+ * Mark the items behind `pageSlugs` that age decides about as held by a
+ * retention sweep past the guard. An item already in a deletion or retention
+ * state keeps it; an item failure hold gives way, as the page it would retry
+ * is the aged one.
  */
 export async function holdRetentionDeletes(engine: Engine, accountId: string, pageSlugs: readonly string[]): Promise<number> {
   if (pageSlugs.length === 0) return 0;
   const r = await engine.query<{ external_id: string }>(
     `UPDATE connector_items SET held_reason = '${RETENTION_HELD}', held_until = NULL
-      WHERE account_id = $1 AND page_slug = ANY($2::text[]) AND deleted_upstream_at IS NULL
-        AND (held_reason IS NULL OR NOT (held_reason = ANY($3::text[])))
+      WHERE account_id = $1 AND page_slug = ANY($2::text[])
+        AND ((deleted_upstream_at IS NULL AND (held_reason IS NULL OR NOT (held_reason = ANY($3::text[])))) OR (${STAYS_BY_ITSELF}))
       RETURNING external_id`,
     [accountId, [...pageSlugs], [...DELETION_STATES]],
   );
@@ -634,53 +696,120 @@ export async function holdOrphanRetentionDeletes(engine: Engine, accountId: stri
 /**
  * Release the retention holds and confirmations of the account whose pages are
  * not in `dueSlugs` any more (the window grew, or the page is gone). A stand-in
- * row for an orphan page is removed; a real item's hold is cleared.
+ * row for an orphan page is removed; a real item's hold is cleared, and one
+ * whose deletion waited before waits again.
  */
 export async function releaseRetentionHolds(engine: Engine, accountId: string, dueSlugs: readonly string[]): Promise<void> {
   const stale = `account_id = $1 AND held_reason IN ('${RETENTION_HELD}', '${RETENTION_CONFIRMED}')
                  AND NOT (COALESCE(page_slug, '') = ANY($2::text[]))`;
   await engine.query(`DELETE FROM connector_items WHERE ${stale} AND left(external_id, length($3::text)) = $3::text`,
     [accountId, [...dueSlugs], ORPHAN_HOLD_PREFIX]);
-  await engine.query(`UPDATE connector_items SET held_reason = NULL WHERE ${stale}`, [accountId, [...dueSlugs]]);
+  await engine.query(`UPDATE connector_items SET held_reason = CASE WHEN deleted_upstream_at IS NOT NULL THEN '${MASS_DELETE}' END WHERE ${stale}`, [accountId, [...dueSlugs]]);
+}
+
+export const NOT_LEFT_OUT = `(last_error IS NULL OR last_error NOT IN (${LEFT_OUT_MARKS}))`;
+const UPSTREAM_HELD = `held_reason = '${MASS_DELETE}' AND scope_revision IS NULL AND ${NOT_LEFT_OUT}`;
+
+/**
+ * What a held deletion waits for, as conditions on connector_items; a page a
+ * person kept, or kept with its container, is none of them.
+ *   checking  the provider's answer, in a next run: no person is needed;
+ *   lost      a person: the provider does not say whether the item is gone;
+ *   scope     the confirm of the folder change that left it out;
+ *   aged      a person: its page is past the age limit.
+ */
+export const HELD_KINDS = {
+  checking: `${UPSTREAM_HELD} AND proof_state IS NULL`,
+  lost: `${UPSTREAM_HELD} AND proof_state = '${ACCESS_LOST}'`,
+  scope: `held_reason = '${MASS_DELETE}' AND scope_revision IS NOT NULL`,
+  aged: `held_reason = '${RETENTION_HELD}'`,
+} as const;
+export type HeldKind = keyof typeof HELD_KINDS;
+
+const ITEM_HELD = `held_reason IS NOT NULL AND held_reason NOT IN (${[...DELETION_STATES, READ_AGAIN].map((s) => `'${s}'`).join(", ")})`;
+/** An item that waits for a person: one held for failing, or a deletion only a person can decide. */
+export const HELD_FOR_OWNER = `((${ITEM_HELD}) OR (${HELD_KINDS.lost}) OR (${HELD_KINDS.aged}))`;
+
+const plural = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;
+
+/**
+ * The one writer of the account's `mass_delete_held` notice, called by whatever
+ * marks, settles or answers a held deletion. It says how many of each kind
+ * wait, and is open while a person is needed: what is only being checked opens
+ * nothing. Locks the account's row, which the lock order puts before notices.
+ */
+export async function refreshHeldNotice(engine: Engine, accountId: string, now: Date = new Date()): Promise<void> {
+  await inTransaction(engine, async (tx) => {
+    await lockAccount(tx, accountId);
+    const n = (await heldCounts(tx, [accountId])).get(accountId);
+    const said = n === undefined ? [] : [
+      n.lost > 0 ? plural(n.lost, "item Memrain can no longer open: its page stays until you remove it or keep it", "items Memrain can no longer open: their pages stay until you remove them or keep them") : null,
+      n.scope > 0 ? plural(n.scope, "item outside the chosen folders waits for you", "items outside the chosen folders wait for you") : null,
+      n.aged > 0 ? plural(n.aged, "page past the age limit waits for you", "pages past the age limit wait for you") : null,
+    ].filter((x) => x !== null);
+    if (said.length === 0) return resolveNotice(tx, accountId, "mass_delete_held", now);
+    if (n!.checking > 0) said.push(plural(n!.checking, "item missing at the provider is being checked", "items missing at the provider are being checked"));
+    await openNotice(tx, accountId, "mass_delete_held", said.join("; "), now);
+  });
+}
+
+async function lockAccount(tx: Engine, accountId: string): Promise<void> {
+  // scope: operator-only the caller names the one account whose held items it settles
+  await tx.query(`SELECT 1 FROM connector_accounts WHERE id = $1 FOR UPDATE`, [accountId]);
+}
+
+/** The held deletions of one kind as they are now: what a person is shown, and sends back with the answer. */
+export interface HeldSet {
+  count: number;
+  /** sha256 of their external ids, sorted. */
+  digest: string;
+}
+
+/** The account's held deletions by kind. */
+export async function heldByKind(engine: Engine, accountId: string): Promise<Record<HeldKind, HeldSet>> {
+  const r = await engine.query<{ external_id: string; kind: HeldKind | null }>(
+    `SELECT external_id, CASE ${Object.entries(HELD_KINDS).map(([kind, sql]) => `WHEN ${sql} THEN '${kind}'`).join(" ")} END AS kind
+       FROM connector_items WHERE account_id = $1 AND held_reason IS NOT NULL`,
+    [accountId],
+  );
+  const set = (kind: HeldKind): HeldSet => {
+    const ids = r.rows.filter((x) => x.kind === kind).map((x) => x.external_id);
+    return { count: ids.length, digest: idDigest(ids) };
+  };
+  return { checking: set("checking"), lost: set("lost"), scope: set("scope"), aged: set("aged") };
 }
 
 /**
- * Deletions waiting for the owner outside a scope change: held upstream and
- * retention deletions. A scope change's holds (scope_revision set) are settled
- * through its own preview and confirm only (confirmScopeDeletes).
+ * The person's answer about the held deletions of one kind: exactly those
+ * shown. Null, with nothing changed, when the rows are not the set `shown`
+ * any more, in number or in any id. A scope change's holds have their own
+ * confirm (confirmScopeDeletes).
  */
-const OWNER_HELD = `held_reason IN ('${MASS_DELETE}', '${RETENTION_HELD}') AND scope_revision IS NULL`;
-/** An item heldCounts counts, as items or as deletions. */
-export const HELD_FOR_OWNER = `held_reason IS NOT NULL AND (NOT (held_reason IN (${DELETION_STATES.map((s) => `'${s}'`).join(", ")})) OR (${OWNER_HELD}))`;
-
-/** Items whose deletion waits for the owner: held upstream deletions and held retention deletions. */
-export async function heldDeleteCount(engine: Engine, accountId: string): Promise<number> {
-  const r = await engine.query<{ n: number | string }>(
-    `SELECT COUNT(*)::int AS n FROM connector_items WHERE account_id = $1 AND ${OWNER_HELD}`,
-    [accountId],
-  );
-  return Number(r.rows[0]!.n);
+async function answerHeld(engine: Engine, accountId: string, kind: Exclude<HeldKind, "scope">, shown: HeldSet, set: string, now: Date): Promise<number | null> {
+  return inTransaction(engine, async (tx) => {
+    await lockAccount(tx, accountId);
+    const held = await tx.query<{ external_id: string }>(
+      `SELECT external_id FROM connector_items WHERE account_id = $1 AND ${HELD_KINDS[kind]} ORDER BY external_id FOR UPDATE`, [accountId]);
+    const ids = held.rows.map((r) => r.external_id);
+    if (ids.length !== shown.count || idDigest(ids) !== shown.digest) return null;
+    await tx.query(`UPDATE connector_items SET ${set} WHERE account_id = $1 AND external_id = ANY($2::text[])`, [accountId, ids]);
+    await refreshHeldNotice(tx, accountId, now);
+    return ids.length;
+  });
 }
 
-/** The mass-delete notice closes once no deletion of the account waits for the owner, a scope change's included. */
-export async function resolveHeldNotice(engine: Engine, accountId: string): Promise<void> {
-  const r = await engine.query<{ n: number | string }>(
-    `SELECT COUNT(*)::int AS n FROM connector_items WHERE account_id = $1 AND held_reason IN ('${MASS_DELETE}', '${RETENTION_HELD}')`,
-    [accountId],
-  );
-  if (Number(r.rows[0]!.n) === 0) await resolveNotice(engine, accountId, "mass_delete_held");
+const CONFIRM = `held_until = NULL, held_reason = CASE held_reason WHEN '${MASS_DELETE}' THEN '${DELETE_CONFIRMED}' ELSE '${RETENTION_CONFIRMED}' END`;
+const KEEP = `held_until = NULL, proof_state = CASE held_reason WHEN '${MASS_DELETE}' THEN '${KEPT}' ELSE proof_state END,
+  held_reason = CASE held_reason WHEN '${MASS_DELETE}' THEN held_reason ELSE '${RETENTION_KEPT}' END`;
+
+/** Remove the held items `shown`: the next run deletes their pages, whatever their number. */
+export async function confirmHeld(engine: Engine, accountId: string, kind: Exclude<HeldKind, "scope">, shown: HeldSet, now: Date = new Date()): Promise<number | null> {
+  return answerHeld(engine, accountId, kind, shown, CONFIRM, now);
 }
 
-/** The owner confirmed the held deletions: the next run applies them whatever their number. */
-export async function confirmHeldDeletes(engine: Engine, accountId: string): Promise<number> {
-  const r = await engine.query<{ external_id: string }>(
-    `UPDATE connector_items
-        SET held_reason = CASE held_reason WHEN '${MASS_DELETE}' THEN '${DELETE_CONFIRMED}' ELSE '${RETENTION_CONFIRMED}' END
-      WHERE account_id = $1 AND ${OWNER_HELD} RETURNING external_id`,
-    [accountId],
-  );
-  await resolveHeldNotice(engine, accountId);
-  return r.rows.length;
+/** Keep the pages of the held items `shown`: nothing asks about them again until the item is seen or changes at the provider. */
+export async function keepHeld(engine: Engine, accountId: string, kind: Exclude<HeldKind, "scope">, shown: HeldSet, now: Date = new Date()): Promise<number | null> {
+  return answerHeld(engine, accountId, kind, shown, KEEP, now);
 }
 
 /**
@@ -715,7 +844,8 @@ export interface ScopePreview {
   digest: string;
 }
 
-function scopeDigest(ids: readonly string[]): string {
+/** What a person was shown, as one value: sha256 of the ids, sorted. */
+export function idDigest(ids: readonly string[]): string {
   return createHash("sha256").update([...ids].sort().join("\n")).digest("hex");
 }
 
@@ -724,7 +854,7 @@ const SCOPE_HELD = `account_id = $1 AND held_reason = '${MASS_DELETE}' AND scope
 export async function scopeHeldPreview(engine: Engine, accountId: string, revision: number): Promise<ScopePreview> {
   const r = await engine.query<{ external_id: string }>(`SELECT external_id FROM connector_items WHERE ${SCOPE_HELD}`, [accountId, revision]);
   const ids = r.rows.map((row) => row.external_id);
-  return { held: ids.length, digest: scopeDigest(ids) };
+  return { held: ids.length, digest: idDigest(ids) };
 }
 
 /**
@@ -747,57 +877,36 @@ export async function confirmScopeDeletes(engine: Engine, accountId: string, rev
     const held = await tx.query<{ external_id: string }>(
       `SELECT external_id FROM connector_items WHERE ${SCOPE_HELD} ORDER BY external_id FOR UPDATE`, [accountId, revision]);
     const ids = held.rows.map((row) => row.external_id);
-    if (ids.length !== preview.held || scopeDigest(ids) !== preview.digest) return null;
+    if (ids.length !== preview.held || idDigest(ids) !== preview.digest) return null;
     const r = await tx.query<{ external_id: string }>(
       `UPDATE connector_items SET held_reason = '${DELETE_CONFIRMED}'
         WHERE ${SCOPE_HELD} AND external_id = ANY($3::text[]) RETURNING external_id`,
       [accountId, revision, ids],
     );
-    await resolveHeldNotice(tx, accountId);
+    await refreshHeldNotice(tx, accountId);
     return r.rows.length;
   });
 }
 
-/**
- * The owner refused the held deletions: the pages stay. A held upstream
- * deletion reads as live again; a held retention deletion is kept, so the
- * next sweep does not ask again. A scope change's holds are left alone: the
- * owner takes them back by changing the folders again (releaseScopeHolds).
- */
-export async function rejectHeldDeletes(engine: Engine, accountId: string): Promise<number> {
-  const r = await engine.query<{ external_id: string }>(
-    `UPDATE connector_items
-        SET held_reason = CASE held_reason WHEN '${MASS_DELETE}' THEN NULL ELSE '${RETENTION_KEPT}' END,
-            deleted_upstream_at = CASE held_reason WHEN '${MASS_DELETE}' THEN NULL ELSE deleted_upstream_at END
-      WHERE account_id = $1 AND ${OWNER_HELD} RETURNING external_id`,
-    [accountId],
-  );
-  await resolveHeldNotice(engine, accountId);
-  return r.rows.length;
-}
-
 /** Items held for failing (deletion states excluded). */
 export async function heldItemCount(engine: Engine, accountId: string): Promise<number> {
-  const r = await engine.query<{ n: number | string }>(
-    `SELECT COUNT(*)::int AS n FROM connector_items
-      WHERE account_id = $1 AND held_reason IS NOT NULL AND NOT (held_reason = ANY($2::text[]))`,
-    [accountId, [...DELETION_STATES]],
-  );
-  return Number(r.rows[0]!.n);
+  return (await heldCounts(engine, [accountId])).get(accountId)?.items ?? 0;
 }
 
-/** heldItemCount and heldDeleteCount of each account, in one read; an account with neither is left out. */
-export async function heldCounts(engine: Engine, accountIds: readonly string[]): Promise<Map<string, { items: number; deletes: number }>> {
+/** Held deletions by kind; `items` are those held for failing. */
+export interface HeldCounts extends Record<HeldKind, number> { items: number }
+
+/** What each account holds, in one read; an account that holds nothing is left out. */
+export async function heldCounts(engine: Engine, accountIds: readonly string[]): Promise<Map<string, HeldCounts>> {
   if (accountIds.length === 0) return new Map();
-  const r = await engine.query<{ account_id: string; items: number | string; deletes: number | string }>(
-    `SELECT account_id::text AS account_id,
-            COUNT(*) FILTER (WHERE NOT (held_reason = ANY($2::text[])))::int AS items,
-            COUNT(*) FILTER (WHERE ${OWNER_HELD})::int AS deletes
+  const counted = { items: ITEM_HELD, ...HELD_KINDS };
+  const r = await engine.query<{ account_id: string } & HeldCounts>(
+    `SELECT account_id::text AS account_id, ${Object.entries(counted).map(([key, sql]) => `COUNT(*) FILTER (WHERE ${sql})::int AS ${key}`).join(", ")}
        FROM connector_items WHERE account_id = ANY($1::uuid[]) AND held_reason IS NOT NULL
       GROUP BY account_id`,
-    [accountIds, [...DELETION_STATES]],
+    [accountIds],
   );
-  return new Map(r.rows.map((row) => [row.account_id, { items: Number(row.items), deletes: Number(row.deletes) }]));
+  return new Map(r.rows.map(({ account_id, ...n }) => [account_id, n]));
 }
 
 /**
@@ -850,7 +959,7 @@ export async function dueHeldItems(engine: Engine, accountId: string, now: Date)
 /**
  * End the failures and holds of `externalIds` whose cause is over: a calendar
  * or chat that reads again, an item the account no longer reads. A row with a page
- * keeps it but loses its version, so a later listing writes the item again.
+ * keeps it and its version, and a later listing writes the item again.
  */
 export async function releaseItemHolds(engine: Engine, accountId: string, externalIds: readonly string[]): Promise<void> {
   if (externalIds.length === 0) return;
@@ -859,7 +968,7 @@ export async function releaseItemHolds(engine: Engine, accountId: string, extern
   const args = [accountId, [...externalIds], [...DELETION_STATES]];
   await engine.query(`DELETE FROM connector_items WHERE ${held} AND page_slug IS NULL`, args);
   await engine.query(
-    `UPDATE connector_items SET external_version = NULL, fail_count = 0, last_error = NULL, held_reason = NULL, held_until = NULL WHERE ${held}`,
+    `UPDATE connector_items SET ${READ_UNSETTLED}, last_error = NULL, held_reason = NULL, held_until = NULL WHERE ${held}`,
     args,
   );
 }

@@ -23,6 +23,7 @@ import { kekFromBytes } from "../src/core/connectors/vault.ts";
 import { createAccount, getAccount, setAccountConfig, setAccountEnabled, storeCredential } from "../src/core/connectors/accounts.ts";
 import type { FetchFn } from "../src/core/connectors/client.ts";
 import { ProviderRegistry } from "../src/core/connectors/providers.ts";
+import { removedUpstream } from "../src/core/connectors/bring-back.ts";
 import { readCursor } from "../src/core/connectors/sync-store.ts";
 import { runConnectorSync } from "../src/core/connectors/sync-engine.ts";
 import { connectorRuntime } from "../src/core/connectors/runtime.ts";
@@ -308,23 +309,6 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(deltaCalls(w).some(u => u.searchParams.has("$filter"))).toBe(false);
   });
 
-  test("a large removal waits for a yes with its count", async (storage, e) => {
-    const id = await connected(storage);
-    const w = world(mail("i1", "I", 6, "inbox"));
-    const clients = addFolder(w, "Clients");
-    for (let i = 0; i < 12; i++) w.messages.push(mail(`c${i}`, `C${i}`, 5, clients));
-    await choose(storage, w, id, [INBOX, clients], "keep");
-    await run(storage, w, id);
-    await choose(storage, w, id, [INBOX], "remove");
-    const result = await run(storage, w, id);
-    expect(result.counts).toMatchObject({ deletions_applied: 0, deletions_held: 12 });
-    expect(await live(e)).toHaveLength(13);
-    expect((await admin(storage, w, id, "deletions/confirm", { count: 11 })).status).toBe(409);
-    expect((await admin(storage, w, id, "deletions/confirm", { count: 12 })).status).toBe(200);
-    await run(storage, w, id);
-    expect(await live(e)).toEqual(["I"]);
-  });
-
   test("a folder left out with keep leaves its mail, and taken back reads only the difference", async (storage, e) => {
     const id = await connected(storage);
     const w = world(mail("a1", "A", 6, "inbox"));
@@ -482,6 +466,50 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const a = (await pages(e)).A!;
     expect(a).toContain("Text of a2.");
     expect(a).not.toContain("Text of a0.");
+  });
+
+  for (const [what, where] of [["still in its folder", ""], ["moved to Junk", "junkemail"], ["purged", null]] as const) test(`a conversation that waited and is still in the mailbox never gets the mail of folders nobody chose (its mail ${what})`, async (storage, e) => {
+    const id = await connected(storage);
+    const w = world(mail("a1", "A", 5, "inbox"));
+    const other = addFolder(w, "Other");
+    w.messages.push(mail("a0", "A", 6, other));
+    await run(storage, w, id);
+    if (where === null) w.messages = w.messages.filter((m) => m.id !== "a1");
+    else if (where !== "") moveMessage(w, "a1", where);
+    await e.query(`UPDATE connector_items SET held_reason = 'mass_delete', deletion_evidence = 'absent', deleted_upstream_at = now()`);
+    await run(storage, w, id);
+    expect((await rows(e))[0]!.held_reason).toBeNull();
+    // Its next message has it read and written again.
+    addMessage(w, mail("a2", "A", 0, "inbox"));
+    await run(storage, w, id);
+    const a = (await pages(e)).A!;
+    expect(a).toContain("Text of a2.");
+    expect(a).not.toContain("Text of a0.");
+    // Settled again: nothing reads it a second time.
+    await run(storage, w, id);
+    expect(conversationCalls(w)).toEqual([]);
+  });
+
+  test("past the mass-delete guard, mail left out with remove goes, and kept mail stays", async (storage, e) => {
+    const id = await connected(storage);
+    const w = world(mail("i1", "I", 6, "inbox"));
+    const [clients, news] = [addFolder(w, "Clients"), addFolder(w, "News")];
+    for (let i = 0; i < 12; i++) w.messages.push(mail(`c${i}`, `C${i}`, 5, clients));
+    w.messages.push(mail("n1", "N", 5, news), mail("m1", "M", 5, clients), mail("m2", "M", 4, news));
+    await choose(storage, w, id, [INBOX, clients, news], "keep");
+    await run(storage, w, id);
+    await choose(storage, w, id, [INBOX, clients], "keep");
+    await choose(storage, w, id, [INBOX], "remove");
+    // One of them the person deleted herself.
+    moveMessage(w, "c0", "deleteditems");
+    const result = await run(storage, w, id);
+    expect(result.counts.deletions_applied).toBe(12);
+    expect(await live(e)).toEqual(["I", "M", "N"]);
+    // What went by her choice of folders is not told as deleted at Outlook; the one she deleted there is.
+    expect((await removedUpstream(e, (await getAccount(e, id))!, new Date(T0)))?.count).toBe(1);
+    // Softly: the pages can come back.
+    expect((await e.query(`SELECT 1 FROM pages WHERE deleted_at IS NOT NULL`)).rows).toHaveLength(12);
+    expect((await admin(storage, w, id, "deletions")).body).toMatchObject({ lost: { count: 0 }, checking: { count: 0 } });
   });
 
   test("keep stands for a folder below one that was left out with remove", async (storage, e) => {

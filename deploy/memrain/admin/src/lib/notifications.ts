@@ -6,7 +6,7 @@ import type { RouteName } from "./route.ts";
 
 const LABELS: Record<string, string> = {
   needs_reconnect: "Account needs a reconnect",
-  deletions_held: "Deletions held",
+  deletions_held: "Pages waiting for your answer",
   items_held: "Account items held",
   spend_path_paused: "Paid feature paused",
   daemon_auto_paused: "Background task paused itself",

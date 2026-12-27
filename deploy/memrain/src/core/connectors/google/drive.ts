@@ -11,18 +11,23 @@
  *     `nextPageToken` is a resume point and the last page's
  *     `newStartPageToken` is the next run's start; the engine moves the
  *     cursor only once every item of a page is settled.
- *   - A change that says the file was removed (deleted, or the account lost
- *     access) or trashed goes through the engine's upstream deletion path, a
- *     recoverable soft delete, behind the mass-delete guard.
+ *   - A change that says the file is trashed goes through the engine's
+ *     upstream deletion path, a recoverable soft delete, behind the
+ *     mass-delete guard. One that says it was removed does not say why:
+ *     deleted, or no longer shared with the account. Such a file is missing.
  *   - Once a week, and whenever Google says the stored token is not a valid
  *     page token, the whole drive is listed again; every stored file the
- *     relist did not touch is then deleted as gone upstream, under the same
- *     guard. Any other error of the change feed fails the run like any other
- *     request. An unchanged file is not downloaded again: the adapter reads
+ *     relist did not touch is missing. Any other error of the change feed
+ *     fails the run like any other request. An unchanged file is not downloaded again: the adapter reads
  *     its stored item back and sends it without a body (UnchangedSyncItem).
+ *   - A missing file is asked about by its id (proveGone). One in the trash is
+ *     gone. Google answers 404 for a deleted file and for one the account may
+ *     no longer read alike, and a file can change its owner, so a 404 proves
+ *     nothing unless Google called the file trashed before: its page stays
+ *     until a person decides.
  *   - The listing spans every drive (`corpora=allDrives`), where Google may
  *     answer `incompleteSearch` and leave files out. Such a listing still
- *     syncs the files it returned, but deletes nothing it did not see: the
+ *     syncs the files it returned, but counts none it did not see as missing: the
  *     reconcile is skipped, a warning is logged and the relist is tried again
  *     a day later. (`corpora=user` would not list a shared drive's files that
  *     were never shared with the account itself, and one listing per shared
@@ -55,18 +60,21 @@
  * The pages of a shared drive left out are kept or removed as the person chose
  * (containers.ts): the relist never deletes the kept ones, and reading a drive
  * again lists the drive anew (widerListingCursor), since the change feed only
- * names what changes from then on.
+ * names what changes from then on. A file moved into a drive left out is there
+ * and out of scope, like one in a folder left out (below).
  *
  * `config.drive_excluded_folders` lists folder ids not to read. A file is out
  * of scope when every chain of its parents reaches one of them (a file also
  * placed in a folder that is read stays). Parents are read with files.get per
  * folder, cached for the run and counted in its request allowance; a file
  * whose folders Google does not describe is held without its content, until
- * they can be read (an outage stops the page instead). The listing leaves an
- * out-of-scope file out, and the change feed holds it for the owner's confirm
- * of the current scope change (scopeDeletions), so a folder moved into an
- * excluded one takes its files out as each of them changes, and the next
- * relist takes out the rest. Saving another set (changeDriveScope)
+ * they can be read (an outage stops the page instead). An out-of-scope file is
+ * neither deleted nor missing: the change feed and the weekly relist hold it
+ * for the owner's confirm of the current scope change (scopeDeletions), so a
+ * folder moved into an excluded one takes its files out as each of them
+ * changes, and the next relist takes out the rest. An account whose folder
+ * choice was never saved has nothing to confirm, and keeps the page. Saving
+ * another set (changeDriveScope)
  * raises `config.drive_scope_revision`; the stream then lists the drive again,
  * and the files that listing no longer shows are held for the owner, tagged
  * with that revision, instead of deleted.
@@ -80,9 +88,10 @@ import { extname } from "node:path";
 import type { ConnectorClient, ConnectorResponse } from "../client.ts";
 import { driveFileSlug, renderDriveFile } from "../render.ts";
 import { refetchOutcome, syncItemFromPage } from "../sync-item.ts";
-import { getItem, inTransaction, oversizeSkipMessage, priorSkip, readCursor, releaseScopeHolds, skipStillHolds, triesSpent, writeCursor } from "../sync-store.ts";
+import { getItem, inTransaction, LEFT_OUT_KEPT, oversizeSkipMessage, priorSkip, readCursor, releaseScopeHolds, skipStillHolds, triesSpent, writeCursor } from "../sync-store.ts";
 import { refScope, shortHash, type ConnectorContext, type DriveFile } from "../model.ts";
 import { settledOn, type FailedSyncItem, type ItemBudget, type PageResult, type RefetchContext, type RefetchResult, type SyncAccount, type SyncAdapter, type SyncItem } from "../sync-engine.ts";
+import { containerOpen, proofRefusal, type ContainerVerdict, type ProofContext, type ProofVerdict } from "../settle-held.ts";
 import type { AdapterContext } from "../providers.ts";
 import type { Engine } from "../../engine/interface.ts";
 import { EXTRACT_FORMATS_REVISION, extractLimitsFromEnv, type ExtractFailureCode, type ExtractLimits, withFormatsRevision } from "../../file-extract.ts";
@@ -340,7 +349,7 @@ export function scopeRelistCursor(cursor: string | null, revision: number, now: 
 /**
  * The cursor that lists every file again from the first page because the
  * account reads more shared drives than before. Like the weekly relist, it
- * deletes what it does not find; a listing already under way starts over, as
+ * marks as missing what it does not find; a listing already under way starts over, as
  * its earlier pages passed over the drives' files. Null without a stored
  * cursor: the first listing reads them anyway.
  */
@@ -590,7 +599,7 @@ class Adapter implements SyncAdapter {
     return st.mode === "delta" && st.listedAt !== null && this.now() - Date.parse(st.listedAt) >= RELIST_EVERY_MS;
   }
 
-  /** A full listing that ends on `token`; a relist (with `since`) deletes what it did not touch. */
+  /** A full listing that ends on `token`; for a relist (with `since`) what it did not touch is missing. */
   private listing(token: string, relist: boolean): DriveCursor {
     // Set early, so a touch stamped after a small clock step back still reads as seen.
     const since = relist ? new Date(this.now() - RECONCILE_CLOCK_MARGIN_MS).toISOString() : null;
@@ -662,31 +671,41 @@ class Adapter implements SyncAdapter {
     // would end a relist and retire every file it never showed.
     if (!isRecord(res.body) || !Array.isArray(res.body.files) || !pageTokenField(res.body.nextPageToken)) return invalid(res, "files");
     const items: SyncItem[] = [];
+    const outDrives: string[] = [];
+    const outFolders: string[] = [];
     let undescribed = false;
     for (const file of res.body.files as unknown[]) {
       // An entry without its id or type cannot be told apart from a file: the listing retires nothing.
       if (!isRecord(file) || str(file.id) === null || str(file.mimeType) === null) undescribed = true;
       if (!isRecord(file)) continue;
       this.noteFolder(file);
-      // A file outside the selected shared drives or in excluded folders is simply not listed; a relist reconciles it away.
-      if (!this.driveAllowed(file)) continue;
+      const key = `${DRIVE_ITEM_PREFIX}${str(file.id) ?? ""}`;
+      if (!this.driveAllowed(file)) {
+        outDrives.push(key);
+        continue;
+      }
       const scope = await this.fileScope(client, file);
       if (typeof scope !== "string") return { ok: false, response: scope };
-      if (scope === "out") continue;
+      if (scope === "out") {
+        outFolders.push(key);
+        continue;
+      }
       const out = await this.fileItem(client, file, scope);
       if (out === null || "deleted" in out) continue;
       if ("response" in out) return { ok: false, response: out.response };
       items.push(out);
     }
     const incomplete = st.incomplete || res.body.incompleteSearch === true || undescribed;
+    // The first listing has nothing to take out, and a scope change's own listing holds what it leaves out by its reconcile.
+    const out = st.since === null || st.retire !== undefined ? {} : await this.outOfScope(outDrives, outFolders);
     const next = str(res.body.nextPageToken);
     if (next !== null) {
       if (next.length > MAX_CURSOR_FIELD) return invalid(res, "files (page token too long)");
       const listed = (st.listed ?? 0) + res.body.files.length;
-      return { ok: true, items, deletions: [], checkpoint: JSON.stringify({ ...st, pageToken: next, incomplete, listed }), done: false };
+      return { ok: true, items, ...out, checkpoint: JSON.stringify({ ...st, pageToken: next, incomplete, listed }), done: false };
     }
     if (incomplete) {
-      console.warn(`[connectors] google drive account ${this.account.id}: Google returned an incomplete listing (or entries without their type); nothing was deleted for files it left out, and the drive is listed again in a day`);
+      console.warn(`[connectors] google drive account ${this.account.id}: Google returned an incomplete listing (or entries without their type); no file it left out counts as missing, and the drive is listed again in a day`);
     }
     // An incomplete listing counts as listed long enough ago that the next relist comes a day later.
     const listedAt = new Date(this.now() - (incomplete ? RELIST_EVERY_MS - INCOMPLETE_RETRY_MS : 0)).toISOString();
@@ -699,7 +718,7 @@ class Adapter implements SyncAdapter {
     const reconcile = st.since !== null && !incomplete
       ? { prefix: DRIVE_ITEM_PREFIX, unseenSince: st.since, ...(st.retire ? { scopeRevision: st.retire } : {}) }
       : null;
-    return { ok: true, items, deletions: [], checkpoint: JSON.stringify(rest), done: true, ...(reconcile ? { reconcile } : {}) };
+    return { ok: true, items, ...out, checkpoint: JSON.stringify(rest), done: true, ...(reconcile ? { reconcile } : {}) };
   }
 
   private changesPath(token: string, budget: ItemBudget | undefined): string {
@@ -718,7 +737,7 @@ class Adapter implements SyncAdapter {
     const res = await client.get(this.changesPath(st.token, budget));
     if (invalidPageToken(res)) {
       // Google no longer takes the stored token: changes since it are lost, so
-      // the whole drive is listed again and what it lacks is deleted.
+      // the whole drive is listed again and what it lacks is missing.
       const token = await this.startToken(client);
       if (typeof token !== "string") return { ok: false, response: token };
       return this.listPage(client, { ...this.listing(token, true), ...scopeOf(st) }, budget);
@@ -729,17 +748,18 @@ class Adapter implements SyncAdapter {
     }
     const items: SyncItem[] = [];
     const deletions = new Set<string>();
-    // Out of scope now: held for the owner's confirm of the current scope change, as its relist holds them.
-    const scoped = new Set<string>();
+    const missing = new Set<string>();
+    const outDrives = new Set<string>();
+    const outFolders = new Set<string>();
     for (const change of (res.body.changes as unknown[]).filter(isRecord)) {
       // A shared drive's own changes (renamed, removed) are not about a file: ignored, whatever else they carry.
       if (change.changeType !== undefined && change.changeType !== "file") continue;
       const fileId = str(change.fileId) ?? (isRecord(change.file) ? str(change.file.id) : null);
       if (fileId === null) continue;
       const key = `${DRIVE_ITEM_PREFIX}${fileId}`;
-      // Only Google saying the file is gone deletes it; a trashed file is handled by fileItem.
+      // Deleted, or no longer shared with the account: Google does not say which.
       if (change.removed === true) {
-        deletions.add(key);
+        missing.add(key);
         continue;
       }
       // A file change that came without its file is read with files.get rather than taken for a deletion.
@@ -751,15 +771,18 @@ class Adapter implements SyncAdapter {
       }
       const file = read.file;
       this.noteFolder(file);
-      // A file moved out of the selected shared drives, or into excluded folders, leaves the brain too.
-      if (!this.driveAllowed(file)) {
+      if (file.trashed === true) {
         deletions.add(key);
+        continue;
+      }
+      if (!this.driveAllowed(file)) {
+        outDrives.add(key);
         continue;
       }
       const scope = await this.fileScope(client, file);
       if (typeof scope !== "string") return { ok: false, response: scope };
       if (scope === "out") {
-        (this.scopeRevision > 0 ? scoped : deletions).add(key);
+        outFolders.add(key);
         continue;
       }
       const out = await this.fileItem(client, file, scope);
@@ -775,8 +798,8 @@ class Adapter implements SyncAdapter {
     if (token === null || token.length > MAX_CURSOR_FIELD) return invalid(res, "changes (no usable page token)");
     const rest: DriveCursor = { ...st, token, pageToken: null, since: null };
     return {
-      ok: true, items, deletions: [...deletions], checkpoint: JSON.stringify(rest), done: next === null,
-      ...(scoped.size > 0 ? { scopeDeletions: { ids: [...scoped], revision: this.scopeRevision } } : {}),
+      ok: true, items, deletions: [...deletions], missing: [...missing], checkpoint: JSON.stringify(rest), done: next === null,
+      ...await this.outOfScope([...outDrives], [...outFolders]),
     };
   }
 
@@ -803,8 +826,10 @@ class Adapter implements SyncAdapter {
     const fileId = externalId.slice(DRIVE_ITEM_PREFIX.length);
     const q = new URLSearchParams({ fields: FILE_FIELDS, supportsAllDrives: "true" });
     const res = await client.get(`/drive/v3/files/${encodeURIComponent(fileId)}?${q.toString()}`);
-    if (res.class !== "ok") return { kind: "failed", response: res };
+    // Google's own 404 and nothing else: missing, and asked about by proveGone.
+    if (res.class !== "ok") return proofRefusal(res) === null ? { kind: "missing" } : { kind: "failed", response: res };
     if (!isRecord(res.body) || str(res.body.id) !== fileId) return { kind: "failed", response: { ...res, class: "challenge", body: null, error: "unexpected file response" } };
+    if (res.body.trashed === true) return { kind: "deleted" };
     if (!this.driveAllowed(res.body)) return { kind: "released" };
     // The run ends on this answer whatever is returned here; what counts is that neither the folders nor the content are asked for.
     if (!(await holds())) return null;
@@ -813,6 +838,28 @@ class Adapter implements SyncAdapter {
     if (scope === "out") return { kind: "released" };
     if (!(await holds())) return null;
     return refetchOutcome(await this.fileItem(client, res.body, scope));
+  }
+
+  containerKey({ page }: ProofContext): string {
+    return str(page.truth["drive_id"]) ?? "";
+  }
+
+  /** The shared drive the file was in, or, for any other file, that Drive answers this account at all. */
+  async proveContainer(ctx: ProofContext): Promise<ContainerVerdict> {
+    const driveId = this.containerKey(ctx);
+    return containerOpen(await ctx.client.get(driveId === "" ? "/drive/v3/about?fields=kind" : `/drive/v3/drives/${encodeURIComponent(driveId)}?fields=id`));
+  }
+
+  async proveGone({ client, externalId, evidence }: ProofContext): Promise<ProofVerdict> {
+    const fileId = externalId.slice(DRIVE_ITEM_PREFIX.length);
+    const q = new URLSearchParams({ fields: "id,trashed", supportsAllDrives: "true" });
+    const res = await client.get(`/drive/v3/files/${encodeURIComponent(fileId)}?${q.toString()}`);
+    const refused = proofRefusal(res);
+    if (refused !== null) return refused;
+    // Also what a file answers whose sharing ended or whose owner changed: proof only where Google had called it trashed.
+    if (res.class !== "ok") return { verdict: evidence === "explicit" ? "gone" : "no_access" };
+    if (!isRecord(res.body) || str(res.body.id) !== fileId) return { verdict: "postponed", why: "unreadable" };
+    return { verdict: res.body.trashed === true ? "gone" : "alive" };
   }
 
   private driveAllowed(file: Json): boolean {
@@ -831,6 +878,24 @@ class Adapter implements SyncAdapter {
     this.folderParents.set(id, parents);
     // A folder that moved, or is readable now, changes what lies under it.
     if (known !== undefined) this.folderScopes.clear();
+  }
+
+  /**
+   * What to say of files that are there but not read any more: those of a
+   * drive left out (`drives`) and of excluded folders (`folders`). They are
+   * held for the owner's confirm of the current scope change. Two stay as they
+   * are, only named as seen: a file whose drive's pages the person chose to
+   * keep, and any file while no scope change exists to confirm.
+   */
+  private async outOfScope(drives: readonly string[], folders: readonly string[]): Promise<{ seen?: string[]; scopeDeletions?: { ids: string[]; revision: number } }> {
+    if (drives.length + folders.length === 0) return {};
+    if (this.scopeRevision === 0) return { seen: [...drives, ...folders] };
+    const kept = drives.length === 0 || this.engine === null ? [] : (await this.engine.query<{ external_id: string }>(
+      `SELECT external_id FROM connector_items WHERE account_id = $1 AND external_id = ANY($2::text[]) AND last_error = '${LEFT_OUT_KEPT}'`,
+      [this.account.id, [...drives]],
+    )).rows.map((r) => r.external_id);
+    const ids = [...drives.filter((id) => !kept.includes(id)), ...folders];
+    return { seen: kept, ...(ids.length > 0 ? { scopeDeletions: { ids, revision: this.scopeRevision } } : {}) };
   }
 
   /** Where the file lies against the excluded folders, or the response that stops the page. Asks Google nothing when none is excluded. */

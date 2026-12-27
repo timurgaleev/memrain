@@ -55,14 +55,17 @@ shares or deletes a file. Every request it sends to Microsoft Graph is a read.
   read only what changed. A file that did not change is not downloaded again.
 - **Deletions.** A file Graph reports deleted (or moved out of the drive) is
   soft-deleted from the brain (recoverable with `page_restore` until the
-  purge), behind the same mass-delete guard as mail and calendars. Once a
-  week, and whenever Graph says the stored delta token is no longer valid
-  (`410 Gone` with a resync code), the drive is listed again from the start,
-  and any stored file that complete listing did not include is deleted the
-  same way. Any other error leaves the cursor where it was and the run is
+  purge). Many at once are [checked one by one](./ENABLE.md#when-items-disappear-at-the-service)
+  first. Once a week, and whenever Graph says the stored delta token is no
+  longer valid (`410 Gone` with a resync code), the drive is listed again from
+  the start, and Memrain asks about any stored file that complete listing did
+  not include. In your OneDrive, a file Microsoft then does not find was
+  deleted, and its page goes. In SharePoint the same answer can also mean that
+  your access was taken away, so the page stays until you choose **Keep them**
+  or **Remove** on the account. Any other error leaves the cursor where it was and the run is
   tried again. A held file (refused, or one Memrain no longer reads) keeps
   its page while the listing still includes it; once a complete listing no
-  longer does, it is retired like any other file. Held files are counted as
+  longer does, Memrain asks about it like any other file. Held files are counted as
   `items_held` on the account.
 - **Pages.** One page per file at `drive/<account hash>/<file hash>`, keyed by
   the drive and item id, so a renamed or moved file keeps its page. The page

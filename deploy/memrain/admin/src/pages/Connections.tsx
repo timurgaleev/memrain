@@ -28,7 +28,7 @@ import {
 } from "../lib/automation.ts";
 import { AccountPicker } from "../components/account/AccountPicker.tsx";
 import { DeleteDataDialog } from "../components/account/DeleteDataDialog.tsx";
-import { HeldDeletes } from "../components/account/HeldDeletes.tsx";
+import { HeldDeletes, SettledDeletes } from "../components/account/HeldDeletes.tsx";
 import { MailTiersRow } from "../components/account/MailTiers.tsx";
 import { chooseLabel, pickersFor, type PickerKind } from "../components/account/pickers.ts";
 import { ContactsDialog, DisconnectDialog } from "./ConnectionDialogs.tsx";
@@ -466,7 +466,7 @@ function AccountRow({ account: a, grouped, connectorsOn, keyBased, onOpen, onDon
           </span>
         </div>
       )}
-      <HeldDeletes account={picked(a)} count={a.held_deletes} calls={OWNER_CALLS} onDone={onDone} />
+      <HeldDeletes account={picked(a)} waiting={a.held_deletes} foldersHere={!memberOwned} calls={OWNER_CALLS} onDone={onDone} />
       {a.held_items > 0 && (
         <div className="account-attention warning-bar">
           <span>{view.attention.find((t) => t.includes("item"))}: they failed or were too large to store.</span>
@@ -478,6 +478,7 @@ function AccountRow({ account: a, grouped, connectorsOn, keyBased, onOpen, onDon
 
       {manage && (
         <div className="account-panel" id={panelId}>
+          <SettledDeletes account={picked(a)} calls={OWNER_CALLS} onDone={onDone} />
           <section className="account-part" aria-labelledby={`${panelId}-reads`}>
             <h4 id={`${panelId}-reads`}>What it reads</h4>
             {(view.canToggleSync || pickers.length > 0 || addable.length > 0) && (

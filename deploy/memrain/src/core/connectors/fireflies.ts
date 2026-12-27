@@ -11,7 +11,8 @@
  *   - `transcripts(fromDate, toDate, limit, skip)` filters on creation time,
  *     at most 50 per call, paged by `skip` (graphql-api/query/transcripts);
  *     `transcript(id)` answers `object_not_found` for a transcript that is
- *     gone or no longer shared with the key's owner;
+ *     gone or no longer shared with the key's owner, so it proves a deletion
+ *     only for a meeting the key's owner organized (proveGone);
  *   - `date` is epoch milliseconds, `duration` minutes, `summary.action_items`
  *     and `keywords` single strings, `topics_discussed` a list, a sentence's
  *     `start_time` a string (schema/transcript, schema/summary, schema/sentence);
@@ -39,6 +40,7 @@ import { firstFloor, type OlderPageContext, type OlderPageResult } from "./older
 import type { ApiKeyProvider } from "./providers.ts";
 import { renderMeeting } from "./render.ts";
 import type { ItemBudget, PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "./sync-engine.ts";
+import { containerOpen, proofRefusal, type ContainerVerdict, type ProofContext, type ProofVerdict } from "./settle-held.ts";
 import { syncItemFromPage } from "./sync-item.ts";
 import { HOLD_RETRY_MAX, liveItemIds, readCursor, settledItemVersions, settledWithPage } from "./sync-store.ts";
 import type { ResponseClass } from "./types.ts";
@@ -104,6 +106,8 @@ const VERIFY_TIMEOUT_MS = 15_000;
 const MAX_VERIFY_BODY = 64 * 1024;
 /** The version of a transcript that failed when fetched by its id, before a listing gave it one. */
 const UNLISTED_VERSION = "pending";
+/** Set on the page of a meeting the key's owner organized: nobody else can take that transcript away. */
+const OWN_MEETING = "organized_by_account";
 const CODE_RE = /^[a-z_]{1,64}$/;
 const EMAIL_RE = /^[^\s@,;<>]+@[^\s@,;<>]+$/;
 const UNNAMED_SPEAKER_RE = /^speaker(?: \d{1,4})?$/i;
@@ -611,9 +615,14 @@ function idOf(row: unknown): string | null {
  *   - `transcripts.reconcile`: at most once per RECONCILE_EVERY_MS, every id
  *     the key can see is listed; a stored transcript missing from that list
  *     is probed by id, and only an `object_not_found` answer reports it
- *     deleted. A listing that merely misses an item deletes nothing, a
- *     deferred transcript is never probed, and the engine's mass-delete guard
- *     holds a large batch for the owner.
+ *     missing. A listing that merely misses an item changes nothing, and a
+ *     deferred transcript is never probed.
+ *
+ * A missing transcript is asked about once more (proveGone). It is gone when
+ * the key's owner organized the meeting, which the page keeps since it was
+ * stored. Anybody else's may as well have been unshared, and so may one whose
+ * page was written before that was kept: the page stays until a person
+ * decides, or until a listing names the transcript again.
  *
  * A history longer than BACKFILL_DAYS is loaded behind the live window
  * (older.ts), right after it closes, whether it was chosen before the first
@@ -677,7 +686,9 @@ export function firefliesAdapter(account: SyncAccount, ctx: { engine: Engine; no
         return { kind: "deferred", startedAt: meeting.start, status: summaryStatusOf(raw) };
       }
       const itemVersion = version ?? transcriptVersion(raw as Raw, refreshDayOf(raw as Raw));
-      return { kind: "item", item: syncItemFromPage(renderMeeting(render, meeting), itemVersion, { enrich: true }) };
+      const page = renderMeeting(render, meeting);
+      if (email((raw as Raw).organizer_email) === render.accountLabel.toLowerCase()) page.truth[OWN_MEETING] = true;
+      return { kind: "item", item: syncItemFromPage(page, itemVersion, { enrich: true }) };
     } catch (e) {
       return failed("invalid_transcript", e instanceof Error ? e.message : "unreadable transcript");
     }
@@ -866,21 +877,21 @@ export function firefliesAdapter(account: SyncAccount, ctx: { engine: Engine; no
     // here, not by the database, whose collation need not agree with `>`.
     const after = state.probeAfter;
     const deferred = parseTranscriptsCursor(await readCursor(ctx.engine, account.id, STREAM_TRANSCRIPTS)).pending;
-    const missing = (await liveItemIds(ctx.engine, account.id))
+    const unlisted = (await liveItemIds(ctx.engine, account.id))
       .filter(id => !seenIds.has(id) && deferred[id] === undefined && (after === null || id > after))
       .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    const batch = missing.slice(0, MAX_DELETE_PROBES);
-    const deletions: string[] = [];
+    const batch = unlisted.slice(0, MAX_DELETE_PROBES);
+    const missing: string[] = [];
     for (const id of batch) {
       const probe = await firefliesQuery<{ transcript: unknown }>(client, EXISTS_QUERY, { id });
       if (probe.ok) continue;
       if (probe.code !== "object_not_found") return { ok: false, response: probe.response };
-      deletions.push(id);
+      missing.push(id);
     }
-    const checkpoint = missing.length <= MAX_DELETE_PROBES
+    const checkpoint = unlisted.length <= MAX_DELETE_PROBES
       ? new Date(runAt).toISOString()
       : JSON.stringify({ at: state.at === null ? null : new Date(state.at).toISOString(), probe_after: batch.at(-1)! });
-    return { ok: true, items: [], deletions, checkpoint, done: true };
+    return { ok: true, items: [], missing, seen: [...seenIds], checkpoint, done: true };
   }
 
   /**
@@ -934,12 +945,27 @@ export function firefliesAdapter(account: SyncAccount, ctx: { engine: Engine; no
     // A failure counts at the version that is held.
     if (got.kind === "item") return { kind: "item", item: got.item.failure !== undefined && version !== null ? { ...got.item, version } : got.item };
     if (got.kind === "stop") return { kind: "failed", response: got.response };
-    // Gone: only the reconcile may call a transcript deleted.
-    return { kind: "failed", response: { class: "forbidden", status: 404, body: null, next: null, error: "Fireflies does not show the transcript any more" } };
+    return { kind: "missing" };
+  }
+
+  /** The key itself: it still reads its owner's account. */
+  async function proveContainer({ client }: ProofContext): Promise<ContainerVerdict> {
+    const res = await firefliesQuery<{ user?: unknown }>(client, USER_QUERY, {});
+    return res.ok ? { verdict: "open" } : containerOpen(res.response);
+  }
+
+  async function proveGone({ client, externalId, page }: ProofContext): Promise<ProofVerdict> {
+    const res = await firefliesQuery<{ transcript?: unknown }>(client, EXISTS_QUERY, { id: externalId });
+    if (res.ok) return idOf(res.data.transcript) === externalId ? { verdict: "alive" } : { verdict: "postponed", why: "unreadable" };
+    // Fireflies' own words, whatever HTTP status carries them.
+    if (res.code === "object_not_found") return { verdict: page.truth[OWN_MEETING] === true ? "gone" : "no_access" };
+    return proofRefusal(res.response) ?? { verdict: "postponed", why: `http_${res.response.status}` };
   }
 
   return {
     refetch,
+    proveContainer,
+    proveGone,
     older: {
       kind: "meeting",
       // The cursor keeps only the end of the last closed window, not where the first one began. The window before

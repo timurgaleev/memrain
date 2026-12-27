@@ -905,3 +905,37 @@ use and changes no data.
 
 Rollback: stop the app, run `apply-migrations --down 257 --yes` from a one-off
 container of the 0.49.0 image, then deploy `v0.48.1`.
+
+
+## 0.49.x → 0.50.0
+
+0.50.0 is a normal deploy: `git pull --ff-only`, then `bash deploy/deploy.sh`.
+The first start applies migration 258, which adds three columns to
+`connector_items` and changes no existing row's data.
+
+**Held deletions settle themselves.** Deletions that wait for your yes before the
+upgrade are checked at the provider, up to 100 in each sync run of the account. What
+is really gone is removed, and **Bring them back** under **Manage** restores it for 30
+days. What Memrain can no longer open keeps its page and waits for you.
+
+To look first, or to keep every page that waits now, switch the account's sync off on
+the **Sources** page before you upgrade. After the deploy, run this. It writes nothing:
+
+```bash
+memrain connectors deletions <account-id> --prove
+```
+
+Then choose **Keep them** if you want the pages to stay, and switch the sync on again.
+A **Keep them** from before the upgrade does not count here: 0.49 did not remember it.
+
+**Outlook folders left out with "remove".** A large removal that waited for your yes no
+longer waits: the next syncs remove that mail. Choose the folder again before you
+upgrade if you want to keep it.
+
+Rollback: stop the app, run `apply-migrations --down 258 --yes` from a one-off
+container of the 0.50.0 image, then deploy `v0.49.0`. Do not skip the first two steps.
+The 0.49 app does not know which pages you chose to keep, so without them it shows those
+pages as waiting for a yes again, and confirming would delete them. Also after the two
+steps 0.49 does not remember what you kept: at its next full listing it deletes those
+pages again when they are few. Leave the account's sync off until you upgrade again, if
+you want to keep them.

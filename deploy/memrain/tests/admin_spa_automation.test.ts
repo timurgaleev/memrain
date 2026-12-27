@@ -68,7 +68,7 @@ describe("lastRunText", () => {
     expect(lastRunText({
       status: "partial", stop_reason: null, at: "x", http_status: null, error: "credentials unavailable (Error)",
       items: 12, pages_written: 3, items_failed: 1, pages_unchanged: 6, items_held: 2, deletions_applied: 1, deletions_held: 4,
-    })).toBe("Stopped early · 12 items read, 3 saved, 6 unchanged, 1 failed, 2 held back, 1 deleted, 4 waiting for you to confirm the delete. The server said: credentials unavailable (Error)");
+    })).toBe("Stopped early · 12 items read, 3 saved, 6 unchanged, 1 failed, 2 held back, 1 deleted, 4 held back from deletion. The server said: credentials unavailable (Error)");
     // A run recorded before the newer counts were kept has none of them.
     expect(lastRunText({ status: "success", stop_reason: null, at: "x", http_status: null, error: null, items: 2, pages_written: 0, items_failed: 0, pages_unchanged: 0 }))
       .toBe("Done · 2 items read, 0 saved");
@@ -287,8 +287,8 @@ describe("accountView", () => {
   });
 
   it("names what is waiting on the owner", () => {
-    expect(accountView({ ...base, held_deletes: 3, held_items: 2 }).attention).toEqual(["3 deletions held", "2 items held"]);
-    expect(accountView({ ...base, held_deletes: 1, held_items: 1 }).attention).toEqual(["1 deletion held", "1 item held"]);
+    expect(accountView({ ...base, held_deletes: 3, held_items: 2 }).attention).toEqual(["3 pages wait for an answer", "2 items held"]);
+    expect(accountView({ ...base, held_deletes: 1, held_items: 1 }).attention).toEqual(["1 page waits for an answer", "1 item held"]);
     expect(accountView(base).attention).toEqual([]);
   });
 });

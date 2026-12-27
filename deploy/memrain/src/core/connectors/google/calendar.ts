@@ -28,9 +28,9 @@
  *     so what age deleted since is written again, and it takes the backfill
  *     caps. A shorter choice moves nothing.
  *   - A relist covers that whole window, and once it is through,
- *     every stored event of the calendar it did not touch is deleted as gone
- *     upstream, under the same mass-delete guard; pages still there match by
- *     content, so nothing is duplicated. It runs when Google answers 410 on a
+ *     every stored event of the calendar it did not touch is missing, and
+ *     asked about by its id; pages still there match by content, so nothing is
+ *     duplicated. It runs when Google answers 410 on a
  *     sync token (it wants the local copy wiped and a full sync, and deletions
  *     made while the token was dead are never reported), and once a week:
  *     occurrences of an unchanged series never show up in the change feed,
@@ -40,6 +40,12 @@
  *   - `status: cancelled` reports an event deleted upstream; the engine routes
  *     it through the upstream deletion path (a recoverable soft delete) and its
  *     mass-delete guard.
+ *   - A missing event is asked about by its id (proveGone). A cancelled one is
+ *     gone. A 404 is a deletion only on the account's own calendars (its
+ *     primary, or one it has the role owner on): on a shared one it can also
+ *     mean that the account may no longer see the event, and the page stays
+ *     until a person decides. An event of a calendar that is no longer selected
+ *     cannot be asked about, as its id holds a hash of the calendar's.
  *   - A recurring series is one page. Its occurrences are expanded by Google
  *     (`events.instances`) inside that window and a 90-day horizon
  *     only, never the whole, possibly endless, series, the newest 500 of a
@@ -68,6 +74,7 @@ import { livePages } from "../sync-store.ts";
 import { refScope, shortHash, type CalendarAttendee, type CalendarEvent, type CalendarOccurrence, type ConnectorContext, type Person } from "../model.ts";
 import type { Engine } from "../../engine/interface.ts";
 import type { ItemBudget, PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
+import { containerOpen, proofRefusal, type ContainerVerdict, type ProofContext, type ProofVerdict } from "../settle-held.ts";
 import type { AdapterContext } from "../providers.ts";
 
 export const GOOGLE_API_ORIGIN = "https://www.googleapis.com";
@@ -424,6 +431,8 @@ export function calendarOrder(externalId: string, keys: readonly string[], held:
 class Adapter implements SyncAdapter {
   private readonly calendars: Map<string, string>;
   private readonly reach: CalendarReach;
+  /** The calendars proveContainer found to be the account's own. */
+  private readonly owned = new Set<string>();
 
   /** Widened by a relist in the stream's own cursor, so there is nothing for the older loader to read. */
   readonly older: OlderItems = {
@@ -464,7 +473,7 @@ class Adapter implements SyncAdapter {
 
   /**
    * A relist over everything this stream keeps, or is to keep from now on;
-   * once it is through, whatever it did not touch is gone upstream.
+   * once it is through, whatever it did not touch is missing.
    */
   private relist(st: PassState): PassState {
     // Set early so a touch stamped after a small clock step back still reads
@@ -536,6 +545,7 @@ class Adapter implements SyncAdapter {
 
     const items: SyncItem[] = [];
     const deletions = new Set<string>();
+    const missing = new Set<string>();
     // The whole calendar is listed: what is older than the window is there all the same, not gone.
     const seen: string[] = [];
     const rendered = new Set<string>();
@@ -578,8 +588,10 @@ class Adapter implements SyncAdapter {
       if (out === null) continue;
       if ("response" in out) return { ok: false, response: out.response };
       if ("deleted" in out) deletions.add(out.deleted);
+      else if ("missing" in out) missing.add(out.missing);
       else items.push(out);
     }
+    const gone = { deletions: [...deletions], missing: [...missing] };
 
     // What was active only before the last listing's start may have been deleted by age.
     const before = full && st.listedFrom !== undefined ? Date.parse(st.listedFrom) : Number.NEGATIVE_INFINITY;
@@ -588,7 +600,7 @@ class Adapter implements SyncAdapter {
     const nextPage = str(res.body.nextPageToken);
     if (nextPage !== null) {
       if (nextPage.length > MAX_CURSOR_FIELD) return invalid(res, "events (page token too long)");
-      return { ok: true, items: written, deletions: [...deletions], seen, checkpoint: JSON.stringify({ ...st, pageToken: nextPage }), done: false };
+      return { ok: true, items: written, ...gone, seen, checkpoint: JSON.stringify({ ...st, pageToken: nextPage }), done: false };
     }
     const syncToken = str(res.body.nextSyncToken);
     // Without it the next run could only read this last page again.
@@ -600,7 +612,7 @@ class Adapter implements SyncAdapter {
     };
     const reconcile = full && st.since !== null ? { prefix: `${calendarKey(calendarId)}:`, unseenSince: st.since } : null;
     return {
-      ok: true, items: written, deletions: [...deletions], seen, checkpoint: JSON.stringify(next), done: true,
+      ok: true, items: written, ...gone, seen, checkpoint: JSON.stringify(next), done: true,
       cleared: [`calendar:${calendarKey(calendarId)}`], ...(reconcile ? { reconcile } : {}),
     };
   }
@@ -619,13 +631,41 @@ class Adapter implements SyncAdapter {
     const { calendarId, eventId } = named;
     const lo = this.windowLo(st);
     const res = await client.get(`/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}`);
-    if (res.class !== "ok") return { kind: "failed", response: res };
+    // Google's own 404 and nothing else: missing, and asked about by proveGone.
+    if (res.class !== "ok") return proofRefusal(res) === null ? { kind: "missing" } : { kind: "failed", response: res };
     const ev = res.body;
     if (!isRecord(ev) || str(ev.id) !== eventId) return { kind: "failed", response: { ...res, class: "challenge", body: null, error: "unexpected event response" } };
     if (ev.status === "cancelled") return { kind: "deleted" };
     if (typeof ev.eventType === "string" && SKIPPED_EVENT_TYPES.has(ev.eventType)) return { kind: "released" };
     if (Array.isArray(ev.recurrence) && ev.recurrence.length > 0) return refetchOutcome(await this.seriesItem(client, calendarId, ev, lo));
     return refetchOutcome(endsBefore(ev, lo) ? null : this.renderItem(calendarId, ev, typeof ev.etag === "string" ? ev.etag : null));
+  }
+
+  containerKey({ externalId }: ProofContext): string {
+    return externalId.split(":")[0]!;
+  }
+
+  /** The calendar as the account has it listed, which also says whether it is its own. */
+  async proveContainer({ client, externalId }: ProofContext): Promise<ContainerVerdict> {
+    const named = calendarOfItem(externalId, this.calendars.values(), calendarKey);
+    // No calendar to ask: proveGone says so for each of its events.
+    if (named === null) return { verdict: "open" };
+    const res = await client.get(`/calendar/v3/users/me/calendarList/${encodeURIComponent(named.calendarId)}?fields=id,accessRole`);
+    if (named.calendarId === "primary" || (isRecord(res.body) && res.body.accessRole === "owner")) this.owned.add(named.calendarId);
+    return containerOpen(res);
+  }
+
+  async proveGone({ client, externalId, evidence }: ProofContext): Promise<ProofVerdict> {
+    const named = calendarOfItem(externalId, this.calendars.values(), calendarKey);
+    if (named === null || named.eventId === null) return { verdict: "no_access" };
+    const { calendarId, eventId } = named;
+    const res = await client.get(`/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}?fields=id,status`);
+    const refused = proofRefusal(res);
+    if (refused !== null) return refused;
+    // A 404: only on the account's own calendar, or for an event Google had called cancelled, does nothing but a deletion answer so.
+    if (res.class !== "ok") return { verdict: this.owned.has(calendarId) || evidence === "explicit" ? "gone" : "no_access" };
+    if (!isRecord(res.body) || str(res.body.id) !== eventId) return { verdict: "postponed", why: "unreadable" };
+    return { verdict: res.body.status === "cancelled" ? "gone" : "alive" };
   }
 
   private renderItem(calendarId: string, ev: Json, version: string | null, occurrences?: { list: CalendarOccurrence[]; truncated: boolean }): SyncItem {
@@ -659,15 +699,15 @@ class Adapter implements SyncAdapter {
     return this.renderItem(calendarId, master, version, { list: occ.list, truncated: occ.truncated });
   }
 
-  /** Fetch a series whose occurrence changed: its page again, or its deletion. */
+  /** Fetch a series whose occurrence changed: its page again, or that it is cancelled or not found. */
   private async reloadSeries(
     client: ConnectorClient,
     calendarId: string,
     seriesId: string,
     lo: number,
-  ): Promise<SyncItem | { deleted: string } | { response: ConnectorResponse } | null> {
+  ): Promise<SyncItem | { deleted: string } | { missing: string } | { response: ConnectorResponse } | null> {
     const res = await client.get(`/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(seriesId)}`);
-    if (res.status === 404 || res.status === 410) return { deleted: itemKey(calendarId, seriesId) };
+    if (res.status === 404 || res.status === 410) return { missing: itemKey(calendarId, seriesId) };
     if (res.class !== "ok") {
       if (res.class !== "forbidden") return { response: res };
       return { externalId: itemKey(calendarId, seriesId), version: null, failure: { code: "series_unavailable", message: res.error ?? "series unavailable" } };

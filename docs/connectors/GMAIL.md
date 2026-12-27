@@ -226,9 +226,11 @@ backfill is running: remove `gmail_history_days` first.
 - Mail you delete, or move to Trash or Spam, takes its thread page with it
   on the next run when nothing of the thread is left: the page is
   soft-deleted and stays restorable with `page_restore` for 30 days. If only
-  part of a thread goes, the page is rewritten without it. A run that would
-  delete more than the mass-delete guard allows is held until you confirm it
-  on the Sources page.
+  part of a thread goes, the page is rewritten without it. When many go at
+  once, or a thread is only missing, Memrain
+  [asks Gmail about each](./ENABLE.md#when-items-disappear-at-the-service) first.
+- A thread that moves to the Promotions or Social tab after it was stored
+  keeps its page.
 - Google keeps the change feed for about a week. If Memrain was off longer, it
   takes a new starting point and reads the 90-day window again; unchanged
   threads are not rewritten. Deletions made while it was off are not seen;
@@ -260,7 +262,7 @@ docker exec deploy-memrain-1 bun run src/cli.ts doctor
 
 `connector-accounts` reports every account active (a parked one is named with
 its status), and `connector-health` names any open notice (a reconnect, held
-items, deletions held by the mass-delete guard). Search
+items, deletions that wait for you). Search
 the brain for the subject of a mail from this week.
 
 ## Troubleshooting

@@ -2,15 +2,16 @@
  * The actions on one account
  * (http/connector-account-actions.ts, connector-drive-pickers.ts,
  * connector-mail-settings.ts): what the owner's changes leave in
- * connector_audit, held deletions settled only as many as were shown, and
+ * connector_audit, held deletions settled only as they were shown, and
  * nothing written once the account is no longer the caller's. Both engines:
  * only Postgres refuses a nested transaction.
  */
 import { describe, expect, it } from "bun:test";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { collect } from "./helpers/collections.ts";
 import { changedBefore } from "./helpers/changed-before.ts";
 import { fakeProvider, TEST_ACCESS_TOKEN, TEST_REFRESH_TOKEN, testProvider } from "./helpers/connector-test-provider.ts";
+import { goneUpstream } from "./helpers/held-deletes.ts";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { createAccount, getAccount, setAccountConfig, setAccountStatus, storeCredential, type ConnectorAccount } from "../src/core/connectors/accounts.ts";
 import { changeDriveScope } from "../src/core/connectors/google/drive.ts";
@@ -24,7 +25,7 @@ import { putPage } from "../src/core/pages.ts";
 import { registerSource, type SourceKind } from "../src/core/sources.ts";
 import type { Storage } from "../src/core/storage.ts";
 import { handleAdminConnectors, type AdminConnectorDeps } from "../src/http/admin-connectors.ts";
-import { confirmDeletions, deleteAccountData, keepDeletions, retryHeld, type AccountActor } from "../src/http/connector-account-actions.ts";
+import { bringBack, confirmDeletions, deleteAccountData, keepDeletions, retryHeld, type AccountActor } from "../src/http/connector-account-actions.ts";
 import { confirmDriveScope, saveDriveFolders, sharedDrivePicker } from "../src/http/connector-drive-pickers.ts";
 import { saveMailTiers } from "../src/http/connector-mail-settings.ts";
 
@@ -67,11 +68,14 @@ const audit = async (e: Engine) =>
 
 async function owner(d: AdminConnectorDeps, id: string, action: string, body?: unknown): Promise<{ status: number; body: Record<string, unknown> }> {
   const url = new URL(`${ORIGIN}/admin/api/connectors/accounts/${id}/${action}`);
-  const res = await handleAdminConnectors(new Request(url.href, action === "preview" ? {} : {
+  const res = await handleAdminConnectors(new Request(url.href, action === "preview" || action === "deletions" ? {} : {
     method: "POST", headers: { origin: ORIGIN, "content-type": "application/json" }, ...(body === undefined ? {} : { body: typeof body === "string" ? body : JSON.stringify(body) }),
   }), url, d);
   return { status: res!.status, body: await res!.json() as Record<string, unknown> };
 }
+
+/** What the page sends back about one kind: the count and digest it was shown. */
+const shown = async (d: AdminConnectorDeps, id: string, kind: string) => ({ kind, ...(await owner(d, id, "deletions")).body[kind] as { count: number; digest: string } });
 
 for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) describe(`actions on one connector account (${name})`, () => {
   // Value: protects=the owner's changes to an account can be read back; fails_when=one leaves no row, a row that names
@@ -91,8 +95,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(await owner(d, a.id, "enable")).toEqual({ status: 200, body: { ok: true, enabled: true } });
       expect(await owner(d, a.id, "disable")).toEqual({ status: 200, body: { ok: true, enabled: false } });
       expect(await owner(d, a.id, "retry-held")).toEqual({ status: 200, body: { ok: true, retried: 1 } });
-      expect(await owner(d, a.id, "deletions/confirm", { count: 2 })).toEqual({ status: 200, body: { ok: true, confirmed: 2 } });
-      expect(await owner(d, a.id, "deletions/reject", {})).toEqual({ status: 200, body: { ok: true, kept: 0 } });
+      expect(await owner(d, a.id, "deletions/confirm", await shown(d, a.id, "checking"))).toEqual({ status: 200, body: { ok: true, confirmed: 2 } });
+      expect(await owner(d, a.id, "deletions/reject", await shown(d, a.id, "lost"))).toEqual({ status: 200, body: { ok: true, kept: 0 } });
       // Refused, so nothing changed and nothing is recorded.
       expect((await owner(d, a.id, "disconnect", { confirm_label: "someone else" })).status).toBe(400);
       expect((await owner(d, a.id, "disconnect", { confirm_label: OWNER })).status).toBe(200);
@@ -105,8 +109,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         ["account_sync", { from: false, to: true }],
         ["account_sync", { from: true, to: false }],
         ["account_retry_held", { retried: 1 }],
-        ["account_deletions_confirmed", { confirmed: 2 }],
-        ["account_deletions_kept", { kept: 0 }],
+        ["account_deletions_confirmed", { kind: "checking", confirmed: 2 }],
+        ["account_deletions_kept", { kind: "lost", kept: 0 }],
         ["account_disconnect", { provider: "test", revoked: true, credential_kept: false }],
         ["account_delete_data", { step: "started", pages: 1 }],
         ["account_delete_data", { step: "finished", deleted: 1, changed: 0 }],
@@ -116,36 +120,93 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
-  // Value: protects=no deletion is confirmed that the person was not shown; fails_when=a count that differs, is no
-  // number or is missing, or a body that cannot be read, still settles some, closes the notice or leaves an audit row;
-  // why_new=confirm took no count; seam=none
-  it("settles held deletions only when as many wait as the page showed", async () => {
+  // Value: protects=no deletion is settled that the person was not shown; fails_when=another number, other items of the
+  // same number, another kind's set or a body that cannot be read settles some, closes the notice or leaves an audit row;
+  // why_new=the answer took one number for every kind; seam=none
+  it("settles the held deletions of one kind only as the page showed them", async () => {
     const db = await open();
     try {
       const e = db.storage.engine();
       const a = await account(e);
       const d = deps(db.storage);
       await hold(e, a.id);
+      await e.query(
+        `INSERT INTO connector_items (account_id, external_id, page_slug, held_reason, proof_state) VALUES
+           ($1, 'd', 'mail/d', $2, 'access_lost'), ($1, 'e', 'mail/e', 'retention_held', NULL)`, [a.id, MASS_DELETE]);
+      const checking = await shown(d, a.id, "checking");
+      const lost = await shown(d, a.id, "lost");
+      expect([checking.count, lost.count]).toEqual([2, 1]);
       for (const action of ["deletions/confirm", "deletions/reject"]) {
-        for (const count of [0, 1, 3, 2.5]) {
-          expect(await owner(d, a.id, action, { count })).toMatchObject({ status: 409, body: { error: "stale_preview" } });
+        for (const body of [{ ...checking, count: 1 }, { ...checking, count: 3 }, { ...checking, digest: lost.digest }]) {
+          expect(await owner(d, a.id, action, body)).toMatchObject({ status: 409, body: { error: "stale_preview", count: 2 } });
         }
-        for (const raw of ["", "{\"count\": 2", "[2]", JSON.stringify({ count: 2, pad: "x".repeat(17_000) })]) {
-          expect(await owner(d, a.id, action, raw)).toEqual({ status: 400, body: { error: "invalid body" } });
-        }
+        expect(await owner(d, a.id, action, { ...checking, kind: "lost" })).toMatchObject({ status: 409, body: { error: "stale_preview", count: 1 } });
+        const unreadable = ["", "{\"count\": 2", "[2]", JSON.stringify({ ...checking, pad: "x".repeat(17_000) }), {}, { count: 2 },
+          { ...checking, kind: "scope" }, { ...checking, kind: "toString" }, { ...checking, count: "2" }, { ...checking, count: 2.5 }, { ...checking, digest: "x" }];
+        for (const body of unreadable) expect(await owner(d, a.id, action, body)).toMatchObject({ status: 400, body: { error: "invalid_body" } });
       }
-      for (const body of [{}, { count: "2" }, { count: null }]) {
-        expect(await owner(d, a.id, "deletions/confirm", body)).toEqual({ status: 400, body: { error: "count is required" } });
-      }
-      for (const count of ["2", null]) expect((await owner(d, a.id, "deletions/reject", { count })).status).toBe(409);
-      expect(await items(e)).toEqual(["item_error", MASS_DELETE, MASS_DELETE]);
+      // As many as before, but not the same ones.
+      await e.query(`UPDATE connector_items SET external_id = 'z' WHERE external_id = 'c'`);
+      expect(await owner(d, a.id, "deletions/confirm", checking)).toMatchObject({ status: 409, body: { error: "stale_preview", count: 2 } });
+      expect(await items(e)).toEqual(["item_error", MASS_DELETE, MASS_DELETE, "retention_held", MASS_DELETE]);
       expect(await openNotices(e)).toBe(1);
       expect(await audit(e)).toEqual([]);
 
-      expect(await owner(d, a.id, "deletions/reject", { count: 2 })).toEqual({ status: 200, body: { ok: true, kept: 2 } });
-      expect(await items(e)).toEqual(["item_error", null, null]);
+      // Each answer settles its own kind; the notice closes with the last that waits for a person.
+      expect(await owner(d, a.id, "deletions/reject", lost)).toEqual({ status: 200, body: { ok: true, kept: 1 } });
+      expect(await openNotices(e)).toBe(1);
+      expect(await owner(d, a.id, "deletions/confirm", await shown(d, a.id, "aged"))).toEqual({ status: 200, body: { ok: true, confirmed: 1 } });
       expect(await openNotices(e)).toBe(0);
-      expect(await owner(d, a.id, "deletions/confirm", { count: 0 })).toEqual({ status: 200, body: { ok: true, confirmed: 0 } });
+      expect(await items(e)).toEqual(["item_error", MASS_DELETE, MASS_DELETE, "retention_confirmed", MASS_DELETE]);
+      expect(await shown(d, a.id, "checking")).toMatchObject({ count: 2 });
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=the number of pages that can still be restored, and until when; fails_when=it is missing, counts a
+  // page a person removed, or shows once nothing can be restored; why_new=the answer is new; seam=none
+  it("says how many pages went because they were deleted at the service, and until when they can be restored", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const a = await account(e);
+      const d = deps(db.storage);
+      expect((await owner(d, a.id, "deletions")).body).toMatchObject({ checking: { count: 0 }, lost: { count: 0 }, scope: { count: 0 }, aged: { count: 0 }, removed: null });
+      const at = new Date(Date.now() - 24 * 3_600_000);
+      await goneUpstream(db.storage, a.id, "inbox", ["mail/gone"], at);
+      const until = new Date(at.getTime() + 30 * 24 * 3_600_000).toISOString();
+      expect((await owner(d, a.id, "deletions")).body.removed).toEqual({ count: 1, digest: createHash("sha256").update("mail/gone").digest("hex"), until });
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a restore of exactly the pages the owner was shown, on record; fails_when=another set, a body that
+  // cannot be read or an account that is no longer the caller's restores some, or a restored page is still counted;
+  // why_new=the route is new; seam=none
+  it("brings back the pages that went because they were deleted at the service, only as the page showed them", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const a = await account(e);
+      const d = deps(db.storage);
+      await goneUpstream(db.storage, a.id, "inbox", ["mail/one", "mail/two"]);
+      const live = async () => (await e.query<{ slug: string }>(`SELECT slug FROM pages WHERE deleted_at IS NULL ORDER BY slug`)).rows.map((r) => r.slug);
+      const { count, digest } = (await owner(d, a.id, "deletions")).body.removed as { count: number; digest: string };
+      for (const body of [{ count: 1, digest }, { count, digest: "0".repeat(64) }]) {
+        expect(await owner(d, a.id, "deletions/restore", body)).toMatchObject({ status: 409, body: { error: "stale_preview", count: 2 } });
+      }
+      for (const body of ["", {}, { count }, { count: "2", digest }, { count, digest: "x" }]) expect(await owner(d, a.id, "deletions/restore", body)).toMatchObject({ status: 400, body: { error: "invalid_body" } });
+      const gone: AccountActor = { fresh: true, lock: async () => null, audit: async () => { throw new Error("an audit row for a change that was refused"); } };
+      expect((await bringBack(a, d, { count, digest }, gone)).status).toBe(404);
+      expect(await live()).toEqual([]);
+      expect(await audit(e)).toEqual([]);
+
+      // Disconnected meanwhile: what is stored here comes back all the same.
+      await setAccountStatus(e, a.id, "revoked");
+      expect(await owner(d, a.id, "deletions/restore", { count, digest })).toMatchObject({ status: 200, body: { ok: true, restored: 2, remaining: 0 } });
+      expect(await live()).toEqual(["mail/one", "mail/two"]);
+      // Nothing embeds here, so search refused both: a job tries each again.
+      expect((await e.query<{ slug: string }>(`SELECT payload->>'slug' AS slug FROM jobs WHERE kind = 'page_mirror' ORDER BY 1`)).rows.map((r) => r.slug)).toEqual(["mail/one", "mail/two"]);
+      expect((await owner(d, a.id, "deletions")).body).toMatchObject({ checking: { count: 0 }, lost: { count: 0 }, removed: null });
+      expect((await audit(e)).map((r) => [r.action, r.detail])).toEqual([["account_deletions_restored", { restored: 2, remaining: 0 }]]);
     } finally { await db.close(); }
   });
 
@@ -160,6 +221,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await hold(e, a.id);
       const revision = (await changeDriveScope(e, a.id, ["folder-one"], new Date()))!;
       const scope = await scopeHeldPreview(e, a.id, revision);
+      const held = await shown(d, a.id, "checking");
       let locks = 0;
       const gone: AccountActor = {
         fresh: true,
@@ -170,8 +232,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const before = await state();
       const calls = [
         retryHeld(a, d, gone),
-        confirmDeletions(a, d, { count: 2 }, gone),
-        keepDeletions(a, d, { count: 2 }, gone),
+        confirmDeletions(a, d, held, gone),
+        keepDeletions(a, d, held, gone),
         saveMailTiers(a, d, { mail_tiers: "none" }, gone),
         saveDriveFolders(a, d, { folders: ["folder-two"] }, gone),
         confirmDriveScope(a, d, { revision, count: scope.held, digest: scope.digest }, gone),

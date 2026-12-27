@@ -4,7 +4,7 @@
  * Google grant near or past its Testing-mode limit), the recipe connectors (a
  * credential the provider stopped honouring, a last clean run that is too
  * old, items refused for a reason a retry cannot fix), and the sync engine's
- * other open notices (deletions or items held). A saved OAuth app whose client
+ * other open notices (pages that wait for an answer, items held). A saved OAuth app whose client
  * secret ends within 30 days is named too, whether or not its alert is on.
  *
  * Accounts are named by provider, id prefix and source, never by mailbox
@@ -34,7 +34,7 @@ export function connectorStallDays(): number {
 
 const NOTICE_TEXT: Record<OpenNotice["kind"], string> = {
   needs_reconnect: "needs a reconnect",
-  mass_delete_held: "deletions held for confirmation",
+  mass_delete_held: "pages wait for a person to keep or remove them",
   items_held: "items held",
   identity_changed: "the provider names it by another address",
 };

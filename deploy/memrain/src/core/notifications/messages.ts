@@ -14,7 +14,7 @@ import { absoluteNotificationLink } from "./webhook.ts";
 /** The sentence for a kind when nothing more is known. */
 export const KIND_LABELS: Record<NotificationKind, string> = {
   needs_reconnect: "A connector needs to be reconnected",
-  deletions_held: "A sync wants to delete pages and is held",
+  deletions_held: "A connector has pages that wait to be kept or removed",
   items_held: "Some connector items are held",
   spend_path_paused: "A spend path was paused",
   daemon_auto_paused: "A daemon was paused after repeated failures",
@@ -33,7 +33,7 @@ export const KIND_LABELS: Record<NotificationKind, string> = {
 
 const RECOVERY_LABELS: Record<NotificationKind, string> = {
   needs_reconnect: "The connector is connected again",
-  deletions_held: "The held deletions were dealt with",
+  deletions_held: "No pages of the connector wait for an answer any more",
   items_held: "The held connector items were dealt with",
   spend_path_paused: "The paused spend path runs again",
   daemon_auto_paused: "The paused daemon runs again",
@@ -122,7 +122,7 @@ const whose = (c: ConnectorParts) => (c.member === null ? c.name : `${c.member}'
 /** The sentences of a member's account that are not connector_stalled; the owner's own keep the plain labels. */
 const MEMBER_ACCOUNT_SENTENCES: Partial<Record<NotificationKind, { alert: (name: string) => string; recovery: (name: string) => string }>> = {
   needs_reconnect: { alert: (n) => `${n} needs to be reconnected`, recovery: (n) => `${n} is connected again` },
-  deletions_held: { alert: (n) => `${n} sync wants to delete pages and is held`, recovery: (n) => `The held deletions of ${n} were dealt with` },
+  deletions_held: { alert: (n) => `${n} has pages that wait to be kept or removed`, recovery: (n) => `No pages of ${n} wait for an answer any more` },
   items_held: { alert: (n) => `Some of ${n} items are held`, recovery: (n) => `The held ${n} items were dealt with` },
 };
 

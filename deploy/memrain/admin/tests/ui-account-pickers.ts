@@ -116,16 +116,64 @@ export async function accountPickerChecks(check: Check, shoot: Shoot, manage: (p
     await picture(page, "left-out-unseen");
   });
 
-  await check("Held deletions confirm only the number the dialog was opened with", "connections", async (page) => {
-    automation.reset(scenario({ accounts: [account({ held_deletes: 12 })] }));
-    await button(page, "Delete the 12 items…").click();
-    automation.state.connectors.accounts[0]!.held_deletes = 500;
+  await check("Held deletions confirm only what the dialog was opened with", "connections", async (page) => {
+    automation.reset(scenario({ accounts: [account({ held: { lost: 12 } })] }));
+    await button(page, "Remove 12 items…").click();
+    automation.state.connectors.accounts[0]!.held = { lost: 500 };
     // The page reads its list again every minute.
     await page.clock.runFor(61_000);
-    await page.getByText("500 items are gone at Google.", { exact: false }).waitFor();
-    await page.getByRole("dialog").getByRole("button", { name: "Delete 12 items" }).click();
-    await page.getByText("More changes arrived while you were looking.", { exact: false }).waitFor();
-    assert.deepEqual(automation.posts.map((p) => p.body), [{ count: 12 }]);
+    await page.getByText("500 items at Google can no longer be opened.", { exact: false }).waitFor();
+    await page.getByRole("dialog").getByRole("button", { name: "Remove 12 items" }).click();
+    await page.getByText("This changed while you were looking: 500 items now.", { exact: false }).waitFor();
+    assert.deepEqual(automation.posts.map((p) => p.body), [{ kind: "lost", count: 12, digest: "lost-12" }]);
+  });
+
+  await check("Held deletions: what waits stands on the row, what is only checked under Manage, and only the age limit deletes for good", "connections", async (page) => {
+    automation.reset(scenario({ accounts: [
+      account({ services: ["drive"], held: { checking: 1200, lost: 5, scope: 3, aged: 4, removed: { count: 7, until: "2026-12-05T08:00:00Z" } } }),
+    ] }));
+    await page.getByText("3 files are in folders that were left out. They stay in search until you say yes under Manage, Folders to leave out.").waitFor();
+    assert.equal(await page.getByText("1,200 items", { exact: false }).count(), 0, "nothing to do is not said on the row");
+    await button(page, "Delete 4 pages for good…").click();
+    await page.getByRole("dialog").getByText("facts for good and keeps a receipt", { exact: false }).waitFor();
+    await picture(page, "held-dialog");
+    await page.getByRole("dialog").getByRole("button", { name: "Delete 4 pages for good" }).click();
+    await page.getByText("The next sync deletes 4 pages", { exact: false }).waitFor();
+    await page.getByRole("button", { name: /^Manage/ }).first().click();
+    await page.getByText("1,200 items are gone at Google. Memrain asks Google about each and removes only what was deleted there.").waitFor();
+    await page.getByText("7 pages were removed because they were deleted at Google. They can be restored until 5 Dec.").waitFor();
+    await button(page, "Remove now…").waitFor();
+    await picture(page, "held-manage");
+    await page.getByRole("group", { name: /missing items/ }).getByRole("button", { name: "Keep them" }).click();
+    await page.getByText("Kept 1,200 items", { exact: false }).waitFor();
+    assert.deepEqual(automation.posts.map((p) => [p.path.split("/").pop(), (p.body as { kind: string }).kind]), [["confirm", "aged"], ["reject", "checking"]]);
+  });
+
+  await check("Held deletions: pages deleted at the service are brought back in turns, and exactly those shown", "connections", async (page) => {
+    automation.reset(scenario({ accounts: [account({ held: { removed: { count: 7, until: "2026-12-05T08:00:00Z" } } })] }));
+    await page.getByRole("button", { name: /^Manage/ }).first().click();
+    const sent = () => automation.posts.map((p) => [p.path.split("/deletions/")[1], p.body]);
+    await button(page, "Bring them back").waitFor();
+    automation.state.connectors.accounts[0]!.held = { removed: { count: 9, until: "2026-12-05T08:00:00Z" } };
+    await button(page, "Bring them back").click();
+    await page.getByRole("alert").getByText("This changed while you were looking: 9 pages can be brought back now.").waitFor();
+    await page.getByText("9 pages were removed because they were deleted at Google.", { exact: false }).waitFor();
+    assert.deepEqual(sent(), [["restore", { count: 7, digest: "removed-7" }]], "none came back unseen");
+    // The second turn waits, so what has come back so far can be read.
+    const { promise: free, resolve: go } = Promise.withResolvers<void>();
+    await page.route("**/deletions/restore", async (r) => {
+      if (r.request().postDataJSON().count === 5) await free;
+      await r.continue();
+    });
+    await button(page, "Bring them back").click();
+    const busy = page.getByRole("button", { name: "Bringing back… 4 of 9" });
+    await busy.waitFor();
+    assert.ok(await busy.isDisabled());
+    await picture(page, "held-bringing-back");
+    go();
+    await page.getByText("Brought back 9 pages of", { exact: false }).waitFor();
+    await page.waitForFunction(() => !document.body.textContent?.includes("were deleted at Google"));
+    assert.deepEqual(sent().slice(1), [9, 5, 1].map((count) => ["restore", { count, digest: `removed-${count}` }]));
   });
 
   await check("Account picker: a site whose pages are not known yet offers to keep them and says to sync once first", "connections", async (page) => {
@@ -279,7 +327,7 @@ export async function accountPickerChecks(check: Check, shoot: Shoot, manage: (p
   }
 
   await check("Manage groups an account by what it reads, what it costs and leaving, one picker at a time", "connections", async (page) => {
-    automation.reset(scenario({ accounts: [account({ provider: "microsoft", services: ["outlook_mail", "onedrive", "sharepoint"], mail_tiers: "record", held_deletes: 4 })] }));
+    automation.reset(scenario({ accounts: [account({ provider: "microsoft", services: ["outlook_mail", "onedrive", "sharepoint"], mail_tiers: "record", held: { lost: 4 } })] }));
     const panel = page.locator(".account-panel");
     await manage(page, OWNER);
     assert.deepEqual((await panel.getByRole("heading").allTextContents()).map((t) => t.trim().split(/\s{2}|(?<=Leaving)/)[0]), ["What it reads", "What it costs", "Leaving"]);

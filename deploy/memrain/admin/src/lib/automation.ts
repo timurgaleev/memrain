@@ -519,7 +519,7 @@ export function accountView(a: ConnectorAccountView, now: number = Date.now()): 
   const disconnected = a.status === "revoked" || revokeFailed;
   const attention: string[] = [];
   if (a.contacts_confirmed === false && a.member_id === null && a.status === "active") attention.push("waits for your first look");
-  if (a.held_deletes > 0) attention.push(`${plural(a.held_deletes, "deletion", "deletions")} held`);
+  if (a.held_deletes > 0) attention.push(`${plural(a.held_deletes, "page waits", "pages wait")} for an answer`);
   if (a.held_items > 0) attention.push(`${plural(a.held_items, "item", "items")} held`);
   const [tone, label]: [Tone, string] = a.status === "needs_reconnect" ? ["warn", "Needs reconnect"]
     : a.status === "revoked" ? ["idle", "Disconnected"]
@@ -582,7 +582,7 @@ export function lastRunText(run: AccountRunView | null): string {
     [run.items_held, "held back"],
     [run.items_skipped, "skipped"],
     [run.deletions_applied, "deleted"],
-    [run.deletions_held, "waiting for you to confirm the delete"],
+    [run.deletions_held, "held back from deletion"],
   ];
   for (const [n, what] of more) if (n !== undefined && n > 0) parts.push(`${fmtInt(n)} ${what}`);
   return `${Object.hasOwn(RUN_STATUS, run.status) ? RUN_STATUS[run.status] : run.status}${why.length > 0 ? `: ${why.join(", ")}` : ""} · ${parts.join(", ")}${run.error ? `. The server said: ${run.error}` : ""}`;
@@ -812,7 +812,7 @@ const CONNECT_ERRORS: Record<string, string> = {
   service_not_granted: "Microsoft no longer grants a service this account already reads (its consent was withdrawn), so nothing was changed. Use Add OneDrive or Add SharePoint on the account's row: it asks again for every service the account reads.",
   invalid_source_id: "Pick a name with letters or numbers that does not start with “m-”.",
   source_exists: "A source already has that name. Pick another one.",
-  stale_preview: "More changes arrived while you were looking. The number is updated; check it and choose again.",
+  stale_preview: "This changed while you were looking. Check the new number, then choose again.",
   stale_plan: "The contacts changed since you looked. Check the new numbers, then start.",
   account_changed: "This account changed since you looked, so nothing was changed. Check it again, then save.",
   history_fixed: "Older mail cannot be added to this account: it was connected before Memrain recorded how far back it had read.",

@@ -58,6 +58,11 @@
  * organization may delete transcripts sooner: what Graph no longer has (404 or
  * 410) is passed over there, neither an item nor a failure.
  *
+ * Nothing here reports a deletion: Graph has no feed that names a deleted
+ * transcript, and one that is not listed any more may have expired with
+ * its meeting instead. A stored page stays until a person removes it (the
+ * service's `history.limit` says so where it is chosen).
+ *
  * The meeting page's compiled truth names the calendar event page
  * (`calendar_event`, the slug the Outlook calendar adapter of the same
  * Microsoft account writes, keyed by the event's iCalUID, or its series

@@ -211,7 +211,12 @@ then **Add apps**. For a private channel, invite the bot the same way.
   holds only part of the day and carries `truncated: true` in its truth.
 - A day whose messages were all deleted in Slack is deleted from the brain the
   way any connector deletion is (recoverable for 30 days, see
-  [PRIVACY.md](../../PRIVACY.md)).
+  [PRIVACY.md](../../PRIVACY.md)). Memrain reads such a day twice before it
+  believes it is empty, and
+  [again before many go at once](./ENABLE.md#when-items-disappear-at-the-service).
+  The days of a channel the account can no longer read stay until you choose.
+- Slack's free plan hides messages older than 90 days without deleting them. A
+  day stored before Slack hid it keeps its page.
 - Taking a channel off the list stops reading it. Choose whether its pages stay
   or are removed ([how that works](./ENABLE.md#leave-something-out-of-an-account)).
   **Delete its data…** on the account removes everything the account brought in.

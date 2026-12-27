@@ -43,6 +43,8 @@ export function person(p: FakePerson): Json {
 export interface PeopleWorld {
   /** Answer for one `connections.list` request, given its query. */
   connections: (query: URLSearchParams) => { status: number; body: Json };
+  /** Answer for `people.get`; by default Google has no such contact. */
+  person?: (resourceName: string) => { status: number; body: Json };
   grantedScope?: string;
   calls: Array<{ url: URL }>;
 }
@@ -61,8 +63,9 @@ export function peopleFetch(world: PeopleWorld): FetchFn {
     if (url.origin !== "https://people.googleapis.com") return oauth(raw, init);
     world.calls.push({ url });
     if (new Headers(init.headers).get("authorization") !== `Bearer ${GOOGLE_ACCESS_TOKEN}`) return Response.json({ error: { code: 401 } }, { status: 401 });
-    if (url.pathname !== "/v1/people/me/connections") return Response.json({ error: { code: 404 } }, { status: 404 });
-    const a = world.connections(url.searchParams);
+    const a = url.pathname === "/v1/people/me/connections"
+      ? world.connections(url.searchParams)
+      : world.person?.(url.pathname.slice("/v1/".length)) ?? { status: 404, body: { error: { code: 404, status: "NOT_FOUND" } } };
     return Response.json(a.body, { status: a.status });
   };
 }

@@ -442,6 +442,8 @@ function printUsage(): void {
   console.log("                               pages each model-reading phase leaves out, mail tiers, and the restamp plan ($0)");
   console.log("  connectors contacts <account-id> [--apply --plan-hash H] [--json]");
   console.log("                               dry run of a contacts account (people pages it would create and link); --apply lets its sync start");
+  console.log("  connectors deletions <account-id> --prove [--limit N] [--json]");
+  console.log("                               asks the provider about held deletions as the next sync would, and writes no page");
   console.log("  daemons status [--json]      background daemons: schedule, pauses, last run, scheduler leader");
   console.log("  daemons pause|resume <name|all> [--source ID] [--reason TEXT] [--json]");
   console.log("  daemons enable|disable <name> [--source ID] [--json]");
@@ -2194,6 +2196,9 @@ async function dispatch(parsed: ParsedArgs, argv: readonly string[]): Promise<nu
       if (cap !== undefined) opts.cap = cap;
       const exportPath = values.get("--export");
       if (exportPath !== undefined) opts.exportPath = exportPath;
+      const limit = values.get("--limit");
+      if (limit !== undefined) opts.limit = limit;
+      if (flags.has("--prove")) opts.prove = true;
       if (flags.has("--enable")) opts.enable = true;
       if (flags.has("--disable")) opts.disable = true;
       if (flags.has("--forget")) opts.forget = true;

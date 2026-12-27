@@ -2,6 +2,8 @@
 // Approvals pages. Each check sets `automation.state` to the scenario it
 // needs; every POST lands in `automation.posts` for the check to assert on.
 
+import { bringBackHeld, heldAnswer, heldListed, settleHeld, type HeldFake } from "./held-fake.ts";
+
 interface Account {
   id: string;
   source_id: string;
@@ -18,6 +20,7 @@ interface Account {
   last_success_at: string | null;
   held_items: number;
   held_deletes: number;
+  held?: HeldFake;
   notices: Array<{ kind: string; detail: string; created_at: string }>;
   credential: { scopes: string[]; expires_at: string | null; granted_at: string } | null;
   last_run: Record<string, unknown> | null;
@@ -473,9 +476,10 @@ export async function automationRoute(request: Request): Promise<Response | null
         st.failConnectors -= 1;
         return Response.json({ error: "temporarily unavailable" }, { status: 503 });
       }
-      return Response.json(st.connectors);
+      return Response.json({ ...st.connectors, accounts: st.connectors.accounts.map(heldListed) });
     }
     if (path === "/admin/api/connectors/member-connect") return Response.json(st.memberConnect);
+    if (/\/accounts\/[^/]+\/deletions$/.test(path)) return Response.json(heldAnswer(st.connectors.accounts.find((x) => x.id === path.split("/").at(-2))?.held));
     const list = /\/accounts\/[^/]+\/([a-z-]+)$/.exec(path);
     if (list) {
       const refused = refusal(st.pickers);
@@ -604,18 +608,9 @@ export async function automationRoute(request: Request): Promise<Response | null
         return Response.json({ ok: true, revoked: st.connectors.providers.find((p) => p.id === a.provider)?.can_revoke ?? false, credential_kept: false });
       case "delete-data":
         return Response.json({ ok: true, deleted: PREVIEW.pages, changed: 0 });
-      case "deletions/confirm": {
-        if (body.count !== a.held_deletes) return Response.json({ error: "stale_preview", message: "server words" }, { status: 409 });
-        const confirmed = a.held_deletes;
-        a.held_deletes = 0;
-        return Response.json({ ok: true, confirmed });
-      }
-      case "deletions/reject": {
-        if (body.count !== a.held_deletes) return Response.json({ error: "stale_preview", message: "server words" }, { status: 409 });
-        const kept = a.held_deletes;
-        a.held_deletes = 0;
-        return Response.json({ ok: true, kept });
-      }
+      case "deletions/confirm": return settleHeld(a, body, "confirmed");
+      case "deletions/reject": return settleHeld(a, body, "kept");
+      case "deletions/restore": return bringBackHeld(a, body);
       case "calendars": {
         const chosen = new Set(Array.isArray(body.calendars) ? body.calendars as string[] : []);
         const did = leave(st.calendars.calendars.filter((c) => c.selected && !c.primary && !chosen.has(c.id)).map((c) => c.id), body, st.pickers);

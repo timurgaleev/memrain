@@ -156,6 +156,13 @@ function graphFetch(world: GraphWorld): FetchFn {
       const location = `https://${world.downloadHost ?? DOWNLOAD_HOST}/_layouts/15/download.aspx?UniqueId=${id}&tempauth=temp-${id}`;
       return new Response(null, { status: 302, headers: { location } });
     }
+    const mine = p.replace("/v1.0/me/drive", `/v1.0/drives/${ME_DRIVE}`);
+    const one = /^\/v1\.0\/drives\/([^/]+)(?:\/root|\/items\/([^/]+))?$/.exec(mine);
+    if (one) {
+      const held = world.drives[one[1]!];
+      const found = held !== undefined && (one[2] === undefined ? { id: one[1] } : held.items.find((i) => i.id === decodeURIComponent(one[2]!)));
+      return found ? Response.json(found) : Response.json({ error: { code: "itemNotFound" } }, { status: 404 });
+    }
     const drive = Object.keys(world.drives).find((d) => p === deltaRoot(d));
     if (drive === undefined) return Response.json({ error: { code: "itemNotFound" } }, { status: 404 });
     const state = world.drives[drive]!;
@@ -588,6 +595,15 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(await live(e, `sharepoint:${LIB_A}:x1`)).toBe(true);
       expect((await cursorOf(e, account.id, sharepointStream(LIB_A)))!.link).toEndWith("token=a1");
       expect((await cursorOf(e, account.id, sharepointStream(LIB_B)))!.link).toEndWith("token=b2");
+
+      // A file B's complete listing leaves out answers 404, as it would had the account lost access: its page stays.
+      world.drives[LIB_B]!.items = [];
+      world.drives[LIB_B]!.latest = "b9";
+      delete world.drives[LIB_B]!.changes.b2;
+      expect((await run(db.storage, world, account.id, T0 + 2 * DAY)).counts).toMatchObject({ deletions_seen: 1, deletions_applied: 0 });
+      expect(world.calls.some((c) => c.url.pathname === `/v1.0/drives/${LIB_B}/items/y1`)).toBe(true);
+      expect(await live(e, `sharepoint:${LIB_B}:y1`)).toBe(true);
+      expect(await count(e, `SELECT count(*)::int AS n FROM connector_items WHERE external_id = $1 AND proof_state = 'access_lost'`, [`sharepoint:${LIB_B}:y1`])).toBe(1);
       expect(new Set(graphMethods(world))).toEqual(new Set(["GET"]));
     } finally { await db.close(); }
   });

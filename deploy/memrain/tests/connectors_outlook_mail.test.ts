@@ -282,19 +282,26 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
-  it("holds removals past the mass-delete guard and deletes nothing", async () => {
+  it("past the mass-delete guard deletes only what the mailbox shows to be deleted", async () => {
     const db = await open();
     try {
       const e = db.storage.engine();
       const id = await connected(db.storage);
       const w = outlookWorld();
       await run(db.storage, w, id);
-      for (const m of ["b1", "e1", "i1", "r1"]) moveMessage(w, m, "deleteditems");
+      // One of them lies in Junk: still in the mailbox, so its page stays and nobody is asked about it.
+      for (const m of ["b1", "i1", "r1"]) moveMessage(w, m, "deleteditems");
+      moveMessage(w, "e1", "junkemail");
       const env = { ...ENV, MEMRAIN_CONNECTOR_MASS_DELETE_MIN: "2", MEMRAIN_CONNECTOR_MASS_DELETE_PCT: "10" };
       const result = await run(db.storage, w, id, env, T0 + DAY);
-      expect(result.counts.deletions_applied).toBe(0);
-      expect(result.counts.deletions_held).toBeGreaterThan(0);
-      expect(await livePages(e)).toHaveLength(STORED.length);
+      const { deletions_seen, deletions_applied } = result.counts;
+      expect(deletions_applied).toBe(deletions_seen - 1);
+      expect(deletions_applied).toBeGreaterThan(0);
+      const left = await livePages(e);
+      expect(left).toHaveLength(STORED.length - deletions_applied);
+      expect(left).toContain(SLUG_E);
+      expect(left).not.toContain(SLUG_B);
+      expect(Number((await e.query<{ n: number }>(`SELECT count(*)::int AS n FROM connector_items WHERE account_id = $1 AND held_reason IS NOT NULL`, [id])).rows[0]!.n)).toBe(0);
     } finally { await db.close(); }
   });
 

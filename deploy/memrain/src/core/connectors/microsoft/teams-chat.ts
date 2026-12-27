@@ -46,6 +46,14 @@
  * removed: 403 or 404) is one held item, not a stopped run; a refused chat
  * list stops the run as forbidden with the permission named.
  *
+ * A waiting deletion of a day is proven by reading that day once more. A chat
+ * the user left answers 403 or 404 as a whole, so its days are never deleted
+ * for it: they are asked about again and then left to a person. Graph keeps
+ * listing a deleted message, with its `deletedDateTime`, so a day of such
+ * messages alone is gone. A day without any message at all is gone only when
+ * the feed said so before: someone added to the chat again may be shown only
+ * what came after.
+ *
  * A longer history chosen later (older.ts) is the same walk between two days,
  * chat by chat, for the chats the list names. Its place is a chat (the chats
  * go by chatKey, which no new message reorders) and the day it is read down
@@ -75,6 +83,7 @@ import { accountKeepDays, retentionDays } from "../retention.ts";
 import { syncItemFromPage } from "../sync-item.ts";
 import { PROVIDER_USER_ID, refScope, shortHash, type ChatMessage, type ConnectorContext } from "../model.ts";
 import type { ItemBudget, PageResult, RefetchContext, RefetchResult, StreamDiscovery, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
+import { containerOpen, proofRefusal, type ContainerVerdict, type ProofContext, type ProofVerdict } from "../settle-held.ts";
 import type { AdapterContext } from "../providers.ts";
 import { graphGet, graphLinkPath, isGraphPath } from "./graph-client.ts";
 
@@ -293,7 +302,8 @@ function invalid(res: ConnectorResponse, what: string): Refused {
 }
 
 type Walked =
-  | { items: SyncItem[]; deletions: string[]; finished: boolean; hi: string | null }
+  /** `days`: how many days had a message of any kind, deleted ones included. */
+  | { items: SyncItem[]; deletions: string[]; days: number; finished: boolean; hi: string | null }
   | { response: ConnectorResponse };
 
 /** A chat as Graph describes it, not looked into yet. */
@@ -630,11 +640,40 @@ class ChatAdapter implements SyncAdapter {
     const lo = dayStartMs(day);
     if (lo < dayStartMs(dayOf(this.renderFloorMs(state)))) return { kind: "released" };
     const res = await graphGet(client, `/v1.0/chats/${enc(chatId)}`, { maxBytes: GRAPH_MAX_RESPONSE_BYTES });
-    if (res.class !== "ok") return { kind: "failed", response: res };
+    if (res.class !== "ok") return proofRefusal(res) === null ? { kind: "missing" } : { kind: "failed", response: res };
     if (!isRecord(res.body)) return { kind: "failed", response: { ...res, class: "challenge", body: null, error: "unexpected chat response" } };
-    const walked = await this.walk(client, { ...queuedChat(chatId, res.body), detected: true, days: [day], lo: isoOf(lo), hi: isoOf(lo + DAY_MS) }, undefined);
+    const walked = await this.walkDay(client, queuedChat(chatId, res.body), day);
     if ("response" in walked) return { kind: "failed", response: walked.response };
-    return walked.items[0] === undefined ? { kind: "deleted" } : { kind: "item", item: walked.items[0] };
+    // Graph keeps listing a deleted message, so a day without any may only be one the account is not shown.
+    if (walked.items[0] === undefined) return { kind: walked.days > 0 ? "deleted" : "missing" };
+    return { kind: "item", item: walked.items[0] };
+  }
+
+  containerKey({ externalId }: ProofContext): string {
+    return CHAT_DAY_RE.exec(externalId)?.[1] ?? "";
+  }
+
+  async proveContainer(ctx: ProofContext): Promise<ContainerVerdict> {
+    const chatId = this.containerKey(ctx);
+    // Nothing is asked of a chat left out; proveGone leaves its days to a person.
+    if (chatId === "" || this.excluded.has(chatId)) return { verdict: "open" };
+    return containerOpen(await graphGet(ctx.client, `/v1.0/chats/${enc(chatId)}?$select=id`));
+  }
+
+  async proveGone({ client, externalId, evidence }: ProofContext): Promise<ProofVerdict> {
+    const [, chatId, day] = CHAT_DAY_RE.exec(externalId) ?? [];
+    if (chatId === undefined || day === undefined || this.excluded.has(chatId)) return { verdict: "no_access" };
+    const walked = await this.walkDay(client, queuedChat(chatId, {}), day);
+    // The chat answered, so a 404 of its messages says nothing about them.
+    if ("response" in walked) return proofRefusal(walked.response) ?? { verdict: "postponed", why: `http_${walked.response.status}` };
+    if (walked.items.length > 0) return { verdict: "alive" };
+    return { verdict: walked.days > 0 || evidence === "explicit" ? "gone" : "no_access" };
+  }
+
+  /** One day of a chat, read whole. */
+  private walkDay(client: ConnectorClient, chat: QueuedChat, day: string): Promise<Walked> {
+    const lo = dayStartMs(day);
+    return this.walk(client, { ...chat, detected: true, days: [day], lo: isoOf(lo), hi: isoOf(lo + DAY_MS) }, undefined);
   }
 
   /** Which days of a chat changed since its watermark, and the watermark to commit after. */
@@ -745,7 +784,7 @@ class ChatAdapter implements SyncAdapter {
       const at = dayStartMs(day);
       if (at >= boundary && at < hiMs && !byDay.has(day)) deletions.push(`${chat.id}:${day}`);
     }
-    return { items, deletions, finished: !cut, hi: cut ? isoOf(boundary) : null };
+    return { items, deletions, days: byDay.size, finished: !cut, hi: cut ? isoOf(boundary) : null };
   }
 
   private toMessage(m: Json, self: string | null): ChatMessage | null {

@@ -15,8 +15,11 @@
  *     delete, past the mass-delete guard).
  *   - Google expires a sync token after about seven days and then answers 410,
  *     or 400 with reason EXPIRED_SYNC_TOKEN: the adapter lists everything
- *     again and, once that listing is through, deletes every stored contact it
- *     did not see (deletions made while the token was dead are never reported).
+ *     again; once that listing is through, every stored contact it did not see
+ *     is missing (deletions made while the token was dead are never reported).
+ *   - A missing contact is asked about by its resource name (proveGone). The
+ *     address book is the account's own, so a 404 there, while the address book
+ *     itself answers, is a deletion.
  *     A page token Google no longer takes (400 on a listing) restarts that
  *     listing. No other error resets anything.
  *   - Values a card only inherits from a linked Google account (READ_SOURCE_TYPE
@@ -28,6 +31,7 @@ import { renderContact } from "../render.ts";
 import { syncItemFromPage } from "../sync-item.ts";
 import { refScope, type Contact, type ConnectorContext } from "../model.ts";
 import type { ItemBudget, PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
+import { containerOpen, proofRefusal, type ContainerVerdict, type ProofContext, type ProofVerdict } from "../settle-held.ts";
 import type { AdapterContext } from "../providers.ts";
 
 export const GOOGLE_CONTACTS_SERVICE = "contacts";
@@ -53,12 +57,12 @@ const str = (v: unknown): string | null => (typeof v === "string" && v !== "" ? 
 
 /**
  * `list` — a full listing at `pageToken`; `since` set when it replaces earlier
- *          state (a dead sync token), so its end deletes what it did not see.
+ *          state (a dead sync token), so what it did not see is missing.
  * `sync` — the changes after `token`, at `pageToken` mid-pass.
  * `size` is the page size the listing began with: Google wants every later
  * request of a listing, and of its sync token's passes, to repeat it.
  * `incomplete` is set once a listing met an entry it could not name; its end
- * then deletes nothing, and the sync token it leaves carries `relistAfter`, a
+ * then counts nothing as missing, and the sync token it leaves carries `relistAfter`, a
  * day later, when a listing that replaces the stored state runs again.
  */
 export interface ContactsCursor {
@@ -140,6 +144,17 @@ export function contactFromPerson(p: Json): Contact | null {
   };
 }
 
+/** The names Google gave this contact before. */
+function previousNames(p: Json): string[] {
+  const names = isRecord(p.metadata) && Array.isArray(p.metadata.previousResourceNames) ? p.metadata.previousResourceNames : [];
+  return names.filter((n): n is string => typeof n === "string" && RESOURCE_RE.test(n) && n !== p.resourceName);
+}
+
+/** Whether Google's answer for the contact `name` says it is deleted, or goes by another name now. */
+function isGone(p: Json, name: string): boolean {
+  return (isRecord(p.metadata) && p.metadata.deleted === true) || previousNames(p).includes(name);
+}
+
 class GoogleContactsAdapter implements SyncAdapter {
   private readonly ctx: ConnectorContext;
 
@@ -156,7 +171,7 @@ class GoogleContactsAdapter implements SyncAdapter {
     return st !== null && st.mode === "list" && st.since === null;
   }
 
-  /** A new listing; `replace` when it stands in for earlier state, so its end deletes what it did not see. */
+  /** A new listing; `replace` when it stands in for earlier state, so what it did not see is missing. */
   private listing(replace: boolean, budget: ItemBudget | undefined): ContactsCursor {
     const size = Math.max(1, Math.min(PAGE_SIZE, budget?.perRun ?? PAGE_SIZE));
     const since = replace ? new Date(this.now() - RECONCILE_CLOCK_MARGIN_MS).toISOString() : null;
@@ -183,11 +198,27 @@ class GoogleContactsAdapter implements SyncAdapter {
     const name = externalId.slice(GOOGLE_CONTACT_PREFIX.length);
     if (this.streams().length === 0 || !externalId.startsWith(GOOGLE_CONTACT_PREFIX) || !RESOURCE_RE.test(name)) return null;
     const res = await client.get(`/v1/${name}?${new URLSearchParams({ personFields: PERSON_FIELDS }).toString()}`);
-    if (res.class !== "ok") return { kind: "failed", response: res };
-    if (isRecord(res.body) && isRecord(res.body.metadata) && res.body.metadata.deleted === true) return { kind: "deleted" };
+    // Google's own 404 and nothing else: missing, and asked about by proveGone.
+    if (res.class !== "ok") return proofRefusal(res) === null ? { kind: "missing" } : { kind: "failed", response: res };
+    if (isRecord(res.body) && isGone(res.body, name)) return { kind: "deleted" };
     const contact = isRecord(res.body) ? contactFromPerson(res.body) : null;
     if (contact === null) return { kind: "failed", response: { ...res, class: "challenge", body: null, error: "unexpected contact response" } };
     return { kind: "item", item: this.contactItem(res.body as Json, contact, externalId, new Date(this.now()).toISOString()) };
+  }
+
+  /** The address book itself, by the smallest read of it. */
+  async proveContainer({ client }: ProofContext): Promise<ContainerVerdict> {
+    return containerOpen(await client.get("/v1/people/me/connections?pageSize=1&personFields=metadata"));
+  }
+
+  async proveGone({ client, externalId }: ProofContext): Promise<ProofVerdict> {
+    const name = externalId.slice(GOOGLE_CONTACT_PREFIX.length);
+    const res = await client.get(`/v1/${name}?personFields=metadata`);
+    const refused = proofRefusal(res);
+    if (refused !== null) return refused;
+    if (res.class !== "ok" || (isRecord(res.body) && isGone(res.body, name))) return { verdict: "gone" };
+    if (!isRecord(res.body) || res.body.resourceName !== name) return { verdict: "postponed", why: "unreadable" };
+    return { verdict: "alive" };
   }
 
   async page({ client, cursor, budget }: Parameters<SyncAdapter["page"]>[0]): Promise<PageResult> {
@@ -218,16 +249,13 @@ class GoogleContactsAdapter implements SyncAdapter {
       const p = isRecord(raw) ? raw : null;
       const resourceName = p === null ? null : str(p.resourceName);
       if (p === null || resourceName === null || !RESOURCE_RE.test(resourceName)) {
-        // An entry the adapter cannot name: this listing must not delete anything.
+        // An entry the adapter cannot name: this listing must not take anything for missing.
         incomplete = true;
         continue;
       }
       const externalId = `${GOOGLE_CONTACT_PREFIX}${resourceName}`;
       // Google can rename a contact's resource; the old name's page goes, the new one is written.
-      const previous = isRecord(p.metadata) && Array.isArray(p.metadata.previousResourceNames) ? p.metadata.previousResourceNames : [];
-      for (const old of previous) {
-        if (typeof old === "string" && RESOURCE_RE.test(old) && old !== resourceName) deletions.push(`${GOOGLE_CONTACT_PREFIX}${old}`);
-      }
+      for (const old of previousNames(p)) deletions.push(`${GOOGLE_CONTACT_PREFIX}${old}`);
       if (isRecord(p.metadata) && p.metadata.deleted === true) {
         deletions.push(externalId);
         continue;

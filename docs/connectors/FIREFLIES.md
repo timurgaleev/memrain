@@ -100,13 +100,15 @@ outside text; nothing in it is ever acted on.
   edit to its text lands. Fireflies reports no edit time, so an edit made later
   than that is not picked up.
 - About once a day every transcript id the key can see is listed. A stored
-  transcript missing from that list is asked for by id, and only a "not found"
-  answer deletes it: its page and parts are soft-deleted with a receipt that
+  transcript missing from that list is asked for by id. When Fireflies answers
+  "not found" for a meeting the key's owner organized, it was deleted: its
+  page and parts are soft-deleted with a receipt that
   holds no meeting text, out of search at once and restorable with
   `page_restore` for 30 days, after which the purge removes them for good
-  (see [PRIVACY.md](../../PRIVACY.md)). More than the
-  mass-delete threshold at once is held for you to confirm on the Sources
-  page.
+  (see [PRIVACY.md](../../PRIVACY.md)). For someone else's meeting, or one
+  stored before Memrain noted whose it is, the same answer can mean it is no
+  longer shared with you, so the page
+  [stays until you choose](./ENABLE.md#when-items-disappear-at-the-service).
 - A key Fireflies refuses pauses the account as `needs_reconnect`, opens a
   notice and keeps every page and cursor.
 

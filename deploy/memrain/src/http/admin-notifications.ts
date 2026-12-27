@@ -51,7 +51,7 @@ const MAX_BODY = 16 * 1024;
 /** What the owner can do about each kind, and where; the detail lives in `memrain doctor`. */
 const HINTS: Record<NotificationKind, string> = {
   needs_reconnect: "The connector account lost its authorization. Reconnect it on the Sources page; stored data is kept and sync resumes from its cursor.",
-  deletions_held: "A sync run wants to delete more than the mass-delete guard allows. Confirm the held deletions or keep the pages on the Sources page; nothing is deleted until then.",
+  deletions_held: "Some stored pages wait for an answer: Memrain can no longer open their items at the service, a folder choice left them out, or many passed the age limit at once. Keep or remove them on the account's row on the Sources page; they stay until then. Items that were deleted at the service are checked and removed without asking.",
   items_held: "Some connector items failed repeatedly and are held. See memrain doctor (connector-health) for the cause, then retry them on the Sources page.",
   spend_path_paused: "A paid call cost more than its hold, so its spend path is paused. Check the price table in memrain doctor, then resume the path on the Background tasks page (or: memrain spend resume <path>).",
   daemon_auto_paused: "The daemon failed five runs in a row and was paused. Check its failed jobs, then resume it on the Background tasks page (or: memrain daemons resume <daemon>).",

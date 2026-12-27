@@ -5,8 +5,10 @@
  * that deletes, a full relisting with an entry it could not describe that
  * deletes nothing and lists again a day later, a change page that does not
  * say whether more follow failing whole, a relisting started only by
- * the provider's expired-cursor answer, a 404 that never deletes, and a cursor
- * that moves only past a page whose items all settled.
+ * the provider's expired-cursor answer, a 404 that never deletes, a file a
+ * relisting did not name deleted only once its own id answers 404 while the
+ * drive can be read, and a cursor that moves only past a page whose items all
+ * settled.
  *
  * Copy this file with the adapter and replace the fake API with the
  * provider's recorded responses; keep every case.
@@ -52,6 +54,10 @@ interface World {
   failing: Map<string, number>;
   /** Files whose content answers 404 while the feed still lists them. */
   unreadable: Set<string>;
+  /** Files the listing leaves out though they are there. */
+  unlisted: Set<string>;
+  /** What a file asked for by its id answers instead. */
+  byId: Map<string, () => Response>;
   requests: Array<{ method: string; url: string }>;
 }
 
@@ -59,7 +65,7 @@ const file = (id: string, modified = "2026-11-01T09:00:00Z", extra: Json = {}): 
   ({ id, type: "file", name: `${id}.txt`, modified, size: 64, ...extra });
 
 function world(): World {
-  const w: World = { files: new Map(), listingExtra: [], latest: "c1", changes: new Map(), expired: new Set(), failing: new Map(), unreadable: new Set(), requests: [] };
+  const w: World = { files: new Map(), listingExtra: [], latest: "c1", changes: new Map(), expired: new Set(), failing: new Map(), unreadable: new Set(), unlisted: new Set(), byId: new Map(), requests: [] };
   w.files.set("dir", { entry: { id: "dir", type: "folder", name: "Projects" }, text: "" });
   for (const id of ["a", "b", "c"]) w.files.set(id, { entry: file(id), text: `Notes of ${id}.` });
   return w;
@@ -77,9 +83,15 @@ function fakeApi(w: World) {
       if (f === undefined || w.unreadable.has(id)) return Response.json({ error: { code: "not_found" } }, { status: 404 });
       return new Response(f.text, { status: 200, headers: { "content-type": "application/octet-stream" } });
     }
+    const one = /^\/v1\/files\/([^/]+)$/.exec(url.pathname);
+    if (one) {
+      const id = decodeURIComponent(one[1]!);
+      const entry = w.files.get(id)?.entry;
+      return w.byId.get(id)?.() ?? (entry === undefined ? Response.json({ error: { code: "not_found" } }, { status: 404 }) : Response.json(entry));
+    }
     const limit = Number(url.searchParams.get("limit"));
     if (url.pathname === "/v1/files") {
-      const all = [...[...w.files.values()].map((f) => f.entry), ...w.listingExtra];
+      const all = [...[...w.files.values()].map((f) => f.entry).filter((e) => !w.unlisted.has(String(e.id))), ...w.listingExtra];
       const offset = Number(url.searchParams.get("page_token") ?? "0");
       const end = offset + limit;
       return Response.json({ files: all.slice(offset, end), ...(end < all.length ? { next_page_token: String(end) } : { changes_cursor: w.latest }) });
@@ -238,6 +250,32 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(h.deleted).toEqual([`${TEMPLATE_ITEM_PREFIX}c`]);
       expect(await cursorOf(db.storage)).toMatchObject({ mode: "changes", token: "c6" });
     } finally { await db.close(); }
+  });
+
+  it("keeps a file a complete relisting left out unless its own id says it is gone", async () => {
+    // Value: protects=a file the listing left out keeps its page while it, or the provider, does not say it is gone; fails_when=missing files are deleted unasked or a refusal counts as gone; why_new=the relisting cases above cover only a file that is gone; seam=none
+    for (const [answer, held] of [
+      [null, null],
+      [() => Response.json({ error: { code: "forbidden" } }, { status: 403 }), "mass_delete"],
+      [() => new Response("<html>not found</html>", { status: 404 }), "mass_delete"],
+    ] as const) {
+      const db = await open();
+      try {
+        await setup(db.storage);
+        const w = world();
+        const h = harness(db.storage, w);
+        await h.run();
+        w.expired.add("c1");
+        w.latest = "c5";
+        w.unlisted.add("c");
+        if (answer !== null) w.byId.set("c", answer);
+        await h.run();
+        expect(h.deleted).toEqual([]);
+        expect(await getPage(db.storage, slugOf("c"))).not.toBeNull();
+        const row = await db.storage.engine().query<{ held_reason: string | null }>(`SELECT held_reason FROM connector_items WHERE external_id = $1`, [`${TEMPLATE_ITEM_PREFIX}c`]);
+        expect(row.rows[0]!.held_reason).toBe(held);
+      } finally { await db.close(); }
+    }
   });
 
   it("fails a change page that does not say whether more follow, and keeps the cursor", async () => {

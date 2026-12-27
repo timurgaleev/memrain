@@ -197,11 +197,10 @@ listing, a run takes at most 100 items from it
 day (`MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_DAY`), and a run skips that first
 listing while more than 300 jobs wait in the queue
 (`MEMRAIN_CONNECTOR_BACKPRESSURE_QUEUE`). Changes and deletions of sources
-already synced are not slowed down. A provider deletion of more than
-200 items in one run, or of at least 10 items that are more than 5% of the
-account's items, is held for you rather than applied
-(`MEMRAIN_CONNECTOR_MASS_DELETE_*`). Every one of these is described in
+already synced are not slowed down. Every one of these is described in
 [CONFIGURATION.md](../CONFIGURATION.md).
+What happens to pages whose items disappear is
+[further down](#when-items-disappear-at-the-service).
 
 ### 8. Watch the first two days
 
@@ -289,6 +288,27 @@ not read for facts, even when you keep them. Calendars and GitHub are never read
 for facts. Outlook mail is the exception: mail of a folder you left out and kept
 can still be read. Facts already saved from kept pages stay. Facts read from
 pages you remove go with them.
+
+## When items disappear at the service
+
+An item that is only missing does not count as deleted, and a large deletion is not
+applied at once: more than 200 items in one run, or at least 10 that are more than 5%
+of the account's items (`MEMRAIN_CONNECTOR_MASS_DELETE_*`). Memrain asks the service
+about each of them first, up to 100 in every sync, and the pages stay in search until
+then. You see this on the account on the **Sources** page:
+
+| What it says | Where | What it means | What to do |
+|---|---|---|---|
+| N items are gone at Google. Memrain asks Google about each | under **Manage** | The check is running. Only what was deleted there is removed. | Nothing. **Keep them** and **Remove now** are there if you do not want to wait. |
+| N items at Google can no longer be opened | on the account | The service does not say whether they were deleted or the account lost access. Their pages stay. | **Keep them** or **Remove**. |
+| N files are in folders that were left out | on the account | Leaving out that folder waits for a yes. | Answer under **Manage**, **Folders to leave out**. |
+| N pages are older than this account keeps | on the account | More pages passed the age limit at once than Memrain deletes without asking. | **Keep them** or **Delete for good**. These cannot be restored. |
+| N pages were removed because they were deleted at Google | under **Manage** | The service confirmed the deletion. | Nothing, or **Bring them back** before the date it names (30 days). They then stay, although they are gone at Google. |
+
+If the items changed while you were deciding, nothing is removed: the page shows the
+new number and asks again. `memrain connectors deletions <account-id> --prove` shows
+what the next check would find and writes no page. You get one alert, and only when
+something waits for you ([NOTIFICATIONS.md](../NOTIFICATIONS.md)).
 
 ## Meeting credentials in pages stored earlier
 

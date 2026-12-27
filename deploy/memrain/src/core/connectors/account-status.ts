@@ -35,7 +35,7 @@ import { listAccounts, listAccountsPage, type AccountPage, type ConnectorAccount
 import { CONTACTS_CONFIRMED, GOOGLE_CONTACTS_SERVICE } from "./google/contacts.ts";
 import { OUTLOOK_CONTACTS_SERVICE } from "./microsoft/contacts.ts";
 import { OAUTH_CLIENT_ID } from "./model.ts";
-import { HELD_FOR_OWNER, listOpenNotices } from "./sync-store.ts";
+import { HELD_FOR_OWNER, HELD_KINDS, listOpenNotices } from "./sync-store.ts";
 import type { SyncRunResult, SyncStopReason } from "./sync-engine.ts";
 
 export const ACCOUNT_RUN_RECIPE_PREFIX = "connector-account:";
@@ -102,7 +102,7 @@ export function runCountsText(run: AccountRunRecord): string {
     [run.items_held, "held"],
     [run.items_skipped, "skipped"],
     [run.deletions_applied, "deletion(s) applied"],
-    [run.deletions_held, "held for confirmation"],
+    [run.deletions_held, "held back from deletion"],
   ];
   for (const [n, what] of more) if (n !== undefined && n > 0) parts.push(`${n} ${what}`);
   return parts.join(", ");
@@ -199,7 +199,7 @@ const FAILED_STOPS: ReadonlySet<SyncStopReason> = new Set([
 /**
  * The accounts that wait for the owner, as a condition on `connector_accounts a`
  * with its parameters numbered from `from`: one to reconnect, one in error,
- * held items or deletions, contacts that wait for their first look, or a sync
+ * held items or deletions (a folder change to confirm among them), contacts that wait for their first look, or a sync
  * whose last run failed with none finished clean for a day (one refused
  * request between good runs is no failing sync). The page's own rule
  * (admin/src/lib/automation.ts accountView).
@@ -207,7 +207,7 @@ const FAILED_STOPS: ReadonlySet<SyncStopReason> = new Set([
 function needsOwner(from: number, now: number): { sql: string; params: unknown[] } {
   return {
     sql: `(a.status IN ('needs_reconnect', 'error')
-      OR EXISTS (SELECT 1 FROM connector_items i WHERE i.account_id = a.id AND ${HELD_FOR_OWNER})
+      OR EXISTS (SELECT 1 FROM connector_items i WHERE i.account_id = a.id AND (${HELD_FOR_OWNER} OR (${HELD_KINDS.scope})))
       OR (a.status = 'active' AND a.member_id IS NULL AND a.config->>'${CONTACTS_CONFIRMED}' IS DISTINCT FROM 'true'
           AND ((a.provider = 'google' AND '${GOOGLE_CONTACTS_SERVICE}' = ANY(a.services))
             OR (a.provider = 'microsoft' AND '${OUTLOOK_CONTACTS_SERVICE}' = ANY(a.services))))

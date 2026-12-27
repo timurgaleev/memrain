@@ -18,7 +18,9 @@ import { Storage } from "../src/core/storage.ts";
 import { acquireWorkerLock } from "../src/core/jobs/worker-lock.ts";
 import { setAccountConfig } from "../src/core/connectors/accounts.ts";
 import { ConnectorClient } from "../src/core/connectors/client.ts";
-import { runConnectorSync, type SyncRunResult } from "../src/core/connectors/sync-engine.ts";
+import { answerHeld } from "./helpers/held-deletes.ts";
+import { heldByKind, keepHeld } from "../src/core/connectors/sync-store.ts";
+import { runConnectorSync, type SyncDeps, type SyncRunResult } from "../src/core/connectors/sync-engine.ts";
 
 setDefaultTimeout(120_000);
 
@@ -69,7 +71,7 @@ function gate() {
 }
 
 /** Run the account on engine `a`: one item, listed once `listed` returned. */
-function run(db: Db, listed: () => Promise<void>): { done: Promise<SyncRunResult>; waits: () => Promise<void> } {
+function run(db: Db, listed: () => Promise<void>, deps: Partial<SyncDeps> = {}): { done: Promise<SyncRunResult>; waits: () => Promise<void> } {
   let over = false;
   const done = runConnectorSync(db.a, {
     id: ACCOUNT_ID, sourceId: SOURCE, provider: "test", enabled: true, status: "active", itemCapDaily: 100, spendCapUsdDaily: 1,
@@ -87,6 +89,7 @@ function run(db: Db, listed: () => Promise<void>): { done: Promise<SyncRunResult
     embedFn: async (t: string) => deterministicEmbed(t),
     env: { MEMRAIN_CONNECTORS_ENABLED: "1" },
     holder: "first-run",
+    ...deps,
   }).finally(() => { over = true; });
   // A run that never waits has written; the assertions below say what.
   const waits = () => waitFor(async () => over || (await db.eb.query(
@@ -95,6 +98,44 @@ function run(db: Db, listed: () => Promise<void>): { done: Promise<SyncRunResult
 }
 
 describe.skipIf(!URL_)("connector run against what takes its account (postgres)", () => {
+  // Value: protects=a page a person keeps while the provider is asked about it, even when the answer is written first or
+  // the Keep commits last; fails_when=the answer is written without the account's lock or without the row's state;
+  // why_new=connectors_settle_held presses Keep between two statements, never while one is uncommitted; seam=none
+  it("keeps the page when a Keep is open while the provider's answer is written, and refuses a Keep that comes after it", async () => {
+    const db = await fresh();
+    try {
+      await db.eb.query(`INSERT INTO pages (slug, type, title, markdown_body, content_hash, source_id) VALUES ($1, 'note', 'A', 'Body.', 'h', $2)`, [SLUG, SOURCE]);
+      await db.eb.query(
+        `INSERT INTO connector_items (account_id, external_id, external_version, page_slug, held_reason, deletion_evidence, deleted_upstream_at) VALUES ($1, 'a', '1', $2, 'mass_delete', 'absent', now())`,
+        [ACCOUNT_ID, SLUG]);
+      const deleted: string[] = [];
+      const proving = (asked: () => Promise<void>): Partial<SyncDeps> => ({
+        adapter: { streams: () => [], page: async () => { throw new Error("no stream"); }, proveGone: async () => { await asked(); return { verdict: "gone" }; } },
+        onUpstreamDelete: async (_s, { externalId }) => { deleted.push(externalId); },
+      });
+      const shown = (await heldByKind(db.eb, ACCOUNT_ID)).checking;
+      const g = gate();
+      let kept: Promise<unknown> = Promise.resolve();
+      const { done, waits } = run(db, async () => {}, proving(async () => {
+        kept = db.eb.transaction(async (tx) => { await answerHeld(tx, ACCOUNT_ID, keepHeld); await g.hold(); });
+        await g.entered();
+      }));
+      await g.entered();
+      await waits();
+      g.open();
+      await kept;
+      expect((await done).status).toBe("nothing_new");
+      expect(deleted).toEqual([]);
+      const state = async () => (await db.eb.query(`SELECT held_reason, proof_state FROM connector_items`)).rows;
+      expect(await state()).toEqual([{ held_reason: "mass_delete", proof_state: "kept" }]);
+
+      await db.eb.query(`UPDATE connector_items SET proof_state = NULL`);
+      await run(db, async () => {}, proving(async () => {})).done;
+      expect(deleted).toEqual(["a"]);
+      expect(await keepHeld(db.eb, ACCOUNT_ID, "checking", shown)).toBeNull();
+    } finally { await db.close(); }
+  });
+
   // Value: protects=a page write waiting for an open save of the account's settings and leaving nothing once it commits;
   // fails_when=the write's own check does not lock the account's row, or does not run in the page's transaction;
   // why_new=connectors_sync_engine changes the account between two statements, never while one is uncommitted.

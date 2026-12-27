@@ -58,14 +58,17 @@ import { CollectionError, listCollections, type ConnectPlacement } from "../core
 import { collectionErrorResponse } from "./admin-unread-sources.ts";
 import {
   ACCOUNT_NOT_FOUND,
+  bringBack,
   confirmDeletions,
   confirmsAccount,
   deleteAccountData,
+  heldDeletions,
   isDisconnected,
   keepDeletions,
   operationRefused,
   previewAccountData,
   retryHeld,
+  waitingDeletes,
   type AccountActor,
 } from "./connector-account-actions.ts";
 import { historyCount, historyReport, saveHistory } from "./connector-history.ts";
@@ -76,7 +79,7 @@ import { ReauthRequiredError } from "../core/connectors/types.ts";
 import { RepoListCache, sharedRepoListCache } from "../core/connectors/repo-list-cache.ts";
 import { deleteOAuthClient, listOAuthClients, readSecretEndsOn, setOAuthClient, setSecretEndsOn } from "../core/connectors/oauth-clients.ts";
 import { clearClientHold, listClientHolds, type ClientHold } from "../core/connectors/client-holds.ts";
-import { heldCounts, listOpenNotices, type OpenNotice } from "../core/connectors/sync-store.ts";
+import { heldCounts, listOpenNotices, type HeldCounts, type OpenNotice } from "../core/connectors/sync-store.ts";
 import {
   accountsRenewingWith,
   completeConnect,
@@ -309,7 +312,7 @@ function describeAccount(
   status: AccountStatus | undefined,
   owners: ReadonlyMap<string, string>,
   cred: CredentialMeta | undefined,
-  held: { items: number; deletes: number } | undefined,
+  held: HeldCounts | undefined,
   providers: ProviderRegistry,
 ) {
   return {
@@ -317,7 +320,7 @@ function describeAccount(
     // Who connected it: null for the operator, else the member's display name (or its id when it has none).
     owner_name: account.member_id === null ? null : owners.get(account.member_id) ?? account.member_id,
     held_items: held?.items ?? 0,
-    held_deletes: held?.deletes ?? 0,
+    held_deletes: waitingDeletes(held),
     notices: notices.filter((n) => n.account_id === account.id).map(({ kind, detail, created_at }) => ({ kind, detail, created_at })),
     credential: cred ? { scopes: cred.scopes, expires_at: cred.expires_at, granted_at: cred.granted_at } : null,
     last_run: status?.last_run ?? null,
@@ -420,7 +423,7 @@ export async function handleAdminConnectors(req: Request, url: URL, deps: AdminC
   const history = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/history(\/preview)?$/.exec(p);
   if (history) return historyAction(req, history[1]!, history[2] !== undefined, deps);
 
-  const acct = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/(enable|disable|disconnect|preview|delete-data|retry-held|deletions\/confirm|deletions\/reject)$/.exec(p);
+  const acct = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/(enable|disable|disconnect|preview|delete-data|retry-held|deletions|deletions\/confirm|deletions\/reject|deletions\/restore)$/.exec(p);
   if (acct) return accountAction(req, acct[1]!, acct[2]!, deps);
 
   const contacts = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/contacts(\/preview)?$/.exec(p);
@@ -844,7 +847,7 @@ async function switchSync(tx: Engine, id: string, on: boolean): Promise<void> {
 }
 
 async function accountAction(req: Request, id: string, action: string, deps: AdminConnectorDeps): Promise<Response | null> {
-  if (req.method !== (action === "preview" ? "GET" : "POST")) return null;
+  if (req.method !== (action === "preview" || action === "deletions" ? "GET" : "POST")) return null;
   if (!UUID_RE.test(id)) return json({ error: "invalid account id" }, 400);
   const engine = deps.storage.engine();
   const account = await getAccount(engine, id);
@@ -867,10 +870,14 @@ async function accountAction(req: Request, id: string, action: string, deps: Adm
         });
       case "retry-held":
         return await retryHeld(account, deps, await owner(req, id, "account_retry_held", deps));
+      case "deletions":
+        return await heldDeletions(account, deps);
       case "deletions/confirm":
         return await confirmDeletions(account, deps, await readBody(req), await owner(req, id, "account_deletions_confirmed", deps));
       case "deletions/reject":
         return await keepDeletions(account, deps, await readBody(req), await owner(req, id, "account_deletions_kept", deps));
+      case "deletions/restore":
+        return await bringBack(account, deps, await readBody(req), await owner(req, id, "account_deletions_restored", deps));
       case "preview":
         return await previewAccountData(account, deps);
       case "disconnect": {

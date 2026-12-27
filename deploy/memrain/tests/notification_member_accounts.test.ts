@@ -49,11 +49,13 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
       expect(await say("connector_stalled", bobMail)).toBe("bob's Gmail sync has not worked for 5 hours");
       expect(await say("needs_reconnect", zoeMail)).toBe("Zoe's Gmail needs to be reconnected");
       expect(await say("items_held", zoeMail)).toBe("Some of Zoe's Gmail items are held");
-      expect(await say("deletions_held", zoeMail)).toBe("Zoe's Gmail sync wants to delete pages and is held");
+      expect(await say("deletions_held", zoeMail)).toBe("Zoe's Gmail has pages that wait to be kept or removed");
+      expect(await say("deletions_held", zoeMail, "recovery")).toBe("No pages of Zoe's Gmail wait for an answer any more");
 
       expect(await say("connector_stalled", ownerMail)).toBe("Gmail sync has not worked for 5 hours");
       expect(await say("needs_reconnect", ownerMail)).toBe("A connector needs to be reconnected");
       expect(await say("items_held", ownerMail)).toBe("Some connector items are held");
+      expect(await say("deletions_held", ownerMail)).toBe("A connector has pages that wait to be kept or removed");
       for (const ref of [zoeMail, bobMail, ownerMail]) expect(await say("needs_reconnect", ref)).not.toContain("@");
     } finally {
       await db.close();

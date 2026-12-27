@@ -56,6 +56,12 @@ const post = (path: string, body: unknown = {}) =>
   new Request(`${ORIGIN}${path}`, { method: "POST", headers: { origin: ORIGIN, "content-type": "application/json" }, body: JSON.stringify(body) });
 const get = (path: string) => new Request(`${ORIGIN}${path}`);
 
+/** What the page sends back about one kind of held deletions: the count and digest it was shown. */
+async function shown(d: AdminConnectorDeps, id: string, kind: string): Promise<Record<string, unknown>> {
+  const held = await (await call(get(`/admin/api/connectors/accounts/${id}/deletions`), d)).json() as Record<string, object>;
+  return { kind, ...held[kind] };
+}
+
 async function call(req: Request, d: AdminConnectorDeps): Promise<Response> {
   const res = await handleAdminConnectors(req, new URL(req.url), d);
   if (!res) throw new Error(`route not handled: ${req.method} ${req.url}`);
@@ -117,8 +123,9 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const account = await connected(e);
       await setOAuthClient(e, kek, "test", "byo-id", "byo-secret-value");
       await e.query(
-        `INSERT INTO connector_items (account_id, external_id, page_slug, fail_count, held_reason) VALUES
-           ($1, 'a', 'mail/a', 3, 'item_error'), ($1, 'b', 'mail/b', 0, $2), ($1, 'c', 'mail/c', 0, $2)`,
+        `INSERT INTO connector_items (account_id, external_id, page_slug, fail_count, held_reason, proof_state) VALUES
+           ($1, 'a', 'mail/a', 3, 'item_error', NULL), ($1, 'b', 'mail/b', 0, $2, 'access_lost'), ($1, 'c', 'mail/c', 0, 'retention_held', NULL),
+           ($1, 'd', 'mail/d', 0, $2, NULL)`,
         [account.id, MASS_DELETE],
       );
       await openNotice(e, account.id, "mass_delete_held", "run deletes 2 of 3 items");
@@ -159,6 +166,9 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       for (let i = 0; i < 6; i++) accounts.push(await add(i));
       await setAccountStatus(e, accounts[3]!.id, "needs_reconnect", "refused");
       await e.query(`INSERT INTO connector_items (account_id, external_id, page_slug, fail_count, held_reason) VALUES ($1, 'a', 'mail/a', 3, 'item_error')`, [accounts[4]!.id]);
+      // A folder change waits for a yes; an item the next syncs ask the provider about waits for nobody.
+      await e.query(`INSERT INTO connector_items (account_id, external_id, page_slug, held_reason, scope_revision) VALUES ($1, 'b', 'mail/b', $3, 1), ($2, 'c', 'mail/c', $3, NULL)`,
+        [accounts[0]!.id, accounts[1]!.id, MASS_DELETE]);
       // Its sync is on and has failed, with no clean run ever.
       await e.query(`UPDATE connector_accounts SET enabled = TRUE WHERE id = $1`, [accounts[5]!.id]);
       await recordAccountRun(e, accounts[5]!.id, {
@@ -171,12 +181,12 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const first = await (await call(get("/admin/api/connectors?limit=2"), deps(db.storage))).json() as List;
       expect(first.accounts).toHaveLength(2);
       expect(first.next_cursor).toBeString();
-      expect(first.attention_total).toBe(3);
+      expect(first.attention_total).toBe(4);
       const view = await (await call(get("/admin/api/connectors?limit=2&attention=1"), deps(db.storage))).json() as List;
       expect(view.accounts).toHaveLength(2);
       const rest = await (await call(get(`/admin/api/connectors?limit=2&attention=1&cursor=${view.next_cursor}`), deps(db.storage))).json() as List;
       // Accounts made in one millisecond come in id order, so the two pages are compared as a set.
-      expect([...view.accounts, ...rest.accounts].map((a) => a.id).sort()).toEqual([accounts[3]!.id, accounts[4]!.id, accounts[5]!.id].sort());
+      expect([...view.accounts, ...rest.accounts].map((a) => a.id).sort()).toEqual([accounts[0]!.id, accounts[3]!.id, accounts[4]!.id, accounts[5]!.id].sort());
       expect(rest.next_cursor).toBeNull();
     } finally { await db.close(); }
   });
@@ -520,7 +530,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await openNotice(e, account.id, "mass_delete_held", "held");
       const d = deps(db.storage);
 
-      const confirmed = await call(post(`/admin/api/connectors/accounts/${account.id}/deletions/confirm`, { count: 2 }), d);
+      const confirmed = await call(post(`/admin/api/connectors/accounts/${account.id}/deletions/confirm`, await shown(d, account.id, "checking")), d);
       expect(await confirmed.json()).toEqual({ ok: true, confirmed: 2 });
       const states = (await e.query<{ held_reason: string | null }>(
         "SELECT held_reason FROM connector_items WHERE account_id = $1 ORDER BY external_id", [account.id])).rows.map((r) => r.held_reason);
@@ -528,7 +538,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect((await e.query("SELECT 1 FROM connector_notices WHERE account_id = $1 AND resolved_at IS NULL", [account.id])).rows).toHaveLength(0);
 
       await e.query(`UPDATE connector_items SET held_reason = $2 WHERE account_id = $1 AND external_id = 'a'`, [account.id, MASS_DELETE]);
-      const kept = await call(post(`/admin/api/connectors/accounts/${account.id}/deletions/reject`), d);
+      const kept = await call(post(`/admin/api/connectors/accounts/${account.id}/deletions/reject`, await shown(d, account.id, "checking")), d);
       expect(await kept.json()).toEqual({ ok: true, kept: 1 });
 
       const retried = await call(post(`/admin/api/connectors/accounts/${account.id}/retry-held`), d);
@@ -536,7 +546,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
-  it("count retention deletions held past the guard with upstream ones, confirm them, and keep them", async () => {
+  it("list only the held deletions that wait for a person, and confirm or keep those past the age limit on their own", async () => {
     const db = await open();
     try {
       const e = db.storage.engine();
@@ -549,17 +559,18 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await openNotice(e, account.id, "mass_delete_held", "held");
       const d = deps(db.storage);
       const listed = await (await call(get("/admin/api/connectors"), d)).json() as { accounts: Array<{ held_deletes: number }> };
-      expect(listed.accounts[0]!.held_deletes).toBe(3);
+      // The item gone at the provider is being checked: nobody has to answer for it.
+      expect(listed.accounts[0]!.held_deletes).toBe(2);
 
-      expect(await (await call(post(`/admin/api/connectors/accounts/${account.id}/deletions/confirm`, { count: listed.accounts[0]!.held_deletes }), d)).json()).toEqual({ ok: true, confirmed: 3 });
+      expect(await (await call(post(`/admin/api/connectors/accounts/${account.id}/deletions/confirm`, await shown(d, account.id, "aged")), d)).json()).toEqual({ ok: true, confirmed: 2 });
       const states = async () => (await e.query<{ held_reason: string | null }>(
         "SELECT held_reason FROM connector_items WHERE account_id = $1 ORDER BY external_id", [account.id])).rows.map((r) => r.held_reason);
-      expect(await states()).toEqual(["delete_confirmed", "retention_confirmed", "retention_confirmed"]);
+      expect(await states()).toEqual([MASS_DELETE, "retention_confirmed", "retention_confirmed"]);
 
       await e.query(`UPDATE connector_items SET held_reason = 'retention_held' WHERE account_id = $1 AND external_id = 'b'`, [account.id]);
-      expect(await (await call(post(`/admin/api/connectors/accounts/${account.id}/deletions/reject`), d)).json()).toEqual({ ok: true, kept: 1 });
+      expect(await (await call(post(`/admin/api/connectors/accounts/${account.id}/deletions/reject`, await shown(d, account.id, "aged")), d)).json()).toEqual({ ok: true, kept: 1 });
       // A kept retention deletion stays on record, so the next sweep does not ask again.
-      expect(await states()).toEqual(["delete_confirmed", "retention_kept", "retention_confirmed"]);
+      expect(await states()).toEqual([MASS_DELETE, "retention_kept", "retention_confirmed"]);
     } finally { await db.close(); }
   });
 

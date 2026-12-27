@@ -1,7 +1,7 @@
 /**
  * Google Drive folder exclusion in the adapter: a file is out of scope when
  * every chain of its parents reaches an excluded folder. The listing leaves it
- * out and the change feed reports it deleted. Parents are looked up once per
+ * out and the change feed holds it for the scope change's confirm. Parents are looked up once per
  * folder per run and count against the run's request allowance; a file whose
  * folders Google does not describe is held unread. A changed
  * drive_scope_revision turns the stream into a relist whose reconcile carries
@@ -173,9 +173,10 @@ describe("google drive folder exclusion", () => {
     expect(w.lookups.length).toBe(1000);
   });
 
-  // Value: protects=the change feed retiring a file moved into an excluded folder (also through a folder moved in
-  // on the same page) and bringing back one moved out; fails_when=a move is ignored or reads as a plain update.
-  it("reports files moved into excluded folders as deleted and reads files moved out", async () => {
+  // Value: protects=the change feed holding a file moved into an excluded folder (also through a folder moved in
+  // on the same page) for the owner's confirm, and bringing back one moved out; fails_when=a move is ignored,
+  // reads as a plain update, or counts as a deletion or a missing file: it is there.
+  it("holds files moved into excluded folders for the scope change's confirm and reads files moved out", async () => {
     const delta = JSON.stringify({ v: 1, mode: "delta", token: "tok-1", pageToken: null, since: null, listedAt: new Date(T0).toISOString(), incomplete: false, formats: EXTRACT_FORMATS_REVISION });
     const w: World = {
       lookups: [], folders: { docs: [], moved: ["docs"] },
@@ -194,12 +195,14 @@ describe("google drive folder exclusion", () => {
     const r = ok(await page(w, { drive_excluded_folders: ["code"] }, { cursor: delta }));
     expect(listed(r)).toEqual(["gdrive:out"]);
     // The folder is named too, as driveAllowed does; it never had an item, so the engine ignores it.
-    expect([...(r.deletions ?? [])].sort()).toEqual(["gdrive:in", "gdrive:inside", "gdrive:moved"]);
+    // Folders are never excluded without a scope change; with none to confirm, the files stay as they are.
+    expect([...(r.seen ?? [])].sort()).toEqual(["gdrive:in", "gdrive:inside", "gdrive:moved"]);
+    expect([r.deletions, r.missing, r.scopeDeletions]).toEqual([[], [], undefined]);
     expect(w.lookups).not.toContain("moved");
 
-    // Under a scope change, they are held for its confirm instead of deleted.
+    // Under a scope change, they are held for its confirm.
     const held = ok(await page(w, { drive_excluded_folders: ["code"], drive_scope_revision: 4 }, { cursor: JSON.stringify({ ...JSON.parse(delta), scope: 4 }) }));
-    expect(held.deletions).toEqual([]);
+    expect([held.deletions, held.missing]).toEqual([[], []]);
     expect(held.scopeDeletions!.revision).toBe(4);
     expect([...held.scopeDeletions!.ids].sort()).toEqual(["gdrive:in", "gdrive:inside", "gdrive:moved"]);
   });

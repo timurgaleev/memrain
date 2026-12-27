@@ -953,30 +953,32 @@ try {
     assert.equal(await page.locator(".account-meta").count(), 0, "the cap warning shows without opening Manage");
     assert.equal(await page.locator(".account-group .panel-title").first().textContent(), "Connected by Erin Example");
   });
-  await check("Deletions a sync run held wait for the owner to confirm them", "connections", async (page) => {
-    automation.reset(scenario({ accounts: [account({ held_deletes: 2, held_items: 1 })] }));
-    await page.getByText("2 items are gone at Google.", { exact: false }).waitFor();
-    await page.getByRole("button", { name: "Delete the 2 items…" }).click();
-    await page.getByRole("dialog").getByRole("button", { name: "Delete 2 items" }).click();
-    await page.waitForFunction(() => !document.body.textContent?.includes("2 items are gone at Google"));
-    assert.deepEqual(automation.posts.map((p) => p.path), [`/admin/api/connectors/accounts/${account().id}/deletions/confirm`]);
+  await check("Pages Memrain can no longer open wait for the owner, who removes them after a yes", "connections", async (page) => {
+    automation.reset(scenario({ accounts: [account({ held: { lost: 2 }, held_items: 1 })] }));
+    await page.getByText("2 items at Google can no longer be opened.", { exact: false }).waitFor();
+    await page.getByRole("button", { name: "Remove 2 items…" }).click();
+    const dialog = page.getByRole("dialog", { name: "Remove 2 items?" });
+    await dialog.getByText("They can be restored for 30 days.", { exact: false }).waitFor();
+    await dialog.getByRole("button", { name: "Remove 2 items" }).click();
+    await page.getByText("The next sync removes 2 items", { exact: false }).waitFor();
+    await page.waitForFunction(() => !document.body.textContent?.includes("can no longer be opened"));
+    assert.deepEqual(automation.posts, [{ path: `/admin/api/connectors/accounts/${account().id}/deletions/confirm`, body: { kind: "lost", count: 2, digest: "lost-2" } }]);
   });
-  await check("Held deletions that grew while the owner looked are shown again, not settled", "connections", async (page) => {
-    automation.reset(scenario({ accounts: [account({ held_deletes: 2 })] }));
-    const held = automation.state.connectors.accounts[0]!;
-    const again = page.getByText("More changes arrived while you were looking. The number is updated; check it and choose again.");
-    await page.getByRole("button", { name: "Delete the 2 items" }).click();
-    held.held_deletes = 5;
-    await page.getByRole("dialog").getByRole("button", { name: "Delete 2 items" }).click();
-    await again.waitFor();
-    await page.getByRole("button", { name: "Delete the 5 items" }).waitFor();
-    held.held_deletes = 6;
+  await check("Held deletions that changed while the owner looked are shown again, not settled", "connections", async (page) => {
+    automation.reset(scenario({ accounts: [account({ held: { lost: 2 } })] }));
+    const a = automation.state.connectors.accounts[0]!;
+    await page.getByRole("button", { name: "Remove 2 items…" }).click();
+    a.held = { lost: 5 };
+    await page.getByRole("dialog").getByRole("button", { name: "Remove 2 items" }).click();
+    await page.getByRole("alert").getByText("This changed while you were looking: 5 items now.", { exact: false }).waitFor();
+    await page.getByRole("button", { name: "Remove 5 items…" }).waitFor();
+    a.held = { lost: 6 };
     await page.getByRole("button", { name: "Keep them" }).click();
-    await page.getByRole("button", { name: "Delete the 6 items" }).waitFor();
-    await again.waitFor();
+    await page.getByRole("alert").getByText("6 items now", { exact: false }).waitFor();
+    await page.getByRole("button", { name: "Remove 6 items…" }).waitFor();
     await page.getByRole("button", { name: "Keep them" }).click();
-    await page.getByText("Kept 6 items.", { exact: false }).waitFor();
-    assert.deepEqual(automation.posts.map((p) => [p.path.split("/").pop(), p.body]), [["confirm", { count: 2 }], ["reject", { count: 5 }], ["reject", { count: 6 }]]);
+    await page.getByText("Kept 6 items", { exact: false }).waitFor();
+    assert.deepEqual(automation.posts.map((p) => [p.path.split("/").pop(), (p.body as { count: number }).count]), [["confirm", 2], ["reject", 5], ["reject", 6]]);
   });
   await check("With connectors off, connecting waits while sync switches still work", "connections", async (page) => {
     automation.reset(scenario({ enabled: false, reason: "MEMRAIN_CONNECTORS_ENABLED is not set", accounts: [account({ status: "needs_reconnect" })] }));

@@ -17,8 +17,7 @@
  *     see past its first horizon. Once a week, and whenever Graph has lost
  *     the round's state (410, or syncStateNotFound and friends), the adapter
  *     re-lists a fresh window; once through, every stored event of the
- *     calendar it did not touch is deleted as gone upstream, under the
- *     engine's mass-delete guard.
+ *     calendar it did not touch is missing, and asked about by its id.
  *   - A longer history or keep time chosen later moves the floor back, by a
  *     relist started at once instead of within the week (CalendarReach in
  *     google/calendar.ts), under the backfill caps. The cursor keeps how far
@@ -36,11 +35,16 @@
  *     WHOLE_HOURLY_DAYS is listed whole once a day; the listings between
  *     cover the last RECENT_DAYS and what is ahead, and delete nothing: an
  *     event missing there may have moved to an earlier day.
- *   - `@removed` and `isCancelled` report an event deleted upstream; the
- *     engine routes it through the upstream deletion path (a recoverable soft
- *     delete) and its guard. Graph also reports under `@removed` events that
- *     left the window; their pages go too, and come back when a relist sees
- *     them inside it again.
+ *   - `isCancelled` reports an event as cancelled; the engine routes it
+ *     through the upstream deletion path (a recoverable soft delete) and its
+ *     guard. `@removed` says less: Graph reports under it events that left
+ *     the window as well as deleted ones, so such an event is missing.
+ *   - A missing event is asked about by its id (proveGone). The account's own
+ *     calendars are the only ones read, so a 404 there, while the calendar
+ *     itself answers, is a deletion; an event outside the window answers and
+ *     keeps its page. An event of a calendar that is no longer selected
+ *     cannot be asked about (its id holds a hash of the calendar's), so it is
+ *     the person's to decide.
  *   - A calendar view expands a recurring series into occurrences. A series
  *     is still one page, as Google's: an occurrence or exception names its
  *     series, whose master is fetched once per run and rendered with its
@@ -73,6 +77,7 @@ import { ownAddresses, refScope, shortHash, type CalendarAttendee, type Calendar
 import type { Engine } from "../../engine/interface.ts";
 import type { ItemBudget, PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
 import type { AdapterContext } from "../providers.ts";
+import { containerOpen, proofRefusal, type ContainerVerdict, type ProofContext, type ProofVerdict } from "../settle-held.ts";
 import { calendarOfItem, calendarOrder, CalendarReach, lastActive, listedWindow, newestOccurrences, selectedCalendars, type GoogleCalendarEntry, type ListedWindow, type Occurrences } from "../google/calendar.ts";
 import { graphGet, graphLinkPath, isGraphPath, isSyncStateLost } from "./graph-client.ts";
 
@@ -487,7 +492,7 @@ class Adapter implements SyncAdapter {
     return this.fullPass(new Date(this.reach.firstFloor()).toISOString(), null, {});
   }
 
-  /** A new round over a fresh window, as far back as is wanted by now; once through, whatever it did not touch is gone upstream. */
+  /** A new round over a fresh window, as far back as is wanted by now; once through, whatever it did not touch is missing. */
   private relist(st: PassState): PassState {
     // Set early so a touch stamped after a small clock step back still reads as seen.
     const since = new Date(this.now() - RECONCILE_CLOCK_MARGIN_MS).toISOString();
@@ -588,6 +593,7 @@ class Adapter implements SyncAdapter {
 
     const items: SyncItem[] = [];
     const deletions = new Set<string>();
+    const missing = new Set<string>();
     // Listed but older than what is kept: there all the same, not gone.
     const seen: string[] = [];
     const touchedSeries = new Set<string>();
@@ -595,7 +601,7 @@ class Adapter implements SyncAdapter {
       const id = str(ev.id);
       if (id === null) continue;
       if (ev["@removed"] !== undefined) {
-        deletions.add(itemKey(calendarId, id));
+        missing.add(itemKey(calendarId, id));
         continue;
       }
       const master = str(ev.seriesMasterId);
@@ -619,7 +625,7 @@ class Adapter implements SyncAdapter {
     }
     for (const seriesId of touchedSeries) {
       const key = itemKey(calendarId, seriesId);
-      if (deletions.has(key) || this.seriesDone.has(key)) continue;
+      if (deletions.has(key) || missing.has(key) || this.seriesDone.has(key)) continue;
       this.seriesDone.add(key);
       const out = await this.reloadSeries(client, calendarId, seriesId, lo, st.timeMax ?? this.horizon());
       if (out === null) {
@@ -628,8 +634,10 @@ class Adapter implements SyncAdapter {
       }
       if ("response" in out) return { ok: false, response: out.response };
       if ("deleted" in out) deletions.add(out.deleted);
+      else if ("missing" in out) missing.add(out.missing);
       else items.push(out);
     }
+    const gone = { deletions: [...deletions], missing: [...missing] };
 
     // What was active only before the last listing's start may have been deleted by age.
     const before = full && st.listedFrom !== undefined ? Date.parse(st.listedFrom) : Number.NEGATIVE_INFINITY;
@@ -639,17 +647,17 @@ class Adapter implements SyncAdapter {
     if (nextRaw !== undefined) {
       const next = graphLinkPath(nextRaw);
       if (next === null) return invalid(res, "calendar view delta (next link off Graph or too long)");
-      return { ok: true, items: written, deletions: [...deletions], seen, checkpoint: JSON.stringify({ ...st, link: next, atRest: false }), done: false };
+      return { ok: true, items: written, ...gone, seen, checkpoint: JSON.stringify({ ...st, link: next, atRest: false }), done: false };
     }
     const partEnd = this.partEnd(st);
     if (partEnd !== null) {
-      return { ok: true, items: written, deletions: [...deletions], seen, checkpoint: JSON.stringify({ ...st, link: null, part: partEnd }), done: false };
+      return { ok: true, items: written, ...gone, seen, checkpoint: JSON.stringify({ ...st, link: null, part: partEnd }), done: false };
     }
     // Graph was asked for the window only: an event that ended before it is missing from the list, not from the calendar.
     const reconcile = full && st.since !== null && st.recentFrom === undefined
       ? { prefix: `${calendarKey(calendarId)}:`, unseenSince: st.since, activeSince: st.passFrom ?? new Date(lo).toISOString() }
       : null;
-    const through = { items: written, deletions: [...deletions], seen, cleared: [`calendar:${calendarKey(calendarId)}`], ...(reconcile ? { reconcile } : {}) };
+    const through = { items: written, ...gone, seen, cleared: [`calendar:${calendarKey(calendarId)}`], ...(reconcile ? { reconcile } : {}) };
     const { part: _part, passFrom, recentFrom, wholeAt, listedFrom: _listed, ...pass } = st;
     const reached: ListedWindow = !full || recentFrom !== undefined ? this.reach.listedFrom(st, true) : passFrom === undefined ? {} : { listedFrom: passFrom };
     if (listed) {
@@ -682,12 +690,36 @@ class Adapter implements SyncAdapter {
     const { calendarId, eventId } = named;
     const lo = this.windowLo(st);
     const res = await graphGet(client, `${calendarBase(calendarId)}/events/${encodeURIComponent(eventId)}`, { prefer: OUTLOOK_PREFER, maxBytes: GRAPH_MAX_RESPONSE_BYTES });
-    if (res.class !== "ok") return { kind: "failed", response: res };
+    if (res.class !== "ok") return proofRefusal(res) === null ? { kind: "missing" } : { kind: "failed", response: res };
     const ev = res.body;
     if (!isRecord(ev) || str(ev.id) === null) return { kind: "failed", response: { ...res, class: "challenge", body: null, error: "unexpected event response" } };
     if (ev.isCancelled === true) return { kind: "deleted" };
-    if (ev.type === "seriesMaster") return refetchOutcome(await this.reloadSeries(client, calendarId, eventId, lo, st.timeMax ?? this.horizon()));
+    if (ev.type === "seriesMaster") {
+      const out = await this.reloadSeries(client, calendarId, eventId, lo, st.timeMax ?? this.horizon());
+      return out !== null && "missing" in out ? { kind: "missing" } : refetchOutcome(out);
+    }
     return refetchOutcome(endsBefore(ev, lo) ? null : this.renderItem(calendarId, ev, version(ev)));
+  }
+
+  containerKey({ externalId }: ProofContext): string {
+    return externalId.split(":")[0]!;
+  }
+
+  async proveContainer({ client, externalId }: ProofContext): Promise<ContainerVerdict> {
+    const named = calendarOfItem(externalId, this.calendars.values(), calendarKey);
+    // No calendar to ask: proveGone says so for each of its events.
+    if (named === null) return { verdict: "open" };
+    const path = named.calendarId === "primary" ? "/v1.0/me/calendar" : calendarBase(named.calendarId);
+    return containerOpen(await graphGet(client, `${path}?$select=id`, { prefer: OUTLOOK_PREFER }));
+  }
+
+  async proveGone({ client, externalId }: ProofContext): Promise<ProofVerdict> {
+    const named = calendarOfItem(externalId, this.calendars.values(), calendarKey);
+    if (named === null || named.eventId === null) return { verdict: "no_access" };
+    const res = await graphGet(client, `${calendarBase(named.calendarId)}/events/${encodeURIComponent(named.eventId)}?$select=id,isCancelled`, { prefer: OUTLOOK_PREFER });
+    const refused = proofRefusal(res);
+    if (refused !== null) return refused;
+    return { verdict: res.class !== "ok" || (isRecord(res.body) && res.body.isCancelled === true) ? "gone" : "alive" };
   }
 
   private renderItem(calendarId: string, ev: Json, ver: string | null, occurrences?: { list: CalendarOccurrence[]; truncated: boolean }): SyncItem {
@@ -705,18 +737,18 @@ class Adapter implements SyncAdapter {
     }
   }
 
-  /** A series' page again from its master and its occurrences in the window, or its deletion. */
+  /** A series' page again from its master and its occurrences in the window, or that it is cancelled or not found. */
   private async reloadSeries(
     client: ConnectorClient,
     calendarId: string,
     seriesId: string,
     lo: number,
     hi: string,
-  ): Promise<SyncItem | { deleted: string } | { response: ConnectorResponse } | null> {
+  ): Promise<SyncItem | { deleted: string } | { missing: string } | { response: ConnectorResponse } | null> {
     const key = itemKey(calendarId, seriesId);
     const base = `${calendarBase(calendarId)}/events/${encodeURIComponent(seriesId)}`;
     const res = await graphGet(client, base, { prefer: OUTLOOK_PREFER, maxBytes: GRAPH_MAX_RESPONSE_BYTES });
-    if (res.status === 404 || res.status === 410) return { deleted: key };
+    if (res.status === 404 || res.status === 410) return { missing: key };
     if (res.class !== "ok") {
       if (res.class !== "forbidden") return { response: res };
       return { externalId: key, version: null, failure: { code: "series_unavailable", message: res.error ?? "series unavailable" } };

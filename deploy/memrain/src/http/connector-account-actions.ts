@@ -3,21 +3,25 @@
  * (admin-connectors.ts), on an account the caller already checked.
  *
  *   retryHeld           makes the held items due now
- *   confirmDeletions    {count} lets the next run apply the deletions waiting for a yes
- *   keepDeletions       {count?} refuses them: the pages stay
+ *   heldDeletions       the held deletions by kind, each with the digest an answer sends back, and what can still be restored
+ *   confirmDeletions    {kind, count, digest} lets the next run remove the pages of that kind, as they were shown
+ *   keepDeletions       {kind, count, digest} refuses that: the pages stay
+ *   bringBack           {count, digest} restores the pages that went because they were deleted at the service, up to RESTORE_FOR_MS;
+ *                       `remaining` and `digest` are the next request's
  *   previewAccountData  counts what the account brought in, with a `plan_hash`
  *   deleteAccountData   {confirm_label, plan_hash} deletes exactly that, once the account is disconnected
  *
  * Each one that writes first locks the account and checks it again through
  * `by`, in the transaction that changes its sync state and leaves the audit row
- * `by` writes; only the pages of a delete go afterwards, one transaction each.
+ * `by` writes; only the pages of a delete, or of a restore, go one transaction each.
  * Each refusal is a code in `error`, with a `message` for the page.
  */
 import { listAccounts, type ConnectorAccount } from "../core/connectors/accounts.ts";
+import { bringBackRemoved, removedUpstream } from "../core/connectors/bring-back.ts";
 import { PLAN_HASH_RE } from "../core/connectors/contacts-preview.ts";
 import { accountRef, refScope } from "../core/connectors/model.ts";
 import { deleteAllConnectorData, previewConnectorData } from "../core/connectors/retention.ts";
-import { confirmHeldDeletes, forgetSyncState, rejectHeldDeletes, retryHeldItems } from "../core/connectors/sync-store.ts";
+import { confirmHeld, forgetSyncState, heldByKind, keepHeld, retryHeldItems, type HeldCounts, type HeldSet } from "../core/connectors/sync-store.ts";
 import type { Engine } from "../core/engine/interface.ts";
 import { OperationError } from "../core/operation-error.ts";
 import type { PickerDeps } from "./connector-pickers.ts";
@@ -67,41 +71,72 @@ export async function retryHeld(account: ConnectorAccount, deps: PickerDeps, by:
   });
 }
 
-/** Thrown out of the settling transaction, so that nothing of it commits. */
-class StaleCount extends Error {}
+/** How many held deletions of an account wait for a person: what a list shows beside it. Those being checked wait for nobody. */
+export const waitingDeletes = (held: HeldCounts | undefined): number => (held === undefined ? 0 : held.lost + held.scope + held.aged);
 
-/**
- * Settle the deletions waiting for a yes or a no. With `count`, the number the
- * page showed, only when exactly that many were settled: a sync can hold more
- * between the page and the click. Without it, which only keeping them allows,
- * whatever waits now.
- */
+export async function heldDeletions(account: ConnectorAccount, deps: PickerDeps): Promise<Response> {
+  const engine = deps.storage.engine();
+  const removed = await removedUpstream(engine, account);
+  return json({ ...await heldByKind(engine, account.id), removed: removed && { count: removed.count, digest: removed.digest, until: removed.until } });
+}
+
+/** The kinds answered here; a folder change has its own preview and confirm (connector-drive-pickers.ts). */
+const ANSWERED = ["checking", "lost", "aged"] as const;
+const DIGEST_RE = /^[0-9a-f]{64}$/;
+const RELOAD = { error: "invalid_body", message: "Reload the page, then choose again." };
+
+/** The items a page showed, as it sends them back. */
+function shownSet(body: Body): HeldSet | null {
+  const { count, digest } = body ?? {};
+  return typeof count === "number" && Number.isSafeInteger(count) && typeof digest === "string" && DIGEST_RE.test(digest) ? { count, digest } : null;
+}
+
+/** Settle the held deletions of one kind, only while they are the very items the page showed: a sync can hold others between the page and the click. */
 async function settleDeletions(
-  account: ConnectorAccount, deps: PickerDeps, body: Body, by: AccountActor,
-  settle: (tx: Engine, accountId: string) => Promise<number>, as: "confirmed" | "kept",
+  account: ConnectorAccount, deps: PickerDeps, body: Body, by: AccountActor, settle: typeof confirmHeld, as: "confirmed" | "kept",
 ): Promise<Response> {
-  if (!body) return json({ error: "invalid body" }, 400);
-  if (as === "confirmed" && typeof body.count !== "number") return json({ error: "count is required" }, 400);
-  try {
-    return await deps.storage.engine().transaction(async (tx) => {
-      if (await by.lock(tx) === null) return json(ACCOUNT_NOT_FOUND, 404);
-      const settled = await settle(tx, account.id);
-      if (body.count !== undefined && body.count !== settled) throw new StaleCount();
-      await by.audit(tx, { [as]: settled });
-      return json({ ok: true, [as]: settled });
-    });
-  } catch (e) {
-    if (e instanceof StaleCount) return json(STALE_PREVIEW, 409);
-    throw e;
-  }
+  const kind = ANSWERED.find((k) => k === body?.kind);
+  const shown = shownSet(body);
+  if (kind === undefined || shown === null) return json(RELOAD, 400);
+  return deps.storage.engine().transaction(async (tx) => {
+    if (await by.lock(tx) === null) return json(ACCOUNT_NOT_FOUND, 404);
+    const settled = await settle(tx, account.id, kind, shown);
+    if (settled === null) return json({ ...STALE_PREVIEW, count: (await heldByKind(tx, account.id))[kind].count }, 409);
+    await by.audit(tx, { kind, [as]: settled });
+    return json({ ok: true, [as]: settled });
+  });
 }
 
 export function confirmDeletions(account: ConnectorAccount, deps: PickerDeps, body: Body, by: AccountActor): Promise<Response> {
-  return settleDeletions(account, deps, body, by, confirmHeldDeletes, "confirmed");
+  return settleDeletions(account, deps, body, by, confirmHeld, "confirmed");
 }
 
 export function keepDeletions(account: ConnectorAccount, deps: PickerDeps, body: Body, by: AccountActor): Promise<Response> {
-  return settleDeletions(account, deps, body, by, rejectHeldDeletes, "kept");
+  return settleDeletions(account, deps, body, by, keepHeld, "kept");
+}
+
+/** How long one request restores pages before it leaves the rest to the next one. */
+const RESTORE_FOR_MS = 20_000;
+
+/** Bring back the pages that went because their items were deleted at the service. It reads nothing at the provider, so it needs neither a live connection nor a fresh passkey. */
+export async function bringBack(account: ConnectorAccount, deps: PickerDeps, body: Body, by: AccountActor): Promise<Response> {
+  const shown = shownSet(body);
+  if (shown === null) return json(RELOAD, 400);
+  const engine = deps.storage.engine();
+  if (await engine.transaction((tx) => by.lock(tx)) === null) return json(ACCOUNT_NOT_FOUND, 404);
+  let done: Awaited<ReturnType<typeof bringBackRemoved>>;
+  try {
+    done = await bringBackRemoved(deps.storage, account, shown, { deadline: Date.now() + RESTORE_FOR_MS, mine: async (tx) => await by.lock(tx) !== null });
+  } catch (e) {
+    if (e instanceof OperationError) return operationRefused(e);
+    throw e;
+  }
+  if (done === null) return json({ ...STALE_PREVIEW, count: (await removedUpstream(engine, account))?.count ?? 0 }, 409);
+  const { restored, left } = done;
+  // The pages are back: a row that cannot be written must not read as a restore that failed.
+  await engine.transaction((tx) => by.audit(tx, { restored, remaining: left.count }))
+    .catch((e: unknown) => console.error("[connector-account-actions] restore audit failed:", e instanceof Error ? e.name : "error"));
+  return json({ ok: true, restored, remaining: left.count, digest: left.digest });
 }
 
 /** The pages an account's connector wrote: those of its source under its ref. */

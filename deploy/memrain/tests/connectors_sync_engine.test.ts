@@ -25,12 +25,12 @@ import {
   type SyncItem,
 } from "../src/core/connectors/sync-engine.ts";
 import {
-  confirmHeldDeletes,
+  confirmHeld,
   dueHeldItems,
   HOLD_RETRY_MAX,
-  markUnseenDeletesPending,
+  keepHeld,
+  markUnseenMissing,
   readCursor,
-  rejectHeldDeletes,
   settledItemVersions,
   retryHeldItems,
   writeCursor,
@@ -42,6 +42,7 @@ import { toSyncAccount } from "../src/core/connectors/runtime.ts";
 import { acquireWorkerLock } from "../src/core/jobs/worker-lock.ts";
 import { logSpend } from "../src/core/budget.ts";
 import { deterministicEmbed } from "./det-embed.ts";
+import { answerHeld } from "./helpers/held-deletes.ts";
 import { fakeClock, replay, type Recorded } from "./github-recorded.ts";
 import type { Storage } from "../src/core/storage.ts";
 
@@ -204,9 +205,9 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect((await itemRow(db.storage, "b"))?.held_reason).toBeNull();
       // A retention hold is not an item failing: no held-items notice.
       expect(await openNotices(db.storage)).toEqual([]);
-      // Gone from a full relisting, a kept item is an upstream deletion like any other.
-      expect(await markUnseenDeletesPending(db.storage.engine(), ACCOUNT_ID, "a", new Date(Date.now() + 3_600_000), new Date())).toBe(1);
-      expect((await itemRow(db.storage, "a"))?.held_reason).toBe("delete_pending");
+      // Missing from a full relisting, a kept item waits for the provider's answer like any other.
+      expect(await markUnseenMissing(db.storage.engine(), ACCOUNT_ID, "a", new Date(Date.now() + 3_600_000), new Date())).toBe(1);
+      expect((await itemRow(db.storage, "a"))?.held_reason).toBe("mass_delete");
     } finally { await db.close(); }
   });
 
@@ -482,7 +483,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await runConnectorSync(db.storage, account(), harness([wirePage([], "c2", false, ["i0", "i1", "i2"])], NO_FLOOR).deps);
       expect((await itemRow(db.storage, "i0"))?.held_reason).toBe("mass_delete");
 
-      expect(await confirmHeldDeletes(db.storage.engine(), ACCOUNT_ID)).toBe(3);
+      expect(await answerHeld(db.storage.engine(), ACCOUNT_ID, confirmHeld)).toBe(3);
       expect(await openNotices(db.storage)).toEqual([]);
       const confirmed = harness([wirePage([], "c3")]);
       const r = await runConnectorSync(db.storage, account(), confirmed.deps);
@@ -491,8 +492,10 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect((await itemRow(db.storage, "i0"))?.held_reason).toBeNull();
 
       await runConnectorSync(db.storage, account(), harness([wirePage([], "c4", false, ["i3", "i4"])], NO_FLOOR).deps);
-      expect(await rejectHeldDeletes(db.storage.engine(), ACCOUNT_ID)).toBe(2);
-      expect(await itemRow(db.storage, "i3")).toMatchObject({ held_reason: null, deleted_upstream_at: null });
+      expect(await answerHeld(db.storage.engine(), ACCOUNT_ID, keepHeld)).toBe(2);
+      // Kept: its deletion stands, so that no relisting marks it again.
+      expect((await itemRow(db.storage, "i3"))?.deleted_upstream_at).not.toBeNull();
+      expect(await openNotices(db.storage)).toEqual([]);
       const after = harness([wirePage([], "c5")]);
       await runConnectorSync(db.storage, account(), after.deps);
       expect(after.deleted).toEqual([]);

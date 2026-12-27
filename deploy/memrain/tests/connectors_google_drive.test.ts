@@ -16,6 +16,7 @@ import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { makeCfb } from "./helpers/cfb.ts";
+import { answerHeld } from "./helpers/held-deletes.ts";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { GOOGLE_ACCESS_TOKEN, GOOGLE_FIXTURES } from "./helpers/google-calendar-fake.ts";
 import { registerSource } from "../src/core/sources.ts";
@@ -24,7 +25,7 @@ import { getAccount, setAccountEnabled, type ConnectorAccount } from "../src/cor
 import { completeConnect, connectorCallbackUri, startConnect, type ConnectDeps } from "../src/core/connectors/oauth-connect.ts";
 import { builtinProviders, ProviderRegistry } from "../src/core/connectors/providers.ts";
 import type { FetchFn } from "../src/core/connectors/client.ts";
-import { claimDelete, confirmScopeDeletes, heldDeleteCount, priorSkip, readCursor, rejectHeldDeletes, scopeHeldPreview, writeCursor } from "../src/core/connectors/sync-store.ts";
+import { claimDelete, confirmScopeDeletes, heldCounts, keepHeld, priorSkip, readCursor, scopeHeldPreview, writeCursor } from "../src/core/connectors/sync-store.ts";
 import { EXTRACT_FORMATS_REVISION } from "../src/core/file-extract.ts";
 import { runConnectorSync, type SyncAccount } from "../src/core/connectors/sync-engine.ts";
 import { connectorRuntime } from "../src/core/connectors/runtime.ts";
@@ -96,6 +97,8 @@ interface DriveWorld {
   incompleteSearch?: boolean;
   /** Every listing page answers this body verbatim instead. */
   listReply?: Json;
+  /** Files in the trash: no listing names them, and files.get says so. Any other file that is not listed answers 404, as one no longer shared does. */
+  trashed?: Set<string>;
 }
 
 function file(id: string, name: string, mimeType: string, extra: Json = {}): Json {
@@ -123,6 +126,9 @@ function driveFetch(world: DriveWorld): FetchFn {
     if (new Headers(init.headers).get("authorization") !== `Bearer ${GOOGLE_ACCESS_TOKEN}`) return Response.json({}, { status: 401 });
     const p = url.pathname;
     if (p === "/drive/v3/changes/startPageToken") return Response.json({ kind: "drive#startPageToken", startPageToken: world.start });
+    if (p === "/drive/v3/about") return Response.json({ kind: "drive#about" });
+    const drive = /^\/drive\/v3\/drives\/([^/]+)$/.exec(p);
+    if (drive) return Response.json({ id: drive[1] });
     if (p === "/drive/v3/files") {
       const token = url.searchParams.get("pageToken");
       const failure = world.listFailure?.[token ?? ""];
@@ -144,7 +150,8 @@ function driveFetch(world: DriveWorld): FetchFn {
       const key = m[2] ? `${decodeURIComponent(m[1]!)}@${url.searchParams.get("mimeType")}` : decodeURIComponent(m[1]!);
       if (!m[2] && url.searchParams.get("alt") !== "media") {
         // files.get: the file's metadata.
-        const meta = world.files.find(f => f.id === decodeURIComponent(m[1]!));
+        const id = decodeURIComponent(m[1]!);
+        const meta = world.trashed?.has(id) ? { id, trashed: true } : world.files.find(f => f.id === id);
         return meta === undefined ? Response.json({ error: { code: 404, errors: [{ reason: "notFound" }] } }, { status: 404 }) : Response.json(meta);
       }
       const c = world.content[key];
@@ -189,7 +196,9 @@ function firstWorld(): DriveWorld {
 const itemKey = (id: string) => `gdrive:${id}`;
 const pageSlug = (id: string) => `drive/${accountRef(OWNER, "google")}/${shortHash(`file:google_drive:${itemKey(id)}`)}`;
 /** The Drive calls that fetched a file's content, by file id. */
-const fetchedIds = (calls: readonly Call[]) =>
+const fetchedIds = (calls: readonly Call[]) => askedIds(calls.filter(c => c.url.pathname.endsWith("/export") || c.url.searchParams.get("alt") === "media"));
+/** Those that named one file or folder, by its id. */
+const askedIds = (calls: readonly Call[]) =>
   calls.map(c => /^\/drive\/v3\/files\/([^/]+)/.exec(c.url.pathname)?.[1]).filter((id): id is string => id !== undefined);
 
 function syncAccount(config: Json = {}, services: string[] = ["drive"]): SyncAccount {
@@ -285,6 +294,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
   const cursorOf = async (e: Engine, accountId: string) => parseDriveCursor(await readCursor(e, accountId, DRIVE_STREAM));
   const live = (e: Engine, id: string) => count(e, `SELECT count(*)::int AS n FROM pages WHERE slug = $1 AND deleted_at IS NULL`, [pageSlug(id)]);
   const softDeleted = (e: Engine, id: string) => count(e, `SELECT count(*)::int AS n FROM pages WHERE slug = $1 AND deleted_at IS NOT NULL`, [pageSlug(id)]);
+  const proofState = async (e: Engine, accountId: string, id: string) =>
+    (await e.query<{ proof_state: string | null }>(`SELECT proof_state FROM connector_items WHERE account_id = $1 AND external_id = $2`, [accountId, itemKey(id)])).rows[0]?.proof_state;
   const bodyOf = async (e: Engine, id: string) =>
     (await e.query<{ markdown_body: string }>(`SELECT markdown_body FROM pages WHERE slug = $1`, [pageSlug(id)])).rows[0]?.markdown_body ?? "";
 
@@ -316,9 +327,10 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
   });
 
   // Value: protects=the first listing, the change feed and the weekly relist each leave the brain matching the
-  // drive (pages written, updated, soft-deleted; refusals recorded with a reason) with GET requests only and no
-  // download of an unchanged file; fails_when=any of those paths writes, skips or deletes the wrong file, or the
-  // adapter sends a non-GET request.
+  // drive (pages written, updated, soft-deleted once trashed, kept when only the access to them ended; refusals
+  // recorded with a reason) with GET requests only and no download of an unchanged file; fails_when=any of those
+  // paths writes, skips or deletes the wrong file, one unshared file loses its page, or the adapter sends a
+  // non-GET request.
   it("lists, follows changes, relists, and only ever reads", async () => {
     const db = await open();
     try {
@@ -377,26 +389,31 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
           { changeType: "file", fileId: "docx1", removed: false, file: { ...world.files[4]!, trashed: true } },
         ],
       };
+      world.files = world.files.filter(f => f.id !== "pdf1");
       methods.push(...world.calls.map(c => c.method));
       world.calls.length = 0;
       const delta = await run(db.storage, world, account.id, T0 + DAY);
       expect(delta.status).toBe("success");
       expect(await bodyOf(e, "doc1")).toContain("The connector shipped.");
-      expect(await softDeleted(e, "pdf1")).toBe(1);
+      // Google does not say why pdf1 went, and answers 404 for it: access may be all that ended, so its page stays.
+      expect(await live(e, "pdf1")).toBe(1);
+      expect(await proofState(e, account.id, "pdf1")).toBe("access_lost");
       expect(await softDeleted(e, "docx1")).toBe(1);
       expect(await live(e, "sheet1")).toBe(1);
       expect(fetchedIds(world.calls)).toEqual(["doc1"]);
       expect(await cursorOf(e, account.id)).toMatchObject({ mode: "delta", token: "start-token-200" });
 
-      // A week on, the relist: the HTML file is gone without a change saying so (access lost).
-      world.files = [edited, world.files[1]!, world.files[2]!];
+      // A week on, the relist: two files are gone without a change saying so, the deck to the trash and the HTML file for lost access.
+      world.files = [edited, world.files[1]!];
+      world.trashed = new Set(["deck1"]);
       world.changes["start-token-200"] = { newStartPageToken: "start-token-200", changes: [] };
       methods.push(...world.calls.map(c => c.method));
       world.calls.length = 0;
       const relist = await run(db.storage, world, account.id, T0 + 8 * DAY);
       expect(relist.status).toBe("success");
-      expect(await softDeleted(e, "html1")).toBe(1);
-      for (const id of ["doc1", "sheet1", "deck1"]) expect(await live(e, id)).toBe(1);
+      expect(await softDeleted(e, "deck1")).toBe(1);
+      expect(await proofState(e, account.id, "html1")).toBe("access_lost");
+      for (const id of ["doc1", "sheet1", "html1", "pdf1"]) expect(await live(e, id)).toBe(1);
       // Unchanged files are not exported or downloaded again.
       expect(fetchedIds(world.calls)).toEqual([]);
       expect(await cursorOf(e, account.id)).toMatchObject({ mode: "delta", token: "start-token-200", listedAt: new Date(T0 + 8 * DAY).toISOString() });
@@ -614,8 +631,9 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(await live(e, "b")).toBe(1);
       expect(await cursorOf(e, account.id)).toMatchObject({ mode: "delta", listedAt: new Date(T0 + 2 * DAY).toISOString(), incomplete: false });
 
-      // A day later the relist comes again; complete this time, it deletes what Google no longer has.
+      // A day later the relist comes again; complete this time, it deletes what is in the trash.
       world.incompleteSearch = false;
+      world.trashed = new Set(["b"]);
       expect((await run(db.storage, world, account.id, T0 + 9 * DAY)).status).toBe("success");
       expect(await softDeleted(e, "b")).toBe(1);
       expect(await live(e, "a")).toBe(1);
@@ -639,10 +657,11 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(world.calls.some(c => c.url.pathname === "/drive/v3/files")).toBe(false);
       expect(await cursorOf(e, account.id)).toMatchObject({ mode: "delta", token: START });
 
-      // The token Google no longer takes: a fresh start token, then a relist that deletes what is gone.
+      // The token Google no longer takes: a fresh start token, then a relist that deletes what is in the trash.
       world.changes[START] = { status: 400, body: INVALID_PAGE_TOKEN };
       world.start = "start-token-900";
       world.files = [world.files[0]!];
+      world.trashed = new Set(["b"]);
       world.calls.length = 0;
       expect((await run(db.storage, world, account.id, T0 + 2 * DAY)).status).toBe("success");
       expect(world.calls.some(c => c.url.pathname === "/drive/v3/changes/startPageToken")).toBe(true);
@@ -672,6 +691,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       world.changes[START] = { status: 400, body: BARE_BAD_REQUEST };
       world.start = "start-token-900";
       world.files = [world.files[0]!];
+      world.trashed = new Set(["b"]);
       world.calls.length = 0;
       expect((await run(db.storage, world, account.id, T0 + DAY)).status).toBe("success");
       expect(await softDeleted(e, "b")).toBe(1);
@@ -840,6 +860,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         { ...world.files[0]!, mimeType: "application/pdf", size: String(64 * 1024 * 1024), modifiedTime: later },
         { ...world.files[1]!, mimeType: "image/png", modifiedTime: later },
       ];
+      world.trashed = new Set(["c"]);
       expect((await run(db.storage, world, account.id, T0 + 8 * DAY)).status).toBe("success");
       expect(await live(e, "a")).toBe(1);
       expect(await live(e, "b")).toBe(1);
@@ -847,8 +868,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
-  // Value: protects=a held file still listed keeps its page, and a held file a complete relist no longer lists is
-  // retired; fails_when=the reconcile skips held items (a gone file's page is kept forever) or retires a held file
+  // Value: protects=a held file still listed keeps its page, and a held file a complete relist no longer lists,
+  // which is in the trash, is retired; fails_when=the reconcile skips held items (a gone file's page is kept forever) or retires a held file
   // the relist did list while its hold was still waiting out its back-off.
   it("retires a held file a complete relist no longer lists, and keeps one it still lists", async () => {
     const db = await open();
@@ -867,6 +888,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await e.query(`UPDATE connector_items SET held_until = $2 WHERE account_id = $1 AND held_reason IS NOT NULL`,
         [account.id, new Date(T0 + 30 * DAY).toISOString()]);
       world.files = [heldA, world.files[2]!];
+      world.trashed = new Set(["b"]);
       expect((await run(db.storage, world, account.id, T0 + 16 * DAY)).status).toBe("success");
       expect(await live(e, "a")).toBe(1);
       expect(await softDeleted(e, "b")).toBe(1);
@@ -1147,6 +1169,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(await live(e, "a")).toBe(1);
 
       world.changes[START] = { newStartPageToken: "start-token-300", changes: [{ changeType: "file", fileId: "a", removed: true }] };
+      world.trashed = new Set(["a"]);
       expect((await run(db.storage, world, account.id, T0 + DAY)).status).toBe("success");
       expect(await softDeleted(e, "a")).toBe(1);
       expect(await count(e, `SELECT count(*)::int AS n FROM pages WHERE slug = 'notes/kept-copy'`)).toBe(0);
@@ -1192,6 +1215,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const { world, account } = await foldersSynced(db.storage);
       for (const id of ["a", "b", "c"]) expect(await live(e, id)).toBe(1);
       // A hold that is not this scope change's.
+      await e.query(`INSERT INTO pages (slug, type, title, markdown_body, content_hash) VALUES ($1, 'note', 'Other', 'Other', 'h')`, [pageSlug("other")]);
       await e.query(
         `INSERT INTO connector_items (account_id, external_id, page_slug, first_seen_at, last_seen_at, deleted_upstream_at, held_reason)
          VALUES ($1, $2, $3, $4, $4, $4, 'mass_delete')`,
@@ -1215,10 +1239,10 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(await count(e, `SELECT count(*)::int AS n FROM connector_notices WHERE account_id = $1 AND kind = 'mass_delete_held' AND resolved_at IS NULL`, [account.id])).toBe(1);
       expect(await heldFor(e, account.id, 1)).toBe(2);
       // The account-wide decision sees only the unrelated hold; a reject leaves the scope change's holds held.
-      expect(await heldDeleteCount(e, account.id)).toBe(1);
-      expect(await rejectHeldDeletes(e, account.id)).toBe(1);
+      expect((await heldCounts(e, [account.id])).get(account.id)).toMatchObject({ lost: 1, scope: 2 });
+      expect(await answerHeld(e, account.id, keepHeld)).toBe(1);
       expect(await heldState(e, account.id, "b")).toEqual({ held_reason: "mass_delete", scope_revision: 1 });
-      await e.query(`UPDATE connector_items SET held_reason = 'mass_delete', deleted_upstream_at = $3 WHERE account_id = $1 AND external_id = $2`,
+      await e.query(`UPDATE connector_items SET held_reason = 'mass_delete', deleted_upstream_at = $3, proof_state = NULL WHERE account_id = $1 AND external_id = $2`,
         [account.id, itemKey("other"), new Date(T0).toISOString()]);
 
       expect(await confirmAll(e, account.id, 1)).toBe(2);
@@ -1229,6 +1253,32 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(await heldState(e, account.id, "other")).toEqual({ held_reason: "mass_delete", scope_revision: null });
       // The unrelated holds still wait for the owner.
       expect(await count(e, `SELECT count(*)::int AS n FROM connector_notices WHERE account_id = $1 AND kind = 'mass_delete_held' AND resolved_at IS NULL`, [account.id])).toBe(1);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a file of a shared drive left out staying as the person chose for that drive, and any other one
+  // waiting for the confirm; fails_when=a change of such a file counts as a deletion, is asked about by its id, or
+  // undoes the choice to keep the drive's pages; why_new=the scope tests run without stored rows; seam=none
+  it("leaves the kept pages of a shared drive left out alone when its files change, and holds the others for the confirm", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const { world, account } = await syncedDocs(db.storage, ["a", "b"]);
+      const inDrive = world.files.map(f => ({ ...f, driveId: "0AAteam01", modifiedTime: "2026-11-20T09:00:00.000Z" }));
+      await changeDriveScope(e, account.id, ["code"], new Date(T0 + DAY));
+      expect((await run(db.storage, world, account.id, T0 + DAY)).status).toBe("success");
+      // What saving the drives without this one leaves, its pages kept.
+      await e.query(`UPDATE connector_accounts SET config = config || '{"shared_drives": []}'::jsonb WHERE id = $1`, [account.id]);
+      await e.query(`UPDATE connector_items SET last_error = 'left_out_kept' WHERE account_id = $1 AND external_id = $2`, [account.id, itemKey("a")]);
+      const token = (await cursorOf(e, account.id))!.token;
+      world.changes[token] = { newStartPageToken: token, changes: inDrive.map(f => ({ changeType: "file", fileId: String((f as { id?: unknown }).id), file: f })) };
+      world.calls.length = 0;
+      expect((await run(db.storage, world, account.id, T0 + 2 * DAY)).counts.deletions_applied).toBe(0);
+      expect(await heldState(e, account.id, "a")).toEqual({ held_reason: null, scope_revision: null });
+      expect(await count(e, `SELECT count(*)::int AS n FROM connector_items WHERE account_id = $1 AND last_error = 'left_out_kept'`, [account.id])).toBe(1);
+      expect(await heldState(e, account.id, "b")).toEqual({ held_reason: "mass_delete", scope_revision: 1 });
+      for (const id of ["a", "b"]) expect(await live(e, id)).toBe(1);
+      expect(askedIds(world.calls)).toEqual([]);
     } finally { await db.close(); }
   });
 
@@ -1441,7 +1491,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     try {
       const e = db.storage.engine();
       const { world, account } = await foldersSynced(db.storage);
-      const folders = () => fetchedIds(world.calls).filter((id) => ["keep", "code", "root0"].includes(id));
+      const folders = () => askedIds(world.calls).filter((id) => ["keep", "code", "root0"].includes(id));
       const asked = () => fetchedIds(world.calls.filter((c) => c.url.pathname.endsWith("/export")));
       // Nothing is excluded yet: no folder is asked for.
       expect(folders()).toEqual([]);

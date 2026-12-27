@@ -394,17 +394,16 @@ What happens on each run:
 4. **It treats the text as outside text** (section 9): secrets are redacted,
    and anything that reads like instructions to an AI is marked.
 5. **It follows deletions, carefully.** A mail you delete at the provider is
-   deleted in the brain too, but recoverably at first. If one run would delete
-   an unusual amount, it holds the deletions and asks you instead. Confirming
-   deletes the number the page showed you; if more arrived in the meantime,
-   nothing is deleted and the page shows the new number. Old pages
-   go after a retention window (180 days for mail and chats, 365 for calendars
-   and meetings), unless you edited them yourself. A Gmail account can load and
+   deleted in the brain too, but recoverably at first. If items are only missing,
+   or an unusual amount goes at once, it asks the provider about each and removes
+   only what was deleted there. What it can no longer open stays until you choose
+   to keep or remove it. Old pages go after a retention window (180 days for mail
+   and chats, 365 for calendars and meetings), unless you edited them yourself. A Gmail account can load and
    keep up to 10 years of mail when you choose that on its card.
 
 What you do with an account on the Sources page (sync on or off, retry,
-confirm or keep held deletions, disconnect, delete its data, change what it
-reads) leaves a row in the `connector_audit` table. The rows hold counts and
+remove or keep held deletions, bring back removed pages, disconnect, delete its
+data, change what it reads) leaves a row in the `connector_audit` table. The rows hold counts and
 settings, never the name of a calendar, channel, site, repository or folder.
 
 Embedding the new pages costs a little, so syncing needs a daily budget. The
@@ -499,8 +498,8 @@ run, each client per day. A paid worker does not start at all until the brain
 has a daily cap. If a call ever costs more than was set aside, that kind of
 work pauses until you resume it.
 
-When something needs you (a connector that must be reconnected, held
-deletions, a paused worker, text the write gate held), you get a
+When something needs you (a connector that must be reconnected, pages that
+wait to be kept or removed, a paused worker, text the write gate held), you get a
 **notification** in the admin panel and in `memrain doctor`, and, if you set
 one up, a signed webhook that carries only a link, never the text.
 

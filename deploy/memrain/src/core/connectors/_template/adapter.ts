@@ -19,6 +19,8 @@
  *   410 { error: { code: "cursor_expired" } }
  *     The provider's own answer that a cursor is gone: the one case that
  *     starts a full listing again.
+ *   GET /v1/files/{id}           one Entry; 404 with a JSON error for a file
+ *     that is not there. The account owns every file it lists.
  *   GET /v1/files/{id}/content   the file's bytes.
  *
  *   Entry = { id, type: "file" | "folder", name, modified, size,
@@ -26,10 +28,14 @@
  *
  * The rules it keeps, each learned from a review of a shipped connector:
  *
- *   - Only an explicit deletion (`removed`) or a complete enumeration deletes.
- *     A failed read, a 404, a missing field or a listing with an entry it
- *     could not describe never does; such a listing is tried again a day
- *     later, so a deletion it missed is still found.
+ *   - Only the provider's own word (`removed`) is a deletion. What a complete
+ *     enumeration did not list is `missing`: it goes only after proveGone asked
+ *     for it by its id. A failed read, a 404, a missing field or a listing with
+ *     an entry it could not describe says neither; such a listing is tried
+ *     again a day later, so a deletion it missed is still found.
+ *   - The proof never takes lost access for a deletion: proveContainer first
+ *     reads what holds the item, and proveGone goes by the status, never by
+ *     the response's class, which a 404 and a refusal share.
  *   - A page of the wrong shape (no array, no next cursor, no `has_more`)
  *     fails whole; it never reads as an empty or final page.
  *   - The cursor is handed to the engine as a page's `checkpoint`; the engine
@@ -51,6 +57,7 @@ import { syncItemFromPage } from "../sync-item.ts";
 import { getItem, oversizeSkipMessage, triesSpent } from "../sync-store.ts";
 import { refScope, shortHash, type ConnectorContext, type ConnectorService } from "../model.ts";
 import { settledOn, type ItemBudget, type PageResult, type SyncAccount, type SyncAdapter, type SyncItem } from "../sync-engine.ts";
+import { containerOpen, proofRefusal, type ContainerVerdict, type ProofContext, type ProofVerdict } from "../settle-held.ts";
 import type { AdapterContext } from "../providers.ts";
 import type { Engine } from "../../engine/interface.ts";
 import { extractLimitsFromEnv, type ExtractFailureCode, type ExtractLimits } from "../../file-extract.ts";
@@ -170,7 +177,7 @@ class TemplateAdapter implements SyncAdapter {
     }
     let res = await client.get(this.path(st, budget));
     if (stored?.mode === "changes" && isCursorExpired(res)) {
-      // Changes since the cursor are lost: list everything again, and delete what that listing lacks.
+      // Changes since the cursor are lost: list everything again; what that listing lacks is missing.
       st = this.listing(true);
       res = await client.get(this.path(st, budget));
     }
@@ -224,9 +231,31 @@ class TemplateAdapter implements SyncAdapter {
     }
     const relistAfter = doubtful ? new Date(this.now() + RELIST_RETRY_MS).toISOString() : null;
     const rest: TemplateCursor = { v: 1, mode: "changes", token: changes, since: null, incomplete: false, relistAfter };
-    // Only a listing that replaces earlier state and described every entry may say what is gone.
+    // Only a listing that replaces earlier state and described every entry may say what is missing.
     const reconcile = st.since !== null && !incomplete ? { prefix: TEMPLATE_ITEM_PREFIX, unseenSince: st.since } : null;
     return { ok: true, items, deletions, checkpoint: JSON.stringify(rest), done: true, ...(reconcile ? { reconcile } : {}) };
+  }
+
+  /**
+   * REPLACE with the smallest read that fails once the account has lost what
+   * holds the item. With more than one drive, calendar or chat, name each in
+   * containerKey, so that one that is gone does not speak for the others.
+   */
+  async proveContainer({ client }: ProofContext): Promise<ContainerVerdict> {
+    return containerOpen(await client.get("/v1/files?limit=1"));
+  }
+
+  /**
+   * Whether one missing file is gone. This API lists only the account's own
+   * files, so nothing but a deletion answers 404. REPLACE where someone else
+   * can take access away: there a 404 is `gone` only with `evidence`
+   * "explicit", and "no_access" otherwise.
+   */
+  async proveGone({ client, externalId }: ProofContext): Promise<ProofVerdict> {
+    const res = await client.get(`/v1/files/${encodeURIComponent(externalId.slice(TEMPLATE_ITEM_PREFIX.length))}`);
+    const refused = proofRefusal(res);
+    if (refused !== null) return refused;
+    return { verdict: res.class !== "ok" || (isRecord(res.body) && res.body.removed === true) ? "gone" : "alive" };
   }
 
   /** One entry as an item: rendered, unchanged, skipped, failed, deleted, left out (null), or the response that stops the page. */

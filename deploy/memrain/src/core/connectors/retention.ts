@@ -69,16 +69,17 @@ import { purgeSecretOriginals } from "../secret-store.ts";
 import { shortHash, SOURCE_KIND_FOR, type ConnectorDataKind } from "./model.ts";
 import {
   DELETION_STATES,
-  heldDeleteCount,
   holdOrphanRetentionDeletes,
   holdRetentionDeletes,
-  openNotice,
+  refreshHeldNotice,
   releaseRetentionHolds,
-  resolveNotice,
   RETENTION_CONFIRMED,
   RETENTION_HELD,
+  KEPT,
+  MASS_DELETE,
   RETENTION_KEPT,
   RunEnded,
+  STAYS_BY_ITSELF,
 } from "./sync-store.ts";
 
 export const CONNECTOR_DELETE_SOURCE_TYPE = "connector-delete";
@@ -824,14 +825,15 @@ export async function sweepRetention(storage: Storage, scope: ConnectorScope, op
       WHERE i.account_id = $5 AND i.page_slug = p.slug AND ${where})`;
     // An item held for an upstream deletion belongs to that deletion, not to
     // retention, and so does a page whose items are all gone upstream: one a
-    // person restored after its deletion stays theirs.
+    // person restored after its deletion, or kept, stays theirs. A page that
+    // only stays because nobody can say whether its item is gone ages as before.
     due.push(...(await engine.query<{ slug: string; state: DueState }>(
       `SELECT p.slug,
-              CASE WHEN ${item(`i.held_reason = '${RETENTION_KEPT}'`)} THEN 'kept'
+              CASE WHEN ${item(`(i.held_reason = '${RETENTION_KEPT}' OR (i.held_reason = '${MASS_DELETE}' AND i.proof_state = '${KEPT}'))`)} THEN 'kept'
                    WHEN ${item(`i.held_reason = '${RETENTION_CONFIRMED}'`)} THEN 'confirmed'
                    WHEN ${item(`i.held_reason = '${RETENTION_HELD}'`)} THEN 'held'
                    WHEN NOT ${item("TRUE")} THEN 'orphan'
-                   WHEN ${item("i.deleted_upstream_at IS NULL AND (i.held_reason IS NULL OR NOT (i.held_reason = ANY($6::text[])))")} THEN 'fresh'
+                   WHEN ${item("i.deleted_upstream_at IS NULL AND (i.held_reason IS NULL OR NOT (i.held_reason = ANY($6::text[])))")} OR ${item(STAYS_BY_ITSELF)} THEN 'fresh'
                    ELSE 'upstream' END AS state
          FROM pages p
         WHERE ${ownedPageScope} AND p.compiled_truth->>'kind' = $3
@@ -868,12 +870,7 @@ export async function sweepRetention(storage: Storage, scope: ConnectorScope, op
         await holdRetentionDeletes(tx, opts.accountId, fresh);
         await holdOrphanRetentionDeletes(tx, opts.accountId, orphans, new Date(now));
       }
-      if (held > 0) {
-        await openNotice(tx, opts.accountId, "mass_delete_held",
-          `${held} page(s) past the retention window are held for confirmation; they are not deleted until you choose`, new Date(now));
-      } else if (await heldDeleteCount(tx, opts.accountId) === 0) {
-        await resolveNotice(tx, opts.accountId, "mass_delete_held", new Date(now));
-      }
+      await refreshHeldNotice(tx, opts.accountId, new Date(now));
     });
     for (const slug of toDelete.slice(0, limit)) {
       const r = await hardDeleteConnectorPage(storage, scope, { slug, reason: "retention" }, opts.fence);

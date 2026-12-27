@@ -1,7 +1,7 @@
 # Notifications and health alerts
 
 Memrain tells the owner when something needs attention: a connector that lost
-its authorization, deletions held for confirmation, or something that simply
+its authorization, pages that wait to be kept or removed, or something that simply
 stopped working. Every notification shows on the admin **Notifications** page
 and in `memrain doctor` (`notifications`). Channels send it on to Telegram,
 Slack, Teams, Google Chat or a signed webhook.
@@ -23,7 +23,8 @@ carry page text, a transcript, a mail subject, an address or an error body.
 | `source_unread` | No chat can read source me-drive | A source holds live pages that no live credential reads (`MEMRAIN_ALERT_SOURCE_UNREAD`); the code corpus and sources marked private are left out. Its first run is baseline. | A credential is opened to it on the Sources page, or it is marked private. |
 | `client_secret_ending` | The client secret of your Microsoft app ends on 16 Nov 2028; its accounts stop syncing then | The end date you saved with your own OAuth app is 30 days away or less, or has passed (`MEMRAIN_ALERT_CLIENT_SECRET_ENDING`). Sent once more 7 days before if it is still open. An app without a date never alerts. | A new secret or a later date is saved, or the app is removed. |
 | `needs_reconnect` | A connector needs to be reconnected | An account lost its authorization. | It is reconnected. |
-| `deletions_held`, `items_held` | A sync wants to delete pages and is held | A sync hit the mass-delete guard, or items failed repeatedly. | The owner confirms or retries. |
+| `deletions_held` | A connector has pages that wait to be kept or removed | Something on the account needs a person: items that can no longer be opened at the service, files in a folder that was left out, or more pages past the age limit than are deleted without asking. Sent once, however many follow. Never for items Memrain is still asking the service about: that settles by itself. | Nothing on the account waits for an answer any more: it was given, or the items can be opened again. |
+| `items_held` | Some connector items are held | Items failed repeatedly. | They are read, or the owner retries them. |
 | `spend_path_paused`, `daemon_auto_paused`, `write_gate_hold`, `oauth_client_rejected` | (one sentence each) | As before: a spend path paused, a daemon auto-paused, writes held, an OAuth app refused. | The problem is resolved. |
 
 Health alerts stay open for at least 30 minutes once opened

@@ -36,14 +36,16 @@
  *     its stream's cursor is past it; it stays held until that worked. After
  *     HOLD_RETRY_MAX tries neither that nor a listing reads the same version
  *     again;
- *   - deletions: each upstream deletion is recorded as pending; at the end of
- *     the run, past the mass-delete guard (retention.ts massDeleteVerdict:
- *     more than 200 items, or at least 10 that are more than 5% of the
- *     account's items, all configurable) holds them all for the owner,
- *     otherwise each is handed to the deletion handler one by one (the
- *     runtime's soft-deletes the page and its parts, retention.ts); with no
- *     handler wired they stay pending, and a page a live duplicate still
- *     points at is never handed over;
+ *   - deletions: what the provider calls deleted is recorded as pending, and
+ *     at the end of the run each is handed to the deletion handler one by one
+ *     (the runtime's soft-deletes the page and its parts, retention.ts). Past
+ *     the mass-delete guard (retention.ts massDeleteVerdict: more than 200
+ *     items, or at least 10 that are more than 5% of the account's items, all
+ *     configurable) they wait instead, and so does every item that is only
+ *     missing: the run asks the provider about a hundred of them by their ids
+ *     and hands over those it shows to be gone (settle-held.ts). With no
+ *     handler wired they stay pending, and a page a duplicate still points at,
+ *     live or waiting itself, is never handed over;
  *   - size: a body past the part size (2 MiB, or MEMRAIN_PAGE_MAX_BYTES when
  *     lower) is written as a contents page at the item's slug plus
  *     `<slug>/part-NNN` pages carrying the item's truth and `part_of`, so a
@@ -103,6 +105,7 @@ import {
 } from "./backfill.ts";
 import { restoreTakenBack } from "./containers.ts";
 import { accountCursors, currentCursor, historyFrom, historyLow, keepEdge, nextRange, olderCursorOf, olderFirst, olderStream, type OlderItems } from "./older.ts";
+import { leaveToPerson, proveHeld, recordProof, type ContainerVerdict, type ProofContext, type ProofVerdict } from "./settle-held.ts";
 import { ReauthRequiredError, type ConnectorRunStatus, type ResponseClass } from "./types.ts";
 import {
   DELETE_CONFIRMED,
@@ -113,7 +116,10 @@ import {
   itemsInDeletionState,
   itemsPresent,
   markDeletesPending,
-  markUnseenDeletesPending,
+  markLeftOut,
+  markMissing,
+  markSeen,
+  markUnseenMissing,
   openNotice,
   liveCopies,
   heldWithoutPage,
@@ -122,6 +128,8 @@ import {
   pageSharedByLiveItem,
   readCursor,
   recordDeleteApplied,
+  endHoldsWithoutPage,
+  refreshHeldNotice,
   releaseScopeHolds,
   claimDelete,
   dueHeldItems,
@@ -273,8 +281,12 @@ export type PageResult =
   | {
     ok: true;
     items: SyncItem[];
-    /** External ids the provider reports deleted. */
+    /** External ids the provider itself calls deleted (trashed, cancelled, a `deleted` mark): deleted at the end of the run while they are few. */
     deletions?: string[];
+    /** External ids that lie only where the person left out with "remove": that choice is the yes, so they go whatever their number. */
+    leftOut?: string[];
+    /** External ids that are only absent (a feed's `removed`, no access any more): each waits until the provider shows it gone (settle-held.ts). */
+    missing?: string[];
     /** External ids the listing named but the adapter left out (older than its window): there, so no reconcile takes them for gone. */
     seen?: string[];
     /** Where the stream resumes after this page; null when this page is no resume point. */
@@ -290,10 +302,10 @@ export type PageResult =
     /**
      * On the last page of a full relisting: every stored item whose external
      * id starts with `prefix` and that this listing did not touch since
-     * `unseenSince` (ISO) is gone upstream and is deleted like a reported one.
+     * `unseenSince` (ISO) is missing, like the ids of `missing`.
      * Only honoured when the whole page settled and `done` is set. With
      * `scopeRevision` (the owner changed what the account reads) they are held
-     * for the owner, tagged with it, instead (markUnseenDeletesPending).
+     * for the owner, tagged with it, instead (markUnseenMissing).
      */
     reconcile?: {
       prefix: string;
@@ -337,14 +349,17 @@ export type StreamDiscovery = { ok: true; streams: string[] } | { ok: false; res
 /**
  * What fetching one held item by its id gave:
  *   item     — the item as a listing would send it now;
- *   deleted  — the provider holds it as deleted;
+ *   deleted  — the provider itself calls it deleted;
+ *   missing  — it is not there, and that may be for lost access (a 404);
  *   released — it is there but the account no longer reads it (outside the
  *              window, a calendar unticked): nothing to hold;
  *   failed   — the request failed.
  */
 export type RefetchResult =
   | { kind: "item"; item: SyncItem }
-  | { kind: "deleted" }
+  /** `leftOut`: by the person's own choice of folders (PageResult.leftOut). */
+  | { kind: "deleted"; leftOut?: boolean }
+  | { kind: "missing" }
   | { kind: "released" }
   | { kind: "failed"; response: ConnectorResponse };
 
@@ -408,6 +423,19 @@ export interface SyncAdapter {
   refetch?(ctx: RefetchContext): Promise<RefetchResult | null>;
   /** Optional: how to read what lies before a stream's first sync, for a longer history chosen later (older.ts). */
   older?: OlderItems;
+  /**
+   * Optional: read one item by its id, to say whether it is gone at the
+   * provider. Without it a deletion that waits is left to a person.
+   * `gone` needs an answer that shows the item deleted, or absent where only a
+   * deletion can make it so; when lost access looks the same, `no_access`.
+   * `alive` also for an item that is there and not read any more. Any response
+   * goes through proofRefusal first (settle-held.ts).
+   */
+  proveGone?(ctx: ProofContext): Promise<ProofVerdict>;
+  /** Optional: read the item's container (its calendar, chat, drive, mailbox) once a run; no item of one that does not answer is asked about. */
+  proveContainer?(ctx: ProofContext): Promise<ContainerVerdict>;
+  /** Optional: the container of an item, by any name of the adapter's own; without it the account is one container. */
+  containerKey?(ctx: ProofContext): string;
 }
 
 export interface UpstreamDeletion {
@@ -933,7 +961,7 @@ class Run {
     }
     await this.refreshSharedPages(client);
     if (this.result.stop_reason !== "needs_reconnect" && this.result.stop_reason !== "forbidden" && await this.holds()) {
-      await this.settleDeletions();
+      await this.settleDeletions(client);
       if (this.deps.sweepRetention && await this.holds()) {
         this.result.counts.retention_deleted += await this.deps.sweepRetention(this.storage, this.fenced);
         // A sweep the fence cut short says why the run stopped.
@@ -944,6 +972,7 @@ class Run {
     if (!this.superseded) {
       await this.linkStored();
       await this.updateHeldNotice();
+      await refreshHeldNotice(this.engine, this.account.id, this.date());
     }
     this.reportStalledListing();
     this.finishStatus();
@@ -997,9 +1026,10 @@ class Run {
     if (!(await this.holds())) return "stop";
     if (got === null) return null;
     this.refetchedThisRun++;
-    if (got.kind === "deleted") {
+    if (got.kind === "deleted" || got.kind === "missing") {
+      const mark = got.kind === "missing" ? markMissing : got.leftOut === true ? markLeftOut : markDeletesPending;
       const marked = await this.holds(async (tx) => {
-        this.result.counts.deletions_seen += await markDeletesPending(tx, accountId, [externalId], this.date());
+        this.result.counts.deletions_seen += await mark(tx, accountId, [externalId], this.date());
       });
       if (!marked) return "stop";
     } else if (got.kind === "released") {
@@ -1074,21 +1104,19 @@ class Run {
       }
       s.pages++;
       const settled = await this.processPage(res.items);
-      const { deletions = [], cleared = [], seen = [], scopeDeletions } = res;
+      const { deletions = [], leftOut = [], missing = [], cleared = [], seen = [], scopeDeletions } = res;
       const marks = async (tx: Engine): Promise<void> => {
         this.result.counts.deletions_seen += await markDeletesPending(tx, this.account.id, deletions, this.date());
+        this.result.counts.deletions_seen += await markLeftOut(tx, this.account.id, leftOut, this.date());
+        this.countHeld(await markMissing(tx, this.account.id, missing, this.date()));
         await releaseItemHolds(tx, this.account.id, cleared);
-        await touchItems(tx, this.account.id, seen, this.date());
+        await markSeen(tx, this.account.id, seen, this.date());
         if (scopeDeletions === undefined) return;
         const held = await markScopeHeld(tx, this.account.id, scopeDeletions.ids, this.date(), scopeDeletions.revision);
-        this.result.counts.deletions_seen += held;
-        this.result.counts.deletions_held += held;
-        if (held > 0) {
-          await openNotice(tx, this.account.id, "mass_delete_held",
-            `${held} item(s) moved out of the account's scope are held for confirmation; nothing was deleted`, this.date());
-        }
+        this.countHeld(held);
+        if (held > 0) await refreshHeldNotice(tx, this.account.id, this.date());
       };
-      const marking = deletions.length + cleared.length + seen.length > 0 || scopeDeletions !== undefined;
+      const marking = deletions.length + leftOut.length + missing.length + cleared.length + seen.length > 0 || scopeDeletions !== undefined;
       if (!(await this.holds(marking ? marks : undefined))) return;
       if (!settled) return;
       if (!(await this.linkStored())) return;
@@ -1098,15 +1126,11 @@ class Run {
       const commit = async (tx: Engine): Promise<void> => {
         if (reconcile !== undefined) {
           const scope = reconcile.scopeRevision;
-          const retired = await markUnseenDeletesPending(
+          const retired = await markUnseenMissing(
             tx, this.account.id, reconcile.prefix, new Date(reconcile.unseenSince), this.date(), scope, reconcile.activeSince,
           );
-          this.result.counts.deletions_seen += retired;
-          if (scope !== undefined && retired > 0) {
-            this.result.counts.deletions_held += retired;
-            await openNotice(tx, this.account.id, "mass_delete_held",
-              `${retired} item(s) outside the account's new scope are held for confirmation; nothing was deleted`, this.date());
-          }
+          this.countHeld(retired);
+          if (scope !== undefined && retired > 0) await refreshHeldNotice(tx, this.account.id, this.date());
         }
         if (next !== null) await writeCursor(tx, this.account.id, stream, next, this.date());
       };
@@ -1676,26 +1700,51 @@ class Run {
     return null;
   }
 
-  /** Apply or hold the deletions this and earlier runs recorded. */
-  private async settleDeletions(): Promise<void> {
+  private countHeld(marked: number): void {
+    this.result.counts.deletions_seen += marked;
+    this.result.counts.deletions_held += marked;
+  }
+
+  /** Apply the deletions this and earlier runs recorded, and ask the provider about those that wait. */
+  private async settleDeletions(client: ConnectorClient): Promise<void> {
     const engine = this.engine;
-    // Holds and claims of a superseded scope change, a claim a stopped run left included, are not deleted.
-    await releaseScopeHolds(engine, this.account.id);
-    const pending = await itemsInDeletionState(engine, this.account.id, DELETE_PENDING);
-    // The guard wins over the delete: past it, nothing is deleted until the owner confirms.
-    if (pending.length > 0 && massDeleteVerdict(pending.length, await itemsPresent(engine, this.account.id), this.env).held) {
-      this.result.counts.deletions_held += await holdPendingDeletes(engine, this.account.id);
-      await openNotice(
-        engine,
-        this.account.id,
-        "mass_delete_held",
-        `${pending.length} item(s) deleted upstream are held for confirmation; nothing was deleted`,
-        this.date(),
-      );
-      await this.apply(await itemsInDeletionState(engine, this.account.id, DELETE_CONFIRMED));
-      return;
+    const accountId = this.account.id;
+    const sorted = await this.holds(async (tx) => {
+      // Holds and claims of a superseded scope change, a claim a stopped run left included, are not deleted.
+      await releaseScopeHolds(tx, accountId);
+      await endHoldsWithoutPage(tx, accountId);
+      this.result.counts.deletions_held += await holdPendingDeletes(tx, accountId, false);
+      const called = await itemsInDeletionState(tx, accountId, DELETE_PENDING);
+      // The guard wins over the delete: past it, even what the provider called deleted is asked about first.
+      if (called.length > 0 && massDeleteVerdict(called.length, await itemsPresent(tx, accountId), this.env).held) {
+        this.result.counts.deletions_held += await holdPendingDeletes(tx, accountId, true);
+      }
+    });
+    if (!sorted) return;
+    const found = await this.proveHeldDeletes(client);
+    if (this.result.stop_reason === "needs_reconnect" || this.result.stop_reason === "forbidden") return;
+    await this.apply([...await itemsInDeletionState(engine, accountId, DELETE_PENDING), ...await itemsInDeletionState(engine, accountId, DELETE_CONFIRMED)]);
+    // What turned out to be still there is read again right away, as far as the run's caps go.
+    if (found > 0) await this.refetchHeld(client);
+  }
+
+  /** Ask the provider about the deletions that wait (settle-held.ts), with the requests the streams left; how many items are still there. */
+  private async proveHeldDeletes(client: ConnectorClient): Promise<number> {
+    const { adapter } = this.deps;
+    const rereads = adapter.refetch !== undefined;
+    if (adapter.proveGone === undefined) {
+      await this.holds((tx) => leaveToPerson(tx, this.account.id));
+      return 0;
     }
-    await this.apply([...pending, ...await itemsInDeletionState(engine, this.account.id, DELETE_CONFIRMED)]);
+    // Refused or paused in the streams already: the next run asks.
+    if (this.result.error_class === "rate_limited" || this.result.stop_reason === "client_rejected" || this.result.stop_reason === "paused") return 0;
+    const run = await proveHeld(this.engine, {
+      adapter, account: this.account, client, now: this.date(),
+      record: (row, verdict) => this.holds((tx) => recordProof(tx, this.account.id, row, verdict, this.date(), rereads)),
+    });
+    // A rate limit only ends the pass: the streams are through, and the rest waits for the next run.
+    if (run.stopped !== null && run.stopped.class !== "rate_limited" && await this.holds()) this.fetchFailed(run.stopped);
+    return run.alive;
   }
 
   private async apply(confirmed: ReadonlyArray<{ external_id: string; page_slug: string | null; held_reason: string | null }>): Promise<void> {

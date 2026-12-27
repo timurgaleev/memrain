@@ -184,6 +184,12 @@ the account's calendars, those already synced included.
 When you untick a calendar, choose whether its pages stay or are removed
 ([how that works](./ENABLE.md#leave-something-out-of-an-account)).
 
+An event cancelled or deleted in Google Calendar takes its page with it. An event
+that is only missing, or many that go at once, are
+[asked about one by one](./ENABLE.md#when-items-disappear-at-the-service) first. In a
+calendar someone shared with you, "not found" can also mean that you may no longer see
+the event, so its page stays until you choose.
+
 The page uses `GET` and `POST /admin/api/connectors/accounts/<account id>/calendars`
 (`{"calendars": ["<calendar id>", ...]}`); a script needs
 your admin session cookie and, on the `POST`, the brain's own `Origin`.

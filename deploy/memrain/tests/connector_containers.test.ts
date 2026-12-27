@@ -444,7 +444,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         const url = new URL(raw);
         if (url.pathname === "/drive/v3/changes" && step !== "before") {
           const fresh = url.searchParams.get("pageToken") !== tokens[step];
-          const change = step === "deleted" ? { changeType: "file", removed: true, fileId: "doc-b1" } : { changeType: "file", removed: false, fileId: "doc-b1", file: changed };
+          const change = { changeType: "file", removed: false, fileId: "doc-b1", file: { ...changed, trashed: step === "deleted" } };
           return Response.json({ changes: fresh ? [change] : [], newStartPageToken: tokens[step] });
         }
         if (url.pathname === "/drive/v3/files/fold1") {
@@ -580,6 +580,31 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await t.e.query(`UPDATE connector_items SET page_slug = $1, held_reason = 'mass_delete', deleted_upstream_at = NOW() WHERE external_id = $2`, [one!.slug, other]);
       expect(await t.post("repos", { ...github.without, pages: "remove", count: 1 })).toMatchObject({ status: 200, body: { removed: 1, remaining: 0 } });
       expect(await t.live()).toContain(one!.slug);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a page left with its container stays although its item was gone already, and is asked about again once
+  // the container is read again; fails_when=a run deletes it while it is left out, or a person's Keep is forgotten; seam=none
+  it("keeps the pages whose deletions waited when a container is left out with its pages", async () => {
+    const db = await open();
+    try {
+      const t = await connectedAccount(db.storage, github);
+      await t.sync();
+      const [one, two] = await t.items();
+      const wait = (id: string, set: string) => t.e.query(`UPDATE connector_items SET deleted_upstream_at = NOW(), deletion_evidence = 'explicit', ${set} WHERE external_id = $1`, [id]);
+      await wait(one!.external_id, `held_reason = 'delete_pending'`);
+      await wait(two!.external_id, `held_reason = 'mass_delete', proof_state = 'kept', proof_tries = 2, held_until = NOW()`);
+      const states = async () => (await t.e.query<Record<string, unknown>>(
+        `SELECT held_reason, last_error, proof_state AS state, proof_tries::int AS tries, held_until FROM connector_items WHERE external_id LIKE 'acme/bb#%' ORDER BY external_id`)).rows;
+      const pages = await t.live();
+      await t.post("repos", { ...github.without, pages: "keep" });
+      await t.sync();
+      expect(await t.live()).toEqual(pages);
+      expect(await states()).toMatchObject([{ held_reason: "mass_delete", last_error: LEFT_OUT_KEPT, state: null }, { held_reason: "mass_delete", last_error: LEFT_OUT_KEPT, state: "kept" }]);
+      await t.post("repos", github.with);
+      expect(await states()).toEqual([
+        { held_reason: "mass_delete", last_error: null, state: null, tries: 0, held_until: null }, { held_reason: "mass_delete", last_error: null, state: "kept", tries: 0, held_until: null },
+      ]);
     } finally { await db.close(); }
   });
 

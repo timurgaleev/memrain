@@ -311,7 +311,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
-  it("holds deletions past the mass-delete guard and deletes nothing", async () => {
+  it("asks Gmail about deletions past the mass-delete guard, and keeps the page of a thread that is back", async () => {
     const db = await open();
     try {
       const e = db.storage.engine();
@@ -319,11 +319,33 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const w = world();
       await run(db.storage, w, id);
       w.messages = w.messages.filter(m => m.id !== "18c0b1").map(m => (m.id === "18c0e1" ? { ...m, labelIds: ["TRASH"] } : m));
+      // Thread A is in Trash when the history names it, and restored by the time it is asked about.
+      let binned = 1;
+      w.thread = tid => (tid === "18c0a1" && binned-- > 0
+        ? { status: 200, body: { id: tid, historyId: "1", messages: w.messages.filter(m => m.threadId === tid).map(m => ({ ...m, labelIds: ["TRASH"] })) } }
+        : undefined);
       w.history = start => (start === "120000" ? "historyDeletion" : "historyEmpty");
       const result = await run(db.storage, w, id, { ...ENV, MEMRAIN_CONNECTOR_MASS_DELETE_MIN: "1", MEMRAIN_CONNECTOR_MASS_DELETE_PCT: "10" }, T0 + DAY);
-      expect(result.counts.deletions_held).toBe(2);
-      expect(result.counts.deletions_applied).toBe(0);
-      expect(await count(e, `SELECT count(*)::int AS n FROM pages WHERE source_id = $1 AND deleted_at IS NOT NULL`, [SOURCE])).toBe(0);
+      expect(result.counts.deletions_held).toBe(3);
+      expect(result.counts.deletions_applied).toBe(2);
+      const deleted = (await e.query<{ slug: string }>(`SELECT slug FROM pages WHERE source_id = $1 AND deleted_at IS NOT NULL`, [SOURCE])).rows.map(r => r.slug);
+      expect(deleted.sort()).toEqual([SLUG_B, SLUG_E].sort());
+      expect(await count(e, `SELECT count(*)::int AS n FROM connector_items WHERE account_id = $1 AND held_reason IS NOT NULL`, [id])).toBe(0);
+    } finally { await db.close(); }
+  });
+
+  it("keeps the page of a thread whose mail all moved to Promotions, or is a draft", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const id = await connected(db.storage);
+      const w = world();
+      await run(db.storage, w, id);
+      w.messages = w.messages.map(m => (m.threadId === "18c0b1" ? { ...m, labelIds: ["CATEGORY_PROMOTIONS"] } : m.threadId === "18c0e1" ? { ...m, labelIds: ["DRAFT"] } : m));
+      w.history = start => (start === "120000" ? "historyDeletion" : "historyEmpty");
+      const result = await run(db.storage, w, id, ENV, T0 + DAY);
+      expect(result.counts.deletions_seen).toBe(0);
+      expect(await count(e, `SELECT count(*)::int AS n FROM pages WHERE slug = ANY($1::text[]) AND deleted_at IS NULL`, [[SLUG_B, SLUG_E]])).toBe(2);
     } finally { await db.close(); }
   });
 

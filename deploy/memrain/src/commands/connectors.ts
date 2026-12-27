@@ -7,6 +7,14 @@
  *   (connectors-gmail-widen.ts)
  * `memrain connectors facts <account-id> [--enable --cap USD | --disable | --forget [--export F]] [--apply] [--json]`
  *   (connectors-facts.ts)
+ * `memrain connectors deletions <account-id> --prove [--limit N] [--json]`
+ *
+ * `deletions --prove` asks the provider about the account's deletions that
+ * wait to be checked, as the next sync run would (settle-held.ts), and prints
+ * how many it shows to be gone, still there, no longer to be opened, or gives
+ * no answer about. It writes no item and no page; a token refresh still renews
+ * the stored credential, as any call to the provider does. Exit 1 when the
+ * account cannot be read.
  *
  * `redact-meetings` removes online-meeting credentials (ids, passcodes, PINs,
  * join links) from connector mail, calendar, chat and meeting pages stored before the
@@ -47,7 +55,12 @@ import {
 import type { ConnectorRunStatus } from "../core/connectors/types.ts";
 import { listConnectorStates } from "../core/connectors/watermark.ts";
 import { grantExpiryText, listAccountStatus, runCountsText, type AccountStatus } from "../core/connectors/account-status.ts";
-import { connectorsStatus } from "../core/connectors/vault.ts";
+import { connectorsStatus, loadKek, type Kek } from "../core/connectors/vault.ts";
+import { getAccount } from "../core/connectors/accounts.ts";
+import { builtinProviders, type ProviderRegistry } from "../core/connectors/providers.ts";
+import { connectorRuntime, toSyncAccount } from "../core/connectors/runtime.ts";
+import { PROVE_PER_RUN, proveHeld } from "../core/connectors/settle-held.ts";
+import { heldCounts } from "../core/connectors/sync-store.ts";
 import { sweepMeetingCredentials, type MeetingRedactSweepResult } from "../core/connectors/meeting-redact-sweep.ts";
 import { privateChatPagesInSharedSources } from "../core/connectors/slack/restamp.ts";
 import { withStorage } from "./with-storage.ts";
@@ -94,6 +107,13 @@ export interface ConnectorsCmdOptions {
   forget?: boolean;
   cap?: string;
   exportPath?: string;
+  /** `deletions`: ask the provider, and about how many items at most. */
+  prove?: boolean;
+  limit?: string;
+  /** Test seams: the key, the environment and the providers. */
+  kek?: Kek;
+  env?: NodeJS.ProcessEnv;
+  providers?: ProviderRegistry;
 }
 
 const MAX_TOKEN_FILE_BYTES = 4096;
@@ -291,6 +311,44 @@ async function runStatus(opts: ConnectorsCmdOptions): Promise<number> {
   return 0;
 }
 
+async function runDeletions(opts: ConnectorsCmdOptions): Promise<number> {
+  const accountId = opts.action;
+  if (accountId === undefined || opts.prove !== true) return fail("usage: connectors deletions <account-id> --prove [--limit N] [--json]", opts.json);
+  const limit = opts.limit === undefined ? PROVE_PER_RUN : Number(opts.limit);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 1000) return fail("deletions: --limit is a whole number from 1 to 1000", opts.json);
+  const env = opts.env ?? process.env;
+  const kek = opts.kek ?? loadKek(env).kek;
+  if (!kek) return fail("deletions: no usable connector key (MEMRAIN_CONNECTOR_KEK or MEMRAIN_CONNECTOR_KEK_FILE)", opts.json);
+  const storage = opts.storage ?? new Storage(loadConfig(opts.configPath));
+  return withStorage(storage, async () => {
+    const engine = storage.engine();
+    const account = await getAccount(engine, accountId);
+    if (account === null) return fail(`deletions: no connector account ${accountId}`, opts.json);
+    const rt = connectorRuntime(storage, { kek, providers: opts.providers ?? builtinProviders(), env, ...clientSeams(opts) });
+    const sync = toSyncAccount(account);
+    const deps = rt.depsFor(sync);
+    if (deps.adapter.proveGone === undefined) return fail(`deletions: ${account.provider} cannot be asked whether an item is gone; its held deletions wait for a person`, opts.json);
+    const waiting = (await heldCounts(engine, [account.id])).get(account.id)?.checking ?? 0;
+    let run;
+    try {
+      const client = deps.client(sync, await deps.tokenSource(sync, () => {}));
+      run = await proveHeld(engine, { adapter: deps.adapter, account: sync, client, now: new Date(opts.now?.() ?? Date.now()), limit });
+    } catch (e) {
+      return fail(`deletions: ${e instanceof Error ? e.message : "the dry run failed"}`, opts.json);
+    }
+    const { stopped, ...counts } = run;
+    if (opts.json) {
+      console.log(JSON.stringify({ ok: stopped === null, dry_run: true, account_id: account.id, waiting, ...counts, stopped: stopped?.error ?? null }, null, 2));
+    } else {
+      console.log(`deletions ${account.id} (dry run): ${waiting} waiting to be checked, ${run.asked} asked about`);
+      console.log(`  gone ${run.gone}, still there ${run.alive}, no longer to be opened ${run.no_access}, no answer ${run.postponed}`);
+      for (const [why, n] of Object.entries(run.reasons)) console.log(`  no answer: ${why} ${n}`);
+      if (stopped !== null) console.log(`  stopped: ${stopped.error ?? "the provider refused the account"}`);
+    }
+    return stopped === null ? 0 : 1;
+  }, { owned: opts.storage === undefined });
+}
+
 function printMeetingRedact(r: MeetingRedactSweepResult): void {
   console.log(`connector meeting credentials (${r.applied ? "apply" : "dry run"}): ${r.pages_changed} of ${r.pages_scanned} page(s), ${r.removals} credential(s)`);
   for (const [source, c] of Object.entries(r.by_source).sort(([a], [b]) => a.localeCompare(b))) {
@@ -408,6 +466,7 @@ export async function runConnectors(opts: ConnectorsCmdOptions): Promise<number>
   if (opts.sub === "github") return runGithubSync(opts);
   if (opts.sub === "redact-meetings") return runRedactMeetings(opts);
   if (opts.sub === "rotate-kek") return runRotateKek(opts);
-  console.error("memrain connectors: subcommand required (github sync <owner/repo> | status | redact-meetings | rotate-kek | gmail-widen <account-id> | facts <account-id> | revocations | tiers)");
+  if (opts.sub === "deletions") return runDeletions(opts);
+  console.error("memrain connectors: subcommand required (github sync <owner/repo> | status | redact-meetings | rotate-kek | gmail-widen <account-id> | facts <account-id> | revocations | tiers | deletions <account-id>)");
   return 1;
 }

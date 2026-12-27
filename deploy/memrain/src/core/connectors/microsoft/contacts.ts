@@ -8,15 +8,20 @@
  * An address book is small, so the adapter lists it whole, at most every six
  * hours, paged by `@odata.nextLink`, instead of keeping a delta link whose
  * folder-scoped form Graph documents per folder id. Each listing that gets
- * through deletes every stored contact it did not see (a contact deleted in
- * Outlook), under the engine's mass-delete guard; a next link Graph no longer
- * takes (404 or 410) starts the listing over. Nothing else deletes.
+ * through reports every stored contact it did not see as missing, and only a
+ * 404 on that contact's own id, while the address book itself can be read,
+ * deletes its page (proveGone): the mailbox is the account's own, so nobody
+ * can have taken access to one contact away. A contact moved to another
+ * contacts folder gets a new id there, and that folder is not read: its page
+ * goes too. A next link Graph no longer takes (404 or 410) starts the listing
+ * over.
  */
 import type { ConnectorResponse } from "../client.ts";
 import { renderContact } from "../render.ts";
 import { syncItemFromPage } from "../sync-item.ts";
 import { refScope, type Contact, type ConnectorContext } from "../model.ts";
 import type { ItemBudget, PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
+import { containerOpen, proofRefusal, type ContainerVerdict, type ProofContext, type ProofVerdict } from "../settle-held.ts";
 import type { AdapterContext } from "../providers.ts";
 import { CONTACTS_CONFIRMED, CONTACTS_STREAM } from "../google/contacts.ts";
 import { graphGet, graphLinkPath, preferHeader } from "./graph-client.ts";
@@ -129,10 +134,19 @@ class OutlookContactsAdapter implements SyncAdapter {
     if (this.streams().length === 0 || !externalId.startsWith(OUTLOOK_CONTACT_PREFIX)) return null;
     const id = externalId.slice(OUTLOOK_CONTACT_PREFIX.length);
     const res = await graphGet(client, `/v1.0/me/contacts/${encodeURIComponent(id)}?$select=${SELECT}`, { prefer: preferHeader({ maxPageSize: PAGE_SIZE }), maxBytes: MAX_RESPONSE_BYTES });
-    if (res.class !== "ok") return { kind: "failed", response: res };
+    if (res.class !== "ok") return proofRefusal(res) === null ? { kind: "missing" } : { kind: "failed", response: res };
     const contact = isRecord(res.body) ? contactFromGraph(res.body) : null;
     if (contact === null) return { kind: "failed", response: { ...res, class: "challenge", body: null, error: "unexpected contact response" } };
     return { kind: "item", item: this.contactItem(res.body as Json, contact, externalId, new Date(this.now()).toISOString()) };
+  }
+
+  async proveContainer({ client }: ProofContext): Promise<ContainerVerdict> {
+    return containerOpen(await graphGet(client, "/v1.0/me/contacts?$select=id&$top=1"));
+  }
+
+  async proveGone({ client, externalId }: ProofContext): Promise<ProofVerdict> {
+    const res = await graphGet(client, `/v1.0/me/contacts/${encodeURIComponent(externalId.slice(OUTLOOK_CONTACT_PREFIX.length))}?$select=id`);
+    return proofRefusal(res) ?? { verdict: res.class === "ok" ? "alive" : "gone" };
   }
 
   async page({ client, cursor, budget }: Parameters<SyncAdapter["page"]>[0]): Promise<PageResult> {

@@ -159,9 +159,12 @@ describe("fetching one held item again", () => {
       [ocal(), `${OKEY}:E1`, OCAL, { "/v1.0": oev({ isCancelled: true }) }],
       [gdrive(), "gdrive:f1", undefined, { "/drive": gfile({ trashed: true }) }],
       [gmail(), "th1", GMAIL, { "/gmail": gthread({ labelIds: ["TRASH"] }) }],
-      [chat(), `${CHAT_ID}:2026-11-12`, CHAT, { [`/v1.0/chats/${CHAT_ID}/messages`]: { value: [] }, "/v1.0/chats": { id: CHAT_ID } }],
+      [chat(), `${CHAT_ID}:2026-11-12`, CHAT, { [`/v1.0/chats/${CHAT_ID}/messages`]: { value: [{ ...chatMessage, deletedDateTime: "2026-11-13T09:00:00Z" }] }, "/v1.0/chats": { id: CHAT_ID } }],
     ];
     for (const [adapter, id, cursor, world] of deleted) expect((await refetch({ adapter, id, cursor, world })).got).toEqual({ kind: "deleted" });
+    // Teams lists deleted messages too: a day without any may only be hidden from someone added to the chat again.
+    const hidden = { [`/v1.0/chats/${CHAT_ID}/messages`]: { value: [] }, "/v1.0/chats": { id: CHAT_ID } };
+    expect((await refetch({ adapter: chat(), id: `${CHAT_ID}:2026-11-12`, cursor: CHAT, world: hidden })).got).toEqual({ kind: "missing" });
     const old = { start: { dateTime: "2026-01-05T09:00:00Z" }, end: { dateTime: "2026-01-05T10:00:00Z" } };
     const released: Array<[SyncAdapter, string, unknown, World]> = [
       [gcal(), `${GKEY}:e1`, GCAL, { "/calendar": gev(old) }],

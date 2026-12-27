@@ -263,7 +263,7 @@ export function microsoftProvider(): ConnectorProvider {
       [TEAMS_CHAT_SERVICE]: { scopes: [TEAMS_CHAT_READ], sourceKinds: ["chat"], history: { kind: "chat", defaultDays: TEAMS_HISTORY_DAYS, choices: [30, 90, 365, 1095] } },
       [TEAMS_TRANSCRIPTS_SERVICE]: { scopes: [MICROSOFT_CALENDARS_READ, ONLINE_MEETINGS_READ, MEETING_TRANSCRIPTS_READ], sourceKinds: ["meeting"], history: {
         kind: "meeting", defaultDays: TEAMS_HISTORY_DAYS, memberDefaultDays: MEMBER_HISTORY_DAYS, choices: [14, 30, 90, 365],
-        limit: "Microsoft deletes transcripts after a time your organization sets, so older ones may be gone.",
+        limit: "Microsoft deletes transcripts after a time your organization sets, so older ones may be gone. It does not say which, so a page Memrain already has is not removed for it.",
       } },
       // Files are read only where the owner connected them: no other connect asks for these.
       [ONEDRIVE_SERVICE]: { scopes: [FILES_READ_ALL], sourceKinds: ["drive"], history: "all", explicitOnly: true },

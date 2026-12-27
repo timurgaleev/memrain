@@ -771,7 +771,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
-  it("holds cancellations past the mass-delete guard instead of deleting them", async () => {
+  it("holds cancellations past the mass-delete guard until Google confirms each by its id", async () => {
     const db = await open();
     try {
       const e = db.storage.engine();
@@ -783,13 +783,21 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         kind: "calendar#events", nextSyncToken: "after-mass-cancel",
         items: [{ id: "e1single0001", status: "cancelled" }, { id: "e2allday0001", status: "cancelled" }],
       } });
+      world.event = () => ({ status: 503, body: {} });
       const result = await run(db.storage, world, account.id, env);
       expect(result.counts.deletions_held).toBe(2);
       expect(result.counts.deletions_applied).toBe(0);
-      expect(await count(e, `SELECT count(*)::int AS n FROM pages WHERE slug = ANY($1::text[])`,
-        [[pageSlug("e1single0001@google.com"), pageSlug("e2allday0001@google.com")]])).toBe(2);
-      const notices = (await e.query<{ kind: string }>(`SELECT kind FROM connector_notices WHERE account_id = $1 AND resolved_at IS NULL`, [account.id])).rows;
-      expect(notices.map(n => n.kind)).toContain("mass_delete_held");
+      const kept = () => count(e, `SELECT count(*)::int AS n FROM pages WHERE slug = ANY($1::text[]) AND deleted_at IS NULL`,
+        [[pageSlug("e1single0001@google.com"), pageSlug("e2allday0001@google.com")]]);
+      expect(await kept()).toBe(2);
+      // Google has not answered yet: they wait to be asked again, and nobody is called for that.
+      expect(await count(e, `SELECT count(*)::int AS n FROM connector_items WHERE account_id = $1 AND held_reason = 'mass_delete'`, [account.id])).toBe(2);
+      expect(await count(e, `SELECT count(*)::int AS n FROM connector_notices WHERE account_id = $1 AND kind = 'mass_delete_held'`, [account.id])).toBe(0);
+
+      world.events = () => ({ status: 200, body: { kind: "calendar#events", nextSyncToken: "quiet-day", items: [] } });
+      world.event = (_cal, id) => (id === "e1single0001" ? { status: 200, body: { id, status: "cancelled" } } : { status: 404, body: { error: { code: 404 } } });
+      await run(db.storage, world, account.id, env, T1);
+      expect(await kept()).toBe(0);
     } finally { await db.close(); }
   });
 
@@ -846,7 +854,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
-  it("410 GONE: a relist that would remove most of the calendar is held, not applied", async () => {
+  it("410 GONE: an empty relist deletes nothing while Google still has the events", async () => {
     const db = await open();
     try {
       const e = db.storage.engine();
@@ -858,10 +866,14 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       world.events = (_cal, q) => (q.get("syncToken") !== null
         ? { status: 410, body: GOOGLE_FIXTURES.error410FullSyncRequired! }
         : { status: 200, body: { kind: "calendar#events", nextSyncToken: "after-empty-relist", items: [] } });
+      const events = [GOOGLE_FIXTURES.eventsFullPage1!, GOOGLE_FIXTURES.eventsFullPage2!].flatMap(p => p.items as Array<Record<string, unknown>>);
+      world.event = (_cal, id) => ({ status: 200, body: events.find(ev => ev.id === id)! });
       const result = await run(db.storage, world, account.id, env, T1);
       expect(result.counts.deletions_applied).toBe(0);
       expect(result.counts.deletions_held).toBe(3);
-      expect(await count(e, `SELECT count(*)::int AS n FROM pages WHERE source_id = $1 AND slug LIKE 'calendar/%'`, [SOURCE])).toBeGreaterThanOrEqual(3);
+      expect(await count(e, `SELECT count(*)::int AS n FROM pages WHERE source_id = $1 AND slug LIKE 'calendar/%' AND deleted_at IS NULL`, [SOURCE])).toBeGreaterThanOrEqual(3);
+      // Back in reach, so nothing is left waiting.
+      expect(await count(e, `SELECT count(*)::int AS n FROM connector_items WHERE account_id = $1 AND held_reason IS NOT NULL`, [account.id])).toBe(0);
     } finally { await db.close(); }
   });
 
@@ -1137,7 +1149,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const account = await connect(db.storage, world);
       await e.query(`UPDATE connector_accounts SET config = config || '{"retention_days":30}'::jsonb WHERE id = $1`, [account.id]);
       await run(db.storage, world, account.id);
-      // What "Keep" leaves on a page past its window (rejectHeldDeletes).
+      // What "Keep" leaves on a page past its window (keepHeld).
       await e.query(`UPDATE connector_items SET held_reason = 'retention_kept' WHERE account_id = $1 AND external_id LIKE '%:old0000_'`, [account.id]);
       items = items.filter(i => i !== gone);
       await run(db.storage, world, account.id, ENV, T0 + 9 * DAY);

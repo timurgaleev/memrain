@@ -84,9 +84,20 @@ or agree on a read-only replica the brain can reach.
    `syncItemFromPage`. Never build a page body or compiled truth by hand: the
    renderer does the secret scan, the outside-text neutralizing and the
    `origin: connector` truth that deletion is fenced by.
-7. **Register** the provider and run the template's test cases against the
+7. **Prove a deletion.** Report what the provider calls deleted in
+   `deletions`, and what is only absent (a feed's "removed", a 404 by id) in
+   `missing`. Then answer for one item in `proveGone`, and for what holds it
+   (its drive, calendar, chat or mailbox) in `proveContainer`, with one name per
+   container in `containerKey`. Send every response through `proofRefusal`
+   first, and decide by its status, never its class. Where lost access can
+   answer the same as a deletion, a 404 is `no_access`, unless the provider
+   once called the item deleted and says somewhere that this word never means
+   lost access. An item that is there but in a place nobody chose is `alive`.
+   A provider that reports no deletion gets no proof: say so where the service
+   declares its limits.
+8. **Register** the provider and run the template's test cases against the
    real adapter.
-8. **Write the owner's guide** and the CHANGELOG line.
+9. **Write the owner's guide** and the CHANGELOG line.
 
 ## 3. A new source kind
 
@@ -124,8 +135,12 @@ a reviewer found in a shipped connector.
 
 ### Deletion
 
-- [ ] Only an explicit deletion event, or the end of a complete enumeration,
-      deletes an item.
+- [ ] Only an explicit deletion event deletes an item unasked. What the end of
+      a complete enumeration did not see is missing, and goes only after
+      `proveGone`.
+- [ ] `proveGone` and `proveContainer` work on an adapter that has read nothing
+      yet, and a 401, 403, 429, 5xx, a 404 that is no JSON and a container that
+      is gone never answer `gone`.
 - [ ] A listing that is incomplete (the provider says so, an entry lacks its
       id or type, a page was skipped) deletes nothing and is retried.
 - [ ] A read error, a 404 on a listed item, a missing payload field or an
@@ -133,8 +148,8 @@ a reviewer found in a shipped connector.
       page fails.
 - [ ] A response of the wrong shape fails the page; it is never read as an
       empty listing.
-- [ ] Deletions go through the engine (`deletions`, `reconcile`), behind the
-      mass-delete guard. The adapter never deletes a page itself.
+- [ ] Deletions go through the engine (`deletions`, `missing`, `reconcile`),
+      behind the mass-delete guard. The adapter never deletes a page itself.
 
 ### Cursor
 
@@ -253,6 +268,8 @@ them for your connector. Run on both engines (`storageEngines`).
 | An item listed again at its stored version | Sent as unchanged, not downloaded again | yours |
 | Deletion event | The item handed to the deletion handler; cursor advanced | template |
 | Relisting with an entry it cannot describe | Nothing deleted; listed again a day later, and that complete listing deletes what it lacks | template |
+| A file a complete relisting left out, its id answering 200, 403 or a 404 that is no JSON | No deletion, the page unchanged | template |
+| The proof: gone, there, moved, 401, 403, 429, 5xx, a 404 that is no JSON, a container that is gone | `gone` only for the first (`tests/connectors_microsoft_proof.test.ts` is an example) | yours |
 | Provider's expired-cursor answer | A full relisting that reconciles | template |
 | Any other error of the change feed (404, 410 without the code, 5xx) | No relisting, no deletion, cursor unchanged | template |
 | A change page without `has_more` | The page fails, nothing written, cursor unchanged | template |

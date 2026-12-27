@@ -94,6 +94,10 @@ stored as outside text: the write gate reads it, and credentials in it are
 redacted. Issues and pull requests are not read for facts, so the account has
 no fact extraction to turn on; they stay searchable.
 
+GitHub does not tell Memrain when an issue is deleted, so its page stays. The
+same goes for an issue moved to another repository. To remove such a page,
+delete it in Memrain.
+
 A repository the token can no longer read (access removed, renamed, deleted)
 is skipped with a note and the other repositories go on. If GitHub refuses
 the token itself (deleted or expired), the account shows **Needs reconnect**:

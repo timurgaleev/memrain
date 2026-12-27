@@ -7,7 +7,8 @@
  *   left out   Nothing of it is read from the save on: a run under way ends at
  *              its settings fence. Its pages are kept, or removed.
  *   kept       Its items are marked `left_out_kept`, so no listing takes them
- *              for deleted at the provider.
+ *              for deleted at the provider, and nothing asks about one whose
+ *              deletion waited before. Taken back, that one is asked about anew.
  *   removed    Its items become confirmed deletions marked `left_out_removed`,
  *              in the transaction that saves the choice and only when as many
  *              pages go as the person was shown. applyRemovals then deletes the
@@ -37,8 +38,8 @@ import { accountRef, refScope } from "./model.ts";
 import { olderStream } from "./older.ts";
 import { softDeleteUpstreamPage, type ConnectorScope } from "./retention.ts";
 import {
-  claimDelete, DELETE_APPLYING, DELETE_CONFIRMED, DELETE_PENDING, ENRICH_PENDING, LEFT_OUT_BACK, LEFT_OUT_KEPT, LEFT_OUT_MARKS, LEFT_OUT_REMOVED,
-  LEFT_OUT_REMOVED_RETAINED, MASS_DELETE, pageSharedByLiveItem, readCursor, recordDeleteApplied, releaseItemHolds, resolveHeldNotice, RETENTION_KEPT, RunEnded, unclaimDelete, writeCursor,
+  claimDelete, DELETE_APPLYING, DELETE_CONFIRMED, DELETE_PENDING, ENRICH_PENDING, KEPT, LEFT_OUT_BACK, LEFT_OUT_KEPT, LEFT_OUT_MARKS, LEFT_OUT_REMOVED,
+  LEFT_OUT_REMOVED_RETAINED, MASS_DELETE, pageSharedByLiveItem, readCursor, recordDeleteApplied, releaseItemHolds, refreshHeldNotice, RETENTION_KEPT, RunEnded, unclaimDelete, writeCursor,
 } from "./sync-store.ts";
 
 /** The items of one or more containers of an account. */
@@ -169,13 +170,20 @@ export async function leaveContainersOut(
       WHERE ci.account_id = $1 AND ci.external_id = f.external_id`,
     [account.id, now.toISOString(), remove !== undefined],
   );
-  if (remove === undefined) return { removing: [] };
+  if (remove === undefined) {
+    // One gone at the provider and not removed yet keeps its page with the rest: nothing asks about it, or deletes it, while it is left out.
+    await tx.query(
+      `UPDATE connector_items ci SET held_reason = '${MASS_DELETE}', last_error = '${LEFT_OUT_KEPT}' FROM (SELECT external_id FROM container_items WHERE ${WAITING}) f
+        WHERE ci.account_id = $1 AND ci.external_id = f.external_id`, [account.id]);
+    await refreshHeldNotice(tx, account.id, now);
+    return { removing: [] };
+  }
   // Gone at the provider already: removed with the rest, but nothing to take back.
   await tx.query(
     `UPDATE connector_items ci SET held_reason = CASE WHEN NOT f.shared THEN '${DELETE_CONFIRMED}' END
        FROM (SELECT external_id, shared FROM container_items WHERE ${WAITING}) f
       WHERE ci.account_id = $1 AND ci.external_id = f.external_id`, [account.id]);
-  await resolveHeldNotice(tx, account.id);
+  await refreshHeldNotice(tx, account.id, now);
   const removing = await tx.query<{ external_id: string }>(
     `SELECT external_id FROM container_items WHERE (${LIVE} AND stored AND NOT shared) OR (${WAITING} AND NOT shared) OR (${BEING_REMOVED})`);
   return { removing: removing.rows.map((r) => r.external_id) };
@@ -212,7 +220,8 @@ export async function takeContainersBack(tx: Engine, account: ConnectorAccount, 
        UPDATE connector_items ci SET
           deleted_upstream_at = CASE WHEN ci.last_error = '${LEFT_OUT_KEPT}' THEN ci.deleted_upstream_at END,
           held_reason = CASE ci.last_error WHEN '${LEFT_OUT_KEPT}' THEN ci.held_reason WHEN '${LEFT_OUT_REMOVED_RETAINED}' THEN '${RETENTION_KEPT}' END,
-          last_error = CASE WHEN ci.last_error <> '${LEFT_OUT_KEPT}' THEN '${LEFT_OUT_BACK}' END
+          last_error = CASE WHEN ci.last_error <> '${LEFT_OUT_KEPT}' THEN '${LEFT_OUT_BACK}' END,
+          held_until = NULL, proof_tries = 0, proof_state = CASE WHEN ci.proof_state = '${KEPT}' THEN ci.proof_state END
          FROM container_items f
         WHERE ci.account_id = $1 AND ci.external_id = f.external_id AND NOT f.scoped AND ci.last_error IN (${LEFT_OUT_MARKS})
         RETURNING ci.last_error IS NOT NULL AS removed)
@@ -304,6 +313,43 @@ export async function applyRemovals(
 }
 
 /**
+ * Bring one soft-deleted page of the account's source back, its parts before
+ * it, as page_restore does: nothing when it is `found` no more. `fence` runs
+ * last in the transaction and keeps the page deleted by throwing. `unsearchable`:
+ * those of the pages search could not take in again.
+ */
+export async function restoreWithParts(
+  storage: Storage, account: { sourceId: string; provider: string }, slug: string, by: { writtenBy: string; embedFn?: EmbedFn }, fence: (tx: Engine) => Promise<void>,
+): Promise<{ found: boolean; unsearchable: string[] }> {
+  const engine = storage.engine();
+  const pages = await engine.query<{ slug: string }>(
+    // scope: operator-only the account's own source; a part deleted on its own earlier keeps its own time and stays deleted
+    `SELECT p.slug FROM pages p JOIN pages top ON top.slug = $1 AND top.source_id = $2
+      WHERE p.source_id = $2 AND (p.slug = $1 OR (p.compiled_truth->>'part_of' = $1 AND (p.deleted_at IS NULL OR p.deleted_at = top.deleted_at)))
+      ORDER BY p.slug = $1, p.slug`,
+    [slug, account.sourceId],
+  );
+  const slugs = pages.rows.map((p) => p.slug);
+  if (slugs.length === 0) return { found: false, unsearchable: [] };
+  const restored = await engine.transaction(async (tx) => {
+    await lockPageSlugs(tx, ...slugs);
+    const done = new Set<string>();
+    for (const s of slugs) if ((await restorePage(storage, s, by.writtenBy, account.sourceId, { tx })).restored) done.add(s);
+    await fence(tx);
+    return done;
+  });
+  const unsearchable: string[] = [];
+  for (const s of slugs) {
+    const page = await getPage(storage, s);
+    if (page === null) continue;
+    if (restored.has(s)) await reconcileFactsForPage(storage, s, page.content_hash, page.source_id);
+    const mirrored = await mirrorPage(storage, page, { remote: true, timingLabel: `connector_${account.provider}`, ...(by.embedFn ? { embedFn: by.embedFn } : {}) });
+    if (!mirrored) unsearchable.push(s);
+  }
+  return { found: true, unsearchable };
+}
+
+/**
  * At the start of a sync run: bring back the soft-deleted pages of containers
  * the account reads again, a page's parts before the page, as page_restore
  * does. Each item is written again when it is listed: a page purged since comes
@@ -338,38 +384,16 @@ export async function restoreTakenBack(
   };
   for (const { external_id: externalId, page_slug: slug } of due.rows) {
     if (!(await run.holds())) return;
-    const pages = await engine.query<{ slug: string }>(
-      // scope: operator-only the account's own source; a part deleted on its own earlier keeps its own time and stays deleted
-      `SELECT p.slug FROM pages p JOIN pages top ON top.slug = $1 AND top.source_id = $2
-        WHERE p.source_id = $2 AND (p.slug = $1 OR (p.compiled_truth->>'part_of' = $1 AND (p.deleted_at IS NULL OR p.deleted_at = top.deleted_at)))
-        ORDER BY p.slug = $1, p.slug`,
-      [slug, account.sourceId],
-    );
-    let mirrored = true;
+    let back: Awaited<ReturnType<typeof restoreWithParts>>;
     try {
-      const slugs = pages.rows.map((p) => p.slug);
-      const restored = slugs.length === 0 ? new Set<string>() : await engine.transaction(async (tx) => {
-        await lockPageSlugs(tx, ...slugs);
-        const done = new Set<string>();
-        for (const s of slugs) if ((await restorePage(storage, s, run.writtenBy, account.sourceId, { tx })).restored) done.add(s);
-        await stillBack(tx, externalId);
-        return done;
-      });
-      for (const p of pages.rows) {
-        const page = await getPage(storage, p.slug);
-        if (page === null) continue;
-        if (restored.has(p.slug)) await reconcileFactsForPage(storage, p.slug, page.content_hash, page.source_id);
-        // Search finds the page again; a mirror that failed is tried again by the next run.
-        mirrored = await mirrorPage(storage, page, {
-          remote: true, timingLabel: `connector_${account.provider}`, ...(run.embedFn ? { embedFn: run.embedFn } : {}),
-        }) && mirrored;
-      }
+      back = await restoreWithParts(storage, account, slug, run, (tx) => stillBack(tx, externalId));
     } catch (e) {
       if (e instanceof RunEnded) return;
       if (!(e instanceof OperationError)) throw e;
       console.warn(`[connector_sync] account ${account.id}: a page taken back could not be restored (${e.code}); the next run goes on`);
       return;
     }
-    if (mirrored) await settle(externalId, pages.rows.length === 0);
+    // Search finds the page again; a mirror that failed is tried again by the next run.
+    if (back.unsearchable.length === 0) await settle(externalId, !back.found);
   }
 }

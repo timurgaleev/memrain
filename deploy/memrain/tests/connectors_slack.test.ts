@@ -490,6 +490,41 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
+  // Value: protects=pages of messages Slack's free plan hides after 90 days stay; fails_when=a day read as empty because it
+  // is hidden is deleted by the listing or by the read of a held day; why_new=the empty day above is a deleted one;
+  // seam=the fake workspace hides old messages and says is_limited, as Slack's method page describes it.
+  it("keeps the days a free workspace hides, and still deletes one inside what it shows", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const w = world();
+      const account = await pasteToken(db.storage, w);
+      await setAccountConfig(e, account.id, { retention_days: 0 });
+      await run(db.storage, w, account.id);
+      const pages = () => count(e, `SELECT count(*)::int AS n FROM pages WHERE source_id = $1 AND deleted_at IS NULL`, [SOURCE]);
+      const before = await pages();
+      expect(before).toBe(3);
+      // Paused for 100 days; one day was held when it stopped.
+      const later = T0 + 100 * DAY;
+      w.visibleFrom = new Date(later - 90 * DAY).toISOString();
+      await e.query(`UPDATE connector_items SET held_reason = 'render_failed', held_until = now() - interval '1 year' WHERE external_id = $1`, [`${GENERAL}:2026-11-14`]);
+      for (let i = 0; i < 6; i++) expect((await run(db.storage, w, account.id, later + i * HOUR)).counts).toMatchObject({ deletions_seen: 0, deletions_applied: 0 });
+      expect(await pages()).toBe(before);
+      expect(JSON.parse((await readCursor(e, account.id, slackStream(GENERAL)))!).through).toBe(new Date(later).toISOString().slice(0, 10));
+      expect(await count(e, `SELECT count(*)::int AS n FROM connector_items WHERE held_reason IS NOT NULL`)).toBe(0);
+
+      const day = new Date(later).toISOString().slice(0, 10);
+      const shown = (at: number, seq: number) => ({ ts: slackTs(new Date(at).toISOString(), seq), user: "U0ANA00001", text: "still here" });
+      w.messages[GENERAL]!.push(shown(later - DAY, 21));
+      w.messages[RANDOM] = [shown(later, 22)];
+      await run(db.storage, w, account.id, later + 7 * HOUR);
+      expect(await body(e, daySlug(RANDOM, day))).toContain("still here");
+      w.messages[RANDOM] = [];
+      expect((await run(db.storage, w, account.id, later + 8 * HOUR)).counts.deletions_applied).toBe(1);
+      expect(await body(e, daySlug(RANDOM, day))).toBeNull();
+    } finally { await db.close(); }
+  });
+
   it("stops reading a channel taken off the allowlist and keeps the pages it wrote", async () => {
     const db = await open();
     try {

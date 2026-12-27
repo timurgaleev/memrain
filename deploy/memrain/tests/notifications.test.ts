@@ -8,7 +8,7 @@ import { storageEngines } from "./helpers/storage-engines.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { autoPause, pauseDaemon, resumeDaemon } from "../src/core/daemons/controls.ts";
 import { markNeedsReconnect } from "../src/core/connectors/accounts.ts";
-import { openNotice, resolveNotice } from "../src/core/connectors/sync-store.ts";
+import { MASS_DELETE, openNotice, refreshHeldNotice, resolveNotice } from "../src/core/connectors/sync-store.ts";
 import {
   currentProblems,
   listNotifications,
@@ -117,6 +117,33 @@ for (const { name, open: openDb } of storageEngines(process.env.MEMRAIN_TEST_POS
       await syncNotifications(e);
       const rows = await listNotifications(e, { includeResolved: true });
       expect(rows.length).toBe(1);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=the owner is written to about held deletions once, and only when an answer is needed; fails_when=items
+  // that are only being checked alert, more of them alert again, or the alert stays after the last answer;
+  // why_new=a deletion that is checked needs no person since 0.50; seam=none
+  it("alerts once about held deletions, and only when a person has to answer", async () => {
+    const db = await openDb();
+    const e = db.storage.engine();
+    try {
+      await seedAccounts(e);
+      const holdItem = (id: string, set: string) =>
+        e.query(`INSERT INTO connector_items (account_id, external_id, page_slug, held_reason, proof_state, scope_revision) SELECT $1, $2, $2, ${set}`, [ACCOUNT, id]);
+      const alerts = async () => {
+        await refreshHeldNotice(e, ACCOUNT);
+        await syncNotifications(e);
+        return (await listNotifications(e, { includeResolved: true })).map(n => [n.kind, n.resolved_at === null]);
+      };
+      await holdItem("checked", `'${MASS_DELETE}', NULL, NULL`);
+      expect(await alerts()).toEqual([]);
+      await holdItem("lost", `'${MASS_DELETE}', 'access_lost', NULL`);
+      expect(await alerts()).toEqual([["deletions_held", true]]);
+      await holdItem("folder", `'${MASS_DELETE}', NULL, 1`);
+      await holdItem("aged", `'retention_held', NULL, NULL`);
+      expect(await alerts()).toEqual([["deletions_held", true]]);
+      await e.query(`DELETE FROM connector_items WHERE external_id <> 'checked'`);
+      expect(await alerts()).toEqual([["deletions_held", false]]);
     } finally { await db.close(); }
   });
 

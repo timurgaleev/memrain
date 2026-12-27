@@ -44,17 +44,20 @@ shares or deletes a file. Every request it sends to Drive is a read.
   a refusal by Google; these are tried again. A file that had a page and
   turns unreadable for one of the reasons above is held too, and keeps its
   page.
-- **Deletions.** A file deleted, trashed or no longer shared with the account
-  is soft-deleted from the brain (recoverable with `page_restore` until the
-  purge), behind the same mass-delete guard as mail and calendars. Once a
-  week the whole drive is listed again, and whatever Google no longer lists
-  goes the same way; files that did not change are not downloaded again.
+- **Deletions.** A file you move to the bin is soft-deleted from the brain
+  (recoverable with `page_restore` until the purge); many at once are
+  [checked one by one](./ENABLE.md#when-items-disappear-at-the-service)
+  first. Once a week the whole drive is listed again; files that did not
+  change are not downloaded again. Memrain asks about each file Google no
+  longer lists. Google gives the same "not found" for a file deleted for good
+  and for one no longer shared with the account, so such a page stays until
+  you choose **Keep them** or **Remove** on the account.
   When Google marks a listing incomplete (`incompleteSearch`, which can
   happen across many shared drives), nothing it left out is deleted: the
   files it returned are synced, a warning is logged, and the listing is tried
   again a day later. A held file (refused, or one Memrain no longer reads)
   keeps its page while Google still lists it; once a complete relist no
-  longer does, it is retired like any other file. Held files are counted as
+  longer does, Memrain asks about it like any other file. Held files are counted as
   `items_held` on the account. A plain-text file or exported document longer than `MEMRAIN_FILE_EXTRACT_MAX_CHARS` is cut there and its page says
   so.
 - **Pages.** One page per file at `drive/<account hash>/<file hash>`, keyed by

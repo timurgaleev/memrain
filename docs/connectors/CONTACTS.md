@@ -63,14 +63,18 @@ appeared is made.
 ## Changes and deletions
 
 - **Google**: later syncs read only the changes (People API sync token). A
-  contact you delete is soft-deleted in the brain (recoverable at first, past
-  the usual mass-delete guard), and its link and waiting review go with it.
+  contact you delete is soft-deleted in the brain (recoverable at first; many
+  at once are [checked one by one](./ENABLE.md#when-items-disappear-at-the-service)
+  first), and its link and waiting review go with it.
   Google expires a sync token after about a week; the connector then lists
-  the whole address book again and deletes the contacts that listing no longer
-  has (a listing that met an entry it could not read deletes nothing and is
+  the whole address book again, asks Google about each contact that listing no
+  longer has, and deletes those it does not find (a listing that met an entry it could not read deletes nothing and is
   repeated a day later). A contact Google gives a new id keeps one page.
-- **Outlook**: the address book is listed whole at most every six hours; a
-  contact the listing no longer has is soft-deleted the same way.
+- **Outlook**: the address book is listed whole at most every six hours.
+  Memrain asks Microsoft about each contact the listing no longer has, and
+  soft-deletes it once Microsoft says it is not there. A contact you move to
+  another contacts folder gets a new id, and only the main folder is read, so
+  its page goes too.
 
 Contacts are never removed for age: a contact stays until you delete it.
 No model is called; only the usual embeddings of the person pages are paid,

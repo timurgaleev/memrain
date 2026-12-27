@@ -14,13 +14,21 @@
  *     Nothing else deletes a file (a failed download never does), except
  *     the end of a full enumeration that replaced a lost delta state or the
  *     weekly one: delta from no token lists every item of the drive, so
- *     whatever stored file of that drive it did not touch is gone upstream
+ *     whatever stored file of that drive it did not touch is missing
  *     (an item the account lost access to drops out of the feed without a
- *     `deleted` facet). Every entry of such a listing is either a known
- *     non-file, a deletion or a file that is processed or held; an entry Graph
+ *     `deleted` facet), and asked about by its id first (proveGone). Every
+ *     entry of such a listing is either a known non-file, a deletion or a file that is processed or held; an entry Graph
  *     did not describe fails without a hold and the listing retires nothing.
  *     A file that once had a page and is now skipped (media) or refused
  *     (oversize, unsupported, encrypted) is held, which keeps its page.
+ *   - A missing file, and a deleted one past the guard, is asked about. The
+ *     OneDrive is the account's own, so `itemNotFound` there means deleted, as
+ *     long as it is still the drive the page came from. In SharePoint a file
+ *     the account may no longer open can answer the same: Microsoft's delta
+ *     page (learn.microsoft.com/graph/api/driveitem-delta) offers the header
+ *     `Prefer: deltashowremovedasdeleted` and does not say what the `deleted`
+ *     facet covers without it. So a 404 there decides nothing, whatever the
+ *     feed said: the page stays until a person decides.
  *   - Graph says a delta token is gone with `410 Gone` and a resync code
  *     (`resyncRequired`, `resyncChangesApplyDifferences`,
  *     `resyncChangesUploadDifferences`, or the sync-state codes): only then is
@@ -77,6 +85,7 @@ import { refetchOutcome, syncItemFromPage } from "../sync-item.ts";
 import { getItem, inTransaction, oversizeSkipMessage, priorSkip, releaseScopeHolds, skipStillHolds, triesSpent } from "../sync-store.ts";
 import { refScope, shortHash, type ConnectorContext, type DriveFile } from "../model.ts";
 import { settledOn, type ItemBudget, type PageResult, type RefetchContext, type RefetchResult, type StreamDiscovery, type SyncAccount, type SyncAdapter, type SyncItem } from "../sync-engine.ts";
+import { containerOpen, proofRefusal, type ContainerVerdict, type ProofContext, type ProofVerdict } from "../settle-held.ts";
 import type { AdapterContext } from "../providers.ts";
 import { accountCursors } from "../older.ts";
 import type { Engine } from "../../engine/interface.ts";
@@ -740,6 +749,8 @@ class Adapter implements SyncAdapter {
   /** Where each folder lies against the excluded ones, as worked out this run. */
   private readonly folderScopes = new Map<string, FolderScope>();
   private folderLookups = 0;
+  /** The id of the account's own OneDrive now, as the proof's container read it. */
+  private ownDriveId: string | null = null;
 
   constructor(
     private readonly account: SyncAccount,
@@ -804,12 +815,43 @@ class Adapter implements SyncAdapter {
     const t = this.target(stream);
     const id = externalId.slice(t.itemPrefix.length);
     const res = await client.get(`${t.itemPath(id)}?$select=${ITEM_FIELDS}`);
-    if (res.class !== "ok") return { kind: "failed", response: res };
+    if (res.class !== "ok") return proofRefusal(res) === null ? { kind: "missing" } : { kind: "failed", response: res };
     if (!isRecord(res.body) || str(res.body.id) !== id) return { kind: "failed", response: invalid(res, "file") };
     // The run ends on this answer whatever is returned here; what counts is that neither the folders nor the content are asked for.
     if (!(await holds())) return null;
     const out = await this.fileItem(client, t, externalId, id, res.body, holds);
     return out === "ended" ? null : out !== null && "out" in out ? { kind: "released" } : refetchOutcome(out);
+  }
+
+  containerKey({ externalId }: ProofContext): string {
+    return externalId.slice(0, externalId.lastIndexOf(":"));
+  }
+
+  async proveContainer(ctx: ProofContext): Promise<ContainerVerdict> {
+    if (!ctx.externalId.startsWith(ONEDRIVE_ITEM_PREFIX)) return containerOpen(await ctx.client.get(`${this.libraryPath(ctx)}/root?$select=id`));
+    const res = await ctx.client.get(`${GRAPH_ROOT}/me/drive?$select=id`);
+    this.ownDriveId = isRecord(res.body) ? str(res.body.id) : null;
+    return containerOpen(res);
+  }
+
+  async proveGone(ctx: ProofContext): Promise<ProofVerdict> {
+    const { client, externalId, page } = ctx;
+    const own = externalId.startsWith(ONEDRIVE_ITEM_PREFIX);
+    const id = externalId.slice(externalId.lastIndexOf(":") + 1);
+    const res = await client.get(`${own ? `${GRAPH_ROOT}/me/drive` : this.libraryPath(ctx)}/items/${encodeURIComponent(id)}?$select=id,deleted`);
+    const refused = proofRefusal(res);
+    if (refused !== null) return refused;
+    if (res.class === "ok") return { verdict: isRecord(res.body) && isRecord(res.body.deleted) ? "gone" : "alive" };
+    const stored = page.truth["drive_id"];
+    // Not the drive the page came from: its files answer 404 here without being deleted.
+    const sameDrive = own && typeof stored === "string" && stored.toLowerCase() === this.ownDriveId?.toLowerCase();
+    if (!sameDrive) return { verdict: "no_access" };
+    return graphErrorCode(res)?.toLowerCase() === "itemnotfound" ? { verdict: "gone" } : { verdict: "postponed", why: "unreadable" };
+  }
+
+  /** A SharePoint file's library, from its id alone: the run's discovery may not have listed it. */
+  private libraryPath({ externalId }: ProofContext): string {
+    return `${GRAPH_ROOT}/drives/${externalId.slice(SHAREPOINT_STREAM_PREFIX.length, externalId.lastIndexOf(":"))}`;
   }
 
   private startPath(t: DriveTarget, budget: ItemBudget | undefined): string {
@@ -829,7 +871,7 @@ class Adapter implements SyncAdapter {
     return st !== null && (st.reread === true || formatsStale(st));
   }
 
-  /** A full round from no token; with `replace`, what it does not touch is deleted at its end. */
+  /** A full round from no token; with `replace`, what it does not touch is missing at its end. */
   private fullRound(t: DriveTarget, budget: ItemBudget | undefined, replace: boolean): GraphDriveCursor {
     // Set early, so a touch stamped after a small clock step back still reads as seen.
     const since = replace ? new Date(this.now() - RECONCILE_CLOCK_MARGIN_MS).toISOString() : null;

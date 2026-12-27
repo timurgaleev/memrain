@@ -4,8 +4,8 @@
  * backfills transcripts as untrusted meeting pages with speaker turns, the
  * summary when there is one, and links to people the brain knows; a later
  * run fetches only what changed; a transcript the provider no longer has is
- * hard-deleted after a probe confirms it, and many at once are held for the
- * owner; a refused key parks the account as needs_reconnect with its cursor
+ * soft-deleted after a probe confirms it, if the key's owner organized the
+ * meeting, and is the owner's to decide about if somebody else did; a refused key parks the account as needs_reconnect with its cursor
  * kept. No request leaves the process.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
@@ -244,12 +244,13 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect((await sync(db.storage, account.id, fake.fetch, T0 + 2 * HOUR)).status).toBe("nothing_new");
     expect(ops(fake.requests)).toEqual(["FirefliesTranscripts"]);
 
-    // A day later ff-t1 is gone: the listing misses it and the probe confirms.
+    // A day later ff-t1, a meeting the key's owner organized, is gone: the listing misses it, the probe
+    // reports it missing, and the key, then the transcript, are asked about once more.
     list = "list-empty";
     ids = "reconcile-ids";
     fake.requests.length = 0;
     const third = await sync(db.storage, account.id, fake.fetch, T0 + 25 * HOUR);
-    expect(ops(fake.requests)).toEqual(["FirefliesTranscripts", "FirefliesTranscriptIds", "FirefliesTranscriptExists:ff-t1"]);
+    expect(ops(fake.requests)).toEqual(["FirefliesTranscripts", "FirefliesTranscriptIds", "FirefliesTranscriptExists:ff-t1", "FirefliesUser", "FirefliesTranscriptExists:ff-t1"]);
     expect(third.counts.deletions_applied).toBe(1);
     // Soft-deleted: out of search at once, restorable until the purge removes it for good.
     expect(await count(e, `SELECT count(*)::int AS n FROM pages WHERE slug = $1 AND deleted_at IS NOT NULL`, [t1])).toBe(1);
@@ -427,7 +428,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     fake.requests.length = 0;
     const second = await sync(db.storage, account.id, fake.fetch, T0 + 26 * HOUR);
     const probed = fake.requests.filter(r => r.operation === "FirefliesTranscriptExists").map(r => String(r.variables.id));
-    expect(probed).toEqual(stored.slice(50));
+    // Each of the five is asked about by the probe, and again before its page goes.
+    expect(probed).toEqual([...stored.slice(50), ...stored.slice(50)]);
     expect(second.counts.deletions_applied).toBe(5);
     expect(await count(e, `SELECT count(*)::int AS n FROM pages WHERE source_id = $1 AND deleted_at IS NULL`, [SOURCE])).toBe(50);
     // The cycle is complete: the next reconcile waits a day again.
@@ -493,14 +495,16 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(ops(fake.requests).filter(op => op.startsWith("FirefliesTranscript:"))).toEqual(["FirefliesTranscript:ff-new-3", "FirefliesTranscript:ff-new-4", "FirefliesTranscript:ff-new-5"]);
   });
 
-  it("holds a mass deletion for the owner instead of deleting", async () => {
+  // Value: protects=a transcript somebody else unshared keeps its page; fails_when=object_not_found alone deletes;
+  // why_new=the other cases here are the owner's own meetings; seam=none
+  it("keeps the pages of other people's meetings the key no longer shows, until a listing names them again", async () => {
     const many = Array.from({ length: 12 }, (_, i) => `ff-m${i}`);
     let gone = false;
     const fake = firefliesFetch({
       user: () => "user",
       list: () => listing(gone ? [] : many.map(id => listed(id))),
       ids: () => listing(gone ? [] : many.map(id => ({ id }))),
-      transcript: (id) => transcript(id, [{ speaker_name: "Ana Lee", text: `Notes for ${id}.` }]),
+      transcript: (id) => transcript(id, [{ speaker_name: "Ana Lee", text: `Notes for ${id}.` }], { organizer_email: "ana@example.net" }),
       exists: () => "not-found",
     });
     const account = await connect(fake.fetch);
@@ -513,6 +517,13 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(await count(e, `SELECT count(*)::int AS n FROM pages WHERE source_id = $1`, [SOURCE])).toBe(12);
     const notices = (await e.query<{ kind: string }>(`SELECT kind FROM connector_notices WHERE account_id = $1 AND resolved_at IS NULL`, [account.id])).rows;
     expect(notices.map(n => n.kind)).toEqual(["mass_delete_held"]);
+    const held = () => count(e, `SELECT count(*)::int AS n FROM connector_items WHERE account_id = $1 AND proof_state = 'access_lost'`, [account.id]);
+    expect(await held()).toBe(12);
+    // Shared again: the next reconcile lists them, and nothing waits any more.
+    gone = false;
+    await sync(db.storage, account.id, fake.fetch, T0 + 50 * HOUR);
+    expect(await held()).toBe(0);
+    expect(await count(e, `SELECT count(*)::int AS n FROM pages WHERE source_id = $1 AND deleted_at IS NULL`, [SOURCE])).toBe(12);
   });
 
   it("parks the account as needs_reconnect when Fireflies refuses the key, keeping the cursor", async () => {

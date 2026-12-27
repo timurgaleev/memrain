@@ -26,7 +26,12 @@
  *     top-level messages as they were) converges within a day.
  *   - A stored day with no messages left upstream, on two reads in a row, is
  *     reported deleted; the engine soft-deletes its page past the mass-delete
- *     guard.
+ *     guard. A deletion the guard held is asked about again (proveGone): the
+ *     conversation must be one the account can read, and the day empty on two
+ *     reads. A conversation Slack no longer shows the account, or one taken
+ *     off the list, proves nothing: its pages stay until a person decides.
+ *     Nor does an empty day a free workspace may only hide (mayBeHidden): the
+ *     read leaves its page alone, and the proof leaves it to a person.
  *   - User names come from `users.info`, cached per account for a day in this
  *     process, so a run asks once per person at most.
  *   - A channel the bot cannot read (not invited, not found), a private
@@ -73,6 +78,7 @@ import type { ConnectorClient, ConnectorResponse } from "../client.ts";
 import { firstFloor, type OlderItems, type OlderPageContext, type OlderPageResult } from "../older.ts";
 import { renderChatDay } from "../render.ts";
 import { accountKeepDays, retentionDays } from "../retention.ts";
+import { containerOpen, proofRefusal, type ContainerVerdict, type ProofContext, type ProofVerdict } from "../settle-held.ts";
 import { refetchOutcome, syncItemFromPage } from "../sync-item.ts";
 import { settledItemVersions, settledWithPage } from "../sync-store.ts";
 import type { ItemBudget, PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
@@ -80,7 +86,7 @@ import { PROVIDER_USER_ID, refScope } from "../model.ts";
 import { ownerOnlySource } from "../../owner-only.ts";
 import type { StreamDiscovery } from "../sync-engine.ts";
 import {
-  channelHistory, conversationInfo, threadReplies, userConversations, userInfo,
+  channelHistory, conversationInfo, lastMessageBefore, threadReplies, userConversations, userInfo,
   type SlackApiMessage, type SlackChannelInfo, type SlackConversation, type SlackResult, type SlackUser,
 } from "./api.ts";
 import { RESTAMP_PER_RUN, restampItems } from "./restamp.ts";
@@ -109,6 +115,8 @@ const CHANNEL_ID_RE = /^[CG][A-Z0-9]{2,30}$/;
 const CONVERSATION_ID_RE = /^[CDG][A-Z0-9]{2,30}$/;
 /** How often a person's run starts at another conversation. */
 const ROTATE_MS = 15 * 60_000;
+/** Days of messages a free workspace shows; older ones are hidden (slack.com/help/articles/27204752526611). */
+const FREE_PLAN_DAYS = 90;
 /** Slack's answers for a channel the bot cannot see or is not in. */
 const NOT_READABLE = new Set(["channel_not_found", "not_in_channel"]);
 const USER_CACHE_TTL_MS = 86_400_000;
@@ -220,6 +228,13 @@ class Adapter implements SyncAdapter {
   /** A person's own Slack: every conversation she is in, found this run. */
   private readonly user: boolean;
   private readonly found = new Map<string, SlackConversation>();
+  /** Conversations proveContainer found the account can read. */
+  private readonly provable = new Set<string>();
+  /** Whether Slack said this run that the workspace hides older messages, and the oldest message (epoch seconds) it showed. */
+  private limited = false;
+  private oldestShown = Number.POSITIVE_INFINITY;
+  /** Per conversation, the latest day before which Slack shows nothing. */
+  private readonly nothingBefore = new Map<string, string>();
   /** When this run's conversation list was asked for. */
   private listedAt = Number.POSITIVE_INFINITY;
   /** Per conversation, the last day this run read; behind the cursor while a run is inside the lookback. */
@@ -348,7 +363,11 @@ class Adapter implements SyncAdapter {
         ({ messages, capped } = again);
       }
       if (messages.length === 0) {
-        if (settled.has(id)) deletions.push(id);
+        if (settled.has(id)) {
+          const hidden = await this.mayBeHidden(ctx.client, channelId, day);
+          if (typeof hidden !== "boolean") return cut(hidden.failure);
+          if (!hidden) deletions.push(id);
+        }
         last = day;
         continue;
       }
@@ -481,9 +500,75 @@ class Adapter implements SyncAdapter {
     // As in a listing, one blank answer is not enough to call the day empty.
     if (!("failure" in read) && read.messages.length === 0) read = await this.dayMessages(client, channelId, day);
     if ("failure" in read) return refused(read.failure);
-    if (read.messages.length === 0) return { kind: "deleted" };
+    if (read.messages.length === 0) {
+      const hidden = await this.mayBeHidden(client, channelId, day);
+      if (typeof hidden !== "boolean") return refused(hidden.failure);
+      return { kind: hidden ? "released" : "deleted" };
+    }
     const version = `${dayFingerprint(info, read.messages)}${read.capped ? ":capped" : ""}@${utcDay(this.now())}`;
     return refetchOutcome(await this.renderDay(client, info, day, read.messages, version, read.capped));
+  }
+
+  containerKey({ externalId }: ProofContext): string {
+    return externalId.slice(0, externalId.lastIndexOf(":"));
+  }
+
+  /** The conversation itself. One the account cannot read is an answer too: proveGone says so for each of its days. */
+  async proveContainer(ctx: ProofContext): Promise<ContainerVerdict> {
+    const channelId = this.containerKey(ctx);
+    if (!(await this.stillSelected(channelId))) return { verdict: "open" };
+    const res = await conversationInfo(ctx.client, channelId);
+    if (!res.ok) return res.channelUnavailable ? { verdict: "open" } : containerOpen(res.response);
+    const info = res.body;
+    const granted = this.user || (!info.isDirect && (!info.isPrivate || (this.account.services ?? []).includes(SLACK_PRIVATE_SERVICE)));
+    if (granted && info.isMember) this.provable.add(channelId);
+    return { verdict: "open" };
+  }
+
+  async proveGone(ctx: ProofContext): Promise<ProofVerdict> {
+    const channelId = this.containerKey(ctx);
+    const day = ctx.externalId.slice(channelId.length + 1);
+    if (!this.provable.has(channelId) || !isDay(day)) return { verdict: "no_access" };
+    const refused = (failure: PageResult): ProofVerdict =>
+      failure.ok ? { verdict: "no_access" } : proofRefusal(failure.response) ?? { verdict: "postponed", why: `http_${failure.response.status}` };
+    // As in a listing, one blank answer is not enough to call the day empty.
+    for (let reads = 0; reads < 2; reads++) {
+      const read = await this.dayMessages(ctx.client, channelId, day);
+      if ("failure" in read) return refused(read.failure);
+      if (read.messages.length > 0) return { verdict: "alive" };
+      if (read.capped) return { verdict: "postponed", why: "unreadable" };
+    }
+    const hidden = await this.mayBeHidden(ctx.client, channelId, day);
+    if (typeof hidden !== "boolean") return refused(hidden.failure);
+    return { verdict: hidden ? "no_access" : "gone" };
+  }
+
+  /**
+   * Whether an empty day may be hidden rather than deleted: a free workspace
+   * shows the last FREE_PLAN_DAYS days only, and says is_limited once it hides
+   * messages. A message before the day that Slack still shows, in any
+   * conversation, proves the day is not: the limit is the whole workspace's.
+   */
+  private async mayBeHidden(client: ConnectorClient, channelId: string, day: string): Promise<boolean | { failure: PageResult }> {
+    if (!this.limited && day > addDays(utcDay(this.now()), -FREE_PLAN_DAYS)) return false;
+    const start = dayStartSec(day);
+    if (this.oldestShown < start) return false;
+    if (day <= (this.nothingBefore.get(channelId) ?? "")) return true;
+    const last = await lastMessageBefore(client, channelId, start);
+    if (!last.ok) return { failure: last.channelUnavailable ? this.unavailable(channelId, last.channelUnavailable) : { ok: false, response: last.response } };
+    if (last.body === null) this.nothingBefore.set(channelId, day);
+    else this.oldestShown = Number(last.body.ts);
+    return last.body === null;
+  }
+
+  /** One history read of the account's own, remembered for mayBeHidden. */
+  private async history(client: ConnectorClient, channelId: string, oldest: number, latest: number): Promise<SlackResult<SlackApiMessage[]>> {
+    const res = await channelHistory(client, channelId, oldest, latest);
+    if (res.ok) {
+      this.limited ||= res.limited === true;
+      if (res.body.length > 0) this.oldestShown = Math.min(this.oldestShown, Number(res.body[0]!.ts));
+    }
+    return res;
   }
 
   /**
@@ -518,7 +603,7 @@ class Adapter implements SyncAdapter {
       messages = shared;
       this.sharedTaken.add(channelId);
     } else {
-      const history = await channelHistory(client, channelId, oldest, latest);
+      const history = await this.history(client, channelId, oldest, latest);
       if (!history.ok) {
         if (history.channelUnavailable) return { failure: this.unavailable(channelId, history.channelUnavailable) };
         return { failure: { ok: false, response: history.response } };
@@ -537,7 +622,7 @@ class Adapter implements SyncAdapter {
 
   /** One day's top-level messages, join and leave notices left out. */
   private async dayMessages(client: ConnectorClient, channelId: string, day: string): Promise<{ messages: SlackApiMessage[]; capped: boolean } | { failure: PageResult }> {
-    const history = await channelHistory(client, channelId, dayStartSec(day), dayStartSec(addDays(day, 1)));
+    const history = await this.history(client, channelId, dayStartSec(day), dayStartSec(addDays(day, 1)));
     if (!history.ok) {
       if (history.channelUnavailable) return { failure: this.unavailable(channelId, history.channelUnavailable) };
       return { failure: { ok: false, response: history.response } };

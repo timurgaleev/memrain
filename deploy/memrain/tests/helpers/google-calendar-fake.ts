@@ -35,6 +35,8 @@ export interface GoogleWorld {
   instances?: (calendarId: string, eventId: string, query: URLSearchParams) => Answer;
   /** Answer for `events.get`. */
   event?: (calendarId: string, eventId: string) => Answer;
+  /** Answer for `calendarList.get`; by default the account owns the calendar. */
+  calendar?: (calendarId: string) => Answer;
   /** The `scope` the token endpoint grants on a code exchange. */
   grantedScope?: string;
   userinfo?: Json;
@@ -79,6 +81,11 @@ export function googleFetch(world: GoogleWorld): FetchFn {
     if (url.origin === "https://www.googleapis.com") {
       if (authorization !== `Bearer ${GOOGLE_ACCESS_TOKEN}`) return answer({ status: 401, body: { error: { code: 401, message: "Invalid Credentials" } } });
       if (url.pathname === "/calendar/v3/users/me/calendarList") return answer("calendarList");
+      const entry = /^\/calendar\/v3\/users\/me\/calendarList\/([^/]+)$/.exec(url.pathname);
+      if (entry) {
+        const id = decodeURIComponent(entry[1]!);
+        return answer(world.calendar?.(id) ?? { status: 200, body: { id, accessRole: "owner" } });
+      }
       const m = /^\/calendar\/v3\/calendars\/([^/]+)\/events(?:\/([^/]+)(\/instances)?)?$/.exec(url.pathname);
       if (m) {
         const calendarId = decodeURIComponent(m[1]!);

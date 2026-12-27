@@ -588,6 +588,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         expect((await run(db.storage, world, account.id)).status).toBe("success");
         world.calls.length = 0;
         world.delta = (_cal, q) => (q.get("$deltatoken") === "delta-one" ? lost.answer : "deltaRelistOnly");
+        // The series is deleted too, so its id does not answer either.
+        world.event = () => ({ status: 404, body: GRAPH_FIXTURES.errorItemNotFound! });
 
         const result = await run(db.storage, world, account.id, ENV, T1);
         expect(result.status).toBe("success");
@@ -714,6 +716,30 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
+  // Value: protects=an event Graph reports as `@removed` only because it was moved out of the window keeps its page,
+  // and one of that kind that is deleted loses it; fails_when=`@removed` counts as the provider's own deletion;
+  // why_new=the delta-round test removes a deleted event only; seam=none
+  it("asks about an event the delta reports as removed: moved out of the window it stays, deleted it goes", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const uid = (n: number) => `040000008200E00074C5B7101A82E0080000000MOV${n}`;
+      const far = graphEvent("AAMkFar=", uid(1), "ck-2", T0 + 200 * DAY, "Moved far ahead");
+      let changes: unknown[] = [];
+      const world: GraphWorld = {
+        calls: [], event: (_c, id) => (id === "AAMkFar=" ? { status: 200, body: far } : { status: 404, body: GRAPH_FIXTURES.errorItemNotFound! }),
+        delta: (_c, q) => deltaOf(q.has("$deltatoken") ? changes : [1, 2].map(n => graphEvent(n === 1 ? "AAMkFar=" : "AAMkGone=", uid(n), "ck-1", T0 + n * DAY, `Meeting ${n}`))),
+      };
+      const account = await connect(db.storage, world);
+      await run(db.storage, world, account.id);
+      changes = ["AAMkFar=", "AAMkGone="].map(id => ({ id, "@removed": { reason: "deleted" } }));
+      const result = await run(db.storage, world, account.id, ENV, T1);
+      expect(result.counts).toMatchObject({ deletions_seen: 2, deletions_applied: 1 });
+      expect([await live(e, pageSlug(uid(1))), await live(e, pageSlug(uid(2)))]).toEqual([1, 0]);
+      expect((await e.query<{ title: string }>(`SELECT title FROM pages WHERE slug = $1`, [pageSlug(uid(1))])).rows[0]!.title).toBe("Moved far ahead");
+    } finally { await db.close(); }
+  });
+
   /** A calendar that lists the events of the range asked for, never more than 1,825 days, and answers a delta link with no change. */
   const viewOf = (events: () => ReturnType<typeof graphEvent>[]): GraphWorld => {
     const inside = (q: URLSearchParams) => {
@@ -783,7 +809,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       world.delta = () => deltaOf([]);
       const account = await connect(db.storage, world);
       await setAccountConfig(e, account.id, { calendars: [TEAM], ...back(500) });
-      const starts = () => world.calls.filter(c => c.url.pathname.includes("/calendars/")).map(c => (T0 - Date.parse(c.url.searchParams.get("startDateTime")!)) / DAY);
+      const starts = () => world.calls.filter(c => c.url.pathname.endsWith("/calendarView")).map(c => (T0 - Date.parse(c.url.searchParams.get("startDateTime")!)) / DAY);
       await run(db.storage, world, account.id);
       expect(await stored(e)).toEqual(["P1", "P300", "P410"]);
       expect(starts()).toEqual([500]);

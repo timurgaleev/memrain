@@ -201,10 +201,14 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const snapshot = { revision: 2, count: preview.held, digest: preview.digest };
 
       // The account-wide confirm and reject see the untagged hold only.
-      const acct = (action: string) => post(`/admin/api/connectors/accounts/${account.id}/deletions/${action}`, { count: 1 });
-      expect(await (await call(acct("confirm"), deps(db.storage, w))).json()).toEqual({ ok: true, confirmed: 1 });
+      const held = `/admin/api/connectors/accounts/${account.id}/deletions`;
+      const acct = async (action: string) => {
+        const { checking } = await (await call(get(held), deps(db.storage, w))).json() as { checking: { count: number; digest: string } };
+        return (await call(post(`${held}/${action}`, { kind: "checking", ...checking }), deps(db.storage, w))).json();
+      };
+      expect(await acct("confirm")).toEqual({ ok: true, confirmed: 1 });
       await hold("untagged2", null);
-      expect(await (await call(acct("reject"), deps(db.storage, w))).json()).toEqual({ ok: true, kept: 1 });
+      expect(await acct("reject")).toEqual({ ok: true, kept: 1 });
       await e.query(`DELETE FROM connector_items WHERE external_id IN ('gdrive:untagged', 'gdrive:untagged2')`);
       await hold("untagged", null);
 

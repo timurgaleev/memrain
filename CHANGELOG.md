@@ -48,6 +48,25 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.50.0] — 2026-12-27
+
+### Added
+
+- **Bring them back**: pages that went because they were deleted at the service can be restored in one click for 30 days, under **Manage** on the account. What you bring back stays.
+- `memrain connectors deletions <account-id> --prove` shows what checking an account's held deletions would find. It deletes nothing.
+
+### Changed
+
+- Held deletions settle themselves. When many items disappear at once, or an item is only missing, Memrain now asks the provider about each one, up to 100 in every sync. What is really gone is removed without a question, and you can restore it for 30 days. What is still there is read again.
+- Nothing is removed because access was lost. Items Memrain can no longer open keep their pages, and one notice asks you to remove or keep them. Before, a few such items were removed without a question.
+- A page you choose to keep stays kept. Before, the next full listing asked about it again.
+- One notice per account says what waits for you: items Memrain can no longer open, items outside the chosen folders, and pages past the age limit. Items that are only being checked send no alert.
+- Mail in an Outlook folder you left out with "remove" goes at the next syncs without a second question, however much it is.
+
+### Fixed
+
+- Slack's free plan hides messages older than 90 days. A day hidden this way keeps its page. Before, it could count as deleted.
+
 ## [0.49.0] — 2026-12-27
 
 ### Added

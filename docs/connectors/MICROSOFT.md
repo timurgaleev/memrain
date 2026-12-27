@@ -387,11 +387,11 @@ Outbox and the folders in them are never read and are not offered.
   that was never stored is not read from a folder you did not choose.
 - When you leave a folder out, choose whether its mail stays or is removed.
   Removing takes only conversations with no message in another folder. It
-  happens at the next syncs, after each conversation is read again. A large
-  removal waits for your yes with the number.
-- Removed mail can be brought back for 30 days, or by choosing the folder
-  again. To remove mail you kept earlier, choose the folder again first, then
-  leave it out with remove.
+  happens at the next syncs, after each conversation is read again. Your choice
+  is the yes: Memrain does not ask again, however many go.
+- Removed mail comes back when you choose the folder again. For 30 days the
+  `page_restore` tool brings back a single page too. To remove mail you kept
+  earlier, choose the folder again first, then leave it out with remove.
 
 If you delete a chosen folder in Outlook, its mail is treated as deleted. The
 choice is stored as the account setting `mail_folder_ids`.
@@ -568,7 +568,11 @@ whether its pages stay or are removed
 - If your tenant turns speaker names off for transcripts, Memrain reads the
   same transcript without speakers instead.
 - A chat or meeting Microsoft no longer shows you (you left the chat, the
-  meeting is gone) is held on its own; the rest keep syncing.
+  meeting is gone) is held on its own; the rest keep syncing. The pages of a
+  chat you left stay.
+- Microsoft does not report a deleted transcript, so Memrain never removes a
+  meeting's page for it: the page stays until you remove it or it is older
+  than the account keeps.
 
 ## Part 5. Approve Memrain for your organization
 
@@ -847,13 +851,18 @@ app set only in the server environment. To renew:
   stored before, are dropped before the page is written. (`Mail.Read` itself
   covers the whole mailbox; Microsoft has no read permission limited to some
   folders.) Mail you file into another folder stays. A conversation that is
-  deleted is soft-deleted (restorable until the usual purge), under the
-  mass-delete guard.
+  deleted is soft-deleted (restorable until the usual purge). When its
+  messages are only missing, or many go at once, Memrain
+  [asks first](./ENABLE.md#when-items-disappear-at-the-service): it looks in the whole
+  mailbox. All messages in Deleted Items, or none left at all, means deleted.
+  If none is left and the newest one is more than a year old, the page stays
+  until you choose: it may lie in your online archive, which Microsoft does
+  not let Memrain read.
 - **Calendar:** one page per event, and one per recurring series with its
   occurrences inside the window. Rooms and equipment are not listed as
   attendees. An online meeting is noted as `Online meeting: yes`; its join
   link is not stored. A cancelled or deleted event is soft-deleted the same
-  way.
+  way. An event that only left the window Memrain reads keeps its page.
 - **Loops** ([LOOPS.md](./LOOPS.md)): a message someone sent you that waits on
   your answer opens a reply-owed loop, and an invitation you have not
   answered opens an `rsvp_owed` loop to its organizer.

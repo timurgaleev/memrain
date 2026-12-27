@@ -35,6 +35,11 @@
  * A repository the token can no longer read (404, 403, or a 3xx for one that
  * moved) is skipped with its reason, and the other picked repositories go on;
  * a refused token (401) parks the account for a new one.
+ *
+ * No deletions: GitHub's listing says nothing about an issue that was deleted
+ * or moved to another repository, so this source reports none, never takes an
+ * item for missing, and has nothing to prove (no proveGone). An issue deleted
+ * there keeps its page here.
  */
 import type { ConnectorClient, ConnectorResponse, FetchFn } from "./client.ts";
 import { ConnectorRequestError, ETAG_RE, readTextCapped } from "./client.ts";

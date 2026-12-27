@@ -255,8 +255,10 @@ outside text in `flag` mode.
   checkpoint is written, so an interrupted run resumes without a gap. Every
   item goes through the normal page write as outside text.
 - **Deletes and retention.** An item deleted at the provider soft-deletes its
-  page. Past the mass-delete guard the deletions are held for the owner.
-  Retention windows (`MEMRAIN_CONNECTOR_RETENTION_DAYS_*`) hard-delete old
+  page. Past the mass-delete guard, and for an item that is only missing, the
+  deletion is held and the next runs ask the provider about each item by its id
+  (`settle-held.ts`): one proven gone goes without a question, and one the
+  account can no longer open keeps its page until you decide. Retention windows (`MEMRAIN_CONNECTOR_RETENTION_DAYS_*`) hard-delete old
   pages; a page the owner edited after the last sync is kept.
 
 ### Scheduler and spend wallet

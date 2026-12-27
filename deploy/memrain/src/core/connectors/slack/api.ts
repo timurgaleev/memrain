@@ -33,6 +33,8 @@ export type SlackResult<T> =
     body: T;
     /** A listing that stopped at MAX_PAGES with more left: the body holds part of it. */
     capped?: true;
+    /** Slack said the workspace is past the message limit of its free plan (`is_limited`): older messages are hidden, not deleted. */
+    limited?: true;
   }
   | {
     ok: false;
@@ -107,6 +109,7 @@ const TS_RE = /^\d{1,12}\.\d{1,9}$/;
 async function paged<T>(client: ConnectorClient, method: string, params: Record<string, string>, field: string, capped = false): Promise<SlackResult<T[]>> {
   const out: T[] = [];
   let cursor = "";
+  let limited = {};
   for (let page = 0; page < MAX_PAGES; page++) {
     const res = await slackGet<Record<string, unknown> & { response_metadata?: { next_cursor?: unknown } }>(
       client, method, { ...params, limit: String(PAGE_LIMIT), ...(cursor ? { cursor } : {}) });
@@ -114,11 +117,12 @@ async function paged<T>(client: ConnectorClient, method: string, params: Record<
     const items = res.body[field];
     if (!Array.isArray(items)) return { ok: false, response: failed("challenge", `slack ${method} answered without ${field}`) };
     out.push(...items as T[]);
+    if (res.body["is_limited"] === true) limited = { limited: true };
     const next = res.body.response_metadata?.next_cursor;
     cursor = typeof next === "string" ? next : "";
-    if (cursor === "") return { ok: true, body: out };
+    if (cursor === "") return { ok: true, body: out, ...limited };
   }
-  if (capped) return { ok: true, body: out, capped: true };
+  if (capped) return { ok: true, body: out, capped: true, ...limited };
   return { ok: false, response: failed("challenge", `slack ${method} listed more than ${MAX_PAGES} pages`) };
 }
 
@@ -157,8 +161,16 @@ export async function channelHistory(client: ConnectorClient, channel: string, o
     { channel, oldest: oldest.toFixed(6), latest: latest.toFixed(6), inclusive: "true" }, "messages", true), "conversations.history");
   if (!res.ok) return res;
   const at = (m: SlackApiMessage) => Number(m.ts);
-  const body = res.body.filter(m => at(m) >= oldest && at(m) < latest).sort((a, b) => at(a) - at(b));
-  return { ok: true, body, ...(res.capped ? { capped: true as const } : {}) };
+  return { ...res, body: res.body.filter(m => at(m) >= oldest && at(m) < latest).sort((a, b) => at(a) - at(b)) };
+}
+
+/** The newest top-level message before `latest` (epoch seconds) that Slack still shows; null when there is none. */
+export async function lastMessageBefore(client: ConnectorClient, channel: string, latest: number): Promise<SlackResult<SlackApiMessage | null>> {
+  const res = await slackGet<{ messages?: SlackApiMessage[] }>(client, "conversations.history", { channel, latest: latest.toFixed(6), limit: "1" });
+  if (!res.ok) return res;
+  if (!Array.isArray(res.body.messages)) return { ok: false, response: failed("challenge", "slack conversations.history answered without messages") };
+  const list = messages({ ok: true, body: res.body.messages }, "conversations.history");
+  return list.ok ? { ok: true, body: list.body.find(m => Number(m.ts) < latest) ?? null } : list;
 }
 
 /** A thread's replies, oldest first, without its parent; past MAX_PAGES, the oldest that many pages hold. */

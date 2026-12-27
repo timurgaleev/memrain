@@ -31,7 +31,8 @@ import {
 } from "../src/core/connectors/retention.ts";
 import { synthesizeConceptsPhase } from "../src/core/synthesis/concepts.ts";
 import { createAccount } from "../src/core/connectors/accounts.ts";
-import { confirmHeldDeletes, rejectHeldDeletes, RunEnded } from "../src/core/connectors/sync-store.ts";
+import { answerHeld } from "./helpers/held-deletes.ts";
+import { confirmHeld, keepHeld, RunEnded } from "../src/core/connectors/sync-store.ts";
 import { currentProblems } from "../src/core/notifications/store.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
 import { deterministicEmbed } from "./det-embed.ts";
@@ -386,7 +387,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect((await sweep()).deleted).toEqual([]);
     expect(await inboxPages()).toBe(12);
 
-    expect(await confirmHeldDeletes(e, account.id)).toBe(12);
+    expect(await answerHeld(e, account.id, confirmHeld)).toBe(12);
     const done = await sweep();
     expect(done.deleted).toHaveLength(12);
     expect(await inboxPages()).toBe(0);
@@ -421,7 +422,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect((await currentProblems(e)).map(p => p.kind)).toContain("deletions_held");
     expect((await sweep()).held).toBe(12);
 
-    expect(await confirmHeldDeletes(e, account.id)).toBe(12);
+    expect(await answerHeld(e, account.id, confirmHeld)).toBe(12);
     expect((await sweep()).deleted).toHaveLength(12);
     expect(await inboxPages()).toBe(0);
     expect(await openNotices(account.id)).toEqual([]);
@@ -436,7 +437,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const account = await trackedAccount([]);
     const sweep = () => sweepRetention(db.storage, scope, { accountId: account.id, kinds: ["mail"], env: {}, now: NOW });
     expect((await sweep()).held).toBe(12);
-    expect(await rejectHeldDeletes(e, account.id)).toBe(12);
+    expect(await answerHeld(e, account.id, keepHeld)).toBe(12);
     const again = await sweep();
     expect(again).toMatchObject({ deleted: [], held: 0 });
     expect(await inboxPages()).toBe(12);
@@ -458,12 +459,47 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const sweep = () => sweepRetention(db.storage, scope, { accountId: account.id, kinds: ["mail"], env: {}, now: NOW });
 
     expect((await sweep()).held).toBe(12);
-    expect(await rejectHeldDeletes(e, account.id)).toBe(12);
+    expect(await answerHeld(e, account.id, keepHeld)).toBe(12);
     const again = await sweep();
     expect(again.deleted).toEqual([]);
     expect(again.held).toBe(0);
     expect(await inboxPages()).toBe(12);
     expect(await openNotices(account.id)).toEqual([]);
+  });
+
+  // Value: protects=age decides about a page nobody can open at the provider any more as about a live one, and never about
+  // one a person kept; fails_when=a lost page outlives its window unseen, or a kept one is hard-deleted; seam=none
+  it("ages out a page that can no longer be opened, and leaves one a person kept", async () => {
+    const e = db.storage.engine();
+    const pages = await aged(14);
+    const account = await trackedAccount(pages);
+    const state = (from: number, to: number, proof: string) => e.query(
+      `UPDATE connector_items SET held_reason = 'mass_delete', deleted_upstream_at = now(), ${proof} WHERE page_slug = ANY($1::text[])`, [pages.slice(from, to).map(p => p.slug)]);
+    await state(0, 12, `proof_state = 'access_lost'`);
+    await state(12, 13, `proof_state = 'kept'`);
+    await state(13, 14, `proof_state = NULL`);
+    const sweep = (mail = 180) => sweepRetention(db.storage, scope, { accountId: account.id, kinds: ["mail"], accountDays: { mail }, env: {}, now: NOW });
+    const reasons = async () => (await e.query<{ held_reason: string; proof_state: string | null; n: number }>(
+      "SELECT held_reason, proof_state, count(*)::int AS n FROM connector_items GROUP BY 1, 2 ORDER BY 3 DESC, 2")).rows;
+    expect(await sweep()).toMatchObject({ deleted: [], held: 12 });
+    expect((await reasons())[0]).toEqual({ held_reason: "retention_held", proof_state: "access_lost", n: 12 });
+    // A longer keep time gives them back to the person who can say whether they go.
+    await sweep(3650);
+    expect((await reasons())[0]).toEqual({ held_reason: "mass_delete", proof_state: "access_lost", n: 12 });
+    await state(0, 10, `proof_state = 'kept'`);
+    expect((await sweep()).deleted.sort()).toEqual([pages[10]!.slug, pages[11]!.slug].sort());
+    expect(await inboxPages()).toBe(12);
+  });
+
+  // Value: protects=a Keep on one item of a page two items share; fails_when=the other item makes the page an ordinary aged one; seam=none
+  it("leaves a page alone that a person kept, when another item is stored as it too", async () => {
+    const e = db.storage.engine();
+    const pages = await aged(2);
+    const account = await trackedAccount(pages);
+    await e.query(`UPDATE connector_items SET held_reason = 'mass_delete', deleted_upstream_at = now(), proof_state = 'access_lost', page_slug = $1`, [pages[0]!.slug]);
+    await e.query(`UPDATE connector_items SET proof_state = 'kept' WHERE external_id = (SELECT min(external_id) FROM connector_items)`);
+    const r = await sweepRetention(db.storage, scope, { accountId: account.id, kinds: ["mail"], env: {}, now: NOW });
+    expect(r.deleted).not.toContain(pages[0]!.slug);
   });
 
   it("keeps pages already waiting for the owner held when the limit is raised", async () => {
