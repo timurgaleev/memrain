@@ -14,6 +14,7 @@ import { registerSource } from "../src/core/sources.ts";
 import type { Engine, QueryResult } from "../src/core/engine/interface.ts";
 import {
   HNSW_MAX_SCAN_TUPLES,
+  SKETCH_POOL,
   pgvectorSupportsIterativeScan,
   vectorScanSettings,
   vectorSearch,
@@ -238,5 +239,46 @@ describe("PGLite skip path", () => {
     expect(ids.sort()).toEqual(["doc_a1_c0", "doc_a2_c0"]);
     expect(seen.some((s) => s.includes("set_config"))).toBe(true);
     expect(seen.some((s) => s.includes("AS MATERIALIZED"))).toBe(true);
+  });
+
+  // Value: protects=a boosted search takes its candidates from the sketches and ranks them as the exact scan does, and
+  // each sketch follows its embedding; fails_when=it scores every embedding again, drops the boost or the source
+  // filter, or a changed, deleted or missing sketch changes what is found.
+  it("a boosted search ranks a sketch pool like the exact scan", async () => {
+    const real = storage.engine();
+    const seen: string[] = [];
+    const spy: Engine = {
+      kind: real.kind,
+      ready: () => real.ready(),
+      exec: (s) => real.exec(s),
+      close: () => real.close(),
+      transaction: (fn) => real.transaction(fn),
+      query: (sql, params) => { seen.push(sql); return real.query(sql, params); },
+    };
+    await writeDocumentTransaction(
+      storage,
+      { documentId: "doc_a3", sourcePath: "page://originals/alpha", title: "alpha", frontmatter: {}, embeddingModel: "det", sourceId: "a" },
+      [{ text: "alpha notes about", entities: [], embedding: deterministicEmbed("alpha notes about") }],
+    );
+    const q = deterministicEmbed("alpha notes about retrieval");
+    const opts = { sourceIds: ["a"], sourceBoost: true };
+    const exact = await vectorSearch(real, q, 200, opts); // more than there are: the exact scan answers
+    expect(exact).toEqual(["doc_a3_c0", "doc_a1_c0", "doc_a2_c0"]);
+    expect(await vectorSearch(spy, q, 3, opts)).toEqual(exact);
+    expect(await vectorSearch(spy, q, 1, opts)).toEqual(exact.slice(0, 1));
+    expect(seen.filter((s) => s.includes("embedding_sketches") && s.includes(`LIMIT ${SKETCH_POOL}`))).toHaveLength(2);
+    expect(seen.filter((s) => s.includes("FROM embeddings"))).toHaveLength(0);
+    expect(await vectorSearch(real, q, 1, { sourceIds: ["a"] })).toEqual(["doc_a1_c0"]);
+
+    const stale = async () => (await real.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM embeddings e FULL JOIN embedding_sketches s ON s.chunk_id = e.chunk_id
+        WHERE s.bits IS NULL OR e.vector IS NULL OR s.bits <> binary_quantize(e.vector)`)).rows[0]!.n;
+    expect(await stale()).toBe(0);
+    await real.query(`UPDATE embeddings SET vector = (SELECT vector FROM embeddings WHERE chunk_id = 'doc_b1_c0') WHERE chunk_id = 'doc_a2_c0'`);
+    expect(await stale()).toBe(0);
+    await real.query(`DELETE FROM embeddings WHERE chunk_id = 'doc_a2_c0'`);
+    expect(await stale()).toBe(0);
+    await real.query(`DELETE FROM embedding_sketches`);
+    expect(await vectorSearch(real, q, 2, opts)).toEqual(["doc_a3_c0", "doc_a1_c0"]);
   });
 });

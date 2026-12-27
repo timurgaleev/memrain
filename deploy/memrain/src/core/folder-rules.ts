@@ -501,7 +501,9 @@ export async function recordConceptPageRefs(engine: Pick<Engine, "query">, conce
         WHERE ca.concept_slug = $1
        UNION SELECT 'page', $2, o.ref_kind, o.ref_id
          FROM synth_concept_atoms ca JOIN synth_atoms a ON a.id = ca.atom_id
-         JOIN derived_origin_refs o ON o.row_kind = 'page' AND o.row_id IN (SELECT memrain_ref_pages(a.source_ref))
+         -- Lateral, not IN: as a join condition the function runs for every atom and every recorded ref.
+         CROSS JOIN LATERAL memrain_ref_pages(a.source_ref) AS c(slug)
+         JOIN derived_origin_refs o ON o.row_kind = 'page' AND o.row_id = c.slug
         WHERE ca.concept_slug = $1
        UNION SELECT 'page', $2, 'none', ''
        ON CONFLICT (row_kind, row_id, ref_kind, ref_id) DO UPDATE SET recorded_at = now() RETURNING 1)
@@ -634,7 +636,7 @@ export async function recordLineageRefs(engine: Pick<Engine, "query">, kind: "pa
        UNION SELECT 'fact', f::text FROM unnest($4::bigint[]) AS f
        UNION SELECT 'timeline', e::text FROM unnest($5::bigint[]) AS e
        UNION SELECT 'ref', t.source_ref FROM synth_takes t WHERE t.take_key = ANY($6::text[])
-       UNION SELECT o.ref_kind, o.ref_id FROM synth_takes t JOIN derived_origin_refs o ON o.row_kind = 'page' AND o.row_id IN (SELECT memrain_ref_pages(t.source_ref))
+       UNION SELECT o.ref_kind, o.ref_id FROM synth_takes t CROSS JOIN LATERAL memrain_ref_pages(t.source_ref) AS c(slug) JOIN derived_origin_refs o ON o.row_kind = 'page' AND o.row_id = c.slug
               WHERE t.take_key = ANY($6::text[])
        UNION SELECT o.ref_kind, o.ref_id FROM synth_takes t JOIN derived_origin_refs o ON o.row_kind = 'take' AND o.row_id = t.id::text
               WHERE t.take_key = ANY($6::text[])

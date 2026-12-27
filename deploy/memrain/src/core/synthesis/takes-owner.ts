@@ -1,5 +1,6 @@
 import { assertSqlAlias, quarantineFilterFragment } from "../quarantine.ts";
 import { andMemberLineage } from "../member-isolation.ts";
+import { mirrorPageSlugSql } from "../model-read-opt-out.ts";
 import { normalizeScope } from "../source-scope.ts";
 import { ownerOnlyLineageSql } from "../owner-only.ts";
 
@@ -40,6 +41,8 @@ export function takeOwnerSourceSql(alias: string, excludeDiary = false): string 
       AND NOT EXISTS (
         SELECT 1 FROM pages take_mirrored_page
          WHERE take_mirrored_page.source_id = take_doc.source_id
+           -- Implied by the path match below, which no index serves.
+           AND take_mirrored_page.slug = ${mirrorPageSlugSql("take_doc")}
            AND take_doc.source_path IN (
              'page://' || CASE WHEN take_doc.source_id = 'default' THEN take_mirrored_page.slug ELSE take_doc.source_id || '/' || take_mirrored_page.slug END,
              'page-truth://' || CASE WHEN take_doc.source_id = 'default' THEN take_mirrored_page.slug ELSE take_doc.source_id || '/' || take_mirrored_page.slug END)

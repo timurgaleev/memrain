@@ -24,6 +24,7 @@
  * Deterministic, no model involved.
  */
 import { OperationError } from "./operation-error.ts";
+import { documentPageSlugsSql } from "./model-read-opt-out.ts";
 import { PAGE_MIRROR_PATH_SQL, PAGE_TRUTH_PATH_SQL } from "./page-index.ts";
 import { EXTERNAL_SOURCE_KINDS } from "./sources.ts";
 
@@ -117,6 +118,7 @@ export function documentRankSql(alias: string): string {
   return `LEAST(${stored(`${alias}.trust_tier`)},
     ${sourceRankSql(`${alias}.source_id`)},
     COALESCE((SELECT MIN(${pageRankSql("p")}) FROM pages p WHERE p.source_id = COALESCE(${alias}.source_id, 'default')
+      AND p.slug IN (${documentPageSlugsSql(alias)})
       AND ${alias}.source_path IN (${PAGE_MIRROR_PATH_SQL}, ${PAGE_TRUTH_PATH_SQL}, p.slug, p.slug || '.md', p.slug || '.markdown')), ${OWNER_RANK}))`;
 }
 

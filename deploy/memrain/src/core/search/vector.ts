@@ -50,6 +50,15 @@ export interface VectorSearchOptions {
 /** Tuples one iterative HNSW scan may visit before giving up (pgvector's default is 20000). */
 export const HNSW_MAX_SCAN_TUPLES = 40_000;
 
+/**
+ * Chunks a boosted search takes from the one-bit sketches (embedding_sketches, migration 255)
+ * before it ranks them on their full embeddings.
+ * On 36 real queries over 177,000 chunks, 4,000 kept every one of the exact top 20 and 1,000 lost 13 of 720.
+ * shortcut: a chunk whose sketch ranks below this many is not seen; raise it if a comparison
+ * with the exact ranking shows losses near the top.
+ */
+export const SKETCH_POOL = 4000;
+
 /** pgvector 0.8 added iterative index scans (`hnsw.iterative_scan`). */
 export function pgvectorSupportsIterativeScan(version: string | null): boolean {
   const m = /^(\d+)\.(\d+)/.exec(version ?? "");
@@ -74,10 +83,10 @@ export interface VectorScanPlan {
  * The transaction-local settings one vector query runs under ({} = none).
  * Postgres only: PGLite is single-connection, where the wrapping transaction
  * would alias concurrent in-process queries. Only an index-served ordering
- * gains anything — the boosted and max-pool variants are exact scans. Hybrid
- * search asks for the source boost on every non-temporal query, and the boost
- * CASE is never empty, so from hybrid only temporal queries get here; direct
- * `vectorSearch` callers without a boost do too.
+ * gains anything — a boosted search reads the sketches, the max-pool variants
+ * are exact scans. Hybrid search asks for the source boost on every
+ * non-temporal query, and the boost CASE is never empty, so from hybrid only
+ * temporal queries get here; direct `vectorSearch` callers without a boost do too.
  *
  *   - `hnsw.ef_search`: the scan gathers at most this many rows (default 40)
  *     before the LIMIT, so a larger fanout is raised to match.
@@ -223,6 +232,28 @@ export async function vectorSearch(
             LIMIT ${limitParam}
          )
          SELECT chunk_id FROM ann ORDER BY dist, chunk_id COLLATE "C"`;
+  // Every sketch is scored, so the folder weight counts from the start and no source is missed; only
+  // the pool reads full embeddings. cos(pi * share of differing bits) estimates the similarity.
+  // Sketches need halfvec's pgvector (0.7), and carry no chunk column a lang or symbol filter could read.
+  const sketchSql = boostCase && !opts.maxPool && vectorCast === "::halfvec" && !opts.filters?.lang && !opts.filters?.symbolKind
+    ? // scope: upstream the caller's source filter, in `where`
+      `WITH docs AS MATERIALIZED (
+         SELECT d.id, ${boostCase} AS boost FROM documents d WHERE ${where}
+       ), pool AS MATERIALIZED (
+         SELECT s.chunk_id, docs.boost
+           FROM embedding_sketches s JOIN docs ON docs.id = s.document_id
+          ORDER BY cos(pi() * (s.bits <~> binary_quantize($1::halfvec)) / ${queryVector.length}) * docs.boost DESC, s.chunk_id COLLATE "C"
+          LIMIT ${Math.max(limit, SKETCH_POOL)}
+       )
+       SELECT e.chunk_id FROM pool JOIN embeddings e ON e.chunk_id = pool.chunk_id
+        ORDER BY (1 - (e.vector <=> $1::halfvec)) * pool.boost DESC, e.chunk_id COLLATE "C"
+        LIMIT ${limitParam}`
+    : null;
+  if (sketchSql !== null) {
+    const r = await engine.query<{ chunk_id: string }>(sketchSql, params);
+    // Fewer rows than asked is every match there is, or a sketch is missing: the exact scan below settles it.
+    if (r.rows.length >= limit) return r.rows.map((row) => row.chunk_id);
+  }
   // Settings are applied transaction-locally (set_config is_local=true); see
   // vectorScanSettings for which apply where.
   const names = Object.keys(settings);

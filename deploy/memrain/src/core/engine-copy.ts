@@ -17,6 +17,7 @@
  * heartbeats, logs and jobs) is copied and checked as one point in time.
  */
 import type { Engine } from "./engine/interface.ts";
+import { embeddingVectorType } from "./embedding-column.ts";
 
 export interface ColumnInfo {
   name: string;
@@ -639,6 +640,14 @@ async function copyFromSnapshot(
   }
 
   const tables = await verifyTables(src, dst, plan);
+  // The copy runs without triggers, so embeddings copied without their sketches would be missing from search.
+  if (copied.has("embeddings") && (await embeddingVectorType(dst)) === "halfvec") {
+    // scope: operator-only the copy of a whole brain
+    await dst.query(`INSERT INTO embedding_sketches (chunk_id, document_id, bits)
+      SELECT e.chunk_id, c.document_id, binary_quantize(e.vector) FROM embeddings e JOIN chunks c ON c.id = e.chunk_id
+      ON CONFLICT (chunk_id) DO UPDATE SET document_id = EXCLUDED.document_id, bits = EXCLUDED.bits
+       WHERE (embedding_sketches.document_id, embedding_sketches.bits) IS DISTINCT FROM (EXCLUDED.document_id, EXCLUDED.bits)`);
+  }
   for (const r of tables) {
     const n = copied.get(r.name);
     if (n !== undefined) r.copied = n;

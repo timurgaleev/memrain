@@ -325,6 +325,27 @@ describe("source fidelity", () => {
     }
   });
 
+  // Value: protects=embeddings copied on their own are found by search, which reads embedding_sketches first;
+  // fails_when=a partial copy, which runs without triggers, leaves the destination without the sketches.
+  it("builds the sketches of embeddings copied without them", async () => {
+    const s = await open("sketch-src");
+    const d = await open("sketch-dst");
+    try {
+      await s.engine().query("INSERT INTO documents (id, source_path) VALUES ('doc-1', '/x/one.md')");
+      await s.engine().query("INSERT INTO chunks (id, document_id, chunk_index, content) VALUES ('chunk-1', 'doc-1', 0, 'one')");
+      await s.engine().query("INSERT INTO embeddings (chunk_id, vector, model) VALUES ('chunk-1', $1::vector, 'det')",
+        [`[${Array.from({ length: 1024 }, (_, i) => (i % 3) - 1).join(",")}]`]);
+      const r = await copyEngine(s.engine(), d.engine(), { tables: ["documents", "chunks", "embeddings"] });
+      expect(r.ok).toBe(true);
+      const row = "SELECT chunk_id, document_id, bits::text AS bits FROM embedding_sketches";
+      expect((await d.engine().query(row)).rows).toEqual((await s.engine().query(row)).rows);
+      expect((await d.engine().query(row)).rows).toHaveLength(1);
+    } finally {
+      await s.close();
+      await d.close();
+    }
+  });
+
   it("does not reissue an id the source handed out and then deleted", async () => {
     const s = await open("seq-src");
     const d = await open("seq-dst");

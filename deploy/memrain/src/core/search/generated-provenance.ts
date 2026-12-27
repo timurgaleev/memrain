@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
 import { andSourceScope } from "../source-scope.ts";
 import { visibilityClause } from "../visibility.ts";
+import { mirrorPageSlugSql } from "../model-read-opt-out.ts";
 import { pageText, serializeCompiledTruth, PAGE_MIRROR_PATH_SQL, PAGE_TRUTH_PATH_SQL } from "../page-index.ts";
 import { chunkMarkdown } from "../chunkers/recursive.ts";
 import { stripFactsFence } from "../facts-fence.ts";
@@ -18,7 +19,7 @@ export async function markGeneratedChunks<T extends { chunkId: string }>(engine:
     markdown_body: string; compiled_truth: Record<string, unknown>; content_hash: string;
   }>(`SELECT c.id,c.content,d.source_path,p.slug,p.title,p.markdown_body,p.compiled_truth,p.content_hash
     FROM chunks c JOIN documents d ON d.id=c.document_id
-    JOIN pages p ON p.source_id=d.source_id AND p.deleted_at IS NULL
+    JOIN pages p ON p.source_id=d.source_id AND p.deleted_at IS NULL AND p.slug = ${mirrorPageSlugSql("d")}
       AND d.source_path IN (${PAGE_MIRROR_PATH_SQL},${PAGE_TRUTH_PATH_SQL})
     JOIN LATERAL (SELECT * FROM page_versions pv WHERE pv.slug=p.slug AND pv.source_id=p.source_id
       ORDER BY pv.version_n DESC LIMIT 1) v ON TRUE

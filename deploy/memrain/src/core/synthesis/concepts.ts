@@ -88,6 +88,8 @@ function conceptsBudgetUsd(): number {
 
 /** The writer of every concept page version this phase publishes. */
 export const CONCEPT_WRITER = "synthesize-concepts";
+/** Who hides a page when its item is deleted at the provider, and the synthesis pages built from it. */
+export const UPSTREAM_DELETE_WRITER = "connector-delete";
 
 /** The body of a concept page: the narrative and up to ten member titles. */
 export function conceptPageBody(narrative: string, titles: readonly string[]): string {
@@ -288,14 +290,19 @@ export async function synthesizeConceptsPhase(
   let llmCalls = 0;
   for (const group of eligible) {
     const pageSlug = `concepts/${slugifyTitle(group.slug)}`;
-    const page = await engine.query<{ deleted_at: string | null; deleted_by: string | null }>(
-      `SELECT p.deleted_at, (SELECT v.written_by FROM page_versions v WHERE v.slug = p.slug
-                               ORDER BY v.version_n DESC LIMIT 1) AS deleted_by
-         FROM pages p WHERE p.slug = $1`, [pageSlug],
+    const page = await engine.query<{ deleted_at: string | null; version_n: number; by_brain: boolean }>(
+      `SELECT p.deleted_at, v.version_n,
+              v.written_by = ANY($2::text[]) AND v.written_by_principal IS NULL AS by_brain
+         FROM pages p LEFT JOIN LATERAL (SELECT version_n, written_by, written_by_principal FROM page_versions
+                                          WHERE slug = p.slug ORDER BY version_n DESC LIMIT 1) v ON TRUE
+        WHERE p.slug = $1`, [pageSlug, [CONCEPT_WRITER, UPSTREAM_DELETE_WRITER]],
     );
-    // A page hidden because a purge took every atom it was built from comes
-    // back rebuilt from the current members; one a person deleted stays.
-    if (page.rows[0]?.deleted_at != null && page.rows[0].deleted_by !== CONCEPT_WRITER) {
+    // A page hidden because a purge or an upstream deletion took atoms it was
+    // built from comes back rebuilt from the current members; one a person
+    // deleted stays. The writer is a label a caller picks, so the credential
+    // decides: the brain hides a page without one.
+    const hidden = page.rows[0]?.deleted_at != null ? page.rows[0] : undefined;
+    if (hidden !== undefined && hidden.by_brain !== true) {
       result.skippedDeleted += 1;
       continue;
     }
@@ -307,7 +314,7 @@ export async function synthesizeConceptsPhase(
       "SELECT member_hash FROM synth_concepts WHERE concept_slug = $1", [group.slug],
     );
     if (previous.rows[0]?.member_hash === memberHash(group.atomIds, plannedModel) &&
-        (!writePages || page.rows.length > 0)) {
+        (!writePages || (page.rows.length > 0 && hidden === undefined))) {
       result.groupsUnchanged += 1;
       continue;
     }
@@ -409,9 +416,15 @@ export async function synthesizeConceptsPhase(
           markdown_body: conceptPageBody(narrative, group.titles),
           written_by: CONCEPT_WRITER,
           written_by_principal: "operator",
-          onlyOverwriteWriter: CONCEPT_WRITER,
+          // A hidden page is replaced only while it is still the tombstone read above.
+          ...(hidden === undefined ? { onlyOverwriteWriter: CONCEPT_WRITER } : { expectedVersion: Number(hidden.version_n) }),
           withinWrite: async (tx, written) => {
-            if (!written.held) await recordConceptPageOrigins(tx, group.slug, pageSlug);
+            if (written.held) return;
+            // The versions before the page was hidden hold text of what was
+            // deleted, and the page's purge, which would have removed them, no
+            // longer comes once it is live again.
+            if (hidden !== undefined) await tx.query("DELETE FROM page_versions WHERE slug = $1 AND version_n < $2", [pageSlug, written.version_n]);
+            await recordConceptPageOrigins(tx, group.slug, pageSlug);
           },
         });
         if (pageWrite.held) result.pagesHeld += 1;

@@ -90,6 +90,7 @@ async function snapshot(engine: Engine, input: ErasureTargets): Promise<ErasureS
   const chunks = add("chunks", r => docIds.has(String(r.document_id)), true);
   const chunkIds = new Set(chunks.map(r => String(r.id)));
   add("embeddings", r => chunkIds.has(String(r.chunk_id)));
+  add("embedding_sketches", r => chunkIds.has(String(r.chunk_id)));
   add("entity_mentions", r => chunkIds.has(String(r.chunk_id)));
   add("code_edges_symbol", r => chunkIds.has(String(r.from_chunk_id)), true);
   for (const trigger of census.mutation_triggers) {
@@ -168,7 +169,7 @@ export async function applyForgottenErasure(engine: Engine, targets: ErasureTarg
       [guard.source_id, guard.visibility, guard.entity_slug, guard.claim_key, opts.factIds]);
     }
     // Child-first deletion avoids relying on cascades whose scope could drift.
-    const order = ["embeddings", "entity_mentions", "code_edges_symbol", "chunks", "documents", "links", "wanted_links", "timeline_events", "page_aliases", "page_versions", "tags", "raw_data", "slug_aliases", "entity_facts", "pages"];
+    const order = ["embedding_sketches", "embeddings", "entity_mentions", "code_edges_symbol", "chunks", "documents", "links", "wanted_links", "timeline_events", "page_aliases", "page_versions", "tags", "raw_data", "slug_aliases", "entity_facts", "pages"];
     for (const table of order) {
       checkTime();
       const selected = current.closure.get(table) ?? [];

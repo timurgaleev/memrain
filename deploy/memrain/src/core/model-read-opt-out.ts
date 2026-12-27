@@ -142,6 +142,17 @@ export function mirrorPageSlugSql(d: string): string {
     THEN substring(${path} FROM length(${doc}.source_id) + 2) ELSE ${path} END`;
 }
 
+/**
+ * Every slug a page behind the document `d` can have: the page it mirrors, or
+ * a file that keeps the slug as its path. A match on a path built from the
+ * page row needs this beside it as `p.slug IN (…)`: no index serves the built
+ * path, so alone it reads every page of the source for each document.
+ */
+export function documentPageSlugsSql(d: string): string {
+  const path = `${alias(d)}.source_path`;
+  return `${mirrorPageSlugSql(d)}, ${path}, left(${path}, -3), left(${path}, -9)`;
+}
+
 /** SQL true when the `documents` row `d` opts out: its own frontmatter, or the page it mirrors. */
 export function docOptOutSql(d: string): string {
   const doc = alias(d);

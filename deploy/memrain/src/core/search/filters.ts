@@ -13,6 +13,7 @@
  */
 import { OperationError } from "../operation-error.ts";
 import { validateSlugPrefix } from "../pages.ts";
+import { documentPageSlugsSql } from "../model-read-opt-out.ts";
 import { PAGE_MIRROR_PATH_SQL, PAGE_TRUTH_PATH_SQL } from "../page-index.ts";
 import { isTrustTier, minTrustClause, pageRankSql, TRUST_TIERS, trustRank, type TrustTier } from "../trust-tier.ts";
 
@@ -47,7 +48,7 @@ export function pageFilterClauses(params: unknown[], f: PageFilters | undefined)
   // so the floor sits beside the page lookup rather than inside it.
   const trust = minTrustClause(params, f.minTrust);
   if (!f.types?.length && !f.slugPrefix) return trust;
-  const where = ["p.deleted_at IS NULL", "p.source_id = d.source_id",
+  const where = ["p.deleted_at IS NULL", "p.source_id = d.source_id", `p.slug IN (${documentPageSlugsSql("d")})`,
     `(d.source_path = (${PAGE_MIRROR_PATH_SQL}) OR d.source_path = (${PAGE_TRUTH_PATH_SQL}) OR d.source_path IN (p.slug, p.slug || '.md', p.slug || '.markdown'))`];
   const { minTrust: _floor, ...rows } = f;
   return `${trust} AND EXISTS (SELECT 1 FROM pages p WHERE ${where.join(" AND ")}${pageRowFilterClauses(params, rows)})`;
