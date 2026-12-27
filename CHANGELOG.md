@@ -48,6 +48,8 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.48.0] — 2026-12-27
+
 ### Added
 
 - How far back an account goes, for every service that reads by date. Until now only Gmail could go back years. Now Outlook mail, Google and Outlook calendars, Slack, Teams chats, Teams transcripts and Fireflies have the same choice: on Sources, under Manage on the account's row, choose **Change** next to **How far back**. The older items load from the next sync on, newest first, without holding up new ones and inside the account's daily limits. Where Memrain would delete them again for their age, it keeps this one account's items for as long as you chose, and says so first.
