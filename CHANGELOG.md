@@ -48,6 +48,8 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.47.0] — 2026-12-27
+
 ### Added
 
 - Mail history for a Gmail account. On Sources, under Manage on the account's row, choose how far back mail is loaded: 90 days, 1 year, 3 years or 10 years. Memrain first counts the older conversations and shows what making them searchable costs; nothing loads until you start it with your passkey. If mail would be deleted sooner than that, the same step keeps this one account's mail for the chosen time, and says so. Mail that was already deleted for its age comes back too, as far as the chosen time reaches. Nothing changes for an account until you choose: 90 days are still loaded and mail is still kept for 180. Gmail only.
