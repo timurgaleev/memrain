@@ -4,13 +4,11 @@ import { useAsync, useDebounced, useNow, usePagedList, type AsyncState } from ".
 import { collectionsApi, type CollectionsOverview } from "../api-collections.ts";
 import { SourceCollection } from "../components/CollectionChange.tsx";
 import { Section } from "../components/Tile.tsx";
-import { Dialog } from "../components/Dialog.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
 import { TurnOnSetting } from "../components/TurnOnSetting.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
 import { Tabs } from "../components/Tabs.tsx";
-import { accountKind, fmtAgo, fmtInt, fmtUsd } from "../lib/format.ts";
-import { ApiError } from "../lib/passkey-fetch.ts";
+import { fmtAgo, fmtInt, fmtUsd } from "../lib/format.ts";
 import {
   accountsByOwner,
   accountView,
@@ -20,30 +18,22 @@ import {
   capsChange,
   connectOutcome,
   grantNote,
-  hasCalendarPicker,
-  hasChannelPicker,
-  hasConversationPicker,
-  hasRepoPicker,
-  hasSharedDrivePicker,
-  hasSitePicker,
   factsUnavailable,
   lastRunText,
   ownerText,
   parseCaps,
   providerLabel,
-  serviceLabel,
   type ConnectorAccountView,
   type ConnectorsReport,
 } from "../lib/automation.ts";
-import { ContactsDialog, DeleteDataDialog, DisconnectDialog } from "./ConnectionDialogs.tsx";
-import { CalendarPicker } from "./ConnectionCalendars.tsx";
-import { ChannelPicker, ConversationPicker } from "./ConnectionChannels.tsx";
-import { RepoPicker } from "./ConnectionRepos.tsx";
-import { SitePicker } from "./ConnectionSites.tsx";
-import { SharedDrivePicker } from "./ConnectionSharedDrives.tsx";
-import { DriveFolderPicker } from "./ConnectionDriveFolders.tsx";
+import { AccountPicker } from "../components/account/AccountPicker.tsx";
+import { DeleteDataDialog } from "../components/account/DeleteDataDialog.tsx";
+import { HeldDeletes } from "../components/account/HeldDeletes.tsx";
+import { MailTiersRow } from "../components/account/MailTiers.tsx";
+import { chooseLabel, pickersFor, type PickerKind } from "../components/account/pickers.ts";
+import { ContactsDialog, DisconnectDialog } from "./ConnectionDialogs.tsx";
 import { ProviderPanel, providerKeyFieldId } from "./ConnectionProviders.tsx";
-import { actionError, goToConsent } from "./connection-actions.ts";
+import { actionError, goToConsent, kindOf, OWNER_CALLS, picked } from "./connection-actions.ts";
 import { WebhooksSection } from "./ConnectionWebhooks.tsx";
 import { TelegramCard } from "./ConnectionTelegram.tsx";
 import { EmailCard } from "./ConnectionEmail.tsx";
@@ -51,7 +41,6 @@ import { UnreadSourcesBanner } from "./ConnectionUnreadSources.tsx";
 import { FactsPanel, FactsSummary, OnOffBadge } from "./ConnectionFacts.tsx";
 import { KeepSettings } from "../components/KeepSettings.tsx";
 import { HistoryRow, type HistoryCalls } from "../components/AccountHistory.tsx";
-import { MailTiersRow } from "./ConnectionMailTiers.tsx";
 import { PublicationsCard } from "./ConnectionPublications.tsx";
 import { withReauth } from "../lib/passkey-ceremony.ts";
 import { parseHash } from "../lib/route.ts";
@@ -150,11 +139,7 @@ export function ConnectionsPage() {
     setFlash({ ok: true, message });
     report.reload();
   };
-  const failed = (e: unknown) => {
-    setFlash({ ok: false, message: actionError(e) });
-    // The held items changed since the page showed them: show the new number under the message.
-    if (e instanceof ApiError && e.code === "stale_preview") report.reload();
-  };
+  const failed = (e: unknown) => setFlash({ ok: false, message: actionError(e) });
 
   return (
     <>
@@ -319,8 +304,9 @@ export function ConnectionsPage() {
       )}
       {open?.kind === "delete" && (
         <DeleteDataDialog
-          account={open.account}
-          initialName=""
+          account={picked(open.account)}
+          kind={kindOf(open.account)}
+          calls={OWNER_CALLS}
           onClose={() => setOpen(null)}
           onDone={(message) => { setOpen(null); done(message); }}
         />
@@ -349,27 +335,15 @@ function AccountRow({ account: a, grouped, connectorsOn, keyBased, onOpen, onDon
   const memberOwned = a.member_id !== null;
   const view = accountView(a);
   const [busy, setBusy] = useState(false);
-  const [askDeletes, setAskDeletes] = useState(false);
   // Details and every action except a reconnect wait behind Manage, so a long list stays one line per account.
   const [manage, setManage] = useState(false);
   const panelId = useId();
-  const [picking, setPicking] = useState(false);
+  const [picking, setPicking] = useState<PickerKind | null>(null);
   const pickerId = useId();
-  const [pickingSites, setPickingSites] = useState(false);
-  const sitesId = useId();
-  const [pickingDrives, setPickingDrives] = useState(false);
-  const drivesId = useId();
-  const [pickingFolders, setPickingFolders] = useState(false);
-  const foldersId = useId();
   const reconnectNotice = a.notices.find((n) => n.kind === "needs_reconnect");
   const grant = grantNote(a, now);
-  const canPick = !memberOwned && hasCalendarPicker(a, connectorsOn);
-  const canPickChannels = !memberOwned && hasChannelPicker(a, connectorsOn);
-  const canPickConversations = !memberOwned && hasConversationPicker(a, connectorsOn);
-  const canPickSites = !memberOwned && hasSitePicker(a, connectorsOn);
+  const pickers = memberOwned || !connectorsOn ? [] : pickersFor({ ...picked(a), status: a.status });
   const addable = memberOwned ? [] : addableServices(a, connectorsOn);
-  const canPickDrives = !memberOwned && hasSharedDrivePicker(a, connectorsOn);
-  const canPickRepos = hasRepoPicker(a, connectorsOn);
   const [editingCaps, setEditingCaps] = useState(false);
   const [editingFacts, setEditingFacts] = useState(false);
 
@@ -400,15 +374,6 @@ function AccountRow({ account: a, grouped, connectorsOn, keyBased, onOpen, onDon
     await goToConsent(a.provider, a.source_id, [...a.services, svc], a.id);
     return null;
   });
-  const confirmDeletes = () => run(async () => {
-    setAskDeletes(false);
-    const r = await automationApi.confirmDeletes(a.id, a.held_deletes);
-    return `Confirmed: ${fmtInt(r.confirmed)} items gone upstream are deleted on the next sync.`;
-  });
-  const keepDeletes = () => run(async () => {
-    const r = await automationApi.rejectDeletes(a.id, a.held_deletes);
-    return `Kept ${fmtInt(r.kept)} items. A later sync asks again only if they are still gone.`;
-  });
   const retryHeld = () => run(async () => {
     const r = await automationApi.retryHeld(a.id);
     return `${fmtInt(r.retried)} held ${r.retried === 1 ? "item" : "items"} will be tried again on the next sync.`;
@@ -421,7 +386,7 @@ function AccountRow({ account: a, grouped, connectorsOn, keyBased, onOpen, onDon
         <span className="account-name mono">{a.account_label}</span>
         <span className="account-state">{view.label}</span>
         {memberOwned && !grouped && <span className="chip">{ownerText(a)}</span>}
-        <span className="muted small">{accountKind(providerLabel(a.provider), a.services.map((s) => serviceLabel(a.provider, s)))}</span>
+        <span className="muted small">{kindOf(a)}</span>
         {collections && <SourceCollection sourceId={a.source_id} label={a.account_label} view={collections} onChanged={onPlaced} />}
         {(Number(a.spend_cap_usd_daily) === 0 || a.item_cap_daily === 0) && <OnOffBadge on={false} text="Sync held: a limit is 0" />}
         <span className="muted small account-synced">{a.last_success_at ? `synced ${fmtAgo(a.last_success_at, now)}` : "never synced"}</span>
@@ -501,18 +466,7 @@ function AccountRow({ account: a, grouped, connectorsOn, keyBased, onOpen, onDon
           </span>
         </div>
       )}
-      {a.held_deletes > 0 && (
-        <div className="account-attention warning-bar">
-          <span>
-            {view.attention.find((t) => t.includes("deletion"))}: one sync run wanted to delete more than the safety limit allows.
-            Nothing is deleted until you choose.
-          </span>
-          <span className="attention-actions">
-            <button className="btn btn-danger btn-sm" disabled={busy} onClick={() => setAskDeletes(true)}>Delete the {a.held_deletes} items</button>
-            <button className="btn btn-secondary btn-sm" disabled={busy} onClick={keepDeletes}>Keep them</button>
-          </span>
-        </div>
-      )}
+      <HeldDeletes account={picked(a)} count={a.held_deletes} calls={OWNER_CALLS} onDone={onDone} />
       {a.held_items > 0 && (
         <div className="account-attention warning-bar">
           <span>{view.attention.find((t) => t.includes("item"))}: they failed or were too large to store.</span>
@@ -524,283 +478,177 @@ function AccountRow({ account: a, grouped, connectorsOn, keyBased, onOpen, onDon
 
       {manage && (
         <div className="account-panel" id={panelId}>
-          <dl className="kv account-meta">
-            <dt>Last sync</dt><dd>{a.last_success_at ? fmtAgo(a.last_success_at, now) : "never"}</dd>
-            <dt>Last run</dt>
-            <dd>
-              <span>{lastRunText(a.last_run)}</span>
-              {a.last_run && <span className="muted"> · {fmtAgo(a.last_run.at, now)}</span>}
-            </dd>
-            {grant && !grant.warn && <><dt>Access ends</dt><dd>{grant.text}</dd></>}
-            <dt>Daily limits</dt>
-            <dd className="num">
-              {Number(a.spend_cap_usd_daily) === 0 || a.item_cap_daily === 0
-                ? <><OnOffBadge on={false} text="Sync held: a limit is 0" />{" "}</>
-                : null}
-              {fmtUsd(a.spend_cap_usd_daily)} · {fmtInt(a.item_cap_daily)} items
-              <span className="muted"> · at most {fmtUsd(Number(a.spend_cap_usd_daily) * 30)} a month</span>{" "}
-              <button
-                className="btn-link"
-                aria-expanded={editingCaps}
-                aria-label={`Edit daily limits for ${a.account_label}`}
-                onClick={() => setEditingCaps(!editingCaps)}
-              >
-                Edit
-              </button>
-            </dd>
-            <dt>Facts</dt>
-            <dd>
-              <FactsSummary account={a} />{" "}
-              {(a.facts_extraction || factsUnavailable(a) === null) && (
+          <section className="account-part" aria-labelledby={`${panelId}-reads`}>
+            <h4 id={`${panelId}-reads`}>What it reads</h4>
+            {(view.canToggleSync || pickers.length > 0 || addable.length > 0) && (
+              <div className="account-actions">
+                {view.canToggleSync && (
+                  <button
+                    className="btn btn-secondary btn-sm"
+                    disabled={busy}
+                    aria-label={`Turn sync ${a.enabled ? "off" : "on"} for ${a.account_label}`}
+                    onClick={toggleSync}
+                  >
+                    {a.enabled ? "Turn sync off" : "Turn sync on"}
+                  </button>
+                )}
+                {pickers.map((p) => (
+                  <button
+                    key={p.kind}
+                    className="btn btn-secondary btn-sm"
+                    disabled={busy}
+                    aria-expanded={picking === p.kind}
+                    aria-controls={picking === p.kind ? pickerId : undefined}
+                    aria-label={chooseLabel(p.label, a.account_label)}
+                    onClick={() => setPicking(picking === p.kind ? null : p.kind)}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+                {addable.map((svc) => (
+                  <button
+                    key={svc}
+                    className="btn btn-secondary btn-sm"
+                    disabled={busy}
+                    aria-label={`${addServiceLabel(a.provider, svc)} to ${a.account_label}`}
+                    onClick={() => addService(svc)}
+                  >
+                    {addServiceLabel(a.provider, svc)}
+                  </button>
+                ))}
+              </div>
+            )}
+            {picking !== null && pickers.some((p) => p.kind === picking) && (
+              <AccountPicker
+                key={picking}
+                kind={picking}
+                account={picked(a)}
+                calls={OWNER_CALLS}
+                id={pickerId}
+                onClose={() => setPicking(null)}
+                onSaved={(message) => { setPicking(null); onDone(message); }}
+              />
+            )}
+            <dl className="kv account-meta">
+              <dt>Last sync</dt><dd>{a.last_success_at ? fmtAgo(a.last_success_at, now) : "never"}</dd>
+              <dt>Last run</dt>
+              <dd>
+                <span>{lastRunText(a.last_run)}</span>
+                {a.last_run && <span className="muted"> · {fmtAgo(a.last_run.at, now)}</span>}
+              </dd>
+              {grant && !grant.warn && <><dt>Access ends</dt><dd>{grant.text}</dd></>}
+              <HistoryRow
+                account={{ ...a, label: a.account_label }}
+                calls={HISTORY_CALLS}
+                locked={memberOwned ? "A member connected this account, so only they can change it." : null}
+                onSaved={onDone}
+              />
+              {a.mail_tiers !== undefined && (
+                <MailTiersRow
+                  account={picked(a)}
+                  value={a.mail_tiers}
+                  calls={OWNER_CALLS}
+                  locked={memberOwned ? "Whoever connected this account decides." : null}
+                  onSaved={onDone}
+                />
+              )}
+              <dt>Saved in</dt><dd>source <span className="mono">{a.source_id}</span></dd>
+              <dt>Permissions</dt>
+              <dd>
+                {a.credential === null ? "none stored" : a.credential.scopes.length === 0 ? "none" : (
+                  <details className="account-scopes">
+                    <summary>{readOnlyScopes(a.credential.scopes) ? "Read-only" : `${a.credential.scopes.length} permissions`}</summary>
+                    <span className="mono">{a.credential.scopes.join(" ")}</span>
+                  </details>
+                )}
+              </dd>
+            </dl>
+          </section>
+
+          <section className="account-part" aria-labelledby={`${panelId}-costs`}>
+            <h4 id={`${panelId}-costs`}>What it costs</h4>
+            <dl className="kv account-meta">
+              <dt>Daily limits</dt>
+              <dd className="num">
+                {Number(a.spend_cap_usd_daily) === 0 || a.item_cap_daily === 0
+                  ? <><OnOffBadge on={false} text="Sync held: a limit is 0" />{" "}</>
+                  : null}
+                {fmtUsd(a.spend_cap_usd_daily)} · {fmtInt(a.item_cap_daily)} items
+                <span className="muted"> · at most {fmtUsd(Number(a.spend_cap_usd_daily) * 30)} a month</span>{" "}
                 <button
                   className="btn-link"
-                  aria-expanded={editingFacts}
-                  aria-label={`Fact extraction for ${a.account_label}`}
-                  onClick={() => setEditingFacts(!editingFacts)}
+                  aria-expanded={editingCaps}
+                  aria-label={`Edit daily limits for ${a.account_label}`}
+                  onClick={() => setEditingCaps(!editingCaps)}
                 >
-                  {factsUnavailable(a) !== null ? "Turn off" : a.facts_extraction ? "Change" : "Set up"}
+                  Edit
                 </button>
-              )}
-            </dd>
-            <HistoryRow
-              account={{ ...a, label: a.account_label }}
-              calls={HISTORY_CALLS}
-              locked={a.member_id === null ? null : "A member connected this account, so only they can change it."}
-              onSaved={onDone}
-            />
-            <MailTiersRow account={a} onSaved={onDone} />
-            <dt>Saved in</dt><dd>source <span className="mono">{a.source_id}</span></dd>
-            <dt>Permissions</dt>
-            <dd>
-              {a.credential === null ? "none stored" : a.credential.scopes.length === 0 ? "none" : (
-                <details className="account-scopes">
-                  <summary>{readOnlyScopes(a.credential.scopes) ? "Read-only" : `${a.credential.scopes.length} permissions`}</summary>
-                  <span className="mono">{a.credential.scopes.join(" ")}</span>
-                </details>
-              )}
-            </dd>
-          </dl>
+              </dd>
+              <dt>Facts</dt>
+              <dd>
+                <FactsSummary account={a} />{" "}
+                {(a.facts_extraction || factsUnavailable(a) === null) && (
+                  <button
+                    className="btn-link"
+                    aria-expanded={editingFacts}
+                    aria-label={`Fact extraction for ${a.account_label}`}
+                    onClick={() => setEditingFacts(!editingFacts)}
+                  >
+                    {factsUnavailable(a) !== null ? "Turn off" : a.facts_extraction ? "Change" : "Set up"}
+                  </button>
+                )}
+              </dd>
+            </dl>
+            {editingCaps && (
+              <CapsForm
+                account={a}
+                onClose={() => setEditingCaps(false)}
+                onSaved={(message) => { setEditingCaps(false); onDone(message); }}
+              />
+            )}
+            {editingFacts && (
+              <FactsPanel
+                account={a}
+                onClose={() => setEditingFacts(false)}
+                onSaved={(message) => { setEditingFacts(false); onDone(message); }}
+              />
+            )}
+          </section>
 
-          {editingCaps && (
-            <CapsForm
-              account={a}
-              onClose={() => setEditingCaps(false)}
-              onSaved={(message) => { setEditingCaps(false); onDone(message); }}
-            />
+          {(view.canDisconnect || view.canDeleteData) && (
+            <section className="account-part" aria-labelledby={`${panelId}-leaving`}>
+              <h4 id={`${panelId}-leaving`}>
+                Leaving{" "}
+                <InfoTip label="leaving">
+                  Disconnecting ends Memrain's access and keeps what was already copied. Deleting that is a separate step, and shows first what
+                  goes. To pause for a while, turn the sync off instead.
+                </InfoTip>
+              </h4>
+              <div className="account-actions">
+                {view.canDisconnect && (
+                  <button
+                    className="btn btn-danger btn-sm"
+                    disabled={busy || !connectorsOn}
+                    aria-label={`Disconnect ${a.account_label}`}
+                    onClick={() => onOpen("disconnect")}
+                  >
+                    Disconnect…
+                  </button>
+                )}
+                {view.canDeleteData && (
+                  <button
+                    className="btn btn-danger btn-sm"
+                    disabled={busy}
+                    aria-label={`Delete everything ${a.account_label} brought in`}
+                    onClick={() => onOpen("delete")}
+                  >
+                    Delete its data…
+                  </button>
+                )}
+              </div>
+            </section>
           )}
-          {editingFacts && (
-            <FactsPanel
-              account={a}
-              onClose={() => setEditingFacts(false)}
-              onSaved={(message) => { setEditingFacts(false); onDone(message); }}
-            />
-          )}
-
-          <div className="account-actions">
-            {view.canToggleSync && (
-              <button
-                className="btn btn-secondary btn-sm"
-                disabled={busy}
-                aria-label={`Turn sync ${a.enabled ? "off" : "on"} for ${a.account_label}`}
-                onClick={toggleSync}
-              >
-                {a.enabled ? "Turn sync off" : "Turn sync on"}
-              </button>
-            )}
-            {canPick && (
-              <button
-                className="btn btn-secondary btn-sm"
-                disabled={busy}
-                aria-expanded={picking}
-                aria-controls={picking ? pickerId : undefined}
-                aria-label={`Choose calendars for ${a.account_label}`}
-                onClick={() => setPicking(!picking)}
-              >
-                Calendars
-              </button>
-            )}
-            {canPickChannels && (
-              <button
-                className="btn btn-secondary btn-sm"
-                disabled={busy}
-                aria-expanded={picking}
-                aria-controls={picking ? pickerId : undefined}
-                aria-label={`Choose channels for ${a.account_label}`}
-                onClick={() => setPicking(!picking)}
-              >
-                Channels
-              </button>
-            )}
-            {canPickConversations && (
-              <button
-                className="btn btn-secondary btn-sm"
-                disabled={busy}
-                aria-expanded={picking}
-                aria-controls={picking ? pickerId : undefined}
-                aria-label={`Choose Slack conversations for ${a.account_label}`}
-                onClick={() => setPicking(!picking)}
-              >
-                Conversations
-              </button>
-            )}
-            {canPickRepos && (
-              <button
-                className="btn btn-secondary btn-sm"
-                disabled={busy}
-                aria-expanded={picking}
-                aria-controls={picking ? pickerId : undefined}
-                aria-label={`Choose repositories for ${a.account_label}`}
-                onClick={() => setPicking(!picking)}
-              >
-                Repositories
-              </button>
-            )}
-            {canPickSites && (
-              <button
-                className="btn btn-secondary btn-sm"
-                disabled={busy}
-                aria-expanded={pickingSites}
-                aria-controls={pickingSites ? sitesId : undefined}
-                aria-label={`Choose SharePoint sites for ${a.account_label}`}
-                onClick={() => setPickingSites(!pickingSites)}
-              >
-                SharePoint sites
-              </button>
-            )}
-            {addable.map((svc) => (
-              <button
-                key={svc}
-                className="btn btn-secondary btn-sm"
-                disabled={busy}
-                aria-label={`${addServiceLabel(a.provider, svc)} to ${a.account_label}`}
-                onClick={() => addService(svc)}
-              >
-                {addServiceLabel(a.provider, svc)}
-              </button>
-            ))}
-            {canPickDrives && (
-              <button
-                className="btn btn-secondary btn-sm"
-                disabled={busy}
-                aria-expanded={pickingDrives}
-                aria-controls={pickingDrives ? drivesId : undefined}
-                aria-label={`Choose shared drives for ${a.account_label}`}
-                onClick={() => setPickingDrives(!pickingDrives)}
-              >
-                Shared drives
-              </button>
-            )}
-            {canPickDrives && (
-              <button
-                className="btn btn-secondary btn-sm"
-                disabled={busy}
-                aria-expanded={pickingFolders}
-                aria-controls={pickingFolders ? foldersId : undefined}
-                aria-label={`Choose folders not to index for ${a.account_label}`}
-                onClick={() => setPickingFolders(!pickingFolders)}
-              >
-                Folders
-              </button>
-            )}
-            {view.canDisconnect && (
-              <button
-                className="btn btn-danger btn-sm"
-                disabled={busy || !connectorsOn}
-                aria-label={`Disconnect ${a.account_label}`}
-                onClick={() => onOpen("disconnect")}
-              >
-                Disconnect…
-              </button>
-            )}
-            {view.canDeleteData && (
-              <button
-                className="btn btn-danger btn-sm"
-                disabled={busy}
-                aria-label={`Delete everything ${a.account_label} brought in`}
-                onClick={() => onOpen("delete")}
-              >
-                Delete its data…
-              </button>
-            )}
-          </div>
-
-          {canPick && picking && (
-            <CalendarPicker
-              account={a}
-              id={pickerId}
-              onClose={() => setPicking(false)}
-              onSaved={(message) => { setPicking(false); onDone(message); }}
-            />
-          )}
-
-          {canPickConversations && picking && (
-            <ConversationPicker
-              account={a}
-              id={pickerId}
-              onClose={() => setPicking(false)}
-              onSaved={(message) => { setPicking(false); onDone(message); }}
-            />
-          )}
-
-          {canPickRepos && picking && (
-            <RepoPicker
-              account={a}
-              id={pickerId}
-              onClose={() => setPicking(false)}
-              onSaved={(message) => { setPicking(false); onDone(message); }}
-            />
-          )}
-
-          {canPickChannels && picking && (
-            <ChannelPicker
-              account={a}
-              id={pickerId}
-              onClose={() => setPicking(false)}
-              onSaved={(message) => { setPicking(false); onDone(message); }}
-            />
-          )}
-
-          {canPickSites && pickingSites && (
-            <SitePicker
-              account={a}
-              id={sitesId}
-              onClose={() => setPickingSites(false)}
-              onSaved={(message) => { setPickingSites(false); onDone(message); }}
-            />
-          )}
-
-          {canPickDrives && pickingDrives && (
-            <SharedDrivePicker
-              account={a}
-              id={drivesId}
-              onClose={() => setPickingDrives(false)}
-              onSaved={(message) => { setPickingDrives(false); onDone(message); }}
-            />
-          )}
-
-          {canPickDrives && pickingFolders && (
-            <DriveFolderPicker
-              account={a}
-              id={foldersId}
-              onClose={() => setPickingFolders(false)}
-              onSaved={(message) => { setPickingFolders(false); onDone(message); }}
-            />
-          )}
-
         </div>
-      )}
-
-      {askDeletes && (
-        <Dialog title={`Delete ${a.held_deletes} items from ${a.account_label}?`} onClose={() => setAskDeletes(false)}>
-          <p className="dialog-text">
-            {providerLabel(a.provider)} no longer has them, or they aged out of the retention window. The next sync deletes their pages, chunks, vectors and facts for
-            good and keeps a receipt without their text.
-          </p>
-          <div className="dialog-actions">
-            <button className="btn btn-secondary" onClick={() => setAskDeletes(false)}>Cancel</button>
-            <button className="btn btn-danger" disabled={busy} onClick={confirmDeletes}>Delete {a.held_deletes} items</button>
-          </div>
-        </Dialog>
       )}
     </li>
   );

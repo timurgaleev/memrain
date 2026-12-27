@@ -212,9 +212,9 @@ then **Add apps**. For a private channel, invite the bot the same way.
 - A day whose messages were all deleted in Slack is deleted from the brain the
   way any connector deletion is (recoverable for 30 days, see
   [PRIVACY.md](../../PRIVACY.md)).
-- Taking a channel off the list stops reading it. Its pages stay. To remove
-  them, use **Delete its data…** on the account (everything the account
-  brought in).
+- Taking a channel off the list stops reading it. Choose whether its pages stay
+  or are removed ([how that works](./ENABLE.md#leave-something-out-of-an-account)).
+  **Delete its data…** on the account removes everything the account brought in.
 - A channel the bot was removed from, or a private channel the account was not
   granted, is held as one failing item on the account; the other channels keep
   syncing. The hold clears by itself once the channel can be read again.
@@ -268,7 +268,8 @@ Connect button, so it is always tied to the Slack user who signed in.
   `@here` or `@channel` does not count, and public channels are never judged
   ([LOOPS.md](./LOOPS.md)).
 - **Conversations** next to the account lists every conversation you are in;
-  untick one to skip it from the next run. What was already read stays.
+  untick one to skip it. Choose whether what was already read stays or is
+  removed ([how that works](./ENABLE.md#leave-something-out-of-an-account)).
 - New conversations are picked up on the next run, and one you leave is no
   longer read (its pages stay).
 

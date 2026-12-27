@@ -14,7 +14,7 @@ import { storageEngines } from "./helpers/storage-engines.ts";
 import { SLACK_BOT_TOKEN, SLACK_TEAM, slackCalls, slackFetch, type SlackWorld } from "./helpers/slack-fake.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { kekFromBytes } from "../src/core/connectors/vault.ts";
-import { getAccount, type ConnectorAccount } from "../src/core/connectors/accounts.ts";
+import { getAccount, type ConnectorAccount, setAccountConfig } from "../src/core/connectors/accounts.ts";
 import { connectApiKey } from "../src/core/connectors/api-key-connect.ts";
 import { ProviderRegistry } from "../src/core/connectors/providers.ts";
 import { slackProvider } from "../src/core/connectors/slack/provider.ts";
@@ -125,12 +125,31 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(text).not.toContain(SLACK_BOT_TOKEN);
       expect(JSON.parse(text)).toEqual({
         channels: [
-          { id: "C0GENERAL1", name: "general", is_private: false, is_member: true, selected: false },
-          { id: "C0RANDOM01", name: "random", is_private: false, is_member: false, selected: false },
+          { id: "C0GENERAL1", name: "general", is_private: false, is_member: true, selected: false, listed: true },
+          { id: "C0RANDOM01", name: "random", is_private: false, is_member: false, selected: false, listed: true },
         ],
         private_channels: false,
       });
       expect(slackCalls(w, "conversations.list")[0]!.get("types")).toBe("public_channel");
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a saved channel Slack leaves out of its list (archived, or private without the bot); fails_when=
+  // saving another choice drops it unseen.
+  it("keeps a saved channel the list does not show until it is unticked", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const w = world();
+      const account = await slackAccount(db.storage, w);
+      await setAccountConfig(e, account.id, { channels: ["C0GONE0001"] });
+      const path = `/admin/api/connectors/accounts/${account.id}/channels`;
+      const { channels } = await (await call(get(path), deps(db.storage, w))).json() as { channels: unknown[] };
+      expect(channels).toContainEqual({ id: "C0GONE0001", name: "C0GONE0001", is_private: false, is_member: false, selected: true, listed: false });
+      await call(post(path, { channels: ["C0GENERAL1"] }), deps(db.storage, w));
+      expect((await getAccount(e, account.id))!.config["channels"]).toEqual(["C0GENERAL1", "C0GONE0001"]);
+      await call(post(path, { channels: ["C0GENERAL1"], untick: ["C0GONE0001"] }), deps(db.storage, w));
+      expect((await getAccount(e, account.id))!.config["channels"]).toEqual(["C0GENERAL1"]);
     } finally { await db.close(); }
   });
 

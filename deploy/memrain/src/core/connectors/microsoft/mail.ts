@@ -2,11 +2,13 @@
  * The Outlook mail adapter (Microsoft Graph): one stream per synced folder,
  * each a chain of delta rounds, and one page per conversation.
  *
- *   - Folders are named by their well-known names: Inbox and Sent Items by
- *     default (`config.folders` may add Archive). Junk, Deleted Items, Drafts
- *     and every other folder are never synced, and a message sitting in one of
- *     them is left out of its conversation. Each folder is resolved to its id
- *     once per run (GET /me/mailFolders/{name}).
+ *   - Folders are the ones someone chose, by id (mail-folders.ts), else Inbox
+ *     and Sent Items by their well-known names (`config.folders` may add
+ *     Archive). Only they are read. A stored message filed to any other folder
+ *     stays in its conversation; one in Junk, Deleted Items, Drafts, Outbox, a
+ *     folder left out, or a folder below one of these is dropped from it. When
+ *     such a folder's place cannot be read, the conversation is held as it is
+ *     (`folder_unread`) and read again by its id later.
  *   - A folder's first round is a messages delta filtered to the history window
  *     (`receivedDateTime ge`, the only filter delta takes; `config.history_days`,
  *     default 90, never past mail retention), selecting only what grouping
@@ -28,16 +30,20 @@
  *   - An `@removed` entry names a message that left the folder, deleted or
  *     moved. Ids are immutable (`Prefer: IdType="ImmutableId"` on every
  *     request), so a moved message is looked up to find its conversation,
- *     which is read again: rendered without it, or, when nothing of the
- *     conversation is left in the synced folders, handed to the engine's
- *     upstream deletion (a recoverable soft delete, under the mass-delete
+ *     which is read again: rendered without it when it is gone, or, when
+ *     nothing of the conversation is left, handed to the engine's upstream
+ *     deletion (a recoverable soft delete, under the mass-delete
  *     guard). A purged message Graph can no longer look up (404) is found in
  *     the account's stored items instead: an item's version carries a short
  *     hash of every message id it rendered, so the conversation that held the
- *     message is read again all the same.
+ *     message is read again all the same. It also carries one of every folder
+ *     those messages lie in, for a later choice of folders.
  *   - A delta token Graph no longer holds (410, syncStateNotFound) starts a
  *     new first round over the window; unchanged conversations rewrite
  *     nothing. A deletion Graph stopped reporting during that gap is not seen.
+ *   - After a folder was left out or taken back, or a chosen one deleted in
+ *     Outlook, a first stream (outlook_mail_check) reads the stored
+ *     conversations this can change again before any folder is read.
  *
  * The floor of a folder's first sync (`config.history_from`, else
  * `config.history_days`) is kept in the cursor and never moves; a round that
@@ -66,27 +72,29 @@ import { createHash } from "node:crypto";
 import type { ConnectorClient, ConnectorResponse } from "../client.ts";
 import { renderMailThread } from "../render.ts";
 import { applyNoneTier, hasStoredPage, knownPersonAddresses, mailTiersSetting, privateSendersFromEnv } from "../mail-tiers.ts";
-import { firstFloor, historyLow, olderStream, parseOlderCursor, type OlderItems, type OlderPageContext, type OlderPageResult } from "../older.ts";
+import { accountCursors, firstFloor, historyLow, keepEdge, olderStream, parseOlderCursor, type OlderItems, type OlderPageContext, type OlderPageResult } from "../older.ts";
 import { accountKeepDays, retentionDays } from "../retention.ts";
 import { syncItemFromPage } from "../sync-item.ts";
 import { LONG_HISTORY, ownAddresses, refScope, shortHash, type ConnectorContext, type MailAttachment, type MailMessage, type MailThread, type Person } from "../model.ts";
 import type { Engine } from "../../engine/interface.ts";
 import type { AdapterContext, ProviderService } from "../providers.ts";
-import { livePages, readCursor, RETENTION_STATES } from "../sync-store.ts";
+import { getItem, livePages, RETENTION_STATES } from "../sync-store.ts";
 import type { PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
 import { GMAIL_MIME_LIMITS, isAutoSubmitted } from "../google/gmail-mime.ts";
 import { graphGet, graphLinkPath, isSyncStateLost, preferHeader } from "./graph-client.ts";
+import {
+  chosenFolders, conversationsToCheck, FolderReader, FolderReadStopped, folderOfStream, keptFolders, leftOutFolders, OUTLOOK_CHECK_STREAM, outlookFolderRef, outlookFolders,
+  outlookMailStream, parseFolderCheck, restartCheck, type FolderPlace,
+} from "./mail-folders.ts";
+
+export { OUTLOOK_CHECK_STREAM, outlookFolders, outlookMailStream } from "./mail-folders.ts";
 
 /** The account service this adapter syncs. */
 export const OUTLOOK_MAIL_SERVICE = "outlook_mail";
 /** What the service asks for: read-only mail, into a mailbox source. */
 export const outlookMailService: ProviderService = { scopes: ["Mail.Read"], sourceKinds: ["mailbox"], history: { kind: "mail", defaultDays: 90, choices: LONG_HISTORY } };
 
-export const DEFAULT_OUTLOOK_FOLDERS: readonly string[] = ["inbox", "sentitems"];
-/** Folders an account may sync; Junk, Deleted Items, Drafts and Outbox never. */
-export const OUTLOOK_SYNCABLE_FOLDERS: readonly string[] = ["inbox", "sentitems", "archive"];
 const SENT_FOLDER = "sentitems";
-const STREAM_PREFIX = "outlook_mail:";
 
 const DAY_MS = 86_400_000;
 export const DEFAULT_OUTLOOK_HISTORY_DAYS = 90;
@@ -133,10 +141,6 @@ function isRecord(v: unknown): v is Json {
 
 function str(v: unknown, max = MAX_ID_CHARS): string | null {
   return typeof v === "string" && v !== "" && v.length <= max ? v : null;
-}
-
-export function outlookMailStream(folder: string): string {
-  return `${STREAM_PREFIX}${folder}`;
 }
 
 /** Conversations a delta page touched that are still to read, and where the round goes after them. */
@@ -221,6 +225,7 @@ function person(v: unknown): Person | null {
   const rawName = typeof e.name === "string" ? e.name.trim() : "";
   // Graph repeats the address as the name when there is none; Gmail reads that as no name.
   const name = rawName === "" || rawName.toLowerCase() === rawAddress ? null : rawName;
+  if (email === null && rawAddress.includes("@")) return { name, email, unread: rawAddress };
   if (name === null && email === null) return null;
   return { name, email };
 }
@@ -297,8 +302,12 @@ export function normalizeOutlookMessage(m: Json, sentFolderIds: ReadonlySet<stri
 }
 
 export interface ConversationFolders {
-  /** Ids of the synced folders: a message elsewhere is left out. */
+  /** Ids of the synced folders. */
   included: ReadonlySet<string>;
+  /** Ids of the messages kept although they lie elsewhere: stored before, and filed since. */
+  filed?: ReadonlySet<string>;
+  /** Folders left out (outlookFolderRef) whose messages the conversation had: named in its version, so that taking one back finds it. */
+  dropped?: readonly string[];
   /** Ids of Sent Items, when it is synced. */
   sent: ReadonlySet<string>;
   /** Where the account's mail starts (ms); older messages are left out. */
@@ -312,13 +321,15 @@ export function outlookMessageRef(id: string): string {
 
 /**
  * The conversation as the brain keeps it: drafts and messages outside the
- * synced folders dropped. Null when nothing is left. The version moves when a
- * kept message is added, removed or changed, and names every kept message
- * (outlookMessageRef).
+ * synced folders dropped, but for the filed ones. Null when nothing is left.
+ * The version moves when a kept message is added, removed or changed, and
+ * names every kept message (outlookMessageRef) and the folders they lie in
+ * (outlookFolderRef): `digest:messages:folders`, and `:dropped` when a folder
+ * was left out from under it.
  */
 export function normalizeOutlookConversation(conversationId: string, raws: readonly unknown[], folders: ConversationFolders): { thread: MailThread; newestMs: number; version: string } | null {
   const kept = raws.filter((m): m is Json => isRecord(m) && str(m.id) !== null && m.isDraft !== true
-    && typeof m.parentFolderId === "string" && folders.included.has(m.parentFolderId)
+    && typeof m.parentFolderId === "string" && (folders.included.has(m.parentFolderId) || folders.filed?.has(String(m.id)) === true)
     && receivedMs(m) !== null && (folders.floorMs === null || receivedMs(m)! >= folders.floorMs));
   if (kept.length === 0) return null;
   kept.sort((a, b) => receivedMs(a)! - receivedMs(b)!);
@@ -327,7 +338,8 @@ export function normalizeOutlookConversation(conversationId: string, raws: reado
     .update(kept.map(m => `${String(m.id)}:${typeof m.changeKey === "string" ? m.changeKey : ""}:${String(m.parentFolderId)}`).join("\n"))
     .digest("hex")
     .slice(0, 24);
-  const version = `${digest}:${kept.map(m => outlookMessageRef(String(m.id))).join(".")}`;
+  const lieIn = [...new Set(kept.map(m => outlookFolderRef(String(m.parentFolderId))))].sort();
+  const version = `${digest}:${kept.map(m => outlookMessageRef(String(m.id))).join(".")}:${lieIn.join(".")}${folders.dropped?.length ? `:${folders.dropped.join(".")}` : ""}`;
   return {
     thread: { threadId: conversationId, messages: kept.map(m => normalizeOutlookMessage(m, folders.sent)), labels },
     newestMs: Math.max(...kept.map(m => receivedMs(m)!)),
@@ -338,14 +350,6 @@ export function normalizeOutlookConversation(conversationId: string, raws: reado
 function configInt(account: SyncAccount, key: string, min: number, max: number): number | null {
   const v = account.config?.[key];
   return typeof v === "number" && Number.isInteger(v) && v >= min && v <= max ? v : null;
-}
-
-/** The account's folders: the configured syncable ones, or Inbox and Sent Items. */
-export function outlookFolders(account: SyncAccount): string[] {
-  const raw = account.config?.folders;
-  const named = Array.isArray(raw) ? raw.filter((f): f is string => typeof f === "string").map(f => f.trim().toLowerCase()) : [];
-  const allowed = [...new Set(named.filter(f => OUTLOOK_SYNCABLE_FOLDERS.includes(f)))];
-  return allowed.length > 0 ? allowed : [...DEFAULT_OUTLOOK_FOLDERS];
 }
 
 function invalid(res: ConnectorResponse, what: string): PageResult {
@@ -368,8 +372,14 @@ type ConversationOutcome =
   | { kind: "stop"; response: ConnectorResponse };
 
 interface ResolvedFolders {
+  /** The folders this run reads, by what their stream names (a well-known name or an id): ids. */
   ids: Map<string, string>;
   folders: ConversationFolders;
+  reader: FolderReader;
+  /** The chosen folders deleted in Outlook (outlookFolderRef, sorted). */
+  gone: string[];
+  /** The chosen folders whose place cannot be read now: neither read nor taken for deleted. */
+  unknown: string[];
 }
 
 class Adapter implements SyncAdapter {
@@ -380,6 +390,8 @@ class Adapter implements SyncAdapter {
   private readonly olderRead = new Set<string>();
   /** olderFloor as this run found it; a range opened since starts at the chosen history. */
   private loadedFrom: number | null = null;
+  /** storedFloor as this run found it; infinite before any first sync. */
+  private earliest: number | null = null;
 
   readonly older: OlderItems = {
     kind: "mail",
@@ -411,7 +423,14 @@ class Adapter implements SyncAdapter {
   }
 
   streams(): string[] {
-    return (this.account.services ?? []).includes(OUTLOOK_MAIL_SERVICE) ? outlookFolders(this.account).map(outlookMailStream) : [];
+    if (!(this.account.services ?? []).includes(OUTLOOK_MAIL_SERVICE)) return [];
+    // The check goes first: what a folder taken back holds is there again before the folder is read.
+    return [...(chosenFolders(this.account) === null ? [] : [OUTLOOK_CHECK_STREAM]), ...outlookFolders(this.account).map(outlookMailStream)];
+  }
+
+  firstListing(cursor: string): boolean {
+    const st = parseOutlookMailCursor(cursor);
+    return st !== null && listing(st);
   }
 
   private historyDays(): number {
@@ -425,6 +444,11 @@ class Adapter implements SyncAdapter {
     return Math.min(low, this.historyLow() ?? low);
   }
 
+  /** The same for a conversation that is stored: it stays until the keep time ends. */
+  private storedLow(): number {
+    return Math.min(this.windowLow(), keepEdge(this.account, "mail", this.env, this.now()));
+  }
+
   private historyLow(): number | null {
     return historyLow(this.account, "mail", this.env, this.now());
   }
@@ -435,24 +459,28 @@ class Adapter implements SyncAdapter {
     return Math.min(floorMs, this.historyLow() ?? floorMs, this.loadedFrom);
   }
 
-  /** The earliest start the older loads of the account's folders reached (ms). */
+  /** The earliest start the older loads of the account's folders reached (ms), folders no longer read included: their text is kept. */
   private async olderFloor(): Promise<number> {
     const floors = [Number.POSITIVE_INFINITY];
-    for (const stream of this.engine === null ? [] : this.streams()) {
-      const st = parseOlderCursor(await readCursor(this.engine!, this.account.id, olderStream(stream)));
+    for (const [stream, cursor] of await this.cursors()) {
+      const st = stream.startsWith(olderStream(outlookMailStream(""))) ? parseOlderCursor(cursor) : null;
       if (st !== null) floors.push(st.low ?? st.covered);
     }
     return Math.min(...floors);
   }
 
-  /** The earliest floor the folders' cursors hold (ms); null before any first sync. */
-  private async storedFloor(cursor: (stream: string) => Promise<string | null>): Promise<number | null> {
+  /** The earliest floor any folder's cursor holds (ms), folders no longer read included; null before any first sync. */
+  private async storedFloor(): Promise<number | null> {
     const floors: number[] = [];
-    for (const stream of this.streams()) {
-      const st = parseOutlookMailCursor(await cursor(stream));
+    for (const [stream, cursor] of await this.cursors()) {
+      const st = folderOfStream(stream) === null ? null : parseOutlookMailCursor(cursor);
       if (st !== null) floors.push(st.floorMs);
     }
     return floors.length === 0 ? null : Math.min(...floors);
+  }
+
+  private async cursors(): Promise<Map<string, string>> {
+    return this.engine === null ? new Map() : accountCursors(this.engine, this.account.id);
   }
 
   /** Conversations per batch: never more than one run, or one day under the item cap, may store. */
@@ -466,21 +494,114 @@ class Adapter implements SyncAdapter {
     return preferHeader({ maxPageSize: textBody ? CONVERSATION_PAGE_SIZE : this.batch(), textBody, immutableIds: true });
   }
 
-  /** Every synced folder's id, once per run; a folder the mailbox lacks (no Archive) is left out. */
+  /** Every synced folder's id, once per run; a folder the mailbox lacks (no Archive, a chosen one deleted since) is left out. */
   private async folders(client: ConnectorClient): Promise<ResolvedFolders | ConnectorResponse> {
     if (this.resolved !== null) return this.resolved;
+    const reader = new FolderReader(client);
     const ids = new Map<string, string>();
-    for (const name of outlookFolders(this.account)) {
-      const res = await graphGet(client, `${API}/mailFolders/${name}?$select=id`, { prefer: this.prefer() });
-      if (res.status === 404) continue;
-      if (res.class !== "ok") return res;
-      const id = isRecord(res.body) ? str(res.body.id) : null;
-      if (id === null) return stopWith(res, "mail folder");
-      ids.set(name, id);
+    const gone: string[] = [];
+    const unknown: string[] = [];
+    let sent: string | null | undefined;
+    try {
+      if (chosenFolders(this.account) === null) {
+        for (const name of outlookFolders(this.account)) {
+          const res = await graphGet(client, `${API}/mailFolders/${name}?$select=id`, { prefer: this.prefer() });
+          if (res.status === 404) continue;
+          if (res.class !== "ok") return res;
+          const id = isRecord(res.body) ? str(res.body.id) : null;
+          if (id === null) return stopWith(res, "mail folder");
+          ids.set(name, id);
+        }
+        sent = ids.get(SENT_FOLDER);
+      } else {
+        const wasGone = parseFolderCheck((await this.cursors()).get(OUTLOOK_CHECK_STREAM) ?? null).gone;
+        for (const id of outlookFolders(this.account)) {
+          const [ref, place] = [outlookFolderRef(id), await reader.chosenPlace(id)];
+          if (place === "filed") ids.set(id, id);
+          else if (place === "gone" || wasGone.includes(ref)) gone.push(ref);
+          else unknown.push(id);
+        }
+        // Also when Sent Items is not read: what was stored from it is still the account's own.
+        sent = await reader.wellKnown(SENT_FOLDER);
+      }
+    } catch (e) {
+      if (e instanceof FolderReadStopped) return e.response;
+      throw e;
     }
-    const sent = ids.get(SENT_FOLDER);
-    this.resolved = { ids, folders: { included: new Set(ids.values()), sent: new Set(sent === undefined ? [] : [sent]), floorMs: null } };
+    this.resolved = { ids, folders: { included: new Set(ids.values()), sent: new Set(sent == null ? [] : [sent]), floorMs: null }, reader, gone: gone.sort(), unknown };
     return this.resolved;
+  }
+
+  /**
+   * Which of a conversation's messages outside the synced folders it keeps:
+   * the ones stored before that were filed since. `dropped` names the folders
+   * left out that hold others of them. `unread` when one lies in a folder whose
+   * place cannot be read, with the stored version.
+   */
+  private async filedMessages(conversationId: string, messages: readonly Json[], { folders, reader, gone }: ResolvedFolders): Promise<{ filed: Set<string>; dropped: string[] } | { unread: string | null }> {
+    const elsewhere = messages.filter(m => m.isDraft !== true && !folders.included.has(String(m.parentFolderId)));
+    const filed = new Set<string>();
+    const none = { filed, dropped: [] };
+    if (this.engine === null || elsewhere.length === 0) return none;
+    const row = await getItem(this.engine, this.account.id, conversationId);
+    if (row === null) return none;
+    const version = row.external_version?.split(":") ?? [];
+    const refs = version[1]?.split(".");
+    // A page whose version does not say what it holds may hold any of them.
+    if (refs === undefined && row.page_slug === null) return none;
+    const leftOut = new Set(leftOutFolders(this.account));
+    const kept = new Set(keptFolders(this.account));
+    const away = new Set([...gone, ...[...leftOut].map(outlookFolderRef)]);
+    const dropped = new Set((version[3] ?? "").split(".").filter(ref => away.has(ref)));
+    for (const m of elsewhere) {
+      if (refs !== undefined && !refs.includes(outlookMessageRef(String(m.id)))) continue;
+      let under: string | null = null;
+      let keep = false;
+      const decide = (id: string): FolderPlace | null => {
+        if (folders.included.has(id)) return "filed";
+        if (kept.has(id)) keep = true;
+        const out = leftOut.has(id) && !keep;
+        if (out || gone.includes(outlookFolderRef(id))) under ??= outlookFolderRef(id);
+        return out ? "gone" : null;
+      };
+      const place = typeof m.parentFolderId === "string" ? await reader.place(m.parentFolderId, decide) : "unknown";
+      if (place === "filed") filed.add(String(m.id));
+      if (place === "gone" && under !== null) dropped.add(under);
+      // A page already deleted is neither brought back for it nor held.
+      if (place === "unknown" && row.deleted_upstream_at === null) return { unread: row.external_version };
+    }
+    return { filed, dropped: [...dropped].sort() };
+  }
+
+  /** The stored conversations a changed choice of folders can change, a batch at a time (mail-folders.ts). */
+  private async checkPage(client: ConnectorClient, cursor: string | null): Promise<PageResult> {
+    const resolved = await this.folders(client);
+    if (!("ids" in resolved)) return { ok: false, response: resolved };
+    let check = parseFolderCheck(cursor);
+    if (check.gone.join() !== resolved.gone.join()) check = restartCheck(check, { back: check.gone.filter(ref => !resolved.gone.includes(ref)), gone: resolved.gone });
+    const finished = JSON.stringify({ ...check, after: null, back: [], deleted: false });
+    const floor = check.after === null || this.engine === null ? null : await this.storedFloor();
+    // Nothing was ever read: nothing is stored.
+    if (floor === null) return { ok: true, items: [], checkpoint: finished, done: true };
+    const limit = this.batch();
+    const ids = await conversationsToCheck(this.engine!, this.account, check, [...resolved.ids.values(), ...resolved.unknown], limit);
+    const out = await this.readAll(client, ids, resolved, await this.renderFloor(floor), this.storedLow());
+    if ("stop" in out) return { ok: false, response: out.stop };
+    const more = ids.length === limit;
+    return { ok: true, ...out, checkpoint: more ? JSON.stringify({ ...check, after: ids.at(-1)! }) : finished, done: !more };
+  }
+
+  /** The conversations as they are now, and which of them are gone. */
+  private async readAll(client: ConnectorClient, ids: readonly string[], resolved: ResolvedFolders, floorMs: number, low = this.windowLow()): Promise<{ items: SyncItem[]; deletions: string[] } | { stop: ConnectorResponse }> {
+    const items: SyncItem[] = [];
+    const deletions: string[] = [];
+    for (const conv of ids) {
+      const out = await this.readConversation(client, conv, resolved, floorMs, low);
+      if (out.kind === "stop") return { stop: out.response };
+      if (out.kind === "gone") deletions.push(conv);
+      if (out.kind === "item") items.push(out.item);
+    }
+    return { items, deletions };
   }
 
   /** Where a round over the whole folder starts (ms): the stored floor, or the window's start once that is later, as nothing before it would be read in. */
@@ -490,56 +611,58 @@ class Adapter implements SyncAdapter {
 
   private initialPath(folder: string, floorMs: number): string {
     const filter = encodeURIComponent(`receivedDateTime ge ${graphDate(floorMs)}`);
-    return `${API}/mailFolders/${folder}/messages/delta?$select=${DELTA_SELECT}&$filter=${filter}`;
+    return `${API}/mailFolders/${encodeURIComponent(folder)}/messages/delta?$select=${DELTA_SELECT}&$filter=${filter}`;
   }
 
   private backfillPath(folder: string, floorMs: number): string {
     const filter = encodeURIComponent(`receivedDateTime ge ${graphDate(floorMs)}`);
-    return `${API}/mailFolders/${folder}/messages?$select=conversationId&$filter=${filter}&$top=${BACKFILL_PAGE}`;
+    return `${API}/mailFolders/${encodeURIComponent(folder)}/messages?$select=id,conversationId&$filter=${filter}&$top=${BACKFILL_PAGE}`;
   }
 
-  /** Of `ids`, the conversations this account has not stored. */
-  private async notStored(ids: readonly string[]): Promise<string[]> {
-    if (this.engine === null || ids.length === 0) return [...ids];
-    const r = await this.engine.query<{ external_id: string }>(
-      `SELECT external_id FROM connector_items WHERE account_id = $1 AND deleted_upstream_at IS NULL AND external_id = ANY($2::text[])`,
-      [this.account.id, [...ids]],
-    );
-    const stored = new Set(r.rows.map(row => row.external_id));
-    return ids.filter(id => !stored.has(id));
-  }
-
-  /** One page of the backfill listing: queue the conversations it names that are not stored yet. */
-  private async backfillPage(client: ConnectorClient, st: OutlookMailCursor & { backfill: string }, folders: ConversationFolders): Promise<PageResult> {
+  /** One page of the backfill listing: queue the conversations it names that are not stored with every message listed. */
+  private async backfillPage(client: ConnectorClient, st: OutlookMailCursor & { backfill: string }, resolved: ResolvedFolders, floorMs: number): Promise<PageResult> {
     const res = await graphGet(client, st.backfill, { prefer: preferHeader({ immutableIds: true }) });
     if (res.class !== "ok") return { ok: false, response: res };
     if (!isRecord(res.body) || !Array.isArray(res.body.value) || res.body.value.length > BACKFILL_PAGE) return invalid(res, "messages list");
     const rawNext = res.body["@odata.nextLink"];
     const next = rawNext === undefined ? null : graphLinkPath(rawNext);
     if (rawNext !== undefined && next === null) return invalid(res, "messages list next link");
-    const ids = [...new Set((res.body.value as unknown[]).map(m => (isRecord(m) ? str(m.conversationId) : null)).filter((c): c is string => c !== null))];
+    const listed = new Map<string, { ids: string[] }>();
+    for (const m of res.body.value as unknown[]) {
+      const [id, conv] = isRecord(m) ? [str(m.id), str(m.conversationId)] : [null, null];
+      if (conv === null) continue;
+      if (!listed.has(conv)) listed.set(conv, { ids: [] });
+      if (id !== null) listed.get(conv)!.ids.push(id);
+    }
+    const done = await this.allStored(listed);
     const { backfill: _done, ...rest } = st;
     const after: OutlookMailCursor = next === null ? rest : { ...rest, backfill: next };
-    const pending: OutlookMailPending = { conversations: await this.notStored(ids), removed: [], link: st.link!, linkKind: st.linkKind! };
-    return this.drain(client, after, pending, folders);
+    const pending: OutlookMailPending = { conversations: [...listed.keys()].filter(conv => !done.has(conv)), removed: [], link: st.link!, linkKind: st.linkKind! };
+    return this.drain(client, after, pending, resolved, floorMs);
   }
 
   async page({ client, stream, cursor, page, budget }: Parameters<SyncAdapter["page"]>[0]): Promise<PageResult> {
-    if (!stream.startsWith(STREAM_PREFIX)) throw new Error(`outlook mail adapter has no stream ${stream}`);
     this.perRun = budget?.perRun ?? null;
-    const folder = stream.slice(STREAM_PREFIX.length);
-    if (!outlookFolders(this.account).includes(folder)) throw new Error(`outlook mail adapter has no stream ${stream}`);
+    if (stream === OUTLOOK_CHECK_STREAM) return this.checkPage(client, cursor);
+    const folder = folderOfStream(stream);
+    if (folder === null || !outlookFolders(this.account).includes(folder)) throw new Error(`outlook mail adapter has no stream ${stream}`);
     const resolved = await this.folders(client);
     if (!("ids" in resolved)) return { ok: false, response: resolved };
+    // Reported, and of this stream alone: the other folders go on.
+    if (resolved.unknown.includes(folder)) {
+      return { ok: false, response: { class: "challenge", status: 0, body: null, next: null, error: "the place of a chosen mail folder could not be read; its mail waits" } };
+    }
     if (!resolved.ids.has(folder)) return { ok: true, items: [], checkpoint: null, done: true };
 
     const kept: OutlookMailCursor = parseOutlookMailCursor(cursor) ?? { v: 1, floorMs: firstFloor(this.account, "mail", this.historyDays(), this.env, this.now()), link: null, linkKind: null, pending: null };
     // The window also moves on with the clock: a listing over several runs leaves out what it passed.
     const low = this.windowLow();
     const st = listing(kept) && low > (kept.readFrom ?? kept.floorMs) ? { ...kept, readFrom: low } : kept;
-    const folders: ConversationFolders = { ...resolved.folders, floorMs: await this.renderFloor(st.floorMs) };
-    if (st.pending !== null) return this.drain(client, st, st.pending, folders);
-    if (st.backfill !== undefined && st.link !== null) return this.backfillPage(client, { ...st, backfill: st.backfill }, folders);
+    // A folder added later starts later than the others: a conversation they share keeps its older messages.
+    this.earliest ??= await this.storedFloor() ?? Number.POSITIVE_INFINITY;
+    const floorMs = await this.renderFloor(Math.min(st.floorMs, this.earliest));
+    if (st.pending !== null) return this.drain(client, st, st.pending, resolved, floorMs);
+    if (st.backfill !== undefined && st.link !== null) return this.backfillPage(client, { ...st, backfill: st.backfill }, resolved, floorMs);
     // One delta round per run: the round that just ended is not asked again.
     if (st.linkKind === "delta" && page > 0) return { ok: true, items: [], checkpoint: JSON.stringify(st), done: true };
 
@@ -572,11 +695,11 @@ class Adapter implements SyncAdapter {
     const { firstRound: _first, backfill: _old, ...base } = st;
     const first = st.link === null || st.firstRound === true;
     const round: OutlookMailCursor = !first ? base : next !== null ? { ...base, firstRound: true } : { ...base, backfill: this.backfillPath(folder, this.roundFloor(st)) };
-    return this.drain(client, round, pending, folders);
+    return this.drain(client, round, pending, resolved, floorMs);
   }
 
   /** Look the removed messages up, then read up to one batch of conversations. */
-  private async drain(client: ConnectorClient, st: OutlookMailCursor, start: OutlookMailPending, folders: ConversationFolders): Promise<PageResult> {
+  private async drain(client: ConnectorClient, st: OutlookMailCursor, start: OutlookMailPending, resolved: ResolvedFolders, floorMs: number): Promise<PageResult> {
     const queue = [...start.conversations];
     for (const id of start.removed) {
       const res = await graphGet(client, `${API}/messages/${encodeURIComponent(id)}?$select=conversationId`, { prefer: this.prefer() });
@@ -591,14 +714,9 @@ class Adapter implements SyncAdapter {
     }
     const take = queue.slice(0, this.batch());
     const rest = queue.slice(take.length);
-    const items: SyncItem[] = [];
-    const deletions: string[] = [];
-    for (const conv of take) {
-      const out = await this.readConversation(client, conv, folders);
-      if (out.kind === "stop") return { ok: false, response: out.response };
-      if (out.kind === "gone") deletions.push(conv);
-      if (out.kind === "item") items.push(out.item);
-    }
+    const read = await this.readAll(client, take, resolved, floorMs);
+    if ("stop" in read) return { ok: false, response: read.stop };
+    const { items, deletions } = read;
     if (rest.length > 0) {
       const pending: OutlookMailPending = { ...start, conversations: rest, removed: [] };
       return { ok: true, items, deletions, checkpoint: JSON.stringify({ ...st, pending }), done: false };
@@ -608,11 +726,11 @@ class Adapter implements SyncAdapter {
   }
 
   /**
-   * Of the listed messages by conversation, the conversations an older load
+   * Of the listed messages by conversation, the conversations a listing
    * need not read: stored with all of them and their page still there, left
    * out by the mail tiers, or held (a hold is retried by itself).
    */
-  private async olderDone(listed: ReadonlyMap<string, { ids: string[] }>): Promise<Set<string>> {
+  private async allStored(listed: ReadonlyMap<string, { ids: string[] }>): Promise<Set<string>> {
     if (this.engine === null) return new Set(this.olderRead);
     const r = await this.engine.query<{ external_id: string; external_version: string | null; page_slug: string | null; held: boolean }>(
       // A stored item's last_error is only ever that its links are not done yet.
@@ -637,10 +755,11 @@ class Adapter implements SyncAdapter {
    */
   private async olderPage({ client, stream, from, to, pos, budget }: OlderPageContext): Promise<OlderPageResult> {
     this.perRun = budget.perRun;
-    const folder = stream.slice(STREAM_PREFIX.length);
+    const folder = folderOfStream(stream)!;
     const resolved = await this.folders(client);
     if (!("ids" in resolved)) return { ok: false, response: resolved };
-    if (!resolved.ids.has(folder)) return { ok: true, items: [], pos: null };
+    // A chosen folder that is deleted or cannot be placed may be there again tomorrow; a well-known one the mailbox lacks has nothing.
+    if (!resolved.ids.has(folder)) return chosenFolders(this.account) === null ? { ok: true, items: [], pos: null } : { ok: true, items: [], pos, skip: true };
     // Days that passed out of the keep time since the range was opened are not read in only to be deleted.
     const low = Math.max(from, this.historyLow() ?? from);
     const at = /^\d{1,15}$/.test(pos ?? "") ? Number(pos) : Number.NaN;
@@ -648,7 +767,7 @@ class Adapter implements SyncAdapter {
     if (upper <= low) return { ok: true, items: [], pos: null };
     // Graph takes whole seconds only: the second `upper` falls in is listed too.
     const filter = encodeURIComponent(`receivedDateTime ge ${graphDate(low)} and receivedDateTime lt ${graphDate(upper + 999)}`);
-    const path = `${API}/mailFolders/${folder}/messages?$select=conversationId,receivedDateTime&$filter=${filter}&$orderby=${encodeURIComponent("receivedDateTime desc")}&$top=${BACKFILL_PAGE}`;
+    const path = `${API}/mailFolders/${encodeURIComponent(folder)}/messages?$select=conversationId,receivedDateTime&$filter=${filter}&$orderby=${encodeURIComponent("receivedDateTime desc")}&$top=${BACKFILL_PAGE}`;
     const res = await graphGet(client, path, { prefer: preferHeader({ immutableIds: true }) });
     if (res.class !== "ok") return { ok: false, response: res };
     if (!isRecord(res.body) || !Array.isArray(res.body.value) || res.body.value.length > BACKFILL_PAGE) return { ok: false, response: stopWith(res, "messages list") };
@@ -662,13 +781,13 @@ class Adapter implements SyncAdapter {
       if (known === undefined) listed.set(row.conv, { newest: row.at, ids: [row.id] });
       else known.ids.push(row.id);
     }
-    const done = await this.olderDone(listed);
+    const done = await this.allStored(listed);
     const open = [...listed].filter(([conv]) => !done.has(conv)).sort(([, a], [, b]) => b.newest - a.newest);
     const take = open.slice(0, Math.max(1, Math.min(this.batch(), budget.remaining)));
-    const floorMs = await this.renderFloor(await this.storedFloor(s => (this.engine === null ? Promise.resolve(null) : readCursor(this.engine, this.account.id, s))) ?? low);
+    const floorMs = await this.renderFloor(await this.storedFloor() ?? low);
     const items: SyncItem[] = [];
     for (const [conv] of take) {
-      const out = await this.readConversation(client, conv, { ...resolved.folders, floorMs });
+      const out = await this.readConversation(client, conv, resolved, floorMs);
       if (out.kind === "stop") return { ok: false, response: out.response };
       this.olderRead.add(conv);
       // A conversation gone meanwhile is the live rounds' to report.
@@ -682,12 +801,13 @@ class Adapter implements SyncAdapter {
   }
 
   /** One held conversation by its id, kept from the earliest floor its folders' cursors hold. */
-  async refetch({ client, externalId, cursor }: RefetchContext): Promise<RefetchResult | null> {
-    const floor = await this.storedFloor(cursor);
+  async refetch({ client, externalId }: RefetchContext): Promise<RefetchResult | null> {
+    const floor = await this.storedFloor();
     if (floor === null) return null;
     const resolved = await this.folders(client);
     if (!("ids" in resolved)) return { kind: "failed", response: resolved };
-    const out = await this.readConversation(client, externalId, { ...resolved.folders, floorMs: await this.renderFloor(floor) });
+    const stored = this.engine !== null && await hasStoredPage(this.engine, this.account.id, externalId);
+    const out = await this.readConversation(client, externalId, resolved, await this.renderFloor(floor), stored ? this.storedLow() : this.windowLow());
     if (out.kind === "item") return { kind: "item", item: out.item };
     if (out.kind === "stop") return { kind: "failed", response: out.response };
     return { kind: out.kind === "gone" ? "deleted" : "released" };
@@ -698,12 +818,13 @@ class Adapter implements SyncAdapter {
     return `${API}/messages?$filter=${filter}&$select=${MESSAGE_SELECT}&$expand=${encodeURIComponent(ATTACHMENT_EXPAND)}&$top=${CONVERSATION_PAGE_SIZE}`;
   }
 
-  private async readConversation(client: ConnectorClient, conversationId: string, folders: ConversationFolders): Promise<ConversationOutcome> {
-    const tooLarge = (): ConversationOutcome => ({
+  private async readConversation(client: ConnectorClient, conversationId: string, resolved: ResolvedFolders, floorMs: number, low = this.windowLow()): Promise<ConversationOutcome> {
+    const tooLarge = async (): Promise<ConversationOutcome> => ({
       kind: "item",
-      item: { externalId: conversationId, version: null, failure: { code: "too_large", message: `the conversation is larger than ${OUTLOOK_MAIL_MAX_CONVERSATION_BYTES / (1024 * 1024)} MiB and was not read`, holdNow: true } },
+      // The version stays: it says which messages the kept page holds (filedMessages).
+      item: { externalId: conversationId, version: this.engine === null ? null : (await getItem(this.engine, this.account.id, conversationId))?.external_version ?? null, failure: { code: "too_large", message: `the conversation is larger than ${OUTLOOK_MAIL_MAX_CONVERSATION_BYTES / (1024 * 1024)} MiB and was not read`, holdNow: true } },
     });
-    const messages: unknown[] = [];
+    const messages: Json[] = [];
     let budget = OUTLOOK_MAIL_MAX_CONVERSATION_BYTES;
     let path: string | null = this.conversationPath(conversationId);
     for (let pageNo = 0; path !== null; pageNo++) {
@@ -715,14 +836,24 @@ class Adapter implements SyncAdapter {
       // An unreadable message must not read as a gone conversation: that would delete its page.
       if (res.body.value.some(m => !isRecord(m) || str(m.id) === null)) return { kind: "stop", response: stopWith(res, "conversation") };
       budget -= Buffer.byteLength(JSON.stringify(res.body.value));
-      messages.push(...res.body.value);
+      messages.push(...res.body.value as Json[]);
       const nextRaw = res.body["@odata.nextLink"];
       path = nextRaw === undefined ? null : graphLinkPath(nextRaw);
       if (nextRaw !== undefined && path === null) return { kind: "stop", response: stopWith(res, "conversation (next link)") };
     }
-    const normalized = normalizeOutlookConversation(conversationId, messages, folders);
+    let elsewhere: Awaited<ReturnType<typeof this.filedMessages>>;
+    try {
+      elsewhere = await this.filedMessages(conversationId, messages, resolved);
+    } catch (e) {
+      if (e instanceof FolderReadStopped) return { kind: "stop", response: e.response };
+      throw e;
+    }
+    if ("unread" in elsewhere) {
+      return { kind: "item", item: { externalId: conversationId, version: elsewhere.unread, failure: { code: "folder_unread", message: "a message lies in a mail folder whose place could not be read; the page is kept as it is", holdNow: true } } };
+    }
+    const normalized = normalizeOutlookConversation(conversationId, messages, { ...resolved.folders, ...elsewhere, floorMs });
     if (normalized === null) return { kind: "gone" };
-    if (normalized.newestMs < this.windowLow()) return { kind: "old" };
+    if (normalized.newestMs < low) return { kind: "old" };
     const label = this.account.accountLabel ?? "";
     const tiers = mailTiersSetting(this.account.config);
     const ctx: ConnectorContext = {

@@ -371,6 +371,31 @@ with you, or a group calendar, is not: reading another user's calendar needs
 changes for the default calendar only, so another calendar is read whole at
 most once an hour: its changes can be up to an hour late.
 
+When you untick a calendar, choose whether its pages stay or are removed
+([how that works](./ENABLE.md#leave-something-out-of-an-account)).
+
+### Choose the Outlook mail folders
+
+An Outlook mail account reads Inbox and Sent Items until you choose something
+else. Open **Manage** on the account's row and choose the mail folders. You can
+tick Archive and your own folders, at most 30. Junk, Deleted Items, Drafts,
+Outbox and the folders in them are never read and are not offered.
+
+- A folder inside a chosen folder is not read until you tick it too.
+- The first sync of a new folder goes back as far as the account does.
+- Mail you file from a chosen folder into another one stays in Memrain. Mail
+  that was never stored is not read from a folder you did not choose.
+- When you leave a folder out, choose whether its mail stays or is removed.
+  Removing takes only conversations with no message in another folder. It
+  happens at the next syncs, after each conversation is read again. A large
+  removal waits for your yes with the number.
+- Removed mail can be brought back for 30 days, or by choosing the folder
+  again. To remove mail you kept earlier, choose the folder again first, then
+  leave it out with remove.
+
+If you delete a chosen folder in Outlook, its mail is treated as deleted. The
+choice is stored as the account setting `mail_folder_ids`.
+
 ## Part 4. Add Teams (work account)
 
 Teams is optional and added on its own, after Outlook works. It reads two
@@ -503,6 +528,14 @@ go further back with **How far back** on the account's row
 ([how that works](./ENABLE.md#how-far-back-an-account-goes)): chats as far as
 Microsoft still holds them, transcripts only until their meeting expires.
 
+### Leave Teams chats out
+
+Every chat you are in is read, new ones included. To leave some out, open
+**Manage** on the Teams chats account and choose the chats that are not read, at
+most 2,000 (account setting `exclude_chats`). Nothing of a chat you leave out is read from then on. Choose
+whether its pages stay or are removed
+([how that works](./ENABLE.md#leave-something-out-of-an-account)).
+
 ### How Teams syncs, and its limits
 
 - A chats account that already reads into a source that is not owner-only
@@ -631,7 +664,7 @@ This part is written for the administrator of your company's Microsoft 365.
 send.
 
 **What the app is.** A personal memory that reads one employee's own Outlook
-mail (Inbox and Sent Items) and calendar and keeps them searchable for that
+mail (Inbox and Sent Items, or the folders they choose) and calendar and keeps them searchable for that
 employee. It runs on the employee's own server, which talks to Microsoft
 Graph directly. Where the mail and events go from there
 ([PRIVACY.md](../../PRIVACY.md#where-the-data-goes) has the details):
@@ -805,16 +838,17 @@ app set only in the server environment. To renew:
 
 ## What is stored
 
-- **Mail:** Inbox and Sent Items, from 90 days before the first sync on, or as
-  far back as you chose under **How far back**. One
+- **Mail:** the folders you chose, or Inbox and Sent Items, from 90 days before
+  the first sync on, or as far back as you chose under **How far back**. One
   page per conversation: subject, people, dates, the text of each message,
   and attachment names, types and sizes (never their contents). A
-  conversation with a message in Inbox or Sent Items is read whole, and its
-  messages in Junk, Deleted Items, Drafts or any other folder are dropped
-  before the page is written. (`Mail.Read` itself covers the whole mailbox;
-  Microsoft has no read permission limited to some folders.) A conversation
-  that leaves both folders, or is deleted, is soft-deleted (restorable until
-  the usual purge), under the mass-delete guard.
+  conversation with a message in a chosen folder is read whole, and its
+  messages in Junk, Deleted Items or Drafts, or in another folder and never
+  stored before, are dropped before the page is written. (`Mail.Read` itself
+  covers the whole mailbox; Microsoft has no read permission limited to some
+  folders.) Mail you file into another folder stays. A conversation that is
+  deleted is soft-deleted (restorable until the usual purge), under the
+  mass-delete guard.
 - **Calendar:** one page per event, and one per recurring series with its
   occurrences inside the window. Rooms and equipment are not listed as
   attendees. An online meeting is noted as `Online meeting: yes`; its join

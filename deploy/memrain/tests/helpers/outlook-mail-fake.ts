@@ -6,7 +6,10 @@
  * from the world's current message set, so a test can add, move or delete mail
  * between runs:
  *
- *   - GET /v1.0/me/mailFolders/{wellKnownName}: the folder's id;
+ *   - GET /v1.0/me/mailFolders/{wellKnownName or id}: the folder with its
+ *     parent; GET /v1.0/me/mailFolders and .../{id}/childFolders: one level of
+ *     the tree, hidden folders left out as Graph does without
+ *     includeHiddenFolders, paged by $top / $skip;
  *   - the per-folder messages delta: an initial round lists the folder (only
  *     `receivedDateTime ge` is honoured, as Graph does) page by page under
  *     `Prefer: odata.maxpagesize`, with `@odata.nextLink`s and a final
@@ -36,6 +39,10 @@ export const GRAPH_REFRESH_TOKEN = String((OUTLOOK_FIXTURES.token as Json).refre
 export const MS_TOKEN_URL = "https://login.microsoftonline.com/common/oauth2/v2.0/token";
 export const FOLDERS = OUTLOOK_FIXTURES.folders as Record<string, string>;
 
+export const ROOT_FOLDER = "AAMkFolderRoot==";
+
+export interface FakeFolder { id: string; displayName: string; parentFolderId: string; isHidden?: boolean; search?: boolean }
+
 export interface GraphMessage {
   id: string;
   conversationId: string;
@@ -59,6 +66,10 @@ export interface OutlookWorld {
   /** Bumped by every change; a delta token remembers the epoch it was issued at. */
   epoch: number;
   log: Array<{ epoch: number; folderId: string; id: string }>;
+  /** Every folder but the root. */
+  folders: FakeFolder[];
+  /** Folder ids (and well-known names) a request about the folder itself is refused for (403). */
+  unreadable: Set<string>;
   /** Replaces the answer of a delta request when it returns one. */
   delta?: (url: URL) => GraphAnswer | undefined;
   /** Replaces the answer of a conversation listing when it returns one. */
@@ -75,7 +86,20 @@ export function fixtureMessages(): GraphMessage[] {
 }
 
 export function outlookWorld(over: Partial<OutlookWorld> = {}): OutlookWorld {
-  return { messages: fixtureMessages(), epoch: 1, log: [], calls: [], ...over };
+  const folders = Object.entries(FOLDERS).map(([name, id]) => ({ id, displayName: name, parentFolderId: ROOT_FOLDER }));
+  return { messages: fixtureMessages(), epoch: 1, log: [], calls: [], folders, unreadable: new Set(), ...over };
+}
+
+/** A new mail folder, at the top or below `parent`; its id. */
+export function addFolder(w: OutlookWorld, name: string, parent = ROOT_FOLDER, over: Partial<FakeFolder> = {}): string {
+  const id = `AAMkFolder-${name}==`;
+  w.folders.push({ id, displayName: name, parentFolderId: parent, ...over });
+  return id;
+}
+
+/** A person deletes a folder: it lies in Deleted Items with everything in it, and keeps its id. */
+export function moveFolder(w: OutlookWorld, id: string, parent: string): void {
+  w.folders.find(f => f.id === id)!.parentFolderId = parent;
 }
 
 function touch(w: OutlookWorld, folderId: string, id: string): void {
@@ -89,11 +113,11 @@ export function addMessage(w: OutlookWorld, m: GraphMessage): void {
   touch(w, m.parentFolderId, m.id);
 }
 
-/** A message moves (to Deleted Items, Junk, ...); with immutable ids its id stays. */
+/** A message moves (to Deleted Items, Junk, a folder by its id, ...); with immutable ids its id stays. */
 export function moveMessage(w: OutlookWorld, id: string, toFolder: string): void {
   const m = w.messages.find(x => x.id === id)!;
   const from = m.parentFolderId;
-  m.parentFolderId = FOLDERS[toFolder]!;
+  m.parentFolderId = FOLDERS[toFolder] ?? toFolder;
   touch(w, from, id);
   touch(w, m.parentFolderId, id);
 }
@@ -149,7 +173,7 @@ function folderIdOf(segment: string): string | null {
   if (quoted) return quoted[1]!;
   const plain = /^mailFolders\/([^/]+)$/.exec(segment);
   if (!plain) return null;
-  return FOLDERS[plain[1]!] ?? plain[1]!;
+  return FOLDERS[plain[1]!] ?? decodeURIComponent(plain[1]!);
 }
 
 function deltaResponse(w: OutlookWorld, url: URL, prefer: string | null): Response {
@@ -243,6 +267,35 @@ function conversationResponse(w: OutlookWorld, url: URL): Response {
   return json(200, body);
 }
 
+const folderBody = (w: OutlookWorld, f: FakeFolder): Json => ({
+  ...(f.search ? { "@odata.type": "#microsoft.graph.mailSearchFolder" } : {}),
+  id: f.id, displayName: f.displayName, parentFolderId: f.parentFolderId, isHidden: f.isHidden === true,
+  childFolderCount: w.folders.filter(x => x.parentFolderId === f.id).length,
+});
+
+/** One folder, or one level of the tree; undefined for a path that is neither. */
+function foldersResponse(w: OutlookWorld, url: URL): Response | undefined {
+  const m = /^\/v1\.0\/me\/mailFolders(?:\/([^/]+)(\/childFolders)?)?$/.exec(url.pathname);
+  if (!m) return undefined;
+  const name = m[1] === undefined ? undefined : decodeURIComponent(m[1]);
+  const id = name === undefined || name === "msgfolderroot" ? ROOT_FOLDER : FOLDERS[name] ?? name;
+  if (w.unreadable.has(id) || (name !== undefined && w.unreadable.has(name))) return json(403, { error: { code: "ErrorAccessDenied", message: "Access is denied." } });
+  if (id !== ROOT_FOLDER && !w.folders.some(f => f.id === id)) return json(404, OUTLOOK_FIXTURES.error404Item);
+  if (name !== undefined && m[2] === undefined) {
+    return json(200, folderBody(w, w.folders.find(f => f.id === id) ?? { id: ROOT_FOLDER, displayName: "Top of Information Store", parentFolderId: "AAMkMailboxRoot==" }));
+  }
+  const top = Number(url.searchParams.get("$top") ?? "10");
+  const skip = Number(url.searchParams.get("$skip") ?? "0");
+  const all = w.folders.filter(f => f.parentFolderId === id && f.isHidden !== true);
+  const body: Json = { value: all.slice(skip, skip + top).map(f => folderBody(w, f)) };
+  if (skip + top < all.length) {
+    const next = new URL(url.toString());
+    next.searchParams.set("$skip", String(skip + top));
+    body["@odata.nextLink"] = next.toString();
+  }
+  return json(200, body);
+}
+
 export function outlookFetch(w: OutlookWorld): FetchFn {
   return async (raw, init) => {
     const url = new URL(raw);
@@ -264,11 +317,8 @@ export function outlookFetch(w: OutlookWorld): FetchFn {
       if (override !== undefined) return answer(override);
       return deltaResponse(w, url, headers.get("prefer"));
     }
-    const folder = /^\/v1\.0\/me\/mailFolders\/([^/]+)$/.exec(p);
-    if (folder) {
-      const id = FOLDERS[decodeURIComponent(folder[1]!)];
-      return id ? json(200, { id, displayName: folder[1] }) : json(404, OUTLOOK_FIXTURES.error404Item);
-    }
+    const folder = foldersResponse(w, url);
+    if (folder !== undefined) return folder;
     const list = /^\/v1\.0\/me\/mailFolders\/([^/]+)\/messages$/.exec(p);
     if (list) return folderListResponse(w, url, decodeURIComponent(list[1]!));
     if (p === "/v1.0/me/messages") return conversationResponse(w, url);

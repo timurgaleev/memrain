@@ -1435,14 +1435,20 @@ pre.copy-value {
 .account-head, .hold-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0; }
 .account-name, .hold-target { font-size: var(--fs-sm); color: var(--text-primary); overflow-wrap: anywhere; }
 .account-state { font-size: var(--fs-sm); font-weight: 500; }
-.account-meta { font-size: var(--fs-xs); grid-template-columns: 88px minmax(0, 1fr); }
+.account-meta { font-size: var(--fs-xs); grid-template-columns: 96px minmax(0, 1fr); }
 .account-group + .account-group { margin-top: var(--space-4); }
 .account-quick { display: inline-flex; flex-wrap: wrap; gap: var(--space-2); margin-left: auto; }
 .account-panel { display: grid; gap: var(--space-2); padding: var(--space-1) 0 var(--space-1) var(--space-3); border-left: 2px solid var(--border-strong); min-width: 0; }
+.account-part { display: grid; gap: var(--space-2); min-width: 0; }
+.account-part + .account-part { margin-top: var(--space-3); }
+.account-part h4 { font-size: var(--fs-sm); font-weight: 600; margin: 0; }
 .account-scopes summary { cursor: pointer; }
 .account-scopes .mono { display: block; margin-top: var(--space-1); font-size: var(--fs-xs); color: var(--text-secondary); overflow-wrap: anywhere; }
 .tab-panel { margin-top: var(--space-4); }
 .account-meta dd { text-align: left; }
+.account-meta dt label { display: inline; margin: 0; font: inherit; }
+.account-meta select { width: auto; max-width: 100%; }
+.account-actions .btn[aria-expanded="true"] { background: var(--bg-tertiary); color: var(--text-primary); }
 .account-scopes { overflow-wrap: anywhere; }
 .account-attention { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-2) var(--space-4); margin: 0; }
 .attention-actions, .account-actions, .hold-actions, .dialog-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
@@ -1464,10 +1470,25 @@ pre.copy-value {
 .calendar-option:has(.site-url) { flex-wrap: wrap; }
 .calendar-option:has(.site-url) .calendar-name { flex: 0 1 auto; }
 .site-url { flex: 1 1 16rem; min-width: 0; overflow-wrap: anywhere; }
-.calendar-days label { font-size: var(--fs-xs); color: var(--text-secondary); }
-.calendar-days input { max-width: 120px; font-variant-numeric: tabular-nums; }
 .channel-list { max-height: 22rem; overflow-y: auto; overscroll-behavior: contain; }
 .channel-list code { font-size: var(--fs-xs); }
+.calendar-form .list-search { margin: 0; }
+.folder-level { display: grid; gap: 10px; min-width: 0; }
+.folder-level:focus:not(:focus-visible), .leave-ask:focus:not(:focus-visible) { outline: none; }
+.folder-path { font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.folder-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-1) var(--space-3); max-width: 480px; }
+.folder-row > .calendar-option, .folder-row > .calendar-name { flex: 1 1 0; min-width: 60%; }
+.folder-tree { list-style: none; display: grid; gap: var(--space-2); min-width: 0; }
+.folder-tree .folder-tree { margin: var(--space-2) 0 0 var(--space-5); }
+.leave-ask { display: grid; gap: var(--space-3); padding: var(--space-3); border: 1px solid var(--border-strong); border-radius: 6px; background: var(--bg-tertiary); }
+.leave-text { display: grid; gap: var(--space-2); font-size: var(--fs-sm); }
+.leave-list { padding-left: var(--space-5); }
+@media (min-width: 769px) { .calendar-form .dialog-actions .btn-sm { min-height: 0; } }
+/* A phone has no room for a name and its note side by side: the note goes below the name. */
+@media (max-width: 768px) {
+  .calendar-option { display: grid; grid-template-columns: auto minmax(0, 1fr); align-content: center; gap: 0 var(--space-2); }
+  .calendar-option > :not(input, .calendar-name) { grid-column: 2; }
+}
 .confirm-field { margin: var(--space-1) 0 var(--space-3); }
 .confirm-field .hint { margin: -2px 0 6px; }
 .preview-counts { grid-template-columns: minmax(0, 1fr) auto; margin-bottom: var(--space-3); font-size: var(--fs-sm); }

@@ -147,6 +147,11 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const relist = parseDriveCursor(await readCursor(e, account.id, DRIVE_STREAM))!;
       expect(relist).toMatchObject({ mode: "full", token: "tok-5", pageToken: null, scope: 1, retire: 1 });
       expect(relist.since).not.toBeNull();
+      // Until that relist ends, the picker must be able to say that the next sync still has to look.
+      const seen = async () => (await call(get(scope(account.id)), deps(db.storage, w))).json();
+      expect(await seen()).toMatchObject({ revision: 1, ready: false, held: 0 });
+      await writeCursor(e, account.id, DRIVE_STREAM, JSON.stringify({ ...JSON.parse(DELTA), scope: 1 }));
+      expect(await seen()).toMatchObject({ revision: 1, ready: true, held: 0 });
 
       // The same set in another order is no change: no new revision, the cursor stays.
       await writeCursor(e, account.id, DRIVE_STREAM, DELTA);

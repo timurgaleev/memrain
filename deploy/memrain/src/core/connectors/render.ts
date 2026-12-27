@@ -233,7 +233,8 @@ class Guard {
   person(p: Person | null | undefined): string {
     if (!p) return "unknown";
     const name = this.line(p.name);
-    const email = this.line(p.email);
+    // The end of an overlong address: its domain is what tells whether it is a private sender's.
+    const email = this.line((p.email ?? p.unread)?.slice(-300), 1000);
     if (name && email) return `${name} <${email}>`;
     return name || email || "unknown";
   }

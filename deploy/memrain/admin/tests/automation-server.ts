@@ -109,7 +109,63 @@ export interface Repo { full_name: string; private: boolean; archived: boolean; 
 export interface Site { id: string; name: string; web_url: string | null; selected: boolean; listed?: boolean }
 export interface SharedDrive { id: string; name: string; selected: boolean; listed?: boolean }
 
+export interface MailFolder { id: string; name: string; children: number; kind: string | null; parent: string | null }
+export interface TeamsChat { id: string; name: string | null; type: "oneOnOne" | "group" | "meeting" | null; last_at: string | null; listed: boolean; excluded: boolean }
+/** A folder of Google Drive (parent "root") or of a Microsoft drive (parent its key). */
+export interface DriveFolder { key: string; name: string; parent: string }
+/** What an account reads and what is stored of it, for the pickers with more than one answer to a save. */
+export interface PickerState {
+  /** The pages stored per calendar, chat, site and so on; one that is not here has none. */
+  stored: Record<string, number>;
+  /** Pages the next save finds more than the preview did. */
+  grow: number;
+  /** Pages of something that is read but that the provider's list lacks today; a save drops it with the rest. */
+  hidden: number;
+  /** The most pages one save removes; the next sync takes the rest. */
+  atOnce: number;
+  /** Which stored pages come from a site is not known before a sync. */
+  notReady: boolean;
+  /** The next read or save is refused with this. */
+  refuse: { status: number; body: Record<string, unknown> } | null;
+  mail: { folders: MailFolder[]; selected: Array<{ id: string; name: string | null; deleted: boolean; stored: number; only: number }>; unplaced: number; max: number };
+  chats: { chats: TeamsChat[]; complete: boolean };
+  drives: Array<{ key: string; name: string; service: string; site?: string }>;
+  folders: DriveFolder[];
+  scope: { revision: number; excluded: string[]; ready: boolean; held: number; digest: string | null };
+}
+const pickerState = (): PickerState => ({
+  stored: {}, grow: 0, hidden: 0, atOnce: 500, notReady: false, refuse: null,
+  mail: {
+    folders: [
+      { id: "inbox", name: "Inbox", children: 0, kind: "inbox", parent: null }, { id: "sent", name: "Sent Items", children: 0, kind: "sentitems", parent: null },
+      { id: "archive", name: "Archive", children: 0, kind: "archive", parent: null }, { id: "projects", name: "Projects", children: 2, kind: null, parent: null },
+      { id: "atlas", name: "Atlas", children: 0, kind: null, parent: "projects" }, { id: "borealis", name: "Borealis", children: 0, kind: null, parent: "projects" },
+    ],
+    selected: [
+      { id: "inbox", name: "Inbox", deleted: false, stored: 340, only: 312 }, { id: "sent", name: "Sent Items", deleted: false, stored: 0, only: 0 },
+      { id: "atlas", name: "Atlas", deleted: false, stored: 12, only: 12 }, { id: "gone", name: "Old customers", deleted: true, stored: 7, only: 7 },
+    ],
+    unplaced: 0, max: 30,
+  },
+  chats: {
+    chats: [
+      { id: "19:launch", name: "Launch crew", type: "group", last_at: "2026-11-09T10:00:00Z", listed: true, excluded: false },
+      { id: "19:ben", name: "Ben Okafor", type: "oneOnOne", last_at: "2026-11-08T10:00:00Z", listed: true, excluded: false },
+      { id: "19:standup", name: null, type: "meeting", last_at: null, listed: true, excluded: false },
+      { id: "19:old", name: "Old project", type: "group", last_at: null, listed: false, excluded: true },
+    ],
+    complete: false,
+  },
+  drives: [{ key: "od", name: "Documents", service: "onedrive" }, { key: "sp", name: "Documents", service: "sharepoint", site: "Team site" }],
+  folders: [
+    { key: "g1", name: "Contracts", parent: "root" }, { key: "g2", name: "Photos", parent: "root" }, { key: "g3", name: "Signed", parent: "g1" },
+    { key: "od/1", name: "Payroll", parent: "od" }, { key: "od/2", name: "Travel", parent: "od" }, { key: "od/3", name: "2026", parent: "od/2" }, { key: "sp/1", name: "Drafts", parent: "sp" },
+  ],
+  scope: { revision: 1, excluded: [], ready: true, held: 0, digest: null },
+});
+
 export interface AutomationState {
+  pickers: PickerState;
   connectors: {
     enabled: boolean;
     reason: string | null;
@@ -179,6 +235,7 @@ export function scenario(over: Partial<AutomationState["connectors"]> = {}): Aut
       clients: [],
       ...over,
     },
+    pickers: pickerState(),
     failConnectors: 0,
     calendars: {
       calendars: [
@@ -257,6 +314,8 @@ export function scenario(over: Partial<AutomationState["connectors"]> = {}): Aut
 export const automation = {
   state: scenario(),
   posts: [] as Array<{ path: string; body: Record<string, unknown> }>,
+  /** What containers/preview was asked, apart from the saves. */
+  previews: [] as Array<Record<string, unknown>>,
   /** The query strings the people list was asked with, in order. */
   peopleAsks: [] as string[],
   /** How many times the member's connector list was asked for since the last reset. */
@@ -270,6 +329,7 @@ export const automation = {
   reset(next: AutomationState) {
     this.state = next;
     this.posts = [];
+    this.previews = [];
     this.memberLoads = 0;
     this.peopleAsks = [];
     this.spendAsks = [];
@@ -300,6 +360,87 @@ const contactsLook = (n: number) => ({
   confirmed: false, contacts: n, would_create: n, would_update: 0, would_link: 5, ambiguous: 2, failed: 0, incomplete: false, truncated: false, plan_hash: `plan-${n}`,
 });
 const PREVIEW = { pages: 3, chunks: 9, facts: 2, timeline_events: 1, plan_hash: "0123456789abcdef" };
+
+/** The lists of what an account reads that have a server of their own here; null for another path. */
+function pickerRead(path: string, search: URLSearchParams, st: PickerState): Response | null {
+  const { mail, chats, scope } = st;
+  const parent = search.get("parent");
+  switch (path) {
+    case "mail-folders": {
+      const folders = mail.folders.filter((f) => f.parent === parent).map((f) => ({ ...f, selected: mail.selected.some((x) => x.id === f.id) }));
+      return Response.json(parent !== null ? { parent, complete: true, folders, selected: mail.selected.map(({ id }) => ({ id })) }
+        : { parent, complete: true, folders, saved: true, left_out: [], max: mail.max, selected: mail.selected, unplaced: mail.unplaced });
+    }
+    case "teams-chats": return Response.json({ ...chats, max: 2000 });
+    case "ms-folders": case "drive-folders": {
+      const rest = { excluded: scope.excluded, revision: scope.revision, max: 200 };
+      if (path === "ms-folders" && parent === null) return Response.json({ drives: st.drives, ...rest });
+      const id = path === "ms-folders" ? "key" : "id";
+      return Response.json({ parent, complete: true, folders: st.folders.filter((f) => f.parent === parent).map((f) => ({ [id]: f.key, name: f.name, excluded: scope.excluded.includes(f.key) })), ...rest });
+    }
+    case "ms-scope": case "drive-scope": return Response.json(scope);
+    default: return null;
+  }
+}
+
+function refusal(st: PickerState): Response | null {
+  const no = st.refuse;
+  st.refuse = null;
+  return no && Response.json(no.body, { status: no.status });
+}
+
+/** What is ticked after a save: a selected one the list did not show stays unless it is unticked by name. */
+const withUnlisted = (ticked: unknown, untick: unknown, had: Array<{ id: string; selected: boolean; listed?: boolean }>): Set<string> =>
+  new Set([...(ticked as string[] | null ?? []), ...had.filter((x) => x.listed === false && x.selected && !(untick as string[] | undefined ?? []).includes(x.id)).map((x) => x.id)]);
+
+/** What a save does with the pages of what it stops reading: the refusal, or what to add to its answer. */
+function leave(ids: string[], body: Record<string, unknown>, st: PickerState): Response | { removed?: number; remaining?: number } {
+  if (body.pages !== "remove") return {};
+  const first = ids[0];
+  if (st.grow > 0 && first !== undefined) {
+    st.stored[first] = (st.stored[first] ?? 0) + st.grow;
+    st.grow = 0;
+  }
+  const pages = ids.reduce((n, x) => n + (st.stored[x] ?? 0), st.hidden);
+  if (body.count !== pages) return Response.json({ error: "stale_preview", pages, removing: 0 }, { status: 409 });
+  for (const x of ids) delete st.stored[x];
+  const removed = Math.min(pages, st.atOnce);
+  return { removed, remaining: pages - removed };
+}
+
+/** The saves behind `pickerRead`; null for another path. */
+function pickerSave(path: string, body: Record<string, unknown>, st: PickerState): Response | null {
+  const { mail, chats, scope } = st;
+  switch (path) {
+    case "mail-folders": {
+      const next = body.folders as string[];
+      const dropped = mail.selected.filter((x) => !next.includes(x.id));
+      if (dropped.length > 0 && body.left_out === undefined) return Response.json({ error: "left_out_required", dropped: dropped.length }, { status: 400 });
+      mail.selected = next.map((id) => mail.selected.find((x) => x.id === id) ?? { id, name: mail.folders.find((f) => f.id === id)?.name ?? null, deleted: false, stored: 0, only: 0 });
+      return Response.json({ ok: true, folders: next, changed: true });
+    }
+    case "teams-chats": {
+      const out = [...body.exclude as string[], ...chats.chats.filter((c) => !c.listed && c.excluded && !(body.untick as string[] | undefined ?? []).includes(c.id)).map((c) => c.id)];
+      const did = leave(chats.chats.filter((c) => !c.excluded && out.includes(c.id)).map((c) => c.id), body, st);
+      if (did instanceof Response) return did;
+      chats.chats = chats.chats.map((c) => ({ ...c, excluded: out.includes(c.id) }));
+      return Response.json({ ok: true, exclude: out, ...did });
+    }
+    case "ms-folders": case "drive-folders": {
+      const folders = body.folders as string[];
+      const changed = [...folders].sort().join() !== [...scope.excluded].sort().join();
+      if (changed) st.scope = { revision: scope.revision + 1, excluded: folders, ready: false, held: 0, digest: null };
+      return Response.json({ ok: true, folders, revision: st.scope.revision, changed });
+    }
+    case "ms-scope/confirm": case "drive-scope/confirm":
+      if (st.grow > 0) st.scope = { ...scope, held: scope.held + st.grow, digest: `d${scope.held + st.grow}` };
+      st.grow = 0;
+      if (body.revision !== st.scope.revision || body.count !== st.scope.held || body.digest !== st.scope.digest) return Response.json({ error: "stale_preview" }, { status: 409 });
+      st.scope = { ...st.scope, held: 0, digest: null };
+      return Response.json({ ok: true, confirmed: body.count });
+    default: return null;
+  }
+}
 
 /** Answers an automation route, or null for a path it does not own. */
 export async function automationRoute(request: Request): Promise<Response | null> {
@@ -335,6 +476,13 @@ export async function automationRoute(request: Request): Promise<Response | null
       return Response.json(st.connectors);
     }
     if (path === "/admin/api/connectors/member-connect") return Response.json(st.memberConnect);
+    const list = /\/accounts\/[^/]+\/([a-z-]+)$/.exec(path);
+    if (list) {
+      const refused = refusal(st.pickers);
+      if (refused) return refused;
+      const answer = pickerRead(list[1]!, url.searchParams, st.pickers);
+      if (answer) return answer;
+    }
     if (/\/accounts\/[^/]+\/preview$/.test(path)) return Response.json(PREVIEW);
     if (/\/accounts\/[^/]+\/history$/.test(path)) return Response.json(historyOf(st.connectors.accounts.find((x) => x.id === path.split("/").at(-2))!));
     if (/\/accounts\/[^/]+\/calendars$/.test(path)) return Response.json(st.calendars);
@@ -375,6 +523,11 @@ export async function automationRoute(request: Request): Promise<Response | null
     return null;
   }
   const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
+  if (path.endsWith("/containers/preview")) {
+    automation.previews.push(body);
+    if (st.pickers.notReady) return Response.json({ error: "not_ready" }, { status: 409 });
+    return Response.json({ pages: (body.ids as string[]).reduce((n, x) => n + (st.pickers.stored[x] ?? 0), 0), removing: 0 });
+  }
   automation.posts.push({ path, body });
   if (path === "/admin/api/review/people/decide") {
     const waits = st.people?.people.some((c) => c.slug === body.slug) === true;
@@ -412,6 +565,10 @@ export async function automationRoute(request: Request): Promise<Response | null
   if (acct) {
     const a = st.connectors.accounts.find((x) => x.id === acct[1]);
     if (!a) return Response.json({ error: "account_not_found" }, { status: 404 });
+    const refused = refusal(st.pickers);
+    if (refused) return refused;
+    const saved = pickerSave(acct[2]!, body, st.pickers);
+    if (saved) return saved;
     switch (acct[2]) {
       case "facts":
         return Response.json({ ok: true, facts_extraction: body.enable, facts_cap_usd_daily: body.cap_usd ?? 0 });
@@ -461,35 +618,47 @@ export async function automationRoute(request: Request): Promise<Response | null
       }
       case "calendars": {
         const chosen = new Set(Array.isArray(body.calendars) ? body.calendars as string[] : []);
+        const did = leave(st.calendars.calendars.filter((c) => c.selected && !c.primary && !chosen.has(c.id)).map((c) => c.id), body, st.pickers);
+        if (did instanceof Response) return did;
         st.calendars.calendars = st.calendars.calendars.map((c) => ({ ...c, selected: c.primary || chosen.has(c.id) }));
-        return Response.json({ ok: true, calendars: [...chosen] });
+        return Response.json({ ok: true, calendars: [...chosen], ...did });
       }
       case "channels": {
         if (Array.isArray(body.exclude)) {
           const skip = new Set(body.exclude as string[]);
+          const did = leave(st.conversations.conversations.filter((c) => !c.excluded && skip.has(c.id)).map((c) => c.id), body, st.pickers);
+          if (did instanceof Response) return did;
           st.conversations.conversations = st.conversations.conversations.map((c) => ({ ...c, excluded: skip.has(c.id) }));
-          return Response.json({ ok: true, exclude: [...skip] });
+          return Response.json({ ok: true, exclude: [...skip], ...did });
         }
         const chosen = new Set(Array.isArray(body.channels) ? body.channels as string[] : []);
+        const did = leave(st.channels.channels.filter((c) => c.selected && !chosen.has(c.id)).map((c) => c.id), body, st.pickers);
+        if (did instanceof Response) return did;
         st.channels.channels = st.channels.channels.map((c) => ({ ...c, selected: chosen.has(c.id) }));
-        return Response.json({ ok: true, channels: [...chosen] });
+        return Response.json({ ok: true, channels: [...chosen], ...did });
       }
       case "sharepoint-sites": {
         if ("status" in st.sites) return Response.json(st.sites.body, { status: st.sites.status });
-        const chosen = new Set(Array.isArray(body.sites) ? body.sites as string[] : []);
+        const chosen = withUnlisted(body.sites, body.untick, st.sites.sites);
+        const did = leave(st.sites.sites.filter((x) => x.selected && !chosen.has(x.id)).map((x) => x.id), body, st.pickers);
+        if (did instanceof Response) return did;
         st.sites.sites = st.sites.sites.map((x) => ({ ...x, selected: chosen.has(x.id) }));
-        return Response.json({ ok: true, sites: [...chosen] });
+        return Response.json({ ok: true, sites: [...chosen], ...did });
       }
       case "shared-drives": {
         const all = body.drives === null;
-        const chosen = new Set(Array.isArray(body.drives) ? body.drives as string[] : []);
+        const chosen = withUnlisted(body.drives, body.untick, st.sharedDrives.drives);
+        const did = leave(all ? [] : st.sharedDrives.drives.filter((d) => d.selected && !chosen.has(d.id)).map((d) => d.id), body, st.pickers);
+        if (did instanceof Response) return did;
         st.sharedDrives = { all, drives: st.sharedDrives.drives.map((d) => ({ ...d, selected: all || chosen.has(d.id) })) };
-        return Response.json({ ok: true, all, drives: [...chosen] });
+        return Response.json({ ok: true, all, drives: [...chosen], ...did });
       }
       case "repos": {
         const chosen = new Set(Array.isArray(body.repos) ? body.repos as string[] : []);
+        const did = leave(st.repos.repos.filter((r) => r.selected && !chosen.has(r.full_name)).map((r) => r.full_name), body, st.pickers);
+        if (did instanceof Response) return did;
         st.repos.repos = st.repos.repos.map((r) => ({ ...r, selected: chosen.has(r.full_name) }));
-        return Response.json({ ok: true, repos: [...chosen] });
+        return Response.json({ ok: true, repos: [...chosen], ...did });
       }
       case "retry-held": {
         const retried = a.held_items;

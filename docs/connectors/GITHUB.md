@@ -74,6 +74,9 @@ Press **Repositories** on the account's row. The list is GitHub's list for
 this token. Tick the ones to read (at most 50 per account, or
 `MEMRAIN_GITHUB_MAX_REPOS`) and **Save**. Then turn the account's sync on.
 
+When you untick a repository later, choose whether its pages stay or are removed
+([how that works](./ENABLE.md#leave-something-out-of-an-account)).
+
 ## What syncs
 
 Each picked repository's issues and pull requests, newest change last. The

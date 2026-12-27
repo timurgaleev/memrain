@@ -171,8 +171,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(calendars.status).toBe(200);
     expect(await calendars.json()).toEqual({
       calendars: [
-        { id: "AAMkCalDefault01=", summary: "Calendar", primary: true, access_role: "writer", selected: true },
-        { id: TEAM, summary: "Team", primary: false, access_role: "reader", selected: false },
+        { id: "AAMkCalDefault01=", summary: "Calendar", primary: true, access_role: "writer", selected: true, listed: true },
+        { id: TEAM, summary: "Team", primary: false, access_role: "reader", selected: false, listed: true },
       ],
     });
     // The list is read with the calendar service's Graph headers.

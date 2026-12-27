@@ -1,7 +1,10 @@
 // Shapes and readings for the Connections, Autonomy and Approvals pages.
 // No DOM or React, so the root test runner can load it.
+import { providerLabel } from "./accounts.ts";
 import { fmtDate, fmtInt, fmtUsd } from "./format.ts";
 import type { HistorySetting } from "./history.ts";
+
+export { confirmMatches, deleteOutcome, providerLabel } from "./accounts.ts";
 
 export type Tone = "ok" | "warn" | "error" | "idle";
 
@@ -87,97 +90,6 @@ export interface ContactsLook {
   incomplete: boolean;
   truncated: boolean;
   plan_hash: string;
-}
-
-/** A calendar the account can read, as the picker lists it. */
-export interface CalendarView {
-  id: string;
-  summary: string;
-  primary: boolean;
-  access_role: string;
-  selected: boolean;
-}
-
-export interface CalendarsReport {
-  calendars: CalendarView[];
-}
-
-export interface ChannelView {
-  id: string;
-  name: string;
-  is_private: boolean;
-  /** The bot was invited to it; only such a channel can sync. */
-  is_member: boolean;
-  selected: boolean;
-}
-
-export interface ChannelsReport {
-  channels: ChannelView[];
-  /** The account was granted private channels. */
-  private_channels: boolean;
-}
-
-/** A SharePoint site the account can read, as the picker lists it. */
-export interface SharepointSiteView {
-  id: string;
-  name: string;
-  web_url: string | null;
-  selected: boolean;
-  /** False for a saved site the listing did not include: it stays selected until unticked. */
-  listed?: boolean;
-}
-
-export interface SharepointSitesReport {
-  sites: SharepointSiteView[];
-  /** False when Microsoft lists more sites than the picker shows. */
-  complete?: boolean;
-}
-
-/** The most SharePoint sites the server reads for one account. */
-export const MAX_SHAREPOINT_SITES = 50;
-
-export interface SharedDriveView {
-  id: string;
-  name: string;
-  selected: boolean;
-  /** False for a saved drive the listing did not include: it stays selected until unticked. */
-  listed?: boolean;
-}
-
-export interface SharedDrivesReport {
-  /** No list is saved: every shared drive the account is a member of is read. */
-  all: boolean;
-  drives: SharedDriveView[];
-  /** False when Google lists more shared drives than the picker shows. */
-  complete?: boolean;
-}
-
-/** The most Google shared drives the server reads for one account. */
-export const MAX_SHARED_DRIVES = 200;
-
-export interface DriveFolderView {
-  id: string;
-  name: string;
-  excluded: boolean;
-}
-
-/** The folders under one parent of a Google Drive account, and every folder it leaves out. */
-export interface DriveFoldersReport {
-  parent: string;
-  complete: boolean;
-  folders: DriveFolderView[];
-  excluded: string[];
-  revision: number;
-  max: number;
-}
-
-/** The account's last folder change and how many items its relist holds for confirmation. */
-export interface DriveScopeReport {
-  revision: number;
-  excluded: string[];
-  held: number;
-  /** Which items are held; sent back with the confirm, which releases exactly those. */
-  digest: string | null;
 }
 
 export interface ConnectorProviderView {
@@ -422,21 +334,6 @@ export function factsPreviewLines(e: FactsEstimate, cap: number | null, item: "p
   return lines;
 }
 
-export interface DataPreview {
-  pages: number;
-  chunks: number;
-  facts: number;
-  timeline_events: number;
-  plan_hash: string;
-}
-
-const PROVIDER_LABELS: Record<string, string> = { google: "Google", fireflies: "Fireflies", microsoft: "Microsoft", slack: "Slack", github: "GitHub" };
-
-/** A provider's display name; an id the panel does not know stays as it is. */
-export function providerLabel(id: string): string {
-  return Object.hasOwn(PROVIDER_LABELS, id) ? PROVIDER_LABELS[id]! : id;
-}
-
 const SERVICE_LABELS: Record<string, string> = {
   "google:calendar": "Google Calendar",
   "google:gmail": "Gmail",
@@ -582,20 +479,6 @@ export function keyPanelView(p: Pick<ConnectorProviderView, "id">): { label: str
   }
   const name = providerLabel(p.id);
   return { label: `${name} API key`, connect: `Connect ${name}`, tokenUrl: null, submit: `Connect ${name}`, placeholder: "" };
-}
-
-/** The repository picker is for the owner's own connected GitHub account, and needs connectors on to read the list. */
-export function hasRepoPicker(a: ConnectorAccountView, connectorsOn: boolean): boolean {
-  return connectorsOn && a.member_id === null && a.provider === "github" && a.status === "active";
-}
-
-export interface RepoView { full_name: string; private: boolean; archived: boolean; selected: boolean }
-export interface ReposReport { repos: RepoView[]; complete: boolean; max: number; partial?: boolean }
-
-/** How a repository reads in the picker: a private or archived one says so. */
-export function repoLabel(r: Pick<RepoView, "full_name" | "private" | "archived">): string {
-  const notes = [r.private ? "private" : null, r.archived ? "archived" : null].filter((n) => n !== null);
-  return notes.length === 0 ? r.full_name : `${r.full_name} (${notes.join(", ")})`;
 }
 
 /** The provider's consent page, followed only when it is a plain https address. */
@@ -770,44 +653,6 @@ export function grantNote(a: ConnectorAccountView, now: number = Date.now()): { 
   return g.due_soon ? { warn: true, text: `${base} Reconnect before then to keep syncing, or publish the app.` } : { warn: false, text: base };
 }
 
-/** Each calendar provider's calendar service, whose accounts have calendars to pick. */
-const CALENDAR_SERVICES: Readonly<Record<string, string>> = { google: "calendar", microsoft: "outlook_calendar" };
-
-/** The calendar picker is for a connected Google or Outlook calendar account, and needs connectors on to read the list. */
-export function hasCalendarPicker(a: ConnectorAccountView, connectorsOn: boolean): boolean {
-  const service = Object.hasOwn(CALENDAR_SERVICES, a.provider) ? CALENDAR_SERVICES[a.provider]! : null;
-  return connectorsOn && service !== null && a.services.includes(service) && a.status === "active";
-}
-
-/** The channel picker is for a connected Slack account, and needs connectors on to read the list. */
-export function hasChannelPicker(a: ConnectorAccountView, connectorsOn: boolean): boolean {
-  return connectorsOn && a.provider === "slack" && a.services.includes("slack") && a.status === "active";
-}
-
-/** The conversation picker is for the owner's own connected Slack (slack_user), and needs connectors on to read the list. */
-export function hasConversationPicker(a: ConnectorAccountView, connectorsOn: boolean): boolean {
-  return connectorsOn && a.provider === "slack" && a.services.includes("slack_user") && a.status === "active";
-}
-
-export interface ConversationView { id: string; name: string; kind: "channel" | "im" | "mpim"; private: boolean; excluded: boolean }
-export interface ConversationsReport { conversations: ConversationView[]; complete: boolean }
-
-/** How a conversation reads in the list: a DM or group DM says so, a private channel is marked. */
-export function conversationLabel(c: Pick<ConversationView, "name" | "kind" | "private">): string {
-  if (c.kind === "im") return `${c.name} (direct message)`;
-  if (c.kind === "mpim") return `${c.name.replace(/^mpdm-/, "").replace(/-\d+$/, "").split("--").join(", ")} (group message)`;
-  return `#${c.name}${c.private ? " (private)" : ""}`;
-}
-
-/** The site picker is for a connected Microsoft account with SharePoint, and needs connectors on to read the list. */
-export function hasSitePicker(a: ConnectorAccountView, connectorsOn: boolean): boolean {
-  return connectorsOn && a.provider === "microsoft" && a.services.includes("sharepoint") && a.status === "active";
-}
-
-export function hasSharedDrivePicker(a: ConnectorAccountView, connectorsOn: boolean): boolean {
-  return connectorsOn && a.provider === "google" && a.services.includes("drive") && a.status === "active";
-}
-
 /**
  * The services that add to one account, one at a time, inside one source:
  * OneDrive (the owner's own files) and SharePoint (the company's sites).
@@ -866,11 +711,6 @@ export function connectMergeNote(
   if (held.length === 0) return null;
   const names = held.map((a) => `${a.account_label} (${a.services.map((s) => serviceLabel(provider, s)).join(", ")})`).join("; ");
   return `This source already has ${names}. Signing in as that account adds the ticked services to it and keeps what it reads and the sites it lists; another account is added beside it.`;
-}
-
-/** The typed confirmation names the account exactly, surrounding spaces aside. */
-export function confirmMatches(typed: string, accountLabel: string): boolean {
-  return typed.trim() !== "" && typed.trim() === accountLabel;
 }
 
 type ServicePicker = Pick<ConnectorProviderView, "services" | "service_kinds" | "opt_in_services" | "solo_services">;
@@ -1245,19 +1085,6 @@ export function memberShareOf(h: Pick<WriteGateRowHold, "families" | "payload">)
   if (!h.families.includes("member_share")) return null;
   const by = h.payload["written_by_principal"];
   return typeof by === "string" && by.startsWith("member:") ? by.slice("member:".length) : null;
-}
-
-/**
- * What a delete-everything did. Pages edited after the preview are kept, not
- * deleted, so the run is not done until the owner previews them again.
- */
-export function deleteOutcome(r: { deleted: number; changed: number }, accountLabel: string): { done: boolean; message: string } {
-  const deleted = `Deleted ${fmtInt(r.deleted)} ${r.deleted === 1 ? "page" : "pages"} from ${accountLabel}.`;
-  if (r.changed === 0) return { done: true, message: deleted };
-  const kept = r.changed === 1
-    ? "1 page changed after the preview and was kept: preview again to review it."
-    : `${fmtInt(r.changed)} pages changed after the preview and were kept: preview again to review them.`;
-  return { done: false, message: `${deleted} ${kept}` };
 }
 
 /** One inbound webhook URL's state (GET /admin/api/webhooks); the token itself is never listed. */

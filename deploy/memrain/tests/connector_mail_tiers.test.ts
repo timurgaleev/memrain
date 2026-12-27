@@ -31,7 +31,12 @@ import { connectorRuntime } from "../src/core/connectors/runtime.ts";
 import { GOOGLE_GMAIL_READONLY, googleProvider } from "../src/core/connectors/google/provider.ts";
 import { OUTLOOK_MAIL_SERVICE } from "../src/core/connectors/microsoft/mail.ts";
 import { _resetLimitersForTesting } from "../src/core/connectors/limiter.ts";
+import { classifyMailTier, isPrivateParticipant, parsePrivateSenders } from "../src/core/connectors/mail-tiers.ts";
+import { parseAddress, parseAddressList } from "../src/core/connectors/google/gmail-mime.ts";
 import { eligibleConnectorPages } from "../src/core/cycle/connector-facts.ts";
+import { applyTierRestamp, mailAddresses, previewTierRestamp } from "../src/core/mail-tier-restamp.ts";
+import type { FetchFn } from "../src/core/connectors/client.ts";
+import type { Storage } from "../src/core/storage.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
 import { deterministicEmbed } from "./det-embed.ts";
 
@@ -175,6 +180,140 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       picked = await selected(e, account.id, source);
       expect(picked).toContain("conv-B");
       expect(picked).not.toContain("conv-E");
+    } finally { await db.close(); }
+  });
+});
+
+// Value: protects=mail of a listed domain is private also when its address cannot be read as one; fails_when=an adapter
+// or the page drops such an address, so its domain is lost; why_new=every other address in these tests parses;
+// seam=none (the adapters' own parsers)
+describe("an address that does not parse", () => {
+  const { list } = parsePrivateSenders("@clinic.example, kim@club.example");
+  const odd = ["\"a b\"@clinic.example", "lee@clinic.example (Lee)", "a@b@clinic.example", "'lee@clinic.example'", "lee@clinic.example.", "\"kim\"@club.example", "kim@club.example (Kim)"];
+
+  it("still counts by its domain, and by itself where it can be read", () => {
+    for (const raw of odd) {
+      const [bare, named] = [parseAddress(raw)!, parseAddress(`Someone <${raw}>`)!];
+      expect([raw, isPrivateParticipant(bare, list), isPrivateParticipant(named, list), named.name]).toEqual([raw, true, true, "Someone"]);
+    }
+    expect(parseAddressList(`${odd[0]}, "Doe, Jane" <jane@example.com>`)).toHaveLength(2);
+    for (const raw of ["\"a b\"@else.example", "a b@notclinic.example", "lee@clinic.example.else", "a@clinic.examplé", "no address"]) {
+      expect([raw, isPrivateParticipant(parseAddress(raw) ?? { name: null, email: null }, list)]).toEqual([raw, false]);
+    }
+  });
+
+  it("makes new mail private, and is told apart on the stored page", () => {
+    const m = { id: "m", messageIdHeader: null, subject: "s", from: parseAddress(odd[0]!)!, to: [], cc: [], date: "2026-11-16T10:00:00Z", bodyText: "t", bodyHtml: null, attachments: [], listUnsubscribe: false, categories: [] };
+    expect(classifyMailTier({ service: "gmail", accountLabel: OWNER, privateSenders: list }, [m], [false], () => false)).toBe("private");
+    const page = (from: string) => mailAddresses(`## Message 1\n\nFrom: ${from}\nDate: x\n`);
+    expect(page("\"a b\"@clinic.example")).toEqual({ senders: [], all: [], unread: ["clinic.example"] });
+    expect(page("Kim <kim@club.example>")).toEqual({ senders: ["kim@club.example"], all: ["kim@club.example"], unread: [] });
+  });
+});
+
+const CLINIC = "lee@clinic.example";
+const ODD = "\"a b\"@clinic.example";
+interface Mail { thread: string; from: string; text?: string }
+
+/** One mailbox at each provider: the same mail, served by its fake. */
+const PROVIDERS = {
+  gmail: (mail: readonly Mail[]): FetchFn => gmailFetch({
+    messages: mail.map((m, i) => plainMessage(`m${i}`, m.thread, T0 - 2 * DAY + i, {
+      From: m.from, To: OWNER, Subject: `About ${m.thread}`,
+    }, m.text ?? "We will go through it together on Monday.")),
+    profile: "profile", history: () => "historyEmpty", calls: [],
+  }),
+  outlook: (mail: readonly Mail[]): FetchFn => {
+    const who = (address: string) => ({ emailAddress: { name: address, address } });
+    return outlookFetch(outlookWorld({
+      messages: mail.map((m, i): GraphMessage => {
+        const at = new Date(T0 - 2 * DAY + i * 1000).toISOString();
+        return {
+          "id": `m${i}`, "conversationId": m.thread, "parentFolderId": FOLDERS.inbox!, "changeKey": `ck${i}`, "receivedDateTime": at, "sentDateTime": at,
+          "internetMessageId": `<m${i}@example.net>`, "from": who(m.from), "toRecipients": [who(OWNER)], "ccRecipients": [], "categories": [],
+          "internetMessageHeaders": [],
+          "subject": `About ${m.thread}`, "body": { contentType: "text", content: m.text ?? "We will go through it together on Monday." },
+        };
+      }),
+    }));
+  },
+};
+type ProviderName = keyof typeof PROVIDERS;
+
+async function connectMailbox(e: Engine, provider: ProviderName): Promise<string> {
+  await registerSource(e, { id: "mail", kind: "mailbox", pathPrefix: "mail/" });
+  const gmail = provider === "gmail";
+  const account = await createAccount(e, {
+    sourceId: "mail", provider: gmail ? "google" : "microsoft", services: [gmail ? "gmail" : OUTLOOK_MAIL_SERVICE], principalRef: "admin:operator", accountLabel: OWNER,
+  });
+  await storeCredential(e, kek, account, gmail ? { access_token: GOOGLE_ACCESS_TOKEN, refresh_token: "1//test-refresh" } : { access_token: GRAPH_ACCESS_TOKEN, refresh_token: GRAPH_REFRESH_TOKEN }, {
+    scopes: gmail ? ["email", GOOGLE_GMAIL_READONLY, "openid"] : ["Mail.Read", "User.Read", "email", "offline_access", "openid"], expiresAt: new Date(T0 + 3_000_000),
+  });
+  await setAccountEnabled(e, account.id, true);
+  return account.id;
+}
+
+const LISTED = { MEMRAIN_CONNECTOR_PRIVATE_SENDERS: "@clinic.example" };
+const OTHERS = { MEMRAIN_CONNECTOR_PRIVATE_SENDERS: "@other.example" };
+
+async function syncMail(storage: Storage, accountId: string, fetch: FetchFn, maxPartBytes?: number) {
+  const providers = new ProviderRegistry();
+  providers.register(googleProvider());
+  providers.register(outlookTestProvider());
+  const rt = connectorRuntime(storage, {
+    kek, providers, fetch, now: () => T0, sleep: async () => {}, embedFn: async (t: string) => deterministicEmbed(t), ...(maxPartBytes ? { maxPartBytes } : {}),
+    env: {
+      MEMRAIN_CONNECTORS_ENABLED: "1",
+      MEMRAIN_GOOGLE_OAUTH_CLIENT_ID: "env-client.apps.googleusercontent.com", MEMRAIN_GOOGLE_OAUTH_CLIENT_SECRET: "env-client-secret-value",
+      MEMRAIN_MICROSOFT_OAUTH_CLIENT_ID: "00000000-0000-0000-0000-00000000c0de", MEMRAIN_MICROSOFT_OAUTH_CLIENT_SECRET: "env-client-secret-value",
+      ...LISTED,
+    },
+  });
+  const loaded = (await rt.loadAccount(accountId))!;
+  return runConnectorSync(storage, loaded, rt.depsFor(loaded));
+}
+
+/** Every stored mail page's part and tier. */
+const tiersOf = async (e: Engine): Promise<string[]> => (await e.query<{ t: string }>(
+  `SELECT coalesce(compiled_truth->>'part', 'whole') || ' ' || coalesce(compiled_truth->>'ingest_tier', 'full') || ' ' || coalesce(compiled_truth->>'facts_extraction', '-') AS t
+     FROM pages WHERE source_id = 'mail' AND deleted_at IS NULL ORDER BY 1`)).rows.map(r => r.t);
+/** Re-marks the stored mail by the list in `env`: how many pages changed. */
+const restamp = async (e: Engine, env: NodeJS.ProcessEnv): Promise<number> => (await applyTierRestamp(e, (await previewTierRestamp(e, env)).plan_hash, env)).applied;
+
+for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) for (const provider of Object.keys(PROVIDERS) as ProviderName[]) describe(`private ${provider} mail (${name})`, () => {
+  // Value: protects=no page of a long private thread is read by a model, whichever page the address is on;
+  // fails_when=only the contents page is marked, new or re-marked, or a part keeps its mark when the thread is lifted;
+  // why_new=every other mail test stores one page per thread; seam=none
+  it("a thread stored as several pages is marked as a whole, when new and when the list changes", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const id = await connectMailbox(e, provider);
+      // The listed person is in the first message only, so the later parts do not name them.
+      const long = ["one", "two", "three", "four"].map((n, i): Mail => ({ thread: "long", from: i === 0 ? CLINIC : "erin@example.com", text: `Part ${n} of the plan. ${"Some more of the plan. ".repeat(25)}` }));
+      const all = (tier: string) => ["1", "2", "3", "4", "whole"].map(p => `${p} ${tier}`);
+      expect((await syncMail(db.storage, id, PROVIDERS[provider](long), 800)).status).toBe("success");
+      expect(await tiersOf(e)).toEqual(all("private false"));
+      expect(await restamp(e, OTHERS)).toBe(5);
+      expect(await tiersOf(e)).toEqual(all("full -"));
+      expect(await restamp(e, LISTED)).toBe(5);
+      expect(await tiersOf(e)).toEqual(all("private false"));
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=mail whose sender's address does not parse is private by its domain, and is never lifted;
+  // fails_when=the adapter drops the address or the restamp reads the page as naming no one listed; why_new=as above
+  it("an address that does not parse marks new mail by its domain and never lifts stored mail", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const id = await connectMailbox(e, provider);
+      await syncMail(db.storage, id, PROVIDERS[provider]([{ thread: "odd", from: ODD }]));
+      expect(await tiersOf(e)).toEqual(["whole private false"]);
+      expect(await restamp(e, LISTED)).toBe(0);
+      // Nobody lists the domain any more, but who wrote it is still not known.
+      expect(await restamp(e, OTHERS)).toBe(0);
+      expect(await tiersOf(e)).toEqual(["whole private false"]);
     } finally { await db.close(); }
   });
 });

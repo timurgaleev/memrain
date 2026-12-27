@@ -19,7 +19,9 @@ import { putPage } from "../src/core/pages.ts";
 import { registerSource, updateSource } from "../src/core/sources.ts";
 import { setAccountConfig } from "../src/core/connectors/accounts.ts";
 import { changeDriveScope, DRIVE_STREAM } from "../src/core/connectors/google/drive.ts";
-import { readCursor, writeCursor } from "../src/core/connectors/sync-store.ts";
+import { changeMicrosoftDriveScope } from "../src/core/connectors/microsoft/drive.ts";
+import { OUTLOOK_CHECK_STREAM, parseFolderCheck, restartCheck } from "../src/core/connectors/microsoft/mail-folders.ts";
+import { LEFT_OUT_KEPT, readCursor, writeCursor } from "../src/core/connectors/sync-store.ts";
 import { daySpendUsd, setSpendLedgerEngine, trackedInvoke } from "../src/core/budget.ts";
 import { connectorSpendClient } from "../src/core/connectors/sync-engine.ts";
 import { hardDeleteConnectorPage } from "../src/core/connectors/retention.ts";
@@ -28,6 +30,7 @@ import {
   connectorFactsScheduled,
   connectorFactsSpendClient,
   connectorFactsWriter,
+  eligibleConnectorPages,
   enabledConnectorFactsAccounts,
 } from "../src/core/cycle/connector-facts.ts";
 import { selectTickPhases } from "../src/recipes/cycle.ts";
@@ -167,6 +170,33 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     // The same day, a second run reads nothing more.
     await connectorFactsPhase(storage, { sonnetFn: fn });
     expect(await daySpendUsd(storage.engine(), connectorFactsSpendClient(ACCOUNT_A))).toBeLessThanOrEqual(0.01);
+  });
+
+  // Value: protects=an account with a long backlog does not keep the others waiting, and a spent brain cap is asked once;
+  // fails_when=accounts are read to the end one after another, or each asks the brain's cap again; seam=none
+  it("lets the accounts take turns, the longest waiting first, and stops them all at the brain's cap", async () => {
+    const e = storage.engine();
+    await account(ACCOUNT_A, "mail", { enabled: true, cap: 1 });
+    await account(ACCOUNT_B, "mail2", { enabled: true, cap: 1 });
+    for (let i = 0; i < 7; i++) await page([ACCOUNT_A], "mail", `mail/thread-${i}`);
+    for (let i = 0; i < 2; i++) await page([ACCOUNT_B], "mail2", `mail2/thread-${i}`);
+    const { fn, users } = model(oneFact);
+    const order = () => users.map((u) => (u.includes("mail2/") ? "b" : "a")).join("");
+    await connectorFactsPhase(storage, { sonnetFn: fn });
+    expect(order()).toBe("aaaaabbaa");
+
+    // B was read before A's last turn, so it goes first now, and the brain's cap ends the run for both.
+    for (const [source, n] of [["mail", 9], ["mail2", 9]] as const) {
+      await page([source === "mail" ? ACCOUNT_A : ACCOUNT_B], source, `${source}/thread-${n}`);
+    }
+    users.length = 0;
+    process.env["MEMRAIN_DAILY_BUDGET_USD"] = "0.001";
+    try {
+      await connectorFactsPhase(storage, { sonnetFn: fn });
+    } finally { process.env["MEMRAIN_DAILY_BUDGET_USD"] = "5"; }
+    expect(users).toEqual([]);
+    const refused = await e.query<{ client_id: string }>("SELECT client_id FROM mcp_spend_log WHERE outcome = 'refused'");
+    expect(refused.rows.map((r) => r.client_id)).toEqual([connectorFactsSpendClient(ACCOUNT_B)]);
   });
 
   it("does not pay twice for a page read at the same body, and an edit re-opens it", async () => {
@@ -474,21 +504,73 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect((await facts()).map((f) => f.source_slug)).toEqual(["files/seen"]);
   });
 
-  // Value: protects=documents of a SharePoint site the owner may have unticked, or of a drive the account no longer
+  // Value: protects=documents of a SharePoint site the owner unticked, or of a drive the account no longer
   // reads, never reach the model; fails_when=either is read because its page is still in the brain.
-  it("reads OneDrive documents, but none from SharePoint or from a service the account dropped", async () => {
+  it("reads OneDrive and SharePoint documents, but none from a library no longer listed or a service the account dropped", async () => {
     const e = storage.engine();
     await registerSource(e, { id: "files", kind: "drive", pathPrefix: "/files" });
     await account(ACCOUNT_A, "files", { enabled: true, cap: 1 });
-    await e.query(`UPDATE connector_accounts SET services = '{onedrive,sharepoint}' WHERE id = $1`, [ACCOUNT_A]);
+    await e.query(`UPDATE connector_accounts SET services = '{onedrive,sharepoint}', last_success_at = now() WHERE id = $1`, [ACCOUNT_A]);
+    // Two libraries: the last sync still listed the first, the second's site was unticked since.
+    await writeCursor(e, ACCOUNT_A, "sharepoint:lib", "{}");
+    await writeCursor(e, ACCOUNT_A, "sharepoint:old", "{}");
+    await e.query(`UPDATE connector_cursors SET updated_at = now() - interval '2 hours' WHERE stream = 'sharepoint:old'`);
+    await page([ACCOUNT_A], "files", "files/unticked", undefined, "connector-file", { format: "pdf" });
+    await e.query(`UPDATE connector_items SET external_id = 'sharepoint:old:1' WHERE page_slug = 'files/unticked'`);
     for (const n of ["onedrive:1", "sharepoint:lib:1", "gdrive:1"]) {
       await page([ACCOUNT_A], "files", `files/${n[0]}`, undefined, "connector-file", { format: "pdf" });
       await e.query(`UPDATE connector_items SET external_id = $1 WHERE page_slug = $2`, [n, `files/${n[0]}`]);
     }
     const { fn, users } = model(oneFact);
     await connectorFactsPhase(storage, { sonnetFn: fn });
-    expect(users).toHaveLength(1);
-    expect((await facts()).map((f) => f.source_slug)).toEqual(["files/o"]);
+    expect(users).toHaveLength(2);
+    const read = await e.query<{ slug: string }>("SELECT slug FROM facts_backfill_scans WHERE slug LIKE 'files/%' ORDER BY slug");
+    expect(read.rows.map((r) => r.slug)).toEqual(["files/o", "files/s"]);
+
+    // The folders to leave out changed and no drive is listed under them yet: a file may lie in one of them.
+    await e.query("DELETE FROM facts_backfill_scans");
+    await writeCursor(e, ACCOUNT_A, "onedrive", "{}");
+    await changeMicrosoftDriveScope(e, ACCOUNT_A, []);
+    await connectorFactsPhase(storage, { sonnetFn: fn });
+    expect(users).toHaveLength(2);
+  });
+
+  // Value: protects=a chat the owner leaves out stops being read for facts at once, on Slack and Teams, though its
+  // pages are still in the brain; fails_when=only Google Drive's left-out containers are checked.
+  it("reads no chat the account leaves out", async () => {
+    const e = storage.engine();
+    await registerSource(e, { id: "chat", kind: "chat", pathPrefix: "/chat" });
+    await account(ACCOUNT_A, "chat", { enabled: true, cap: 1 });
+    for (const c of ["C1", "C2"]) {
+      await page([ACCOUNT_A], "chat", `chat/${c.toLowerCase()}`, undefined, "connector-chat");
+      await e.query(`UPDATE connector_items SET external_id = $1 WHERE page_slug = $2`, [`${c}:2026-12-01`, `chat/${c.toLowerCase()}`]);
+    }
+    const reads = async (provider: string, config: Record<string, unknown>): Promise<string[]> => {
+      await e.query(`UPDATE connector_accounts SET provider = $2, config = $3::text::jsonb WHERE id = $1`, [ACCOUNT_A, provider, JSON.stringify(config)]);
+      return (await eligibleConnectorPages(e, { id: ACCOUNT_A, source_id: "chat", source_kind: "chat" }, HAIKU, 10)).map((p) => p.slug).sort();
+    };
+    expect(await reads("slack", {})).toEqual(["chat/c1", "chat/c2"]);
+    expect(await reads("slack", { exclude_channels: ["C1"] })).toEqual(["chat/c2"]);
+    expect(await reads("slack", { channels: ["C1"] })).toEqual(["chat/c1"]);
+    expect(await reads("microsoft", { exclude_chats: ["C2"] })).toEqual(["chat/c1"]);
+    // Left out with its pages kept, whatever setting names the container (containers.ts).
+    await e.query(`UPDATE connector_items SET last_error = $1 WHERE page_slug = 'chat/c2'`, [LEFT_OUT_KEPT]);
+    expect(await reads("microsoft", {})).toEqual(["chat/c1"]);
+  });
+
+  // Value: protects=Outlook mail of a folder just left out is not read before the check of what is stored went through;
+  // fails_when=only Drive's folder change holds facts back.
+  it("reads no Outlook mail while a new choice of folders is being checked", async () => {
+    const e = storage.engine();
+    await account(ACCOUNT_A, "mail", { enabled: true, cap: 1 });
+    await e.query(`UPDATE connector_accounts SET provider = 'microsoft', services = '{outlook_mail}'`);
+    await page([ACCOUNT_A], "mail", "mail/thread-1");
+    const reads = async () => (await eligibleConnectorPages(e, { id: ACCOUNT_A, source_id: "mail", source_kind: "mailbox" }, HAIKU, 10)).length;
+    const check = parseFolderCheck(null);
+    await writeCursor(e, ACCOUNT_A, OUTLOOK_CHECK_STREAM, JSON.stringify(restartCheck(check, {})));
+    expect(await reads()).toBe(0);
+    await writeCursor(e, ACCOUNT_A, OUTLOOK_CHECK_STREAM, JSON.stringify(check));
+    expect(await reads()).toBe(1);
   });
 
   // Value: protects=mail queued in a run never read under an approval given later for documents; fails_when=a run under

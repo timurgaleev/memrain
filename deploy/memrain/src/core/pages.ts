@@ -1616,7 +1616,8 @@ export async function restorePage(
   slug: string,
   writtenBy?: string,
   writeSource?: string,
-  opts: { writtenByPrincipal?: string } = {},
+  /** `tx`: the caller's transaction; it locks the slugs first when it restores several (lockPageSlugs). */
+  opts: { writtenByPrincipal?: string; tx?: Engine } = {},
 ): Promise<RestoreResult> {
   validateSlug(slug);
   // Tenant write scope (mig047): a scoped caller can only undelete a page in its
@@ -1626,7 +1627,7 @@ export async function restorePage(
     typeof writeSource === "string" && writeSource.length > 0 ? writeSource : null;
   const engine = storage.engine();
   const memberFence = currentWriteFence();
-  return engine.transaction(async (tx) => {
+  const restore = async (tx: Engine): Promise<RestoreResult> => {
     await lockPageSlugs(tx, slug);
     const params: unknown[] = [slug];
     let sourceFilter = "";
@@ -1668,7 +1669,8 @@ export async function restorePage(
     // References written while it was deleted wait in wanted_links.
     await reconnectWithStoredAliases(tx, slug, r.rows[0]!.source_id);
     return { slug, restored: true };
-  });
+  };
+  return opts.tx === undefined ? engine.transaction(restore) : restore(opts.tx);
 }
 
 export interface RevertResult {

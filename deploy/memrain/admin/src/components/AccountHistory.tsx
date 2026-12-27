@@ -1,7 +1,7 @@
 import { useEffect, useId, useState } from "react";
 import { useAsync } from "../hooks.ts";
 import { fmtDate, fmtInt, fmtUsd } from "../lib/format.ts";
-import { goesFurther, historyText, itemsWord, lastDays, span, type HistoryChoice, type HistorySetting, type HistoryState, type OlderMail } from "../lib/history.ts";
+import { goesFurther, historyOptions, historyText, itemsWord, lastDays, span, type HistoryChoice, type HistorySetting, type HistoryState, type OlderMail } from "../lib/history.ts";
 import { Dialog } from "./Dialog.tsx";
 import { InfoTip } from "./InfoTip.tsx";
 import { Section } from "./Tile.tsx";
@@ -79,7 +79,7 @@ function HistoryForm({ account: a, calls, now, reload, onClose, onSaved }: {
   const longer = days !== null && goesFurther(now, days);
   const extend = longer && now.keep_days !== null && now.keep_days < days;
   const counting = longer && now.counted && !now.fixed;
-  const failure = (e: unknown) => (codeOf(e) === "provider_unavailable" ? "Gmail could not be reached to count the mail. Try again in a minute." : calls.errorText(e));
+  const failure = (e: unknown) => (codeOf(e) === "provider_unavailable" ? "The mail service could not be reached to count the mail. Try again in a minute." : calls.errorText(e));
 
   // Counting years of mail takes minutes: each answer says how far it got, and the next one goes on from there.
   useEffect(() => {
@@ -125,14 +125,14 @@ function HistoryForm({ account: a, calls, now, reload, onClose, onSaved }: {
     }
   };
 
-  const asNow = now.days === null ? `Since ${fmtDate(now.since, new Date(), "UTC")} (now)` : `${capital(lastDays(now.days))} (now)`;
+  const options = historyOptions(a, now);
   return (
     <form onSubmit={(e) => { e.preventDefault(); void save(); }}>
       <div className="confirm-field">
         <label htmlFor={`${id}-days`}>Load {items} from</label>
         <select id={`${id}-days`} value={days ?? ""} disabled={busy} onChange={(e) => { setDays(e.target.value === "" ? null : Number(e.target.value)); setError(""); }}>
-          <option value="">{asNow}</option>
-          {now.choices.filter((d) => d !== now.days).map((d) => <option key={d} value={d}>{capital(lastDays(d))}</option>)}
+          <option value="">{options.now}</option>
+          {options.others.map((d) => <option key={d} value={d}>{capital(lastDays(d))}</option>)}
         </select>
       </div>
       {now.limit !== null && <p className="hint">{now.limit}</p>}

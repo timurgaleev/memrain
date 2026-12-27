@@ -101,6 +101,7 @@ import {
   ITEMS_TODAY_KEY, itemsTakenOn,
   markBackfill, markBackfillLast, waitingJobs,
 } from "./backfill.ts";
+import { restoreTakenBack } from "./containers.ts";
 import { accountCursors, currentCursor, historyFrom, historyLow, keepEdge, nextRange, olderCursorOf, olderFirst, olderStream, type OlderItems } from "./older.ts";
 import { ReauthRequiredError, type ConnectorRunStatus, type ResponseClass } from "./types.ts";
 import {
@@ -888,6 +889,10 @@ class Run {
   }
 
   async execute(client: ConnectorClient): Promise<void> {
+    // Pages of a chat or calendar read again come back before anything is read, so nothing is written twice.
+    await restoreTakenBack(this.storage, this.account, {
+      holds: () => this.holds(), writtenBy: `${WRITTEN_BY_PREFIX}${this.account.provider}`, ...(this.deps.embedFn ? { embedFn: this.deps.embedFn } : {}),
+    });
     const streams = await this.holds() ? [...this.deps.adapter.streams(this.account)] : [];
     if (!this.fetchStopped && this.deps.adapter.discoverStreams !== undefined) {
       const found = await this.deps.adapter.discoverStreams({ client, account: this.account });

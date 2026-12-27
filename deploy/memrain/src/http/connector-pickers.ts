@@ -8,7 +8,9 @@
  * `save`: null lists what the account can read and what it reads now, a body
  * saves the choice. A choice is checked against the provider's own list, asked
  * for with the account's own credential, and saved on the account's row as
- * `by` locked it (saveList).
+ * `by` locked it (saveList). What a save leaves out is not read from then on;
+ * its stored pages are kept, or removed with `pages: "remove"` and the `count`
+ * the preview showed (connector-containers.ts).
  */
 import { setAccountConfig, type ConnectorAccount } from "../core/connectors/accounts.ts";
 import type { ConnectorClient, FetchFn } from "../core/connectors/client.ts";
@@ -45,6 +47,7 @@ import type { ConnectorsStatus, Kek } from "../core/connectors/vault.ts";
 import type { Storage } from "../core/storage.ts";
 import type { RateLimiter } from "../mcp/rate_limit.ts";
 import { ACCOUNT_NOT_FOUND, type AccountActor } from "./connector-account-actions.ts";
+import { containerChange, finishRemoval, pagesChoice, settleContainers, type ContainerKind } from "./connector-containers.ts";
 
 /** What the pickers and the other actions on one account need. */
 export interface PickerDeps {
@@ -66,64 +69,94 @@ export interface PickerDeps {
 /** Null lists; otherwise the body to save, null when it could not be read, and who saves it. */
 export type PickerSave = { body: Record<string, unknown> | null; by: AccountActor } | null;
 
-const SITE_CACHE_TTL_MS = 10 * 60_000;
-const SITE_CACHE_MAX = 1000;
+const LIST_CACHE_TTL_MS = 10 * 60_000;
+const LIST_CACHE_MAX = 1000;
 
-/**
- * Each account's SharePoint site listing, kept SITE_CACHE_TTL_MS: Graph's
- * site search is the costly call of the picker and is shared by every
- * account of the organization, so loading and saving the picker asks it once.
- * A sync never lists sites (microsoft/drive.ts reads only the saved ones).
- */
-export class SiteListCache {
-  private readonly entries = new Map<string, { at: number; value: { sites: SharepointSiteEntry[]; complete: boolean } }>();
+/** What each account's picker listed, kept LIST_CACHE_TTL_MS, so loading and saving the picker asks the provider once. */
+export class AccountListCache<T> {
+  private readonly entries = new Map<string, { at: number; value: T }>();
 
   constructor(private readonly now: () => number = Date.now) {}
 
-  get(accountId: string): { sites: SharepointSiteEntry[]; complete: boolean } | null {
+  get(accountId: string): T | null {
     const hit = this.entries.get(accountId);
     if (hit === undefined) return null;
-    if (this.now() - hit.at < SITE_CACHE_TTL_MS) return hit.value;
+    if (this.now() - hit.at < LIST_CACHE_TTL_MS) return hit.value;
     this.entries.delete(accountId);
     return null;
   }
 
-  set(accountId: string, value: { sites: SharepointSiteEntry[]; complete: boolean }): void {
+  set(accountId: string, value: T): void {
     this.entries.delete(accountId);
     this.entries.set(accountId, { at: this.now(), value });
-    while (this.entries.size > SITE_CACHE_MAX) this.entries.delete(this.entries.keys().next().value!);
+    while (this.entries.size > LIST_CACHE_MAX) this.entries.delete(this.entries.keys().next().value!);
   }
 
-  /** A disconnected or reconnected account lists its sites afresh. */
+  /** A disconnected or reconnected account is listed afresh. */
   forget(accountId: string): void {
     this.entries.delete(accountId);
   }
 }
+
+/**
+ * Each account's SharePoint site listing: Graph's site search is the costly
+ * call of the picker and is shared by every account of the organization. A
+ * sync never lists sites (microsoft/drive.ts reads only the saved ones).
+ */
+export class SiteListCache extends AccountListCache<{ sites: SharepointSiteEntry[]; complete: boolean }> {}
 
 /** The process's site listings. */
 export const sharedSiteListCache = new SiteListCache();
 
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } });
 
+/** A list in the account's config of what it reads, or of what it leaves out. */
+export interface ListSetting {
+  key: string;
+  kind: ContainerKind;
+  /** The list's name in the answer, when it is not the key. */
+  as?: string;
+}
+
 /**
  * Save what `choose` makes of the account's row, once `by` locked it, as the
- * list `config[setting]`. The audit row says how many it named before and
- * after, never which.
+ * list `setting`, and settle the stored pages of what that leaves out or takes
+ * back in the same transaction (settleContainers): kept, or removed as the
+ * body's `pages` and `count` say. Answers with the list and, after a removal,
+ * how many pages went and how many items the next sync has left to delete. The
+ * audit row says how many it named before and after, never which.
  */
-async function saveList(
-  account: ConnectorAccount, deps: PickerDeps, by: AccountActor, setting: string, choose: (before: ConnectorAccount) => string[] | Response,
-): Promise<string[] | Response> {
-  return deps.storage.engine().transaction(async (tx) => {
-    const before = await by.lock(tx);
+export async function saveList(
+  account: ConnectorAccount, deps: PickerDeps, save: NonNullable<PickerSave>, setting: ListSetting, choose: (before: ConnectorAccount) => string[] | Response,
+): Promise<Response> {
+  const choice = pagesChoice(save.body);
+  if (choice instanceof Response) return choice;
+  const saved = await deps.storage.engine().transaction(async (tx) => {
+    const before = await save.by.lock(tx);
     if (before === null) return json(ACCOUNT_NOT_FOUND, 404);
     const next = choose(before);
     if (next instanceof Response) return next;
-    await setAccountConfig(tx, account.id, { [setting]: next });
-    const saved = before.config[setting];
-    await by.audit(tx, { setting, from: Array.isArray(saved) ? saved.length : 0, to: next.length });
-    return next;
+    const raw = before.config[setting.key];
+    const was = Array.isArray(raw) ? raw.filter((v): v is string => typeof v === "string") : [];
+    const after = { ...before, config: { ...before.config, [setting.key]: next } };
+    const change = containerChange(setting.kind, before, after, [...was, ...next]);
+    const removing = await settleContainers(tx, before, after, change, choice);
+    if (removing instanceof Response) return removing;
+    await setAccountConfig(tx, account.id, { [setting.key]: next });
+    await save.by.audit(tx, { setting: setting.key, from: was.length, to: next.length, ...(choice.remove ? { pages: choice.remove.count } : {}) });
+    return { next, removing };
   });
+  if (saved instanceof Response) return saved;
+  return json({ ok: true, [setting.as ?? setting.key]: saved.next, ...await finishRemoval(deps, account, choice, saved.removing) });
 }
+
+/** The account's saved list `key`, its strings as they are stored. */
+function savedList(account: ConnectorAccount, key: string): string[] {
+  const raw = account.config[key];
+  return Array.isArray(raw) ? raw.filter((v): v is string => typeof v === "string") : [];
+}
+
+const UNTICK_INVALID = { error: "untick must be a list of saved entries" };
 
 /** How each calendar provider lists the calendars an account can read. */
 const CALENDAR_LISTS: Readonly<Record<string, { service: string; name: string; list: (client: ConnectorClient, own: readonly string[]) => Promise<GoogleCalendarEntry[]> }>> = {
@@ -161,6 +194,8 @@ export async function calendarPicker(account: ConnectorAccount, deps: PickerDeps
       return json({ error: "calendars must be a list of calendar ids" }, 400);
     }
   }
+  const untick = untickList(body?.untick);
+  if (untick === null) return json(UNTICK_INVALID, 400);
 
   let listed: GoogleCalendarEntry[];
   try {
@@ -171,22 +206,29 @@ export async function calendarPicker(account: ConnectorAccount, deps: PickerDeps
     return json({ error: "provider_unavailable" }, 502);
   }
 
+  const readable = new Map(listed.map((c) => [c.id, c]));
+  // A saved calendar the provider does not list now (a share that stopped for a while) stays saved until it is unticked.
+  const unlisted = (a: ConnectorAccount) => savedList(a, "calendars").filter((c) => !readable.has(c));
   if (save === null) {
     const selected = new Set(selectedCalendars(toSyncAccount(account)));
     return json({
-      calendars: listed.map((c) => ({ id: c.id, summary: c.summary, primary: c.primary, access_role: c.accessRole, selected: c.primary || selected.has(c.id) })),
+      calendars: [
+        ...listed.map((c) => ({ id: c.id, summary: c.summary, primary: c.primary, access_role: c.accessRole, selected: c.primary || selected.has(c.id), listed: true })),
+        ...unlisted(account).map((id) => ({ id, summary: id, primary: false, access_role: null, selected: true, listed: false })),
+      ],
     });
   }
 
   // A body that names no calendars changes nothing.
   if (body!.calendars === undefined) return json({ ok: true, calendars: Array.isArray(account.config["calendars"]) ? account.config["calendars"] : [] });
-  const readable = new Map(listed.map((c) => [c.id, c]));
   const chosen = [...new Set(body!.calendars as string[])];
   if (chosen.some((c) => !readable.has(c))) return json({ error: "unknown_calendar", message: "Pick calendars from the list this account can read." }, 400);
   const secondary = chosen.filter((c) => !readable.get(c)!.primary);
-  if (secondary.length > MAX_CALENDARS - 1) return json({ error: "too_many_calendars", message: `At most ${MAX_CALENDARS - 1} calendars besides primary.` }, 400);
-  const calendars = await saveList(account, deps, save.by, "calendars", () => secondary);
-  return calendars instanceof Response ? calendars : json({ ok: true, calendars });
+  return saveList(account, deps, save, { key: "calendars", kind: "calendar" }, (before) => {
+    const next = [...secondary, ...unlisted(before).filter((c) => !untick.includes(c))];
+    return next.length <= MAX_CALENDARS - 1 ? next
+      : json({ error: "too_many_calendars", message: `At most ${MAX_CALENDARS - 1} calendars besides primary.` }, 400);
+  });
 }
 
 /** The channels a Slack account's bot can list, fetched with the account's own token. */
@@ -249,14 +291,18 @@ async function slackConversationPicker(account: ConnectorAccount, deps: PickerDe
     const known = new Set(listed.map((c) => c.id));
     const chosen = [...new Set(body!.exclude as string[])];
     if (chosen.some((c) => !known.has(c))) return json({ error: "unknown_channel", message: "Pick conversations from the list Slack shows for this account." }, 400);
-    const exclude = await saveList(account, deps, save.by, "exclude_channels", () => chosen);
-    return exclude instanceof Response ? exclude : json({ ok: true, exclude });
+    return saveList(account, deps, save, { key: "exclude_channels", kind: "slack", as: "exclude" }, (before) => {
+      // One left out before that Slack no longer lists (archived, or she left it) stays out: the page never showed it.
+      const raw = before.config["exclude_channels"];
+      const unlisted = (Array.isArray(raw) ? raw : []).filter((c): c is string => isSlackConversationId(c) && !known.has(c));
+      return [...new Set([...chosen, ...unlisted])];
+    });
   }
   const team = slackTeamOf(sync);
   return json({
     conversations: listed.map((c) => ({
       id: c.id,
-      name: c.kind === "im" ? knownSlackName(team, c.user ?? "") ?? `Direct message (${c.user ?? c.id})` : c.name,
+      name: c.kind === "im" ? knownSlackName(team, c.user ?? "") ?? c.user ?? c.id : c.name,
       kind: c.kind,
       private: c.isPrivate,
       excluded: !readsConversation(sync, c.id),
@@ -289,29 +335,37 @@ export async function slackChannelPicker(account: ConnectorAccount, deps: Picker
       return json({ error: "channels must be a list of channel ids" }, 400);
     }
   }
+  const untick = untickList(body?.untick);
+  if (untick === null) return json(UNTICK_INVALID, 400);
 
   const listed = await slackChannels(account, deps);
   if (listed instanceof Response) return listed;
   const selected = new Set(selectedChannels(toSyncAccount(account)));
+  const visible = new Map(listed.map((c) => [c.id, c]));
+  // A saved channel Slack does not list now (archived, or private and the bot was removed) stays saved until it is unticked.
+  const unlisted = (a: ConnectorAccount) => savedList(a, "channels").filter((c) => !visible.has(c));
 
   if (save === null) {
     return json({
-      channels: listed.map((c) => ({ id: c.id, name: c.name, is_private: c.isPrivate, is_member: c.isMember, selected: selected.has(c.id) })),
+      channels: [
+        ...listed.map((c) => ({ id: c.id, name: c.name, is_private: c.isPrivate, is_member: c.isMember, selected: selected.has(c.id), listed: true })),
+        ...unlisted(account).map((id) => ({ id, name: id, is_private: false, is_member: false, selected: true, listed: false })),
+      ],
       private_channels: account.services.includes(SLACK_PRIVATE_SERVICE),
     });
   }
 
   // A body that names no channels changes nothing.
   if (body!.channels === undefined) return json({ ok: true, channels: [...selected] });
-  const visible = new Map(listed.map((c) => [c.id, c]));
   const chosen = [...new Set(body!.channels as string[])];
   if (chosen.some((c) => !visible.has(c))) return json({ error: "unknown_channel", message: "Pick channels from the list Slack shows for this account." }, 400);
   if (chosen.some((c) => !visible.get(c)!.isMember)) {
     return json({ error: "not_in_channel", message: "Invite the bot to each channel first: type /invite @<your app> in it, then pick it here." }, 400);
   }
-  if (chosen.length > MAX_SLACK_CHANNELS) return json({ error: "too_many_channels", message: `At most ${MAX_SLACK_CHANNELS} channels.` }, 400);
-  const channels = await saveList(account, deps, save.by, "channels", () => chosen);
-  return channels instanceof Response ? channels : json({ ok: true, channels: selectedChannels({ config: { channels } }) });
+  return saveList(account, deps, save, { key: "channels", kind: "slack" }, (before) => {
+    const next = [...chosen, ...unlisted(before).filter((c) => !untick.includes(c))];
+    return next.length <= MAX_SLACK_CHANNELS ? next : json({ error: "too_many_channels", message: `At most ${MAX_SLACK_CHANNELS} channels.` }, 400);
+  });
 }
 
 /** The SharePoint sites a Microsoft account can read, fetched with its own credential. */
@@ -351,7 +405,7 @@ function siteKey(v: string): string {
   return key;
 }
 
-const MAX_UNTICK = 200;
+const MAX_UNTICK = 2000;
 const MAX_UNTICK_CHARS = 2048;
 
 /** A list of strings the owner unticked: values from an earlier save that the current listing did not include. */
@@ -359,12 +413,6 @@ export function untickList(v: unknown): string[] | null {
   if (v === undefined) return [];
   if (!Array.isArray(v) || v.length > MAX_UNTICK || !v.every((x) => typeof x === "string" && x.length <= MAX_UNTICK_CHARS)) return null;
   return v as string[];
-}
-
-/** The account's saved `sharepoint_sites` entries (site ids or URLs). */
-function savedSites(account: ConnectorAccount): string[] {
-  const raw = account.config["sharepoint_sites"];
-  return Array.isArray(raw) ? raw.filter((v): v is string => typeof v === "string") : [];
 }
 
 /** Saved site entries the listing did not include, once each. */
@@ -407,7 +455,7 @@ export async function sharepointSitePicker(account: ConnectorAccount, deps: Pick
   if (listed instanceof Response) return listed;
 
   if (save === null) {
-    const saved = savedSites(account);
+    const saved = savedList(account, "sharepoint_sites");
     const configured = new Set(saved.map(siteKey));
     return json({
       sites: [
@@ -425,12 +473,11 @@ export async function sharepointSitePicker(account: ConnectorAccount, deps: Pick
   const chosen = [...new Set((body!.sites as string[]).map(siteKey))];
   if (chosen.some((s) => !readable.has(s))) return json({ error: "unknown_site", message: "Pick sites from the list this account can read." }, 400);
   const dropped = new Set(untick.map(siteKey));
-  const sites = await saveList(account, deps, save.by, "sharepoint_sites", (before) => {
-    const next = [...chosen.map((s) => readable.get(s)!), ...unlistedSites(savedSites(before), listed.sites).filter((v) => !dropped.has(siteKey(v)))];
+  return saveList(account, deps, save, { key: "sharepoint_sites", kind: "sharepoint_site", as: "sites" }, (before) => {
+    const next = [...chosen.map((s) => readable.get(s)!), ...unlistedSites(savedList(before, "sharepoint_sites"), listed.sites).filter((v) => !dropped.has(siteKey(v)))];
     if (next.length <= MAX_SITES) return next;
     return json({ error: "too_many_sites", message: `At most ${MAX_SITES} sites, counting the saved sites not in the current list; untick some.` }, 400);
   });
-  return sites instanceof Response ? sites : json({ ok: true, sites });
 }
 
 /**
@@ -448,6 +495,8 @@ export async function githubRepoPicker(account: ConnectorAccount, deps: PickerDe
   if (save !== null && (!body || !Array.isArray(body.repos) || !body.repos.every((r) => typeof r === "string" && parseRepoRef(r) !== null))) {
     return json({ error: "invalid_body", message: "Send repos: a list of owner/name repositories." }, 400);
   }
+  const untick = untickList(body?.untick)?.map((r) => r.toLowerCase());
+  if (untick === undefined) return json(UNTICK_INVALID, 400);
   const env = deps.env ?? process.env;
   const max = githubMaxRepos(env);
   const runtime = connectorRuntime(deps.storage, {
@@ -470,18 +519,23 @@ export async function githubRepoPicker(account: ConnectorAccount, deps: PickerDe
     return json({ error: "provider_unavailable" }, 502);
   }
   const listed = new Map(res.repos.map((r) => [r.full_name.toLowerCase(), r]));
+  // GitHub may list only a part in time: a saved repository it did not name stays saved until it is unticked.
+  const unlisted = (a: ConnectorAccount) => savedList(a, "repos").filter((r) => !listed.has(r.toLowerCase()));
   if (save !== null) {
     const chosen = [...new Map((body!.repos as string[]).map((r) => [r.toLowerCase(), r])).keys()];
-    if (chosen.length > max) return json({ error: "too_many_repos", message: `Pick at most ${max} repositories.` }, 400);
     if (chosen.some((r) => !listed.has(r))) return json({ error: "unknown_repo", message: "Pick repositories from the list GitHub shows for this token." }, 400);
     const names = chosen.map((r) => listed.get(r)!.full_name);
-    const repos = await saveList(account, deps, save.by, "repos", () => names);
-    return repos instanceof Response ? repos : json({ ok: true, repos });
+    return saveList(account, deps, save, { key: "repos", kind: "github_repo" }, (before) => {
+      const next = [...names, ...unlisted(before).filter((r) => !untick.includes(r.toLowerCase()))];
+      return next.length <= max ? next : json({ error: "too_many_repos", message: `Pick at most ${max} repositories.` }, 400);
+    });
   }
-  const picked = new Set((Array.isArray(account.config["repos"]) ? account.config["repos"] as unknown[] : [])
-    .filter((r): r is string => typeof r === "string").map((r) => r.toLowerCase()));
+  const picked = new Set(savedList(account, "repos").map((r) => r.toLowerCase()));
   return json({
-    repos: res.repos.map((r) => ({ ...r, selected: picked.has(r.full_name.toLowerCase()) })),
+    repos: [
+      ...res.repos.map((r) => ({ ...r, selected: picked.has(r.full_name.toLowerCase()), listed: true })),
+      ...unlisted(account).map((r) => ({ full_name: r, selected: true, listed: false })),
+    ],
     complete: res.complete,
     ...(res.partial ? { partial: true } : {}),
     max,

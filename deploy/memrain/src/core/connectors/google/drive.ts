@@ -52,6 +52,10 @@
  * files of the account's own drive and files shared with it are always read,
  * and an empty list reads no shared drive. Unset (or null) reads every shared
  * drive the account can. The Connections page picks them from listSharedDrives.
+ * The pages of a shared drive left out are kept or removed as the person chose
+ * (containers.ts): the relist never deletes the kept ones, and reading a drive
+ * again lists the drive anew (widerListingCursor), since the change feed only
+ * names what changes from then on.
  *
  * `config.drive_excluded_folders` lists folder ids not to read. A file is out
  * of scope when every chain of its parents reaches one of them (a file also
@@ -329,6 +333,24 @@ export function scopeRelistCursor(cursor: string | null, revision: number, now: 
     v: 1, mode: "full", token: st.token, pageToken: null, since, listedAt: null, incomplete: false,
     ...(st.reread === true || formatsStale(st) ? { reread: true } : {}),
     ...(revision > 0 ? { scope: revision, retire: revision } : {}),
+  };
+  return JSON.stringify(next);
+}
+
+/**
+ * The cursor that lists every file again from the first page because the
+ * account reads more shared drives than before. Like the weekly relist, it
+ * deletes what it does not find; a listing already under way starts over, as
+ * its earlier pages passed over the drives' files. Null without a stored
+ * cursor: the first listing reads them anyway.
+ */
+export function widerListingCursor(cursor: string | null, now: number): string | null {
+  const st = parseDriveCursor(cursor);
+  if (st === null) return null;
+  const since = st.mode === "full" ? st.since : new Date(now - RECONCILE_CLOCK_MARGIN_MS).toISOString();
+  const next: DriveCursor = {
+    v: 1, mode: "full", token: st.token, pageToken: null, since, listedAt: null, incomplete: false,
+    ...(st.reread === true || formatsStale(st) ? { reread: true } : {}), ...scopeOf(st),
   };
   return JSON.stringify(next);
 }

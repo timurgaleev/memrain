@@ -48,6 +48,35 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.49.0] — 2026-12-27
+
+### Added
+
+- Leave something out of an account, and choose what happens to its pages. This works for a calendar, a Slack channel or conversation, a Teams chat, a SharePoint site, a GitHub repository and a shared drive. On Sources, open **Manage** on the account's row, take it off the list, then keep its pages or remove them. You see how many pages go before anything is removed. You can also keep them now and remove them later. Removed pages can be brought back for 30 days, and choosing the same thing again brings them back too.
+- Outlook: choose which mail folders are read, Archive and your own folders included, up to 30. Under **Manage** on the Outlook mail account. When you leave a folder out, choose whether its mail stays or is removed.
+- Teams: choose chats that are not read. Under **Manage** on the Teams chats account. New chats are still read on their own.
+- OneDrive and SharePoint: leave out up to 200 folders. Memrain lists the drive again, shows how many files that removes, and removes them only after you confirm.
+- Outlook: a longer history first shows how many conversations it adds, as Gmail does.
+- Documents in SharePoint can be read for facts, like those in Google Drive and OneDrive.
+
+### Changed
+
+- **Manage** on an account groups what it reads, what it costs and leaving it, and opens one picker at a time.
+- A chat, channel, site or shared drive you leave out is no longer read for facts, even when you keep its pages. Outlook mail of a folder you left out and kept can still be read.
+- Facts are read in turns of five pages, the account that waited longest first, so one with a long backlog does not hold up the others.
+- Migration 257 adds columns that this edition does not use. It changes no data.
+
+### Fixed
+
+- Outlook: mail you file to another folder stays in Memrain. Before, a conversation moved out of Inbox and Sent Items was removed.
+- A repository you saved stays selected when GitHub leaves it out of a slow or partial list.
+- Marking stored mail private now marks a long conversation as a whole. Before, a part that did not name the private sender could still be read by a model.
+
+### Security
+
+- Something you leave out while a sync is running is not stored any more, even if the sync had already fetched it.
+- Mail from a private `@domain` is marked private also when the sender's address is written in an unusual form that Memrain cannot fully read.
+
 ## [0.48.1] — 2026-12-27
 
 ### Security

@@ -172,8 +172,9 @@ Either way the account's own drive and files shared with it directly are
 always read. The button shows only while the account is connected and
 connectors are on. The choice is stored as the account setting
 `shared_drives` (shared drive ids; unset or `null` reads every shared drive,
-an empty list none). Files of a shared drive no longer read leave the brain
-at the next weekly relist, behind the mass-delete guard.
+an empty list none). When you leave a shared drive out, choose whether its files
+stay in the brain or are removed
+([how that works](./ENABLE.md#leave-something-out-of-an-account)).
 
 ### Leave folders out (optional)
 

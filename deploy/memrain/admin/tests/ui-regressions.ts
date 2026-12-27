@@ -9,6 +9,7 @@ import { cards, cardsRoute } from "./cards-server.ts";
 import { overviewRoute, tourAutomation, tourCollections, tourTeam } from "./tour-data.ts";
 import { cronText } from "../src/pages/Autonomy.tsx";
 import { FEATURE_GROUPS, advancedHref } from "../src/lib/features.ts";
+import { accountPickerChecks } from "./ui-account-pickers.ts";
 
 // Vite's `?url` imports become plain file imports, so model files come out as hashed assets.
 const viteUrls: Bun.BunPlugin = {
@@ -901,7 +902,7 @@ try {
     const picker = page.getByRole("group", { name: "Repositories to read" });
     await picker.getByRole("checkbox", { name: "acme/secret-plans (private)" }).waitFor();
     await picker.getByRole("checkbox", { name: "acme/widgets" }).check();
-    await page.locator(".calendar-picker").getByRole("button", { name: "Save", exact: true }).click();
+    await page.getByRole("button", { name: "Save repositories" }).click();
     await page.getByText("Saved: owner-gh reads 1 repository.", { exact: false }).waitFor();
     assert.deepEqual(automation.posts.at(-1), { path: "/admin/api/connectors/accounts/3b9e6c1a-2d4f-4a8b-9c0d-1e2f3a4b5c6d/repos", body: { repos: ["acme/widgets"] } });
   });
@@ -954,10 +955,10 @@ try {
   });
   await check("Deletions a sync run held wait for the owner to confirm them", "connections", async (page) => {
     automation.reset(scenario({ accounts: [account({ held_deletes: 2, held_items: 1 })] }));
-    await page.getByText("2 deletions held", { exact: false }).waitFor();
-    await page.getByRole("button", { name: "Delete the 2 items" }).click();
+    await page.getByText("2 items are gone at Google.", { exact: false }).waitFor();
+    await page.getByRole("button", { name: "Delete the 2 items…" }).click();
     await page.getByRole("dialog").getByRole("button", { name: "Delete 2 items" }).click();
-    await page.waitForFunction(() => !document.body.textContent?.includes("2 deletions held"));
+    await page.waitForFunction(() => !document.body.textContent?.includes("2 items are gone at Google"));
     assert.deepEqual(automation.posts.map((p) => p.path), [`/admin/api/connectors/accounts/${account().id}/deletions/confirm`]);
   });
   await check("Held deletions that grew while the owner looked are shown again, not settled", "connections", async (page) => {
@@ -1087,6 +1088,7 @@ try {
     assert.deepEqual(automation.posts, [{ path: "/admin/api/connectors/google/client", body: { client_id: "byo-client.apps.example.test", client_secret: "byo-secret" } }]);
     assert.equal(await page.getByLabel("Client secret").inputValue(), "");
   });
+  await accountPickerChecks(check, shoot, manage);
   await check("The calendar picker keeps primary on and saves the chosen calendars", "connections", async (page) => {
     automation.reset(scenario());
     await manage(page, OWNER);
@@ -1147,7 +1149,7 @@ try {
     await manage(page, me);
     assert.equal(await page.getByRole("button", { name: `Choose channels for ${me}` }).count(), 0);
     await manage(page, me);
-    await page.getByRole("button", { name: `Choose Slack conversations for ${me}` }).click();
+    await page.getByRole("button", { name: `Choose conversations for ${me}` }).click();
     const picker = page.getByRole("group", { name: "Conversations to read" });
     const dm = picker.getByRole("checkbox", { name: "Ben Okafor (direct message)" });
     await dm.waitFor();
@@ -1170,6 +1172,7 @@ try {
     const teamSite = picker.getByRole("checkbox", { name: /^Team/ });
     await teamSite.waitFor();
     assert.equal(await teamSite.isChecked(), true);
+    await page.getByRole("button", { name: "About sites", exact: true }).click();
     await page.getByText("Only the sites you tick are read", { exact: false }).waitFor();
     await picker.getByRole("checkbox", { name: /^Sales/ }).check();
     await teamSite.uncheck();
@@ -1234,11 +1237,13 @@ try {
     const every = page.getByRole("radio", { name: /^Every shared drive/ });
     await every.waitFor();
     assert.equal(await every.isChecked(), true);
+    await page.getByRole("button", { name: "About shared drives", exact: true }).click();
     await page.getByText("The account's own drive and files shared with it are always read.", { exact: false }).waitFor();
     assert.equal(await page.getByRole("group", { name: "Ticked shared drives" }).count(), 0);
     await page.getByRole("radio", { name: "Only the ticked shared drives" }).check();
     const ticked = page.getByRole("group", { name: "Ticked shared drives" });
     await ticked.getByRole("checkbox", { name: "Engineering" }).uncheck();
+    await ticked.getByRole("button", { name: "About shared drives", exact: true }).click();
     await page.getByText("With none ticked, no shared drive is read", { exact: false }).waitFor();
     await page.getByRole("button", { name: "Save shared drives" }).click();
     await page.getByText(`Saved: 1 shared drive is read for ${OWNER}`, { exact: false }).waitFor();
@@ -1280,12 +1285,12 @@ try {
     const kept = page.getByRole("group", { name: "Selected, not in the current list" }).getByRole("checkbox", { name: LATE });
     assert.equal(await kept.isChecked(), true);
     await page.getByRole("button", { name: "Save sites" }).click();
-    await page.getByText("Saved:", { exact: false }).waitFor();
+    await page.getByText("Saved: 2 SharePoint sites are read", { exact: false }).waitFor();
     await manage(page, OWNER);
     await page.getByRole("button", { name: `Choose SharePoint sites for ${OWNER}` }).click();
     await page.getByRole("group", { name: "Selected, not in the current list" }).getByRole("checkbox", { name: LATE }).uncheck();
     await page.getByRole("button", { name: "Save sites" }).click();
-    await page.getByText("Saved:", { exact: false }).waitFor();
+    await page.getByText("Saved: 1 SharePoint site is read", { exact: false }).waitFor();
     const path = `/admin/api/connectors/accounts/${account().id}/sharepoint-sites`;
     const TEAM = "contoso.sharepoint.com,11111111-1111-4111-8111-aaaaaaaaaaa1,22222222-2222-4222-8222-bbbbbbbbbbb2";
     assert.deepEqual(automation.posts, [{ path, body: { sites: [TEAM] } }, { path, body: { sites: [TEAM], untick: [LATE] } }]);

@@ -517,6 +517,33 @@ describe("teams history chosen by a person", () => {
     expect(await again(transcripts, "transcript:x", `${iso(100)}|${iso(100)}`)).toBe("released");
   });
 
+  // Value: protects=a chat left out is asked for on no path: the list, a queue an earlier run left, an older load, a
+  // single read; fails_when=any of them fetches its messages again, or its watermark is lost with the queue; seam=none
+  it("chats: asks for nothing of a chat left out, on any path, and keeps where it was read to", async () => {
+    const list = [chat(CHAT_A, "group", "A", "2026-11-16T09:00:00.000Z"), chat(CHAT_B, "group", "B", "2026-11-15T12:00:00.000Z")];
+    const messages = messagesRoute({ [CHAT_A]: chatAMessages, [CHAT_B]: chatBMessages });
+    const g = graph(url => (url.pathname === "/v1.0/me/chats" ? { body: { value: list } } : messages(url)));
+    const acc = account("teams_chat", { exclude_chats: [CHAT_B] });
+    const adapter = teamsChatAdapter(acc, { now: () => T0, env: {} });
+    const queued = { id: CHAT_B, type: "group", topic: "B", detected: true, mark: iso(5), days: ["2026-11-15"], lo: "2026-11-15T00:00:00.000Z", hi: null };
+    const mark = { [shortHash(`tchat:${CHAT_B}`)]: iso(5) };
+    const out = await drain(adapter, g.client, TEAMS_CHAT_STREAM, JSON.stringify({ v: 1, floor: iso(30), marks: mark, listing: null, queue: [queued] }));
+    expect(rendered(out.items).map(i => i.externalId).sort()).toEqual([`${CHAT_A}:2026-11-15`, `${CHAT_A}:2026-11-16`]);
+    expect(parseTeamsChatCursor(out.cursor)!.marks).toMatchObject(mark);
+    expect(parseTeamsChatCursor(out.cursor)!.queue).toEqual([]);
+
+    let pos: string | null = null;
+    do {
+      const r = await adapter.older!.page!({ client: g.client, account: acc, stream: TEAMS_CHAT_STREAM, from: Date.parse("2026-10-01T00:00:00Z"), to: T0, pos, budget: { remaining: 9, perRun: 9 } });
+      if (!r.ok) throw new Error(r.response.error!);
+      expect(r.items.every(i => i.externalId.startsWith(CHAT_A))).toBe(true);
+      pos = r.pos;
+    } while (pos !== null);
+    const again = await adapter.refetch!({ client: g.client, account: acc, externalId: `${CHAT_B}:2026-11-15`, version: null, cursor: async () => out.cursor, holds: async () => true });
+    expect(again).toEqual({ kind: "released" });
+    expect(g.calls.some(c => c.url.pathname.includes(encodeURIComponent(CHAT_B)))).toBe(false);
+  });
+
   it("chats: a cursor naming more changed days than a year has still reads, up to what one detect step can find", () => {
     const days = Array.from({ length: 500 }, (_, i) => iso(i + 1).slice(0, 10)).reverse();
     const queued = (d: string[]) => JSON.stringify({ v: 1, floor: iso(1000), marks: {}, listing: null,

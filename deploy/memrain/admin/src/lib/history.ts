@@ -16,7 +16,7 @@ export interface HistoryState {
   kind: string;
   /** What the provider itself does not hand out, whatever is chosen. */
   limit: string | null;
-  /** Older items can be counted before they are loaded (Gmail). */
+  /** Older items can be counted before they are loaded (mail). */
   counted: boolean;
   /** At most this many older items load in a day. */
   items_per_day: number;
@@ -64,6 +64,12 @@ export const itemsWord = (kind: string): string => (Object.hasOwn(ITEMS, kind) ?
 export function historyText(a: HistorySetting): string | null {
   if (a.history_since) return `Since ${fmtDate(a.history_since, new Date(), "UTC")}`;
   return a.history_days === undefined ? null : `Last ${span(a.history_days)}`;
+}
+
+/** The first choice of the dialog, in the words of the account's row, and the others (the state's `since` may be a date the row does not show). */
+export function historyOptions(a: HistorySetting, now: Pick<HistoryState, "days" | "choices">): { now: string; others: number[] } {
+  const set = now.days === null ? a : { history_days: now.days };
+  return { now: `${historyText(set) ?? "As it is"} (now)`, others: now.choices.filter((d) => set.history_since != null || d !== set.history_days) };
 }
 
 /** Whether `days` reaches further back than what the account has now. */

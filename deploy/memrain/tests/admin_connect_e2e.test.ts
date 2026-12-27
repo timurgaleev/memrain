@@ -203,8 +203,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(calendars.status).toBe(200);
     expect(await calendars.json()).toEqual({
       calendars: [
-        { id: OWNER, summary: OWNER, primary: true, access_role: "owner", selected: true },
-        { id: "team0abc123@group.calendar.google.com", summary: "Team", primary: false, access_role: "reader", selected: false },
+        { id: OWNER, summary: OWNER, primary: true, access_role: "owner", selected: true, listed: true },
+        { id: "team0abc123@group.calendar.google.com", summary: "Team", primary: false, access_role: "reader", selected: false, listed: true },
       ],
     });
     const saveInit = (origin: string) => ({

@@ -15,7 +15,7 @@ import { disableMember, type MemberActor } from "../src/core/members.ts";
 import { ensureMemberSource } from "../src/core/member-sources.ts";
 import { sharedRepoListCache } from "../src/core/connectors/repo-list-cache.ts";
 import { kekFromBytes } from "../src/core/connectors/vault.ts";
-import { createAccount, getAccount, readCredential } from "../src/core/connectors/accounts.ts";
+import { createAccount, getAccount, readCredential, setAccountConfig } from "../src/core/connectors/accounts.ts";
 import { ProviderRegistry } from "../src/core/connectors/providers.ts";
 import { githubProvider } from "../src/core/connectors/github-account.ts";
 import { _resetLimitersForTesting } from "../src/core/connectors/limiter.ts";
@@ -109,6 +109,14 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(listed.repos.map((r) => r.full_name)).toEqual(["acme/ops", "acme/widgets"]);
     const saved = await admin("POST", `/admin/api/connectors/accounts/${owner.id}/repos`, { repos: ["acme/ops"] }, d);
     expect(await saved.json()).toEqual({ ok: true, repos: ["acme/ops"] });
+    expect((await getAccount(e, owner.id))!.config["repos"]).toEqual(["acme/ops"]);
+    // A saved repository GitHub did not name this time (a slow, partial list) stays until it is unticked.
+    await setAccountConfig(e, owner.id, { repos: ["Acme/Later", "acme/ops"] });
+    const again = await (await admin("GET", `/admin/api/connectors/accounts/${owner.id}/repos`, undefined, d)).json() as { repos: unknown[] };
+    expect(again.repos).toContainEqual({ full_name: "Acme/Later", selected: true, listed: false });
+    await admin("POST", `/admin/api/connectors/accounts/${owner.id}/repos`, { repos: ["acme/widgets"] }, d);
+    expect((await getAccount(e, owner.id))!.config["repos"]).toEqual(["acme/widgets", "Acme/Later"]);
+    await admin("POST", `/admin/api/connectors/accounts/${owner.id}/repos`, { repos: ["acme/ops"], untick: ["acme/later"] }, d);
     expect((await getAccount(e, owner.id))!.config["repos"]).toEqual(["acme/ops"]);
 
     const alice = { id: await memberAccount(e, "alice", "alice-gh") };

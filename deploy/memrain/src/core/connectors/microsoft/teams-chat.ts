@@ -55,6 +55,11 @@
  * queues chats from its own floor, and looks for changed days from the longer
  * history's start.
  *
+ * `config.exclude_chats` lists the ids of chats left out: none of them is
+ * queued, walked, loaded for a longer history or fetched by its id again, and
+ * one an earlier run queued leaves the queue. Its watermark stays, so a chat
+ * taken back is read on from where it was (containers.ts).
+ *
  * Everything in a message is outside text: meeting credentials (join links,
  * passcodes) are removed (meeting-redact.ts) before the shared renderer
  * secret-scans and neutralizes it.
@@ -95,6 +100,11 @@ const CHAT_LIST_PATH = `/v1.0/me/chats?$expand=lastMessagePreview&$top=${PAGE_SI
 /** Chats queued in one round; the rest wait for the next round. */
 const MAX_QUEUE = 500;
 const MAX_ID_CHARS = 512;
+/** Chats an account can leave out (`config.exclude_chats`). */
+export const MAX_EXCLUDED_CHATS = 2000;
+/** Chats the picker asks Graph the members of, for a name nothing else gives. */
+const MAX_NAME_LOOKUPS = 40;
+const NAME_LOOKUPS_AT_ONCE = 5;
 const MAX_TOPIC_CHARS = 200;
 const GRAPH_MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const DAY_MS = 86_400_000;
@@ -138,6 +148,17 @@ function enc(v: string): string {
 
 export function chatKey(chatId: string): string {
   return shortHash(`tchat:${chatId}`);
+}
+
+/** Whether a value can be a chat's id. */
+export function isTeamsChatId(v: unknown): v is string {
+  return typeof v === "string" && v.trim() !== "" && v.length <= MAX_ID_CHARS;
+}
+
+/** The chats the account does not read (`config.exclude_chats`, by Graph chat id). */
+export function excludedChats(account: Pick<SyncAccount, "config">): ReadonlySet<string> {
+  const raw = account.config?.["exclude_chats"];
+  return new Set(Array.isArray(raw) ? raw.filter(isTeamsChatId).slice(0, MAX_EXCLUDED_CHATS) : []);
 }
 
 // ---------------------------------------------------------------------------
@@ -249,6 +270,14 @@ export function parseTeamsChatCursor(cursor: string | null): TeamsChatState | nu
   };
 }
 
+/** The cursor without what it remembers of `chatIds`: the next round reads each like a new chat. The cursor as it is when it names none. */
+export function forgetTeamsChats(cursor: string, chatIds: readonly string[]): string {
+  const state = parseTeamsChatCursor(cursor);
+  if (state === null) return cursor;
+  const keys = new Set(chatIds.map(chatKey));
+  return JSON.stringify({ ...state, marks: Object.fromEntries(Object.entries(state.marks).filter(([k]) => !keys.has(k))) });
+}
+
 // ---------------------------------------------------------------------------
 // The adapter.
 
@@ -278,7 +307,7 @@ function queuedChat(id: string, c: Json): QueuedChat {
 }
 
 /** The id a chat Graph refuses is held under; the chat's days have ids of their own. */
-function chatItemId(chatId: string): string {
+export function chatItemId(chatId: string): string {
   return `chat:${chatKey(chatId)}`;
 }
 
@@ -303,6 +332,95 @@ interface ListedChat {
   chat: QueuedChat;
   created: number;
   last: number;
+  /** Who wrote its newest message, when Graph says. */
+  lastFrom: { id: string | null; name: string } | null;
+}
+
+/** One page of the account's chat list, for the live rounds, the older loads and the picker alike. */
+async function chatListPage(client: ConnectorClient, path: string): Promise<{ chats: ListedChat[]; next: string | null } | { response: ConnectorResponse }> {
+  const res = await graphGet(client, path, { maxBytes: GRAPH_MAX_RESPONSE_BYTES });
+  if (res.class !== "ok") {
+    if (res.class !== "forbidden") return { response: res };
+    return {
+      response: {
+        ...res,
+        error: `Microsoft Graph refused the Teams chat list (HTTP ${res.status}): the app needs the delegated permission Chat.Read, `
+          + "consented for this account; see docs/connectors/MICROSOFT.md, Teams",
+      },
+    };
+  }
+  if (!isRecord(res.body) || !Array.isArray(res.body.value)) return { response: { ...res, class: "challenge", body: null, error: "unexpected chat list response" } };
+  const chats: ListedChat[] = [];
+  for (const c of (res.body.value as unknown[]).filter(isRecord)) {
+    const id = str(c.id);
+    if (id === null || id.length > MAX_ID_CHARS) continue;
+    const preview = isRecord(c.lastMessagePreview) ? c.lastMessagePreview : {};
+    const user = isRecord(preview.from) && isRecord(preview.from.user) ? preview.from.user : {};
+    const name = str(user.displayName);
+    chats.push({
+      key: chatKey(id), chat: queuedChat(id, c), created: timeMs(c.createdDateTime), last: timeMs(preview.createdDateTime),
+      lastFrom: name === null ? null : { id: str(user.id), name },
+    });
+  }
+  const link = res.body["@odata.nextLink"];
+  const next = link === undefined ? null : graphLinkPath(link);
+  if (link !== undefined && next === null) return { response: { ...res, class: "challenge", body: null, error: "unexpected chat list next link" } };
+  return { chats, next };
+}
+
+/** A chat as the picker lists it. */
+export interface TeamsChatEntry {
+  id: string;
+  /** `oneOnOne`, `group` or `meeting`. */
+  type: string;
+  /** Its topic, or who is in it; null when neither is known. */
+  name: string | null;
+  /** When its newest message was written. */
+  lastAt: string | null;
+}
+
+/** The people of a chat besides the owner, by name, as Graph lists its members; null when it does not say. */
+async function memberNames(client: ConnectorClient, chatId: string, self: string | null): Promise<string | null> {
+  const res = await graphGet(client, `/v1.0/chats/${enc(chatId)}/members`, { maxBytes: GRAPH_MAX_RESPONSE_BYTES });
+  if (res.class !== "ok" || !isRecord(res.body) || !Array.isArray(res.body.value)) return null;
+  const names = (res.body.value as unknown[]).filter(isRecord).filter((m) => self === null || m.userId !== self).map((m) => str(m.displayName)).filter((n) => n !== null);
+  return names.length === 0 ? null : names.slice(0, 3).join(", ");
+}
+
+/**
+ * The account's chats for the picker, the latest first, at most
+ * MAX_CHAT_LIST_PAGES list pages of them; `complete` is false when Graph has
+ * more. A chat without a topic is named by `known` (its stored pages), by who
+ * wrote last when that is not the owner (`self`) and the chat is one to one,
+ * or by its members, whom Graph is asked for one chat at a time, for
+ * MAX_NAME_LOOKUPS chats at most. GET only.
+ */
+export async function listTeamsChats(
+  client: ConnectorClient, self: string | null, known: ReadonlyMap<string, string>,
+): Promise<{ ok: true; chats: TeamsChatEntry[]; complete: boolean } | Refused> {
+  const byId = new Map<string, ListedChat>();
+  let path: string | null = CHAT_LIST_PATH;
+  for (let p = 0; p < MAX_CHAT_LIST_PAGES && path !== null; p++) {
+    const listed = await chatListPage(client, path);
+    if ("response" in listed) return { ok: false, response: listed.response };
+    for (const c of listed.chats) byId.set(c.chat.id, c);
+    path = listed.next;
+  }
+  const chats = [...byId.values()].sort((a, b) => (Number.isFinite(b.last) ? b.last : 0) - (Number.isFinite(a.last) ? a.last : 0));
+  const clean = (name: string | null): string | null => (name === null ? null : str(redactMeetingCredentials(name).text.trim())?.slice(0, MAX_TOPIC_CHARS) ?? null);
+  const entries = chats.map(({ chat, last, lastFrom }): TeamsChatEntry => ({
+    id: chat.id,
+    type: chat.type,
+    name: chat.topic ?? clean(known.get(chat.id) ?? (chat.type === "oneOnOne" && lastFrom !== null && lastFrom.id !== null && lastFrom.id !== self ? lastFrom.name : null)),
+    lastAt: Number.isFinite(last) ? isoOf(last) : null,
+  }));
+  const unnamed = entries.filter((e) => e.name === null).slice(0, MAX_NAME_LOOKUPS);
+  for (let i = 0; i < unnamed.length; i += NAME_LOOKUPS_AT_ONCE) {
+    await Promise.all(unnamed.slice(i, i + NAME_LOOKUPS_AT_ONCE).map(async (e) => {
+      e.name = clean(await memberNames(client, e.id, self));
+    }));
+  }
+  return { ok: true, chats: entries, complete: path === null };
 }
 
 /** An older load's place: the chat it is in (chatKey) and the day its walk has come down to, not yet read; no day at the chat's start. */
@@ -323,8 +441,12 @@ class ChatAdapter implements SyncAdapter {
 
   /** The whole chat list, read once per run for an older load. */
   private allChats: ListedChat[] | null = null;
+  /** Chats left out: never queued, never walked, whatever an earlier run queued. */
+  private readonly excluded: ReadonlySet<string>;
 
-  constructor(private readonly account: SyncAccount, private readonly now: () => number, private readonly env: NodeJS.ProcessEnv, private readonly engine: Engine | null) {}
+  constructor(private readonly account: SyncAccount, private readonly now: () => number, private readonly env: NodeJS.ProcessEnv, private readonly engine: Engine | null) {
+    this.excluded = excludedChats(account);
+  }
 
   streams(): string[] {
     return (this.account.services ?? []).includes(TEAMS_CHAT_SERVICE) ? [TEAMS_CHAT_STREAM] : [];
@@ -366,8 +488,10 @@ class ChatAdapter implements SyncAdapter {
   }
 
   async page({ client, cursor, budget }: Parameters<SyncAdapter["page"]>[0]): Promise<PageResult> {
-    const state = parseTeamsChatCursor(cursor)
+    const stored: TeamsChatState = parseTeamsChatCursor(cursor)
       ?? { v: 1 as const, floor: this.firstFloor(), marks: {}, queue: [], listing: null };
+    // A chat left out leaves the queue with its watermark where it was, so taken back it is read on from there.
+    const state = { ...stored, queue: stored.queue.filter(q => !this.excluded.has(q.id)) };
     // A list still under way goes on while the queue has room for one more page of chats.
     if (state.queue.length === 0 || (state.listing !== null && state.queue.length + PAGE_SIZE <= MAX_QUEUE)) {
       const listed = await this.listChats(client, state);
@@ -433,10 +557,10 @@ class ChatAdapter implements SyncAdapter {
     const recent = now - EDIT_LOOKBACK_DAYS * DAY_MS;
     let path: string | null = state.listing ?? CHAT_LIST_PATH;
     for (let p = 0; p < MAX_CHAT_LIST_PAGES && path !== null && queue.length + PAGE_SIZE <= MAX_QUEUE; p++) {
-      const listed = await this.chatListPage(client, path);
+      const listed = await chatListPage(client, path);
       if ("response" in listed) return listed;
       for (const { key, chat, last } of listed.chats) {
-        if (queued.has(chat.id)) continue;
+        if (queued.has(chat.id) || this.excluded.has(chat.id)) continue;
         if (!Number.isFinite(last) || last < floor) continue;
         const mark = marks[key];
         if (mark !== undefined && last <= Date.parse(mark) && !(editRound && last >= recent)) continue;
@@ -455,33 +579,6 @@ class ChatAdapter implements SyncAdapter {
     };
   }
 
-  /** One page of the account's chat list, for the live rounds and the older loads alike. */
-  private async chatListPage(client: ConnectorClient, path: string): Promise<{ chats: ListedChat[]; next: string | null } | { response: ConnectorResponse }> {
-    const res = await graphGet(client, path, { maxBytes: GRAPH_MAX_RESPONSE_BYTES });
-    if (res.class !== "ok") {
-      if (res.class !== "forbidden") return { response: res };
-      return {
-        response: {
-          ...res,
-          error: `Microsoft Graph refused the Teams chat list (HTTP ${res.status}): the app needs the delegated permission Chat.Read, `
-            + "consented for this account; see docs/connectors/MICROSOFT.md, Teams",
-        },
-      };
-    }
-    if (!isRecord(res.body) || !Array.isArray(res.body.value)) return { response: { ...res, class: "challenge", body: null, error: "unexpected chat list response" } };
-    const chats: ListedChat[] = [];
-    for (const c of (res.body.value as unknown[]).filter(isRecord)) {
-      const id = str(c.id);
-      if (id === null || id.length > MAX_ID_CHARS) continue;
-      const last = timeMs(isRecord(c.lastMessagePreview) ? c.lastMessagePreview.createdDateTime : undefined);
-      chats.push({ key: chatKey(id), chat: queuedChat(id, c), created: timeMs(c.createdDateTime), last });
-    }
-    const link = res.body["@odata.nextLink"];
-    const next = link === undefined ? null : graphLinkPath(link);
-    if (link !== undefined && next === null) return { response: { ...res, class: "challenge", body: null, error: "unexpected chat list next link" } };
-    return { chats, next };
-  }
-
   /** Every chat of the account by its key, an order no new message changes. */
   private async listAllChats(client: ConnectorClient): Promise<ListedChat[] | { response: ConnectorResponse }> {
     if (this.allChats !== null) return this.allChats;
@@ -492,7 +589,7 @@ class ChatAdapter implements SyncAdapter {
         // Not read in part: the chats past the end would count as loaded.
         return { response: { class: "challenge", status: 200, body: null, next: null, error: `the account lists more than ${MAX_OLDER_LIST_PAGES * PAGE_SIZE} chats` } };
       }
-      const listed = await this.chatListPage(client, path);
+      const listed = await chatListPage(client, path);
       if ("response" in listed) return listed;
       for (const c of listed.chats) byKey.set(c.key, c);
       path = listed.next;
@@ -509,7 +606,7 @@ class ChatAdapter implements SyncAdapter {
     if ("response" in all) return { ok: false, response: all.response };
     const [, key, day] = OLDER_POS_RE.exec(pos ?? "") ?? [];
     // A chat that ended before the range, or began after it, has nothing in it; one that is gone is not listed.
-    const [head, next] = all.filter(c => c.last >= lo && !(c.created >= top) && (key === undefined || c.key >= key));
+    const [head, next] = all.filter(c => !this.excluded.has(c.chat.id) && c.last >= lo && !(c.created >= top) && (key === undefined || c.key >= key));
     const through = (items: SyncItem[]): OlderPageResult => ({ ok: true, items, pos: next?.key ?? null });
     if (head === undefined) return through([]);
     const at = head.key === key && day !== undefined ? dayStartMs(day) : Number.NaN;
@@ -529,6 +626,7 @@ class ChatAdapter implements SyncAdapter {
     const [, chatId, day] = CHAT_DAY_RE.exec(externalId) ?? [];
     const state = parseTeamsChatCursor(await cursor(TEAMS_CHAT_STREAM));
     if (chatId === undefined || day === undefined || state === null) return null;
+    if (this.excluded.has(chatId)) return { kind: "released" };
     const lo = dayStartMs(day);
     if (lo < dayStartMs(dayOf(this.renderFloorMs(state)))) return { kind: "released" };
     const res = await graphGet(client, `/v1.0/chats/${enc(chatId)}`, { maxBytes: GRAPH_MAX_RESPONSE_BYTES });

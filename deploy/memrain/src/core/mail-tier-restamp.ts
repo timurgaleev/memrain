@@ -11,7 +11,8 @@
  *     MEMRAIN_CONNECTOR_PRIVATE_SENDERS → private;
  *   - else a page marked private → record when it reads as bulk (below),
  *     else full (the list no longer names anyone in it); with the list
- *     unset the page is skipped, never lifted;
+ *     unset the page is skipped, never lifted, and so is one with an address
+ *     that does not parse: whose it is cannot be told;
  *   - else a record page stays record (the header signals behind it are not
  *     stored, so the page cannot disprove it);
  *   - else (full) → record when it reads as bulk, else unchanged.
@@ -22,7 +23,9 @@
  * the next sync of a thread may tier it further; a thread restamped to full is
  * read by models until then.
  * A page whose truth says `facts_extraction: false` without a tier was marked
- * by someone else and is left alone. The none tier never deletes: an account
+ * by someone else and is left alone. A thread stored in parts (page-size.ts) is
+ * judged by the text of all of them, and its contents page and each part are
+ * re-marked alike. The none tier never deletes: an account
  * set to none keeps the pages it stored before.
  *
  * The preview hash covers every change (slug, version, body hash, truth
@@ -41,7 +44,7 @@ import { bumpPageGeneration } from "./generation.ts";
 import { previewHash } from "./preview-hash.ts";
 import { ownAddresses } from "./connectors/model.ts";
 import { CONNECTOR_PAGE_TYPES, isNoiseSender } from "./connectors/render.ts";
-import { isPrivateParticipant, privateSendersFromEnv, type PrivateSenders } from "./connectors/mail-tiers.ts";
+import { namesPrivate, privateSendersFromEnv, readAddresses, type PrivateSenders } from "./connectors/mail-tiers.ts";
 import { SPEAKER_OWNER_KEY } from "./speaker-owner.ts";
 
 const PAGE_BATCH = 500;
@@ -107,21 +110,17 @@ function listDigest(list: PrivateSenders | null): string | null {
   return createHash("sha256").update(entries.join("\n"), "utf8").digest("hex");
 }
 
-/** An address-shaped token: one `@` with text on both sides, as MEMRAIN_CONNECTOR_PRIVATE_SENDERS accepts it. */
-function isAddress(token: string): boolean {
-  const at = token.indexOf("@");
-  return at > 0 && at === token.lastIndexOf("@") && at < token.length - 1;
-}
-
 /**
  * The addresses on the `From:`, `To:` and `Cc:` header lines of a rendered
- * thread (render.ts renderMailThread), lowercased, with the senders apart.
+ * thread (render.ts renderMailThread), lowercased, with the senders apart, and
+ * the domains of the ones that do not parse (mail-tiers.ts readAddresses).
  * Only the header block right under each `## Message n` heading is read: a
  * quoted or forwarded `From:` in a message's text is not a participant.
  */
-export function mailAddresses(body: string): { senders: string[]; all: string[] } {
+export function mailAddresses(body: string): { senders: string[]; all: string[]; unread: string[] } {
   const senders: string[] = [];
   const all: string[] = [];
+  const unread: string[] = [];
   let inHeader = false;
   let headerLines = 0;
   for (const line of body.split(/\r?\n/)) {
@@ -143,13 +142,12 @@ export function mailAddresses(body: string): { senders: string[]; all: string[] 
     }
     headerLines++;
     if (m[1] === "Date" || m[1] === "Attachments") continue;
-    // Split on single separators, never a backtracking match: a long recipient line stays linear.
-    // No apostrophe: it is valid in an address's local part (o'brien@…).
-    const found = m[2]!.split(/[\s<>,;"()]/).filter(isAddress).map(a => a.toLowerCase());
-    all.push(...found);
-    if (m[1] === "From") senders.push(...found);
+    const found = readAddresses(m[2]!);
+    all.push(...found.addresses);
+    unread.push(...found.unread);
+    if (m[1] === "From") senders.push(...found.addresses);
   }
-  return { senders, all };
+  return { senders, all, unread };
 }
 
 function currentTier(truth: Record<string, unknown>): StampTier | "other" {
@@ -164,7 +162,7 @@ interface MailAccount { id: string; account_label: string; config: Record<string
 type Verdict = { to: StampTier } | { reason: string };
 
 /** The connector accounts in each page's own source that map onto it, for a batch of pages. */
-async function accountsOf(engine: Engine, pages: readonly StoredPage[]): Promise<Map<string, MailAccount[]>> {
+async function accountsOf(engine: Engine, pages: readonly PageRef[]): Promise<Map<string, MailAccount[]>> {
   const out = new Map<string, MailAccount[]>();
   if (pages.length === 0) return out;
   const r = await engine.query<MailAccount & { page_slug: string; source_id: string }>(
@@ -182,7 +180,49 @@ async function accountsOf(engine: Engine, pages: readonly StoredPage[]): Promise
   return out;
 }
 
-function judge(page: StoredPage, accounts: readonly MailAccount[], list: PrivateSenders | null): { from: StampTier | "other"; verdict: Verdict } {
+type PageRef = Pick<StoredPage, "slug" | "source_id">;
+
+/** What a page's thread was read from: its item's accounts, the parts it was split into and their text (null when it is one page). */
+interface StoredThread { accounts: MailAccount[]; parts: StoredPage[]; text: string | null }
+
+/** The page a stored page's connector item names: itself, or the contents page it is a part of. */
+function rootOf(page: StoredPage): string {
+  const of = page.compiled_truth?.["part_of"];
+  return typeof of === "string" && page.slug.startsWith(`${of}/part-`) ? of : page.slug;
+}
+
+const refKey = (p: PageRef): string => `${p.source_id}\n${p.slug}`;
+
+/** The threads whose items name the pages at `roots`, by refKey. */
+async function threadsOf(engine: Engine, roots: readonly PageRef[]): Promise<Map<string, StoredThread>> {
+  if (roots.length === 0) return new Map();
+  // Few threads are split and part_of has no index: the first part's slug says which, so only those are searched for.
+  const first = await engine.query<StoredPage>(
+    // scope: upstream whether pages the restamp already read were split
+    `${STORED_PAGES} WHERE p.slug = ANY($1::text[])`,
+    [roots.map(p => `${p.slug}/part-001`)],
+  );
+  const split = new Set(first.rows.map(x => x.slug.slice(0, -"/part-001".length)));
+  const found = split.size === 0 ? [] : (await engine.query<StoredPage>(
+    // scope: upstream the parts of pages the restamp already read, in the same sources
+    `${STORED_PAGES} WHERE p.type = $1 AND p.source_id = ANY($2::text[]) AND p.compiled_truth->>'part_of' = ANY($3::text[]) AND p.deleted_at IS NULL`,
+    [CONNECTOR_PAGE_TYPES.mail, [...new Set(roots.filter(p => split.has(p.slug)).map(p => p.source_id))], [...split]],
+  )).rows;
+  const parts = new Map<string, StoredPage[]>();
+  for (const part of found) {
+    const key = refKey({ source_id: part.source_id, slug: rootOf(part) });
+    parts.set(key, [...(parts.get(key) ?? []), part]);
+  }
+  const accounts = await accountsOf(engine, roots);
+  return new Map(roots.map((root) => {
+    const own = (parts.get(refKey(root)) ?? []).sort((a, b) => Number(a.compiled_truth!["part"]) - Number(b.compiled_truth!["part"]));
+    return [refKey(root), { accounts: accounts.get(root.slug) ?? [], parts: own, text: own.length === 0 ? null : own.map(x => x.markdown_body).join("") }];
+  }));
+}
+
+function judge(page: StoredPage, thread: StoredThread, list: PrivateSenders | null): { from: StampTier | "other"; verdict: Verdict } {
+  const { accounts } = thread;
+  const body = thread.text ?? page.markdown_body;
   const truth = page.compiled_truth;
   if (truth === null || typeof truth !== "object" || Array.isArray(truth)) return { from: "other", verdict: { reason: "no_truth" } };
   const from = currentTier(truth);
@@ -190,19 +230,23 @@ function judge(page: StoredPage, accounts: readonly MailAccount[], list: Private
   if (accounts.length !== 1) return { from, verdict: { reason: accounts.length === 0 ? "no_account" : "several_accounts" } };
   // The headings must be exactly 1..n for the n messages the truth records, so a heading quoted inside a message is
   // never read as another message's header.
-  const headings = [...page.markdown_body.matchAll(/^## Message (\d+)$/gm)].map(h => Number(h[1]));
+  const headings = [...body.matchAll(/^## Message (\d+)$/gm)].map(h => Number(h[1]));
   if (typeof truth["messages"] !== "number" || headings.length !== truth["messages"] || headings.some((n, i) => n !== i + 1)) {
     return { from, verdict: { reason: "headings_unproven" } };
   }
   const account = accounts[0]!;
-  const { senders, all } = mailAddresses(page.markdown_body);
-  if (list && all.some(email => isPrivateParticipant({ name: null, email }, list))) return { from, verdict: { to: "private" } };
+  const { senders, all, unread } = mailAddresses(body);
+  if (list && namesPrivate({ addresses: all, unread }, list)) return { from, verdict: { to: "private" } };
   const own = new Set(ownAddresses(account.account_label, account.config));
   const labels = Array.isArray(truth["labels"]) ? truth["labels"] : [];
   const wrote = senders.some(a => own.has(a)) || labels.includes("sent") || SPEAKER_OWNER_KEY in truth;
   const bulk = !wrote && senders.some(a => isNoiseSender(a));
-  // An unset list is not an emptied one: a run that cannot read it never lifts a private mark.
-  if (from === "private") return { from, verdict: list === null ? { reason: "private_senders_unset" } : { to: bulk ? "record" : "full" } };
+  if (from === "private") {
+    // An unset list is not an emptied one: a run that cannot read it never lifts a private mark.
+    if (list === null) return { from, verdict: { reason: "private_senders_unset" } };
+    if (unread.length > 0) return { from, verdict: { reason: "address_unread" } };
+    return { from, verdict: { to: bulk ? "record" : "full" } };
+  }
   if (from === "record") return { from, verdict: { to: "record" } };
   return { from, verdict: { to: bulk ? "record" : "full" } };
 }
@@ -234,10 +278,11 @@ export async function previewTierRestamp(engine: Engine, env: NodeJS.ProcessEnv 
         ORDER BY p.slug LIMIT $3`,
       [CONNECTOR_PAGE_TYPES.mail, cursor, PAGE_BATCH],
     );
-    const accounts = await accountsOf(engine, r.rows);
+    const rootRef = (page: StoredPage): PageRef => ({ source_id: page.source_id, slug: rootOf(page) });
+    const threads = await threadsOf(engine, [...new Map(r.rows.map(rootRef).map(ref => [refKey(ref), ref])).values()]);
     for (const page of r.rows) {
       cursor = page.slug;
-      const { from, verdict } = judge(page, accounts.get(page.slug) ?? [], list);
+      const { from, verdict } = judge(page, threads.get(refKey(rootRef(page)))!, list);
       const g = group(page.source_id);
       if ("reason" in verdict) {
         g.skipped[verdict.reason] = (g.skipped[verdict.reason] ?? 0) + 1;
@@ -309,26 +354,32 @@ async function restampOne(tx: Engine, item: RestampItem, list: PrivateSenders | 
       || truthDigest(page.compiled_truth) !== item.truth_digest) {
     throw new TierRestampError("preview_changed", `page ${item.slug} changed since the preview; preview again`);
   }
-  const again = judge(page, (await accountsOf(tx, [page])).get(page.slug) ?? [], list);
+  const [thread] = (await threadsOf(tx, [{ source_id: page.source_id, slug: rootOf(page) }])).values();
+  const again = judge(page, thread!, list);
   if (!("to" in again.verdict) || again.verdict.to !== item.to) {
     throw new TierRestampError("preview_changed", `page ${item.slug} no longer proves the previewed tier; preview again`);
   }
+  await writeTier(tx, page, item.to);
+}
+
+/** Set or remove the tier keys of a page the caller holds locked, as one new version. */
+async function writeTier(tx: Engine, page: StoredPage, to: StampTier): Promise<void> {
   const truth: Record<string, unknown> = { ...(page.compiled_truth ?? {}) };
-  if (item.to === "full") {
+  if (to === "full") {
     delete truth["ingest_tier"];
     delete truth["facts_extraction"];
   } else {
-    truth["ingest_tier"] = item.to;
+    truth["ingest_tier"] = to;
     truth["facts_extraction"] = false;
   }
   const truthJson = JSON.stringify(truth);
   // Truth only: the body, its hash and updated_at stay, so no extraction watermark moves.
-  await tx.query(`UPDATE pages SET compiled_truth = $3::text::jsonb WHERE slug = $1 AND source_id = $2`, [item.slug, item.source_id, truthJson]);
+  await tx.query(`UPDATE pages SET compiled_truth = $3::text::jsonb WHERE slug = $1 AND source_id = $2`, [page.slug, page.source_id, truthJson]);
   await tx.query(
     `INSERT INTO page_versions
        (slug, version_n, hash_prev, hash_new, body_snapshot, compiled_truth_snapshot, written_by, source_id, written_by_principal, change_reason)
      VALUES ($1, $2, $3, $3, $4, $5::text::jsonb, $6, $7, $8, $9)`,
-    [item.slug, item.version_n + 1, item.content_hash, page.markdown_body, truthJson, page.written_by, item.source_id, page.principal, CHANGE_REASON],
+    [page.slug, Number(page.version_n ?? 0) + 1, page.content_hash, page.markdown_body, truthJson, page.written_by, page.source_id, page.principal, CHANGE_REASON],
   );
-  await bumpPageGeneration(tx, item.slug);
+  await bumpPageGeneration(tx, page.slug);
 }

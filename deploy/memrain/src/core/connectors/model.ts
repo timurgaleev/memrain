@@ -49,6 +49,8 @@ export const SOURCE_KIND_FOR: Readonly<Record<ConnectorDataKind, string>> = {
 export interface Person {
   name: string | null;
   email: string | null;
+  /** The address as written when it does not parse (`email` is null then): its domain can still be a private one. */
+  unread?: string;
 }
 
 export interface MailAttachment {

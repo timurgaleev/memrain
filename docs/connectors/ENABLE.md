@@ -235,13 +235,60 @@ Choose **Change** to go further back or less far:
   before you start. That time wins over **How long we keep things** for this
   account only, and choosing a shorter history later does not shorten it.
 - **Less far** stops loading older items and deletes nothing.
-- For Gmail, Memrain counts the older mail first and shows what making it
-  searchable costs. The other services cannot be counted without reading them,
+- For Gmail and Outlook mail, Memrain counts the older mail first and shows what
+  making it searchable costs. The other services cannot be counted without reading them,
   so there the daily limits are what bounds the cost.
 
 What a service itself does not hand out stays out, whatever you choose: Slack's
 free plan hides messages older than 90 days, and Microsoft offers a meeting's
 transcript only until the meeting expires.
+
+## Leave something out of an account
+
+You choose what each account reads, under **Manage** on its row on the
+**Sources** page.
+
+| Account | What you can leave out |
+|---|---|
+| Google Calendar, Outlook calendar | Any calendar but the main one |
+| Outlook mail | Mail folders: only the ones you choose are read, at most 30 ([Outlook folders](./MICROSOFT.md#choose-the-outlook-mail-folders)) |
+| Google Drive | Shared drives, and folders |
+| OneDrive, SharePoint | Folders ([how](./ONEDRIVE-SHAREPOINT.md#leave-folders-out)); for SharePoint also whole sites |
+| Teams chats | Single chats ([how](./MICROSOFT.md#leave-teams-chats-out)) |
+| Slack | Channels, or conversations of your own Slack |
+| GitHub | Repositories |
+
+Gmail, contacts, Teams transcripts, Fireflies, VoiceNotes and Telegram have
+nothing of this kind to leave out. A Teams transcripts account finds its
+meetings through your main calendar, whatever you chose on the calendar account.
+
+**What happens to the pages already stored.** When you leave out a calendar,
+chat, channel, site, repository or shared drive, you choose:
+
+- **Keep** (the default): the pages stay in search. Nothing new is read. They stay as long as your other pages do.
+- **Remove**: you see how many pages go, and exactly that many are removed. If
+  the number changed since you looked, nothing is removed and you see the new
+  number. A page that also comes from something the account still reads stays.
+
+You can keep the pages now and remove them later. Removed pages can be brought
+back for 30 days. Choosing the same thing again brings them back too, and reads
+its history again within the account's daily limits, so a large one takes
+several syncs.
+
+Outlook mail folders ask the same question but remove at the next syncs, not at
+once. Folders in Google Drive, OneDrive and SharePoint work in two steps: the
+drive is listed again first, then you see how many files that removes and
+confirm it.
+
+A SharePoint site needs one sync after this update before its pages can be
+removed. A site you left out before the update has to be chosen again and
+synced once first.
+
+**Facts.** The pages of a chat, channel, site or shared drive you leave out are
+not read for facts, even when you keep them. Calendars and GitHub are never read
+for facts. Outlook mail is the exception: mail of a folder you left out and kept
+can still be read. Facts already saved from kept pages stay. Facts read from
+pages you remove go with them.
 
 ## Meeting credentials in pages stored earlier
 
@@ -271,7 +318,7 @@ Connector pages are left out of fact extraction until an account opts in.
 The `connector-facts` cycle phase then extracts facts from that account's
 mail, chat and meeting pages (never calendar entries, contacts or GitHub issues
 and pull requests), or from the documents
-of a Google Drive or OneDrive account (SharePoint not yet), at most 50 pages per
+of a Google Drive, OneDrive or SharePoint account, at most 50 pages per
 account per run, on Haiku (`MEMRAIN_CONNECTOR_FACTS_MODEL`), under the
 account's own daily dollar cap. That cap is separate from the account's sync
 cap, so a spent facts cap never stops the sync; the brain-wide
@@ -291,9 +338,10 @@ Documents have their own instructions, separate from the ones for mail and
 chats: each claim names its people and its contract, a period that ended is
 written as ended, and textbook pages, templates and standard clauses are left
 out. A claim without a date of its own is dated by the file's modified date.
-Documents read before v0.48.1 are not read again for this. While Google Drive is being listed again, for example after you
+Documents read before v0.48.1 are not read again for this. While a drive is being listed again, for example after you
 changed the folders Memrain leaves out, only files that listing has already
-shown are read. Changing a source to or from the `drive` kind turns the switch
+shown are read. What you left out is not read
+([the rule and its limits](#leave-something-out-of-an-account)). Changing a source to or from the `drive` kind turns the switch
 of its accounts off. A file account whose switch was on before v0.46.0, when files were
 not read, is turned off by migration 254: turn it on again to start.
 

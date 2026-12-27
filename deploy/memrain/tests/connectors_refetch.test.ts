@@ -25,6 +25,7 @@ import { outlookMailAdapter } from "../src/core/connectors/microsoft/mail.ts";
 import { teamsChatAdapter } from "../src/core/connectors/microsoft/teams-chat.ts";
 import { teamsTranscriptsAdapter } from "../src/core/connectors/microsoft/teams-transcripts.ts";
 import { slackAdapter } from "../src/core/connectors/slack/adapter.ts";
+import type { Engine } from "../src/core/engine/interface.ts";
 
 const NOW = Date.parse("2026-11-16T10:00:00Z");
 const OWNER = "owner@example.test";
@@ -99,7 +100,9 @@ const ocal = () => outlookCalendarAdapter(account(["outlook_calendar"]), { now, 
 const gdrive = (config = {}) => googleDriveAdapter(account(["drive"], config), { now, env });
 const msdrive = () => microsoftDriveAdapter(account(["onedrive"]), { now, env });
 const gmail = () => googleGmailAdapter(account(["gmail"]), { now, env });
-const omail = () => outlookMailAdapter(account(["outlook_mail"], { mail_folders: ["inbox"] }), { now, env });
+// The mail adapter reads its folders' cursors itself: they name every folder ever synced.
+const mailCursors = { query: async (sql: string) => ({ rows: sql.includes("FROM connector_cursors") ? [{ stream: "outlook_mail:inbox", cursor: JSON.stringify(MAIL) }] : [] }) } as unknown as Engine;
+const omail = () => outlookMailAdapter(account(["outlook_mail"], { mail_folders: ["inbox"] }), { now, env, engine: mailCursors });
 const chat = () => teamsChatAdapter(account(["teams_chat"]), { now, env });
 const transcripts = () => teamsTranscriptsAdapter(account(["teams_transcripts"]), { now, env });
 const slack = () => slackAdapter(account(["channels"], { channels: ["C0AAAAAAA"] }), { now, env });

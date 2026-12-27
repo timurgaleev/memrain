@@ -82,7 +82,8 @@ describe("how far back: every service", () => {
     expect((await owner(await account("google", "drive"))).body.error).toBe("no_history");
   });
 
-  for (const [p, s] of BY_DATE.filter(([, name]) => name !== "gmail")) it(`${p} ${s}: the owner's longer choice needs the passkey, the settings it was made from and a named keep time`, async () => {
+  // The mail services are saved from their count: admin_mail_history and connectors_outlook_folders.
+  for (const [p, s] of BY_DATE.filter(([, name]) => name !== "gmail" && name !== "outlook_mail")) it(`${p} ${s}: the owner's longer choice needs the passkey, the settings it was made from and a named keep time`, async () => {
     const id = await account(p, s);
     const now = (await owner(id)).body;
     expect(now).toMatchObject({ counted: false, loading: false, fixed: false, reached: null });

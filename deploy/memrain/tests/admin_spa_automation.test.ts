@@ -28,8 +28,6 @@ import {
   disconnectConsentNote,
   exclusiveServices,
   grantNote,
-  hasCalendarPicker,
-  hasSitePicker,
   lastRunText,
   providerLabel,
   initialServices,
@@ -47,7 +45,7 @@ import {
   type ConnectorAccountView,
   type DaemonView,
 } from "../admin/src/lib/automation.ts";
-import { GITHUB_TOKEN_URL, hasRepoPicker, keyPanelView } from "../admin/src/lib/automation.ts";
+import { GITHUB_TOKEN_URL, keyPanelView } from "../admin/src/lib/automation.ts";
 
 const base: ConnectorAccountView = {
   id: "a1", source_id: "inbox", provider: "google", services: ["calendar"], account_label: "owner@example.test", member_id: null, owner_name: null,
@@ -245,22 +243,6 @@ describe("Microsoft service labels and the tenant field", () => {
   });
 });
 
-describe("hasCalendarPicker", () => {
-  it("offers the calendar picker for a connected Google Calendar account while connectors are on", () => {
-    expect(hasCalendarPicker(base, true)).toBe(true);
-    expect(hasCalendarPicker(base, false)).toBe(false);
-    expect(hasCalendarPicker({ ...base, status: "needs_reconnect" }, true)).toBe(false);
-    expect(hasCalendarPicker({ ...base, provider: "fireflies", services: ["fireflies"] }, true)).toBe(false);
-    expect(hasCalendarPicker({ ...base, services: ["mail"] }, true)).toBe(false);
-  });
-
-  it("offers it for a connected Outlook calendar account too", () => {
-    expect(hasCalendarPicker({ ...base, provider: "microsoft", services: ["outlook_calendar"] }, true)).toBe(true);
-    expect(hasCalendarPicker({ ...base, provider: "microsoft" }, true)).toBe(false);
-    expect(hasCalendarPicker({ ...base, provider: "microsoft", services: ["outlook_mail"] }, true)).toBe(false);
-  });
-});
-
 describe("routes", () => {
   it("knows the three automation pages", () => {
     for (const name of ["connections", "autonomy", "approvals"] as const) {
@@ -376,16 +358,14 @@ describe("microsoft file services", () => {
   };
   const drive = { ...base, provider: "microsoft", source_id: "work-sharepoint", services: ["sharepoint"], status: "active" as const };
 
-  // Value: protects=OneDrive and SharePoint can be ticked together into one drive source, and the site picker
-  // shows for any account that reads SharePoint; fails_when=ticking one unticks the other, or OneDrive hides sites.
-  it("ticks OneDrive and SharePoint together, and shows the site picker for any account reading SharePoint", () => {
+  // Value: protects=OneDrive and SharePoint can be ticked together into one drive source; fails_when=ticking one
+  // unticks the other.
+  it("ticks OneDrive and SharePoint together", () => {
     expect(exclusiveServices(microsoft)).toBe(false);
     const one = toggleService(microsoft, initialServices(microsoft), "onedrive", true);
     expect(one).toEqual(["onedrive"]);
     expect(toggleService(microsoft, one, "sharepoint", true)).toEqual(["onedrive", "sharepoint"]);
     expect(sourcesFor(microsoft.service_kinds, ["onedrive", "sharepoint"], [{ id: "work-sharepoint", kind: "drive" }, { id: "work-mail", kind: "mailbox" }]).map((s) => s.id)).toEqual(["work-sharepoint"]);
-    expect(hasSitePicker({ ...drive, services: ["onedrive", "sharepoint"] }, true)).toBe(true);
-    expect(hasSitePicker({ ...drive, services: ["onedrive"] }, true)).toBe(false);
   });
 
   // Value: protects=a file account offers to add the file service it lacks, under plain names; fails_when=the row
@@ -639,19 +619,13 @@ describe("GitHub on the Connections page", () => {
   const github = { id: "github", services: ["github"], service_kinds: { github: ["github"] }, auth: "api_key" as const };
 
   // Value: protects=T6.3 /admin: the GitHub panel offers a Connect GitHub button that opens GitHub's own token page,
-  // a token field and a save, and the owner's own GitHub account gets a repository picker, a member's never; fails_when=
-  // the button is missing, points off GitHub, or the owner can open a member's repositories.
-  it("offers Connect GitHub, a token field and the repository picker on the owner's own account", () => {
+  // a token field and a save; fails_when=the button is missing or points off GitHub.
+  it("offers Connect GitHub and a token field", () => {
     expect(keyPanelView(github)).toEqual({
       label: "GitHub fine-grained token", connect: "Connect GitHub", tokenUrl: GITHUB_TOKEN_URL, submit: "Save GitHub token", placeholder: "github_pat_…",
     });
     expect(GITHUB_TOKEN_URL).toBe(`${["https://github.com", "settings", "personal-access-tokens"].join("/")}/new`);
     expect(keyPanelView({ ...github, id: "fireflies" })).toMatchObject({ tokenUrl: null, label: "Fireflies API key" });
-    const owners: ConnectorAccountView = { ...base, provider: "github", services: ["github"], account_label: "owner-gh", source_id: "gh-owner" };
-    expect(hasRepoPicker(owners, true)).toBe(true);
-    expect(hasRepoPicker(owners, false)).toBe(false);
-    expect(hasRepoPicker({ ...owners, member_id: "alice" }, true)).toBe(false);
-    expect(hasRepoPicker({ ...owners, status: "needs_reconnect" }, true)).toBe(false);
     expect(providerLabel("github")).toBe("GitHub");
     expect(serviceLabel("github", "github")).toBe("Issues and pull requests");
     expect(connectorErrorCopy("key_kind")).toContain("fine-grained");

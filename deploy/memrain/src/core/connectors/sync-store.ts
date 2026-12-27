@@ -19,6 +19,11 @@
  *     owner), `retention_confirmed` (the owner said yes; the next sweep
  *     deletes it) and `retention_kept` (the owner said no; sweeps leave it
  *     until the item changes upstream, which clears every hold).
+ *
+ * `last_error` of a stored item can also say what became of the container it
+ * lies in (a chat, a calendar, a shared drive), see containers.ts:
+ * `left_out_kept`, `left_out_removed` (`left_out_removed_retained` for a page
+ * that was `retention_kept`) and `left_out_back`.
  */
 import { createHash } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
@@ -35,6 +40,17 @@ export const RETENTION_KEPT = "retention_kept";
 export const RETENTION_STATES: readonly string[] = [RETENTION_HELD, RETENTION_CONFIRMED, RETENTION_KEPT];
 /** Every hold that is not an item failing: none of these is retried, counted as held, or a hold code. */
 export const DELETION_STATES: readonly string[] = [DELETE_PENDING, MASS_DELETE, DELETE_CONFIRMED, DELETE_APPLYING, ...RETENTION_STATES];
+
+/** The item's container is left out and its page stays: what is not read any more is never taken for deleted. */
+export const LEFT_OUT_KEPT = "left_out_kept";
+/** The item's container was left out and its page removed with it, for as long as the person does not take it back. */
+export const LEFT_OUT_REMOVED = "left_out_removed";
+/** The same, of a page the person had said to keep past its window (`retention_kept`): that is said again when it comes back. */
+export const LEFT_OUT_REMOVED_RETAINED = "left_out_removed_retained";
+/** The marks of an item whose container is left out, in SQL. */
+export const LEFT_OUT_MARKS = `'${LEFT_OUT_KEPT}', '${LEFT_OUT_REMOVED}', '${LEFT_OUT_REMOVED_RETAINED}'`;
+/** The container is read again: the next run brings the page back before it reads anything (restoreTakenBack). */
+export const LEFT_OUT_BACK = "left_out_back";
 
 /** The account's current scope revision, in SQL; $1 is the account id. */
 // scope: operator-only the sync worker and the operator's folder routes name the account by its own id
@@ -118,7 +134,7 @@ function toItem(r: RawItemRow): ItemRow {
 }
 
 /** The `last_error` of a stored item whose links and enrichment have not run through: a run cut off there does them again. */
-const ENRICH_PENDING = "enrich pending";
+export const ENRICH_PENDING = "enrich pending";
 
 const ITEM_COLS = `external_id, external_version, page_slug, dedupe_key, content_hash, deleted_upstream_at,
                    fail_count, held_reason, held_until, (last_error IS NOT DISTINCT FROM '${ENRICH_PENDING}') AS enrich_pending`;
@@ -289,7 +305,11 @@ export interface SettledItem {
   takesPage?: boolean;
 }
 
-/** The item is in the brain as `pageSlug`: clear its failures, hold and any deletion. */
+/**
+ * The item is in the brain as `pageSlug`: clear its failures, hold and any
+ * deletion. Written again without a change of its own (the same version, or
+ * one forgotten here), it stays `retention_kept`.
+ */
 export async function recordItemSettled(engine: Engine, s: SettledItem): Promise<void> {
   await engine.query(
     // One statement, so the page always has one writer on record, and an event without another copy costs nothing more.
@@ -307,7 +327,9 @@ export async function recordItemSettled(engine: Engine, s: SettledItem): Promise
                           AND connector_items.external_version IS NOT DISTINCT FROM EXCLUDED.external_version
                          THEN connector_items.fail_count ELSE 0 END,
        last_error = EXCLUDED.last_error,
-       held_reason = CASE WHEN $9 THEN connector_items.held_reason END,
+       held_reason = CASE WHEN $9 OR (connector_items.held_reason = '${RETENTION_KEPT}'
+                                     AND COALESCE(connector_items.external_version = EXCLUDED.external_version, connector_items.external_version IS NULL))
+                          THEN connector_items.held_reason END,
        held_until = CASE WHEN $9 THEN connector_items.held_until END`,
     [s.accountId, s.externalId, s.version, s.pageSlug, s.dedupeKey, s.contentHash, s.now.toISOString(), s.linksPending === true ? ENRICH_PENDING : null, s.keepHold === true, s.takesPage === true],
   );
@@ -399,9 +421,13 @@ export interface FailureOutcome {
 
 /**
  * Count one failed run for the item. A new version starts the count over and
- * drops an old hold. At `ITEM_HOLD_AFTER` the item is held with a back-off;
+ * drops an old hold (as in recordItemSettled, a version forgotten here is not
+ * a new one to `retention_kept`). At `ITEM_HOLD_AFTER` the item is held with a back-off;
  * `holdNow` holds at once (a refusal no retry can change). `refused` leaves
- * the next try to the owner (HOLD_RETRY_MAX).
+ * the next try to the owner (HOLD_RETRY_MAX). An item marked left out loses
+ * the mark: what a run still fetches lies in a container it reads (a file
+ * moved to another drive). Only `enrich_failed` comes after the item was
+ * settled, outside the run's fence: a mark it finds is newer, and stands.
  */
 export async function recordItemFailure(
   engine: Engine,
@@ -414,14 +440,18 @@ export async function recordItemFailure(
        fail_count = CASE WHEN connector_items.external_version IS NOT DISTINCT FROM EXCLUDED.external_version
                          THEN connector_items.fail_count + 1 ELSE 1 END,
        held_reason = CASE WHEN connector_items.external_version IS NOT DISTINCT FROM EXCLUDED.external_version
+                            OR (connector_items.held_reason = '${RETENTION_KEPT}' AND connector_items.external_version IS NULL)
                           THEN connector_items.held_reason ELSE NULL END,
        held_until = CASE WHEN connector_items.external_version IS NOT DISTINCT FROM EXCLUDED.external_version
                          THEN connector_items.held_until ELSE NULL END,
        external_version = EXCLUDED.external_version,
        last_error = EXCLUDED.last_error, last_seen_at = EXCLUDED.last_seen_at
+     WHERE NOT $6::boolean OR connector_items.last_error IS NULL OR connector_items.last_error NOT IN (${LEFT_OUT_MARKS})
      RETURNING fail_count`,
-    [f.accountId, f.externalId, f.version, f.message.slice(0, 500), f.now.toISOString()],
+    [f.accountId, f.externalId, f.version, f.message.slice(0, 500), f.now.toISOString(), f.code === "enrich_failed"],
   );
+  // Left out while the run worked on it: what the person chose for its page stands.
+  if (r.rows.length === 0) return { failCount: 0, held: true };
   const failCount = Number(r.rows[0]!.fail_count);
   if (f.holdNow !== true && failCount < ITEM_HOLD_AFTER) return { failCount, held: false };
   await engine.query(
@@ -435,11 +465,14 @@ export async function recordItemFailure(
  * Hold upstream deletions caused by the scope (a file moved into an excluded
  * folder) for the owner, tagged with scope change `revision`, like the relist
  * of that change does: they wait for its confirm, never for the guard's count.
+ * The folder lies in a drive the run reads, so a mark that the item's container
+ * is left out is over (recordItemFailure).
  */
 export async function markScopeHeld(engine: Engine, accountId: string, externalIds: readonly string[], now: Date, revision: number): Promise<number> {
   if (externalIds.length === 0) return 0;
   const r = await engine.query<{ external_id: string }>(
-    `UPDATE connector_items SET deleted_upstream_at = $3, held_reason = '${MASS_DELETE}', held_until = NULL, scope_revision = $4
+    `UPDATE connector_items SET deleted_upstream_at = $3, held_reason = '${MASS_DELETE}', held_until = NULL, scope_revision = $4,
+            last_error = CASE WHEN last_error IN (${LEFT_OUT_MARKS}) THEN NULL ELSE last_error END
       WHERE account_id = $1 AND external_id = ANY($2::text[]) AND deleted_upstream_at IS NULL AND page_slug IS NOT NULL
       RETURNING external_id`,
     [accountId, [...externalIds], now.toISOString(), revision],
@@ -447,12 +480,13 @@ export async function markScopeHeld(engine: Engine, accountId: string, externalI
   return r.rows.length;
 }
 
-/** Record upstream deletions as pending. Unknown ids and rows already deleted are ignored. */
+/** Record upstream deletions as pending. Unknown ids, rows already deleted and pages kept from a container left out are ignored. */
 export async function markDeletesPending(engine: Engine, accountId: string, externalIds: readonly string[], now: Date): Promise<number> {
   if (externalIds.length === 0) return 0;
   const r = await engine.query<{ external_id: string }>(
     `UPDATE connector_items SET deleted_upstream_at = $3, held_reason = '${DELETE_PENDING}', held_until = NULL, scope_revision = NULL
       WHERE account_id = $1 AND external_id = ANY($2::text[]) AND deleted_upstream_at IS NULL
+        AND last_error IS DISTINCT FROM '${LEFT_OUT_KEPT}'
       RETURNING external_id`,
     [accountId, [...externalIds], now.toISOString()],
   );
@@ -465,7 +499,8 @@ export async function markDeletesPending(engine: Engine, accountId: string, exte
  * Every item a listing returns is touched, a held or failing one included
  * (the engine marks a held item seen while it waits out its back-off, and a
  * failure records the time it was seen), so an item left untouched was not
- * listed, held or not. An item that never made a page is never taken for gone.
+ * listed, held or not. An item that never made a page is never taken for gone,
+ * nor one of a container that is left out with its pages kept.
  * The caller runs this only for a complete listing, and the deletions it
  * records still pass the mass-delete guard. After a scope change of
  * `scopeRevision` they skip the guard's count and are held for the owner at
@@ -482,7 +517,7 @@ export async function markUnseenDeletesPending(
     // scope: operator-only the sync worker reads the pages of the one account it syncs
     `UPDATE connector_items SET deleted_upstream_at = $4, held_reason = $5, held_until = NULL, scope_revision = $6
       WHERE account_id = $1 AND left(external_id, length($2::text)) = $2::text AND last_seen_at < $3
-        AND deleted_upstream_at IS NULL AND page_slug IS NOT NULL
+        AND deleted_upstream_at IS NULL AND page_slug IS NOT NULL AND last_error IS DISTINCT FROM '${LEFT_OUT_KEPT}'
         AND ($7::text IS NULL OR EXISTS (
           SELECT 1 FROM pages p WHERE p.slug = connector_items.page_slug
             AND (p.compiled_truth->>'last_activity_at' IS NULL OR p.compiled_truth->>'last_activity_at' >= $7::text)))
@@ -628,7 +663,7 @@ export async function heldDeleteCount(engine: Engine, accountId: string): Promis
 }
 
 /** The mass-delete notice closes once no deletion of the account waits for the owner, a scope change's included. */
-async function resolveHeldNotice(engine: Engine, accountId: string): Promise<void> {
+export async function resolveHeldNotice(engine: Engine, accountId: string): Promise<void> {
   const r = await engine.query<{ n: number | string }>(
     `SELECT COUNT(*)::int AS n FROM connector_items WHERE account_id = $1 AND held_reason IN ('${MASS_DELETE}', '${RETENTION_HELD}')`,
     [accountId],

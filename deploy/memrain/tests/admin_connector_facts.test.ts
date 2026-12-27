@@ -171,18 +171,16 @@ describe("fact extraction on a connector account", () => {
     expect(await row(id)).toMatchObject({ on: true, cap: 1 });
   });
 
-  // Value: protects=SharePoint documents are not offered for facts while an unticked site cannot be told; fails_when=
-  // the switch turns on and reads nothing, or the reason is missing.
-  it("does not offer an account that reads only SharePoint", async () => {
+  it("offers an account that reads only SharePoint, as it does other documents", async () => {
     const id = await account("files", ["sharepoint"]);
-    expect(((await (await admin("GET", facts(id))).json()) as { refusal: string }).refusal).toContain("SharePoint");
-    expect((await admin("POST", facts(id), { enable: true, cap_usd: 1, documents: true })).status).toBe(409);
-    expect((await row(id)).on).toBe(false);
+    expect(await (await admin("GET", facts(id))).json()).toMatchObject({ refusal: null });
+    expect((await admin("POST", facts(id), { enable: true, cap_usd: 1, documents: true })).status).toBe(200);
+    expect((await row(id)).on).toBe(true);
   });
 
   // Value: protects=an account whose items are never read for facts says so instead of offering a paid switch;
-  // fails_when=a GitHub or contacts account shows the switch, or can be turned on; why_new=only calendars and
-  // SharePoint were covered; seam=none
+  // fails_when=a GitHub or contacts account shows the switch, or can be turned on; why_new=only calendars were
+  // covered; seam=none
   it("does not offer a GitHub or a contacts account", async () => {
     for (const [source, services, why] of [
       ["code", ["github"], "issues and pull requests are not read for facts; they stay searchable"],

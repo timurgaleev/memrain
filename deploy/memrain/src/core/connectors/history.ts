@@ -13,6 +13,8 @@ import type { Engine } from "../engine/interface.ts";
 import type { ConnectorAccount } from "./accounts.ts";
 import { reopenDeletedMail, mailHistoryState } from "./google/gmail-widen.ts";
 import { GMAIL_HISTORY_DAYS, GOOGLE_GMAIL_SERVICE, gmailHistoryDays } from "./google/gmail.ts";
+import { OUTLOOK_MAIL_SERVICE } from "./microsoft/mail.ts";
+import { folderOfStream, OUTLOOK_CHECK_STREAM, outlookFolderRef, parseFolderCheck } from "./microsoft/mail-folders.ts";
 import { accountCursors, currentCursor, HISTORY_FROM, historyFrom, historyLow, keepEdge, olderCursorOf, olderStream } from "./older.ts";
 import type { HistoryWindow, ProviderRegistry } from "./providers.ts";
 import { accountKeepDays, GMAIL_RETENTION_DAYS, retentionDays } from "./retention.ts";
@@ -50,6 +52,11 @@ export function historyWindow(account: Pick<ConnectorAccount, "provider" | "serv
 }
 
 export const isGmail = (account: Pick<ConnectorAccount, "services">): boolean => account.services.includes(GOOGLE_GMAIL_SERVICE);
+
+export const isOutlookMail = (account: Pick<ConnectorAccount, "services">): boolean => account.services.includes(OUTLOOK_MAIL_SERVICE);
+
+/** Whether the mail a longer history adds is counted before it is loaded. */
+export const countsMail = (account: Pick<ConnectorAccount, "services">): boolean => isGmail(account) || isOutlookMail(account);
 
 const defaultDays = (account: ConnectorAccount, w: HistoryWindow): number => {
   const set = account.config["history_days"];
@@ -89,7 +96,10 @@ async function loadedBack(engine: Engine, account: ConnectorAccount, w: HistoryW
   const known = [...cursors.keys()].filter((s) => !s.startsWith(olderStream("")));
   const named = new Set(adapter.streams(toSyncAccount(account)));
   // Streams found at the provider (every Slack conversation) are known here by their cursors.
-  const streams = adapter.discoverStreams === undefined ? known.filter((s) => named.has(s)) : known;
+  // A chosen mail folder deleted in Outlook has nothing to wait for; it goes on if it is restored.
+  const { gone } = parseFolderCheck(cursors.get(OUTLOOK_CHECK_STREAM) ?? null);
+  const streams = (adapter.discoverStreams === undefined ? known.filter((s) => named.has(s)) : known)
+    .filter((s) => !gone.includes(outlookFolderRef(folderOfStream(s) ?? "")));
   const low = historyLow(account, w.kind, at.env, at.now);
   const edge = keepEdge(account, w.kind, at.env, at.now);
   let from: number | null = null;

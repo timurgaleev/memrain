@@ -19,7 +19,8 @@
  *             decided first.
  *
  * The list holds addresses or `@domain` entries, split by commas, spaces or
- * new lines; `#` starts a comment.
+ * new lines; `#` starts a comment. An address that does not parse counts by
+ * its domain (readAddresses).
  */
 import type { Engine } from "../engine/interface.ts";
 import { normalizeAlias } from "../page-aliases.ts";
@@ -80,10 +81,34 @@ export function privateSendersFromEnv(env: NodeJS.ProcessEnv): PrivateSenders | 
   return list.addresses.size + list.domains.size === 0 ? null : list;
 }
 
+/**
+ * The addresses in a header value, lowercased, and the domain of every token
+ * with an `@` that is not one address (`"a b"@c.example`, `a@b@c.example`),
+ * "" when it has none. Linear: single separators, no backtracking.
+ */
+export function readAddresses(text: string): { addresses: string[]; unread: string[] } {
+  const out = { addresses: [] as string[], unread: [] as string[] };
+  // Quotes around a local part without spaces say nothing. No apostrophe among the separators: o'brien@… is valid.
+  for (const raw of text.toLowerCase().replace(/"([^"\s]*)"@/g, "$1@").split(/[\s<>,;"()]/)) {
+    if (!raw.includes("@")) continue;
+    const token = raw.replace(/^'/, "").replace(/'$/, "");
+    const at = token.lastIndexOf("@");
+    const rest = token.slice(at + 1);
+    const domain = /^[\p{L}\p{N}\p{M}_-]+(?:\.[\p{L}\p{N}\p{M}_-]+)*/u.exec(rest)?.[0] ?? "";
+    if (at > 0 && token.indexOf("@") === at && domain !== "" && domain === rest.replace(/\.$/, "")) out.addresses.push(token.slice(0, at + 1) + domain);
+    else out.unread.push(domain);
+  }
+  return out;
+}
+
+/** Whether the list names one of the addresses, or the domain of one that does not parse. */
+export function namesPrivate(read: { addresses: readonly string[]; unread: readonly string[] }, list: PrivateSenders): boolean {
+  return read.addresses.some(a => list.addresses.has(a) || list.domains.has(a.slice(a.lastIndexOf("@") + 1))) || read.unread.some(d => list.domains.has(d));
+}
+
 export function isPrivateParticipant(p: Person, list: PrivateSenders): boolean {
-  const address = (p.email ?? "").trim().toLowerCase();
-  const at = address.lastIndexOf("@");
-  return at > 0 && (list.addresses.has(address) || list.domains.has(address.slice(at + 1)));
+  const written = p.email ?? p.unread ?? "";
+  return list.addresses.has(written.trim().toLowerCase()) || namesPrivate(readAddresses(written), list);
 }
 
 function address(p: Person | null | undefined): string {

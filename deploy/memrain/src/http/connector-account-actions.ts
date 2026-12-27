@@ -38,7 +38,7 @@ const json = (body: unknown, status = 200) => Response.json(body, { status, head
 
 export const ACCOUNT_NOT_FOUND = { error: "account_not_found" };
 export const STALE_PREVIEW = { error: "stale_preview", message: "The held items changed since this was shown; check the count again." };
-const SHARED_OWNER = {
+export const SHARED_OWNER = {
   error: "shared_owner",
   message: "Another account in this source writes pages under the same name, so they cannot be told apart. Remove that account first.",
 };
@@ -117,7 +117,7 @@ function dataScope(account: ConnectorAccount) {
  * the scope cannot tell apart, so deleting by it would take that account's
  * pages too.
  */
-async function sharesOwner(engine: Engine, account: ConnectorAccount, ref: string): Promise<boolean> {
+export async function sharesOwner(engine: Engine, account: ConnectorAccount, ref = dataScope(account).accountRef): Promise<boolean> {
   return (await listAccounts(engine, { sourceId: account.source_id }))
     .some((other) => other.id !== account.id && accountRef(other.account_label, other.provider, refScope(other.config)) === ref);
 }

@@ -82,8 +82,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(text).not.toContain(GOOGLE_REFRESH_TOKEN);
       expect(JSON.parse(text)).toEqual({
         calendars: [
-          { id: OWNER, summary: OWNER, primary: true, access_role: "owner", selected: true },
-          { id: TEAM, summary: "Team", primary: false, access_role: "reader", selected: true },
+          { id: OWNER, summary: OWNER, primary: true, access_role: "owner", selected: true, listed: true },
+          { id: TEAM, summary: "Team", primary: false, access_role: "reader", selected: true, listed: true },
         ],
       });
       expect(w.calls.some(c => c.url.pathname === "/calendar/v3/users/me/calendarList")).toBe(true);
@@ -103,6 +103,25 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       // Unselecting everything leaves primary alone.
       await call(post(`/admin/api/connectors/accounts/${account.id}/calendars`, { calendars: [] }), deps(db.storage, world()));
       expect((await getAccount(e, account.id))!.config).toEqual({ keep: "me", calendars: [], history_days: 365 });
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a saved calendar Google leaves out of its list for a while; fails_when=saving another choice drops
+  // it, so it silently stops syncing.
+  it("keeps a saved calendar the list does not show until it is unticked", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const away = "away0abc@group.calendar.google.com";
+      const account = await googleAccount(e, { calendars: [away] });
+      const path = `/admin/api/connectors/accounts/${account.id}/calendars`;
+      const { calendars } = await (await call(get(path), deps(db.storage, world()))).json() as { calendars: unknown[] };
+      expect(calendars).toContainEqual({ id: away, summary: away, primary: false, access_role: null, selected: true, listed: false });
+      await call(post(path, { calendars: [TEAM] }), deps(db.storage, world()));
+      expect((await getAccount(e, account.id))!.config).toEqual({ calendars: [TEAM, away] });
+      expect((await call(post(path, { calendars: [TEAM], untick: "all" }), deps(db.storage, world()))).status).toBe(400);
+      await call(post(path, { calendars: [TEAM], untick: [away] }), deps(db.storage, world()));
+      expect((await getAccount(e, account.id))!.config).toEqual({ calendars: [TEAM] });
     } finally { await db.close(); }
   });
 

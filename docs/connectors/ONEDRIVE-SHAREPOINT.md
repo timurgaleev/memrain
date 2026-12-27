@@ -195,9 +195,9 @@ there; saving never drops it on its own.
 
 Every run resolves the chosen sites to their document libraries again, so a
 library added to a chosen site is picked up. A chosen site Graph no longer
-finds is skipped with a warning in the log. Unticking a site stops its sync;
-the pages already synced from it stay until you delete the account's data
-from the Sources page.
+finds is skipped with a warning in the log. Unticking a site stops its sync.
+Choose whether the pages already synced from it stay or are removed
+([how that works](./ENABLE.md#leave-something-out-of-an-account)).
 
 For automation, the picker writes the account setting `sharepoint_sites`
 (its `config`), the list of sites whose document libraries are read. Each
@@ -226,6 +226,27 @@ the libraries back until it is through.
 
 The site list is fetched only when the picker opens, and kept for 10 minutes
 per account. A sync never lists sites: it reads only the ones saved.
+
+### Leave folders out
+
+You can leave out up to 200 folders of OneDrive and of the libraries of your
+chosen sites (account setting `ms_excluded_folders`). Everything inside a folder
+you leave out goes with it.
+
+1. On the **Sources** page, open **Manage** on the account and open its folders.
+   Choose OneDrive or a library, then browse to the folder.
+2. Tick the folders to leave out and save. Memrain lists the drives again.
+3. When that is done, the same place shows how many stored files the change
+   removes. Nothing is removed until you confirm that number.
+
+Until you confirm, those files stay in search. To keep them, untick the folder
+and save. A folder you take back is listed and read again. A file moved into a
+left-out folder leaves the brain the same way as one you deleted, and one moved
+out of it is read. No file of the account is read for facts until its drive was
+listed under the new choice.
+
+If a chosen site no longer exists at Microsoft and had a folder left out, untick
+that site. Until you do, the count does not appear and facts stay paused.
 
 ## Turning it off
 

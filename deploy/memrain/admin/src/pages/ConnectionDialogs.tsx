@@ -1,32 +1,14 @@
-import { useEffect, useId, useState } from "react";
+import { useId, useState } from "react";
 import { automationApi } from "../api-automation.ts";
 import { Dialog } from "../components/Dialog.tsx";
 import { Section } from "../components/Tile.tsx";
 import { useAsync } from "../hooks.ts";
-import { ApiError } from "../lib/passkey-fetch.ts";
 import { fmtInt } from "../lib/format.ts";
-import { confirmMatches, deleteOutcome, disconnectConsentNote, providerLabel, type ConnectorAccountView, type DataPreview } from "../lib/automation.ts";
-import { actionError } from "./connection-actions.ts";
-
-function NameConfirm({ label, value, onChange }: { label: string; value: string; onChange: (v: string) => void }) {
-  const id = useId();
-  return (
-    <div className="confirm-field">
-      <label htmlFor={id}>Type the account name to confirm</label>
-      <p className="hint" id={`${id}-hint`}>It is <span className="mono">{label}</span>.</p>
-      <input
-        id={id}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        autoComplete="off"
-        spellCheck={false}
-        aria-describedby={`${id}-hint`}
-      />
-    </div>
-  );
-}
-
-const plural = (n: number, one: string, many: string) => `${fmtInt(n)} ${n === 1 ? one : many}`;
+import { confirmMatches, plural } from "../lib/accounts.ts";
+import { disconnectConsentNote, providerLabel, type ConnectorAccountView } from "../lib/automation.ts";
+import { DeleteDataDialog } from "../components/account/DeleteDataDialog.tsx";
+import { NameConfirm } from "../components/account/NameConfirm.tsx";
+import { actionError, kindOf, OWNER_CALLS, picked } from "./connection-actions.ts";
 
 /**
  * Disconnect: revoke upstream, drop the credential, keep the pages. With the
@@ -54,7 +36,9 @@ export function DisconnectDialog({ account, canRevoke, onClose, onDone, onChange
   if (next) {
     return (
       <DeleteDataDialog
-        account={account}
+        account={picked(account)}
+        kind={kindOf(account)}
+        calls={OWNER_CALLS}
         initialName={typed}
         lead={next.kept
           ? `${providerLabel(account.provider)} did not confirm the revoke, so the credential is kept for another Disconnect. Its pages can still be deleted.`
@@ -115,87 +99,6 @@ export function DisconnectDialog({ account, canRevoke, onClose, onDone, onChange
         <button className="btn btn-danger" disabled={busy || !confirmMatches(typed, account.account_label)} onClick={submit}>
           {busy ? "Disconnecting…" : "Disconnect"}
         </button>
-      </div>
-    </Dialog>
-  );
-}
-
-/**
- * Delete everything a disconnected account brought in. The counts come from a
- * preview, and the delete carries the preview's hash: if the data changed in
- * between, the server refuses and the dialog shows the new counts.
- */
-export function DeleteDataDialog({ account, initialName, lead, onClose, onDone }: {
-  account: ConnectorAccountView;
-  initialName: string;
-  lead?: string;
-  onClose: () => void;
-  onDone: (message: string) => void;
-}) {
-  const [typed, setTyped] = useState(initialName);
-  const [preview, setPreview] = useState<DataPreview | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-
-  const load = async () => {
-    setPreview(null);
-    try {
-      setPreview(await automationApi.preview(account.id));
-    } catch (e) {
-      setError(actionError(e));
-    }
-  };
-  useEffect(() => { void load(); }, [account.id]);
-
-  const submit = async () => {
-    if (!preview) return;
-    setBusy(true);
-    setError("");
-    try {
-      const r = await automationApi.deleteData(account.id, typed, preview.plan_hash);
-      const outcome = deleteOutcome(r, account.account_label);
-      if (outcome.done) {
-        onDone(outcome.message);
-      } else {
-        // The pages edited after the preview are still there: stay open on a fresh preview of them.
-        setError(outcome.message);
-        void load();
-      }
-    } catch (e) {
-      setError(actionError(e));
-      if (e instanceof ApiError && e.code === "conflict") void load();
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  return (
-    <Dialog title={`Delete everything from ${account.account_label}?`} onClose={onClose}>
-      {lead && <p className="dialog-text">{lead}</p>}
-      {preview === null ? (
-        error ? null : <div className="skeleton" aria-busy="true" aria-label="Counting what would be deleted"><span /><span /></div>
-      ) : (
-        <>
-          <p className="dialog-text">
-            {preview.pages === 0 ? "Nothing this account brought in is left in the brain." : "This cannot be undone. It removes:"}
-          </p>
-          <dl className="kv preview-counts">
-            <dt>Pages</dt><dd className="num">{plural(preview.pages, "page", "pages")}</dd>
-            <dt>Chunks and vectors</dt><dd className="num">{fmtInt(preview.chunks)}</dd>
-            <dt>Facts</dt><dd className="num">{fmtInt(preview.facts)}</dd>
-            <dt>Timeline events</dt><dd className="num">{fmtInt(preview.timeline_events)}</dd>
-          </dl>
-          <NameConfirm label={account.account_label} value={typed} onChange={setTyped} />
-        </>
-      )}
-      {error && <p className="error-text dialog-error" role="alert">{error}</p>}
-      <div className="dialog-actions">
-        <button className="btn btn-secondary" onClick={onClose}>{preview?.pages === 0 ? "Close" : "Cancel"}</button>
-        {preview !== null && preview.pages > 0 && (
-          <button className="btn btn-danger" disabled={busy || !confirmMatches(typed, account.account_label)} onClick={submit}>
-            {busy ? "Deleting…" : `Delete ${plural(preview.pages, "page", "pages")}`}
-          </button>
-        )}
       </div>
     </Dialog>
   );

@@ -7,7 +7,7 @@
  * per account (`connector_accounts.facts_extraction`, migration 196) with its
  * own daily dollar cap (`facts_cap_usd_daily`, at most $20): `memrain
  * connectors facts <account> --enable --cap <usd> --apply`. Calendar pages are
- * never read. Of a file account (Google Drive, OneDrive) only
+ * never read. Of a file account (Google Drive, OneDrive, SharePoint) only
  * documents people write are read (CONNECTOR_FACTS_FILE_FORMATS), each up to
  * CONNECTOR_FACTS_FILE_WINDOWS windows from its start.
  *
@@ -17,6 +17,10 @@
  * account's sync (`connector:<account>`), and the brain-wide daily cap still
  * binds. Every call holds its worst case before it is sent, so two runs at
  * once stay inside the cap. Haiku by default (MEMRAIN_CONNECTOR_FACTS_MODEL).
+ *
+ * Order: accounts take turns of CONNECTOR_FACTS_TURN_PAGES paid pages, the one
+ * read longest ago first, until every account is done, the money ends or
+ * CONNECTOR_FACTS_RUN_MS passed.
  *
  * Per account and run: at most CONNECTOR_FACTS_PAGE_LIMIT pages, newest first,
  * mapped to the account through connector_items. A page two accounts map is
@@ -41,8 +45,11 @@ import { brainDailyCapUsd, daySpendUsd, paidPathWallet, runInWallet, runWithSpen
 import { FACTS_EXTRACT_VERSION, factsExtractionEnabled, factsMaxWindows } from "../facts-extract.ts";
 import { copyScanVersion, DOCUMENT_PAGE_TYPE, DOCUMENT_READ_VERSIONS, documentHasNoText, documentParts, FACTS_DOCUMENT_VERSION, readCopyOf, recordEarlierTexts, scanCountsSql } from "../facts-document.ts";
 import { modelReadablePageSql } from "../model-read-opt-out.ts";
-import { DRIVE_STREAM, driveSeenSince } from "../connectors/google/drive.ts";
-import { readCursor } from "../connectors/sync-store.ts";
+import { DRIVE_STREAM, driveSeenSince, GOOGLE_DRIVE_SERVICE } from "../connectors/google/drive.ts";
+import { microsoftScopeSeenSince, ONEDRIVE_SERVICE, SHAREPOINT_SERVICE } from "../connectors/microsoft/drive.ts";
+import { OUTLOOK_MAIL_SERVICE } from "../connectors/microsoft/mail.ts";
+import { OUTLOOK_CHECK_STREAM, parseFolderCheck } from "../connectors/microsoft/mail-folders.ts";
+import { LEFT_OUT_KEPT, readCursor } from "../connectors/sync-store.ts";
 import { DEFAULT_HAIKU_MODEL } from "../llm/haiku.ts";
 import type { SonnetFn } from "../llm/sonnet.ts";
 import { PAGE_MIRROR_PATH_SQL, notSynthesizedPageSql, pageSourcePath } from "../page-index.ts";
@@ -55,6 +62,16 @@ import { phaseFenceCheck } from "./phase-context.ts";
 
 /** Pages one account may have read per run; the rest wait for the next run. */
 export const CONNECTOR_FACTS_PAGE_LIMIT = 50;
+
+/** Paid pages one account has read before the next account's turn. */
+export const CONNECTOR_FACTS_TURN_PAGES = 5;
+
+/**
+ * No turn starts after this long; who was not reached is first in the next run.
+ * shortcut: a constant under the cycle's 15-minute phase limit; read
+ * MEMRAIN_CYCLE_PHASE_TIMEOUT_MS here when someone sets that below it.
+ */
+export const CONNECTOR_FACTS_RUN_MS = 10 * 60_000;
 
 /** The page kinds the phase reads. Calendar entries carry no narrated claims. */
 export const CONNECTOR_FACTS_TYPES: readonly string[] = ["connector-mail", "connector-chat", "connector-meeting"];
@@ -91,13 +108,19 @@ export function connectorFactsWindows(sourceKind: string | null, env: NodeJS.Pro
   return isFileSource(sourceKind) ? Math.max(windows, CONNECTOR_FACTS_FILE_WINDOWS) : windows;
 }
 
+/** SQL: the chat a day page of item `ci` is of: Slack and Teams items are `<conversation>:<YYYY-MM-DD>`. */
+const CONVERSATION_SQL = `to_jsonb(regexp_replace(ci.external_id, ':[0-9]{4}-[0-9]{2}-[0-9]{2}$', ''))`;
+
 /**
  * SQL: account `$1` still has page `p` in scope: its provider did not mark it
- * gone, the item was seen since `seen` (driveSeenSince), and a file lies in no
- * shared drive the owner left out, is neither failing nor held (one whose
- * folders cannot be read may lie in an excluded folder), and comes from Google
- * Drive or OneDrive while the account still reads it. A SharePoint file is
- * never in: its item names a library, not the site the owner ticks.
+ * gone, the item was seen since `seen` (connectorFactsSeenSince), its container
+ * is not one left out with its pages kept (containers.ts), a chat is not one
+ * the account's settings leave out, and a file lies in no shared drive the owner left
+ * out, is neither failing nor held (one whose folders cannot be read may lie in
+ * an excluded folder), and comes from a service the account still reads. A
+ * SharePoint file names its library, not the site a person ticks, so its
+ * library must be one the account's last complete sync listed: each sync writes
+ * the cursor of every library it finds under a ticked site.
  */
 export function inScopeSql(seen: string): string {
   // `::text` first: a bare timestamptz parameter goes through postgres-js's `new Date(x)`, which throws on `infinity`.
@@ -105,20 +128,37 @@ export function inScopeSql(seen: string): string {
   return `EXISTS (
                SELECT 1 FROM connector_items ci JOIN connector_accounts ca ON ca.id = ci.account_id
                 WHERE ci.account_id = $1::uuid AND ci.page_slug = p.slug
-                  AND ci.deleted_upstream_at IS NULL AND ci.last_seen_at >= ${seen}::text::timestamptz
+                  AND ci.deleted_upstream_at IS NULL AND ci.last_error IS DISTINCT FROM '${LEFT_OUT_KEPT}' AND ci.last_seen_at >= ${seen}::text::timestamptz
                   AND (p.type <> 'connector-file' OR (ci.fail_count = 0 AND ci.held_reason IS NULL
-                    AND CASE split_part(ci.external_id, ':', 1) WHEN 'gdrive' THEN 'drive' WHEN 'onedrive' THEN 'onedrive' END = ANY(ca.services)))
+                    AND CASE split_part(ci.external_id, ':', 1) WHEN 'gdrive' THEN 'drive' WHEN 'onedrive' THEN 'onedrive' WHEN 'sharepoint' THEN 'sharepoint' END = ANY(ca.services)
+                    AND (split_part(ci.external_id, ':', 1) <> 'sharepoint' OR EXISTS (
+                      SELECT 1 FROM connector_cursors cc
+                       WHERE cc.account_id = ca.id AND cc.stream = 'sharepoint:' || split_part(ci.external_id, ':', 2)
+                         AND cc.updated_at >= COALESCE(ca.last_success_at, '-infinity'::timestamptz) - interval '30 minutes'))))
+                  AND (p.type <> 'connector-chat' OR NOT (
+                    COALESCE(ca.config->'exclude_channels' @> ${CONVERSATION_SQL}, false)
+                    OR COALESCE(ca.config->'exclude_chats' @> ${CONVERSATION_SQL}, false)
+                    OR COALESCE(ca.provider = 'slack' AND jsonb_typeof(ca.config->'channels') = 'array' AND NOT ca.config->'channels' @> ${CONVERSATION_SQL}, false)))
                   AND (p.compiled_truth->>'drive_id' IS NULL
                     OR jsonb_typeof(ca.config->'shared_drives') IS DISTINCT FROM 'array'
                     OR ca.config->'shared_drives' @> to_jsonb(p.compiled_truth->>'drive_id'))
              )`;
 }
 
-/** Since when `accountId`'s items must have been seen to be read (driveSeenSince). */
+/**
+ * Since when `accountId`'s items must have been seen to be read, as a
+ * timestamptz literal: `infinity` while a change of what the account reads is
+ * not settled (a choice of mail folders until its check went through the stored
+ * conversations), `-infinity` when nothing is open or the provider has no
+ * folders to choose (what a chat account leaves out, inScopeSql checks).
+ */
 export async function connectorFactsSeenSince(engine: Engine, accountId: string): Promise<string> {
   // scope: operator-only the one named account's own settings and listing state
-  const r = await engine.query<{ config: Record<string, unknown> }>(`SELECT config FROM connector_accounts WHERE id = $1::uuid`, [accountId]);
-  return driveSeenSince({ config: r.rows[0]?.config ?? {} }, await readCursor(engine, accountId, DRIVE_STREAM));
+  const r = await engine.query<{ config: Record<string, unknown>; services: string[] }>(`SELECT config, services FROM connector_accounts WHERE id = $1::uuid`, [accountId]);
+  const account = { id: accountId, config: r.rows[0]?.config ?? {}, services: r.rows[0]?.services ?? [] };
+  if (account.services.includes(GOOGLE_DRIVE_SERVICE)) return driveSeenSince(account, await readCursor(engine, accountId, DRIVE_STREAM));
+  if (account.services.includes(OUTLOOK_MAIL_SERVICE) && parseFolderCheck(await readCursor(engine, accountId, OUTLOOK_CHECK_STREAM)).after !== null) return "infinity";
+  return account.services.some((s) => s === ONEDRIVE_SERVICE || s === SHAREPOINT_SERVICE) ? microsoftScopeSeenSince(account, engine) : "-infinity";
 }
 
 /** SQL: page `alias` is not a file, or is a file in a format read for facts. */
@@ -205,7 +245,8 @@ export async function connectorFactsScheduled(engine: Engine, env: NodeJS.Proces
  * facts) that the provider still has in scope, long enough to carry a claim,
  * that does not opt out of model reads (model-read-opt-out.ts), not quarantined, not read at this body (scanCountsSql), not parked, and not owned by a
  * lower-id account that has the phase enabled. `$1` account id, `$2` source,
- * `$3` types, `$4` extractor versions (connectorFactsVersions), `$5` model, `$6` limit, `$7` seen since.
+ * `$3` types, `$4` extractor versions (connectorFactsVersions), `$5` model, `$6` limit, `$7` seen since,
+ * `$8` slugs to leave out.
  */
 export function eligibleConnectorPagesSql(): string {
   return `SELECT p.slug, p.type, p.markdown_body, p.source_id, p.content_hash
@@ -213,6 +254,7 @@ export function eligibleConnectorPagesSql(): string {
            WHERE p.source_id = $2
              AND p.deleted_at IS NULL
              AND p.type = ANY($3::text[])
+             AND p.slug <> ALL($8::text[])
              AND ${factsReadableFileSql("p")}
              AND length(btrim(p.markdown_body)) >= 80
              AND ${modelReadablePageSql("p")}
@@ -264,15 +306,17 @@ async function currentAllowance(engine: Engine, account: { id: string; source_ki
   return row && isFileSource(row.source_kind) === isFileSource(account.source_kind) ? { capUsd: Number(row.cap), inScope: row.in_scope } : null;
 }
 
-/** The pages the next run of `account` would read, at most `limit`. */
+/** The pages the next run of `account` would read, at most `limit`, none of `without`. */
 export async function eligibleConnectorPages(
   engine: Engine,
   account: { id: string; source_id: string; source_kind: string | null },
   model: string,
   limit: number,
+  without: readonly string[] = [],
 ): Promise<FactsPageRow[]> {
   const r = await engine.query<FactsPageRow>(eligibleConnectorPagesSql(), [
-    account.id, account.source_id, connectorFactsTypes(account.source_kind), connectorFactsVersions(account.source_kind), model, limit, await connectorFactsSeenSince(engine, account.id),
+    account.id, account.source_id, connectorFactsTypes(account.source_kind), connectorFactsVersions(account.source_kind), model, limit,
+    await connectorFactsSeenSince(engine, account.id), without,
   ]);
   return r.rows;
 }
@@ -303,7 +347,7 @@ export interface ConnectorFactsAccountResult {
   factsWritten: number;
   zeroYieldRecorded: number;
   spentUsd: number;
-  /** The account's facts cap for the UTC day was reached; its other pages wait. */
+  /** A daily cap refused the account's next page, its own or one above it; its other pages wait. */
   capReached: boolean;
   /** Another run holds this account. */
   locked: boolean;
@@ -333,9 +377,34 @@ export async function connectorFactsPhase(storage: Storage, opts: ConnectorFacts
   if (refusal !== null) return { ...result, reason: refusal, errors: [{ slug: CONNECTOR_FACTS_PHASE, message: refusal }] };
   result.ran = true;
   const model = opts.modelId ?? connectorFactsModel();
-  for (const account of accounts) {
-    const r = await runAccount(storage, account, model, opts, result.errors);
-    result.accounts.push(r);
+  const now = opts.now ?? (() => new Date());
+  const startedAt = now();
+  const runs = accounts.map((account): AccountRun => ({
+    account, seen: new Set(), paid: 0, done: false,
+    out: {
+      accountId: account.id, pagesConsidered: 0, pagesProcessed: 0, factsWritten: 0, zeroYieldRecorded: 0,
+      spentUsd: 0, capReached: false, locked: false,
+    },
+  }));
+  result.accounts = runs.map((r) => r.out);
+  const turns = await longestWaitingFirst(engine, runs);
+  while (turns.length > 0 && now().getTime() - startedAt.getTime() < CONNECTOR_FACTS_RUN_MS) {
+    const run = turns.shift()!;
+    const refusedBy = await readAccount(storage, run, CONNECTOR_FACTS_TURN_PAGES, model, opts, result.errors);
+    // A cap above the account's own binds every account: asking again for each of them would only book more refusals.
+    if (refusedBy !== null && refusedBy !== "client") break;
+    if (!run.done) turns.push(run);
+  }
+  // What the ledger booked to each account since the run started, a page whose
+  // writes failed included (by time, not by UTC day, so midnight loses nothing).
+  const booked = await engine.query<{ client_id: string; cents: string | number }>(
+    `SELECT client_id, SUM(spend_cents - COALESCE(overrun_cents, 0)) AS cents
+       FROM mcp_spend_log WHERE client_id = ANY($1::text[]) AND created_at >= $2::timestamptz GROUP BY client_id`,
+    [runs.filter((r) => r.paid > 0).map((r) => connectorFactsSpendClient(r.account.id)), startedAt.toISOString()],
+  );
+  const cents = new Map(booked.rows.map((b) => [b.client_id, Number(b.cents)]));
+  for (const r of result.accounts) {
+    r.spentUsd = Number(((cents.get(connectorFactsSpendClient(r.accountId)) ?? 0) / 100).toFixed(6));
     result.pagesProcessed += r.pagesProcessed;
     result.factsWritten += r.factsWritten;
     result.spentUsd += r.spentUsd;
@@ -344,11 +413,40 @@ export async function connectorFactsPhase(storage: Storage, opts: ConnectorFacts
   return result;
 }
 
+/** One account's progress over the turns of a run. */
+interface AccountRun {
+  account: ConnectorFactsAccount;
+  out: ConnectorFactsAccountResult;
+  /** Pages looked at in this run. */
+  seen: Set<string>;
+  /** Pages paid for in this run. */
+  paid: number;
+  /** Nothing more is read for it in this run. */
+  done: boolean;
+}
+
+/** `runs`, the account that had a page read longest ago first; never read comes before any. */
+async function longestWaitingFirst(engine: Engine, runs: readonly AccountRun[]): Promise<AccountRun[]> {
+  const last = await engine.query<{ id: string; at: string | null }>(
+    // One index probe per account (client_id, created_at): the ledger may hold months.
+    `SELECT a.id, (SELECT extract(epoch FROM l.created_at) FROM mcp_spend_log l
+                    WHERE l.client_id = '${connectorFactsSpendClient("")}' || a.id AND l.outcome IS DISTINCT FROM 'refused'
+                    ORDER BY l.created_at DESC LIMIT 1) AS at
+       FROM unnest($1::text[]) AS a(id)`,
+    [runs.map((r) => r.account.id)],
+  );
+  const readAt = new Map(last.rows.map((r) => [r.id, r.at === null ? 0 : Number(r.at)]));
+  return [...runs].sort((a, b) => (readAt.get(a.account.id) ?? 0) - (readAt.get(b.account.id) ?? 0));
+}
+
 /**
  * Files one run looks at per paid page it may read: a file without text or a
  * copy costs no call and does not count against the limit.
  */
 const FREE_PAGES_FACTOR = 10;
+
+/** Pages loaded at once, bodies included. */
+const BATCH_PAGES = 10;
 
 /** The version to record a file page at without reading it: it has no text, or is a copy of a file read before; null when it must be read. */
 async function readWithoutCall(engine: Engine, accountId: string, page: FactsPageRow): Promise<string | null> {
@@ -358,27 +456,26 @@ async function readWithoutCall(engine: Engine, accountId: string, page: FactsPag
   return copied ? copyScanVersion(copied) : null;
 }
 
-async function runAccount(
+/** Read up to `maxPaid` paid pages of `run`'s account; the daily cap that refused one, or null. Marks the run done when no more of it is read in this run. */
+async function readAccount(
   storage: Storage,
-  account: ConnectorFactsAccount,
+  run: AccountRun,
+  maxPaid: number,
   model: string,
   opts: ConnectorFactsOptions,
   errors: ConnectorFactsResult["errors"],
-): Promise<ConnectorFactsAccountResult> {
+): Promise<string | null> {
   const engine = storage.engine();
   const now = opts.now ?? (() => new Date());
-  const out: ConnectorFactsAccountResult = {
-    accountId: account.id, pagesConsidered: 0, pagesProcessed: 0, factsWritten: 0, zeroYieldRecorded: 0,
-    spentUsd: 0, capReached: false, locked: false,
-  };
+  const { account, out, seen } = run;
   const client = connectorFactsSpendClient(account.id);
   const lockId = `${CONNECTOR_FACTS_PHASE}:${account.id}`;
   const holder = `pid-${process.pid}:${crypto.randomUUID()}`;
   if (!(await acquireWorkerLock(engine, lockId, holder, LOCK_TTL_SEC))) {
     out.locked = true;
-    return out;
+    run.done = true;
+    return null;
   }
-  const runStartedAt = now();
   // A failed read parks the page once, and after MAX_PAGE_ATTEMPTS failures at
   // the same body and model it is given up on until the page changes.
   const giveUpIfSpent = async (docId: string, page: FactsPageRow): Promise<void> => {
@@ -406,20 +503,23 @@ async function runAccount(
   beat.unref?.();
   try {
     const limit = opts.maxPagesPerAccount ?? CONNECTOR_FACTS_PAGE_LIMIT;
-    const seen = new Set<string>();
-    let paid = 0;
+    const stopAt = { paid: run.paid + maxPaid, seen: seen.size + maxPaid * FREE_PAGES_FACTOR };
     let batch: FactsPageRow[] = [];
     let more = true;
     const nextPage = async (): Promise<FactsPageRow | undefined> => {
-      if (paid >= limit || seen.size >= limit * FREE_PAGES_FACTOR) return undefined;
-      if (batch.length === 0 && more) {
-        const found = await eligibleConnectorPages(engine, account, model, limit);
-        more = found.length === limit;
-        batch = found.filter((p) => !seen.has(p.slug));
+      if (run.paid >= limit || seen.size >= limit * FREE_PAGES_FACTOR) {
+        run.done = true;
+        return undefined;
       }
+      if (run.paid >= stopAt.paid || seen.size >= stopAt.seen) return undefined;
+      if (batch.length === 0 && more) {
+        batch = await eligibleConnectorPages(engine, account, model, BATCH_PAGES, [...seen]);
+        more = batch.length === BATCH_PAGES;
+      }
+      if (batch.length === 0) run.done = true;
       return batch.shift();
     };
-    if (isFileSource(account.source_kind)) {
+    if (isFileSource(account.source_kind) && seen.size === 0) {
       // Without it a copy of a file read long ago is paid for: worth an error line, not the run.
       await recordEarlierTexts(engine, account.source_id).catch((e: unknown) =>
         errors.push({ slug: CONNECTOR_FACTS_PHASE, message: `texts read before could not be recorded: ${e instanceof Error ? e.message : String(e)}` }));
@@ -430,10 +530,14 @@ async function runAccount(
       // Another run took the account over: stop before paying for another page.
       if (lockLost || !(await heartbeatWorkerLock(engine, lockId, holder))) {
         out.locked = true;
+        run.done = true;
         break;
       }
       const allowed = await currentAllowance(engine, account, page);
-      if (allowed === null) break;
+      if (allowed === null) {
+        run.done = true;
+        break;
+      }
       if (!allowed.inScope) continue;
       try {
         const free = await readWithoutCall(engine, account.id, page);
@@ -458,10 +562,11 @@ async function runAccount(
       const spent = await daySpendUsd(engine, client, now());
       if (spent >= capUsd) {
         out.capReached = true;
+        run.done = true;
         break;
       }
       out.pagesConsidered += 1;
-      paid += 1;
+      run.paid += 1;
       const docId = pageSourcePath(page.slug, page.source_id);
       try {
         // Fails closed: facts drawn from outside text are written at the
@@ -471,8 +576,10 @@ async function runAccount(
         if (tier !== "external") {
           throw new RowGateError(`facts from ${page.slug} would be written at the ${tier ?? "unknown"} tier, not external`);
         }
+        let refusedBy: string | null = null;
+        const path = { ...paidPathWallet(CONNECTOR_FACTS_PHASE), onDayCapRefused: (by: string) => { refusedBy = by; } };
         const r = await runWithSpendClient({ clientId: client, capUsd }, () =>
-          runInWallet(paidPathWallet(CONNECTOR_FACTS_PHASE), () => extractAndRecordPage(storage, page, {
+          runInWallet(path, () => extractAndRecordPage(storage, page, {
             phase: CONNECTOR_FACTS_PHASE,
             model,
             modelId: model,
@@ -487,10 +594,11 @@ async function runAccount(
         if (!r.result.held) out.pagesProcessed += 1;
         if (r.recorded === "zero_yield") out.zeroYieldRecorded += 1;
         for (const message of r.errors) errors.push({ slug: page.slug, message });
-        // The cap refused the call: the page waits for the next UTC day.
+        // A cap refused the call: the page waits for the next UTC day.
         if (r.result.absorbed === "budget_exhausted") {
           out.capReached = true;
-          break;
+          run.done = true;
+          return refusedBy;
         }
         // The phase runs every tick: a page left open by a failed call or a
         // failed write is parked, so it is not paid for again until the backoff
@@ -511,13 +619,5 @@ async function runAccount(
     clearInterval(beat);
     await releaseWorkerLock(engine, lockId, holder);
   }
-  // What the ledger booked to the account since the run started, a page whose
-  // writes failed included (by time, not by UTC day, so midnight loses nothing).
-  const booked = await engine.query<{ cents: string | number | null }>(
-    `SELECT COALESCE(SUM(spend_cents - COALESCE(overrun_cents, 0)), 0) AS cents
-       FROM mcp_spend_log WHERE client_id = $1 AND created_at >= $2::timestamptz`,
-    [client, runStartedAt.toISOString()],
-  );
-  out.spentUsd = Number((Number(booked.rows[0]?.cents ?? 0) / 100).toFixed(6));
-  return out;
+  return null;
 }

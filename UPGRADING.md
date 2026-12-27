@@ -10,6 +10,7 @@ Already on 0.1 or later? Skip to the section for your release, from
 pre-Lite brain to Memrain Lite 0.26.0? Read [0.26.0](#0260). Moving a 0.26.x
 brain to 0.27.0? Read [0.26.x → 0.27.0](#026x--0270).
 Moving from 0.44.x to 0.45.0? Read [0.44.x → 0.45.0](#044x--0450).
+Moving from 0.48.x to 0.49.0? Read [0.48.x → 0.49.0](#048x--0490).
 
 Memrain was called memex before 0.1.0. This guide takes an install of a
 pre-rename release (tags `memex-v1.x`) to Memrain 0.1.x without losing data.
@@ -888,3 +889,19 @@ unresolved and its requests wait.
   destroyed or replaced.
 - With your own policy for the role: allow `bedrock:ListModelInvocationJobs` on
   `*`. The action takes no narrower resource.
+
+
+## 0.48.x → 0.49.0
+
+0.49.0 is a normal deploy: `git pull --ff-only`, then `bash deploy/deploy.sh`.
+The first start applies migration 257, which adds columns this edition does not
+use and changes no data.
+
+- **Outlook mail:** mail you file from Inbox or Sent Items to another folder now
+  stays. If an account already waits for your yes to deletions that came from
+  filing mail, choose **Keep them**.
+- **SharePoint:** sync a site once after the upgrade before you remove its pages. A
+  site you left out before the upgrade has to be chosen again and synced once first.
+
+Rollback: stop the app, run `apply-migrations --down 257 --yes` from a one-off
+container of the 0.49.0 image, then deploy `v0.48.1`.

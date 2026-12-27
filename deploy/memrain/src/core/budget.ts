@@ -1106,6 +1106,8 @@ export interface WalletPath {
   callCapUsd?: number | null;
   runCapUsd?: number | null;
   dayCapUsd?: number | null;
+  /** Told which daily cap refused a call inside: `client`, or the scope of the cap above it. */
+  onDayCapRefused?: (by: "client" | DurableCap["scope"]) => void;
 }
 
 /** What one run has spent and holds against its run cap, in this process. */
@@ -1729,6 +1731,8 @@ async function holdDurable(
   }
   if ("held" in held) return held.held;
   await bookRefusal(call);
+  const refusedBy = held.refused === "client" ? "client" : held.refused.scope;
+  for (const f of frames) f.path.onDayCapRefused?.(refusedBy);
   if (held.refused !== "client") {
     const cap = held.refused;
     const label = cap.scope === "role" || cap.scope === "daemon" || cap.scope === "daemon_source" ? cap.knob : `${cap.scope} daily budget`;

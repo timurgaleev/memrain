@@ -288,7 +288,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
   const SITE = (n: number) => `contoso.sharepoint.com,11111111-1111-4111-8111-aaaaaaaaaaa${n},22222222-2222-4222-8222-bbbbbbbbbbb${n}`;
   /** One saved choice of what an account reads: what is stored first, what the provider lists, what the owner sends. */
   const CHOICES: Array<{ route: string; provider: string; service: string; kind: SourceKind; stored: Record<string, unknown>; lists?: unknown; body: unknown; row: [string, Record<string, unknown>] }> = [
-    { route: "calendars", provider: "google", service: "calendar", kind: "calendar", stored: { calendars: ["cal-a", "cal-b"] }, body: { calendars: ["cal-a"] },
+    { route: "calendars", provider: "google", service: "calendar", kind: "calendar", stored: { calendars: ["cal-a", "cal-b"] }, body: { calendars: ["cal-a"], untick: ["cal-b"] },
       lists: { items: [{ id: OWNER, summary: "Mine", primary: true, accessRole: "owner" }, { id: "cal-a", summary: "Secret plan", accessRole: "reader" }] },
       row: ["account_calendars", { setting: "calendars", from: 2, to: 1 }] },
     { route: "channels", provider: "slack", service: "slack", kind: "chat", stored: {}, body: { channels: ["C0SECRET01"] },
@@ -306,6 +306,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       lists: { drives: [{ id: "drive-a", name: "Secret plan" }] }, row: ["account_shared_drives", { from: null, to: 1 }] },
     { route: "drive-folders", provider: "google", service: "drive", kind: "drive", stored: {}, body: { folders: ["folder-a", "folder-b"] },
       row: ["account_drive_folders", { from: 0, to: 2, revision: 1 }] },
+    { route: "mail-folders", provider: "microsoft", service: "outlook_mail", kind: "mailbox", stored: {}, body: { folders: [], left_out: "remove" },
+      lists: { id: "secret-folder", displayName: "Secret plan", parentFolderId: "root" }, row: ["account_mail_folders", { from: 1, to: 0, dropped: 1, taken_back: 0, left_out: "remove" }] },
     { route: "mail-tiers", provider: "google", service: "gmail", kind: "mailbox", stored: {}, body: { mail_tiers: "none" }, row: ["account_mail_tiers", { from: "record", to: "none" }] },
     { route: "history", provider: "google", service: "calendar", kind: "calendar", stored: {}, body: { days: 90 }, row: ["account_history", expect.objectContaining({ days: 90 })] },
   ];

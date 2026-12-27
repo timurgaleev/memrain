@@ -183,7 +183,7 @@ function splitAddresses(raw: string): string[] {
 
 /**
  * One address: `Name <a@b>`, `"Doe, Jane" <a@b>` or a bare `a@b`; null
- * without an address. The display name's encoded words are decoded after the
+ * without an address. One that does not parse (`"a b"@c`) is kept as written. The display name's encoded words are decoded after the
  * list was split, so a decoded comma cannot split it.
  */
 export function parseAddress(raw: string): Person | null {
@@ -198,7 +198,8 @@ export function parseAddress(raw: string): Person | null {
   } else {
     email = raw.trim();
   }
-  if (!email.includes("@") || /\s/.test(email)) return name === null ? null : { name, email: null };
+  if (!email.includes("@")) return name === null ? null : { name, email: null };
+  if (/\s/.test(email)) return { name, email: null, unread: email };
   return { name, email: email.toLowerCase() };
 }
 

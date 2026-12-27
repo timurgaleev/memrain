@@ -5,7 +5,7 @@
  *   sharedDrivePicker  which shared drives it reads
  *   driveFolders       the folders under one folder, with which are left out
  *   saveDriveFolders   {folders}: the whole set left out, saved as a scope change (changeDriveScope)
- *   driveScope         the change's revision, how many items it holds and a `digest` of which
+ *   driveScope         the change's revision, how many items it holds, a `digest` of which, and `ready` once a sync has looked
  *   confirmDriveScope  {revision, count, digest}: lets the next run delete exactly those items, or answers 409
  *
  * Each save locks the account's row through `by` and decides on what is stored then.
@@ -14,6 +14,7 @@ import { setAccountConfig, type ConnectorAccount } from "../core/connectors/acco
 import type { ConnectorClient, ConnectorResponse } from "../core/connectors/client.ts";
 import {
   changeDriveScope,
+  DRIVE_STREAM,
   driveExcludedFolders,
   driveScopeRevision,
   GOOGLE_DRIVE_SERVICE,
@@ -22,11 +23,13 @@ import {
   listSharedDrives,
   MAX_EXCLUDED_FOLDERS,
   MAX_SHARED_DRIVES,
+  parseDriveCursor,
 } from "../core/connectors/google/drive.ts";
 import { connectorRuntime, toSyncAccount } from "../core/connectors/runtime.ts";
-import { confirmScopeDeletes, scopeHeldPreview } from "../core/connectors/sync-store.ts";
+import { confirmScopeDeletes, readCursor, scopeHeldPreview } from "../core/connectors/sync-store.ts";
 import { ReauthRequiredError } from "../core/connectors/types.ts";
 import { ACCOUNT_NOT_FOUND, STALE_PREVIEW, type AccountActor } from "./connector-account-actions.ts";
+import { containerChange, finishRemoval, pagesChoice, settleContainers, storedSharedDrives } from "./connector-containers.ts";
 import { untickList, type PickerDeps, type PickerSave } from "./connector-pickers.ts";
 
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } });
@@ -86,7 +89,8 @@ function savedDrives(account: ConnectorAccount): string[] | null {
  * `untick`: a listing capped at 200 drives must not drop a drive it never
  * showed. `all` is true while no list is saved: every shared drive is read. An
  * empty list reads no shared drive; the account's own drive and files shared
- * with it are read either way.
+ * with it are read either way. The stored pages of a drive left out are kept
+ * or removed as `pages` and `count` say (connector-containers.ts).
  */
 export async function sharedDrivePicker(
   account: ConnectorAccount, deps: PickerDeps, save: PickerSave,
@@ -129,7 +133,9 @@ export async function sharedDrivePicker(
 
   const chosen = body!.drives === null ? null : [...new Set(body!.drives as string[])];
   if (chosen?.some((d) => !known.has(d))) return json({ error: "unknown_drive", message: "Pick shared drives from the list this account can read." }, 400);
-  return deps.storage.engine().transaction(async (tx) => {
+  const choice = pagesChoice(body);
+  if (choice instanceof Response) return choice;
+  const done = await deps.storage.engine().transaction(async (tx) => {
     const before = await save.by.lock(tx);
     if (before === null) return json(ACCOUNT_NOT_FOUND, 404);
     const saved = savedDrives(before);
@@ -138,11 +144,19 @@ export async function sharedDrivePicker(
     if (next !== null && next.length > MAX_SHARED_DRIVES) {
       return json({ error: "too_many_drives", message: `At most ${MAX_SHARED_DRIVES} shared drives, counting the saved drives not in the current list; untick some.` }, 400);
     }
+    // No saved list reads every drive: the ones that end or begin then are those with stored pages.
+    const ids = [...await storedSharedDrives(tx, before), ...(saved ?? []), ...(next ?? [])];
+    const after = { ...before, config: { ...before.config, shared_drives: next } };
+    const change = { ...containerChange("shared_drive", before, after, ids), widened: saved !== null && next === null };
+    const removing = await settleContainers(tx, before, after, change, choice);
+    if (removing instanceof Response) return removing;
     await setAccountConfig(tx, account.id, { shared_drives: next });
     // How many, never which; null is every shared drive.
-    await save.by.audit(tx, { from: saved?.length ?? null, to: next?.length ?? null });
-    return json({ ok: true, all: next === null, drives: next ?? [] });
+    await save.by.audit(tx, { from: saved?.length ?? null, to: next?.length ?? null, ...(choice.remove ? { pages: choice.remove.count } : {}) });
+    return { next, removing };
   });
+  if (done instanceof Response) return done;
+  return json({ ok: true, all: done.next === null, drives: done.next ?? [], ...await finishRemoval(deps, account, choice, done.removing) });
 }
 
 /** The refusal for an account whose Drive folders cannot be picked. */
@@ -196,8 +210,11 @@ export async function driveScope(account: ConnectorAccount, deps: PickerDeps): P
   const refused = noFolders(account, deps);
   if (refused) return refused;
   const revision = driveScopeRevision(account);
-  const preview = revision > 0 ? await scopeHeldPreview(deps.storage.engine(), account.id, revision) : null;
-  return json({ revision, excluded: [...driveExcludedFolders(account)], held: preview?.held ?? 0, digest: preview?.digest ?? null });
+  const engine = deps.storage.engine();
+  const preview = revision > 0 ? await scopeHeldPreview(engine, account.id, revision) : null;
+  const st = parseDriveCursor(await readCursor(engine, account.id, DRIVE_STREAM));
+  const ready = st !== null && (st.scope ?? 0) === revision && st.retire === undefined;
+  return json({ revision, excluded: [...driveExcludedFolders(account)], ready, held: preview?.held ?? 0, digest: preview?.digest ?? null });
 }
 
 export async function confirmDriveScope(account: ConnectorAccount, deps: PickerDeps, body: Record<string, unknown> | null, by: AccountActor): Promise<Response> {

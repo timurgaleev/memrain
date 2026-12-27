@@ -3,26 +3,16 @@ import type { HistoryChoice, HistoryState, OlderMail } from "./lib/history.ts";
 import type {
   ConnectPlacementBody,
   PlacementPreview,
-  CalendarsReport,
-  ChannelsReport,
-  ConversationsReport,
   ConnectorsReport,
   ConnectorFactsView,
   ContactsLook,
   DaemonsReport,
-  DataPreview,
-  DriveFoldersReport,
-  DriveScopeReport,
   HoldDecisionStatus,
-  MailTiersSetting,
   LinksReview,
   PausedSpendPath,
   PeopleReview,
   PersonDecisionStatus,
-  ReposReport,
   RowHoldDecisionStatus,
-  SharedDrivesReport,
-  SharepointSitesReport,
   TrustDecisionStatus,
   TrustProposal,
   WriteGateHold,
@@ -113,13 +103,10 @@ export const automationApi = {
   setSync: (id: string, on: boolean) => call<{ ok: true; enabled: boolean }>(account(id, on ? "enable" : "disable"), post()),
   disconnect: (id: string, confirmLabel: string) =>
     call<{ ok: true; revoked: boolean; credential_kept: boolean }>(account(id, "disconnect"), post({ confirm_label: confirmLabel })),
-  preview: (id: string) => call<DataPreview>(account(id, "preview")),
-  deleteData: (id: string, confirmLabel: string, planHash: string) =>
-    call<{ ok: true; deleted: number; changed: number }>(account(id, "delete-data"), post({ confirm_label: confirmLabel, plan_hash: planHash })),
+  /** The paths the account components in components/account/ use, for the owner's transport (OWNER_CALLS). */
+  accountGet: <T>(id: string, path: string) => call<T>(account(id, path)),
+  accountSend: <T>(id: string, path: string, body: unknown) => call<T>(account(id, path), post(body)),
   retryHeld: (id: string) => call<{ ok: true; retried: number }>(account(id, "retry-held"), post()),
-  /** `count` is the number of held deletions the page showed; when another number waits, the server settles none (stale_preview). */
-  confirmDeletes: (id: string, count: number) => call<{ ok: true; confirmed: number }>(account(id, "deletions/confirm"), post({ count })),
-  rejectDeletes: (id: string, count: number) => call<{ ok: true; kept: number }>(account(id, "deletions/reject"), post({ count })),
   addSource: (id: string, kind: string, ownerOnly: boolean) =>
     call<{ ok: true; id: string }>("/admin/api/connectors/sources", post({ id, kind, ...(ownerOnly ? { owner_only: true } : {}) })),
   /** A POST, because the look can renew the account's sign-in. `revision` names the account as it was looked at. */
@@ -127,33 +114,6 @@ export const automationApi = {
   /** Confirms what the look showed and switches the sync on, both or neither. */
   confirmContacts: (id: string, planHash: string, revision: string) =>
     call<{ ok: true; enabled: true }>(account(id, "contacts"), post({ plan_hash: planHash, revision })),
-  calendars: (id: string) => call<CalendarsReport>(account(id, "calendars")),
-  saveCalendars: (id: string, calendars: string[]) => call<{ ok: true; calendars: string[] }>(account(id, "calendars"), post({ calendars })),
-  channels: (id: string) => call<ChannelsReport>(account(id, "channels")),
-  /** The owner's own Slack: every conversation he is in; `exclude` are the ones not read. */
-  conversations: (id: string) => call<ConversationsReport>(account(id, "channels")),
-  saveConversations: (id: string, exclude: string[]) => call<{ ok: true; exclude: string[] }>(account(id, "channels"), post({ exclude })),
-  saveChannels: (id: string, channels: string[]) => call<{ ok: true; channels: string[] }>(account(id, "channels"), post({ channels })),
-  sharepointSites: (id: string) => call<SharepointSitesReport>(account(id, "sharepoint-sites")),
-  /** `untick` names saved sites the listing did not include that the owner unticked; the rest of them stay. */
-  saveSharepointSites: (id: string, sites: string[], untick: string[] = []) =>
-    call<{ ok: true; sites: string[] }>(account(id, "sharepoint-sites"), post(untick.length > 0 ? { sites, untick } : { sites })),
-  githubRepos: (id: string) => call<ReposReport>(account(id, "repos")),
-  saveGithubRepos: (id: string, repos: string[]) => call<{ ok: true; repos: string[] }>(account(id, "repos"), post({ repos })),
-  sharedDrives: (id: string) => call<SharedDrivesReport>(account(id, "shared-drives")),
-  /** `null` goes back to reading every shared drive; `untick` as for SharePoint sites. */
-  saveSharedDrives: (id: string, drives: string[] | null, untick: string[] = []) =>
-    call<{ ok: true; all: boolean; drives: string[] }>(account(id, "shared-drives"), post(untick.length > 0 ? { drives, untick } : { drives })),
-  driveFolders: (id: string, parent: string) =>
-    call<DriveFoldersReport>(`${account(id, "drive-folders")}?parent=${encodeURIComponent(parent)}`),
-  /** The whole set of folders left out; a change relists the drive and holds what leaves for confirmation. */
-  saveDriveFolders: (id: string, folders: string[]) =>
-    call<{ ok: true; folders: string[]; revision: number; changed: boolean }>(account(id, "drive-folders"), post({ folders })),
-  driveScope: (id: string) => call<DriveScopeReport>(account(id, "drive-scope")),
-  /** Confirms exactly the previewed set: its revision, count and digest. */
-  confirmDriveScope: (id: string, preview: { revision: number; held: number; digest: string | null }) =>
-    call<{ ok: true; confirmed: number }>(account(id, "drive-scope/confirm"), post({ revision: preview.revision, count: preview.held, digest: preview.digest })),
-
   /** Any account's daily caps, whoever connected it; only the caps that change. */
   setCaps: (id: string, caps: { spend_cap_usd_daily?: number; item_cap_daily?: number }) =>
     call<{ ok: true; spend_cap_usd_daily: number; item_cap_daily: number }>(`/admin/api/connectors/${encodeURIComponent(id)}/caps`, {
@@ -164,11 +124,8 @@ export const automationApi = {
   /** Turning it on or raising its cap needs a passkey step-up: the caller wraps it in withReauth. */
   setFacts: (id: string, body: { enable: true; cap_usd: number; documents: boolean } | { enable: false }) =>
     call<{ ok: true; facts_extraction: boolean; facts_cap_usd_daily: number }>(account(id, "facts"), post(body)),
-  /** A mail account's bulk mail setting: kept unread by AI (`record`, the default) or not saved (`none`). */
-  setMailTiers: (id: string, mailTiers: MailTiersSetting) =>
-    call<{ ok: true; account_id: string; mail_tiers: MailTiersSetting }>(account(id, "mail-tiers"), post({ mail_tiers: mailTiers })),
   history: (id: string) => call<HistoryState>(account(id, "history")),
-  /** Counts what a longer Gmail history adds. A long count answers `done: false` with what it has so far: ask again. */
+  /** Counts what a longer mail history adds. A long count answers `done: false` with what it has so far: ask again. */
   countOlder: (id: string, days: number) => call<OlderMail>(account(id, "history/preview"), post({ days })),
   /** Loading more needs a passkey step-up: the caller wraps it in withReauth. */
   setHistory: (id: string, choice: HistoryChoice) =>

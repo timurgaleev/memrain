@@ -83,6 +83,7 @@ describe("restamp header parsing", () => {
     expect(mailAddresses(body)).toEqual({
       senders: ["o'brien@clinic.example", "owner@example.test"],
       all: ["o'brien@clinic.example", "owner@example.test", "kim@club.example", "owner@example.test", "a@b"],
+      unread: [],
     });
   });
 });

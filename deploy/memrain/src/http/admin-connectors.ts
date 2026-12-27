@@ -6,8 +6,12 @@
  * account besides that is in files of its own, routed from here once the
  * account is checked:
  *
+ *   connector-routes.ts           which of these each picker route calls
  *   connector-pickers.ts          calendars, Slack channels and conversations, SharePoint sites, repositories
  *   connector-drive-pickers.ts    Google shared drives and the Drive folders left out
+ *   connector-microsoft-pickers.ts Teams chats, and the OneDrive and SharePoint folders left out
+ *   connector-containers.ts       the stored pages of what is left out: how many, and removing them
+ *   connector-outlook-folders.ts  Outlook mail folders
  *   connector-mail-settings.ts    bulk mail
  *   connector-history.ts          how far back a mailbox, a calendar or a chat goes
  *   connector-account-actions.ts  held items, held deletions, preview and delete everything
@@ -64,10 +68,10 @@ import {
   retryHeld,
   type AccountActor,
 } from "./connector-account-actions.ts";
-import { confirmDriveScope, driveFolders, driveScope, saveDriveFolders, sharedDrivePicker } from "./connector-drive-pickers.ts";
 import { historyCount, historyReport, saveHistory } from "./connector-history.ts";
 import { mailTiers, noMail, saveMailTiers } from "./connector-mail-settings.ts";
-import { calendarPicker, githubRepoPicker, sharedSiteListCache, sharepointSitePicker, SiteListCache, slackChannelPicker, type PickerDeps } from "./connector-pickers.ts";
+import { sharedSiteListCache, SiteListCache, type PickerDeps } from "./connector-pickers.ts";
+import { forgetListings, PICKER_ROUTES } from "./connector-routes.ts";
 import { ReauthRequiredError } from "../core/connectors/types.ts";
 import { RepoListCache, sharedRepoListCache } from "../core/connectors/repo-list-cache.ts";
 import { deleteOAuthClient, listOAuthClients, readSecretEndsOn, setOAuthClient, setSecretEndsOn } from "../core/connectors/oauth-clients.ts";
@@ -139,9 +143,9 @@ const PRINCIPAL = "admin:operator";
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } });
 const redirect = (location: string) => new Response(null, { status: 303, headers: { location, "cache-control": "no-store" } });
 
-async function readBody(req: Request): Promise<Record<string, unknown> | null> {
+async function readBody(req: Request, cap = MAX_BODY): Promise<Record<string, unknown> | null> {
   const text = await req.text();
-  if (text.length > MAX_BODY) return null;
+  if (text.length > cap) return null;
   const type = (req.headers.get("content-type") ?? "").toLowerCase();
   if (type.startsWith("application/x-www-form-urlencoded")) return Object.fromEntries(new URLSearchParams(text));
   try {
@@ -422,8 +426,8 @@ export async function handleAdminConnectors(req: Request, url: URL, deps: AdminC
   const contacts = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/contacts(\/preview)?$/.exec(p);
   if (contacts) return contactsAction(req, contacts[1]!, contacts[2] !== undefined, deps);
 
-  const picker = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/(calendars|channels|sharepoint-sites|repos|shared-drives|drive-folders|drive-scope|drive-scope\/confirm)$/.exec(p);
-  if (picker) return pickerAction(req, url, picker[1]!, picker[2]!, deps);
+  const picker = /^\/admin\/api\/connectors\/accounts\/([^/]+)\/(.+)$/.exec(p);
+  if (picker && Object.hasOwn(PICKER_ROUTES, picker[2]!)) return pickerAction(req, url, picker[1]!, picker[2]!, deps);
 
   const clientDelete = /^\/admin\/api\/connectors\/([^/]+)\/client\/delete$/.exec(p);
   if (clientDelete && req.method === "POST") {
@@ -591,7 +595,7 @@ async function saveKey(req: Request, provider: string, body: Record<string, unkn
     });
     const { id, source_id, services, account_label, status, enabled } = account;
     // A new token may read other repositories.
-    deps.repoCache?.forget(id);
+    forgetListings(deps, id);
     return json({ ok: true, reconnected, account: { id, source_id, provider: account.provider, services, account_label, status, enabled } });
   } catch (e) {
     if (e instanceof CollectionError) return collectionErrorResponse(e);
@@ -873,8 +877,7 @@ async function accountAction(req: Request, id: string, action: string, deps: Adm
         if (!confirmsAccount(await readBody(req), account)) return json({ error: "confirm_mismatch" }, 400);
         if (!deps.status().enabled || deps.kek() === null) return disabled(deps);
         const r = await disconnectAccount(connectDeps(deps), id);
-        deps.siteCache?.forget(id);
-        deps.repoCache?.forget(id);
+        forgetListings(deps, id);
         // It is disconnected: a row that cannot be written must not read as a disconnect that failed.
         await writeConnectorAudit(engine, { accountId: id, action: "account_disconnect", detail: { provider: account.provider, revoked: r.revoked, credential_kept: r.credentialKept } })
           .catch((e: unknown) => console.error("[admin-connectors] disconnect audit failed:", e instanceof Error ? e.name : "error"));
@@ -983,56 +986,23 @@ async function contactsAction(req: Request, id: string, look: boolean, deps: Adm
   return done ? json({ ok: true, enabled: true }) : json(ACCOUNT_CHANGED, 409);
 }
 
-/** What each picker route takes, and the audit row its save writes; anything else is no route of ours. */
-const PICKERS: Readonly<Record<string, { methods: readonly string[]; action: string }>> = {
-  calendars: { methods: ["GET", "POST"], action: "account_calendars" },
-  channels: { methods: ["GET", "POST"], action: "account_channels" },
-  "sharepoint-sites": { methods: ["GET", "POST"], action: "account_sharepoint_sites" },
-  repos: { methods: ["GET", "POST", "PUT"], action: "account_repos" },
-  "shared-drives": { methods: ["GET", "POST"], action: "account_shared_drives" },
-  "drive-folders": { methods: ["GET", "POST"], action: "account_drive_folders" },
-  "drive-scope": { methods: ["GET"], action: "" }, // Saves nothing.
-  "drive-scope/confirm": { methods: ["POST"], action: "account_scope_deletions_confirmed" },
-};
-
 /**
- * What an account reads, for the owner (connector-pickers.ts,
- * connector-drive-pickers.ts): GET lists, POST (or PUT, for repositories)
- * saves. A member's account is refused, listing included: what it could read
- * is not the owner's to see.
+ * What an account reads, for the owner (connector-routes.ts): GET lists, POST
+ * (or PUT, for repositories) saves. An account of someone else is refused, listing included: what it could
+ * read is not the owner's to see.
  */
 async function pickerAction(req: Request, url: URL, id: string, picker: string, deps: AdminConnectorDeps): Promise<Response | null> {
-  const { methods, action } = PICKERS[picker]!;
-  if (!methods.includes(req.method)) return null;
+  const route = PICKER_ROUTES[picker]!;
+  const reading = req.method === "GET";
+  if (reading ? !route.read : !route.save || !(req.method === "POST" || (req.method === "PUT" && picker === "repos"))) return null;
   if (!UUID_RE.test(id)) return json({ error: "invalid account id" }, 400);
   if (!deps.status().enabled || deps.kek() === null) return disabled(deps);
   const engine = deps.storage.engine();
   const account = await getAccount(engine, id);
   if (!account) return json({ error: "account_not_found" }, 404);
   if (await memberOwned(engine, account)) return json(MEMBER_SOURCE, 409);
-  const save = req.method === "GET" ? null : { body: await readBody(req), by: await notMembers(req, id, action, deps) };
-  switch (picker) {
-    case "calendars":
-      return calendarPicker(account, deps, save);
-    case "channels":
-      return slackChannelPicker(account, deps, save);
-    case "sharepoint-sites":
-      return sharepointSitePicker(account, deps, save);
-    case "repos":
-      return githubRepoPicker(account, deps, save);
-    case "shared-drives":
-      return sharedDrivePicker(account, deps, save);
-    case "drive-folders":
-      return save === null
-        ? driveFolders(account, deps, url.searchParams.get("parent") ?? "root")
-        : saveDriveFolders(account, deps, save.body, save.by);
-    case "drive-scope":
-      return driveScope(account, deps);
-    case "drive-scope/confirm":
-      return confirmDriveScope(account, deps, save!.body, save!.by);
-    default:
-      return null;
-  }
+  if (reading) return route.read!(account, deps, url.searchParams.get("parent"));
+  return route.save!(account, deps, await readBody(req, route.bodyCap), await notMembers(req, id, `account_${route.audit ?? ""}`, deps));
 }
 
 /**
@@ -1085,7 +1055,7 @@ async function complete(req: Request, provider: string, deps: AdminConnectorDeps
     const done = await completeConnect(connectDeps(deps), {
       provider, state: body.state, code: body.code, error: body.error, errorDescription: body.error_description, session: { kind: "admin", id: session },
     });
-    deps.siteCache?.forget(done.account.id);
+    forgetListings(deps, done.account.id);
     // An account the provider named by no address is labelled by its sign-in name or id: say so.
     return redirect(`${DONE_PATH}?connector=${done.reconnected ? "reconnected" : "connected"}${done.noAddress ? "&connector_note=no_address" : ""}${DONE_HASH}`);
   } catch (e) {

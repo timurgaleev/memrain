@@ -134,7 +134,7 @@ describe("connectors facts --enable", () => {
   });
 
   // Value: protects=the pages a day the owner is shown are the ones the phase reads, and the worst price is a ceiling;
-  // fails_when=SharePoint files or files the provider marked gone are counted, or a paid call of a window is left out;
+  // fails_when=files of a SharePoint library not listed, or files the provider marked gone, are counted, or a paid call of a window is left out;
   // why_new=the case above has no file out of scope.
   it("counts only the files it reads as pages a day, and prices every call a window may take", async () => {
     await registerSource(storage.engine(), { id: "files", kind: "drive", pathPrefix: "/files" });

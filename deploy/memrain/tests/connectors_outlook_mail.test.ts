@@ -172,10 +172,10 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(result.status).toBe("success");
       expect(await items(e, id)).toEqual(STORED);
       expect(await livePages(e)).toHaveLength(STORED.length);
-      // The backfill lists conversation ids only, over the first round's floor, and is not repeated once through.
+      // The backfill lists message and conversation ids only, over the first round's floor, and is not repeated once through.
       const lists = w.calls.filter(c => c.url.pathname === "/v1.0/me/mailFolders/inbox/messages");
       expect(lists).toHaveLength(1);
-      expect(lists[0]!.url.searchParams.get("$select")).toBe("conversationId");
+      expect(lists[0]!.url.searchParams.get("$select")).toBe("id,conversationId");
       expect(lists[0]!.url.searchParams.get("$filter")).toBe(`receivedDateTime ge ${gd(T0 - 90 * DAY)}`);
       const cur = (await cursorOf(e, id))!;
       expect(cur).toMatchObject({ linkKind: "delta", pending: null });
