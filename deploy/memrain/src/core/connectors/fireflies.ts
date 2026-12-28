@@ -39,7 +39,7 @@ import { refScope, type MeetingSentence, type MeetingTranscript, type Person } f
 import { firstFloor, type OlderPageContext, type OlderPageResult } from "./older.ts";
 import type { ApiKeyProvider } from "./providers.ts";
 import { renderMeeting } from "./render.ts";
-import type { ItemBudget, PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "./sync-engine.ts";
+import type { ItemBudget, ItemLinksPage, PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "./sync-engine.ts";
 import { containerOpen, proofRefusal, type ContainerVerdict, type ProofContext, type ProofVerdict } from "./settle-held.ts";
 import { syncItemFromPage } from "./sync-item.ts";
 import { HOLD_RETRY_MAX, liveItemIds, readCursor, settledItemVersions, settledWithPage } from "./sync-store.ts";
@@ -134,7 +134,12 @@ const TRANSCRIPT_QUERY = `query FirefliesTranscript($id: String!) {
     sentences { index speaker_name text raw_text start_time }
     summary { overview short_summary action_items keywords topics_discussed }
     meeting_info { summary_status }
+    transcript_url
   }
+}`;
+/** Only ids and links, for the transcripts stored before links were kept. */
+const LINKS_QUERY = `query FirefliesTranscriptLinks($limit: Int, $skip: Int) {
+  transcripts(limit: $limit, skip: $skip) { id transcript_url }
 }`;
 const EXISTS_QUERY = `query FirefliesTranscriptExists($id: String!) { transcript(id: $id) { id } }`;
 
@@ -688,7 +693,7 @@ export function firefliesAdapter(account: SyncAccount, ctx: { engine: Engine; no
       const itemVersion = version ?? transcriptVersion(raw as Raw, refreshDayOf(raw as Raw));
       const page = renderMeeting(render, meeting);
       if (email((raw as Raw).organizer_email) === render.accountLabel.toLowerCase()) page.truth[OWN_MEETING] = true;
-      return { kind: "item", item: syncItemFromPage(page, itemVersion, { enrich: true }) };
+      return { kind: "item", item: { ...syncItemFromPage(page, itemVersion, { enrich: true }), sourceUrl: str((raw as Raw).transcript_url) } };
     } catch (e) {
       return failed("invalid_transcript", e instanceof Error ? e.message : "unreadable transcript");
     }
@@ -948,6 +953,18 @@ export function firefliesAdapter(account: SyncAccount, ctx: { engine: Engine; no
     return { kind: "missing" };
   }
 
+  async function itemLinks({ client, cursor }: { client: ConnectorClient; cursor: string | null }): Promise<ItemLinksPage> {
+    const skip = /^\d{1,6}$/.test(cursor ?? "") ? Number(cursor) : 0;
+    const res = await firefliesQuery<{ transcripts?: unknown }>(client, LINKS_QUERY, { limit: ID_PAGE_SIZE, skip });
+    if (!res.ok) return { ok: false, restart: false };
+    const rows = rowsOf(res.data);
+    const links = new Map(rows.flatMap((t) => {
+      const id = idOf(t);
+      return id === null ? [] : [[id, (t as Raw).transcript_url] as const];
+    }));
+    return { ok: true, service: "fireflies", links, next: rows.length < ID_PAGE_SIZE ? null : String(skip + rows.length) };
+  }
+
   /** The key itself: it still reads its owner's account. */
   async function proveContainer({ client }: ProofContext): Promise<ContainerVerdict> {
     const res = await firefliesQuery<{ user?: unknown }>(client, USER_QUERY, {});
@@ -964,6 +981,7 @@ export function firefliesAdapter(account: SyncAccount, ctx: { engine: Engine; no
 
   return {
     refetch,
+    itemLinks,
     proveContainer,
     proveGone,
     older: {

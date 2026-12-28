@@ -939,3 +939,34 @@ pages as waiting for a yes again, and confirming would delete them. Also after t
 steps 0.49 does not remember what you kept: at its next full listing it deletes those
 pages again when they are few. Leave the account's sync off until you upgrade again, if
 you want to keep them.
+
+
+## 0.50.x → 0.51.0
+
+0.51.0 is a normal deploy: `git pull --ff-only`, then `bash deploy/deploy.sh`.
+The first start applies migrations 259 and 260, which add one column each (what the
+promises reader left out, and the link back to the original). Nothing is read again.
+Links for older Outlook mail and Fireflies meetings fill in over the next syncs, one
+list page each.
+
+**Time zone and quiet hours are settings now.** Nothing changes while you leave them
+alone: quiet hours stay 06:00 to 08:00 (Europe/Berlin), and dates in answers stay in UTC.
+Both are on the **Features** page, in the **Time and quiet hours** card.
+
+If you already set `MEMRAIN_TIMEZONE`, more follows it after the upgrade:
+
+- Quiet hours and the nightly work move to 06:00 to 08:00 in that zone. Before,
+  they were always 06:00 to 08:00 Europe/Berlin.
+- Timeline entries made from conversations get their date in that zone, unless
+  `MEMRAIN_CHRONICLE_TZ` is set. Entries already saved keep their date.
+
+To keep the timeline as it was, set `MEMRAIN_CHRONICLE_TZ` to `UTC`.
+
+A change of the zone or of the hours, this upgrade included, can repeat or skip one
+night's work. The nightly thinking steps now run once a night instead of once a UTC
+day, and the paid pass over your top topics (`MEMRAIN_DEEP_SYNTH`) runs once a night
+too, also when the maintenance cycle runs several times in the window. Days of the
+spending limits stay UTC days.
+
+Rollback: stop the app, run `apply-migrations --down 260 --yes`, then `--down 259 --yes`,
+from a one-off container of the 0.51.0 image, then deploy `v0.50.0`.

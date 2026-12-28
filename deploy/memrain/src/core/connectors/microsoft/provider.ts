@@ -59,7 +59,7 @@
 import { readTextCapped, type FetchFn } from "../client.ts";
 import type { ConnectorProvider, ProviderConnectError, ProviderIdentity } from "../providers.ts";
 import type { SyncAccount } from "../sync-engine.ts";
-import { LONG_HISTORY, PROVIDER_TENANT_ID } from "../model.ts";
+import { CONSUMER_TENANT_ID, LONG_HISTORY, NO_LINK, PROVIDER_TENANT_ID } from "../model.ts";
 import { DEFAULT_HISTORY_DAYS } from "../google/calendar.ts";
 import { OUTLOOK_CALENDAR_SERVICE, outlookCalendarAdapter } from "./calendar.ts";
 import { GRAPH_API_ORIGIN } from "./graph-client.ts";
@@ -131,8 +131,7 @@ const USER_ID_RE = /^[\w-]{1,128}$/;
 /** A sign-in name shown as a label: printable, no spaces, bounded. */
 const SIGN_IN_RE = /^[\x21-\x7E]{1,320}$/;
 
-/** The tenant every personal Microsoft account signs in under. */
-export const CONSUMER_TENANT_ID = "9188040d-6c67-4c5b-b112-36a304b66dad";
+export { CONSUMER_TENANT_ID };
 const TENANT_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /**
@@ -261,7 +260,7 @@ export function microsoftProvider(): ConnectorProvider {
       [OUTLOOK_MAIL_SERVICE]: outlookMailService,
       [OUTLOOK_CALENDAR_SERVICE]: { scopes: [MICROSOFT_CALENDARS_READ], sourceKinds: ["calendar"], history: { kind: "calendar", defaultDays: DEFAULT_HISTORY_DAYS, choices: LONG_HISTORY } },
       [TEAMS_CHAT_SERVICE]: { scopes: [TEAMS_CHAT_READ], sourceKinds: ["chat"], history: { kind: "chat", defaultDays: TEAMS_HISTORY_DAYS, choices: [30, 90, 365, 1095] } },
-      [TEAMS_TRANSCRIPTS_SERVICE]: { scopes: [MICROSOFT_CALENDARS_READ, ONLINE_MEETINGS_READ, MEETING_TRANSCRIPTS_READ], sourceKinds: ["meeting"], history: {
+      [TEAMS_TRANSCRIPTS_SERVICE]: { scopes: [MICROSOFT_CALENDARS_READ, ONLINE_MEETINGS_READ, MEETING_TRANSCRIPTS_READ], sourceKinds: ["meeting"], noLink: NO_LINK.teams_transcripts, history: {
         kind: "meeting", defaultDays: TEAMS_HISTORY_DAYS, memberDefaultDays: MEMBER_HISTORY_DAYS, choices: [14, 30, 90, 365],
         limit: "Microsoft deletes transcripts after a time your organization sets, so older ones may be gone. It does not say which, so a page Memrain already has is not removed for it.",
       } },
@@ -269,7 +268,7 @@ export function microsoftProvider(): ConnectorProvider {
       [ONEDRIVE_SERVICE]: { scopes: [FILES_READ_ALL], sourceKinds: ["drive"], history: "all", explicitOnly: true },
       [SHAREPOINT_SERVICE]: { scopes: [SITES_READ_ALL], sourceKinds: ["drive"], history: "all", explicitOnly: true },
       // The address book, into an owner-only contacts source (migration 234).
-      [OUTLOOK_CONTACTS_SERVICE]: { scopes: [MICROSOFT_CONTACTS_READ], sourceKinds: ["contacts"], history: "all", explicitOnly: true },
+      [OUTLOOK_CONTACTS_SERVICE]: { scopes: [MICROSOFT_CONTACTS_READ], sourceKinds: ["contacts"], history: "all", noLink: NO_LINK.outlook_contacts, explicitOnly: true },
     },
     authorizeParams: { response_mode: "query", prompt: "select_account" },
     optionalGrantScopes: OIDC_SCOPES,

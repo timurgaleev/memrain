@@ -33,6 +33,7 @@ export interface FirefliesWorld {
   user?: () => string | Recorded;
   list?: (vars: Record<string, unknown>) => string | Recorded;
   ids?: (vars: Record<string, unknown>) => string | Recorded;
+  links?: (vars: Record<string, unknown>) => string | Recorded;
   transcript?: (id: string) => string | Recorded;
   exists?: (id: string) => string | Recorded;
 }
@@ -55,6 +56,7 @@ export function firefliesFetch(world: FirefliesWorld, key = FIREFLIES_KEY): { fe
       case "FirefliesUser": return pick(world.user?.());
       case "FirefliesTranscripts": return pick(world.list?.(variables));
       case "FirefliesTranscriptIds": return pick(world.ids?.(variables));
+      case "FirefliesTranscriptLinks": return pick(world.links?.(variables));
       case "FirefliesTranscript": return pick(world.transcript?.(String(variables.id)));
       case "FirefliesTranscriptExists": return pick(world.exists?.(String(variables.id)));
       default: throw new Error(`unexpected Fireflies operation ${operation}`);

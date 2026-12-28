@@ -60,6 +60,11 @@ next sync settles it: after a person page changes, the next sync checks each
 contact's link again, so a link that stopped holding goes and a match that
 appeared is made.
 
+## No link to the original
+
+Other pages from an account link back to where they came from. A contact's page does not:
+neither Google nor Microsoft gives apps an address for a single contact. The page says so.
+
 ## Changes and deletions
 
 - **Google**: later syncs read only the changes (People API sync token). A

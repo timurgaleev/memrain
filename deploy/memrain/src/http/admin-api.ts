@@ -65,6 +65,7 @@ import { VOICENOTES_WEBHOOK_JOB_KIND, voicenotesErrorCode } from "../core/webhoo
 import { handleAdminTelegram } from "./admin-telegram.ts";
 import { handleAdminEmail } from "./admin-email.ts";
 import { handleSetAside } from "./set-aside.ts";
+import { promiseCounts } from "../core/loops/counts.ts";
 import { handleAdminEval } from "./admin-eval.ts";
 import { handleAdminApprovals } from "./admin-approvals.ts";
 import { adminAccessNeedsStepUp, handleAdminAccess, isAdminAccessPath } from "./admin-access.ts";
@@ -533,6 +534,12 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
   if (p === "/admin/api/email" || p.startsWith("/admin/api/email/")) {
     const r = await handleAdminEmail(req, url, engine);
     if (r) return r;
+  }
+
+  // What the promises extractor read and left out in the owner's own sources.
+  if (p === "/admin/api/promise-counts") {
+    if (req.method !== "GET") return Response.json({ error: "method_not_allowed" }, { status: 405 });
+    return promiseCounts(engine).then((r) => Response.json(r), (e: unknown) => serverError("promise-counts", e));
   }
 
   if (p.startsWith("/admin/api/loops/set-aside")) {

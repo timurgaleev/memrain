@@ -31,6 +31,9 @@
  */
 import type { Engine } from "../engine/interface.ts";
 import type { DaemonSpec, DaemonTarget } from "../daemons/registry.ts";
+import { brainZone, validTimeZone } from "../local-time.ts";
+
+export { validTimeZone };
 
 export const DIGEST_JOB_KIND = "digest";
 /** The brain's digest zone when neither MEMRAIN_DIGEST_TIMEZONE nor MEMRAIN_TIMEZONE names a valid one. */
@@ -51,17 +54,6 @@ export function parseDigestTime(raw: string | null | undefined): { hour: number;
   return m ? { hour: Number(m[1]), minute: Number(m[2]) } : null;
 }
 
-/** An IANA zone in its canonical spelling, or null when it is not one. */
-export function validTimeZone(raw: string | null | undefined): string | null {
-  const tz = raw?.trim() ?? "";
-  if (tz === "" || tz.length > 64) return null;
-  try {
-    return new Intl.DateTimeFormat("en-US", { timeZone: tz }).resolvedOptions().timeZone;
-  } catch {
-    return null;
-  }
-}
-
 /** The digest's local time (MEMRAIN_DIGEST_TIME), 07:00 when unset or not `HH:MM`. */
 export function digestTime(env: NodeJS.ProcessEnv = process.env): string {
   const t = parseDigestTime(env.MEMRAIN_DIGEST_TIME);
@@ -70,7 +62,7 @@ export function digestTime(env: NodeJS.ProcessEnv = process.env): string {
 
 /** The brain's digest zone. */
 export function digestTimeZone(env: NodeJS.ProcessEnv = process.env): string {
-  return validTimeZone(env.MEMRAIN_DIGEST_TIMEZONE) ?? validTimeZone(env.MEMRAIN_TIMEZONE) ?? DIGEST_TIMEZONE;
+  return validTimeZone(env.MEMRAIN_DIGEST_TIMEZONE) ?? brainZone(env) ?? DIGEST_TIMEZONE;
 }
 
 /** The daily cron of the digest time. */

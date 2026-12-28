@@ -23,6 +23,7 @@ import { actorFor, applyLoopAction, digestItems, type LoopAction } from "../core
 import { loopsById, type OpenLoopRow } from "../core/loops/store.ts";
 import { runWithIsolation } from "../core/member-isolation.ts";
 import { itemParts } from "../core/digest/content.ts";
+import { linkReaderOf, sourceLinks } from "../core/connectors/source-link.ts";
 import {
   addChannelDestination, DestinationError, findItemRef, listDestinations, setDestinationActive, setOwnerEmail,
 } from "../core/digest/destinations.ts";
@@ -52,7 +53,7 @@ async function readBody(req: Request): Promise<Record<string, unknown> | null> {
 }
 
 /** One item as the page shows it: what it is and whether this person may change it now. */
-function itemJson(n: number, loop: OpenLoopRow, canChange: boolean) {
+function itemJson(n: number, loop: OpenLoopRow, canChange: boolean, sourceUrl: string | undefined) {
   const parts = itemParts(loop);
   return {
     n,
@@ -64,6 +65,7 @@ function itemJson(n: number, loop: OpenLoopRow, canChange: boolean) {
     status: loop.status,
     can_change: canChange,
     can_undo: canChange && loop.status !== "open" && UNDOABLE.has(loop.closed_by ?? ""),
+    ...(sourceUrl !== undefined ? { source_url: sourceUrl } : {}),
   };
 }
 
@@ -93,7 +95,15 @@ async function handleDigestItem(req: Request, sub: string, engine: Engine): Prom
   }
   const loop = await readable();
   if (loop === null) return notFound();
-  return json({ item: itemJson(found.n, loop, await writable()), ...(result !== null ? { result } : {}) }, result === "refused" ? 403 : 200);
+  // The mail, chat or meeting it came from, when it lies in the owner's own account.
+  const slug = loop.page_slug;
+  const link = slug === null ? undefined : await runWithIsolation(actor.access.isolation, actor.access.folder, async () =>
+    (await sourceLinks(engine, await linkReaderOf(engine, null), [slug])).get(slug)?.url).catch((e: unknown) => {
+    // The item and what was just done to it matter more than its link.
+    console.error("[digest] link to the original left out:", e instanceof Error ? e.message : e);
+    return undefined;
+  });
+  return json({ item: itemJson(found.n, loop, await writable(), link), ...(result !== null ? { result } : {}) }, result === "refused" ? 403 : 200);
 }
 
 /** GET/POST /admin/api/digest/*: the owner's destinations and items. Null for any other path. */

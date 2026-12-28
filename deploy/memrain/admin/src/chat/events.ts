@@ -15,8 +15,8 @@ export interface TraceEvent {
 }
 
 /** `kind` is set only for a take; a page citation has none. */
-/** `quote` is the passage the answer quotes from the page, when it quotes one. */
-export interface Citation { n: number; slug: string; title: string; kind?: "take"; quote?: string }
+/** `quote` is the passage the answer quotes from the page, when it quotes one; `source_url` the link to the page's original, when the reader may have it. */
+export interface Citation { n: number; slug: string; title: string; kind?: "take"; quote?: string; source_url?: string }
 
 export const ANSWER_STATUSES = ["ok", "refused", "budget", "error", "disabled"] as const;
 export type AnswerStatus = (typeof ANSWER_STATUSES)[number];
@@ -119,7 +119,8 @@ export function parseCitations(v: unknown): Citation[] {
     const slug = str(c.slug);
     if (n === null || !slug) continue;
     const quote = str(c.quote);
-    out.push({ n, slug, title: str(c.title) || slug, ...(c.kind === "take" ? { kind: "take" as const } : {}), ...(quote ? { quote } : {}) });
+    const url = str(c.source_url);
+    out.push({ n, slug, title: str(c.title) || slug, ...(c.kind === "take" ? { kind: "take" as const } : {}), ...(quote ? { quote } : {}), ...(url ? { source_url: url } : {}) });
   }
   return out;
 }

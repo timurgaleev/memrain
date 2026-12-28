@@ -87,6 +87,8 @@ const featureRows = () => [
   settingRow({ key: "MEMRAIN_CHAT_ANSWER_MAX_USD", label: "Chat answer max", type: "string", default: "0.02", domain: "chat", risk: "step_up" }),
   settingRow({ key: "MEMRAIN_DIGEST_TIME", label: "Digest time", type: "string", default: "07:00", domain: "cycle", apply: "live" }),
   settingRow({ key: "MEMRAIN_DIGEST_TIMEZONE", label: "Digest time zone", type: "string", default: "Europe/Berlin", domain: "cycle", apply: "live" }),
+  settingRow({ key: "MEMRAIN_TIMEZONE", label: "Memrain's time zone", type: "string", default: "unset", domain: "cycle", apply: "live" }),
+  settingRow({ key: "MEMRAIN_QUIET_HOURS", label: "Quiet hours", type: "string", default: "06:00-08:00", domain: "cycle", apply: "live" }),
   settingRow({ key: "MEMRAIN_LOOPS_EXTRACT", label: "Promises and to-dos from conversations", default: "off (=1 on)", domain: "facts", risk: "step_up", paid: true }),
   settingRow({ key: "MEMRAIN_LOOPS_EXTRACT_MAIL", label: "Promises and to-dos: mail", default: "on (=0 off)", domain: "facts" }),
   ...["MEETINGS", "VOICE", "CHATS"].map((k) => settingRow({ key: `MEMRAIN_LOOPS_EXTRACT_${k}`, label: `Promises and to-dos: ${k}`, default: "off (=1 on)", domain: "facts" })),
@@ -126,7 +128,7 @@ const settingsReported = (supervised: boolean) => {
   const r = settingsReport(supervised);
   // The Features checks also see what a save stored, as the server reports it (dbValue), so a switch reads its new state.
   const stored = (row: Record<string, unknown>) => (settingsState.features && settingsState.stored.has(row.key as string) ? { dbValue: settingsState.stored.get(row.key as string) } : {});
-  return { ...r, settings: r.settings.map((row) => (settingsState.pending.has(row.key as string) ? { ...row, ...stored(row), pendingRestart: true } : row)) };
+  return { ...r, settings: r.settings.map((row) => (settingsState.pending.has(row.key as string) ? { ...row, ...stored(row), pendingRestart: row.apply !== "live" } : row)) };
 };
 let settingsSupervised = true;
 // UI_SHOTS=<dir> saves a screenshot of the views a check names.
@@ -144,6 +146,16 @@ async function shoot(page: Page, name: string): Promise<void> {
   }
 }
 const historyRequests: number[] = [];
+/** The first day each chronicle_since asked for. */
+const sinceAsked: string[] = [];
+/** What the promise counts route answers (core/loops/counts.ts). */
+const promiseCounts = { days: 30, read: 1240, left_out: 7, reasons: [{ reason: "not_firm", count: 5 }, { reason: "language_unchecked", count: 2 }] };
+/** One morning digest item that came from a mail in the owner's mailbox. */
+const digestItem = {
+  n: 1, name: "Cora Lind", title: "asked for the delivery date", loop_type: "unanswered_inbound", opened_at: "2026-11-07T09:00:00Z", due_at: null, status: "open",
+  can_change: true, can_undo: false, source_url: "https://mail.google.com/mail/?authuser=owner%40example.com#all/18c2f0a1",
+};
+const MAIL_URL = "https://mail.google.com/mail/?authuser=owner%40example.com#all/18c2f0a1b2c3d4e5";
 // Features -> Morning digest -> Send to (http/digest-routes.ts): a Telegram chat, one channel on, one off, one failing, and email.
 const digestTo = () => ({
   destinations: [{ id: 1, type: "telegram", label: "Owner chat", state: "active", last_error: null }],
@@ -162,6 +174,7 @@ const server = Bun.serve({
     const path = new URL(request.url).pathname;
     const file = built.get(path);
     if (file) return new Response(file, { headers: { "Content-Type": file.type } });
+    if (path.startsWith("/admin/api/digest/item/")) return Response.json({ item: digestItem });
     if (path.startsWith("/admin/api/digest/destinations")) {
       if (request.method === "POST") {
         const b = await request.json() as { channel_id?: number; on?: boolean; address?: string | null };
@@ -248,6 +261,7 @@ const server = Bun.serve({
       for (const c of body.changes) { settingsState.pending.add(c.key); settingsState.stored.set(c.key, c.value); }
       return Response.json({ ok: true, revision: 9, results: body.changes.map((c) => ({ key: c.key, ok: true, stored: c.key, removed: [], applied: "restart" })) });
     }
+    if (path === "/admin/api/promise-counts") return Response.json(promiseCounts);
     if (path === "/admin/api/settings") return Response.json(settingsReported(settingsSupervised));
     if (path === "/admin/api/jobs/watch") {
       jobsCalls += 1;
@@ -265,6 +279,14 @@ const server = Bun.serve({
             data = { version, page: { slug: "notes/blocks", title: "Blocks", markdown_body: "The first paragraph ends **here**\n\nand the second one starts." } };
             break;
           }
+          if (args.slug === "mail/delivery" || args.slug === "people/cora-lind") {
+            data = { version, page: {
+              slug: args.slug, type: args.slug === "mail/delivery" ? "connector-email" : "connector-contact", title: args.slug === "mail/delivery" ? "Delivery moves to Friday" : "Cora Lind",
+              markdown_body: "The delivery moves to Friday.", updated_at: "2026-11-08T10:00:00Z", source_id: "mailbox",
+              ...(args.slug === "mail/delivery" ? { source_url: MAIL_URL } : { source_note: "Outlook gives no address for a contact." }),
+            } };
+            break;
+          }
           data = { version, page: { slug: "notes/history", title: "History fixture", markdown_body: version === 1 ? "Original historical text." : "Current replacement text." } };
           break;
         }
@@ -277,9 +299,14 @@ const server = Bun.serve({
           data = { links: args.slug === "people/alice" ? [{ source_slug: "people/alice", target_slug: "projects/orion", type: "works_at", direction: "outbound" }] : [] };
           break;
         case "resolve_slugs": data = { hits: [] }; break;
-        case "search": data = { hits: [] }; break;
+        case "search": data = { hits: args.q !== "delivery" ? [] : [
+          { chunkId: 1, sourcePath: "page://mail/delivery", title: "Delivery moves to Friday, with a subject long enough to need a second line on a phone", content: "The delivery moves to Friday.", source_url: MAIL_URL },
+          { chunkId: 2, sourcePath: "page://drive/plan", title: "Delivery plan", content: "Delivery plan for the season.", source_url: "https://docs.google.com/document/d/1/edit" },
+          { chunkId: 3, sourcePath: "page://notes/delivery", title: "Delivery notes", content: "Own notes on the delivery." },
+        ] }; break;
         case "page_list": data = { pages: [] }; break;
         case "chronicle_since":
+          sinceAsked.push(String(args.since));
           data = { events: [
             { date: "2026-11-08", summary: "Planning the offsite", slug: "notes/offsite" },
             { date: "2026-11-07", summary: "Vendor contract", slug: "notes/vendor" },
@@ -317,6 +344,7 @@ interface CheckOptions {
   noWebGL?: boolean;
   // The paint check reads the drawn frame back.
   keepFrame?: boolean;
+  timezoneId?: string;
   // Sets the fixture state before the page loads, for a view that fetches once on load.
   before?: () => void;
 }
@@ -338,7 +366,7 @@ const NO_WEBGL = () => {
 const only = process.env.UI_FILTER ?? "";
 async function check(name: string, view: string, body: (page: Page) => Promise<void>, opts: CheckOptions = {}) {
   if (only !== "" && !only.split("|").some((x) => name.includes(x))) return;
-  const page = await browser.newPage(opts.viewport ? { viewport: opts.viewport } : {});
+  const page = await browser.newPage({ ...(opts.viewport ? { viewport: opts.viewport } : {}), ...(opts.timezoneId ? { timezoneId: opts.timezoneId } : {}) });
   page.setDefaultTimeout(2000);
   const pageErrors: string[] = [];
   page.on("pageerror", (error) => pageErrors.push(error.message));
@@ -693,6 +721,62 @@ try {
     assert.deepEqual(await page.getByLabel("Model").locator("option").allTextContents(), ["Small · about $0.0040 per answer", "Large · about $0.0600 per answer"]);
     assert.deepEqual(MODELS.models.map((m) => m.id), ["m1", "m2"]);
   });
+  // The link back to where a page came from: named after its app, in a new tab, never inside another link.
+  const original = async (scope: Page | Locator, name: string, href: string) => {
+    const link = scope.getByRole("link", { name, exact: true });
+    await link.waitFor();
+    assert.deepEqual(await link.evaluate((a) => [a.getAttribute("href"), a.getAttribute("target"), a.getAttribute("rel"), a.parentElement?.closest("a") === null, a.querySelector("a") === null]),
+      [href, "_blank", "noopener noreferrer", true, true]);
+  };
+  const fits = async (page: Page) => {
+    for (const width of [375, 1280]) {
+      await page.setViewportSize({ width, height: 900 });
+      const fit = await page.evaluate(() => ({ page: document.documentElement.scrollWidth, viewport: window.innerWidth }));
+      assert.equal(fit.page <= fit.viewport, true, `page scrolls to ${fit.page}px at ${width}`);
+    }
+  };
+  await check("Link to the original: a page names the app it came from, a contact says why it has none", "app#page/mail%2Fdelivery", async (page) => {
+    await original(page, "Open in Gmail", MAIL_URL);
+    await fits(page);
+    await shoot(page, "original-page");
+    await page.evaluate(() => { window.location.hash = "#page/people%2Fcora-lind"; });
+    await page.getByRole("button", { name: "No link to the original" }).click();
+    await page.getByText("Outlook gives no address for a contact.").waitFor();
+    assert.equal(await page.getByRole("link", { name: /^Open (in|the)/ }).count(), 0);
+    await shoot(page, "original-none");
+  });
+  await check("Link to the original: a search hit has one beside its title, and a page of one's own has none", "app#search/delivery", async (page) => {
+    await original(page, "Open in Gmail: Delivery moves to Friday, with a subject long enough to need a second line on a phone", MAIL_URL);
+    await original(page, "Open in Google Drive: Delivery plan", "https://docs.google.com/document/d/1/edit");
+    assert.equal(await page.getByRole("link", { name: /^Open (in|the)/ }).count(), 2);
+    await fits(page);
+    await shoot(page, "original-search");
+  });
+  const cited = [{ n: 1, slug: "mail/delivery", title: "Delivery moves to Friday, with a subject that is far too long for a chip", source_url: MAIL_URL }, { n: 2, slug: "notes/history", title: "History fixture" }];
+  const stored = { ...THREAD, messages: THREAD.messages.map((m) => (m.role === "assistant" ? { ...m, citations: cited } : m)) };
+  await check("Link to the original: beside each citation of a stored and of a fresh answer", "ask#ask/t1", async (page) => {
+    await fresh(page, chatScenario({ feedback: true, threads: [T1], details: { t1: stored }, script: OK_SCRIPT.map((s) => (s.event === "answer" ? { ...s, data: { ...ANSWER, thread_id: "t1", citations: cited } } : s)) }));
+    const source = page.getByRole("list", { name: "Sources" }).first();
+    await original(source, `Open in Gmail: ${cited[0]!.title}`, MAIL_URL);
+    assert.equal(await source.getByRole("link").count(), 3);
+    await fits(page);
+    await shoot(page, "original-ask");
+    await ask(page, "And the delivery?");
+    await original(page.getByRole("list", { name: "Sources" }).last(), `Open in Gmail: ${cited[0]!.title}`, MAIL_URL);
+  });
+  await check("Link to the original: a morning digest item", "app#digest/item/AAAAAAAAAAAAAAAA", async (page) => {
+    await original(page, "Open in Gmail", digestItem.source_url);
+    await fits(page);
+    await shoot(page, "original-digest");
+  });
+  await check("Starter questions ask for the last 14 days of this browser's calendar", "ask", async (page) => {
+    // 21:30 on 8 November in Los Angeles is already the 9th in UTC.
+    await page.clock.setFixedTime(new Date("2026-11-09T05:30:00Z"));
+    sinceAsked.length = 0;
+    await fresh(page, chatScenario());
+    await page.getByRole("group", { name: "Starter questions from recent pages" }).waitFor();
+    assert.deepEqual([...new Set(sinceAsked)], ["2026-10-25"]);
+  }, { timezoneId: "America/Los_Angeles" });
   await check("Ask fits a 375 px phone: conversations behind a button, no sideways scroll", "ask#ask/t1", async (page) => {
     await fresh(page, chatScenario({ threads: [T1], details: { t1: THREAD } }));
     await page.getByText("In March", { exact: false }).waitFor();
@@ -2434,7 +2518,7 @@ try {
       const card = page.locator(".feature-card").filter({ has: page.getByRole("heading", { name: f.name, exact: true }) });
       for (const item of f.items) {
         assert.ok(await card.locator(`a[href="${advancedHref(item.key)}"]`).count() >= 1, `${item.key} links to its Settings row`);
-        if (["amount", "time", "timezone", "days", "text"].includes(item.kind ?? "") || ["MEMRAIN_CYCLE", "MEMRAIN_DIGEST", "MEMRAIN_OAUTH_REQUIRE_LOGIN", "MEMRAIN_OUTPUT_REDACTION"].includes(item.key)) continue;
+        if (["amount", "time", "timezone", "hours", "days", "text"].includes(item.kind ?? "") || ["MEMRAIN_CYCLE", "MEMRAIN_DIGEST", "MEMRAIN_OAUTH_REQUIRE_LOGIN", "MEMRAIN_OUTPUT_REDACTION"].includes(item.key)) continue;
         const control = item.kind === "choice"
           ? card.getByRole("button", { name: "Balanced", exact: true })
           : card.getByRole("button", { name: item.name ?? f.name, exact: true });
@@ -2470,6 +2554,67 @@ try {
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= 375), true, "no sideways scroll on a 375 px phone");
     if (shots !== "") await card.screenshot({ path: join(shots, "digest-send-to-mobile.png") });
   }, { before: () => { digestState = digestTo(); resetSettings(true, true); automation.reset(scenario()); } });
+  await check("Promises left out: the card says how many and why, and it fits a phone", "features&tour=1", async (page) => {
+    const line = page.getByText("In the last 30 days: read 1,240 conversations and mail threads, left out 7 promises", { exact: false });
+    await line.scrollIntoViewIfNeeded();
+    await line.getByRole("button").click();
+    await page.getByText("not a firm promise: 5; in a language that could not be checked: 2.", { exact: false }).waitFor();
+    if (shots !== "") await page.screenshot({ path: join(shots, "promise-counts.png") });
+    await page.setViewportSize({ width: 375, height: 900 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= 375), true, "no sideways scroll on a 375 px phone");
+    if (shots !== "") await page.screenshot({ path: join(shots, "promise-counts-phone.png") });
+  }, { before: () => { resetSettings(true, true); automation.reset(scenario()); } });
+  await check("Time and quiet hours: finds a zone by its city, takes the browser's, saves hours as one value and off, and fits a phone", "features&tour=1", async (page) => {
+    const card = page.locator(".feature-card").filter({ has: page.getByRole("heading", { name: "Time and quiet hours", exact: true }) });
+    const last = () => settingsState.posts.at(-1)!.changes.map((c) => [c.key, c.value]);
+    // The page's clock stands at 12:00 UTC.
+    await card.getByText(`It is 13:00 in ${"Berlin"} (no time zone chosen). Quiet hours start tomorrow at 06:00.`, { exact: true }).waitFor();
+    if (shots !== "") await card.screenshot({ path: join(shots, "quiet-hours-unset.png") });
+    const zone = card.getByRole("combobox", { name: "Memrain's time zone" });
+    await zone.fill("Atlantis");
+    await zone.press("Enter");
+    await card.getByText("No such time zone. Pick one from the list.", { exact: true }).waitFor();
+    assert.equal(settingsState.posts.length, 0);
+    await zone.fill("kolkata");
+    await zone.press("Enter");
+    await posted(1);
+    assert.deepEqual(last(), [["MEMRAIN_TIMEZONE", "Asia/Kolkata"]]);
+    await card.getByText("It is 17:30 in Kolkata. Quiet hours start tomorrow at 06:00.", { exact: true }).waitFor();
+    await settled(page);
+    const from = card.getByLabel("Quiet hours from");
+    const to = card.getByLabel("Quiet hours to");
+    // From alone saves nothing; the pair is saved when both fields are left.
+    await from.fill("17:00");
+    await to.focus();
+    assert.equal(settingsState.posts.length, 1);
+    await to.fill("17:30");
+    await card.getByText("Quiet hours must be at least one hour long.", { exact: true }).waitFor();
+    if (shots !== "") await card.screenshot({ path: join(shots, "quiet-hours-short.png") });
+    await to.press("Enter");
+    assert.equal(settingsState.posts.length, 1);
+    await to.fill("06:00");
+    await to.press("Enter");
+    await posted(2);
+    assert.deepEqual(last(), [["MEMRAIN_QUIET_HOURS", "17:00-06:00"]]);
+    await card.getByText("It is 17:30 in Kolkata. Quiet hours are on until 06:00.", { exact: true }).waitFor();
+    await settled(page);
+    if (shots !== "") await card.screenshot({ path: join(shots, "quiet-hours-desktop.png") });
+    await page.setViewportSize({ width: 375, height: 900 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= 375), true, "no sideways scroll on a 375 px phone");
+    if (shots !== "") await card.screenshot({ path: join(shots, "quiet-hours-mobile.png") });
+    const [name, start, end] = await Promise.all([card.getByText("Quiet hours", { exact: true }), from, to].map(async (l) => (await l.boundingBox())!));
+    assert.ok(start!.y === end!.y && start!.x + start!.width <= end!.x && name!.y + name!.height <= start!.y, "from and to share one line under their name");
+    await card.getByRole("button", { name: "Quiet hours", exact: true }).click();
+    await posted(3);
+    assert.deepEqual(last(), [["MEMRAIN_QUIET_HOURS", "off"]]);
+    await card.getByText("It is 17:30 in Kolkata. Nothing pauses; the nightly steps run between 06:00 and 08:00.", { exact: true }).waitFor();
+    assert.equal(await from.count(), 0);
+    await settled(page);
+    if (shots !== "") await card.screenshot({ path: join(shots, "quiet-hours-off-mobile.png") });
+    await card.getByRole("button", { name: "Use this browser's zone" }).click();
+    await posted(4);
+    assert.deepEqual(last(), [["MEMRAIN_TIMEZONE", await page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone)]]);
+  }, { before: () => { resetSettings(true, true); automation.reset(scenario()); } });
   await check("Features: a paid card cannot be switched on without a daily limit; it says why and sets one", "features&tour=1", async (page) => {
     const ask = page.locator(".feature-card").filter({ has: page.getByRole("heading", { name: "Ask", exact: true }) });
     await ask.getByText("Needs first:", { exact: true }).waitFor();
@@ -2574,7 +2719,7 @@ try {
     assert.equal(await needs.getByText("3 setup steps left").count(), 0);
     const spend = page.getByRole("region", { name: "Spend this month" });
     await spend.getByText("$0.92", { exact: true }).waitFor();
-    await spend.getByText("November so far, 310 model calls", { exact: true }).waitFor();
+    await spend.getByText("November so far (UTC days), 310 model calls", { exact: true }).waitFor();
     // The server's health, traffic and jobs moved to Activity → Status.
     assert.equal(await page.getByRole("heading", { name: "Traffic" }).count(), 0);
     await shoot(page, "home");

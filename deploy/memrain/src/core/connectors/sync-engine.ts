@@ -94,8 +94,9 @@ import { credentialMeta, getAccount, type ConnectorAccount, type ConnectorAccoun
 import { SENDAS_CHECKED_AT } from "./google/send-as.ts";
 import { deleteStaleParts, DETACHED_ORIGIN, massDeleteVerdict } from "./retention.ts";
 import {
-  accountRef, OAUTH_CLIENT_ID, PROVIDER_TENANT_ID, PROVIDER_USER_ID, refScope, SENDAS_ALIASES, type ConnectorDataKind, type Person,
+  accountRef, OAUTH_CLIENT_ID, PROVIDER_TENANT_ID, PROVIDER_USER_ID, refScope, SENDAS_ALIASES, type ConnectorDataKind, type ConnectorService, type Person,
 } from "./model.ts";
+import { checkedLink } from "./source-link.ts";
 import { mapLoopSignalsText, type LoopSignals } from "../loops/signals.ts";
 import { connectorsSwitchOn } from "./vault.ts";
 import {
@@ -103,7 +104,7 @@ import {
   ITEMS_TODAY_KEY, itemsTakenOn,
   markBackfill, markBackfillLast, waitingJobs,
 } from "./backfill.ts";
-import { restoreTakenBack } from "./containers.ts";
+import { forgetStreams, restoreTakenBack } from "./containers.ts";
 import { accountCursors, currentCursor, historyFrom, historyLow, keepEdge, nextRange, olderCursorOf, olderFirst, olderStream, type OlderItems } from "./older.ts";
 import { leaveToPerson, proveHeld, recordProof, type ContainerVerdict, type ProofContext, type ProofVerdict } from "./settle-held.ts";
 import { ReauthRequiredError, type ConnectorRunStatus, type ResponseClass } from "./types.ts";
@@ -143,6 +144,10 @@ import {
   recordItemEnriched,
   recordItemSettled,
   recordItemSkipped,
+  endLinkFill,
+  fillLinks,
+  linksMissing,
+  LINKS_STREAM,
   resolveNotice,
   RETENTION_STATES,
   RunEnded,
@@ -214,6 +219,13 @@ export interface RenderedSyncItem {
   truth?: Record<string, unknown>;
   /** Set when the item's people and time should be linked once it is stored (`onItemWritten`). */
   enrich?: ItemEnrichment;
+  /**
+   * The provider's link to the item as its listing gave it, null when it gave
+   * none. Kept on the item's row alone (source-link.ts), checked first; it is
+   * no part of the version or the page. Left out where the link is built from
+   * the item's id.
+   */
+  sourceUrl?: string | null;
   failure?: undefined;
   unchanged?: undefined;
   skipped?: undefined;
@@ -436,7 +448,22 @@ export interface SyncAdapter {
   proveContainer?(ctx: ProofContext): Promise<ContainerVerdict>;
   /** Optional: the container of an item, by any name of the adapter's own; without it the account is one container. */
   containerKey?(ctx: ProofContext): string;
+  /**
+   * Optional: one page of the provider's own listing with nothing but ids and
+   * links, for the items stored before links were kept. Asked once at the end
+   * of a run while such items are left; no item is read again for it.
+   */
+  itemLinks?(ctx: { client: ConnectorClient; cursor: string | null }): Promise<ItemLinksPage>;
 }
+
+/**
+ * `links`: item id to link, the first one named for an item stays. `next`: the
+ * listing's next page, null at its end. A page that failed is asked for again
+ * by the next run, from the start when its place no longer holds (`restart`).
+ */
+export type ItemLinksPage =
+  | { ok: true; service: ConnectorService; links: ReadonlyMap<string, unknown>; next: string | null }
+  | { ok: false; restart: boolean };
 
 export interface UpstreamDeletion {
   accountId: string;
@@ -974,6 +1001,7 @@ class Run {
       await this.updateHeldNotice();
       await refreshHeldNotice(this.engine, this.account.id, this.date());
     }
+    await this.fillLinks(client);
     this.reportStalledListing();
     this.finishStatus();
     // A clean run proves the credential works again.
@@ -981,6 +1009,30 @@ class Run {
       await resolveNotice(this.engine, this.account.id, "needs_reconnect", this.date());
     }
     await this.logRun();
+  }
+
+  /**
+   * One page of links for the items stored before links were kept, with what
+   * the run left of its requests. It is a nicety: a failure is no failure of
+   * the run, and its place is dated so that no stall alarm takes it for a
+   * stream that moved.
+   */
+  private async fillLinks(client: ConnectorClient): Promise<void> {
+    const { adapter } = this.deps;
+    const accountId = this.account.id;
+    if (adapter.itemLinks === undefined || this.fetchStopped || client.allowanceSpent() || !(await linksMissing(this.engine, accountId))) return;
+    const page = await adapter.itemLinks({ client, cursor: await readCursor(this.engine, accountId, LINKS_STREAM) });
+    if (!page.ok && !page.restart) return;
+    await this.holds(async (tx) => {
+      if (!page.ok) return forgetStreams(tx, accountId, [LINKS_STREAM]);
+      const links = new Map([...page.links].flatMap(([id, raw]) => {
+        const link = checkedLink(page.service, raw);
+        return link === null ? [] : [[id, link] as const];
+      }));
+      await fillLinks(tx, accountId, links);
+      if (page.next === null) await endLinkFill(tx, accountId);
+      else await writeCursor(tx, accountId, LINKS_STREAM, page.next, new Date(0));
+    });
   }
 
   /**
@@ -1460,6 +1512,7 @@ class Run {
       accountId: this.account.id, externalId: item.externalId, version: item.version, pageSlug,
       contentHash, dedupeKey: item.dedupeKey ?? null, now: this.date(), linksPending, keepHold: linksPending && refetched,
       takesPage: takesPage && this.deps.adapter.copyOrder !== undefined,
+      ...(item.sourceUrl !== undefined ? { sourceUrl: checkedLink(item.truth?.["connector"] as ConnectorService, item.sourceUrl) ?? "" } : {}),
     }));
     // A retention hold rides on a live, unchanged item: seeing it again keeps the hold.
     // In an older range a page that age deleted comes back: its row outlived it.

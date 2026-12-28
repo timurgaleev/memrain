@@ -64,7 +64,8 @@ shares or deletes a file. Every request it sends to Drive is a read.
   the file id, so a renamed or moved file keeps its page. The page carries
   the file's name, type, last modified time and Google link, and its compiled
   truth records the same (`name`, `mime_type`, `modified_time`,
-  `web_view_link`, `drive_id`). Drive pages do not expire: they stay while
+  `web_view_link`, `drive_id`). **Open in Google Drive** opens the file
+  ([who sees it](./ENABLE.md#the-link-back-to-the-original)). Drive pages do not expire: they stay while
   the file exists upstream (`MEMRAIN_CONNECTOR_RETENTION_DAYS_FILE` sets a
   window if you want one).
 

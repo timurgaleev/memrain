@@ -6,7 +6,11 @@ the brain does not know (gaps), the model that wrote it and what it cost. While
 the answer is prepared, the page shows how it was found: what was searched,
 how much was found, the money held and the model call. When the answer quotes
 a page in quotation marks, that page's link carries the passage (`quote` on
-the citation), and opening it highlights the passage on the page.
+the citation), and opening it highlights the passage on the page. A source that
+came from one of your accounts also has a small link to the original, such as
+**Open in Gmail** (`source_url`; see
+[who sees it](connectors/ENABLE.md#the-link-back-to-the-original)). It is added
+when the answer is shown and never stored with the conversation.
 
 An answer is one `think` synthesis over your pages and takes. The model gets
 no tools: it writes text and changes nothing in the brain. A follow-up in the

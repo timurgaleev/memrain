@@ -101,6 +101,88 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
   const items = async (e: Engine, id: string) =>
     (await e.query<{ external_id: string }>(`SELECT external_id FROM connector_items WHERE account_id = $1 AND deleted_upstream_at IS NULL ORDER BY external_id`, [id])).rows.map(r => r.external_id);
 
+  const linksOf = async (e: Engine) => new Map((await e.query<{ id: string; url: string | null }>(`SELECT external_id AS id, source_url AS url FROM connector_items ORDER BY external_id`)).rows.map(r => [r.id, r.url]));
+  const listCalls = (w: OutlookWorld) => w.calls.filter(c => c.url.pathname === "/v1.0/me/messages" && !c.url.searchParams.has("$filter"));
+  const webLink = (id: string) => `https://outlook.office365.com/owa/?ItemID=${encodeURIComponent(id)}&exvsurl=1&viewmodel=ReadMessageItem`;
+  const withLinks = (w: OutlookWorld): OutlookWorld => {
+    for (const m of w.messages) m.webLink = webLink(m.id);
+    return w;
+  };
+  const newestKept = (w: OutlookWorld, conv: string) => w.messages
+    .filter(m => m.conversationId === conv && m.isDraft !== true && ![FOLDERS.junkemail, FOLDERS.deleteditems, FOLDERS.drafts].includes(m.parentFolderId))
+    .sort((a, b) => Date.parse(b.receivedDateTime) - Date.parse(a.receivedDateTime))[0]!;
+
+  it("keeps the newest message's own link beside the conversation, never in its page, and none from another host", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const id = await connected(db.storage);
+      const w = withLinks(outlookWorld());
+      newestKept(w, "conv-B").webLink = "https://outlook.example.test/owa/?ItemID=x";
+      expect((await run(db.storage, w, id)).status).toBe("success");
+      const links = await linksOf(e);
+      expect(links.get("conv-A")).toBe(webLink(newestKept(w, "conv-A").id));
+      expect(links.get("conv-B")).toBe("");
+      // Every item has an answer, so nothing is listed for the fill.
+      expect(listCalls(w)).toEqual([]);
+      expect(JSON.stringify((await e.query(`SELECT markdown_body, compiled_truth FROM pages`)).rows)).not.toContain("ItemID=");
+    } finally {
+      await db.close();
+    }
+  });
+
+  it("gives items stored before links were kept theirs, a page of the listing a run: resumed, stopped by a throttle, no conversation read again, no page written", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const id = await connected(db.storage);
+      const w = withLinks(outlookWorld());
+      await run(db.storage, w, id);
+      await e.query(`UPDATE connector_items SET source_url = NULL`);
+      // A conversation the mailbox does not list any more must not keep the fill running.
+      await e.query(`UPDATE connector_items SET external_id = 'conv-gone' WHERE external_id = 'conv-R'`);
+      const pages = async () => (await e.query(`SELECT p.slug, p.updated_at::text AS at, (SELECT count(*)::int FROM page_versions v WHERE v.slug = p.slug) AS versions FROM pages p ORDER BY p.slug`)).rows;
+      const before = await pages();
+      w.calls.length = 0;
+      w.listPage = 4;
+      const total = Math.ceil(w.messages.length / 4);
+      expect(total).toBeGreaterThan(2);
+
+      w.list = () => ({ status: 429, body: {}, retryAfter: "3600" });
+      expect((await run(db.storage, w, id)).status).toBe("nothing_new");
+      expect(listCalls(w)).toHaveLength(1);
+      expect([...(await linksOf(e)).values()].every(v => v === null)).toBe(true);
+      _resetLimitersForTesting();
+
+      w.list = undefined;
+      w.calls.length = 0;
+      await run(db.storage, w, id, ENV, T0 + 3_700_000);
+      expect(listCalls(w)).toHaveLength(1);
+      const first = await linksOf(e);
+      expect([...first.values()].some(v => v !== null)).toBe(true);
+      expect(first.get("conv-gone")).toBeNull();
+
+      // The stored place no longer holds: the next run begins again.
+      w.list = () => ({ status: 410, body: {} });
+      await run(db.storage, w, id, ENV, T0 + 3_800_000);
+      w.list = undefined;
+      w.calls.length = 0;
+      for (let i = 0; i < total; i++) await run(db.storage, w, id, ENV, T0 + 3_900_000 + i * 1000);
+      expect(listCalls(w).map(c => Number(c.url.searchParams.get("$skip") ?? "0"))).toEqual(Array.from({ length: total }, (_, i) => i * 4));
+      const links = await linksOf(e);
+      for (const conv of ["conv-A", "conv-E", "conv-I", "conv-O"]) expect(links.get(conv)).toContain("https://outlook.office365.com/owa/?ItemID=");
+      expect(links.get("conv-gone")).toBe("");
+
+      w.calls.length = 0;
+      await run(db.storage, w, id, ENV, T0 + 3_990_000);
+      expect(listCalls(w)).toEqual([]);
+      expect(conversationCalls(w)).toEqual([]);
+      expect(await pages()).toEqual(before);
+    } finally {
+      await db.close();
+    }
+  });
+
   it("first sync: one delta round per folder over the window, Junk and Deleted Items untouched, one page per conversation", async () => {
     const db = await open();
     try {

@@ -480,6 +480,7 @@ async function handleSingle(
             authInfo: ctx.authInfo,
             signal,
             mcpIngress: true,
+            sourceLinks: true,
             toolCallable: (name) => toolRefusal(name, ctx, forbidPublic) === null,
             toolPackKey: packStateKey(ctx),
             ...(notify !== undefined ? { notifyToolListChanged: notify } : {}),

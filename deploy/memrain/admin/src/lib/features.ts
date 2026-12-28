@@ -8,6 +8,12 @@ import { editMode, stateText, type SettingView } from "./settings.ts";
 import type { ConnectorsReport, DaemonsReport, TelegramReport } from "./automation.ts";
 
 export const LIMIT_KEY = "MEMRAIN_DAILY_BUDGET_USD";
+export const ZONE_KEY = "MEMRAIN_TIMEZONE";
+export const QUIET_KEY = "MEMRAIN_QUIET_HOURS";
+/** The quiet hours of a brain that set none, and when the nightly work runs with quiet hours off. */
+export const DEFAULT_QUIET = "06:00-08:00";
+/** The zone of quiet hours and the digest while no zone is chosen. */
+const DEFAULT_ZONE = "Europe/Berlin";
 /** What the one-click limit stores: the amount docs/CONFIGURATION.md suggests. */
 export const SUGGESTED_LIMIT = "1.00";
 
@@ -30,9 +36,10 @@ export interface FeatureItem {
   name?: string;
   /**
    * "amount": the daily limit; "choice": one of `choices`; "time": a time of day (HH:MM); "timezone": an IANA zone;
+   * "hours": a window of the day (HH:MM-HH:MM) or off;
    * "text": free text; "days": a whole number of days from 1 to 365.
    */
-  kind?: "amount" | "choice" | "time" | "timezone" | "text" | "days";
+  kind?: "amount" | "choice" | "time" | "timezone" | "hours" | "text" | "days";
   /** A short help behind the item's own (i) icon. */
   help?: string;
   /** The empty field's placeholder, for a "text" item. */
@@ -180,6 +187,18 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
         ],
       },
       {
+        id: "local-time", name: "Time and quiet hours", purpose: "The clock Memrain lives by, and the hours when it leaves your accounts alone.",
+        help: "During quiet hours accounts do not sync and heavy background work waits. The nightly steps, such as Overnight thinking, run in the same hours, once a night. "
+          + "Off ends only the waiting: the nightly steps still run between 06:00 and 08:00. "
+          + "The time zone also decides what \"today\" means in answers, which day a timeline entry gets, and when the morning digest goes out, unless the digest has its own. "
+          + "With no time zone chosen, quiet hours and the digest use Berlin time and dates use UTC. "
+          + "Changing either one can repeat or skip one night's work. Spending limits always count days in UTC.",
+        items: [
+          { key: ZONE_KEY, name: "Memrain's time zone", kind: "timezone" },
+          { key: QUIET_KEY, name: "Quiet hours", kind: "hours" },
+        ],
+      },
+      {
         id: "reply-judge", name: "Close what needs no answer", purpose: "Notices, forwarded FYIs, cold pitches and mail you already answered leave your list and the morning digest.",
         help: "A cheap model looks at each reply, invitation, promise and decision Memrain thinks waits on you, together with what your brain knows about the person: what you wrote to them later in other mail or chats, earlier items with them and how you ended those, their person page, and later notes and meetings that name them. It closes what does not need you and keeps a short reason. The digest then lists only what does, and counts what is not checked yet. Each closed item keeps its reason, and a newer message from the person brings it back for a fresh look. See and bring back anything it set aside under Activity → Notifications, in What Memrain set aside.",
         needs: [{ kind: "mailbox" }, daemons, { kind: "task", daemon: "loops_reply_judge", label: "Close what needs no answer" }],
@@ -190,7 +209,7 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
         id: "conversation-loops", name: "Promises and to-dos from conversations",
         purpose: "Finds what you promised, what others promised you and decisions left to you, in mail, meetings, voice notes and chats.",
         help: "A cheap model reads each new or changed conversation from the last 30 days once: mail threads, meeting transcripts, "
-          + "your voice notes and the notes you send to your Telegram bot, and chat days. It keeps an item only with the exact sentence it rests on, "
+          + "your voice notes and the notes you send to your Telegram bot, and chat days. Any language is read; the free check of new mail knows only English, German and Russian. It keeps an item only with the exact sentence it rests on, "
           + "and only when it was said by the right person: a promise of yours must be something you said or were given by name, "
           + "a promise to you something someone else said. Due dates such as 'by Friday' count from the day of the conversation. "
           + "When a later version of the conversation no longer has an item, it is closed. Pages kept away from AI and muted people or threads are never read. "
@@ -373,14 +392,68 @@ function validZone(z: string): boolean {
 
 /** The zone a time-zone row holds after the next restart: its own, else the brain's MEMRAIN_TIMEZONE, else Europe/Berlin. A default can be a note, not a zone. */
 export function zoneValue(s: SettingView, settings: readonly SettingView[]): string {
-  const brain = settings.find((x) => x.key === "MEMRAIN_TIMEZONE");
-  return [s, brain].map((r) => (r ? (nextValue(r) ?? "").trim() : "")).find(validZone) ?? "Europe/Berlin";
+  const brain = settings.find((x) => x.key === ZONE_KEY);
+  return [s, brain].map((r) => (r ? (nextValue(r) ?? "").trim() : "")).find(validZone) ?? DEFAULT_ZONE;
 }
+
+/** Cities that browsers still list under their former spelling. */
+const RENAMED: Readonly<Record<string, string>> = {
+  "Asia/Calcutta": "Asia/Kolkata", "Asia/Katmandu": "Asia/Kathmandu", "Asia/Rangoon": "Asia/Yangon", "Asia/Saigon": "Asia/Ho_Chi_Minh", "Europe/Kiev": "Europe/Kyiv",
+};
+const todaysName = (z: string) => { const n = RENAMED[z]; return n && validZone(n) ? n : z; };
+
+/** The zone this browser runs in. */
+export const browserZone = () => todaysName(Intl.DateTimeFormat().resolvedOptions().timeZone);
 
 /** Every IANA zone this browser knows, with `current` kept in the list even when the browser does not know it. */
 export function zoneChoices(current: string): string[] {
-  const known = (Intl as { supportedValuesOf?: (key: string) => string[] }).supportedValuesOf?.("timeZone") ?? [];
+  const known = ((Intl as { supportedValuesOf?: (key: string) => string[] }).supportedValuesOf?.("timeZone") ?? []).map(todaysName);
   return [...new Set([...known, "UTC", current])].filter((z) => z !== "").sort();
+}
+
+/** The zone a typed or picked text names ("new york", "Europe/Berlin"), or null. */
+export function findZone(text: string, zones: readonly string[]): string | null {
+  const t = text.trim().toLowerCase().replaceAll(" ", "_");
+  if (t === "") return null;
+  const exact = zones.find((z) => z.toLowerCase() === t);
+  if (exact) return exact;
+  const city = zones.filter((z) => z.toLowerCase().endsWith(`/${t}`));
+  if (city.length === 1) return city[0]!;
+  // A zone the browser knows but does not list ("Etc/GMT+5"): the server takes it too.
+  return validZone(text.trim()) ? text.trim() : null;
+}
+
+export interface QuietHours { off: boolean; from: string; to: string }
+
+/** The quiet hours a row holds; off keeps the default hours, when the nightly work then runs. */
+export function quietHours(s: SettingView | undefined): QuietHours {
+  const v = (s ? nextValue(s) ?? "" : "").trim().toLowerCase();
+  const [from, to] = (validHours(v) ? v : DEFAULT_QUIET).split("-") as [string, string];
+  return { off: v === "off", from, to };
+}
+
+const minuteOf = (t: string) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3, 5));
+
+/** Whether `HH:MM-HH:MM` can be saved: two times of day at least an hour apart, past midnight allowed. */
+export function validHours(v: string): boolean {
+  const [from = "", to = "", more] = v.split("-");
+  return more === undefined && validTime(from) && validTime(to) && (minuteOf(to) - minuteOf(from) + 1440) % 1440 >= 60;
+}
+
+/** What time it is in the brain's zone and when quiet hours start, in one line. */
+export function quietLine(settings: readonly SettingView[], now: number): string {
+  const row = settings.find((s) => s.key === ZONE_KEY);
+  const own = row ? textValue(row).trim() : "";
+  const zone = validZone(own) ? own : DEFAULT_ZONE;
+  const clock = new Date(now).toLocaleTimeString("en-GB", { timeZone: zone, hour: "2-digit", minute: "2-digit" });
+  const place = zone.slice(zone.lastIndexOf("/") + 1).replaceAll("_", " ");
+  const here = `It is ${clock} in ${place}${zone === own ? "" : " (no time zone chosen)"}.`;
+  const q = quietHours(settings.find((s) => s.key === QUIET_KEY));
+  if (q.off) return `${here} Nothing pauses; the nightly steps run between ${q.from} and ${q.to}.`;
+  const [at, from, to] = [minuteOf(clock), minuteOf(q.from), minuteOf(q.to)];
+  const inside = from < to ? at >= from && at < to : at >= from || at < to;
+  if (inside) return `${here} Quiet hours are on until ${q.to}.`;
+  return `${here} Quiet hours start ${at < from ? "today" : "tomorrow"} at ${q.from}.`;
 }
 
 /** The daily limit after the next restart, as dollars; null when there is none (blank, malformed or negative is off). */

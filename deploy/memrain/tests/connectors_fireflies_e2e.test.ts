@@ -112,6 +112,42 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
   const pageOf = async (externalId: string, accountId: string) => (await e.query<{ page_slug: string | null }>(
     `SELECT page_slug FROM connector_items WHERE account_id = $1 AND external_id = $2`, [accountId, externalId])).rows[0]?.page_slug ?? null;
 
+  it("keeps a transcript's own link, and fills in older ones from a listing of links alone", async () => {
+    const at = (id: string) => `https://app.fireflies.ai/view/${id}`;
+    const said = [{ speaker_name: "Owner Example", text: "Hello there." }];
+    const world: FirefliesWorld = {
+      user: () => "user", list: (v) => listing(Number(v.skip ?? 0) > 0 ? [] : [listed("m1"), listed("m2")]), ids: () => listing([{ id: "m1" }, { id: "m2" }]),
+      transcript: (id) => transcript(id, said, { transcript_url: id === "m1" ? at(id) : "https://files.example.test/m2" }), exists: (id) => transcript(id, said),
+    };
+    const { fetch, requests } = firefliesFetch(world);
+    const account = await connect(fetch);
+    const links = async () => (await e.query<{ url: string | null }>(`SELECT source_url AS url FROM connector_items ORDER BY external_id`)).rows.map(r => r.url);
+    expect((await sync(db.storage, account.id, fetch, T0)).status).toBe("success");
+    expect(await links()).toEqual([at("m1"), ""]);
+    expect(ops(requests)).not.toContain("FirefliesTranscriptLinks");
+
+    // Stored before links were kept, with nothing new to read; m2 is not in the listing any more.
+    world.list = () => listing([]);
+    await e.query(`UPDATE connector_items SET source_url = NULL`);
+    const pages = async () => (await e.query(`SELECT p.slug, p.updated_at::text AS at, (SELECT count(*)::int FROM page_versions v WHERE v.slug = p.slug) AS versions FROM pages p ORDER BY p.slug`)).rows;
+    const before = await pages();
+    requests.length = 0;
+    world.links = () => ({ status: 429, headers: { "content-type": "application/json", "retry-after": "3600" }, body: {} });
+    expect((await sync(db.storage, account.id, fetch, T0 + 6 * HOUR)).status).toBe("nothing_new");
+    expect(await links()).toEqual([null, null]);
+    _resetLimitersForTesting();
+    // A full first page: the run stops there and the next one goes on behind it.
+    world.links = (v) => listing(Number(v.skip) === 0 ? Array.from({ length: 50 }, (_, i) => ({ id: `other${i}`, transcript_url: at(`other${i}`) })) : [{ id: "m1", transcript_url: at("m1") }]);
+    await sync(db.storage, account.id, fetch, T0 + 12 * HOUR);
+    expect(await links()).toEqual([null, null]);
+    await sync(db.storage, account.id, fetch, T0 + 18 * HOUR);
+    expect(await links()).toEqual([at("m1"), ""]);
+    await sync(db.storage, account.id, fetch, T0 + 24 * HOUR);
+    expect(requests.filter(r => r.operation === "FirefliesTranscriptLinks").map(r => r.variables.skip)).toEqual([0, 0, 50]);
+    expect(ops(requests).filter(o => o.startsWith("FirefliesTranscript:"))).toEqual([]);
+    expect(await pages()).toEqual(before);
+  });
+
   it("connects with an API key: the key is verified, sealed, and the account starts disabled", async () => {
     const fake = firefliesFetch({ user: () => "user" });
     const { account, reconnected } = await connectApiKey({ engine: e, kek, providers: providers(), fetch: fake.fetch, env: ENV },

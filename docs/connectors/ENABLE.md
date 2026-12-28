@@ -289,6 +289,49 @@ for facts. Outlook mail is the exception: mail of a folder you left out and kept
 can still be read. Facts already saved from kept pages stay. Facts read from
 pages you remove go with them.
 
+## The link back to the original
+
+A page that came from an account links back to where it came from: **Open in Gmail**,
+**Open in Slack**, **Open in Google Drive**. You see the link on the page, beside each search
+result and each source of an answer in **Ask**, and on the page of a morning digest item.
+Your AI app gets it as `source_url` on the results of `search`, `query` and `page_get`.
+
+Who gets it depends on what it opens:
+
+- **Mail, chats, calendars and meetings:** only you. The link opens in your own mailbox or
+  calendar and names your address. You get it in the admin and through your own tokens and
+  connected apps.
+- **Files and GitHub:** every token that may read the page. Google, Microsoft or GitHub then
+  checks who opens it, as always.
+- A worker's token (`memrain auth worker`) and an app connected with an enrollment code get
+  the links of files and GitHub only. If the enrolled app is yours, bind it with
+  `memrain member bind <id> --enrollment <enrollment-id>`.
+- In a database moved over from Memrain Pro that still has several members, a token bound to
+  nobody gets the links of files and GitHub only, unless it holds the admin scope. Nobody gets
+  a link into another member's account.
+- The public address of the brain never gives a `source_url`.
+
+The link is added to what you see at that moment. Memrain does not write it into the page's
+text, send it to the model that answers in Ask, or keep it with a saved conversation. A file's
+or a GitHub item's page also names its link in its own text, as before.
+
+| Service | What opens | Good to know |
+|---|---|---|
+| Gmail | The conversation, in the account it belongs to | Gmail does not document this address, so it may change. |
+| Outlook mail | The newest message of the conversation | |
+| Google Calendar | The event | Google gives the link with the event. For events synced before this release Memrain builds it in the same form, which Google does not document, so it may change. |
+| Outlook calendar | The event | |
+| Slack | The first message of that day | Days synced before this release open the channel. |
+| Teams chats | The first message of that day | Days synced before this release open the chat. |
+| Fireflies | The transcript | |
+| Google Drive, OneDrive, SharePoint | The file | A link over 2,000 characters is left out. |
+| GitHub | The issue or pull request | |
+| Google Contacts, Outlook contacts, Teams transcripts | No link | Google and Microsoft give apps no address for these. The page says so. |
+
+For Outlook mail and Fireflies, links for what was synced earlier are filled in little by
+little, one page of the service's list in each sync, without reading any mail or transcript
+again. Until its turn comes, such a page has no link.
+
 ## When items disappear at the service
 
 An item that is only missing does not count as deleted, and a large deletion is not

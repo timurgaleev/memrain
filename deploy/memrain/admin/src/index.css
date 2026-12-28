@@ -1754,7 +1754,7 @@ pre.copy-value {
 
 .chat-gaps { font-size: var(--fs-sm); color: var(--text-secondary); max-width: 75ch; }
 .chat-gaps strong { color: var(--warning); font-weight: 600; }
-.chat-sources { list-style: none; display: flex; flex-wrap: wrap; gap: 6px; }
+.chat-sources { list-style: none; display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .chat-cite {
   display: inline-flex;
   align-items: center;
@@ -1788,7 +1788,12 @@ pre.copy-value {
 .chat-cost { font-size: var(--fs-xs); color: var(--text-muted); }
 .chat-saved { font-size: var(--fs-xs); color: var(--text-secondary); }
 .chat-save { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
-.chat-source { display: inline-flex; align-items: center; gap: var(--space-1); }
+.chat-source { display: inline-flex; align-items: center; gap: var(--space-1); max-width: 100%; }
+/* The second, small link of a search hit or a citation: to the original in its own app. */
+.source-link { flex: none; font-size: var(--fs-xs); white-space: nowrap; }
+.chat-source .source-link { padding: 3px 6px; }
+/* A long title gives way to the link and the buttons beside it. */
+.chat-source .chat-cite { min-width: 0; }
 .chat-rate { display: inline-flex; align-items: center; gap: 2px; }
 .chat-rate-btn {
   display: inline-grid;
@@ -2316,9 +2321,13 @@ fieldset.feature-items { border-width: 0; padding-inline: 0; }
 .feature-item { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); font-size: var(--fs-sm); }
 .feature-item-name { min-width: 0; }
 /* A free-text row (Names people call you): the field takes the row's full width under its name. */
-.feature-item:has(input[type="text"]) { flex-wrap: wrap; }
-.feature-item:has(input[type="text"]) .feature-control { flex: 1 1 100%; justify-content: flex-start; }
+.feature-item:has(input[type="text"], .feature-choice input) { flex-wrap: wrap; }
+.feature-item:has(input[type="text"], .feature-choice input) .feature-control { flex: 1 1 100%; justify-content: flex-start; }
+.feature-item:has(input[type="text"], .feature-choice input) .setting-error { flex: 1 0 100%; }
 .feature-control input[type="text"] { flex: 1; min-width: 0; }
+/* Quiet hours: from and to share one line, beside their switch. */
+.feature-choice:has(input) { flex: 1; flex-wrap: nowrap; align-items: center; min-width: 0; }
+.feature-choice input { flex: 1; min-width: 0; }
 .feature-item-cost { display: block; font-size: var(--fs-xs); color: var(--text-muted); font-variant-numeric: tabular-nums; }
 .feature-meta { padding-top: var(--space-1); display: grid; gap: var(--space-1); font-size: var(--fs-xs); color: var(--text-muted); }
 .feature-cost { font-variant-numeric: tabular-nums; }

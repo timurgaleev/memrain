@@ -71,7 +71,9 @@ shares or deletes a file. Every request it sends to Microsoft Graph is a read.
   the drive and item id, so a renamed or moved file keeps its page. The page
   carries the file's name, type, last modified time and its OneDrive or
   SharePoint link; its compiled truth records the same (`name`, `mime_type`,
-  `modified_time`, `web_view_link`, `drive_id`). Pages do not expire: they stay
+  `modified_time`, `web_view_link`, `drive_id`). **Open in OneDrive** or **Open
+  in SharePoint** opens the file
+  ([who sees it](./ENABLE.md#the-link-back-to-the-original)). Pages do not expire: they stay
   while the file exists upstream (`MEMRAIN_CONNECTOR_RETENTION_DAYS_FILE`
   sets a window if you want one). A page cannot be renamed by hand, so a later
   deletion upstream still finds it.

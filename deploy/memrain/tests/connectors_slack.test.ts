@@ -283,9 +283,15 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         `SELECT compiled_truth, type FROM pages WHERE slug = $1`, [daySlug(GENERAL, "2026-11-14")])).rows[0]!;
       expect(truth.type).toBe("connector-chat");
       expect(truth.compiled_truth).toMatchObject({ origin: "connector", trust: "untrusted", connector: "slack" });
+      // Each day keeps the link to its first message; the workspace's address is asked for once a run, and not at all by a run that writes nothing.
+      const links = (await e.query<{ url: string }>(`SELECT source_url AS url FROM connector_items ORDER BY external_id`)).rows.map(r => r.url);
+      expect(links).toHaveLength(3);
+      for (const url of links) expect(url).toMatch(/^https:\/\/example-team\.slack\.com\/archives\/C[A-Z0-9]+\/p\d{16}$/);
+      expect(slackCalls(w, "auth.test")).toHaveLength(1);
 
       w.calls.length = 0;
       const second = await run(db.storage, w, account.id, T0 + HOUR);
+      expect(slackCalls(w, "auth.test")).toHaveLength(0);
       expect(second.status).toBe("nothing_new");
       expect(second.counts.pages_written).toBe(0);
       // The lookback re-reads the last three days and today, once each, and no thread.

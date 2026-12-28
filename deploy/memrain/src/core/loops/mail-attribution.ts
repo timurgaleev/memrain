@@ -27,6 +27,7 @@
  * Deterministic and free: no model, no network.
  */
 import { makesPromise, namesPromisedAct, textAboveForward } from "./detect.ts";
+import { asks } from "./language.ts";
 import { DECIDE_RE, MUST_DECIDE_RE, REPORTED_RE, WE_RE, YOU_RE, decisionMarked, has, mentionsOwner, ownerNamesSetting, OWNER_NAMES_KEY } from "./conversations.ts";
 
 export interface MailTurn {
@@ -212,13 +213,16 @@ const WANT_INFO_RE = new RegExp(` (?:(?:want|like|wish) to (?:know|learn|hear|se
 /**
  * Whether a promise's direction agrees with who wrote its quote: the owner's
  * own, in the first person (said or left out) and without the owner's name, in a message the
- * owner sent; one made to the owner, in a message someone else sent.
+ * owner sent; one made to the owner, in a message someone else sent. `byWords`
+ * false (a language without word rules, language.ts): the first person is not
+ * looked for, a retold promise counts in neither direction.
  */
 export function mailAttributionHolds(
-  type: "commitment_owed_by_me" | "commitment_owed_to_me", quote: string, turns: readonly MailTurn[] | null, names: readonly string[],
+  type: "commitment_owed_by_me" | "commitment_owed_to_me", quote: string, turns: readonly MailTurn[] | null, names: readonly string[], byWords = true,
 ): boolean {
   const turn = turns === null ? null : mailQuoteTurn(quote, turns);
   if (turn === null) return false;
+  if (!byWords) return turn.mine === (type === "commitment_owed_by_me") && !reported(quote) && !(turn.mine && mentionsOwner(quote, names));
   if (type === "commitment_owed_to_me") return !turn.mine;
   return turn.mine && (has(FIRST_PERSON_RE, quote) || has(PROMISE_VERB_RU_RE, quote) || subjectLeftOut(quote, turn.text)) && !reported(quote) && !mentionsOwner(quote, names);
 }
@@ -228,14 +232,17 @@ export function mailAttributionHolds(
  * someone else's message that asks the owner ("you") to choose, decide or
  * approve, and is not a statement about the sender's own side ("we still have
  * to decide"); or a sentence of the owner's own message saying they, not the
- * other side, still have to decide.
+ * other side, still have to decide. `byWords` false: someone else's message, or
+ * a sentence of the owner's that asks nothing, and nobody else's words retold.
  */
-export function mailDecisionHolds(quote: string, turns: readonly MailTurn[] | null): boolean {
+export function mailDecisionHolds(quote: string, turns: readonly MailTurn[] | null, byWords = true): boolean {
   const turn = turns === null ? null : mailQuoteTurn(quote, turns);
-  if (turn === null || !decisionMarked(quote)) return false;
+  if (turn === null) return false;
+  if (!byWords) return !(turn.mine && asks(quote)) && !reported(quote);
+  if (!decisionMarked(quote)) return false;
   if (turn.mine) return sentences(quote).some((s) => has(MUST_DECIDE_RE, s) && has(FIRST_PERSON_RE, s) && !has(YOU_RE, s) && !reported(s));
   return sentences(quote).some((s) => decisionMarked(s)
     && ((has(YOU_CHOOSE_RE, s) && !has(WANT_INFO_RE, s))
       || (!has(WE_RE, s) && ((has(MUST_DECIDE_RE, s) && has(YOU_RE, s)) || (has(PLEASE_RE, s) && has(DECIDE_RE, s)))))
-    && (s.includes("?") || !has(WE_RE, s)));
+    && (asks(s) || !has(WE_RE, s)));
 }

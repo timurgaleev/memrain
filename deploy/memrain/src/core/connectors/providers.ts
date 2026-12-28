@@ -48,6 +48,11 @@ export interface ProviderService {
    * endpoints behind it and the engine's older loads (older.ts) come from here.
    */
   history: HistoryWindow | "all";
+  /**
+   * Why its pages have no link back to the original (source-link.ts). Every
+   * service either has a link or says this, and the page view shows it.
+   */
+  noLink?: string;
   /** Read-only scopes this service needs. */
   scopes: readonly string[];
   /** Source kinds an account of this service may write into. */

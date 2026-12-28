@@ -33,7 +33,7 @@
  */
 import type { FetchFn } from "../client.ts";
 import type { ConnectorProvider, ProviderIdentity } from "../providers.ts";
-import { LONG_HISTORY } from "../model.ts";
+import { LONG_HISTORY, NO_LINK } from "../model.ts";
 import { DEFAULT_HISTORY_DAYS, googleCalendarAdapter, GOOGLE_API_ORIGIN } from "./calendar.ts";
 import { googleDriveAdapter, GOOGLE_DRIVE_SERVICE } from "./drive.ts";
 import { DEFAULT_MAIL_HISTORY_DAYS, googleGmailAdapter, GOOGLE_GMAIL_SERVICE } from "./gmail.ts";
@@ -90,7 +90,7 @@ export function googleProvider(): ConnectorProvider {
       // Drive is read only where the owner connected it: a Gmail or Calendar connect never asks for it.
       [GOOGLE_DRIVE_SERVICE]: { scopes: [GOOGLE_DRIVE_READONLY], sourceKinds: ["drive"], history: "all", explicitOnly: true },
       // Contacts likewise, into an owner-only contacts source (migration 234).
-      [GOOGLE_CONTACTS_SERVICE]: { scopes: [GOOGLE_CONTACTS_READONLY], sourceKinds: ["contacts"], history: "all", apiOrigin: PEOPLE_API_ORIGIN, explicitOnly: true },
+      [GOOGLE_CONTACTS_SERVICE]: { scopes: [GOOGLE_CONTACTS_READONLY], sourceKinds: ["contacts"], history: "all", noLink: NO_LINK.google_contacts, apiOrigin: PEOPLE_API_ORIGIN, explicitOnly: true },
     },
     combinedGrants: true,
     learnsUserIdOnRenewal: true,

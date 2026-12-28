@@ -340,6 +340,34 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     }
   });
 
+  it("opens and settles a meeting's promises in another language on what the model says of them, and only by the right speaker", async () => {
+    // Value: protects=a French meeting's promises; fails_when=one the answer calls conditional or says nothing about opens, one of
+    // Lena's becomes the owner's, or "postponed" closes it; why_new=languages.test covers mail; seam=none
+    const db = await open();
+    const e = db.storage.engine();
+    try {
+      await ownerBrain(db.storage);
+      const [offer, plans, lease, visit] = ["Je vous envoie l'offre vendredi.", "Je vous envoie les plans demain.", "Je signerai le bail si la banque accepte.", "Je passe voir les bureaux lundi."];
+      const said: MeetingSentence[] = [{ speaker: "Mark Weber", text: offer! }, { speaker: "Lena Ortiz", text: plans! }, { speaker: "Lena Ortiz", text: lease! }, { speaker: "Mark Weber", text: visit! }];
+      await storeMeeting(db.storage, "fr1", said);
+      const firm = { lang: "fr", speech: "firm" };
+      const s = stub(() => answer({ commitments: [
+        { ...byMe(offer!, "Envoyer l'offre"), ...firm }, { ...toMe(plans!, "Lena envoie les plans"), ...firm }, { ...byMe(plans!, "Envoyer les plans"), ...firm },
+        { ...toMe(lease!, "Lena signe le bail"), lang: "fr", speech: "conditional" }, byMe(visit!, "Voir les bureaux"),
+      ] }));
+      expect(await extractLoops(e, MEET, { llmFn: s.fn, kinds: ALL })).toMatchObject({ opened: 2, misattributed: 1, not_firm: 1, language_unchecked: 1 });
+
+      await storeMeeting(db.storage, "fr1", [...said, { speaker: "Mark Weber", text: "L'offre est partie." }, { speaker: "Lena Ortiz", text: "Les plans attendront mardi." }]);
+      const later = stub(() => JSON.stringify({ ...JSON.parse(answer({})) as object, settled: [
+        { quote: offer, by: "L'offre est partie.", lang: "fr", how: "done" }, { quote: plans, by: "Les plans attendront mardi.", lang: "fr", how: "postponed" },
+      ] }));
+      expect(await extractLoops(e, MEET, { llmFn: later.fn, kinds: ALL })).toMatchObject({ resolved: 1 });
+      expect((await rows(e)).map((r) => [r.loop_type, r.status])).toEqual([["commitment_owed_by_me", "done"], ["commitment_owed_to_me", "open"]]);
+    } finally {
+      await db.close();
+    }
+  });
+
   it("reads a Russian voice note's promise verbatim by the owner's label, and a Telegram note as the owner's own words", async () => {
     const db = await open();
     const e = db.storage.engine();

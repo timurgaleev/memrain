@@ -95,9 +95,14 @@ or agree on a read-only replica the brain can reach.
    lost access. An item that is there but in a place nobody chose is `alive`.
    A provider that reports no deletion gets no proof: say so where the service
    declares its limits.
-8. **Register** the provider and run the template's test cases against the
+8. **Give the link back to the original.** Put the provider's own web link on the
+   item as `sourceUrl`, add its hosts to `src/core/connectors/source-link.ts`
+   (it stays out of the page), and say there whose link it is: one person's, or
+   any reader's. Where the provider has none, set `ProviderService.noLink` to a
+   sentence that says why.
+9. **Register** the provider and run the template's test cases against the
    real adapter.
-9. **Write the owner's guide** and the CHANGELOG line.
+10. **Write the owner's guide** and the CHANGELOG line.
 
 ## 3. A new source kind
 

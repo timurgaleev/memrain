@@ -77,6 +77,9 @@ began. A long transcript is stored whole across part pages. Participants who
 already have a `people/` page in that source or the default source get an
 `attended` link; everyone else becomes a wanted entry, never a page.
 
+The page has **Open in Fireflies**, the link Fireflies gives for the transcript
+([who sees it](./ENABLE.md#the-link-back-to-the-original)).
+
 Everything a transcript holds is outside text from whoever spoke in the
 meeting. It is secret-scanned, marked untrusted and passes the write gate as
 outside text; nothing in it is ever acted on.

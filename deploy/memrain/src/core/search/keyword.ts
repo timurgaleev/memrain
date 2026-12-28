@@ -20,9 +20,11 @@
  * same way. `plainto_tsquery` lowercases / strips operators so callers
  * can pass user input verbatim.
  */
-import { addressLocalParts } from "./address-probe.ts";
+import { addressesBesideNames, addressLocalParts, typedNames } from "./address-probe.ts";
 import { scanIdentifierProbe } from "./identifier-probe.ts";
 import type { Engine } from "../engine/interface.ts";
+import { fenceOwnerOnlyHits } from "../owner-only.ts";
+import { isDiarySourcePath } from "../pages.ts";
 import { visibilityClause } from "../visibility.ts";
 import { chunkFilterClauses, type ChunkFilters } from "./filters.ts";
 import {
@@ -55,6 +57,8 @@ export interface KeywordSearchOptions {
    * be steered toward evergreen tiers. Default OFF preserves prior ordering.
    */
   sourceBoost?: boolean;
+  /** A non-operator caller: no address is read off a diary or owner-only page for it (storedAddresses). */
+  remote?: boolean;
 }
 
 export async function keywordSearch(
@@ -199,9 +203,52 @@ export async function keywordSearchRelaxed(
   return [...first, ...rest.filter((r) => !seen.has(r.id))].slice(0, limit);
 }
 
+/** Chunks read per typed name for the address beside it, the first by id of up to NAME_POOL found. */
+const NAME_CHUNKS = 50;
+const NAME_POOL = 200;
+
+/**
+ * The addresses shown beside a name the query types, on pages the caller may
+ * read: the same sources, visibility, folder rules and trust floor as the
+ * search itself, and the diary, owner-only and member fences its hits meet
+ * later, so a probe never rests on a page the caller cannot open.
+ *
+ * A common name matches a large part of the table: the pool is cut before the
+ * sort, and the name index is read on its own (OFFSET 0) so that the cut does
+ * not tempt the planner into walking the table instead.
+ */
+async function storedAddresses(engine: Engine, query: string, opts: KeywordSearchOptions): Promise<string[]> {
+  const names = typedNames(query, RELAXED_STOPWORDS);
+  if (names.length === 0) return [];
+  const params: unknown[] = [names];
+  let sourceFilter = "";
+  if (opts.sourceIds !== undefined) {
+    params.push(opts.sourceIds);
+    sourceFilter = " AND d.source_id = ANY($2::text[])";
+  }
+  sourceFilter += chunkFilterClauses(params, { minTrust: opts.filters?.minTrust });
+  const r = await engine.query<{ content: string; sourcePath: string }>(
+    `SELECT h.content, h.source_path AS "sourcePath" FROM unnest($1::text[]) AS u(name)
+       CROSS JOIN LATERAL (
+         SELECT x.* FROM (
+           SELECT c.id, c.content, d.source_path
+             FROM (SELECT n.id, n.document_id, n.content FROM chunks n
+                    WHERE n.search_vector @@ phraseto_tsquery('simple', u.name) AND n.content LIKE '%@%' OFFSET 0) c
+             JOIN documents d ON d.id = c.document_id
+            WHERE ${visibilityClause("d")}${sourceFilter}${buildHardExcludeClauseSql("d.source_path")}
+            LIMIT ${NAME_POOL}) x
+          ORDER BY x.id COLLATE "C" LIMIT ${NAME_CHUNKS}) h`,
+    params,
+  );
+  const remote = opts.remote === true;
+  const open = await fenceOwnerOnlyHits(engine, remote ? r.rows.filter((row) => !isDiarySourcePath(row.sourcePath)) : r.rows, remote);
+  return addressesBesideNames(query, RELAXED_STOPWORDS, open.map((row) => row.content));
+}
+
 /**
  * Chunks holding a mail address that spells a name in the query
- * (`first.last@…`; address-probe.ts), which the words themselves never match.
+ * (`first.last@…`; address-probe.ts), or the one stored beside that name on a
+ * page the caller may read, which the words themselves never match.
  * The ids come first, one index probe per address: a single OR over that many
  * prefixes, or a join the planner may reorder, reads the whole table instead.
  */
@@ -212,7 +259,10 @@ export async function keywordAddressSearch(
   opts: KeywordSearchOptions = {},
 ): Promise<KeywordRow[]> {
   // `'…'` quotes a tsquery lexeme verbatim, and a local part holds only [a-z0-9._-].
-  const probes = addressLocalParts(query, RELAXED_STOPWORDS).map((p) => `'${p}@':*`);
+  const probes = [
+    ...addressLocalParts(query, RELAXED_STOPWORDS).map((p) => `'${p}@':*`),
+    ...(await storedAddresses(engine, query, opts)).map((a) => `'${a}'`),
+  ];
   if (probes.length === 0) return [];
   const found = await engine.query<{ id: string }>(
     // scope: upstream ids only, never returned; the ranked query below applies the caller's scope, filters and visibility

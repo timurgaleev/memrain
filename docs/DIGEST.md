@@ -40,9 +40,10 @@ goes:
   it names.
 - **Slack, Teams, Google Chat and email**: each item links to its page in
   the Memrain admin. The page asks you to sign in as usual, then shows the
-  item with **Done**, **Not needed** and **Undo**. The link itself grants
-  nothing: a forwarded link, or one seen by someone else in a channel, opens
-  only with your admin sign-in.
+  item with **Done**, **Not needed** and **Undo**, and a link to the mail, chat
+  or meeting it came from. The link in the digest itself grants nothing: a
+  forwarded link, or one seen by someone else in a channel, opens only with
+  your admin sign-in.
 
 ## Delivery
 

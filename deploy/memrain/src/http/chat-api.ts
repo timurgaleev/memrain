@@ -23,6 +23,8 @@
  */
 import { answerReadable, chatOwnerAccess, isolatedChatOwner, savedPageReadable, WITHHELD_ANSWER } from "../core/chat/chat-access.ts";
 import { runWithIsolation } from "../core/member-isolation.ts";
+import { linkReaderOf, sourceLinks } from "../core/connectors/source-link.ts";
+import type { Engine } from "../core/engine/interface.ts";
 import type { Storage } from "../core/storage.ts";
 import type { SearchOptions } from "../core/search/hybrid.ts";
 import type { SonnetFn } from "../core/llm/sonnet.ts";
@@ -32,7 +34,7 @@ import { chatConfig } from "../core/chat/config.ts";
 import { CHAT_MESSAGE_MAX_CHARS, operatorOwner, runChatTurn, type ChatAnswer, type ChatOwner, type ChatStreamEvent } from "../core/chat/chat-service.ts";
 import { ChatError, chatErrorMessage, type ChatErrorCode } from "../core/chat/failures.ts";
 import { OperationError } from "../core/operation-error.ts";
-import { deleteChatThread, chatThreadsPage, getChatThread, isThreadId, confirmAnswer, OPERATOR_CHAT_OWNER, threadMessages, withdrawAnswer } from "../core/chat/store.ts";
+import { deleteChatThread, chatThreadsPage, getChatThread, isThreadId, confirmAnswer, OPERATOR_CHAT_OWNER, threadMessages, withdrawAnswer, type ChatCitation } from "../core/chat/store.ts";
 import { saveAnswerAsPage, type SaveGrant } from "../core/chat/save.ts";
 import { handleShareCreate } from "./share.ts";
 
@@ -117,6 +119,23 @@ async function precheck(storage: Storage, owner: ChatOwner, send: SendBody): Pro
   return null;
 }
 
+/** Each answer's citations with the link to their original where the owner may have it: on the response only, never stored. */
+export async function withSourceUrls<T extends { citations: ChatCitation[] }>(engine: Engine, owner: ChatOwner, answers: readonly T[]): Promise<T[]> {
+  const slugs = answers.flatMap((a) => a.citations.flatMap((c) => (c.kind === "page" ? c.slug : [])));
+  if (slugs.length === 0) return [...answers];
+  try {
+    const member = owner.key === OPERATOR_CHAT_OWNER ? null : owner.key.slice("member:".length);
+    const access = await chatOwnerAccess(engine, owner.key);
+    const found = await runWithIsolation(access.isolation, access.folder, async () => sourceLinks(engine, await linkReaderOf(engine, member), slugs));
+    // A cited slug is only a name, which any document may carry: the page itself must be in a source this owner reads.
+    const links = new Map([...found].filter(([, l]) => access.live && (access.readSources?.includes(l.sourceId) ?? true)));
+    return answers.map((a) => ({ ...a, citations: a.citations.map((c) => (c.kind === "page" && links.has(c.slug) ? { ...c, source_url: links.get(c.slug)!.url } : c)) }));
+  } catch (e) {
+    console.error("[chat] links to the originals left out:", e instanceof Error ? e.message : e);
+    return [...answers];
+  }
+}
+
 function streamTurn(req: Request, deps: ChatApiDeps, owner: ChatOwner, send: SendBody): Response {
   const stop = new AbortController();
   const onRequestAbort = () => stop.abort();
@@ -137,7 +156,12 @@ function streamTurn(req: Request, deps: ChatApiDeps, owner: ChatOwner, send: Sen
       };
       ping = setInterval(() => write(encoder.encode(": ping\n\n")), KEEPALIVE_MS);
       (ping as unknown as { unref?: () => void }).unref?.();
-      const onEvent = (e: ChatStreamEvent) => write(frame(e.event, e.data));
+      // The answer waits for its links; whatever follows it waits for the answer.
+      let sent: Promise<void> = Promise.resolve();
+      const onEvent = (e: ChatStreamEvent) => {
+        if (e.event === "answer") sent = withSourceUrls(deps.storage.engine(), owner, [e.data]).then(([a]) => write(frame("answer", a)));
+        else write(frame(e.event, e.data));
+      };
       void runChatTurn(
         {
           storage: deps.storage,
@@ -150,10 +174,12 @@ function streamTurn(req: Request, deps: ChatApiDeps, owner: ChatOwner, send: Sen
         send,
         onEvent,
       )
-        .then((a) => {
+        .then(async (a) => {
+          await sent;
           answer = a;
         })
-        .catch((e: unknown) => {
+        .catch(async (e: unknown) => {
+          await sent;
           const code: ChatErrorCode = e instanceof ChatError ? e.code : "provider_error";
           if (!(e instanceof ChatError)) console.error("[chat] turn failed:", e instanceof Error ? e.message : e);
           write(frame("error", { code, message: e instanceof ChatError ? e.message : chatErrorMessage(code) }));
@@ -279,7 +305,7 @@ export async function handleChatRoutes(
         else if (m.saved_slug !== null && !(await savedPageReadable(engine, owner.key, m.saved_slug, access))) messages.push({ ...m, saved_slug: null });
         else messages.push(m);
       }
-      return json({ thread: t, messages });
+      return json({ thread: t, messages: await withSourceUrls(engine, owner, messages) });
     }
     if (req.method === "DELETE") return (await deleteChatThread(engine, owner, id)) ? json({ ok: true }) : notFound();
     return json({ error: "method_not_allowed" }, 405);

@@ -229,6 +229,18 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect((await admin(`/admin/api/digest/item/${ref}`, undefined, false)).status).toBe(401);
     const view = await (await admin(`/admin/api/digest/item/${ref}`)).json() as { item: { name: string; status: string; can_change: boolean } };
     expect(view.item).toMatchObject({ name: "Mira", status: "open", can_change: true });
+    expect(view.item).not.toHaveProperty("source_url");
+    // The mail it came from, when it lies in the owner's own mailbox; one another member of a former Pro database connected gives no link.
+    await seedMember(e, "vera", { status: "disabled" });
+    await e.query(`INSERT INTO pages (slug, type, title, markdown_body, content_hash, compiled_truth, source_id) VALUES ('mail/mira', 'connector-email', 'Mira', 'x', 'h', '{"connector":"gmail"}'::jsonb, 'default')`);
+    await e.query(`UPDATE open_loops SET page_slug = 'mail/mira' WHERE id = $1`, [ownerLoop]);
+    for (const [member, label, url] of [[null, "owner@example.test", "https://mail.google.com/mail/?authuser=owner%40example.test#all/18c2f0a1"], ["vera", "vera@example.test", undefined]] as const) {
+      await e.query(`DELETE FROM connector_accounts`);
+      await e.query(
+        `WITH a AS (INSERT INTO connector_accounts (id, source_id, provider, principal_ref, member_id, account_label) VALUES (gen_random_uuid(), 'default', 'google', $1, $2, $3) RETURNING id)
+         INSERT INTO connector_items (account_id, external_id, page_slug, content_hash) SELECT id, '18c2f0a1', 'mail/mira', 'h' FROM a`, [member === null ? "admin:operator" : `member:${member}`, member, label]);
+      expect((await (await admin(`/admin/api/digest/item/${ref}`)).json() as { item: { source_url?: string } }).item.source_url).toBe(url!);
+    }
     const done = await (await admin(`/admin/api/digest/item/${ref}`, { action: "done" })).json() as { result: string; item: { status: string; can_undo: boolean } };
     expect(done).toMatchObject({ result: "changed", item: { status: "done", can_undo: true } });
     expect((await e.query(`SELECT status, closed_by FROM open_loops WHERE id = $1`, [ownerLoop])).rows).toEqual([{ status: "done", closed_by: "owner_done" }]);

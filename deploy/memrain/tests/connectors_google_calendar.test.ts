@@ -304,6 +304,9 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         `SELECT title, markdown_body, compiled_truth FROM pages WHERE slug = $1 AND source_id = $2`, [pageSlug("e1single0001@google.com"), SOURCE])).rows[0]!;
       expect(single.title).toBe("Roadmap review");
       expect(single.compiled_truth).toMatchObject({ origin: "connector", trust: "untrusted", connector: "google_calendar", external_id: eventKey("e1single0001") });
+      // Google's own link to the event, on its row alone.
+      expect((await e.query(`SELECT source_url FROM connector_items WHERE external_id = $1`, [eventKey("e1single0001")])).rows).toEqual([{ source_url: "https://www.google.com/calendar/event?eid=ZTFzaW5nbGU" }]);
+      expect(JSON.stringify(single)).not.toContain("eid=");
       expect(single.markdown_body).toContain("Agenda: review the roadmap.");
       expect(single.markdown_body).toContain("Ana Lee <ana@example.net>");
       expect(single.markdown_body).not.toContain("resource.calendar.google.com");

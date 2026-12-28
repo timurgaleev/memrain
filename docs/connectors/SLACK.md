@@ -184,6 +184,9 @@ then **Add apps**. For a private channel, invite the bot the same way.
   reply stays with the message that started the thread, with its own date
   when it came on a later day. A private channel's pages say "Private chat
   channel day" under the title and carry `private: true` in their truth.
+- **Open in Slack** on the page opens the day's first message; a day stored
+  before links were kept opens the channel
+  ([who sees it](./ENABLE.md#the-link-back-to-the-original)).
 - When a channel turns private in Slack, the days already stored become
   private too, older ones included, from the stored copy and without asking
   Slack (a day Slack no longer returns is kept, not deleted). Up to 200 days

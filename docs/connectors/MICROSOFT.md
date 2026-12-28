@@ -863,6 +863,12 @@ app set only in the server environment. To renew:
   attendees. An online meeting is noted as `Online meeting: yes`; its join
   link is not stored. A cancelled or deleted event is soft-deleted the same
   way. An event that only left the window Memrain reads keeps its page.
+- **Links:** the address of each item in Outlook or Teams, shown as **Open in
+  Outlook** and **Open in Teams**: a conversation's newest message, the event,
+  a chat day's first message
+  ([who sees it](./ENABLE.md#the-link-back-to-the-original)). A Teams
+  transcript has none, because Microsoft gives apps no address for it. Look
+  for it in the meeting's recap in Teams.
 - **Loops** ([LOOPS.md](./LOOPS.md)): a message someone sent you that waits on
   your answer opens a reply-owed loop, and an invitation you have not
   answered opens an `rsvp_owed` loop to its organizer.

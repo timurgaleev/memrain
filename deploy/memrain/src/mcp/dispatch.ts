@@ -12,6 +12,8 @@ import { gatherDiagnostics } from "../core/gather-degraded.ts";
 import { findSections, headingList, PAGE_BODY_MAX_BYTES, pageBodyWindow } from "../core/page-window.ts";
 import { resolveFactEntity, type EntityResolutionFeedback } from "../core/entity-resolve.ts";
 import { oversizedResultError } from "../core/result-size.ts";
+import { NO_LINK } from "../core/connectors/model.ts";
+import { linkReaderOf, sourceLinks } from "../core/connectors/source-link.ts";
 import { randomUUID } from "node:crypto";
 import { posix } from "node:path";
 import type { Storage } from "../core/storage.ts";
@@ -113,7 +115,7 @@ import { type QuarantineVerdict, readQuarantineVerdict } from "../core/quarantin
 import { prunedVersionWithin } from "../core/page-version-prune.ts";
 import { isCalendarDate } from "../core/effective-date.ts";
 import { outputRedactionEnabled, redactToolResult } from "../core/output-redaction.ts";
-import { capHitSnippets, searchSnippetChars } from "../core/search/snippet-cap.ts";
+import { capHitSnippets, pageSlugForHit, searchSnippetChars } from "../core/search/snippet-cap.ts";
 import { withChunkWindows } from "../core/search/chunk-windows.ts";
 import { allowedFingerprints } from "../core/secret-scan.ts";
 import { getChunksForPage, getChunksForSource } from "../core/chunks-read.ts";
@@ -314,7 +316,7 @@ import { listQuarantined } from "../core/quarantine-list.ts";
 import { extractionReview } from "../core/extraction-review.ts";
 import { findTypedConflicts } from "../core/typed-conflicts.ts";
 import { markGeneratedChunks } from "../core/search/generated-provenance.ts";
-import { OPERATOR_ACCESS, readBrainAccess, resolveCallerAccess, type CallerAccess } from "../core/caller-access.ts";
+import { OPERATOR_ACCESS, readBrainAccess, readServesPolicy, resolveCallerAccess, type CallerAccess } from "../core/caller-access.ts";
 import { decideRule, parseCorrectInput, rulesSectionFor, runCorrect, type CorrectCaller, type FactSteps } from "../core/rules/standing-rules.ts";
 import { recordReceipt, slugsInResult } from "../core/worker-receipts.ts";
 import { LOOKUP_TOOLS } from "./surface.ts";
@@ -332,11 +334,11 @@ import { checkClaims } from "../core/claims/allowed.ts";
 import { assertRequesterScope, READING_WRITES, requesterScopeState } from "../core/requester-scope.ts";
 import { assertCallerMemberEnabled, runAsMember } from "../core/member-write-guard.ts";
 import { closedPageSlugs, fenceOwnerOnlyHits, narrowOwnerOnlyScope, ownerOnlyLineageSql, recordDerivationOrigins, type DerivationInputs } from "../core/owner-only.ts";
-import { andFolderRow, andFolderSlug, closedPlaceError, folderClosedPlaces, folderRestricted, resolveFolderAccess } from "../core/folder-access.ts";
+import { andFolderRow, andFolderSlug, closedPlaceError, folderClosedPlaces, folderRestricted, resolveFolderAccess, type FolderAccess } from "../core/folder-access.ts";
 import { recordLineageRefs } from "../core/folder-rules.ts";
 import {
   andMemberLineage,
-  currentIsolation,
+  currentFolderAccess, currentIsolation,
   isolationFor,
   closedWriteSlugs,
   lineageClosedPageSlugs,
@@ -345,7 +347,7 @@ import {
   readMemberSources,
   setIsolation,
   setWriteFence,
-  withIsolationScope,
+  runWithIsolation, withIsolationScope,
   setFolderAccess,
   type MemberIsolation,
   type MemberSources,
@@ -488,6 +490,13 @@ export interface DispatchOptions {
   derivedFrom?: DerivationInputs;
   /** A member's own write made on its own credentials (`member:<id>`), recorded as its principal. Transports never set it. */
   memberPrincipal?: `member:${string}`;
+  /**
+   * Set by the two routes that answer a person's own client, /mcp and the
+   * admin panel: results may carry `source_url` (core/connectors/source-link.ts).
+   * Callers inside this process never set it, since what they get back can go
+   * into a prompt.
+   */
+  sourceLinks?: boolean;
   /** Set by the /mcp transport only: the operator's MEMRAIN_MCP_FORCE_SURFACE applies to this call. */
   mcpIngress?: boolean;
   /** Set by the /mcp transport only: this request's full `tools/call` predicate (ingress walls included). */
@@ -549,11 +558,13 @@ export async function dispatchTool(
       }
     : null;
   let narrowed = false;
+  let folder: FolderAccess | null = null;
   const { result: dispatched, cost } = await withRequestCost(() => runWithSpendClient(spendClient, () =>
     runAsMember(auth?.memberId, async () => {
       const out = await withIsolationScope(async () => {
         const inner = await dispatchToolInner(storage, req, opts);
         narrowed = currentIsolation() !== null || folderRestricted();
+        folder = currentFolderAccess();
         return inner;
       });
       // The member may have been disabled while this ran: its writes were checked
@@ -594,10 +605,9 @@ export async function dispatchTool(
   // results scanned for credentials that predate (or slipped past) the write scan.
   const isOperator = opts.authInfo === undefined && !(opts.isPublic ?? false);
   const raw = isOperator && cost.calls > 0 ? { ...enriched, _meta: { ...enriched._meta, cost } } : enriched;
-  const result =
-    !isOperator && OP_BY_NAME.get(req.name)?.outputRedaction === "retrieval" && outputRedactionEnabled()
-      ? redactToolResult(raw, allowedFingerprints())
-      : raw;
+  const redacts = !isOperator && OP_BY_NAME.get(req.name)?.outputRedaction === "retrieval" && outputRedactionEnabled();
+  const clean = redacts ? redactToolResult(raw, allowedFingerprints()) : raw;
+  const result = await runWithIsolation(null, folder, () => withSourceUrls(storage, req, clean, opts, redacts));
   const injectable =
     !result.isError &&
     !(opts.isPublic ?? false) &&
@@ -618,6 +628,53 @@ export async function dispatchTool(
     }
   }
   return boundedResult(req.name, result, opts.isPublic ?? false);
+}
+
+const LINKED_TOOLS: ReadonlySet<string> = new Set(["page_get", "search", "query"]);
+
+/**
+ * `source_url` on the page or the hits: the link to the original, where the
+ * caller may have it. Looked up once for all of them, on what the call
+ * already returned, so it is in no cache and no ranking. A failed lookup
+ * leaves the links out, never the result.
+ */
+async function withSourceUrls(storage: Storage, req: ToolCallRequest, result: ToolCallResult, opts: DispatchOptions, redacts: boolean): Promise<ToolCallResult> {
+  const auth = opts.authInfo;
+  if (opts.sourceLinks !== true || result.isError || !LINKED_TOOLS.has(req.name) || opts.isPublic || auth?.isPublic) return result;
+  try {
+    const payload = JSON.parse(result.content[0]!.text) as Record<string, any>;
+    const rows: Array<{ row: Record<string, unknown>; slug: string | null }> = req.name === "page_get"
+      ? payload.page ? [{ row: payload.page, slug: payload.page.slug }] : []
+      : (payload.hits ?? []).map((h: any) => ({ row: h, slug: pageSlugForHit(String(h.sourcePath ?? ""), undefined, h.source_id ?? null) }));
+    if (rows.length === 0) return result;
+    const engine = storage.engine();
+    // The brain has one owner, so a token that names no person is the owner's own, unless it was handed out by enrollment. A database moved over from Memrain Pro
+    // that still serves several people cannot say whose it is, short of the admin scope. Those, and a scoped worker's, get only the links every reader gets.
+    const own = auth !== undefined && auth.toolSurface !== "lookup";
+    const unnamed = own && auth.memberId === undefined && auth.spendId === undefined;
+    const reader = opts.adminPanel || (unnamed && (hasScope(auth.scopes, "admin") || !(await readServesPolicy(engine)).several)) ? await linkReaderOf(engine, null)
+      : own && auth.memberId !== undefined ? await linkReaderOf(engine, auth.memberId)
+        : { memberId: null, owner: false };
+    const links = await sourceLinks(engine, reader, rows.flatMap((r) => r.slug ?? []));
+    // A link that carries a credential is left out, not rewritten: half a link opens nothing.
+    if (redacts) {
+      for (const [slug, { url }] of links) {
+        const block: ToolCallResult = { content: [{ type: "text", text: url }] };
+        if (redactToolResult(block, allowedFingerprints()) !== block) links.delete(slug);
+      }
+    }
+    for (const { row, slug } of rows) {
+      const link = links.get(slug ?? "");
+      // Anybody may give a document of their own a page's name: a hit gets the link only of a page in the source it was read from.
+      if (link !== undefined && (req.name === "page_get" || link.sourceId === (row.source_id ?? "default"))) row.source_url = link.url;
+    }
+    const connector = opts.adminPanel ? payload.page?.compiled_truth?.connector : undefined;
+    if (typeof connector === "string" && Object.hasOwn(NO_LINK, connector)) payload.page.source_note = NO_LINK[connector as keyof typeof NO_LINK];
+    return { ...result, content: result.content.map((block, index) => (index === 0 ? { ...block, text: JSON.stringify(payload) } : block)) };
+  } catch (e) {
+    console.warn(`[memrain] links to the originals left out: ${e instanceof Error ? e.message : String(e)}`);
+    return result;
+  }
 }
 
 function withPageAdminUrl(req: ToolCallRequest, result: ToolCallResult, opts: DispatchOptions): ToolCallResult {

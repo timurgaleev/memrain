@@ -78,9 +78,13 @@ describe("contacts providers", () => {
     const google = builtinProviders().get("google")!;
     expect(google.services.contacts).toEqual({
       scopes: [GOOGLE_CONTACTS_READONLY], sourceKinds: ["contacts"], apiOrigin: "https://people.googleapis.com", history: "all", explicitOnly: true,
+      noLink: "Google gives apps no link to a single contact.",
     });
     const ms = builtinProviders().get("microsoft")!;
-    expect(ms.services.outlook_contacts).toEqual({ scopes: [MICROSOFT_CONTACTS_READ], sourceKinds: ["contacts"], history: "all", explicitOnly: true });
+    expect(ms.services.outlook_contacts).toEqual({
+      scopes: [MICROSOFT_CONTACTS_READ], sourceKinds: ["contacts"], history: "all", explicitOnly: true,
+      noLink: "Microsoft gives apps no link to a single contact.",
+    });
   });
 });
 

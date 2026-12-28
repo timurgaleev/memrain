@@ -89,6 +89,9 @@ Pages are named `github/<account>/<owner>/<repo>/issues/<n>` and
 `…/pulls/<n>`, where `<account>` is a short code for your GitHub login, so
 they never clash with the command-line pages.
 
+Each page has **Open in GitHub**
+([who sees it](./ENABLE.md#the-link-back-to-the-original)).
+
 Issue and pull request text is written by whoever can open one, so it is
 stored as outside text: the write gate reads it, and credentials in it are
 redacted. Issues and pull requests are not read for facts, so the account has

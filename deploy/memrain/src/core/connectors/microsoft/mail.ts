@@ -86,14 +86,14 @@ import { applyNoneTier, hasStoredPage, knownPersonAddresses, mailTiersSetting, p
 import { accountCursors, firstFloor, historyLow, keepEdge, olderStream, parseOlderCursor, type OlderItems, type OlderPageContext, type OlderPageResult } from "../older.ts";
 import { accountKeepDays, retentionDays } from "../retention.ts";
 import { syncItemFromPage } from "../sync-item.ts";
-import { LONG_HISTORY, ownAddresses, refScope, shortHash, type ConnectorContext, type MailAttachment, type MailMessage, type MailThread, type Person } from "../model.ts";
+import { LONG_HISTORY, MAX_LINK_CHARS, ownAddresses, refScope, shortHash, type ConnectorContext, type MailAttachment, type MailMessage, type MailThread, type Person } from "../model.ts";
 import type { Engine } from "../../engine/interface.ts";
 import type { AdapterContext, ProviderService } from "../providers.ts";
 import { getItem, livePages, RETENTION_STATES } from "../sync-store.ts";
-import type { PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
+import type { ItemLinksPage, PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
 import { containerOpen, proofRefusal, type ContainerVerdict, type ProofContext, type ProofVerdict } from "../settle-held.ts";
 import { GMAIL_MIME_LIMITS, isAutoSubmitted } from "../google/gmail-mime.ts";
-import { graphGet, graphLinkPath, isSyncStateLost, preferHeader } from "./graph-client.ts";
+import { graphGet, graphLinkPath, isGraphPath, isSyncStateLost, preferHeader } from "./graph-client.ts";
 import {
   chosenFolders, conversationsToCheck, FolderReader, FolderReadStopped, folderOfStream, keptFolders, leftOutFolders, OUTLOOK_CHECK_STREAM, outlookFolderRef, outlookFolders,
   outlookMailStream, parseFolderCheck, restartCheck, type FolderPlace,
@@ -134,9 +134,11 @@ const API = "/v1.0/me";
 const DELTA_SELECT = "conversationId,receivedDateTime,parentFolderId";
 /** Messages per backfill listing page: conversation ids only, so Graph's largest page. */
 const BACKFILL_PAGE = 1000;
+/** Messages per page of the listing that fills in links. */
+const LINKS_PAGE = 200;
 const MESSAGE_SELECT = [
   "conversationId", "parentFolderId", "receivedDateTime", "sentDateTime", "isDraft", "subject", "from", "sender",
-  "toRecipients", "ccRecipients", "replyTo", "body", "internetMessageId", "internetMessageHeaders", "categories", "changeKey", "flag",
+  "toRecipients", "ccRecipients", "replyTo", "body", "internetMessageId", "internetMessageHeaders", "categories", "changeKey", "flag", "webLink",
 ].join(",");
 const ATTACHMENT_EXPAND = "attachments($select=name,contentType,size,isInline)";
 
@@ -913,6 +915,22 @@ class Adapter implements SyncAdapter {
     }
   }
 
+  /** Messages newest first, with no more than their conversation and their link: the newest message's link is its conversation's. */
+  async itemLinks({ client, cursor }: { client: ConnectorClient; cursor: string | null }): Promise<ItemLinksPage> {
+    const path = isGraphPath(cursor) ? cursor : `${API}/messages?$select=conversationId,webLink,isDraft&$orderby=receivedDateTime%20desc&$top=${LINKS_PAGE}`;
+    const res = await graphGet(client, path, { prefer: preferHeader({ immutableIds: true }) });
+    if (res.class !== "ok" || !isRecord(res.body) || !Array.isArray(res.body.value)) {
+      // Graph refuses a page link it no longer holds; a throttle, an outage or a lost sign-in says nothing about it.
+      return { ok: false, restart: cursor !== null && (res.status === 400 || res.status === 404 || res.status === 410) };
+    }
+    const links = new Map<string, unknown>();
+    for (const m of res.body.value) {
+      const conversation = isRecord(m) && m.isDraft !== true ? str(m.conversationId) : null;
+      if (conversation !== null && !links.has(conversation)) links.set(conversation, (m as Json).webLink);
+    }
+    return { ok: true, service: OUTLOOK_MAIL_SERVICE, links, next: graphLinkPath(res.body["@odata.nextLink"]) };
+  }
+
   private conversationPath(conversationId: string): string {
     return `${API}/messages?$filter=${conversationFilter(conversationId)}&$select=${MESSAGE_SELECT}&$expand=${encodeURIComponent(ATTACHMENT_EXPAND)}&$top=${CONVERSATION_PAGE_SIZE}`;
   }
@@ -970,7 +988,9 @@ class Adapter implements SyncAdapter {
     try {
       const page = renderMailThread(ctx, normalized.thread);
       const stored = page.truth["ingest_tier"] === "none" && this.engine !== null && await hasStoredPage(this.engine, this.account.id, conversationId);
-      return { kind: "item", item: applyNoneTier(page, normalized.version, stored) ?? syncItemFromPage(page, normalized.version, { enrich: true }) };
+      const newest = normalized.thread.messages.at(-1)?.id;
+      return { kind: "item", item: applyNoneTier(page, normalized.version, stored)
+        ?? { ...syncItemFromPage(page, normalized.version, { enrich: true }), sourceUrl: str(messages.find(m => m.id === newest)?.webLink, MAX_LINK_CHARS) } };
     } catch (e) {
       // The message can quote mail text; only the error's kind is kept.
       return { kind: "item", item: { externalId: conversationId, version: normalized.version, failure: { code: "render_failed", message: `the conversation could not be rendered (${e instanceof Error ? e.name : "error"})` } } };

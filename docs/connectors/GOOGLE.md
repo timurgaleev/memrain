@@ -184,6 +184,9 @@ the account's calendars, those already synced included.
 When you untick a calendar, choose whether its pages stay or are removed
 ([how that works](./ENABLE.md#leave-something-out-of-an-account)).
 
+Each page has **Open in Google Calendar**, the event's own link
+([who sees it](./ENABLE.md#the-link-back-to-the-original)).
+
 An event cancelled or deleted in Google Calendar takes its page with it. An event
 that is only missing, or many that go at once, are
 [asked about one by one](./ENABLE.md#when-items-disappear-at-the-service) first. In a

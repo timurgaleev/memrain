@@ -48,6 +48,33 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.51.0] — 2026-12-28
+
+### Added
+
+- **Time and quiet hours**, a new card in Features: choose Memrain's time zone and the hours when it leaves your accounts alone. Changes apply without a restart. With quiet hours off nothing pauses; the nightly steps still run in the morning. The defaults stay as they were.
+- **Open the original**: pages from your accounts link back to the item in its service ("Open in Gmail", "Open in Slack", "Open in Google Drive" and so on), on the page, in search, beside each source in Ask and on a digest item. You get it in the admin and through your own tokens; the public address never gets one. Items synced earlier get their link over the next syncs. Google Contacts and Teams transcripts have no link.
+- AI apps get the same link as `source_url` from `page_get`, `search` and `query`.
+- Promises are found, and closed when kept, in any language the model reads, not only English, German and Russian. What cannot be checked in another language is left out.
+- "Keep this between us" is now also understood in German, French, Spanish, Italian, Portuguese, Dutch, Polish and Ukrainian.
+- A search for a person by name, in any script, also finds pages that hold only their mail address, when a page you can open shows the two together.
+- Promises and to-dos says how many conversations and mail threads were read lately, how many promises were left out and why.
+
+### Changed
+
+- The nightly thinking steps, with the paid pass over your top topics, run once a night. A short cycle interval no longer pays for that pass more than once.
+- Timeline dates follow your time zone once you choose one, and the morning digest card shows the zone it really uses. You can find a zone by typing a city.
+- Home says that the month's spend counts UTC days.
+
+### Fixed
+
+- Links to files are no longer cut at 500 characters. One over 2,000 characters is left out.
+- Sources of an answer no longer push the Ask page sideways on a phone.
+
+### Upgrading
+
+- Migrations 259 and 260 add one column each. See UPGRADING.md, "0.50.x → 0.51.0".
+
 ## [0.50.0] — 2026-12-27
 
 ### Added

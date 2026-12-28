@@ -118,9 +118,10 @@ export function cacheTtlSeconds(env: NodeJS.ProcessEnv = process.env): number {
  * default ranking; `13` = source, rank-prior and feedback factors on the
  * reranked window, and no row stored after a failed rerank (rows of `12` may
  * hold one); `14` = pages that name a person only by mail address; `15` = the
- * best such page keeps its place through the rerank.
+ * best such page keeps its place through the rerank; `16` = pages holding only
+ * the address stored beside a name the query types.
  */
-const RANKING_VERSION = "15";
+const RANKING_VERSION = "16";
 
 /**
  * Signature of the ranking inputs that are NOT function arguments, so a change

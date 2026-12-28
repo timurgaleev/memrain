@@ -411,8 +411,8 @@ export interface SearchOptions {
    */
   traceTarget?: TargetTrace;
   /**
-   * A non-operator caller: alias fan-out skips diary, journal and owner-only
-   * pages for it, as the remote fact readers do. Keyed into the query cache.
+   * A non-operator caller: alias fan-out and the address lookup of a typed name
+   * skip diary, journal and owner-only pages for it, as the remote fact readers do. Keyed into the query cache.
    */
   remote?: boolean;
 }
@@ -1087,7 +1087,7 @@ async function hybridSearchUnbounded(
 
   // Settle eagerly: no arm rejection is left unobserved while embedding runs.
   diagnostic?.mark("prepare_cache");
-  const keywordOpts = { sourceIds: opts.sourceIds, filters: chunkFilters, maxPool: maxPoolOn, sourceBoost: armSourceBoost };
+  const keywordOpts = { sourceIds: opts.sourceIds, filters: chunkFilters, maxPool: maxPoolOn, sourceBoost: armSourceBoost, ...(opts.remote ? { remote: true } : {}) };
   // Rows found only by an address: they vote, but say nothing about how well the words separate pages.
   let addressRows = new Set<string>();
   let addressFailed = false;

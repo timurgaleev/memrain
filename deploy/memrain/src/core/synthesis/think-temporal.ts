@@ -11,6 +11,7 @@
  *
  * Pure apart from the MEMRAIN_TIMEZONE read in `thinkTimeZone`.
  */
+import { validTimeZone } from "../local-time.ts";
 
 export interface ThinkTemporalContext {
   /** YYYY-MM-DD in `timeZone`. */
@@ -33,18 +34,9 @@ const CONTENT_DATE_SOURCES: ReadonlySet<string> = new Set(["date", "event_date",
 
 const ISO_DAY = /^(\d{4})-(\d{2})-(\d{2})$/;
 
-export function isValidTimeZone(zone: string): boolean {
-  try {
-    return new Intl.DateTimeFormat("en-CA", { timeZone: zone }).resolvedOptions().timeZone.length > 0;
-  } catch {
-    return false;
-  }
-}
-
 /** MEMRAIN_TIMEZONE when it names a real IANA zone, else UTC. */
 export function thinkTimeZone(raw: string | undefined = process.env.MEMRAIN_TIMEZONE): string {
-  const zone = (raw ?? "").trim();
-  return zone.length > 0 && isValidTimeZone(zone) ? zone : "UTC";
+  return validTimeZone(raw) ?? "UTC";
 }
 
 /** The calendar day an instant falls on in `timeZone`, as YYYY-MM-DD. */

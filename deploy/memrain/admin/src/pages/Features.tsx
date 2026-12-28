@@ -1,13 +1,14 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useId, useRef, useState } from "react";
 import { cardsApi } from "../api-cards.ts";
 import { settingsApi } from "../api-settings.ts";
 import { automationApi } from "../api-automation.ts";
-import { useAsync } from "../hooks.ts";
+import { useAsync, useNow } from "../hooks.ts";
 import { factsLine, factsUnavailable } from "../lib/automation.ts";
 import { Section } from "../components/Tile.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
 import { DigestSendTo } from "../components/DigestSendTo.tsx";
+import { PromiseCounts } from "../components/PromiseCounts.tsx";
 import { RestartBanner } from "../components/RestartBanner.tsx";
 import { Toast, type ToastSpec } from "../components/Toast.tsx";
 import { saveSetting } from "../components/TurnOnSetting.tsx";
@@ -15,19 +16,26 @@ import { SETTINGS_OFF, lockText, originLabel, plainLabel, type SettingsReport, t
 import {
   FEATURE_GROUPS,
   LIMIT_KEY,
+  DEFAULT_QUIET,
   SUGGESTED_LIMIT,
+  ZONE_KEY,
   advancedHref,
+  browserZone,
   capReader,
   chosen,
   dailyLimit,
+  findZone,
   isOn,
   missingNeeds,
   ownAccounts,
+  quietHours,
+  quietLine,
   rerankCost,
   switchBlock,
   textValue,
   daysValue,
   validDays,
+  validHours,
   timeValue,
   usd,
   validTime,
@@ -37,6 +45,7 @@ import {
   type FeatureItem,
   type Missing,
   type NeedsContext,
+  type QuietHours,
 } from "../lib/features.ts";
 
 let toastSeq = 0;
@@ -211,6 +220,8 @@ function FeatureCard({ f, st }: { f: Feature; st: CardState }) {
         </ul>
       )}
       {f.id === "digest" && <DigestSendTo />}
+      {f.id === "local-time" && <LocalTimeLine settings={settings} />}
+      {f.id === "conversation-loops" && <PromiseCounts path="/admin/api/promise-counts" />}
       <div className="feature-meta">
         <span className={`feature-cost${paid ? " is-paid" : ""}`}>{cost}</span>
         {facts && (
@@ -316,20 +327,31 @@ function Control({ row, name, st }: { row: Row; name: string; st: CardState }) {
   }
 
   if (item.kind === "time" || item.kind === "timezone") {
-    const now = item.kind === "time" ? timeValue(s) : zoneValue(s, st.ctx.settings);
+    // Memrain's own zone may be unset, and then says so; the digest's falls back to it.
+    const now = item.kind === "time" ? timeValue(s) : s.key === ZONE_KEY ? textValue(s).trim() : zoneValue(s, st.ctx.settings);
     return (
       <div className="feature-control">
         {pending}
-        {s.locked ? <><span className="setting-state state-value">{now}</span><Locked s={s} /></>
+        {s.locked ? <><span className="setting-state state-value">{now || "Not chosen"}</span><Locked s={s} /></>
           : item.kind === "time"
             ? <TimeControl key={now} now={now} name={name} busy={busy} disabled={st.busy !== null}
                 onSave={(v) => void st.save(s, v, `${name} set to ${v}`)} />
             : (
-              <select aria-label={name} value={now} disabled={st.busy !== null}
-                onChange={(e) => { if (e.target.value !== now) void st.save(s, e.target.value, `${name} set to ${e.target.value}`); }}>
-                {zoneChoices(now).map((z) => <option key={z} value={z}>{z.replaceAll("_", " ")}</option>)}
-              </select>
+              <ZoneControl key={now} now={now} name={name} busy={busy} disabled={st.busy !== null} offerBrowser={s.key === ZONE_KEY}
+                onSave={(v) => void st.save(s, v, v === null ? `${name} cleared` : `${name} set to ${v}`)} />
             )}
+      </div>
+    );
+  }
+
+  if (item.kind === "hours") {
+    const now = quietHours(s);
+    return (
+      <div className="feature-control">
+        {pending}
+        {s.locked ? <><span className="setting-state state-value">{now.off ? "Off" : `${now.from} to ${now.to}`}</span><Locked s={s} /></>
+          : <HoursControl key={JSON.stringify(now)} now={now} name={name} busy={busy} disabled={st.busy !== null}
+              onSave={(v) => void st.save(s, v, v === "off" ? `${name} turned off` : `${name} set to ${v.replace("-", " to ")}`)} />}
       </div>
     );
   }
@@ -416,6 +438,75 @@ function TimeControl({ now, name, busy, disabled, onSave }: { now: string; name:
         onChange={(e) => setDraft(e.target.value)} onBlur={commit}
         onKeyDown={(e) => { if (e.key === "Enter") commit(); }} />
       {busy && <span className="muted small">Saving…</span>}
+    </>
+  );
+}
+
+function LocalTimeLine({ settings }: { settings: readonly SettingView[] }) {
+  const now = useNow(15_000);
+  return <p className="muted small">{quietLine(settings, now)}</p>;
+}
+
+// A time zone to search by typing. Saved when one is picked, or when the field is left or Enter is pressed; emptied, the setting is cleared.
+function ZoneControl({ now, name, busy, disabled, offerBrowser, onSave }: {
+  now: string; name: string; busy: boolean; disabled: boolean; offerBrowser: boolean; onSave: (v: string | null) => void;
+}) {
+  const id = useId();
+  const [draft, setDraft] = useState(now);
+  const [unknown, setUnknown] = useState(false);
+  const zones = zoneChoices(now);
+  const here = browserZone();
+  const commit = (text: string) => {
+    if (disabled || text.trim() === now) return;
+    const zone = findZone(text, zones);
+    if (zone === null && text.trim() !== "") setUnknown(true);
+    else if (zone !== now) onSave(zone);
+  };
+  return (
+    <>
+      <input type="text" list={`${id}-zones`} aria-label={name} value={draft} disabled={disabled} placeholder="Type a city to search"
+        aria-invalid={unknown || undefined} aria-describedby={unknown ? `${id}-error` : undefined} autoComplete="off" spellCheck={false}
+        onChange={(e) => { setDraft(e.target.value); setUnknown(false); if (zones.includes(e.target.value)) commit(e.target.value); }}
+        onBlur={() => commit(draft)}
+        onKeyDown={(e) => { if (e.key === "Enter") commit(draft); }} />
+      <datalist id={`${id}-zones`}>
+        {zones.map((z) => <option key={z} value={z}>{z.replaceAll("_", " ")}</option>)}
+      </datalist>
+      {busy && <span className="muted small">Saving…</span>}
+      {offerBrowser && here !== now && (
+        <button type="button" className="btn-link" disabled={disabled} onClick={() => onSave(here)}>Use this browser's zone</button>
+      )}
+      {unknown && <span id={`${id}-error`} className="setting-error" role="alert">No such time zone. Pick one from the list.</span>}
+    </>
+  );
+}
+
+// Quiet hours: a switch, and from and to while on. The pair is saved together, when both fields are left or Enter is pressed.
+function HoursControl({ now, name, busy, disabled, onSave }: { now: QuietHours; name: string; busy: boolean; disabled: boolean; onSave: (v: string) => void }) {
+  const [from, setFrom] = useState(now.from);
+  const [to, setTo] = useState(now.to);
+  const draft = `${from}-${to}`;
+  const bad = !validHours(draft);
+  const commit = () => { if (!disabled && !bad && draft !== `${now.from}-${now.to}`) onSave(draft); };
+  const field = (label: string, value: string, set: (v: string) => void) => (
+    <input type="time" aria-label={`${name} ${label}`} value={value} disabled={disabled} step={60} aria-invalid={bad || undefined}
+      onChange={(e) => set(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") commit(); }} />
+  );
+  return (
+    <>
+      {!now.off && (
+        <span className="feature-choice" role="group" aria-label={name}
+          onBlur={(e) => { if (!e.currentTarget.contains(e.relatedTarget)) commit(); }}>
+          {field("from", from, setFrom)}
+          <span className="muted">to</span>
+          {field("to", to, setTo)}
+        </span>
+      )}
+      <button type="button" className={`switch-btn${now.off ? "" : " on"}`} aria-pressed={!now.off} aria-label={name} aria-disabled={disabled || undefined}
+        onClick={() => { if (!disabled) onSave(now.off ? DEFAULT_QUIET : "off"); }}>
+        {busy ? "Saving…" : now.off ? "Off" : "On"}
+      </button>
+      {bad && <span className="setting-error" role="alert">Quiet hours must be at least one hour long.</span>}
     </>
   );
 }

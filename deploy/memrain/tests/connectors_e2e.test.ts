@@ -188,7 +188,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     // claimAt follows the real clock, and between 06:00 and 08:00 Berlin the
     // queue holds quiet-hours-skip jobs such as connector sync: claim with a
     // window no hour falls in, so the test does not depend on the time of day.
-    const noQuiet = { startHour: 24, endHourExclusive: 25, zone: "UTC" };
+    const noQuiet = { start: 24 * 60, end: 25 * 60, zone: "UTC" };
     const claim = () => queue.claim({ now: claimAt, kinds: [CONNECTOR_SYNC_JOB_KIND], quietWindow: noQuiet });
     for (let job = await claim(); job; job = await claim()) {
       const out = (await getHandler(CONNECTOR_SYNC_JOB_KIND)!(job.payload, { job })) ?? {};

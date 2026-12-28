@@ -7,6 +7,7 @@ import { parsePricingOverrides, PRICING_OVERRIDES_ENV } from "./pricing-override
 import { parseJobQuota } from "./jobs/admission.ts";
 import { parsePublishedFeeds, PUBLISHED_FEEDS_ENV } from "./published-works-config.ts";
 import { parseDigestTime, validTimeZone } from "./digest/daemon.ts";
+import { parseQuietHours } from "./jobs/quiet-hours.ts";
 import { LOOPS_FRESH_DAYS_KEY, MAX_FRESH_DAYS } from "./loops/freshness.ts";
 import { checkSmtpHost, checkSmtpUser, parseSmtpSecurity, smtpFromProblem } from "./email/config.ts";
 
@@ -319,6 +320,7 @@ export const CONFIG_KEY_TYPES: Readonly<Record<string, ConfigValueType>> = {
   MEMRAIN_QUERY_CACHE_TTL: "int",
   MEMRAIN_QUERY_EMBED_TIMEOUT_MS: "int",
   MEMRAIN_QUERY_EXPANSION: "flag",
+  MEMRAIN_QUIET_HOURS: "string",
   MEMRAIN_RECENCY_BOOST: "string",
   MEMRAIN_RECENCY_DECAY: "string",
   MEMRAIN_RECHUNK_SWEEP: "flag",
@@ -470,10 +472,14 @@ export function validateConfigValue(key: string, value: string, force = false): 
   if (canon === "MEMRAIN_DIGEST_TIME" && parseDigestTime(value) === null) {
     return { ok: false, error: `${canon} takes a time of day as HH:MM, 24-hour (07:00)` };
   }
-  if (canon === "MEMRAIN_DIGEST_TIMEZONE") {
+  if (canon === "MEMRAIN_DIGEST_TIMEZONE" || canon === "MEMRAIN_TIMEZONE") {
     const tz = validTimeZone(value);
     if (tz === null) return { ok: false, error: `${canon} takes an IANA time zone such as Europe/Berlin or America/New_York` };
     return { ok: true, value: tz };
+  }
+  if (canon === "MEMRAIN_QUIET_HOURS") {
+    if (parseQuietHours(value) === null) return { ok: false, error: `${canon} takes HH:MM-HH:MM, 24-hour and at least one hour long (22:00-06:00), or off` };
+    return { ok: true, value: value.trim().toLowerCase() };
   }
   if (canon === "MEMRAIN_SMTP_HOST") {
     const host = checkSmtpHost(value);

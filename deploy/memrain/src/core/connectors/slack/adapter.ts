@@ -86,7 +86,7 @@ import { PROVIDER_USER_ID, refScope } from "../model.ts";
 import { ownerOnlySource } from "../../owner-only.ts";
 import type { StreamDiscovery } from "../sync-engine.ts";
 import {
-  channelHistory, conversationInfo, lastMessageBefore, threadReplies, userConversations, userInfo,
+  channelHistory, conversationInfo, lastMessageBefore, threadReplies, userConversations, userInfo, workspaceUrl,
   type SlackApiMessage, type SlackChannelInfo, type SlackConversation, type SlackResult, type SlackUser,
 } from "./api.ts";
 import { RESTAMP_PER_RUN, restampItems } from "./restamp.ts";
@@ -222,6 +222,7 @@ interface AdapterOptions {
 }
 
 class Adapter implements SyncAdapter {
+  private workspaceUrl: Promise<string | null> | undefined;
   private readonly infos = new Map<string, SlackChannelInfo>();
   /** Channels Slack called private this run, whether or not this account may read them. */
   private readonly privateChannels = new Set<string>();
@@ -724,10 +725,21 @@ class Adapter implements SyncAdapter {
         const inOrder = [...chat.messages].sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts));
         page.loop.messages.forEach((m, i) => { m.toMe = m.mine || toPerson.has(inOrder[i]!.id); });
       }
-      return syncItemFromPage(page, version, { enrich: true });
+      return { ...syncItemFromPage(page, version, { enrich: true }), ...await this.messageLink(client, info.id, messages[0]?.ts) };
     } catch (e) {
       return { externalId: id, version, failure: { code: "render_failed", message: e instanceof Error ? e.message.slice(0, 200) : "render failed" } };
     }
+  }
+
+  /**
+   * The link to the day's first message: the workspace's own address, asked
+   * once a run, and the message's time without its dot, as chat.getPermalink
+   * answers it. Without an answer the day keeps the link to its channel.
+   */
+  private async messageLink(client: ConnectorClient, channelId: string, ts: string | undefined): Promise<{ sourceUrl?: string }> {
+    this.workspaceUrl ??= workspaceUrl(client);
+    const base = await this.workspaceUrl;
+    return base === null || ts === undefined ? {} : { sourceUrl: `${base}archives/${channelId}/p${ts.replace(".", "")}` };
   }
 
   private async users(client: ConnectorClient, ids: readonly string[]): Promise<SlackResult<Map<string, SlackUser>>> {

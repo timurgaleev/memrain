@@ -146,7 +146,7 @@ export async function notificationSentence(
       if (c === null) return recovery ? RECOVERY_LABELS.connector_stalled : KIND_LABELS.connector_stalled;
       if (recovery) return `${whose(c)} sync works again`;
       const since = c.since === null ? Number.NaN : Date.parse(c.since);
-      const hours = Number.isFinite(since) ? Math.floor(activeMsBetween(since, now.getTime(), 30 * 24 * HOUR_MS) / HOUR_MS) : null;
+      const hours = Number.isFinite(since) ? Math.floor(activeMsBetween(since, now.getTime(), 30 * 24 * HOUR_MS, env) / HOUR_MS) : null;
       if (hours === null) return `${whose(c)} sync stopped working`;
       return c.synced
         ? `${whose(c)} sync has not worked for ${hours} hours`

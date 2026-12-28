@@ -6,7 +6,8 @@
  */
 import { describe, expect, it } from "bun:test";
 import { buildHash, parseHash } from "../admin/src/lib/route.ts";
-import { safeHref } from "../admin/src/lib/href.ts";
+import { openLabel, originalHref, safeHref } from "../admin/src/lib/href.ts";
+import { parseCitations } from "../admin/src/chat/events.ts";
 import { MARKDOWN_MAX_CHARS, parseMarkdown, type Block, type Inline } from "../admin/src/lib/markdown.ts";
 import {
   ToolError,
@@ -53,6 +54,33 @@ describe("route", () => {
 
   it("returns a null param when decoding fails", () => {
     expect(parseHash("#page/%E0%A4%A")).toEqual({ name: "page", param: null });
+  });
+});
+
+describe("the link to a page's original", () => {
+  it("is named after the app it opens in", () => {
+    for (const [url, label] of [
+      ["https://mail.google.com/mail/?authuser=a%40example.com#all/1", "Open in Gmail"], ["https://calendar.google.com/calendar/event?eid=1", "Open in Google Calendar"],
+      ["https://www.google.com/calendar/event?eid=1", "Open in Google Calendar"], ["https://docs.google.com/document/d/1/edit", "Open in Google Drive"],
+      ["https://outlook.office365.com/owa/?ItemID=1", "Open in Outlook"], ["https://acme-my.sharepoint.com/personal/a/x.docx", "Open in OneDrive"],
+      ["https://acme.sharepoint.com/sites/x/x.docx", "Open in SharePoint"], ["https://acme.slack.com/archives/C1/p1", "Open in Slack"], ["https://slack.com/app_redirect?team=T1", "Open in Slack"],
+      ["https://teams.microsoft.com/l/chat/1/conversations", "Open in Teams"], ["https://app.fireflies.ai/view/1", "Open in Fireflies"], ["https://github.com/x/app/pull/1", "Open in GitHub"],
+      ["https://notslack.com/x", "Open the original"], ["https://mail.google.com.example.com/", "Open the original"],
+    ] as const) expect([url, openLabel(originalHref(url)!)]).toEqual([url, label]);
+  });
+
+  it("is followed only when it is https", () => {
+    for (const raw of [null, undefined, "", "notes/a", "javascript:alert(1)", "http://mail.google.com/", "mailto:a@example.com", "//mail.google.com/"]) expect([raw, originalHref(raw)]).toEqual([raw, null]);
+  });
+
+  it("is read from search, a page and a citation, and is absent without one", () => {
+    const url = "https://mail.google.com/mail/#all/1";
+    const hits = parseSearch({ ok: true, hits: [{ sourcePath: "page://a", source_url: url }, { sourcePath: "page://b" }, { sourcePath: "page://c", source_url: 7 }] }).hits;
+    expect(hits.map((h) => h.source_url)).toEqual([url, null, null]);
+    const page = (p: object) => { const r = parsePageGet({ ok: true, page: { slug: "a", ...p }, version: 1 }); return r.kind === "page" ? [r.page.source_url, r.page.source_note] : null; };
+    expect(page({ source_url: url })).toEqual([url, null]);
+    expect(page({ source_note: "No address." })).toEqual([null, "No address."]);
+    expect(parseCitations([{ n: 1, slug: "a", source_url: url }, { n: 2, slug: "b", source_url: 1 }])).toEqual([{ n: 1, slug: "a", title: "a", source_url: url }, { n: 2, slug: "b", title: "b" }]);
   });
 });
 

@@ -63,10 +63,17 @@
  * still have to make. A question the owner asked the other side is not theirs
  * to decide.
  *
+ * Languages (language.ts): English, German and Russian items are judged by the
+ * word rules above. An item in another language, whose message does not read as
+ * one of those three either, stands on the model's word that the sentence is a
+ * firm one (`speech`), beside the same rules on who wrote it; one the answer
+ * says nothing about is left out. What is left out is counted by reason in
+ * loop_extract_scans.dropped (migration 259).
+ *
  * Paid: the daemon spends at most its own day cap
  * (MEMRAIN_DAEMON_<NAME>_MAX_USD_PER_DAY for loops_extract, default $0.50), under the
  * brain-wide daily budget; Haiku costs about $0.0003 a mail thread and up to
- * $0.003 a long conversation (24,000 characters in, 1,500 tokens out at most).
+ * $0.003 a long conversation (24,000 characters in, 1,800 tokens out at most).
  */
 import { createHash, randomUUID } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
@@ -81,9 +88,10 @@ import { counterpartyKey } from "./signals.ts";
 import { detectInstructionLike } from "../write-gate.ts";
 import {
   attributionHolds, brainOwnersSource, CONVERSATION_EXTRACT_SYSTEM_PROMPT, CONVERSATION_TEXT_CHARS, conversationActivitySql, conversationDateSql,
-  conversationHeader, conversationKindSql, conversationOwner, conversationText, decisionHolds, loopRowKind, loopsExtractKinds, ownerLabels, pageKindSql,
-  ownVoiceImportSql, pageOwner, pageThreadRefSql, type ConversationOwner, type ConversationPageKind, type ExtractKind, type PageOwner,
+  conversationHeader, conversationKindSql, conversationOwner, conversationText, decisionHolds, has, loopRowKind, loopsExtractKinds, ownerLabels, pageKindSql,
+  ownVoiceImportSql, pageOwner, quoteTurns, pageThreadRefSql, type ConversationOwner, type ConversationPageKind, type ExtractKind, type PageOwner,
 } from "./conversations.ts";
+import { CONDITION_RE, hasWordRules, howOf, LANGUAGE_PROMPT, langOf, speechOf, wordRulesApply, type SettledHow, type Speech } from "./language.ts";
 import { clauses, covers, mailAttributionHolds, mailDecisionHolds, mailOwnerNames, mailQuoteTurn, mailTurns, promisedSentence, sameSentence, type MailTurn } from "./mail-attribution.ts";
 import { aboutTheSame, settledIn, type SaidTurn } from "./settlement.ts";
 import { closeTransactionalOnThread, isTransactionalThread, ownerWroteIn, TRANSACTIONAL_LOOP_TYPES } from "./transactional.ts";
@@ -96,8 +104,8 @@ export const LOOPS_EXTRACT_RUN_CAP = 25;
 export const LOOPS_EXTRACT_WINDOW_DAYS = 30;
 /** Thread text the model sees, from the end of the page. */
 const TEXT_CHARS = 8_000;
-const MAX_TOKENS = 1_200;
-const CONVERSATION_MAX_TOKENS = 1_500;
+const MAX_TOKENS = 1_500;
+const CONVERSATION_MAX_TOKENS = 1_800;
 /** An answer with more items than this is not trusted whole: it writes nothing. */
 const MAX_ITEMS = 50;
 const MAX_CONSECUTIVE_ERRORS = 3;
@@ -121,11 +129,12 @@ A pending decision waits on the OWNER only:
 
 Rules:
 - Output STRICT JSON, nothing else:
-  {"commitments":[{"direction":"owed_by_me"|"owed_to_me","text":"...","counterparty_name":"...","counterparty_email":"...","due_iso":"YYYY-MM-DD"|null,"quote":"..."}],"decisions_pending":[{"text":"...","quote":"..."}],"settled":[{"quote":"...","by":"..."}]}
+  {"commitments":[{"direction":"owed_by_me"|"owed_to_me","text":"...","counterparty_name":"...","counterparty_email":"...","due_iso":"YYYY-MM-DD"|null,"quote":"...","lang":"..","speech":"firm"|"conditional"|"reported"|"other"}],"decisions_pending":[{"text":"...","quote":"...","lang":"..","speech":"..."}],"settled":[{"quote":"...","by":"...","lang":"..","how":"done"|"cancelled"|"postponed"|"other"}]}
 - "quote" is a VERBATIM sentence from the thread (max 200 chars) proving the item, from the message that makes the promise or asks for the decision, not from text a reply quotes. Never paraphrase the quote.
 - "due_iso" only when a date is explicit or clearly derivable ("by Friday" relative to the message date); otherwise null.
 - Only real, unresolved items. First look for a later message that fulfils, answers or withdraws the item. If there is one, the item is over: list it in "settled" ONLY, never also in "commitments" or "decisions_pending".
 - "settled": a promise or decision of this thread that a later message fulfils, answers or withdraws (the 10 newest at most). "quote" is its own sentence, "by" the sentence of the later message that says so, both VERBATIM. Never because it is old or nobody mentions it, or because the later message is about something else.
+${LANGUAGE_PROMPT}
 - A forwarded message or an FYI that asks nothing opens nothing.
 - Automated, transactional or notification mail (order, booking, shipping or delivery confirmations, payment receipts, invoices or statements, account, login or security notices, codes or passwords sent separately, appointments a company's system announces) has no owed_to_me and no pending decision: it informs, and nobody promised the owner anything personally.
 - No items: {"commitments":[],"decisions_pending":[],"settled":[]}.
@@ -144,10 +153,13 @@ export interface ExtractedItem {
   counterpartyName: string;
   counterpartyEmail: string;
   due: string | null;
+  /** The language the model names for the quote, and what it says the quote is; null when missing or unknown. */
+  lang: string | null;
+  speech: Speech | null;
 }
 
-/** A promise or decision the model says a later sentence settled: its own sentence, and that one. */
-interface Settlement { quote: string; by: string }
+/** A promise or decision the model says a later sentence settled: its own sentence, that one, and what it did. */
+interface Settlement { quote: string; by: string; lang: string | null; how: SettledHow | null }
 
 const isCalendarDate = (v: string): boolean => {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v);
@@ -188,14 +200,14 @@ export function parseConversationExtraction(raw: string): ParsedExtraction | nul
       type: r.direction === "owed_by_me" ? "commitment_owed_by_me" : "commitment_owed_to_me",
       text: clean(r.text, 500), quote: clean(r.quote, 200),
       counterpartyName: clean(r.counterparty_name, 300), counterpartyEmail: clean(r.counterparty_email, 300).toLowerCase(),
-      due: typeof r.due_iso === "string" ? r.due_iso : null,
+      due: typeof r.due_iso === "string" ? r.due_iso : null, lang: langOf(r.lang), speech: speechOf(r.speech),
     });
   }
   for (const d of o.decisions_pending) {
     if (typeof d !== "object" || d === null) return null;
     const r = d as Record<string, unknown>;
     if (typeof r.text !== "string" || r.text.trim() === "" || typeof r.quote !== "string") return null;
-    items.push({ type: "decision_pending", text: clean(r.text, 500), quote: clean(r.quote, 200), counterpartyName: "", counterpartyEmail: "", due: null });
+    items.push({ type: "decision_pending", text: clean(r.text, 500), quote: clean(r.quote, 200), counterpartyName: "", counterpartyEmail: "", due: null, lang: langOf(r.lang), speech: speechOf(r.speech) });
   }
   const settled: Settlement[] = [];
   if (o.settled !== undefined && o.settled !== null) {
@@ -203,7 +215,7 @@ export function parseConversationExtraction(raw: string): ParsedExtraction | nul
     for (const s of o.settled) {
       const r = (typeof s === "object" && s !== null ? s : {}) as Record<string, unknown>;
       if (typeof r.quote !== "string" || typeof r.by !== "string") return null;
-      settled.push({ quote: clean(r.quote, 200), by: clean(r.by, 200) });
+      settled.push({ quote: clean(r.quote, 200), by: clean(r.by, 200), lang: langOf(r.lang), how: howOf(r.how) });
     }
   }
   if (items.length > MAX_ITEMS || settled.length > MAX_ITEMS) return null;
@@ -235,6 +247,11 @@ function dedupKey(threadRef: string, item: ExtractedItem, again?: string): strin
 
 const EMAIL_RE = /^[^@\s]{1,64}@[^@\s.]{1,63}(?:\.[^@\s.]{1,63}){1,8}$/;
 
+/** Why an item is left out. */
+export type DropReason = "invented" | "misattributed" | "deduped" | "transactional" | "language_unchecked" | "not_firm";
+/** The reasons a scan row counts (`dropped`): all but a promise the detector already holds, which is not left out. */
+export const DROP_REASONS = ["invented", "misattributed", "transactional", "language_unchecked", "not_firm"] as const satisfies readonly DropReason[];
+
 export interface LoopsExtractResult {
   candidates: number;
   read: number;
@@ -247,6 +264,10 @@ export interface LoopsExtractResult {
   misattributed: number;
   /** Promises to the owner and decisions from automated mail, not kept; and automated threads not sent at all. */
   transactional: number;
+  /** Items in a language without word rules the answer does not vouch for. */
+  language_unchecked: number;
+  /** Items in such a language that are no firm promise: conditional, retold, a hope. */
+  not_firm: number;
   /** Loops of earlier revisions a later sentence settled. */
   resolved: number;
   errors: number;
@@ -264,7 +285,7 @@ export interface ExtractPreviewItem {
   quote: string;
   due: string | null;
   /** Why it would not be written; absent when it would be. */
-  dropped?: "invented" | "misattributed" | "deduped" | "transactional";
+  dropped?: DropReason;
 }
 
 export interface ExtractPreview {
@@ -381,7 +402,7 @@ export interface ExtractLoopsOptions {
   dryRun?: boolean;
 }
 
-const emptyResult = (): LoopsExtractResult => ({ candidates: 0, read: 0, opened: 0, deduped: 0, invented: 0, misattributed: 0, transactional: 0, resolved: 0, errors: 0, costUsd: 0 });
+const emptyResult = (): LoopsExtractResult => ({ candidates: 0, read: 0, opened: 0, deduped: 0, invented: 0, misattributed: 0, transactional: 0, language_unchecked: 0, not_firm: 0, resolved: 0, errors: 0, costUsd: 0 });
 
 /**
  * One run for one source: read up to `limit` pages not read at their current
@@ -493,22 +514,22 @@ async function extractLoopsLocked(engine: Engine, sourceId: string, opts: Extrac
     const ctx: PageCtx = { kind, po, owners: po ? ownerLabels(po, parsed.ownerSpeaker) : new Set(), mail, transactional };
     if (opts.dryRun) {
       const checked = await checkItems(engine, sourceId, row, parsed.items, ctx);
-      out.deduped += checked.deduped;
-      out.invented += checked.invented;
-      out.misattributed += checked.misattributed;
-      out.transactional += checked.transactional;
+      addDropped(out, checked.dropped);
       out.pages!.push({ slug: row.slug, kind, costUsd: cost, items: checked.all });
       continue;
     }
     const r = await storeExtraction(engine, sourceId, row, parsed, ctx);
     out.opened += r.opened;
-    out.deduped += r.deduped;
-    out.invented += r.invented;
-    out.misattributed += r.misattributed;
-    out.transactional += r.transactional;
+    addDropped(out, r.dropped);
     out.resolved += r.resolved;
   }
   return out;
+}
+
+type Dropped = Partial<Record<DropReason, number>>;
+
+function addDropped(out: LoopsExtractResult, dropped: Dropped): void {
+  for (const reason of ["deduped", ...DROP_REASONS] as const) out[reason] += dropped[reason] ?? 0;
 }
 
 /** The user turn's header for a thread, outside the fence: which messages the owner sent (numbers only, no text). */
@@ -529,7 +550,7 @@ async function recordScan(engine: Engine, sourceId: string, row: Candidate, outc
   await engine.query(
     `INSERT INTO loop_extract_scans (source_id, page_slug, content_hash, outcome, loops, scanned_at)
      SELECT $1, $2, $3, $4, 0, now() FROM pages WHERE slug = $2 AND source_id = $1 AND content_hash = $3 AND deleted_at IS NULL
-     ON CONFLICT (source_id, page_slug) DO UPDATE SET content_hash = EXCLUDED.content_hash, outcome = EXCLUDED.outcome, loops = 0, scanned_at = now()`,
+     ON CONFLICT (source_id, page_slug) DO UPDATE SET content_hash = EXCLUDED.content_hash, outcome = EXCLUDED.outcome, loops = 0, dropped = '{}', scanned_at = now()`,
     [sourceId, row.slug, row.content_hash, outcome],
   );
 }
@@ -538,10 +559,26 @@ interface Checked {
   /** `quote`: the item's own words; `at`: when the message the item was said in was sent (mail). */
   keep: Array<{ item: ExtractedItem; quote: string; key: string; at?: string }>;
   all: ExtractPreviewItem[];
-  deduped: number;
-  invented: number;
-  misattributed: number;
-  transactional: number;
+  dropped: Dropped;
+}
+
+/** Why an item its page holds does not stand, by who said it and how; null when it does. */
+function refused(item: ExtractedItem, ctx: PageCtx): DropReason | null {
+  const { quote, lang, speech, type } = item;
+  const message = ctx.po === null ? (mailQuoteTurn(quote, ctx.mail?.turns ?? [])?.text ?? "")
+    : ctx.po.monologue ? ctx.po.body ?? "" : quoteTurns(quote, ctx.po.turns).map((t) => t.text).join("\n");
+  const byWords = wordRulesApply(lang, quote, message);
+  const holds = (words: boolean): boolean => (type === "decision_pending"
+    ? (ctx.po === null || decisionHolds(quote, ctx.po, ctx.owners, words)) && (ctx.mail === null || mailDecisionHolds(quote, ctx.mail.turns, words))
+    : (ctx.po === null || attributionHolds(type, quote, ctx.po, ctx.owners)) && (ctx.mail === null || mailAttributionHolds(type, quote, ctx.mail.turns, ctx.mail.names, words)));
+  if (!holds(byWords)) return "misattributed";
+  // The word rules are the whole check only where the model names their language too, or none.
+  if (byWords && (lang === null || hasWordRules(lang))) return null;
+  if (!holds(false)) return "misattributed";
+  if (has(CONDITION_RE, quote)) return "not_firm";
+  if (byWords) return null;
+  if (lang === null || speech === null) return "language_unchecked";
+  return speech === "firm" ? null : "not_firm";
 }
 
 /** A promise the thread already has a loop for: the detector's, or one it had that the owner ended. Times in epoch ms. */
@@ -598,7 +635,7 @@ async function checkItems(
   q: Pick<Engine, "query">, sourceId: string, row: Candidate, items: readonly ExtractedItem[], ctx: PageCtx,
 ): Promise<Checked> {
   const body = row.markdown_body ?? "";
-  const res: Checked = { keep: [], all: [], deduped: 0, invented: 0, misattributed: 0, transactional: 0 };
+  const res: Checked = { keep: [], all: [], dropped: {} };
   const turns = ctx.mail?.turns ?? [];
   const own = (await q.query<{ detector: string; dedup_key: string; loop_type: string; status: string; closed_by: string | null; evidence: unknown; opened: number; closed: number | null }>(
     `SELECT detector, dedup_key, loop_type, status, closed_by, evidence,
@@ -653,33 +690,29 @@ async function checkItems(
   for (const item of items) {
     const shown: ExtractPreviewItem = { type: item.type, text: item.text, counterparty: item.counterpartyName, quote: item.quote, due: item.due };
     res.all.push(shown);
+    const drop = (reason: DropReason): void => {
+      res.dropped[reason] = (res.dropped[reason] ?? 0) + 1;
+      shown.dropped = reason;
+    };
     // A real quote does not vouch for the model's own words: a summary or name that reads as instructions
     // is dropped with the invented items.
     if (!quoteIsVerbatim(item.quote, body)
       || detectInstructionLike([{ field: "summary", text: item.text }, { field: "counterparty", text: item.counterpartyName }]).flagged) {
-      res.invented++;
-      shown.dropped = "invented";
+      drop("invented");
       continue;
     }
-    if ((ctx.po !== null && (item.type === "decision_pending"
-      ? !decisionHolds(item.quote, ctx.po, ctx.owners)
-      : !attributionHolds(item.type, item.quote, ctx.po, ctx.owners)))
-      || (ctx.mail !== null && (item.type === "decision_pending"
-        ? !mailDecisionHolds(item.quote, ctx.mail.turns)
-        : !mailAttributionHolds(item.type, item.quote, ctx.mail.turns, ctx.mail.names)))) {
-      res.misattributed++;
-      shown.dropped = "misattributed";
+    const refusal = refused(item, ctx);
+    if (refusal !== null) {
+      drop(refusal);
       continue;
     }
     if (ctx.transactional && (TRANSACTIONAL_LOOP_TYPES as readonly string[]).includes(item.type)) {
-      res.transactional++;
-      shown.dropped = "transactional";
+      drop("transactional");
       continue;
     }
     const { key, at, held: byDetector } = place(item);
     if (byDetector) {
-      res.deduped++;
-      shown.dropped = "deduped";
+      drop("deduped");
       continue;
     }
     // One promise named twice, its sentence cut in two ways, is one loop.
@@ -696,9 +729,9 @@ async function storeExtraction(
   row: Candidate,
   { items, settled }: ParsedExtraction,
   ctx: PageCtx,
-): Promise<{ opened: number; deduped: number; invented: number; misattributed: number; transactional: number; resolved: number }> {
+): Promise<{ opened: number; dropped: Dropped; resolved: number }> {
   const body = row.markdown_body ?? "";
-  const res = { opened: 0, deduped: 0, invented: 0, misattributed: 0, transactional: 0, resolved: 0 };
+  const res = { opened: 0, dropped: {} as Dropped, resolved: 0 };
   const conversation = row.page_kind !== null;
   return engine.transaction(async (tx) => {
     // The page may have changed since it was read: then this answer is for an old revision, and nothing is written.
@@ -708,10 +741,7 @@ async function storeExtraction(
     );
     if (still.rows.length === 0) return res;
     const checked = await checkItems(tx, sourceId, row, items, ctx);
-    res.deduped = checked.deduped;
-    res.invented = checked.invented;
-    res.misattributed = checked.misattributed;
-    res.transactional = checked.transactional;
+    res.dropped = checked.dropped;
     const keys = checked.keep.map((k) => k.key);
     for (const { item, quote, key, at } of checked.keep) {
       // A conversation names no address the model could vouch for: its rows carry the name as spoken only.
@@ -759,7 +789,7 @@ async function storeExtraction(
       // The model often lists a kept promise as open too: then the sentence must say in words that it is settled.
       const listedOpen = keys.includes(l.dedup_key) || items.some((i) => i.type === l.loop_type && sameSentence(i.quote, quote));
       const [by] = settled.filter((s) => sameSentence(s.quote, quote) && !sameSentence(s.by, quote) && quoteIsVerbatim(s.by, body)).flatMap((s) => {
-        const turn = settledIn(l.loop_type, quote, s.by, turns, open.length === 1, listedOpen);
+        const turn = settledIn(l.loop_type, quote, s.by, turns, open.length === 1, listedOpen, s);
         return turn === null ? [] : [{ by: s.by, at: turn.at ?? null }];
       });
       if (by === undefined) continue;
@@ -772,10 +802,11 @@ async function storeExtraction(
       res.resolved += closed.rows.length;
     }
     await tx.query(
-      `INSERT INTO loop_extract_scans (source_id, page_slug, content_hash, outcome, loops, scanned_at) VALUES ($1, $2, $3, $4, $5, now())
+      `INSERT INTO loop_extract_scans (source_id, page_slug, content_hash, outcome, loops, dropped, scanned_at) VALUES ($1, $2, $3, $4, $5, $6::text::jsonb, now())
        ON CONFLICT (source_id, page_slug) DO UPDATE SET content_hash = EXCLUDED.content_hash, outcome = EXCLUDED.outcome,
-         loops = EXCLUDED.loops, scanned_at = now()`,
-      [sourceId, row.slug, row.content_hash, keys.length > 0 ? "extracted" : items.length > 0 ? "rejected" : "empty", keys.length],
+         loops = EXCLUDED.loops, dropped = EXCLUDED.dropped, scanned_at = now()`,
+      [sourceId, row.slug, row.content_hash, keys.length > 0 ? "extracted" : items.length > 0 ? "rejected" : "empty", keys.length,
+        JSON.stringify(Object.fromEntries(DROP_REASONS.flatMap((reason) => (checked.dropped[reason] ? [[reason, checked.dropped[reason]]] : []))))],
     );
     return res;
   });

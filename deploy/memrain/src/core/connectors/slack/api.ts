@@ -71,6 +71,12 @@ export async function slackGet<T>(client: ConnectorClient, method: string, param
   return { ok: false, slackError: code, response: failed("server_error", `slack ${method} failed (${code})`) };
 }
 
+/** The workspace's address (`https://<name>.slack.com/`), or null when Slack did not say. */
+export async function workspaceUrl(client: ConnectorClient): Promise<string | null> {
+  const res = await slackGet<{ url?: unknown }>(client, "auth.test", {});
+  return res.ok && typeof res.body.url === "string" && /^https:\/\/[a-z0-9.-]{1,200}\.slack\.com\/$/.test(res.body.url) ? res.body.url : null;
+}
+
 /** A message as conversations.history and conversations.replies list it (the fields the connector reads). */
 export interface SlackApiMessage {
   ts: string;

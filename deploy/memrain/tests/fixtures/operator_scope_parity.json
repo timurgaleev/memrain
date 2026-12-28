@@ -15,7 +15,7 @@
       {
         "text": "SELECT qc.intent, qc.result_ids FROM query_cache qc WHERE qc.cache_key = $1 AND (qc.clock_value = $2 AND qc.created_at > NOW() - INTERVAL '3600 seconds')",
         "params": [
-          "22eb18da64c72f0b5734655dc4175c9928a52c956e9a7d59c3f99e8310eef098",
+          "fa88d236692ed7fa844b0913f31bc76b78c6965154e5cf9a1dedad8d95f37f9d",
           14
         ]
       },
@@ -196,7 +196,7 @@
       {
         "text": "SELECT qc.intent, qc.result_ids FROM query_cache qc WHERE qc.cache_key = $1 AND (qc.clock_value = $2 AND qc.created_at > NOW() - INTERVAL '3600 seconds')",
         "params": [
-          "50c2be5c90b4b5e6fd9bf1c04d406c6566fa66fc5a3e3e6febcf9b6c624dec75",
+          "2aad0322a79e9a914f62d21a3a6c1dec522e9f7d40a7f24f5aa69e184ffe8c49",
           14
         ]
       },
@@ -234,6 +234,43 @@
         ]
       },
       {
+        "text": "SELECT h.content, h.source_path AS \"sourcePath\" FROM unnest($1::text[]) AS u(name) CROSS JOIN LATERAL ( SELECT x.* FROM ( SELECT c.id, c.content, d.source_path FROM (SELECT n.id, n.document_id, n.content FROM chunks n WHERE n.search_vector @@ phraseto_tsquery('simple', u.name) AND n.content LIKE '%@%' OFFSET 0) c JOIN documents d ON d.id = c.document_id WHERE d.deleted_at IS NULL AND NOT d.archived AND NOT (COALESCE(d.frontmatter, '{}'::jsonb) ? 'quarantine') AND NOT (CASE WHEN d.source_path LIKE 'page-truth://%' THEN substr(d.source_path, 14) WHEN d.source_path LIKE 'page://%' THEN substr(d.source_path, 8) ELSE d.source_path END LIKE 'test/%' OR CASE WHEN d.source_path LIKE 'page-truth://%' THEN substr(d.source_path, 14) WHEN d.source_path LIKE 'page://%' THEN substr(d.source_path, 8) ELSE d.source_path END LIKE 'attachments/%' OR CASE WHEN d.source_path LIKE 'page-truth://%' THEN substr(d.source_path, 14) WHEN d.source_path LIKE 'page://%' THEN substr(d.source_path, 8) ELSE d.source_path END LIKE '.raw/%') LIMIT 200) x ORDER BY x.id COLLATE \"C\" LIMIT 50) h",
+        "params": [
+          [
+            "Aardvark Shared",
+            "Shared Aardvark",
+            "Shared Title",
+            "Title Shared",
+            "Aardvark Title",
+            "Title Aardvark"
+          ]
+        ]
+      },
+      {
+        "text": "INSERT INTO mcp_spend_log (client_id, token_name, operation, spend_cents, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, phase, job_id, outcome, latency_ms, role, daemon, daemon_source, overrun_cents, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, COALESCE($19::timestamptz, NOW()))",
+        "params": [
+          null,
+          null,
+          "embedding",
+          0,
+          "bedrock",
+          "amazon.titan-embed-text-v2:0",
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          "error",
+          0,
+          null,
+          null,
+          null,
+          null,
+          null
+        ]
+      },
+      {
         "text": "SELECT DISTINCT h.id FROM unnest($1::text[]) AS u(q) CROSS JOIN LATERAL (SELECT c.id FROM chunks c WHERE c.search_vector @@ u.q::tsquery OFFSET 0) h",
         "params": [
           [
@@ -262,30 +299,6 @@
             "'aardvarktitle@':*",
             "'titleaardvark@':*"
           ]
-        ]
-      },
-      {
-        "text": "INSERT INTO mcp_spend_log (client_id, token_name, operation, spend_cents, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, phase, job_id, outcome, latency_ms, role, daemon, daemon_source, overrun_cents, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, COALESCE($19::timestamptz, NOW()))",
-        "params": [
-          null,
-          null,
-          "embedding",
-          0,
-          "bedrock",
-          "amazon.titan-embed-text-v2:0",
-          null,
-          null,
-          null,
-          null,
-          null,
-          null,
-          "error",
-          0,
-          null,
-          null,
-          null,
-          null,
-          null
         ]
       },
       {
@@ -365,7 +378,7 @@
       {
         "text": "SELECT qc.intent, qc.result_ids FROM query_cache qc WHERE qc.cache_key = $1 AND (qc.clock_value = $2 AND qc.created_at > NOW() - INTERVAL '3600 seconds')",
         "params": [
-          "22eb18da64c72f0b5734655dc4175c9928a52c956e9a7d59c3f99e8310eef098",
+          "fa88d236692ed7fa844b0913f31bc76b78c6965154e5cf9a1dedad8d95f37f9d",
           14
         ]
       },

@@ -86,6 +86,8 @@ export interface SearchHit {
   content: string;
   score: number | null;
   slug: string | null;
+  /** The link to the original, when the viewer may have it. */
+  source_url: string | null;
 }
 export interface SearchResult { hits: SearchHit[]; hint: string | null }
 
@@ -100,6 +102,7 @@ export function parseSearch(d: unknown): SearchResult {
       content: strOr(h.content, ""),
       score: numOrNull(h.score),
       slug: pageHitSlug(sourcePath),
+      source_url: str(h.source_url),
     };
   });
   return { hits, hint: str(o.hint) };
@@ -123,6 +126,9 @@ export interface Page {
   created_at: string | null;
   updated_at: string | null;
   source_id: string | null;
+  source_url: string | null;
+  /** Why a page of this kind never has a link to its original. */
+  source_note: string | null;
 }
 
 function parsePageRow(p: Obj): Page {
@@ -134,6 +140,8 @@ function parsePageRow(p: Obj): Page {
     created_at: str(p.created_at),
     updated_at: str(p.updated_at),
     source_id: str(p.source_id),
+    source_url: str(p.source_url),
+    source_note: str(p.source_note),
   };
 }
 

@@ -281,7 +281,7 @@ async function previewExtract(engine: ReturnType<Storage["engine"]>, opts: Waiti
   }
   console.log("dry run: nothing is written");
   for (const r of results) {
-    console.log(`\n${r.source_id}: ${r.candidates} page(s) to read, ${r.read} read, ${r.invented} invented, ${r.misattributed} misattributed, ${r.transactional} transactional, ${r.deduped} the detector's, ${r.errors} without an answer${r.stopped ? ` (stopped: ${r.stopped})` : ""}`);
+    console.log(`\n${r.source_id}: ${r.candidates} page(s) to read, ${r.read} read, ${r.invented} invented, ${r.misattributed} misattributed, ${r.transactional} transactional, ${r.language_unchecked} in a language the model did not vouch for, ${r.not_firm} not a firm promise, ${r.deduped} the detector's, ${r.errors} without an answer${r.stopped ? ` (stopped: ${r.stopped})` : ""}`);
     for (const p of r.pages ?? []) console.log(extractLines(p));
   }
   console.log(`\nspent: $${cost.toFixed(5)} (model calls of this preview)`);

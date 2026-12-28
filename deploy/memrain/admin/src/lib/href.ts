@@ -25,3 +25,30 @@ export function safeHref(raw: string): SafeHref {
     return null;
   }
 }
+
+/** The apps an original opens in, by the host of its link. A personal OneDrive of a company is on SharePoint's domain. */
+const APPS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/^mail\.google\.com$/, "Gmail"],
+  [/^(calendar|www)\.google\.com$/, "Google Calendar"],
+  [/^(drive|docs)\.google\.com$/, "Google Drive"],
+  [/^outlook\./, "Outlook"],
+  [/^(onedrive\.live\.com|1drv\.ms|[^.]+-my\.sharepoint\.com)$/, "OneDrive"],
+  [/\.sharepoint\.com$/, "SharePoint"],
+  [/^([^.]+\.)*slack\.com$/, "Slack"],
+  [/^teams\.microsoft\.com$/, "Teams"],
+  [/^app\.fireflies\.ai$/, "Fireflies"],
+  [/^github\.com$/, "GitHub"],
+];
+
+/** The link to a page's original as the server gave it, when it is one to follow: https and nothing else. */
+export function originalHref(raw: string | null | undefined): string | null {
+  const safe = raw ? safeHref(raw) : null;
+  return safe?.kind === "external" && safe.href.startsWith("https:") ? safe.href : null;
+}
+
+/** What a link to an original is called: "Open in Gmail". */
+export function openLabel(href: string): string {
+  const host = new URL(href).hostname;
+  const app = APPS.find(([re]) => re.test(host))?.[1];
+  return app ? `Open in ${app}` : "Open the original";
+}

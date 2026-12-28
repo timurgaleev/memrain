@@ -169,7 +169,7 @@ function offsetAt(instant: number, tz: string): number {
  * (fall-back). When none does, the wall time sits in a gap and opens when the
  * gap ends, which is the wall time read with the earlier (smaller) offset.
  */
-function wallToInstant(wall: number, tz: string): number {
+export function wallToInstant(wall: number, tz: string): number {
   const offsets = [...new Set([offsetAt(wall - DAY_MS / 2, tz), offsetAt(wall, tz), offsetAt(wall + DAY_MS / 2, tz)])];
   const real = offsets.map(o => wall - o).filter(i => wallAt(i, tz) === wall).sort((a, b) => a - b);
   if (real.length > 0) return real[0]!;

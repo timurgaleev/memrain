@@ -17,7 +17,14 @@
  *   - where the same answer lists the item as open too, it also says so in
  *     words: done, here it is, arrived, off, agreed.
  *
- * Words are fixed lists in English, German and Russian.
+ * Words are fixed lists in English, German and Russian. In any other language
+ * (language.ts) the model's `how` stands for them, and only "done" or
+ * "cancelled" settles: the message, its writer and the question mark are checked
+ * as above, an item the same answer lists as open stays, and the sentence shares
+ * a content word with the item or the item is the thread's only open one. The
+ * later sentence's own language decides, whatever the item is written in, and a
+ * promise to the owner is "done" only where the one who made it says so.
+ *
  * shortcut: a statement about the promise's subject that says neither done nor
  * pending ("the deck is on the server") counts when the model names it as
  * settled only; ask for a word of completion there too if such a close is ever wrong.
@@ -26,6 +33,7 @@
  */
 import { DECIDE_RE, has } from "./conversations.ts";
 import type { LoopType } from "./detect.ts";
+import { asks, hasWordRules, OTHER_COMMON, otherSigns, readsAsWordRules, readsHere, type SettledHow } from "./language.ts";
 import { PROMISE_VERB_RU_RE, type MailTurn } from "./mail-attribution.ts";
 
 /** One message or speaker turn: who wrote it and their own words. */
@@ -100,8 +108,11 @@ export function aboutTheSame(a: string, b: string, names?: ReadonlySet<string>):
   return content(a, names).some((w) => other.some((x) => sameWord(w, x)));
 }
 
-/** The later message in which `by` settles the item said as `quote`; null when the page does not bear that out. `listedOpen`: the same answer lists it as open too. */
-export function settledIn(type: LoopType, quote: string, by: string, turns: readonly SaidTurn[], onlyOne: boolean, listedOpen: boolean): SaidTurn | null {
+/** The later message in which `by` settles the item said as `quote`; null when the page does not bear that out. `listedOpen`: the same answer lists it as open too; `model`: what it says of the sentence. */
+export function settledIn(
+  type: LoopType, quote: string, by: string, turns: readonly SaidTurn[], onlyOne: boolean, listedOpen: boolean,
+  model: { lang: string | null; how: SettledHow | null } = { lang: null, how: null },
+): SaidTurn | null {
   const flat = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
   const holding = (s: string) => turns.flatMap((t, i) => (flat(t.text).includes(flat(s)) ? [i] : []));
   const said = holding(quote).at(-1);
@@ -109,22 +120,34 @@ export function settledIn(type: LoopType, quote: string, by: string, turns: read
   if (said === undefined || at === undefined || others.length > 0 || at <= said) return null;
   const [asked, turn] = [turns[said]!, turns[at]!];
 
+  if (asks(by)) return null;
+  const promisor = type === "commitment_owed_to_me" ? party(asked) : "";
+  const decision = type === "decision_pending";
+  const onlyOther = turn.mine || new Set(turns.filter((t) => !t.mine).map(party)).size === 1;
+  const own = party(turn) === promisor || (decision && (party(turn) === party(asked) || onlyOther));
+  // The name of someone in the thread says nothing about the item.
+  const names = new Set(turns.flatMap((t) => words(t.from)));
+  // The later sentence's own language picks the rules, not the promise's: "Je reporterai le contrat" may answer an English one.
+  // One too short to tell goes by its label, or by the promise when it has none, unless a word of it shows another language.
+  const reads = readsHere(by, turn.text) || (otherSigns(by) === 0 && (model.lang === null ? readsAsWordRules(quote) : hasWordRules(model.lang)));
+  if (!reads && model.lang !== null) {
+    // "I sent the contract" and "I got the contract" are both `done`: only the one who promised it to the owner can mean the first.
+    const may = own || (onlyOther && (model.how === "cancelled" || type !== "commitment_owed_to_me"));
+    return (model.how === "done" || model.how === "cancelled") && !listedOpen && may && (onlyOne || aboutTheSame(quote, by, new Set([...names, ...OTHER_COMMON]))) ? turn : null;
+  }
+
   const text = by.replace(/\u0451/giu, "\u0435");
   const says = (r: RegExp): boolean => has(r, text);
   const off = says(OFF_RE);
-  const decision = type === "decision_pending";
-  if (by.includes("?") || says(LATER_RE) || (!off && says(NOT_RE))) return null;
+  if (says(LATER_RE) || (!off && says(NOT_RE))) return null;
   if ((says(FUTURE_RE) || says(PROMISE_VERB_RU_RE)) && !off && (!decision || says(DECIDE_RE))) return null;
 
-  const promisor = type === "commitment_owed_to_me" ? party(asked) : "";
-  const onlyOther = turn.mine || new Set(turns.filter((t) => !t.mine).map(party)).size === 1;
-  const own = party(turn) === promisor || (decision && (party(turn) === party(asked) || onlyOther));
   if (!own && !(onlyOther && (off || (!decision && says(RECEIVED_RE) && !says(MESSAGE_RE))))) return null;
-  if (listedOpen && !off && says(TALK_RE) && !has(TALK_RE, quote)) return null;
-  if (listedOpen && !off && !says(decision ? DECIDED_RE : own ? DONE_RE : RECEIVED_RE) && !(own && !decision && says(HERE_RE))) return null;
+  // The model names no language and the sentence does not read as one of ours: only words of completion can vouch for it.
+  const inWords = listedOpen || !reads;
+  if (inWords && !off && says(TALK_RE) && !has(TALK_RE, quote)) return null;
+  if (inWords && !off && !says(decision ? DECIDED_RE : own ? DONE_RE : RECEIVED_RE) && !(own && !decision && says(HERE_RE))) return null;
 
-  // The name of someone in the thread says nothing about the item.
-  const names = new Set(turns.flatMap((t) => words(t.from)));
   const parts = quote.split(PART_RE).filter((p) => content(p, names).length > 0);
   if (parts.length > 0 && parts.every((p) => aboutTheSame(p, by, names))) return turn;
   const plain = words(by).every((w) => PLAIN.has(w)) && (off || says(decision ? DECIDED_RE : own ? DONE_RE : RECEIVED_IT_RE));

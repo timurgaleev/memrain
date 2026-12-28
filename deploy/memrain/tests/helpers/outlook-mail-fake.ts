@@ -16,8 +16,9 @@
  *     `@odata.deltaLink`; a delta round returns every message of the folder
  *     changed since its token and an `@removed` entry for each one that left
  *     it. Only the `$select`ed properties come back;
- *   - GET /v1.0/me/messages/{id} and the conversation listing
- *     `$filter=conversationId eq '…'` with `$expand=attachments(...)`.
+ *   - GET /v1.0/me/messages/{id}, the conversation listing
+ *     `$filter=conversationId eq '…'` with `$expand=attachments(...)`, and the
+ *     listing of all messages without a filter, newest first.
  *
  * The Microsoft identity platform token endpoint answers a refresh. Nothing
  * leaves the process; every request is recorded with its Prefer header.
@@ -72,6 +73,10 @@ export interface OutlookWorld {
   unreadable: Set<string>;
   /** Replaces the answer of a delta request when it returns one. */
   delta?: (url: URL) => GraphAnswer | undefined;
+  /** Replaces the answer of the listing of all messages when it returns one. */
+  list?: (url: URL) => GraphAnswer | undefined;
+  /** Messages per page of that listing, whatever was asked for. */
+  listPage?: number;
   /** Replaces the answer of a conversation listing when it returns one. */
   conversation?: (conversationId: string) => GraphAnswer | undefined;
   expired?: boolean;
@@ -246,6 +251,23 @@ function folderListResponse(w: OutlookWorld, url: URL, name: string): Response {
   return json(200, body);
 }
 
+/** Every message newest first, as `/me/messages` lists them without a filter, `w.listPage` to a page when set. */
+function allMessagesResponse(w: OutlookWorld, url: URL): Response {
+  const override = w.list?.(url);
+  if (override !== undefined) return answer(override);
+  const select = (url.searchParams.get("$select") ?? "").split(",").filter(Boolean);
+  const top = w.listPage ?? Number(url.searchParams.get("$top") ?? "10");
+  const skip = Number(url.searchParams.get("$skip") ?? "0");
+  const all = [...w.messages].sort((a, b) => Date.parse(b.receivedDateTime) - Date.parse(a.receivedDateTime)).map(m => project(m, select, null));
+  const body: Json = { value: all.slice(skip, skip + top) };
+  if (skip + top < all.length) {
+    const next = new URL(url.toString());
+    next.searchParams.set("$skip", String(skip + top));
+    body["@odata.nextLink"] = next.toString();
+  }
+  return json(200, body);
+}
+
 function conversationResponse(w: OutlookWorld, url: URL): Response {
   const filter = url.searchParams.get("$filter") ?? "";
   const m = /^conversationId eq '((?:[^']|'')*)'$/.exec(filter);
@@ -321,7 +343,7 @@ export function outlookFetch(w: OutlookWorld): FetchFn {
     if (folder !== undefined) return folder;
     const list = /^\/v1\.0\/me\/mailFolders\/([^/]+)\/messages$/.exec(p);
     if (list) return folderListResponse(w, url, decodeURIComponent(list[1]!));
-    if (p === "/v1.0/me/messages") return conversationResponse(w, url);
+    if (p === "/v1.0/me/messages") return url.searchParams.has("$filter") ? conversationResponse(w, url) : allMessagesResponse(w, url);
     const one = /^\/v1\.0\/me\/messages\/([^/]+)$/.exec(p);
     if (one) {
       const m = w.messages.find(x => x.id === decodeURIComponent(one[1]!));

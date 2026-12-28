@@ -33,6 +33,8 @@ import { createHash } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
 import { type ExtractLimits, refusalIsStale } from "../file-extract.ts";
 
+/** The cursor of the listing that fills in links of items stored before they were kept; no stream of the adapter's. */
+export const LINKS_STREAM = "source_links";
 export const DELETE_PENDING = "delete_pending";
 export const MASS_DELETE = "mass_delete";
 export const DELETE_CONFIRMED = "delete_confirmed";
@@ -325,6 +327,8 @@ export interface SettledItem {
   keepHold?: boolean;
   /** The page under its `dedupeKey` is this item's now: no other copy counts as having written it any more. */
   takesPage?: boolean;
+  /** The provider's link to the item (source-link.ts), "" when it gave none; undefined keeps what is stored. */
+  sourceUrl?: string;
 }
 
 /**
@@ -339,8 +343,8 @@ export async function recordItemSettled(engine: Engine, s: SettledItem): Promise
        UPDATE connector_items SET content_hash = NULL
         WHERE $10::boolean AND account_id = $1 AND dedupe_key = $5 AND external_id <> $2 AND content_hash IS NOT NULL)
      INSERT INTO connector_items (account_id, external_id, external_version, page_slug, dedupe_key, content_hash,
-                                  first_seen_at, last_seen_at, last_error)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8)
+                                  first_seen_at, last_seen_at, last_error, source_url)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $8, $11)
      ON CONFLICT (account_id, external_id) DO UPDATE SET
        external_version = EXCLUDED.external_version, page_slug = EXCLUDED.page_slug,
        dedupe_key = EXCLUDED.dedupe_key, content_hash = EXCLUDED.content_hash,
@@ -348,13 +352,36 @@ export async function recordItemSettled(engine: Engine, s: SettledItem): Promise
        fail_count = CASE WHEN EXCLUDED.last_error IS NOT NULL
                           AND connector_items.external_version IS NOT DISTINCT FROM EXCLUDED.external_version
                          THEN connector_items.fail_count ELSE 0 END,
-       last_error = EXCLUDED.last_error,
+       last_error = EXCLUDED.last_error, source_url = COALESCE(EXCLUDED.source_url, connector_items.source_url),
        held_reason = CASE WHEN $9 OR (connector_items.held_reason = '${RETENTION_KEPT}'
                                      AND COALESCE(connector_items.external_version = EXCLUDED.external_version, connector_items.external_version IS NULL))
                           THEN connector_items.held_reason END,
        held_until = CASE WHEN $9 THEN connector_items.held_until END`,
-    [s.accountId, s.externalId, s.version, s.pageSlug, s.dedupeKey, s.contentHash, s.now.toISOString(), s.linksPending === true ? ENRICH_PENDING : null, s.keepHold === true, s.takesPage === true],
+    [s.accountId, s.externalId, s.version, s.pageSlug, s.dedupeKey, s.contentHash, s.now.toISOString(), s.linksPending === true ? ENRICH_PENDING : null, s.keepHold === true, s.takesPage === true, s.sourceUrl ?? null],
   );
+}
+
+/** Whether an item stored with a page still has no answer on its link: it was stored before links were kept. */
+export async function linksMissing(engine: Engine, accountId: string): Promise<boolean> {
+  const r = await engine.query(
+    `SELECT 1 FROM connector_items WHERE account_id = $1 AND source_url IS NULL AND page_slug IS NOT NULL LIMIT 1`, [accountId]);
+  return r.rows.length > 0;
+}
+
+/** Give the account's items their links where none is stored yet; nothing else of them, and no page, changes. */
+export async function fillLinks(tx: Engine, accountId: string, links: ReadonlyMap<string, string>): Promise<void> {
+  if (links.size === 0) return;
+  await tx.query(
+    `UPDATE connector_items ci SET source_url = l.url FROM unnest($2::text[], $3::text[]) AS l(id, url)
+      WHERE ci.account_id = $1 AND ci.external_id = l.id AND ci.source_url IS NULL`,
+    [accountId, [...links.keys()], [...links.values()]],
+  );
+}
+
+/** The whole listing was read: what it did not name has no link. Its place is forgotten, so items without an answer later start a new one. */
+export async function endLinkFill(tx: Engine, accountId: string): Promise<void> {
+  await tx.query(`UPDATE connector_items SET source_url = '' WHERE account_id = $1 AND source_url IS NULL AND page_slug IS NOT NULL`, [accountId]);
+  await tx.query(`DELETE FROM connector_cursors WHERE account_id = $1 AND stream = $2`, [accountId, LINKS_STREAM]);
 }
 
 /** The stored item's links and enrichment ran through (or its page is gone): its failures and its hold are over. */

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { fmtAgo, fmtDue } from "../lib/format.ts";
 import type { DigestItem } from "../admin-types.ts";
+import { SourceLink } from "./SourceLink.tsx";
 
 // One morning digest item, opened from a link in a Slack, Teams, Google Chat
 // or email digest. The server checks the session, that the item is from the
@@ -70,6 +71,7 @@ export function DigestItemCard({ refId, load, act }: {
               </>
             )}
             {item.can_undo && <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => void run("reopen")}>↩ Undo</button>}
+            <SourceLink url={item.source_url} className="btn btn-secondary btn-sm" />
           </div>
         </>
       )}

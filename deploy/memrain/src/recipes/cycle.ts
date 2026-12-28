@@ -17,7 +17,8 @@ import {
   type PhaseName,
 } from "../core/cycle/index.ts";
 import { consoleProgress } from "../core/output/progress.ts";
-import { phasesRunTodayUtc } from "../core/cycle/phase-runs.ts";
+import { nightRunCutoff, phasesRunSince, phasesRunTodayUtc, recordPhaseRun } from "../core/cycle/phase-runs.ts";
+import { inQuietHours, nextWindowStart, nightWindow, quietWindow, type QuietWindow } from "../core/jobs/quiet-hours.ts";
 import { runDeepSynthPhase } from "../core/synthesis/deep-synth.ts";
 import { reflectionsSourceId } from "../core/synthesis/reflections.ts";
 import { backfillEnabled } from "../core/cycle/conversation-facts-backfill.ts";
@@ -42,10 +43,6 @@ export interface CycleLoopOptions {
   intervalMs: number;
   /** Forwarded to embed-stale. Default 30. */
   staleDays?: number;
-  /** Inclusive quiet-hour start in the configured zone (default 6). */
-  quietStartHour?: number;
-  /** Exclusive quiet-hour end in the configured zone (default 8). */
-  quietEndHour?: number;
   /** Live-activity hook around each cycle run. Errors it throws are dropped. */
   onRun?: (e: CycleRunEvent) => void;
 }
@@ -61,9 +58,6 @@ function notifyRun(hook: CycleLoopOptions["onRun"], e: CycleRunEvent): void {
 export interface CycleHandle {
   stop: () => Promise<void>;
 }
-
-const DEFAULT_QUIET_START = 6;
-const DEFAULT_QUIET_END = 8;
 
 // Cycle-lock TTL, minutes. 5 (not 30) so a crashed or cross-host holder's row
 // TTL-expires within 5 min and the next tick's host-agnostic tryAcquireDbLock
@@ -111,22 +105,6 @@ const COSTLY_PHASES: ReadonlySet<PhaseName> = new Set([
   "extract-timeline",
 ]);
 
-function isInQuietHours(
-  now: Date,
-  startHour: number,
-  endHour: number,
-): boolean {
-  const berlinHourStr = now.toLocaleString("en-GB", {
-    timeZone: "Europe/Berlin",
-    hour: "2-digit",
-    hour12: false,
-  });
-  const hour = Number(berlinHourStr);
-  if (!Number.isFinite(hour)) return false;
-  if (startHour < endHour) return hour >= startHour && hour < endHour;
-  return hour >= startHour || hour < endHour;
-}
-
 /**
  * Delay before the NEXT tick. A skipped (lock-contended) tick retries within the
  * TTL window so a crashed cross-host holder doesn't stall the cycle a full
@@ -144,42 +122,25 @@ export function nextTickDelayMs(intervalMs: number, skipped: boolean): number {
 const QUIET_ALIGN_SLACK_MS = 60_000;
 const QUIET_CATCHUP_MS = 60_000;
 
-/** Milliseconds from `now` until the next HH:00 on the Europe/Berlin clock (never 0). */
-function msUntilBerlinHour(now: Date, hour: number): number {
-  const parts = new Intl.DateTimeFormat("en-GB", {
-    timeZone: "Europe/Berlin",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  }).formatToParts(now);
-  const get = (t: string) => Number(parts.find((p) => p.type === t)?.value ?? "0");
-  const sinceMidnight = ((get("hour") % 24) * 3600 + get("minute") * 60 + get("second")) * 1000 + now.getMilliseconds();
-  let until = hour * 3_600_000 - sinceMidnight;
-  if (until <= 0) until += 24 * 3_600_000;
-  return until;
-}
-
 /**
  * Re-arm delay that keeps one tick a day inside the quiet window, where the
  * quiet-only work (synthesis chain, reflections, patterns, deep-synth) runs.
  * A plain interval counted from container start rarely starts a tick there.
  * When the window opens before the regular next tick, the tick moves to its
  * opening; a tick that started before the window and ended inside it is
- * followed at once by one that starts inside it. Around a DST switch the
- * aligned tick can land an hour off; the next day realigns.
+ * followed at once by one that starts inside it. A window that a clock change
+ * skips has no tick inside it that night; the next night has one again.
  */
 export function quietAlignedDelayMs(
   delayMs: number,
   now: Date,
   startedInQuiet: boolean,
-  quietStart: number = DEFAULT_QUIET_START,
-  quietEnd: number = DEFAULT_QUIET_END,
+  win: QuietWindow = nightWindow(),
 ): number {
-  if (!startedInQuiet && isInQuietHours(now, quietStart, quietEnd)) {
+  if (!startedInQuiet && inQuietHours(now, win)) {
     return Math.min(delayMs, QUIET_CATCHUP_MS);
   }
-  return Math.min(delayMs, msUntilBerlinHour(now, quietStart) + QUIET_ALIGN_SLACK_MS);
+  return Math.min(delayMs, nextWindowStart(now, win).getTime() - now.getTime() + QUIET_ALIGN_SLACK_MS);
 }
 
 /** Parse the `MEMRAIN_CYCLE_SKIP_PHASES` CSV into a phase-name set. */
@@ -207,25 +168,33 @@ export function synthesisOncePerDay(env: NodeJS.ProcessEnv = process.env): boole
  * Build a tick's phase list. Quiet hours drop COSTLY_PHASES (embed-stale etc.)
  * AND are the only window where the opt-in synthesis chain runs (it's the
  * heaviest Haiku work, so keep it off peak). A synthesis phase named in
- * `ranTodayUtc` has already run this UTC day and is left out, so a short tick
- * interval does not multiply its bill. The operator skip-list applies last.
+ * `ranTonight` has already run this night and is left out, so a short tick
+ * interval does not multiply its bill; the facts backfill keeps its UTC day
+ * (`ranTodayUtc`). With `pauseOff` (MEMRAIN_QUIET_HOURS=off) the window still
+ * holds the nightly work and nothing is dropped in it. The operator skip-list
+ * applies last.
  */
 export function selectTickPhases(opts: {
+  /** The tick started inside the night window. */
   inQuiet: boolean;
+  /** Quiet hours are off: the night window pauses nothing. */
+  pauseOff?: boolean;
   synthEnabled: boolean;
   factsBackfillEnabled?: boolean;
   /** Extraction is on and a connector account opted into connector facts. */
   connectorFactsEnabled?: boolean;
   skipPhases: Set<string>;
+  ranTonight?: ReadonlySet<string>;
   ranTodayUtc?: ReadonlySet<string>;
 }): PhaseName[] {
-  const base: PhaseName[] = opts.inQuiet
+  const paused = opts.inQuiet && !opts.pauseOff;
+  const base: PhaseName[] = paused
     ? ALL_PHASES.filter((p) => !COSTLY_PHASES.has(p))
     : [...ALL_PHASES];
   if (opts.synthEnabled && opts.inQuiet) {
-    base.push(...SYNTHESIS_PHASES.filter((p) => !opts.ranTodayUtc?.has(p)));
+    base.push(...SYNTHESIS_PHASES.filter((p) => !opts.ranTonight?.has(p)));
   }
-  if (opts.factsBackfillEnabled && !opts.inQuiet && !opts.ranTodayUtc?.has("conversation-facts-backfill")) {
+  if (opts.factsBackfillEnabled && !paused && !opts.ranTodayUtc?.has("conversation-facts-backfill")) {
     base.push("conversation-facts-backfill");
   }
   // Every tick: each account's own daily cap and page limit bound it.
@@ -245,12 +214,35 @@ export function runDeepSynthUnderLock(
   return runInAbortableBatchScope(signal, () => run(storage, { signal, persistSourceId: reflectionsSourceId() }));
 }
 
+/** The name deep-synth is recorded under in cycle_phase_runs, beside the phases. */
+export const DEEP_SYNTH_RUN = "deep-synth";
+
+/**
+ * The night's one deep-synth pass: null when `ranTonight` already holds it, so
+ * several ticks in one window pay once. A pass that failed counts as a run,
+ * like a failed phase; one that never started (`ran: false`) does not.
+ */
+export async function runNightlyDeepSynth(
+  storage: Storage,
+  signal: AbortSignal,
+  ranTonight: ReadonlySet<string> | undefined,
+  run: typeof runDeepSynthPhase = runDeepSynthPhase,
+): Promise<Awaited<ReturnType<typeof runDeepSynthPhase>> | null> {
+  if (ranTonight?.has(DEEP_SYNTH_RUN)) return null;
+  try {
+    const ds = await runDeepSynthUnderLock(storage, signal, run);
+    if (ds.ran) await recordPhaseRun(storage.engine(), DEEP_SYNTH_RUN, "ok");
+    return ds;
+  } catch (e) {
+    await recordPhaseRun(storage.engine(), DEEP_SYNTH_RUN, "fail");
+    throw e;
+  }
+}
+
 export function startCycleLoop(
   storage: Storage,
   options: CycleLoopOptions,
 ): CycleHandle {
-  const quietStart = options.quietStartHour ?? DEFAULT_QUIET_START;
-  const quietEnd = options.quietEndHour ?? DEFAULT_QUIET_END;
   const staleDays = options.staleDays ?? 30;
 
   let stopped = false;
@@ -268,30 +260,33 @@ export function startCycleLoop(
   // MEMRAIN_CYCLE_SKIP_PHASES=extract-timeline.
   const skipPhases = parseSkipPhases(process.env.MEMRAIN_CYCLE_SKIP_PHASES);
 
-  // Opt-in (default-OFF) auto-think: appends the Haiku synthesis chain
-  // (atoms→concepts→takes→grade→calibration, all writing the ISOLATED synth_*
-  // store, never documents/pages) to QUIET-HOURS ticks only — synthesis is the
-  // costly Haiku work, so it runs when interactive recall traffic is low. memrain's
-  // idiomatic auto-think: opt the existing default-OFF SYNTHESIS_PHASES into the
-  // schedule, count-capped (no USD budget, no deep-tier model — Claude Haiku only).
-  const synthEnabled = process.env.MEMRAIN_DREAM_SYNTHESIS === "1";
-  const synthCaps = synthEnabled
-    ? {
-        maxDocs: capEnv(process.env.MEMRAIN_DREAM_SYNTHESIS_MAX_DOCS, 25),
-        maxConcepts: capEnv(process.env.MEMRAIN_DREAM_SYNTHESIS_MAX_CONCEPTS, 30),
-        maxTakes: capEnv(process.env.MEMRAIN_DREAM_SYNTHESIS_MAX_TAKES, 25),
-        minGraded: capEnv(process.env.MEMRAIN_DREAM_SYNTHESIS_MIN_GRADED, 5),
-      }
-    : undefined;
   const synthOnce = synthesisOncePerDay();
   // Work that only a quiet-hours tick does; with any of it on, the re-arm keeps
-  // one tick a day inside the window.
-  const quietWork = synthEnabled || process.env.MEMRAIN_DEEP_SYNTH === "1";
+  // one tick a day inside the window. Read at each tick and at each re-arm.
+  const quietWork = (): boolean => process.env.MEMRAIN_DREAM_SYNTHESIS === "1" || process.env.MEMRAIN_DEEP_SYNTH === "1";
 
   const runTick = async (): Promise<void> => {
     if (stopped) return;
     const now = new Date();
-    const inQuiet = isInQuietHours(now, quietStart, quietEnd);
+    // Opt-in (default-OFF) auto-think: appends the Haiku synthesis chain
+    // (atoms→concepts→takes→grade→calibration, all writing the ISOLATED synth_*
+    // store, never documents/pages) to QUIET-HOURS ticks only — synthesis is the
+    // costly Haiku work, so it runs when interactive recall traffic is low. memrain's
+    // idiomatic auto-think: opt the existing default-OFF SYNTHESIS_PHASES into the
+    // schedule, count-capped (no USD budget, no deep-tier model — Claude Haiku only).
+    const synthEnabled = process.env.MEMRAIN_DREAM_SYNTHESIS === "1";
+    const synthCaps = synthEnabled
+      ? {
+          maxDocs: capEnv(process.env.MEMRAIN_DREAM_SYNTHESIS_MAX_DOCS, 25),
+          maxConcepts: capEnv(process.env.MEMRAIN_DREAM_SYNTHESIS_MAX_CONCEPTS, 30),
+          maxTakes: capEnv(process.env.MEMRAIN_DREAM_SYNTHESIS_MAX_TAKES, 25),
+          minGraded: capEnv(process.env.MEMRAIN_DREAM_SYNTHESIS_MIN_GRADED, 5),
+        }
+      : undefined;
+    // Read on every tick, never once at start: the hours and the zone are live settings.
+    const night = nightWindow();
+    const inQuiet = inQuietHours(now, night);
+    const pauseOff = quietWindow() === null;
 
     // Background sweep: reclaim a `memrain-cycle` lock stranded by a holder that
     // crashed (OOM/SIGKILL) on THIS host, so a dead row never blocks a tick for
@@ -332,11 +327,12 @@ export function startCycleLoop(
       currentLock = lock;
       // Read under the lock: a holder that just finished has recorded its runs.
       const factsBackfillEnabled = backfillEnabled();
-      const ranTodayUtc =
-        (synthEnabled && inQuiet && synthOnce) || (factsBackfillEnabled && !inQuiet)
-          ? await phasesRunTodayUtc(storage.engine(), now) : undefined;
+      const ranTonight = quietWork() && inQuiet && synthOnce
+        ? await phasesRunSince(storage.engine(), nightRunCutoff(now, night)) : undefined;
+      const ranTodayUtc = factsBackfillEnabled && (!inQuiet || pauseOff)
+        ? await phasesRunTodayUtc(storage.engine(), now) : undefined;
       const connectorFactsEnabled = await connectorFactsScheduled(storage.engine());
-      const phases = selectTickPhases({ inQuiet, synthEnabled, factsBackfillEnabled, connectorFactsEnabled, skipPhases, ...(ranTodayUtc ? { ranTodayUtc } : {}) });
+      const phases = selectTickPhases({ inQuiet, pauseOff, synthEnabled, factsBackfillEnabled, connectorFactsEnabled, skipPhases, ...(ranTonight ? { ranTonight } : {}), ...(ranTodayUtc ? { ranTodayUtc } : {}) });
       const opts: CycleOptions = {
         phases,
         staleDays,
@@ -372,7 +368,7 @@ export function startCycleLoop(
         console.log(
           `[cycle] tick status=${mark(r.status)} outcome=${r.outcome}${stopped} ${summary} duration=${
             new Date(r.finishedAt).getTime() - new Date(r.startedAt).getTime()
-          }ms${inQuiet ? " (quiet — embed-stale skipped)" : ""}`,
+          }ms${inQuiet && !pauseOff ? " (quiet — embed-stale skipped)" : ""}`,
         );
         // Opt-in (default-OFF) PAID deep-synthesis cadence: a Sonnet `think` pass
         // over the top synth_concepts as standing questions, USD-budget-capped.
@@ -382,8 +378,8 @@ export function startCycleLoop(
         // A run that lost its lock must not start more paid work.
         if (inQuiet && r.outcome === "complete" && process.env.MEMRAIN_DEEP_SYNTH === "1") {
           try {
-            const ds = await runDeepSynthUnderLock(storage, heartbeat.signal);
-            if (ds.ran) {
+            const ds = await runNightlyDeepSynth(storage, heartbeat.signal, ranTonight);
+            if (ds?.ran) {
               console.log(
                 `[cycle] deep-synth: ${ds.syntheses.length}/${ds.questionsAsked} synthesized, ${ds.saved.length} saved,` +
                   ` spent $${ds.spentUsd.toFixed(4)}` +
@@ -423,7 +419,7 @@ export function startCycleLoop(
       const delay = nextTickDelayMs(options.intervalMs, skipped);
       timer = setTimeout(
         runTick,
-        quietWork && !skipped ? quietAlignedDelayMs(delay, new Date(), inQuiet, quietStart, quietEnd) : delay,
+        quietWork() && !skipped ? quietAlignedDelayMs(delay, new Date(), inQuiet) : delay,
       );
     }
   };

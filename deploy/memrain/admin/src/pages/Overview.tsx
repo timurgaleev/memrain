@@ -275,7 +275,7 @@ function MonthSpend({ now }: { now: number }) {
         {(r) => (
           <>
             <div className="month-figure">{fmtUsd(r.total_usd)}</div>
-            <p className="month-sub">{month} so far, {plural(r.calls, "model call", "model calls")}</p>
+            <p className="month-sub">{month} so far (UTC days), {plural(r.calls, "model call", "model calls")}</p>
             <p className="month-sub">
               {r.today.brain_cap_usd !== null
                 ? `Today ${fmtUsd(r.today.brain_usd)} of the ${fmtUsd(r.today.brain_cap_usd)} daily limit`

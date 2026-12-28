@@ -14,14 +14,21 @@ type Mode = "since" | "day" | "week" | "otd";
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
-function todayUtc(): string {
-  return new Date().toISOString().slice(0, 10);
+/** Today on this browser's clock. */
+function today(): string {
+  return new Date().toLocaleDateString("en-CA");
+}
+
+/** The last day an entry can carry: today here, or in UTC when that is already tomorrow. */
+function lastDay(): string {
+  const utc = new Date().toISOString().slice(0, 10);
+  return utc > today() ? utc : today();
 }
 
 function parseParam(param: string | null): { mode: Mode; date: string } {
-  if (!param) return { mode: "since", date: todayUtc() };
+  if (!param) return { mode: "since", date: today() };
   const [date = "", variant] = param.split("~");
-  if (!DATE_RE.test(date)) return { mode: "since", date: todayUtc() };
+  if (!DATE_RE.test(date)) return { mode: "since", date: today() };
   return { mode: variant === "week" ? "week" : variant === "otd" ? "otd" : "day", date };
 }
 
@@ -58,11 +65,11 @@ export function TimelinePage({ param }: { param: string | null }) {
           ))}
         </div>
         <label className="field field-inline">
-          <span>Date (UTC)</span>
+          <span>Date</span>
           <input
             type="date"
             value={date}
-            max={todayUtc()}
+            max={lastDay()}
             onChange={(e) => { if (DATE_RE.test(e.target.value)) go(mode === "since" ? "day" : mode, e.target.value); }}
           />
         </label>

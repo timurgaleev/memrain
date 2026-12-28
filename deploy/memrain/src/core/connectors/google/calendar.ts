@@ -101,7 +101,7 @@ const READABLE_ROLES = new Set(["reader", "writer", "owner"]);
 type Json = Record<string, unknown>;
 
 /** A calendar id's stand-in in stream names and item ids. */
-function calendarKey(calendarId: string): string {
+export function calendarKey(calendarId: string): string {
   return shortHash(`gcal:${calendarId}`);
 }
 
@@ -122,7 +122,7 @@ function str(v: unknown): string | null {
 }
 
 /** primary, then the account's selected calendars, de-duplicated and bounded. */
-export function selectedCalendars(account: SyncAccount): string[] {
+export function selectedCalendars(account: Pick<SyncAccount, "config">): string[] {
   const out = ["primary"];
   const raw = account.config?.["calendars"];
   if (Array.isArray(raw)) {
@@ -674,7 +674,7 @@ class Adapter implements SyncAdapter {
     if (event === null) return { externalId, version, failure: { code: "invalid_event", message: "the event has no start" } };
     const ctx: ConnectorContext = { service: "google_calendar", accountLabel: this.account.accountLabel ?? "", refScope: refScope(this.account.config) };
     try {
-      return syncItemFromPage(renderCalendarEvent(ctx, event), version, { enrich: true });
+      return { ...syncItemFromPage(renderCalendarEvent(ctx, event), version, { enrich: true }), sourceUrl: str(ev.htmlLink) };
     } catch (e) {
       // The message can quote event text; only the error's kind is kept.
       return { externalId, version, failure: { code: "render_failed", message: `the event could not be rendered (${e instanceof Error ? e.name : "error"})` } };

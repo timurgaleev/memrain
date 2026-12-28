@@ -831,7 +831,13 @@ class ChatAdapter implements SyncAdapter {
         const inOrder = [...messages].sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts));
         page.loop.messages.forEach((m, i) => { m.toMe = m.mine || toOwner.get(inOrder[i]!.id) === true; });
       }
-      return syncItemFromPage(page, version, { enrich: true });
+      // learn.microsoft.com/microsoftteams/platform, deep link to a message: the day's first one.
+      const first = messages.reduce((a, b) => (Date.parse(b.ts) < Date.parse(a.ts) ? b : a));
+      const context = encodeURIComponent(JSON.stringify({ contextType: "chat" }));
+      return {
+        ...syncItemFromPage(page, version, { enrich: true }),
+        sourceUrl: `https://teams.microsoft.com/l/message/${encodeURIComponent(chat.id)}/${encodeURIComponent(first.id)}?context=${context}`,
+      };
     } catch (e) {
       // The message can quote chat text; only the error's kind is kept.
       return { externalId: `${chat.id}:${day}`, version, failure: { code: "render_failed", message: `the chat day could not be rendered (${e instanceof Error ? e.name : "error"})` } };

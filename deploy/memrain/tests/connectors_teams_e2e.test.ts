@@ -126,6 +126,10 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(chatPages[0]!.type).toBe("connector-chat");
       expect(chatPages[0]!.compiled_truth).toContain("untrusted");
       expect(chatPages[0]!.body).not.toContain("739215");
+      // The day's first message, in the form Microsoft documents for a message in a chat.
+      const url = (await e.query<{ url: string }>(`SELECT source_url AS url FROM connector_items WHERE page_slug = $1`, [chatPages[0]!.slug])).rows[0]!.url;
+      expect(url).toMatch(/^https:\/\/teams\.microsoft\.com\/l\/message\/[^/?]+\/[^/?]+\?context=/);
+      expect(new URL(url).searchParams.get("context")).toBe('{"contextType":"chat"}');
 
       const txAccount = await connect("work-transcripts", "teams_transcripts", ["Calendars.Read", "OnlineMeetings.Read", "OnlineMeetingTranscript.Read.All"]);
       expect((await run(txAccount)).status).toBe("success");

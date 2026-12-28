@@ -4,6 +4,7 @@ import { describeError, useAsync } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
 import { SearchRankingCard } from "./SearchRanking.tsx";
 import { Highlight } from "../components/Highlight.tsx";
+import { SourceLink } from "../components/SourceLink.tsx";
 import { parseSearch } from "../lib/tool-result.ts";
 import type { SearchHit } from "../lib/tool-result.ts";
 import { buildHash } from "../lib/route.ts";
@@ -82,6 +83,7 @@ export function SearchPage({ query }: { query: string | null }) {
                       ) : (
                         <span className="hit-title">{h.title || "Untitled source"}</span>
                       )}
+                      <SourceLink url={h.source_url} title={h.title || h.slug || undefined} />
                     </div>
                     <div className="hit-path mono">{h.slug ?? h.sourcePath}</div>
                     <p className="hit-snippet"><Highlight text={h.content.replace(/\s+/g, " ").slice(0, 400)} query={q} /></p>

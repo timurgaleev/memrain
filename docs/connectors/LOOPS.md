@@ -108,8 +108,10 @@ or withdraws it and the code agrees: the sentence stands in exactly one later
 message, someone who can settle the promise wrote it (whoever made it, or the
 other person saying it arrived or is no longer needed), and it names what was
 promised, or is a plain "I have sent it" or "no longer needed" while nothing
-else is open in the thread. English, German and Russian are understood. When in
-doubt the loop stays open until it is settled, closed by you, or too old
+else is open in the thread. English, German and Russian are
+checked by fixed word rules. In any other language the model must call the sentence
+a firm promise, or the later one done or cancelled, and the same checks on who wrote
+it and where apply; what it does not vouch for is left out. When in doubt the loop stays open until it is settled, closed by you, or too old
 (`MEMRAIN_LOOPS_FRESH_DAYS`). A promise you put back closes only on such a
 sentence written after that, or by you. Mail that opts out of model reads, and
 muted senders and threads, are never sent. It spends at most
@@ -225,7 +227,7 @@ the page word for word, in its own language, and must agree with who said it:
 
 A page is read whole up to 24,000 characters; a longer one as its first 8,000
 (a meeting's summary and action items) and its last 16,000 (how it ended).
-One call per page revision, at most 1,500 tokens back: about $0.003 for a long
+One call per page revision, at most 1,800 tokens back: about $0.003 for a long
 transcript, less for a short one; mail stays about $0.0003 a thread. Only pages
 active in the last 30 days are read; there is no backfill of older ones.
 

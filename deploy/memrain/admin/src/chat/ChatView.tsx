@@ -53,7 +53,8 @@ export function ChatView({ threadId, fix = null }: { threadId: string | null; fi
   // allowed and the server answers chat_disabled itself when chat is off.
   const enabled = models.data ? models.data.enabled : models.status === "error";
   const examples = useAsync(async (s) => {
-    const since = new Date(Date.now() - 14 * 86_400_000).toISOString().slice(0, 10);
+    // A day of this browser's calendar, as YYYY-MM-DD.
+    const since = new Date(Date.now() - 14 * 86_400_000).toLocaleDateString("en-CA");
     return exampleQuestions(parseChronicle(await tool("chronicle_since", { since, limit: 20 }, s)));
   }, [], { enabled: threadId === null && enabled });
 

@@ -235,7 +235,7 @@ export async function handleAdminTool(req: Request, deps: AdminToolDeps): Promis
     result = await dispatchTool(
       deps.storage,
       { name, arguments: args },
-      { adminPanel: true, signal: req.signal, ...(deps.embedQuery ? { embedQuery: deps.embedQuery } : {}) },
+      { adminPanel: true, sourceLinks: true, signal: req.signal, ...(deps.embedQuery ? { embedQuery: deps.embedQuery } : {}) },
     );
   } catch (e) {
     if (req.signal.aborted) {

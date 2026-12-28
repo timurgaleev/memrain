@@ -4,6 +4,8 @@ import { describeError, useAsync, useNow } from "../hooks.ts";
 import type { AsyncState } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
 import { Markdown } from "../components/Markdown.tsx";
+import { SourceLink } from "../components/SourceLink.tsx";
+import { InfoTip } from "../components/InfoTip.tsx";
 import { RadialGraph } from "../components/RadialGraph.tsx";
 import { Toast } from "../components/Toast.tsx";
 import type { ToastSpec } from "../components/Toast.tsx";
@@ -84,6 +86,7 @@ function PageView({ slug, quote }: { slug: string; quote: string | null }) {
       <div className="page-head">
         <h1 className="page-title">{title}</h1>
         <div className="page-actions">
+          <SourceLink url={p?.page.source_url} className="btn btn-secondary btn-sm" />
           <a className="btn btn-secondary btn-sm" href={buildHash({ name: "entity", param: slug })}>Facts</a>
           <a className="btn btn-secondary btn-sm" href={buildHash({ name: "graph", param: slug })}>Graph</a>
         </div>
@@ -109,6 +112,7 @@ function PageView({ slug, quote }: { slug: string; quote: string | null }) {
                   <span className="muted">version {d.version}</span>
                   {d.page.updated_at && <span className="muted" title={d.page.updated_at}>updated {fmtAgo(d.page.updated_at, now)}</span>}
                   {d.page.source_id && <span className="muted">in <span className="mono">{d.page.source_id}</span></span>}
+                  {d.page.source_note && <span className="muted">no link to the original <InfoTip label="No link to the original">{d.page.source_note}</InfoTip></span>}
                   <span className="spacer" />
                   <div className="segmented segmented-sm" role="group" aria-label="How to show the text">
                     <button className={!raw ? "active" : ""} aria-pressed={!raw} onClick={() => setRaw(false)}>Formatted</button>

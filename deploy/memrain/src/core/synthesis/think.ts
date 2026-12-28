@@ -613,10 +613,12 @@ async function gatherPages(
   embedQuery?: (text: string) => Promise<number[]>,
   onDegraded?: OnGatherFailure,
   minTrust?: TrustTier,
+  remote = false,
 ): Promise<SearchHit[]> {
   try {
     return await hybridSearch(storage, question, {
       k,
+      ...(remote ? { remote: true } : {}),
       ...(minTrust ? { minTrust } : {}),
       onMeta: (meta) => { for (const reason of publicSearchMeta(meta).degraded) onDegraded?.(reason); },
       ...(embedQuery ? { embedQuery } : {}),
@@ -1517,7 +1519,7 @@ async function runThinkSteps(
     const kept = await fenceOwnerOnlyHits(engine, opts.fenceDiary ? hits.filter((h) => !isDiarySourcePath(h.sourcePath)) : hits, opts.fenceOwnerOnly);
     return opts.fenceModelOptOut === true ? dropOptedOutHits(engine, kept) : kept;
   };
-  const rawPagesFn = opts.pagesFn ?? ((q, kk) => gatherPages(storage, q, kk, scopeIds, window, opts.embedQuery, diagnostics.note, opts.minTrust));
+  const rawPagesFn = opts.pagesFn ?? ((q, kk) => gatherPages(storage, q, kk, scopeIds, window, opts.embedQuery, diagnostics.note, opts.minTrust, opts.fenceOwnerOnly));
   const pagesFn = async (q: string, kk: number): Promise<SearchHit[]> =>
     markExternalChunks(engine, await keepMinTrust(engine, await fence(await rawPagesFn(q, kk)), opts.minTrust, scopeIds), scopeIds);
   const gatherStarted = Date.now();

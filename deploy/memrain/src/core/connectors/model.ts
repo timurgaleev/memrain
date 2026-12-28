@@ -249,6 +249,10 @@ export const MAILBOX_ADDRESS = "mailbox_address";
 export const PROVIDER_USER_ID = "provider_user_id";
 /** The account config key holding the directory the user belongs to (ProviderIdentity.tenantId; Microsoft's `tid`). */
 export const PROVIDER_TENANT_ID = "provider_tenant_id";
+/** The `tid` of a personal Microsoft account (Outlook.com), which belongs to no organization. */
+export const CONSUMER_TENANT_ID = "9188040d-6c67-4c5b-b112-36a304b66dad";
+/** A link to an original longer than this is dropped, never cut: a cut link opens nothing. */
+export const MAX_LINK_CHARS = 2000;
 /**
  * The account config key holding the OAuth client id that issued the
  * account's grant. A refresh token renews only with that app, so a renewal
@@ -279,6 +283,13 @@ const REF_LEN = 16;
 export function shortHash(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex").slice(0, REF_LEN);
 }
+
+/** The services whose pages have no link to their original, and why, in the page view's words (source-link.ts). */
+export const NO_LINK = {
+  google_contacts: "Google gives apps no link to a single contact.",
+  outlook_contacts: "Microsoft gives apps no link to a single contact.",
+  teams_transcripts: "Microsoft gives apps no link to a transcript. Look for it in Teams, in the meeting's recap.",
+} as const satisfies Partial<Record<ConnectorService, string>>;
 
 /** The provider each service connects through. */
 export const SERVICE_PROVIDER: Readonly<Record<ConnectorService, string>> = {

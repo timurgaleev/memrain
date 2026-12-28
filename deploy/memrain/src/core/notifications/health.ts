@@ -58,7 +58,7 @@ import { ONEDRIVE_SERVICE, parseGraphDriveCursor, SHAREPOINT_SERVICE } from "../
 import { endingSecrets, SECRET_REMIND_DAYS } from "../connectors/oauth-clients.ts";
 import { CONNECTOR_SYNC_DAEMON } from "../connectors/sync-daemon.ts";
 import { envSwitches, readControls, resolveControl } from "../daemons/controls.ts";
-import { inQuietHours } from "../jobs/quiet-hours.ts";
+import { inQuietHours, quietWindow } from "../jobs/quiet-hours.ts";
 import { VOICENOTES_WEBHOOK_JOB_KIND } from "../jobs/kinds.ts";
 import { loadBotToken, TelegramStateError } from "../telegram/store.ts";
 import { webhookHealth } from "../telegram/webhook-health.ts";
@@ -177,10 +177,11 @@ interface OpenHealth {
 const key = (kind: string, ref: string) => `${kind}\u0000${ref}`;
 
 /** Milliseconds between `from` and `to` that fell outside quiet hours, counted in 15-minute steps up to `cap`. */
-export function activeMsBetween(from: number, to: number, cap: number): number {
+export function activeMsBetween(from: number, to: number, cap: number, env: NodeJS.ProcessEnv = process.env): number {
+  const quiet = quietWindow(env);
   let active = 0;
   for (let t = from; t < to && active <= cap; t += STEP_MS) {
-    if (!inQuietHours(new Date(t))) active += Math.min(STEP_MS, to - t);
+    if (!inQuietHours(new Date(t), quiet)) active += Math.min(STEP_MS, to - t);
   }
   return active;
 }
@@ -313,7 +314,7 @@ async function connectorStalled(engine: Engine, c: AlertConfig, now: Date, env: 
     if (control.pausedBy !== null || (control.enabled ?? CONNECTOR_SYNC_DAEMON.defaultEnabled) !== true) continue;
     const limit = stallHoursFor(c, a.source_kind) * HOUR_MS + STALL_GRACE_MS;
     const since = Date.parse(a.since);
-    if (!Number.isFinite(since) || activeMsBetween(since, now.getTime(), limit) <= limit) continue;
+    if (!Number.isFinite(since) || activeMsBetween(since, now.getTime(), limit, env) <= limit) continue;
     stalled.push({ a, limit, backfill: inFirstBackfill(typeof a.config === "string" ? JSON.parse(a.config) as Record<string, unknown> : a.config) });
   }
   const runs = await readAccountRuns(engine, stalled.map((s) => s.a.id));

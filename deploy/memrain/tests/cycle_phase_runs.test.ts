@@ -1,9 +1,9 @@
 /**
- * A synthesis phase runs at most once per UTC day.
+ * A synthesis phase runs at most once a night.
  *
  * Locks: every phase run is recorded in cycle_phase_runs (migration 127), a
- * failed run included; the tick leaves out a synthesis phase recorded since the
- * start of the UTC day, keeps the free phases, and MEMRAIN_SYNTHESIS_ONCE_PER_DAY=0
+ * failed run included; the tick leaves out a synthesis phase that ran
+ * tonight, keeps the free phases, and MEMRAIN_SYNTHESIS_ONCE_PER_DAY=0
  * turns the rule off.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
@@ -69,9 +69,9 @@ describe("recording phase runs", () => {
 describe("selecting a quiet tick's phases", () => {
   const none = new Set<string>();
 
-  it("drops a synthesis phase that already ran today and keeps the rest", () => {
+  it("drops a synthesis phase that already ran tonight and keeps the rest", () => {
     const ran = new Set(["reflections", "lint"]);
-    const phases = selectTickPhases({ inQuiet: true, synthEnabled: true, skipPhases: none, ranTodayUtc: ran });
+    const phases = selectTickPhases({ inQuiet: true, synthEnabled: true, skipPhases: none, ranTonight: ran });
     expect(phases).not.toContain("reflections");
     expect(phases).toContain("patterns");
     // The free maintenance phases are not held to once a day.

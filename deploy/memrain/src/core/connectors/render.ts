@@ -21,6 +21,7 @@ import { FORWARD_MARKER } from "../loops/detect.ts";
 import { redactMeetingCredentials } from "./meeting-redact.ts";
 import { classifyMailTier } from "./mail-tiers.ts";
 import {
+  MAX_LINK_CHARS,
   serviceAccountRef,
   shortHash,
   type CalendarEvent,
@@ -550,8 +551,8 @@ const SHAREPOINT_HOST_RE = /^[a-z0-9-]{1,63}\.sharepoint\.com$/;
 
 const DRIVE_LABELS: Partial<Record<ConnectorContext["service"], string>> = { onedrive: "OneDrive file", sharepoint: "SharePoint file" };
 
-/** The provider's link to the file when it is an https link on its own hosts; anything else is dropped. */
-function driveLink(raw: string | null): string | null {
+/** The provider's link to the file when it is an https link on its own hosts, not over MAX_LINK_CHARS; anything else is dropped. */
+export function driveLink(raw: string | null): string | null {
   if (raw === null) return null;
   let url: URL;
   try {
@@ -560,8 +561,9 @@ function driveLink(raw: string | null): string | null {
     return null;
   }
   const known = DRIVE_LINK_HOSTS.has(url.hostname) || SHAREPOINT_HOST_RE.test(url.hostname);
-  if (url.protocol !== "https:" || url.username || url.password || !known) return null;
-  return url.toString().slice(0, 500);
+  if (url.protocol !== "https:" || url.username || url.password || url.port || !known) return null;
+  const link = url.toString();
+  return link.length > MAX_LINK_CHARS ? null : link;
 }
 
 /** The page of a drive file, keyed by its id: a renamed or moved file stays one page. */

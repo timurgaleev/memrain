@@ -139,7 +139,7 @@ stopped, so a large mailbox backfills over several days on its own:
 | Spend per account per UTC day | $1.00 | the account's spend cap |
 | Spend of `connector_sync`, every account together, per day | $5 | `MEMRAIN_DAEMON_CONNECTOR_SYNC_MAX_USD_PER_DAY` |
 | Spend of the whole brain per UTC day | none; sync does not run without it | `MEMRAIN_DAILY_BUDGET_USD`, shared with Calendar and every other paid job |
-| Quiet hours | 06:00 to 08:00 Europe/Berlin | no run starts in the window |
+| Quiet hours | 06:00 to 08:00 Europe/Berlin, unless set on **Features** | no run starts in the window |
 
 Requests to Gmail go out at most one every 1.25 seconds, which keeps a run
 under Gmail's per-user quota (about 50 full thread reads a minute), so 500
@@ -216,6 +216,9 @@ backfill is running: remove `gmail_history_days` first.
   first run and again at most once a day; if Google refuses the list, the one
   it has keeps being used. Learning an alias rewrites no page; a thread picks
   it up the next time it changes.
+- **Open in Gmail** on the page opens the thread in the mailbox it came from
+  ([who sees it](./ENABLE.md#the-link-back-to-the-original)). Gmail does not
+  document this address, so it may change.
 - Everything is outside text: stored marked as untrusted, passed through the
   write gate for outside sources, and read back inside a trust frame. A
   credential in a mail (a sign-in token, a reset link with a key) is cut out

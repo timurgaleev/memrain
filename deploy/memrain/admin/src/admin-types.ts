@@ -247,6 +247,8 @@ export interface DigestItem {
   status: "open" | "done" | "dropped" | string;
   can_change: boolean;
   can_undo: boolean;
+  /** The mail, chat or meeting it came from, when it has a link. */
+  source_url?: string;
 }
 
 // GET /admin/api/notifications/channels: never a URL, only its host.

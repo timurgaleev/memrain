@@ -13,14 +13,19 @@ import {
   capReader,
   chosen,
   dailyLimit,
+  findZone,
   isOn,
   missingNeeds,
+  quietHours,
+  quietLine,
   switchBlock,
   textValue,
   daysValue,
   validDays,
+  validHours,
   usd,
   rerankCost,
+  zoneChoices,
   zoneValue,
   type NeedsContext,
 } from "../admin/src/lib/features.ts";
@@ -45,9 +50,9 @@ describe("features registry", () => {
     expect(new Set(FEATURE_KEYS).size).toBe(FEATURE_KEYS.length);
   });
 
-  it("has twenty-two cards and no team feature", () => {
+  it("has twenty-three cards and no team feature", () => {
     const cards = FEATURE_GROUPS.flatMap((g) => g.features);
-    expect(cards.length).toBe(22);
+    expect(cards.length).toBe(23);
     for (const key of FEATURE_KEYS) expect(key).not.toMatch(/MEMBER|GROUP|TEAM|INVITE|COLLECTION|TENANT|HOSTING/);
   });
 
@@ -116,6 +121,45 @@ describe("what a card says about its value", () => {
     const own = (value: string | null) => s({ key: "MEMRAIN_DIGEST_TZ", type: "string", default: "MEMRAIN_TIMEZONE, else Europe/Berlin", value });
     const brain = s({ key: "MEMRAIN_TIMEZONE", type: "string", default: "Europe/Berlin", value: "Asia/Tokyo" });
     expect([zoneValue(own("Europe/Paris"), [brain]), zoneValue(own(null), [brain]), zoneValue(own(null), [])]).toEqual(["Europe/Paris", "Asia/Tokyo", "Europe/Berlin"]);
+  });
+});
+
+describe("Time and quiet hours", () => {
+  const zone = (value: string | null) => s({ key: "MEMRAIN_TIMEZONE", type: "string", default: "unset", value });
+  const hours = (value: string | null, over: Partial<SettingView> = {}) => s({ key: "MEMRAIN_QUIET_HOURS", type: "string", default: "06:00-08:00", value, ...over });
+  const at = (iso: string, z: string | null, h: string | null) => quietLine([zone(z), hours(h)], Date.parse(iso));
+
+  it("says what time it is there and when quiet hours start next", () => {
+    expect(at("2026-12-11T13:05:00Z", "Europe/Berlin", null)).toBe("It is 14:05 in Berlin. Quiet hours start tomorrow at 06:00.");
+    expect(at("2026-12-11T00:00:00Z", "Asia/Kolkata", null)).toBe("It is 05:30 in Kolkata. Quiet hours start today at 06:00.");
+    expect(at("2026-12-11T17:30:00Z", "Pacific/Pago_Pago", null)).toBe("It is 06:30 in Pago Pago. Quiet hours are on until 08:00.");
+    expect(at("2026-12-11T03:00:00Z", "America/New_York", "22:00-06:00")).toBe("It is 22:00 in New York. Quiet hours are on until 06:00.");
+    expect(at("2026-12-11T10:00:00Z", "Pacific/Kiritimati", "off")).toBe("It is 00:00 in Kiritimati. Nothing pauses; the nightly steps run between 06:00 and 08:00.");
+    expect(at("2026-07-10T12:00:00Z", null, null)).toBe("It is 14:00 in Berlin (no time zone chosen). Quiet hours start tomorrow at 06:00.");
+  });
+
+  it("offers the default hours again after off, and refuses less than an hour", () => {
+    expect(quietHours(hours("off"))).toEqual({ off: true, from: "06:00", to: "08:00" });
+    expect(quietHours(hours(null, { dbValue: "22:00-06:00" }))).toEqual({ off: false, from: "22:00", to: "06:00" });
+    expect(["22:00-06:00", "23:30-00:30"].map(validHours)).toEqual([true, true]);
+    expect(["06:00-06:00", "06:00-06:30", ":-:", "off"].map(validHours)).toEqual([false, false, false, false]);
+  });
+
+  it("finds a zone by its city, however it is typed", () => {
+    const zones = ["America/New_York", "America/Indiana/Knox", "America/Knox", "Europe/Berlin"];
+    expect(["new york", "EUROPE/BERLIN", "america/new york", "Atlantis", ""].map((t) => findZone(t, zones))).toEqual(["America/New_York", "Europe/Berlin", "America/New_York", null, null]);
+    // Two zones end in it: the list has to say which.
+    expect(findZone("Knox", zones)).toBeNull();
+    expect(findZone("Etc/GMT+5", zones)).toBe("Etc/GMT+5");
+  });
+
+  it("finds a renamed city by today's name, which browsers do not list", () => {
+    const zones = zoneChoices("Europe/Berlin");
+    expect(["kolkata", "kyiv", "kathmandu"].map((t) => findZone(t, zones))).toEqual(["Asia/Kolkata", "Europe/Kyiv", "Asia/Kathmandu"]);
+  });
+
+  it("the digest shows Berlin, not UTC, while neither zone is set", () => {
+    expect(zoneValue(s({ key: "MEMRAIN_DIGEST_TIMEZONE", type: "string", default: "MEMRAIN_TIMEZONE, else Europe/Berlin", value: null }), [zone(null)])).toBe("Europe/Berlin");
   });
 });
 
