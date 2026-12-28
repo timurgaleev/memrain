@@ -23,6 +23,7 @@ import {
   snapshotAuthority,
   type AgentAuthority,
 } from "../src/core/agent/authority.ts";
+import { OWNER_MEMBER_KEY } from "../src/core/brain-owner.ts";
 import { AGENT_READ_TOOLS } from "../src/core/agent/tools.ts";
 
 let tmp: string;
@@ -94,6 +95,43 @@ describe("resolveLiveAuthority", () => {
     expect((await resolveLiveAuthority(storage.engine(), s)).minTrust).toBeUndefined();
     await storage.engine().query("UPDATE oauth_clients SET min_trust = 'owner' WHERE client_id = $1", [clientId]);
     expect((await resolveLiveAuthority(storage.engine(), s)).minTrust).toBe("owner");
+  });
+
+  it("acts as the member the key belongs to, and stops when it is no longer theirs", async () => {
+    const e = storage.engine();
+    const ownedBy = async (id: string) => {
+      await e.query("INSERT INTO members (id, display_name) VALUES ($1, $1)", [id]);
+      await e.query("INSERT INTO config (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", [OWNER_MEMBER_KEY, id]);
+      await e.query("UPDATE oauth_clients SET member_id = $2 WHERE client_id = $1", [clientId, id]);
+    };
+    await ownedBy("boss");
+    auth = { ...auth, memberId: "boss" };
+    // The job row keeps the snapshot as JSON.
+    const s = parseAuthority(JSON.parse(JSON.stringify(await snap())));
+    expect((await resolveLiveAuthority(e, s)).memberId).toBe("boss");
+    // The next holder reads the same sources, so only the member check can stop the job.
+    await ownedBy("next");
+    expect(await refusal(s)).toBe("member changed");
+    // Given back to no one, a member who still holds a code of the client does not keep the job alive.
+    const mine = parseAuthority({ ...s, memberId: "next" });
+    expect((await resolveLiveAuthority(e, mine)).memberId).toBe("next");
+    await e.query(`INSERT INTO oauth_enrollments (id, code_hash, client_id, source_id, federated_read, label, expires_at, member_id)
+      VALUES ('enr-next', 'h', $1, 'alpha', '{}', 'next', now() + INTERVAL '1 day', 'next')`, [clientId]);
+    await e.query("UPDATE oauth_clients SET member_id = NULL WHERE client_id = $1", [clientId]);
+    expect(await refusal(mine)).toBe("member changed");
+  });
+
+  it("stops a job sent by a key of no one once a member holds the key", async () => {
+    const e = storage.engine();
+    const s = parseAuthority(JSON.parse(JSON.stringify(await snap())));
+    expect((await resolveLiveAuthority(e, s)).memberId).toBeUndefined();
+    const { memberId: _, ...queuedBefore } = s;
+    await e.query("INSERT INTO members (id, display_name) VALUES ('boss', 'boss')");
+    await e.query("INSERT INTO config (key, value) VALUES ($1, 'boss') ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value", [OWNER_MEMBER_KEY]);
+    await e.query("UPDATE oauth_clients SET member_id = 'boss' WHERE client_id = $1", [clientId]);
+    expect(await refusal(s)).toBe("member changed");
+    // A job queued before the snapshot named its member says nothing to compare.
+    await expect(resolveLiveAuthority(e, parseAuthority(queuedBefore))).resolves.toBeDefined();
   });
 
   it("refuses a hard-deleted client", async () => {

@@ -108,6 +108,7 @@ export async function recomputeSaliencePhase(
         AND md.deleted_at IS NULL
        JOIN synth_takes t
          ON t.source_ref = md.id
+        AND t.active
         AND t.status <> 'rejected'
        WHERE p.deleted_at IS NULL
        GROUP BY p.slug

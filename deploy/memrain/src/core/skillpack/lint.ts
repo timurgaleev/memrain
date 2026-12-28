@@ -547,7 +547,7 @@ export const SPEND_OR_SEND_TOOLS: ReadonlySet<string> = new Set([
 export const ASK_BEFORE_DOC = "conventions/ask-before-acting.md";
 
 /** A pointer to the shared rule, or the rule said in place. */
-const ASK_BEFORE_RE = /conventions\/ask-before-acting|\bask\b[^.\n]{0,40}\bbefore\b/i;
+const ASK_BEFORE_RE = /conventions\/ask-before-acting|\bask\b[^.\n]{1,40}\bbefore\b/i;
 /** "do not ask before sending" says the opposite of the rule, so it does not count. */
 const ASK_BEFORE_NEGATED_RE = /\b(?:do not|don't|never|no need to|without)\s+(?:\w+\s+){0,2}ask/i;
 

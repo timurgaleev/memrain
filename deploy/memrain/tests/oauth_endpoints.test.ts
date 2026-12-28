@@ -632,6 +632,18 @@ describe("OAuth 2.1 authorization-code + PKCE / DCR / revoke", () => {
     }
   });
 
+  // Value: protects=the approval page and the logs; fails_when=a stranger's app name carries line breaks, text-reordering characters or pages of text.
+  it("a self-registered name is one line of at most 200 characters", async () => {
+    const named = async (client_name: string) => {
+      const { client_id } = await provider.registerClient({ client_name, redirect_uris: ["https://client.example/cb"], token_endpoint_auth_method: "none" });
+      return (await provider.getClient(client_id))!.client_name;
+    };
+    expect(await named("Desk\n[oauth] approved\u202etxt\u0000")).toBe("Desk [oauth] approved txt");
+    expect([...await named("\u{1F600}".repeat(5000))]).toHaveLength(200);
+    expect(await named("\u0007\n")).toBe("unnamed");
+    expect(await named("Café · Bureau")).toBe("Café · Bureau");
+  });
+
   it("registerClient (unit) allows client_credentials when opted in", async () => {
     const insecureProvider = new OAuthProvider({
       engine: storage.raw(),

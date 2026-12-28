@@ -36,6 +36,28 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect((await write({ event: "Manual retry" })).row).toEqual(manual.row);
   });
 
+  // Value: protects=callers that keep the id; fails_when=the bigint Postgres sends as text reaches the reply as a string.
+  it("answers with a numeric id, also when the driver returns it as text", async () => {
+    const engine = db.storage.engine();
+    const transaction = engine.transaction.bind(engine);
+    engine.transaction = ((fn: Parameters<typeof transaction>[0]) => transaction((tx) => fn(new Proxy(tx, {
+      get(t, k) {
+        const v = Reflect.get(t, k, t) as unknown;
+        if (k !== "query") return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(t) : v;
+        return async (sql: string, params?: unknown[]) => {
+          const r = await t.query<Record<string, unknown>>(sql, params);
+          return sql.includes("INSERT INTO timeline_events") ? { ...r, rows: r.rows.map((row) => ({ ...row, id: String(row["id"]) })) } : r;
+        };
+      },
+    })))) as typeof engine.transaction;
+    try {
+      const result = await write({ event: "Numbered" });
+      expect([typeof result.id, typeof result.row.id]).toEqual(["number", "number"]);
+    } finally {
+      engine.transaction = transaction as typeof engine.transaction;
+    }
+  });
+
   it("does not echo a conflicting row owned by another source", async () => {
     const prior = await addTimelineEvent(db.storage, { slug: "people/event-owner", occurred_at: "2026-04-05", event: "Foreign legacy row", source_chunk_id: "foreign-chunk" });
     await db.storage.engine().query("UPDATE timeline_events SET source_id = 'timeline-other' WHERE id = $1", [prior.id]);

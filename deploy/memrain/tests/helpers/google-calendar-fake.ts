@@ -31,6 +31,8 @@ export type Answer = string | { status: number; body: Json | string; retryAfter?
 export interface GoogleWorld {
   /** Answer for `events.list` on a calendar, given its query. */
   events: (calendarId: string, query: URLSearchParams) => Answer;
+  /** Answer for `events.list` with `updatedMin`, what a listing under way asks for first; by default nothing changed. */
+  modified?: (calendarId: string, query: URLSearchParams) => Answer;
   /** Answer for `events.instances` of a series. */
   instances?: (calendarId: string, eventId: string, query: URLSearchParams) => Answer;
   /** Answer for `events.get`. */
@@ -89,6 +91,7 @@ export function googleFetch(world: GoogleWorld): FetchFn {
       const m = /^\/calendar\/v3\/calendars\/([^/]+)\/events(?:\/([^/]+)(\/instances)?)?$/.exec(url.pathname);
       if (m) {
         const calendarId = decodeURIComponent(m[1]!);
+        if (m[2] === undefined && url.searchParams.has("updatedMin")) return answer(world.modified?.(calendarId, url.searchParams) ?? { status: 200, body: { items: [] } });
         if (m[2] === undefined) return answer(world.events(calendarId, url.searchParams));
         const eventId = decodeURIComponent(m[2]);
         if (m[3] !== undefined) return answer(world.instances?.(calendarId, eventId, url.searchParams) ?? NOT_FOUND);

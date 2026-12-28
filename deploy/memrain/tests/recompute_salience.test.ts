@@ -120,10 +120,12 @@ describe("recomputeSaliencePhase", () => {
        VALUES
          ('k1', 'doc-carol', 'h1', 'v1', 'claim one', 0.8, 'queued', 'm'),
          ('k2', 'doc-carol', 'h2', 'v1', 'claim two', 0.6, 'accepted', 'm'),
-         ('k3', 'doc-carol', 'h3', 'v1', 'rejected claim', 0.9, 'rejected', 'm')`,
+         ('k3', 'doc-carol', 'h3', 'v1', 'rejected claim', 0.9, 'rejected', 'm'),
+         ('k4', 'doc-carol', 'h4', 'v1', 'retired claim', 1.0, 'accepted', 'm')`,
     );
+    await eng.query(`UPDATE synth_takes SET active = false WHERE take_key = 'k4'`);
     await recomputeSaliencePhase(eng);
-    // 2 active takes (rejected excluded): density 0.10 + avg(0.7)*0.05 = 0.135
+    // 2 standing takes (the rejected and the retired one do not count): density 0.10 + avg(0.7)*0.05 = 0.135
     expect(await salienceOf("people/carol")).toBeCloseTo(0.135, 4);
   });
 

@@ -17,7 +17,7 @@
  */
 import { isDeepStrictEqual } from "node:util";
 import {
-  entityId,
+  storedEntityIds,
   type ExtractedEntity,
 } from "./entities.ts";
 import type { Engine } from "./engine/interface.ts";
@@ -126,6 +126,8 @@ export interface DocumentWrite {
    * keep its ownership through the COALESCE below and receive the file.
    */
   expectOwner?: string | null;
+  /** Only add: a document that is there, or that another writer adds meanwhile, is refused. */
+  createOnly?: boolean;
   /** Validate a reviewed repair snapshot under this transaction before replacing rows. */
   beforeCommit?: (tx: Engine) => Promise<void>;
   /** The writer's trust tier; lowers the stored tier, never raises it. Unset keeps it. */
@@ -260,6 +262,7 @@ export async function writeDocumentTransaction(
           OR documents.source_id IS NOT DISTINCT FROM $6::text
           OR ($11::boolean AND documents.source_id IS NULL))
          AND (NOT $12::boolean OR documents.source_id IS NOT DISTINCT FROM $13::text)
+         AND NOT $16::boolean
        RETURNING id`,
       [
         doc.documentId,
@@ -285,6 +288,7 @@ export async function writeDocumentTransaction(
         expectOwner ?? null,
         healedOwner ?? null,
         doc.trustTier ?? null,
+        doc.createOnly === true,
       ],
     );
 
@@ -460,7 +464,10 @@ async function unchangedChunks(
   );
   const byId = new Map(stored.rows.map((r) => [r.id, r]));
   const kept = new Set<string>();
+  const entityIds = await storedEntityIds(tx, chunks.flatMap((ch) => ch.entities));
+  let nextEntity = 0;
   chunks.forEach((ch, i) => {
+    const ids = entityIds.slice(nextEntity, nextEntity += ch.entities.length);
     const id = `${doc.documentId}_c${i}`;
     const old = byId.get(id);
     if (!old || !old.hashed || old.embed_failures > 0) return;
@@ -474,7 +481,7 @@ async function unchangedChunks(
     ];
     // First surface form wins, as the insert's ON CONFLICT DO NOTHING does.
     const mentions: Record<string, string> = {};
-    for (const e of ch.entities) mentions[entityId(e.type, e.name)] ??= e.surfaceForm;
+    ch.entities.forEach((e, n) => { mentions[ids[n]!] ??= e.surfaceForm; });
     if (isDeepStrictEqual(old.row, row) && isDeepStrictEqual({ ...old.mentions }, mentions)) kept.add(id);
   });
   return kept;
@@ -659,9 +666,10 @@ async function persistEntitiesViaTx(
   entities: readonly ExtractedEntity[],
 ): Promise<number> {
   if (entities.length === 0) return 0;
+  const ids = await storedEntityIds(tx, entities);
   let count = 0;
-  for (const e of entities) {
-    const eid = entityId(e.type, e.name);
+  for (const [i, e] of entities.entries()) {
+    const eid = ids[i]!;
     await tx.query(
       `INSERT INTO entities (id, type, name)
        VALUES ($1, $2, $3)

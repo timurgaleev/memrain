@@ -252,6 +252,7 @@ const graphSignals: RankStage = {
       enabled: true,
       floorThreshold,
       ...(ctx.opts.sourceIds ? { sourceIds: ctx.opts.sourceIds } : {}),
+      ...(ctx.opts.until ? { until: ctx.opts.until } : {}),
     }));
   },
 };
@@ -271,6 +272,7 @@ const backlink: RankStage = {
     return attributed(hits, ctx, "backlink", () => applyBacklinkBoost(hits, ctx.engine, {
       floorThreshold,
       ...(ctx.opts.sourceIds ? { sourceIds: ctx.opts.sourceIds } : {}),
+      ...(ctx.opts.until ? { until: ctx.opts.until } : {}),
     }));
   },
 };

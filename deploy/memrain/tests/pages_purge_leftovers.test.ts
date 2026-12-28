@@ -403,9 +403,9 @@ for (const { name, open } of storageEngines(PG_URL)) describe(`purge retires fac
 
   it("records the retired ids in a receipt that is enough to undo the retirement", async () => {
     const e = db.storage.engine();
-    await writeFenced("people/gone", "Likes tea.");
+    await putPage(db.storage, { slug: "people/gone", markdown_body: "gone" });
+    const id = (await addFact(db.storage, { entity_slug: "people/gone", fact: "Likes tea.", source_slug: "people/gone" })).id!;
     await expire("people/gone");
-    const id = Number((await e.query<{ id: number }>(`SELECT id FROM entity_facts WHERE source_markdown_slug = 'people/gone'`)).rows[0]!.id);
     await purgeDeletedPages(e);
     const receipts = await e.query<{ page_slug: string; source_id: string; fact_ids: Array<number | string> }>(
       `SELECT page_slug, source_id, fact_ids FROM fact_purge_receipts`);
@@ -420,22 +420,25 @@ for (const { name, open } of storageEngines(PG_URL)) describe(`purge retires fac
     expect(await state(id)).toEqual(LIVE);
   });
 
-  it("a blocked page keeps its facts live while the rest are retired", async () => {
+  it("a blocked page keeps its facts as they were while the rest are retired", async () => {
     const e = db.storage.engine();
-    await writeFenced("people/stuck", "Stuck fact.");
-    await writeFenced("people/free", "Free fact.");
+    for (const name of ["stuck", "free"]) {
+      await writeFenced(`people/${name}`, `Listed on ${name}.`);
+      await addFact(db.storage, { entity_slug: "people/x", fact: `Said on ${name}.`, source_slug: `people/${name}` });
+    }
     await expire("people/stuck");
     await expire("people/free");
     await e.exec(`CREATE TABLE purge_hold (slug TEXT REFERENCES pages(slug))`);
     await e.query(`INSERT INTO purge_hold (slug) VALUES ('people/stuck')`);
     const r = await purgeDeletedPages(e);
-    expect(r).toMatchObject({ slugs: ["people/free"], facts_retired: 1 });
+    expect(r).toMatchObject({ slugs: ["people/free"], facts_retired: 2 });
     expect(r.blocked.map((b) => b.slug)).toEqual(["people/stuck"]);
-    const rows = await e.query<{ source_markdown_slug: string; forgotten_cause: string | null }>(
-      `SELECT source_markdown_slug, forgotten_cause FROM entity_facts ORDER BY source_markdown_slug`);
+    const rows = await e.query<{ fact: string; forgotten_cause: string | null }>(`SELECT fact, forgotten_cause FROM entity_facts ORDER BY fact`);
+    // The purged page's own list is gone; the blocked page's still waits for a restore.
     expect(rows.rows).toEqual([
-      { source_markdown_slug: "people/free", forgotten_cause: "purge" },
-      { source_markdown_slug: "people/stuck", forgotten_cause: null },
+      { fact: "Listed on stuck.", forgotten_cause: "page_delete" },
+      { fact: "Said on free.", forgotten_cause: "purge" },
+      { fact: "Said on stuck.", forgotten_cause: null },
     ]);
     expect((await e.query<{ page_slug: string }>(`SELECT page_slug FROM fact_purge_receipts`)).rows).toEqual([{ page_slug: "people/free" }]);
   });

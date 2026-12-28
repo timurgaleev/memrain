@@ -57,6 +57,15 @@ afterEach(async () => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
+it("a linking page with no search document has a null documentId, not a path", async () => {
+  for (const slug of ["people/target", "notes/linker"]) await putPage(storage, { slug, type: "note", title: slug, markdown_body: "x" });
+  await addLink(storage, { source_slug: "notes/linker", target_slug: "people/target", type: "mentions" });
+  await storage.raw().query("DELETE FROM documents");
+  const [hit] = await findBacklinks(storage, "people/target");
+  expect(hit!.sourcePath).toContain("notes/linker");
+  expect(hit!.documentId).toBeNull();
+});
+
 describe("findBacklinks (tag entities)", () => {
   beforeEach(seedTags);
 

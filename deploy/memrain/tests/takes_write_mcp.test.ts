@@ -50,6 +50,8 @@ for (const spec of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) descri
     expect(await state()).toEqual(after);
   });
   it("resolves with server provenance and full precision, then clears only an edited claim", async () => {
+    // The editor's own row: the owner's would stay as it is.
+    await db.storage.engine().query("UPDATE page_versions SET written_by_principal = 'client:take-editor'");
     await call("takes_resolve", { slug: add.slug, expected_version: 1, row_num: 1, quality: "correct", value: 12.3456789 });
     const row = (await db.storage.engine().query<Record<string, unknown>>("SELECT * FROM synth_takes WHERE row_num=1")).rows[0]!;
     expect(Number(row.resolved_value)).toBe(12.3456789);

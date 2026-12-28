@@ -11,17 +11,19 @@
  * too (`queueRenewedUnderOldApp`). Unless another live account still uses the
  * old app's grant, which then stays (that account ends it when it is
  * disconnected or reconnected itself), or may use it (the owner's to-do, no
- * token kept).
+ * token kept). At a provider where Memrain cannot end a token (Microsoft) the
+ * old app's grant becomes the owner's to-do.
  *
  * `runRevocations` (the `connector_revoke` job) revokes the pending rows with
  * the disconnect button's own revoke code, under each account's refresh lock.
  * Rows of one provider user under one OAuth app are one grant: revoked once.
  * A token the provider calls already dead counts as done. A row that still
- * fails 24 hours after it was queued is `failed`: its sealed copy is deleted
- * (a token kept forever is the larger risk) and the owner is told once
- * (notification `provider_access_open`, doctor). Logs carry codes and
- * provider names only. Rows a Memrain Pro brain queued before it was opened
- * here (reason `member_offboarded`) are finished the same way.
+ * fails 24 hours after it was queued, or that the connector key cannot open,
+ * is `failed`: its sealed copy is deleted (a token kept forever is the larger
+ * risk) and the owner is told once to end it at the provider (notification
+ * `provider_access_open`, doctor). Logs carry codes and provider names only.
+ * Rows a Memrain Pro brain queued before it was opened here (reason
+ * `member_offboarded`) are finished the same way.
  */
 import type { Engine } from "../engine/interface.ts";
 import { acquireWorkerLock, heartbeatWorkerLock, releaseWorkerLock } from "../jobs/worker-lock.ts";
@@ -63,10 +65,11 @@ function canRevoke(p: ConnectorProvider | null): boolean {
  * a token per identity (a Slack user token) shares one, and only under the
  * OAuth app that issued it: an account pinned to another app holds another
  * grant, whatever its user; one whose app is not known (on either side) may
- * hold this one.
+ * hold this one. A provider Memrain cannot end a token at is asked too: its
+ * owner ends an app's access for every account of the login at once.
  */
 async function sharedOutside(tx: Pick<Engine, "query">, p: ConnectorProvider, userId: string | null, clientId: string | null, except: readonly string[]): Promise<ManualReason | null> {
-  if (p.combinedGrants !== true && p.tokenPerIdentity !== true) return null;
+  if (canRevoke(p) && p.combinedGrants !== true && p.tokenPerIdentity !== true) return null;
   // scope: operator-only the revoke queue asks whether another live account may hold the same grant, never what it holds
   const r = await tx.query<{ same: boolean; unknown: boolean; any: boolean }>(
     `SELECT bool_or($3::text IS NOT NULL AND config->>$4 = $3) AS same,
@@ -118,17 +121,18 @@ interface SwitchedRow {
  * another live account may hold the same grant. A grant one certainly holds
  * (`shared_grant`) stays without a row, since that account ends it when it is
  * disconnected or reconnected itself; one that may be held
- * (`unknown_identity`) becomes the owner's to-do with no token kept. True
- * when the token was queued.
+ * (`unknown_identity`) becomes the owner's to-do with no token kept, as does
+ * one Memrain cannot end (`no_revoke_api`). True when the token was queued.
  */
 async function queueSwitched(tx: Pick<Engine, "query">, p: ConnectorProvider, row: SwitchedRow, sealed: { kek_id: string; nonce: string; ciphertext: string }): Promise<boolean> {
   const shared = await sharedOutside(tx, p, row.user_id, row.client_id, [row.id]);
   if (shared === "shared_grant") return false;
-  if (shared !== null) {
+  const byHand = shared ?? (canRevoke(p) ? null : "no_revoke_api");
+  if (byHand !== null) {
     await tx.query(
       `INSERT INTO connector_revocations (account_id, provider, member_id, provider_user_id, oauth_client_id, decision, manual_reason, reason, state)
        VALUES ($1::uuid, $2, $3, $4, $5, 'manual', $6, 'app_switched', 'manual')`,
-      [row.id, row.provider, row.member_id, row.user_id, row.client_id, shared],
+      [row.id, row.provider, row.member_id, row.user_id, row.client_id, byHand],
     );
     return false;
   }
@@ -147,8 +151,8 @@ async function queueSwitched(tx: Pick<Engine, "query">, p: ConnectorProvider, ro
  * locked, move the old app's sealed credential to the queue (its AAD names
  * the account and provider the row keeps). Nothing for an account the same
  * app renews (one grant per user and app: revoking the old token would end
- * the new one), for one whose app is not known (connected before the pin;
- * the same may hold), or for a provider Memrain cannot end a token at.
+ * the new one), or for one whose app is not known (connected before the pin;
+ * the same may hold).
  */
 export async function queueSupersededGrant(
   tx: Pick<Engine, "query">,
@@ -156,7 +160,6 @@ export async function queueSupersededGrant(
   accountId: string,
   newClientId: string,
 ): Promise<boolean> {
-  if (!canRevoke(p)) return false;
   const r = await tx.query<SwitchedRow & { kek_id: string; nonce: string; ciphertext: string }>(
     // scope: operator-only a reconnect reads the credential of the account it replaces
     `SELECT a.id::text AS id, a.provider, a.member_id, a.config->>$2 AS user_id, a.config->>$3 AS client_id, c.kek_id, c.nonce, c.ciphertext
@@ -341,7 +344,7 @@ async function revokeGroup(deps: RevokeDeps, provider: string, grp: string, run:
       const code = outcome === "no_key" ? "key_missing" : outcome === "no_client" ? "no_client" : "provider_refused";
       for (const r of rows) {
         const age = now() - Date.parse(r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at));
-        if (age >= REVOKE_GIVE_UP_MS && outcome !== "no_key") {
+        if (age >= REVOKE_GIVE_UP_MS) {
           await tx.query(
             `UPDATE connector_revocations SET state = 'failed', kek_id = NULL, nonce = NULL, ciphertext = NULL, last_error = $2,
                     attempts = attempts + 1, updated_at = NOW()
@@ -357,7 +360,7 @@ async function revokeGroup(deps: RevokeDeps, provider: string, grp: string, run:
           const n = Number(attempts.rows[0]?.attempts ?? 1);
           const wait = RETRY_MS[Math.min(n - 1, RETRY_MS.length - 1)]!;
           // The last attempt falls on the give-up time, so a row fails 24 hours after it was queued, not a wait later.
-          const at = outcome === "no_key" ? now() + RETRY_MS[RETRY_MS.length - 1]! : Math.min(now() + wait, now() - age + REVOKE_GIVE_UP_MS);
+          const at = Math.min(now() + wait, now() - age + REVOKE_GIVE_UP_MS);
           await tx.query(`UPDATE connector_revocations SET next_at = $2 WHERE id = $1::bigint`, [r.id, new Date(at).toISOString()]);
           run.retrying++;
         }
@@ -438,14 +441,18 @@ export async function openRevocations(engine: Pick<Engine, "query">): Promise<Op
   return r.rows.map((row) => ({
     ...row,
     created_at: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
-    step: row.reason === "app_switched" ? switchedStep(row.provider, row.state)
+    step: row.reason === "app_switched" ? switchedStep(row.provider, row.state, row.manual_reason)
       : `Memrain could not end this ${providerName(row.provider)} access itself; remove Memrain in the account's ${providerName(row.provider)} security settings.`,
   }));
 }
 
 /** What the owner does about the grant an OAuth app held before a reconnect moved the account to another app. */
-function switchedStep(provider: string, state: "failed" | "manual"): string {
+function switchedStep(provider: string, state: "failed" | "manual", reason: ManualReason | null): string {
   const name = providerName(provider);
+  if (reason === "no_revoke_api") {
+    return `This ${name} account was reconnected through another OAuth app. Memrain cannot end the old app's access at ${name}; `
+      + `remove the old app in the account's ${name} settings, or delete the old app itself once no account uses it.`;
+  }
   return state === "failed"
     ? `This ${name} account was reconnected through another OAuth app. Memrain could not end the old app's access and deleted its copy of the token; `
       + `remove the old app in the account's ${name} security settings.`
@@ -455,7 +462,7 @@ function switchedStep(provider: string, state: "failed" | "manual"): string {
 
 /** Mark an open to-do or failure done; its notification closes. False when no such open row exists. */
 export async function clearRevocation(engine: Pick<Engine, "query">, id: string): Promise<boolean> {
-  if (!/^[0-9]{1,18}$/.test(id)) return false;
+  if (!/^\d{1,18}$/.test(id)) return false;
   const r = await engine.query(
     `UPDATE connector_revocations SET cleared_at = NOW(), updated_at = NOW()
       WHERE id = $1::bigint AND state IN ('failed', 'manual') AND cleared_at IS NULL RETURNING id`,
@@ -464,24 +471,18 @@ export async function clearRevocation(engine: Pick<Engine, "query">, id: string)
   return r.rows.length > 0;
 }
 
-/**
- * Counts for doctor: rows still pending past their due time, rows still
- * pending past the give-up time (only a key that cannot open them keeps them:
- * each run moves their next try forward, so they are never overdue), failed
- * and manual ones not cleared.
- */
-export async function revocationCounts(engine: Pick<Engine, "query">, now = new Date()): Promise<{ overdue: number; stuck: number; failed: number; manual: number }> {
-  const r = await engine.query<{ overdue: number | string; stuck: number | string; failed: number | string; manual: number | string }>(
+/** Counts for doctor: rows still pending past their due time, failed and manual ones not cleared. */
+export async function revocationCounts(engine: Pick<Engine, "query">, now = new Date()): Promise<{ overdue: number; failed: number; manual: number }> {
+  const r = await engine.query<{ overdue: number | string; failed: number | string; manual: number | string }>(
     // scope: operator-only doctor counts the queue, never reads a token
     `SELECT count(*) FILTER (WHERE state = 'pending' AND next_at < $1::timestamptz - interval '1 hour') AS overdue,
-            count(*) FILTER (WHERE state = 'pending' AND created_at < $1::timestamptz - make_interval(secs => $2)) AS stuck,
             count(*) FILTER (WHERE state = 'failed' AND cleared_at IS NULL) AS failed,
             count(*) FILTER (WHERE state = 'manual' AND cleared_at IS NULL) AS manual
        FROM connector_revocations`,
-    [now.toISOString(), REVOKE_GIVE_UP_MS / 1000],
+    [now.toISOString()],
   );
   const row = r.rows[0];
-  return { overdue: Number(row?.overdue ?? 0), stuck: Number(row?.stuck ?? 0), failed: Number(row?.failed ?? 0), manual: Number(row?.manual ?? 0) };
+  return { overdue: Number(row?.overdue ?? 0), failed: Number(row?.failed ?? 0), manual: Number(row?.manual ?? 0) };
 }
 
 /**

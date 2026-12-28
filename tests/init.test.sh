@@ -110,11 +110,13 @@ else
   die "T3 tfvars wrong: $(cat "$t1/terraform/terraform.tfvars" 2>/dev/null)"
 fi
 
-# T4. backend.hcl has bucket + region + key.
+# T4. backend.hcl has bucket + region + key, encryption and the state lock.
 if [ -f "$t1/terraform/backend.hcl" ] \
    && grep -q 'bucket  = "my-tfstate-bucket"' "$t1/terraform/backend.hcl" \
    && grep -q 'region  = "eu-central-1"' "$t1/terraform/backend.hcl" \
-   && grep -q 'key     = "proj/terraform.tfstate"' "$t1/terraform/backend.hcl"; then
+   && grep -q 'key     = "proj/terraform.tfstate"' "$t1/terraform/backend.hcl" \
+   && grep -qx 'encrypt = true' "$t1/terraform/backend.hcl" \
+   && grep -qx 'use_lockfile = true' "$t1/terraform/backend.hcl"; then
   pass "T4 backend.hcl values correct"
 else
   die "T4 backend.hcl wrong: $(cat "$t1/terraform/backend.hcl" 2>/dev/null)"

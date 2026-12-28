@@ -5,8 +5,12 @@
  * rankings; evalRun never touches the storage handle on that path.
  */
 import { describe, expect, it } from "bun:test";
-import { evalRun, staleQrelsReason, expectedTargets, type EvalOptions, type Qrels } from "../src/commands/eval.ts";
-import type { Storage } from "../src/core/storage.ts";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { QUARANTINE_KEY } from "../src/core/quarantine.ts";
+import { evalRun, presentTargetPaths, staleQrelsReason, expectedTargets, type EvalOptions, type Qrels } from "../src/commands/eval.ts";
+import { Storage } from "../src/core/storage.ts";
 
 type SearchFn = NonNullable<EvalOptions["searchFn"]>;
 const storage = {} as Storage;
@@ -80,6 +84,20 @@ describe("staleQrelsReason", () => {
 
   it("counts each expected path once", () => {
     expect(expectedTargets(qrels)).toEqual(["p1", "p2", "p3"]);
+  });
+
+  // Value: protects=a brain whose answers are hidden is reported as stale, not as bad retrieval; fails_when=a document search never returns counts as present; why_new=only missing paths were covered; seam=none
+  it("counts a document search hides as gone", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "memrain-eval-scoring-"));
+    const real = new Storage({ dbPath: join(dir, "db") });
+    await real.init();
+    await real.engine().query(`INSERT INTO documents (id, source_path, title, archived, frontmatter) VALUES
+      ('live', 'q/live', 'L', false, '{}'), ('old', 'q/old', 'O', true, '{}'),
+      ('held', 'q/held', 'H', false, $1::text::jsonb)`, [JSON.stringify({ [QUARANTINE_KEY]: { patterns: ["test"] } })]);
+    const present = await presentTargetPaths(real, ["q/live", "q/old", "q/held", "q/none"]);
+    await real.close();
+    rmSync(dir, { recursive: true, force: true });
+    expect(present).toEqual(new Set(["q/live"]));
   });
 
   it("refuses above half missing and accepts at or below half", () => {

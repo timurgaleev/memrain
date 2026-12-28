@@ -87,6 +87,7 @@
         },
         "lang": {
           "type": "string",
+          "maxLength": 64,
           "description": "Code chunks of this language only (e.g. 'typescript')."
         },
         "symbol_kind": {
@@ -1370,7 +1371,7 @@
   },
   {
     "name": "jobs_cancel",
-    "description": "Cancel a pending job. By default cascades to all pending descendants. WRITE — refused on public ingress.",
+    "description": "Cancel a pending or running job; a running one stops at its next lease renewal. By default cascades to all pending descendants. WRITE — refused on public ingress.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1832,6 +1833,14 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 1000
+        },
+        "strict": {
+          "type": "boolean",
+          "description": "Only pages with no live page linked in either direction (the count the advisor reports)."
+        },
+        "dead_links": {
+          "type": "boolean",
+          "description": "Return the links that point to a page that no longer exists instead: [{source_slug, target_slug, type}]."
         }
       },
       "additionalProperties": false
@@ -2841,6 +2850,7 @@
         },
         "lang": {
           "type": "string",
+          "maxLength": 64,
           "description": "Filter to chunks of a source language (code corpora)."
         },
         "symbol_kind": {
@@ -2919,6 +2929,7 @@
         },
         "lang": {
           "type": "string",
+          "maxLength": 64,
           "description": "Only this source language (e.g. `typescript`)."
         }
       },
@@ -2949,6 +2960,7 @@
         },
         "lang": {
           "type": "string",
+          "maxLength": 64,
           "description": "Only this source language (e.g. `typescript`)."
         }
       },
@@ -2979,6 +2991,7 @@
         },
         "lang": {
           "type": "string",
+          "maxLength": 64,
           "description": "Only this source language (e.g. `typescript`)."
         }
       },
@@ -3009,6 +3022,7 @@
         },
         "lang": {
           "type": "string",
+          "maxLength": 64,
           "description": "Only this source language (e.g. `typescript`)."
         }
       },
@@ -3050,6 +3064,7 @@
         },
         "lang": {
           "type": "string",
+          "maxLength": 64,
           "description": "Walk only this source language; omitted: the start symbol's, when all its definitions share one."
         }
       },
@@ -3091,6 +3106,7 @@
         },
         "lang": {
           "type": "string",
+          "maxLength": 64,
           "description": "Walk only this source language; omitted: the start symbol's, when all its definitions share one."
         }
       },

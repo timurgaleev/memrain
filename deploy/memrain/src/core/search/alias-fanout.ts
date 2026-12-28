@@ -72,7 +72,7 @@ interface Token {
 function queryTokens(query: string): Token[] {
   const out: Token[] = [];
   for (const m of query.matchAll(/[\p{L}\p{N}][\p{L}\p{N}&'’.-]*/gu)) {
-    const text = m[0].replace(/['’]s$/u, "").replace(/[.'’-]+$/u, "");
+    const text = m[0].replace(/['’]s$/u, "").replace(/(?<![.'’-])[.'’-]+$/u, "");
     if (text) out.push({ text, start: m.index!, end: m.index! + text.length });
   }
   return out;

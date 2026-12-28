@@ -206,9 +206,14 @@ then **Add apps**. For a private channel, invite the bot the same way.
   to a thread reply does not change the messages Slack lists for the day, so
   each of those days also reads its threads once a day; such an edit shows up
   by the next UTC day.
-- An edit or deletion of a message older than those three days is not picked
-  up, and neither is a reply to a thread that old, unless it was also sent to
-  the channel.
+- When a channel's first sync takes several runs, each run first reads the
+  newest days (today and up to three before it), and then goes on with the
+  older ones. A message sent now is in the brain after the next run.
+- Once a day the 30 days before those are listed again too, and a day with a
+  new reply in one of its threads, or an edited or deleted message, is
+  rebuilt. An edit to a reply that old is not seen, and nothing older than
+  about 33 days is read again. When Slack limits the app's requests, this
+  check waits for the next day.
 - A channel day is stored whole up to 5,000 messages; past that, only its
   newest 5,000. A thread keeps its first 5,000 replies. Such a page says it
   holds only part of the day and carries `truncated: true` in its truth.

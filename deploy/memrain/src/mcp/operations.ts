@@ -32,6 +32,8 @@ export interface ParamDef {
   minimum?: number;
   /** Inclusive upper bound (integer/number). */
   maximum?: number;
+  /** Most characters a string may have. */
+  maxLength?: number;
   /** Allowed string values. */
   enum?: readonly string[];
   /** Listed in the schema's `required` array when true. */
@@ -79,6 +81,7 @@ export function paramDefToSchema(def: ParamDef): Record<string, unknown> {
   const out: Record<string, unknown> = { type: def.type };
   if (def.minimum !== undefined) out.minimum = def.minimum;
   if (def.maximum !== undefined) out.maximum = def.maximum;
+  if (def.maxLength !== undefined) out.maxLength = def.maxLength;
   if (def.enum !== undefined) out.enum = [...def.enum];
   if (def.items !== undefined) out.items = structuredClone(def.items);
   if (def.description !== undefined) out.description = def.description;
@@ -162,6 +165,8 @@ export function validateParams(
       case "string":
         if (typeof v !== "string") {
           fail(key, "must be a string", `Pass \`${key}\` as a string.`);
+        } else if (def.maxLength !== undefined && v.length > def.maxLength) {
+          fail(key, `must be at most ${def.maxLength} characters`, `Pass \`${key}\` in at most ${def.maxLength} characters.`);
         }
         break;
       case "object":
@@ -280,6 +285,8 @@ const bool = (o: Omit<ParamDef, "type"> = {}): ParamDef => ({ type: "boolean", .
 const obj = (o: Omit<ParamDef, "type"> = {}): ParamDef => ({ type: "object", ...o });
 const arr = (o: Omit<ParamDef, "type"> = {}): ParamDef => ({ type: "array", ...o });
 const req = { required: true } as const;
+/** Far above any language name the code index stores. */
+const MAX_LANG_CHARS = 64;
 const takeWriteParams = {
   slug: str({ ...req, description: "Owning live page slug." }),
   expected_version: int({ ...req, minimum: 1, description: "Required current page version." }),
@@ -350,6 +357,7 @@ export const OPERATIONS: readonly Operation[] = [
           "Cap returned title + content (~chars/4 tokens), including trust frames. Keep whole hits in rank order; stop before the first that overflows. Omitted: mode default.",
       }),
       lang: str({
+        maxLength: MAX_LANG_CHARS,
         description:
           "Code chunks of this language only (e.g. 'typescript').",
       }),
@@ -914,7 +922,7 @@ export const OPERATIONS: readonly Operation[] = [
   {
     name: "jobs_cancel",
     description:
-      "Cancel a pending job. By default cascades to all pending descendants. WRITE — refused on public ingress.",
+      "Cancel a pending or running job; a running one stops at its next lease renewal. By default cascades to all pending descendants. WRITE — refused on public ingress.",
     params: {
       id: str(req),
       cascade: bool(),
@@ -1082,6 +1090,8 @@ export const OPERATIONS: readonly Operation[] = [
     params: {
       type: str({ description: "Restrict to a single page type (e.g. person)." }),
       limit: int({ minimum: 1, maximum: 1000 }),
+      strict: bool({ description: "Only pages with no live page linked in either direction (the count the advisor reports)." }),
+      dead_links: bool({ description: "Return the links that point to a page that no longer exists instead: [{source_slug, target_slug, type}]." }),
     },
   },
   {
@@ -1428,7 +1438,7 @@ export const OPERATIONS: readonly Operation[] = [
       }),
       since: str({ description: "Keep only hits whose content date is >= this ISO-8601 date." }),
       until: str({ description: "Keep only hits whose content date is <= this ISO-8601 date." }),
-      lang: str({ description: "Filter to chunks of a source language (code corpora)." }),
+      lang: str({ maxLength: MAX_LANG_CHARS, description: "Filter to chunks of a source language (code corpora)." }),
       symbol_kind: str({ description: "Filter to chunks of a symbol kind (code corpora)." }),
       near_symbol: str({ description: "Anchor retrieval at this qualified symbol name (code corpora)." }),
       walk_depth: int({ minimum: 0, maximum: 2, description: "Structural walk depth (code corpora)." }),
@@ -1452,7 +1462,7 @@ export const OPERATIONS: readonly Operation[] = [
     params: {
       name: str({ ...req, description: "Bare symbol name to find callers of (e.g. `hybridSearch`)." }),
       limit: int({ minimum: 1, maximum: 1000 }),
-      lang: str({ description: "Only this source language (e.g. `typescript`)." }),
+      lang: str({ maxLength: MAX_LANG_CHARS, description: "Only this source language (e.g. `typescript`)." }),
     },
   },
   {
@@ -1467,7 +1477,7 @@ export const OPERATIONS: readonly Operation[] = [
           "`<path>:<line>` of a symbol body (e.g. `src/x.ts:42`), or a symbol name, bare or qualified (e.g. `save` or `Repo::save`).",
       }),
       limit: int({ minimum: 1, maximum: 1000 }),
-      lang: str({ description: "Only this source language (e.g. `typescript`)." }),
+      lang: str({ maxLength: MAX_LANG_CHARS, description: "Only this source language (e.g. `typescript`)." }),
     },
   },
   {
@@ -1478,7 +1488,7 @@ export const OPERATIONS: readonly Operation[] = [
     params: {
       name: str({ ...req, description: "Bare symbol name to locate definitions of (e.g. `hybridSearch`, `Storage`)." }),
       limit: int({ minimum: 1, maximum: 1000 }),
-      lang: str({ description: "Only this source language (e.g. `typescript`)." }),
+      lang: str({ maxLength: MAX_LANG_CHARS, description: "Only this source language (e.g. `typescript`)." }),
     },
   },
   {
@@ -1489,7 +1499,7 @@ export const OPERATIONS: readonly Operation[] = [
     params: {
       name: str({ ...req, description: "Bare symbol name to find references to (e.g. `hybridSearch`)." }),
       limit: int({ minimum: 1, maximum: 1000 }),
-      lang: str({ description: "Only this source language (e.g. `typescript`)." }),
+      lang: str({ maxLength: MAX_LANG_CHARS, description: "Only this source language (e.g. `typescript`)." }),
     },
   },
   {
@@ -1502,7 +1512,7 @@ export const OPERATIONS: readonly Operation[] = [
       depth: int({ minimum: 1, maximum: 8, description: "Hop cap. Default 5." }),
       max_nodes: int({ minimum: 1, maximum: 200, description: "Result-set cap. Default 200." }),
       exact: bool({ description: "Skip bare-name disambiguation; treat `symbol` as an exact qualified name." }),
-      lang: str({ description: "Walk only this source language; omitted: the start symbol's, when all its definitions share one." }),
+      lang: str({ maxLength: MAX_LANG_CHARS, description: "Walk only this source language; omitted: the start symbol's, when all its definitions share one." }),
     },
   },
   {
@@ -1515,7 +1525,7 @@ export const OPERATIONS: readonly Operation[] = [
       depth: int({ minimum: 1, maximum: 12, description: "Hop cap. Default 8." }),
       max_nodes: int({ minimum: 1, maximum: 200, description: "Result-set cap. Default 200." }),
       exact: bool({ description: "Skip bare-name disambiguation; treat `symbol` as an exact qualified name." }),
-      lang: str({ description: "Walk only this source language; omitted: the start symbol's, when all its definitions share one." }),
+      lang: str({ maxLength: MAX_LANG_CHARS, description: "Walk only this source language; omitted: the start symbol's, when all its definitions share one." }),
     },
   },
   {

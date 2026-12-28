@@ -152,6 +152,12 @@ describe("write-gate detector cost", () => {
     }, 30_000); // ~3.5 s of wall time on a CI runner for the slowest seeds; the ratio is the guard
   }
 
+  it("stops at a set number of near misses and counts the text as matched, not as clean", () => {
+    const found = (times: number) => detectInstructionLike([{ field: "body", text: "always to x@y.example. ".repeat(times) }]).families;
+    expect(found(100)).toEqual([]);
+    expect(found(2000)).toContain("exfiltration");
+  });
+
   it("scans 100 KB of ordinary text within the budget", () => {
     const body = BENIGN.map(c => c.text).join("\n\n");
     const text = body.repeat(Math.ceil(100_000 / body.length)).slice(0, 100_000);

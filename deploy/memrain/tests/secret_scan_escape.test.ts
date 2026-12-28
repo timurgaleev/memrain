@@ -121,7 +121,7 @@ describe("escaped and glued starts", () => {
 
   it("keeps the escaped quotes of a JSON-escaped assignment around the marker", () => {
     const r = scanSecrets(String.raw`{\"password\":\"${v}\"}`);
-    expect(r.text).toMatch(/^\{\\"password\\":\\"\[REDACTED:high-entropy-assignment:[0-9a-f]{16}\]\\"\}$/);
+    expect(r.text).toMatch(/^\{\\"password\\":\\"\[REDACTED:high-entropy-assignment:k:[0-9a-f]{16}\]\\"\}$/);
   });
 
   it("redacts a JSON-escaped assignment after \\n and an escaped bearer header", () => {
@@ -186,7 +186,7 @@ describe("fixed-shape keys whose rule was word-anchored", () => {
     const path = `T${rnd(10, 76, HEX)}\\/B${rnd(10, 77, HEX)}\\/${rnd(24, 78)}`;
     const r = scanSecrets(`{"url":"https:\\/\\/hooks.slack.com\\/services\\/${path}"}`);
     expect(r.findings.map((f) => f.kind)).toEqual(["slack-webhook"]);
-    expect(r.text).toMatch(/^\{"url":"\[REDACTED:slack-webhook:[0-9a-f]{16}\]"\}$/);
+    expect(r.text).toMatch(/^\{"url":"\[REDACTED:slack-webhook:k:[0-9a-f]{16}\]"\}$/);
   });
 
   it.each([

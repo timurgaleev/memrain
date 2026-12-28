@@ -13,14 +13,15 @@
 import { andFolderDoc, andFolderSlug } from "./folder-access.ts";
 import type { Storage } from "./storage.ts";
 import { andSourceScope } from "./source-scope.ts";
-import { entityId, type EntityType } from "./entities.ts";
+import { entityId, hasOtherLetters, mentionNameSql, storedEntityIds, type EntityType } from "./entities.ts";
 import { slugifyTarget } from "./links.ts";
 import { takePageOpenSql } from "./synthesis/takes-owner.ts";
 import { makeSlugResolver } from "./slug-canonicalize.ts";
 import { pageSourcePath } from "./page-index.ts";
 
 export interface BacklinkHit {
-  documentId: string;
+  /** Null for a page that has no search document yet; `sourcePath` still names it. */
+  documentId: string | null;
   sourcePath: string;
   title: string | null;
   /**
@@ -74,9 +75,9 @@ export async function findBacklinks(
   if (pages === null) return [];
   // Vault documents carry their [[links]] only as entity mentions; page
   // links cover pages and non-Latin names. Merge both, page edges first.
-  // entityId() folds non-ASCII names together and truncates long ones, so
-  // their mention ids would match unrelated pages.
-  const mentionsReliable = /^[\x20-\x7E]*$/.test(name) && name.length <= 60;
+  // entityId() truncates long names, so their mention ids would match
+  // unrelated pages.
+  const mentionsReliable = name.length <= 60;
   const mentions = mentionsReliable
     ? await findMentionBacklinks(storage, type, name, limit, opts.sourceIds, opts.excludeDiary)
     : [];
@@ -94,9 +95,19 @@ async function findMentionBacklinks(
   sourceIds: string[] | undefined,
   excludeDiary?: boolean,
 ): Promise<BacklinkHit[]> {
+  const db = storage.raw();
   const eid = entityId(type, name);
-
-  const params: unknown[] = [eid, limit];
+  const params: unknown[] = [[eid], limit];
+  let oldId = "";
+  if (hasOtherLetters(name)) {
+    // The row the name was stored under before ids carried a hash is shared by
+    // every such name; only its mentions that spell this one count.
+    const [stored] = await storedEntityIds(db, [{ type, name }]);
+    params[0] = [eid, stored];
+    params.push(eid, name.trim());
+    oldId = ` AND (em.entity_id = $3
+      OR ${mentionNameSql("em.surface_form")} = $4)`;
+  }
   // Tenant scope (mig047): filter the joined documents (nullable source_id)
   // whenever a list is given; `[]` matches nothing.
   const scopeFilter = andSourceScope("d.source_id", sourceIds, params);
@@ -108,7 +119,6 @@ async function findMentionBacklinks(
       WHERE d.source_path ~* '^page(-truth)?://' AND mp.source_id = COALESCE(d.source_id, 'default')
         AND mp.slug = memrain_doc_slug(d.source_id, d.source_path) AND NOT (TRUE${open}))`;
 
-  const db = storage.raw();
   const result = await db.query<{
     document_id: string;
     source_path: string;
@@ -125,7 +135,7 @@ async function findMentionBacklinks(
      FROM entity_mentions em
      JOIN chunks c   ON c.id = em.chunk_id
      JOIN documents d ON d.id = c.document_id
-     WHERE em.entity_id = $1${scopeFilter}${andFolderDoc("d")}${mirroredPageOpen}${excludeDiary ? " AND d.source_path NOT LIKE '%/life/diary/%'" : ''}
+     WHERE em.entity_id = ANY($1::text[])${oldId}${scopeFilter}${andFolderDoc("d")}${mirroredPageOpen}${excludeDiary ? " AND d.source_path NOT LIKE '%/life/diary/%'" : ''}
      GROUP BY d.id, d.source_path, d.title
      ORDER BY mention_count DESC, d.title NULLS LAST, d.source_path
      LIMIT $2`,
@@ -197,8 +207,7 @@ async function findPageBacklinks(
   );
   if (result.rows.length === 0) return [];
 
-  // Report the page's mirror document id when it has one; the mirror path
-  // itself stands in for a page that was never indexed.
+  // Report the page's mirror document id when it has one.
   const paths = result.rows.map((r) => pageSourcePath(r.slug, r.source_id));
   const docParams: unknown[] = [paths];
   const docScope = andSourceScope("source_id", sourceIds, docParams);
@@ -214,7 +223,7 @@ async function findPageBacklinks(
   }
 
   return result.rows.map((r, i) => ({
-    documentId: docIdByPath.get(paths[i]!) ?? paths[i]!,
+    documentId: docIdByPath.get(paths[i]!) ?? null,
     sourcePath: paths[i]!,
     title: r.title,
     mentionCount: r.mention_count,

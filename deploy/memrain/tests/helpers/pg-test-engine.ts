@@ -9,6 +9,7 @@
  * or no pooler at all) gets a plain engine.
  */
 import { PostgresEngine, type PostgresEngineOptions } from "../../src/core/engine/postgres.ts";
+import { waitFor } from "./wait-for.ts";
 
 const POOLED = process.env["MEMRAIN_TEST_POSTGRES_URL"];
 const DIRECT = process.env["MEMRAIN_TEST_POSTGRES_DIRECT_URL"];
@@ -51,4 +52,16 @@ export function pgTestEngine(opts: PostgresEngineOptions): PostgresEngine {
     directUrl: directUrlOf(opts.url),
     ...(process.env["MEMRAIN_TEST_PG_PREPARE"] === "0" ? { prepare: false } : {}),
   });
+}
+
+/** Resolves once some session of `database` waits for a lock. Watched on a connection of its own, so a small pool under test stays free. */
+export async function waitForLockWaiter(database: string, label: string): Promise<void> {
+  const observer = pgTestEngine({ url: POOLED!, max: 1 });
+  try {
+    await waitFor(async () => (await observer.query(
+      `SELECT 1 FROM pg_stat_activity WHERE datname = $1 AND wait_event_type = 'Lock'`, [database])).rows.length > 0,
+    { label, timeoutMs: 20_000 });
+  } finally {
+    await observer.close();
+  }
 }

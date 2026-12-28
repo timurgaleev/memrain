@@ -33,6 +33,7 @@ import { isJunkConceptSlug } from "../entity-junk.ts";
 import { synthPagesEnabled, slugifyTitle } from "./atoms.ts";
 import { readAtomCompletion } from "./atoms-lifecycle.ts";
 import { modelReadableDocSql, pageOptOutSql } from "../model-read-opt-out.ts";
+import { phaseFenceCheck } from "../cycle/phase-context.ts";
 
 const DEFAULT_MAX_CONCEPTS = 30;
 export const CONCEPT_PROMPT_VERSION = 1;
@@ -370,6 +371,7 @@ export async function synthesizeConceptsPhase(
       }
     }
 
+    await phaseFenceCheck();
     let title = conceptName(group.slug);
     try {
       // The narrative is model output over atom text, which can carry a credential.
@@ -408,6 +410,7 @@ export async function synthesizeConceptsPhase(
     // cycle's mirror phase indexes pages). Idempotent putPage upsert; a page
     // failure never loses the synth_concepts row.
     if (writePages && opts.storage) {
+      await phaseFenceCheck();
       try {
         const pageWrite = await putPage(opts.storage, {
           slug: pageSlug,

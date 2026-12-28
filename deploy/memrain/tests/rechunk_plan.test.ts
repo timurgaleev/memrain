@@ -201,11 +201,25 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) {
       await storage.engine().exec("UPDATE documents SET chunker_version = 0");
       writeFileSync(path, "export function broken( { return ???;");
       const options: RechunkOptions = { source: "code", codePaths: [root], maxCostUsd: 1 };
+      const ids = async () => (await storage.engine().query<{ id: string; source_path: string }>("SELECT id, source_path FROM documents ORDER BY id")).rows;
+      // Ids are hashes of the path: add good files until one is planned after the broken one.
+      for (let i = 0; (await ids()).at(-1)!.source_path === path; i++) {
+        const good = join(root, `good-${i}.ts`);
+        writeFileSync(good, "export function good() { return 2; }\n");
+        await indexCodeDocument(storage, { sourcePath: good, text: "export function good() { return 1; }" });
+      }
+      await storage.engine().exec("UPDATE documents SET chunker_version = 0");
       const plan = await buildRechunkPlan(storage, options);
-      const before = await rechunkSnapshot(storage.engine(), plan.targets[0]!.document_id);
+      const broken = plan.targets.find((t) => t.source_path === path)!.document_id;
+      const rest = plan.targets.filter((t) => t.source_path !== path).map((t) => t.document_id);
+      expect(plan.targets.at(-1)!.document_id).not.toBe(broken);
+      const before = await rechunkSnapshot(storage.engine(), broken);
       const result = await applyRechunkPlan(storage, options, plan.plan_hash, { embedFn: embed });
-      expect(result.completed).toEqual([]);
-      expect(await rechunkSnapshot(storage.engine(), plan.targets[0]!.document_id)).toBe(before);
+      // The file that does not parse is skipped and named; the ones after it are done.
+      expect(result.completed).toEqual(rest);
+      expect(result.skipped).toEqual([{ document_id: broken, reason: "parse_incomplete" }]);
+      expect(result.remaining).toEqual([broken]);
+      expect(await rechunkSnapshot(storage.engine(), broken)).toBe(before);
     });
   });
 }

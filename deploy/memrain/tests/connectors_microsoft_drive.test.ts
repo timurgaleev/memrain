@@ -878,6 +878,23 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
+  // Value: protects=a script a build tool wrote makes no page, by its name before any download and by its text after one,
+  // while code a person wrote is read; fails_when=every text type is taken for a document.
+  it("leaves minified and generated code out, and reads code a person wrote", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const { world, account } = await syncedThenResync(db.storage);
+      const code = { lib: "lib.min.js", app: "app.js", own: "report.js" };
+      Object.assign(world.content, { lib: "x", app: "!function(){".padEnd(3_000, "var a=1;b(a);"), own: "// Sends the weekly report.\nexport function report() {\n  return 1;\n}\n" });
+      world.drives[ME_DRIVE]!.changes.t1 = { next: "t2", value: Object.entries(code).map(([id, name]) => fileItem(id, name, "text/javascript")) };
+      world.calls.length = 0;
+      expect(await run(db.storage, world, account.id, T0 + DAY)).toMatchObject({ status: "success", counts: { items_held: 0 } });
+      expect([await live(e, "onedrive:lib"), await live(e, "onedrive:app"), await live(e, "onedrive:own")]).toEqual([false, false, true]);
+      expect(world.calls.some(c => c.url.pathname.includes("/lib/content"))).toBe(false);
+    } finally { await db.close(); }
+  });
+
   // Value: protects=Word, Excel and PowerPoint 97-2003 files and Outlook messages are downloaded and read, and one
   // skipped as an unread type before they were is read the next time it is listed, at the very same version;
   // fails_when=the legacy types stay refused, or the old unsupported_type skip keeps the file out.

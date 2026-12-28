@@ -131,7 +131,7 @@ export async function connectApiKey(deps: ConnectDeps, input: ApiKeyConnectInput
   const placement = await approveConnectPlacement(deps.engine, source.id, input.placement, CONNECT_PLACER);
   const principal = cleanLabel(input.principalRef, "principal", 200);
 
-  const { label, userId } = await keyOwner(deps, provider, apiKey);
+  const { label, userId, endsAt } = await keyOwner(deps, provider, apiKey);
 
   const tokens = { access_token: apiKey };
   // Asked before the transaction: the provider is never called while rows are locked.
@@ -143,7 +143,7 @@ export async function connectApiKey(deps: ConnectDeps, input: ApiKeyConnectInput
     const existing = found === null ? null : await lockAccount(tx, found.id);
     if (existing) {
       await pinKeyOwner(tx, kek, existing.id, userId, storedKeyUser);
-      await storeCredential(tx, kek, existing, tokens, { scopes: [], expiresAt: null });
+      await storeCredential(tx, kek, existing, tokens, { scopes: [], expiresAt: endsAt });
       await freeCollidingRef(tx, existing.id);
       await setAccountStatus(tx, existing.id, "active", null);
       // The new grant answers the sync engine's reconnect notice; with sync off no run would.
@@ -156,13 +156,13 @@ export async function connectApiKey(deps: ConnectDeps, input: ApiKeyConnectInput
     const created = await createAccount(tx, {
       sourceId: source.id, provider: provider.id, services, principalRef: principal, accountLabel: label, config: ownerConfig(userId),
     });
-    await storeCredential(tx, kek, created, tokens, { scopes: [], expiresAt: null });
+    await storeCredential(tx, kek, created, tokens, { scopes: [], expiresAt: endsAt });
     return { account: created, reconnected: false };
   });
 }
 
-/** Who owns a pasted key, as the provider names it: the account label, and the provider's user id when it names one. */
-async function keyOwner(deps: ConnectDeps, provider: ApiKeyProvider, apiKey: string): Promise<{ label: string; userId: string | null }> {
+/** Who owns a pasted key, as the provider names it: the account label, the provider's user id and the key's end date when it names them. */
+async function keyOwner(deps: ConnectDeps, provider: ApiKeyProvider, apiKey: string): Promise<{ label: string; userId: string | null; endsAt: Date | null }> {
   let owner: string | ProviderIdentity;
   try {
     owner = await provider.verifyKey({ fetch: deps.fetch ?? (globalThis.fetch as NonNullable<ConnectDeps["fetch"]>), apiKey });
@@ -170,8 +170,10 @@ async function keyOwner(deps: ConnectDeps, provider: ApiKeyProvider, apiKey: str
     throw new ApiKeyConnectError(keyErrorCode(e));
   }
   try {
-    const who = typeof owner === "string" ? { label: owner } : owner;
-    return { label: cleanLabel(who.label, "account label", 320), userId: who.userId === undefined ? null : cleanLabel(who.userId, "user id", 200) };
+    const who: ProviderIdentity = typeof owner === "string" ? { label: owner } : owner;
+    return {
+      label: cleanLabel(who.label, "account label", 320), userId: who.userId === undefined ? null : cleanLabel(who.userId, "user id", 200), endsAt: who.keyEndsAt ?? null,
+    };
   } catch {
     throw new ApiKeyConnectError("identity");
   }

@@ -92,7 +92,6 @@ export async function probeOnce(
   replay: typeof replayAll = replayAll,
 ): Promise<{ id: number; status: EvalSnapshotStatus; report: ReplayReport }> {
   const engine = storage.engine();
-  const ranAt = new Date().toISOString();
   const replayOpts: Parameters<typeof replayAll>[1] = {};
   const effLimit = effectiveProbeLimit(opts.limit, opts.maxUsd);
   if (effLimit !== undefined) replayOpts.limit = effLimit;
@@ -105,7 +104,7 @@ export async function probeOnce(
   } catch (e) {
     const message = e instanceof Error ? e.message : String(e);
     try {
-      await recordFailedEvalSnapshot(engine, ranAt, message);
+      await recordFailedEvalSnapshot(engine, new Date().toISOString(), message);
     } catch (writeErr) {
       console.error(
         `eval-probe: could not record the failed run: ${writeErr instanceof Error ? writeErr.message : writeErr}`,

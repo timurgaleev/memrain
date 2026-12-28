@@ -17,18 +17,22 @@
  * Tables: pages (015), links (016), timeline_events (017), entity_facts (018 +
  * 037 metadata). No schema change — all columns queried already exist.
  */
-import { andMemberLineage, andMemberLinkEnds, worldOrOwnSql } from "./member-isolation.ts";
-import { andFolderLinkEnds, andFolderPage, andFolderTest } from "./folder-access.ts";
+import { andMemberLineage, worldOrOwnSql } from "./member-isolation.ts";
+import { andFolderLinkEnds, andFolderTest } from "./folder-access.ts";
 import { ownerOnlyLineageSql } from "./owner-only.ts";
 import { factRemoteEligibleSql } from "./fact-visibility.ts";
 import { factSourceEligibleSql } from "./quarantine.ts";
+import { knownAsOfLiveSql } from "./fact-slots.ts";
+import { factSourceOptOutSql } from "./model-read-opt-out.ts";
 import { timelineNotHeldSql } from "./chronicle.ts";
 import type { Storage } from "./storage.ts";
-import { orphanExclusionSql } from "./orphan-policy.ts";
+import { andOpenChunk, andOpenPage, linkDiarySql, openPagesOnly, openPageWhere } from "./links-privacy.ts";
+import { DEAD_LINK_SQL, ISLANDED_SQL, orphanExclusionSql } from "./orphan-policy.ts";
 import { hybridSearch, type SearchHit, type SearchOptions } from "./search/hybrid.ts";
 import { PAGE_MIRROR_PATH_SQL, isPageSourcePath } from "./page-index.ts";
-import { normalizeScope } from "./source-scope.ts";
+import { andSourceScope, normalizeScope } from "./source-scope.ts";
 import { liveEndpointSql } from "./links.ts";
+import { rankedThenReadable } from "./visibility.ts";
 import { takeOwnerSourceSql } from "./synthesis/takes-owner.ts";
 
 // Shared kebab-case slug grammar (matches links.ts / pages.ts — keep the three
@@ -78,6 +82,10 @@ export interface FindOrphansOptions {
    * Non-empty → only pages whose `source_id` is in the list.
    */
   sourceIds?: string[];
+  /** Pages with no live page linked in either direction: the set the advisor counts. */
+  strict?: boolean;
+  /** A non-owner remote read. */
+  remote?: boolean;
 }
 
 export interface OrphanRow {
@@ -118,18 +126,43 @@ export async function findOrphans(
   const excl = orphanExclusionSql("p.slug", params.length + 1);
   params.push(...excl.params);
   params.push(limit);
+  // For a caller some pages are closed to, only a link whose other end is open counts: a page missing here would tell
+  // of a closed one linking to it. The CASE judges a page only once it is known to be unlinked, and OFFSET 0 keeps the
+  // planner from judging every link of the graph first: the read stops at the limit.
+  const linkedBy = (end: string, other: string) => `EXISTS (SELECT 1 FROM links l JOIN pages o ON o.slug = l.${other} AND o.deleted_at IS NULL${sourceFilter.replace("p.", "o.")}
+                 WHERE l.${end} = r.slug${sourceFilter.replace("p.", "l.")}${andOpenPage("o.slug", opts.remote)}${andOpenChunk("l.source_chunk_id")} OFFSET 0)`;
+  const openPage = openPageWhere("r.slug", opts.remote);
+  const open = openPage && `CASE WHEN ${linkedBy("target_slug", "source_slug")}${opts.strict ? ` OR ${linkedBy("source_slug", "target_slug")}` : ""}
+              THEN false ELSE ${openPage} END`;
+  // scope: upstream the query below scopes `p`
+  const unlinked = opts.strict ? ISLANDED_SQL : "NOT EXISTS (SELECT 1 FROM links l WHERE l.target_slug = p.slug)";
   const r = await storage.engine().query<OrphanRow>(
-    `SELECT p.slug, p.type, p.title, p.updated_at::text AS updated_at
+    rankedThenReadable((place) => `SELECT p.slug, p.type, p.title, p.updated_at::text AS updated_at${place}
        FROM pages p
-       WHERE p.deleted_at IS NULL${typeFilter}${sourceFilter}${excl.sql}${andFolderPage("p.slug")}
-         AND NOT EXISTS (
-           SELECT 1 FROM links l WHERE l.target_slug = p.slug
-         )
-       ORDER BY p.updated_at DESC
-       LIMIT $${params.length}`,
+       WHERE p.deleted_at IS NULL${typeFilter}${sourceFilter}${excl.sql}${open === null ? `
+         AND ${unlinked}` : ""}
+       ORDER BY p.updated_at DESC, p.slug`,
+    "slug, type, title, updated_at", "r.at DESC, r.slug", `$${params.length}`, open, ", p.updated_at AS at"),
     params,
   );
   return r.rows;
+}
+
+/** Links from a live page to a slug with no live page, newest first: the set the advisor counts. */
+export async function listDeadLinks(
+  storage: Storage,
+  opts: { limit?: number; sourceIds?: string[]; /** A non-owner remote read. */ remote?: boolean } = {},
+): Promise<Array<{ source_slug: string; target_slug: string; type: string }>> {
+  const params: unknown[] = [];
+  const scope = andSourceScope("l.source_id", opts.sourceIds, params) + linkDiarySql("l", opts.remote, params);
+  params.push(clampLimit(opts.limit, 50, 1000));
+  return (await storage.engine().query<{ source_slug: string; target_slug: string; type: string }>(
+    `SELECT l.source_slug, l.target_slug, l.type FROM links l
+      WHERE ${DEAD_LINK_SQL}${scope}${andFolderLinkEnds("l")}
+      ORDER BY l.written_at DESC, l.id DESC
+      LIMIT $${params.length}`,
+    params,
+  )).rows;
 }
 
 // --- find_experts ----------------------------------------------------------
@@ -163,6 +196,8 @@ export interface FindExpertsOptions {
    * factors are already computed; this just surfaces them.
    */
   explain?: boolean;
+  /** A non-owner remote read. */
+  remote?: boolean;
 }
 
 export interface ExpertRow {
@@ -213,26 +248,32 @@ export async function findExperts(
     typeFilter = ` AND p.type = $${params.length}`;
   }
   const sources = normalizeScope(opts.sourceIds);
-  let edgeSourceFilter = ` WHERE source_slug <> target_slug AND ${liveEndpointSql("source_slug")} AND ${liveEndpointSql("target_slug")}`;
+  let edgeSourceFilter = " WHERE source_slug <> target_slug";
   let pageSourceFilter = "";
+  let openScope = ` AND ${liveEndpointSql("op.slug")}`;
   if (sources !== undefined) {
     params.push(sources);
     const idx = params.length;
+    openScope += ` AND op.source_id = ANY($${idx}::text[])`;
     // Count only the tenant's own edges and rank only the tenant's pages.
     edgeSourceFilter += ` AND source_id = ANY($${idx}::text[])`;
     pageSourceFilter = ` AND p.source_id = ANY($${idx}::text[])`;
   }
   params.push(limit);
+  // A neighbour closed to the caller is not counted: the number would tell of it.
+  const only = openPagesOnly(opts.remote, openScope);
+  // The open pages are live ones already; the plain table is tested per edge.
+  if (only.cte === "") edgeSourceFilter += ` AND ${liveEndpointSql("source_slug")} AND ${liveEndpointSql("target_slug")}`;
   const r = await storage.engine().query<{
     slug: string;
     type: string;
     title: string | null;
     degree: number | string;
   }>(
-    `WITH edges AS (
-       SELECT source_slug AS slug, target_slug AS neighbour FROM links${edgeSourceFilter}${andFolderLinkEnds("links")}
+    `WITH ${only.cte}edges AS (
+       SELECT source_slug AS slug, target_slug AS neighbour FROM ${only.links}${edgeSourceFilter}
        UNION ALL
-       SELECT target_slug AS slug, source_slug AS neighbour FROM links${edgeSourceFilter}${andFolderLinkEnds("links")}
+       SELECT target_slug AS slug, source_slug AS neighbour FROM ${only.links}${edgeSourceFilter}
      ),
      degrees AS (
        SELECT e.slug, COUNT(DISTINCT e.neighbour) AS degree
@@ -243,7 +284,7 @@ export async function findExperts(
      SELECT p.slug, p.type, p.title, COALESCE(d.degree, 0) AS degree
        FROM pages p
        LEFT JOIN degrees d ON d.slug = p.slug
-       WHERE p.deleted_at IS NULL AND ${liveEndpointSql("p.slug")}${typeFilter}${pageSourceFilter}${andFolderPage("p.slug")}
+       WHERE p.deleted_at IS NULL AND ${liveEndpointSql("p.slug")}${typeFilter}${pageSourceFilter}${only.page}
        ORDER BY COALESCE(d.degree, 0) DESC, p.updated_at DESC, p.slug COLLATE "C" ASC
        LIMIT $${params.length}`,
     params,
@@ -346,7 +387,7 @@ async function findExpertsByTopic(
             p.updated_at::text AS updated_at,
             ${PAGE_MIRROR_PATH_SQL} AS mirror_path
        FROM pages p
-       WHERE p.deleted_at IS NULL${typeFilter}${pageSourceFilter}${andFolderPage("p.slug")}
+       WHERE p.deleted_at IS NULL${typeFilter}${pageSourceFilter}${andOpenPage("p.slug", opts.remote)}
          AND ${PAGE_MIRROR_PATH_SQL} = ANY($1::text[])`,
     params,
   );
@@ -409,6 +450,8 @@ export interface FindContradictionsOptions {
    * only `contradicts` edges whose `source_id` is in the list.
    */
   sourceIds?: string[];
+  /** A non-owner remote read. */
+  remote?: boolean;
 }
 
 export interface ContradictionRow {
@@ -453,6 +496,7 @@ export async function findContradictions(
     sourceFilter = ` AND l.source_id = ANY($${params.length}::text[]) AND sp.source_id = ANY($${params.length}::text[])`;
     targetScope = ` AND tp.source_id = ANY($${params.length}::text[])`;
   }
+  const ends = linkDiarySql("l", opts.remote, params);
   params.push(limit);
   const r = await storage.engine().query<ContradictionRow>(
     `SELECT l.source_slug, l.target_slug,
@@ -462,8 +506,8 @@ export async function findContradictions(
        FROM links l
        JOIN pages sp ON sp.slug = l.source_slug AND sp.deleted_at IS NULL
        LEFT JOIN pages tp ON tp.slug = l.target_slug AND tp.deleted_at IS NULL${targetScope}
-       WHERE l.type = 'contradicts'${slugFilter}${sourceFilter}${andMemberLinkEnds("l")}
-       ORDER BY l.written_at DESC
+       WHERE l.type = 'contradicts'${slugFilter}${sourceFilter}${ends}
+       ORDER BY l.written_at DESC, l.id DESC
        LIMIT $${params.length}`,
     params,
   );
@@ -567,6 +611,8 @@ export async function listProbedContradictions(
 export interface FindTrajectoryOptions {
   /** A non-owner remote read: rows derived from an owner-only source are left out. */
   remote?: boolean;
+  /** The points go to a model nobody asked to read them: facts whose page keeps models away are left out. */
+  fenceModelOptOut?: boolean;
   /** Lower bound (ISO timestamp) on the point's effective date. */
   since?: string;
   /** Upper bound (ISO timestamp). */
@@ -681,6 +727,11 @@ export async function findTrajectory(
     factBounds += ` AND COALESCE(f.valid_from::timestamptz, f.written_at) <= $${idx}::timestamptz`;
     eventBounds += ` AND ev.occurred_at <= $${idx}::timestamptz`;
   }
+  // A replaced fact keeps its place in the history; one forgotten, purged,
+  // folded into another or gone with its page does not.
+  params.push("-infinity");
+  factBounds += ` AND ${knownAsOfLiveSql(params.length, "f")}`;
+  if (opts.fenceModelOptOut) factBounds += ` AND NOT ${factSourceOptOutSql("f")}`;
   if (opts.knownAsOf !== undefined) {
     params.push(opts.knownAsOf);
     const idx = params.length;

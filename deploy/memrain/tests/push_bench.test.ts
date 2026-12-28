@@ -10,9 +10,7 @@
  *
  * The pinned numbers are a RATCHET, not a target. A failure here is a report
  * that the brain now volunteers differently, and the per-turn assertions below
- * say which turn moved and in which direction. Two turns are pinned as KNOWN
- * MISSES (`extraction-blind-spots`): fixing them is expected to break this test,
- * and the fix is to update the pin, not the label.
+ * say which turn moved and in which direction.
  *
  * Hermetic: PGLite on a temp dir, no network, no model calls, no clock or
  * random dependence.
@@ -159,14 +157,14 @@ describe("push bench corpus", () => {
       shouldSpeak: 15,
       shouldStaySilent: 3,
       precision: 1,
-      recall: 0.8824,
-      missRate: 0.1333,
+      recall: 1,
+      missRate: 0,
       falseFireRate: 0,
     });
     // Kept as a readable line so a diff between two runs is one grep away.
     expect(formatScores("corpus", s)).toBe(
-      "corpus: turns=18 speak=15 silent=3 precision=100.0% recall=88.2% " +
-        "miss=13.3% false_fire=0.0%",
+      "corpus: turns=18 speak=15 silent=3 precision=100.0% recall=100.0% " +
+        "miss=0.0% false_fire=0.0%",
     );
   });
 
@@ -180,7 +178,7 @@ describe("push bench corpus", () => {
     expect(actual).toEqual({
       "alias-resolution": [1, 1, 0, null],
       "exact-title-mention": [1, 1, 0, null],
-      "extraction-blind-spots": [1, 0.3333, 0.6667, null],
+      "extraction-blind-spots": [1, 1, 0, null],
       "silence-with-candidates": [1, 1, 0, 0],
       "source-scope": [1, 1, 0, 0],
       // `null`, not 0: these fixtures have no silence turns at all, and
@@ -270,8 +268,8 @@ describe("source scope", () => {
 
 // -- Misses are named, not averaged away -----------------------------------
 
-describe("known misses", () => {
-  it("pins exactly which turns miss today", () => {
+describe("misses", () => {
+  it("pins that no turn misses today", () => {
     const missed = run.turns
       .filter((t) => t.gold.length > 0)
       .filter((t) => {
@@ -279,20 +277,17 @@ describe("known misses", () => {
         return !t.volunteered.some((v) => wanted.has(v.slug));
       })
       .map((t) => t.id);
-    expect(missed).toEqual(["extraction-blind-spots#0", "extraction-blind-spots#1"]);
+    expect(missed).toEqual([]);
   });
 
-  it("records HOW each known miss fails, not just that it does", () => {
-    // Lowercase: the extractor never even produced a candidate.
-    expect(turnById("extraction-blind-spots#0").candidates).toEqual([]);
-    // Sentence-opener glue: a candidate exists, but the capitalized run
-    // swallowed the stopword in front of the name, so it resolves to nothing.
-    expect(turnById("extraction-blind-spots#1").candidates).toContain("Did Dana");
-    expect(turnById("extraction-blind-spots#1").pointers).toEqual([]);
-    // Same page, same intent, phrased so the name stands alone: resolved.
-    expect(turnById("extraction-blind-spots#2").volunteered.map((v) => v.slug)).toEqual([
-      "people/dana-reed",
-    ]);
+  it("finds the person in all three phrasings, and only the person", () => {
+    // Lowercase: only the word that names a page becomes a candidate.
+    expect(turnById("extraction-blind-spots#0").candidates).toEqual(["dana"]);
+    // Sentence-opener glue: the name is tried without its opener.
+    expect(turnById("extraction-blind-spots#1").candidates).toEqual(["dana", "Did Dana"]);
+    for (const n of [0, 1, 2]) {
+      expect(turnById(`extraction-blind-spots#${n}`).volunteered.map((v) => v.slug)).toEqual(["people/dana-reed"]);
+    }
   });
 });
 

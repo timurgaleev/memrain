@@ -15,12 +15,15 @@ import { Storage } from "../src/core/storage.ts";
 import { getPage, putPage } from "../src/core/pages.ts";
 import { revealSecret } from "../src/core/secret-store.ts";
 import { auditStoredSecrets } from "../src/core/secret-audit.ts";
+import { fingerprintSecret, withSecretDisposition } from "../src/core/secret-scan.ts";
 import { runSecretsAudit } from "../src/commands/secrets.ts";
 import { deterministicEmbed } from "./det-embed.ts";
 
 const SID = ["SYNTH", "cookieA0001fake"].join("");
+// Obviously fake key shape, assembled so no literal key sits in the source.
+const AWS = ["AK", "IA", "Q3EXAMPLE7WXYZ12"].join("");
 const PW = ["Synth", "NetrcMulti4321"].join("");
-const MARKER = /\[REDACTED:([a-z0-9-]+):([0-9a-f]{16})\]/g;
+const MARKER = /\[REDACTED:([a-z0-9-]+):(k:[0-9a-f]{16})\]/g;
 const TRANSCRIPT = "transcripts/claude-code/sess-1-p1";
 const mirror = { embedFn: async (t: string) => deterministicEmbed(t) };
 
@@ -103,6 +106,25 @@ describe("transcript audit, apply", () => {
 
     const again = await auditStoredSecrets(storage, { lane: "transcripts" });
     expect(again.hits_total).toBe(0);
+  });
+
+  it("a whole-brain run keeps them too, of pages and versions, and a neutralized transcript stays neutralized", async () => {
+    await withSecretDisposition("flag", async () => {
+      await putPage(storage, { slug: "notes/keys", markdown_body: `key ${AWS}\n` });
+      await putPage(storage, { slug: "notes/keys", markdown_body: "rewritten\n" });
+      await putPage(storage, { slug: TRANSCRIPT, type: "conversation", allowAdHocType: true, markdown_body: `session ${AWS}\n`, written_by: "transcripts-ingest", outsideText: true });
+      await putPage(storage, { slug: "mail/thread-1", type: "connector-mail", allowAdHocType: true, markdown_body: `key ${AWS}\n`, sealSecrets: false });
+    });
+    const r = await auditStoredSecrets(storage, { apply: true, mirror });
+    expect(r.errors).toEqual([]);
+    const fingerprint = fingerprintSecret(AWS);
+    for (const slug of [TRANSCRIPT, "notes/keys"]) {
+      expect((await revealSecret(storage.engine(), { slug, fingerprint }, "test")).value).toBe(AWS);
+    }
+    expect(await body(TRANSCRIPT)).not.toContain(AWS);
+    expect((await getPage(storage, TRANSCRIPT))!.compiled_truth).toMatchObject({ outside_neutralized: 1 });
+    // A connector page keeps no original, as on its own write.
+    expect((await storage.engine().query(`SELECT 1 FROM secret_store_occurrences WHERE slug LIKE 'mail/%'`)).rows).toHaveLength(0);
   });
 
   it("refuses a neutralized page whose carried fence would bring a redacted value back", async () => {

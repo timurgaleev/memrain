@@ -17,7 +17,7 @@
  *     surface as the public guard's legacy fall-through.
  */
 import { discoverMigrations } from "../migrate.ts";
-import { orphanExclusionSql } from "../orphan-policy.ts";
+import { DEAD_LINK_SQL, ISLANDED_SQL, orphanExclusionSql } from "../orphan-policy.ts";
 import { operationalHealth, sharedBrainHealth } from "../source-health.ts";
 import { latestEvalSnapshot } from "../eval-snapshot.ts";
 import { gradeMinAgeDays } from "../synthesis/takes.ts";
@@ -252,22 +252,10 @@ export const collectUsageShape: AdvisorCollector = {
            (SELECT count(*) FROM pages p
               WHERE p.deleted_at IS NULL
 ${orphanExcl.sql}
-                AND NOT EXISTS (
-                  SELECT 1 FROM links l JOIN pages s ON s.slug = l.source_slug AND s.deleted_at IS NULL
-                   WHERE l.target_slug = p.slug
-                )
-                AND NOT EXISTS (
-                  SELECT 1 FROM links l JOIN pages t ON t.slug = l.target_slug AND t.deleted_at IS NULL
-                   WHERE l.source_slug = p.slug
-                )
+                AND ${ISLANDED_SQL}
            )::int AS orphan_pages,
            (SELECT count(*) FROM links l
-              WHERE EXISTS (
-                SELECT 1 FROM pages s WHERE s.slug = l.source_slug AND s.deleted_at IS NULL
-              )
-                AND NOT EXISTS (
-                  SELECT 1 FROM pages t WHERE t.slug = l.target_slug AND t.deleted_at IS NULL
-                )
+              WHERE ${DEAD_LINK_SQL}
            )::int AS dead_links`,
         // Same exclusion policy the orphan listing uses — a count from one
         // definition and a listing from another is how a finding ends up
@@ -292,10 +280,7 @@ ${orphanExcl.sql}
         detail:
           "Islanded pages do not surface through graph traversal — connect or " +
           "review them. Counted as: a live page with no live inbound AND no " +
-          "live outbound link. No surface reports exactly that set today — " +
-          "`find_orphans` looks only at inbound links and ignores whether the " +
-          "linking page still exists, and `memrain orphans` purges orphaned " +
-          "database rows rather than pages.",
+          "live outbound link. The `find_orphans` tool lists them with `strict`.",
         collector: "usage-shape",
       });
     }
@@ -307,9 +292,8 @@ ${orphanExcl.sql}
         detail:
           "A link whose target was deleted or never created clutters the graph " +
           "and misleads traversal. Counted as: a `links` row from a live page " +
-          "to a slug with no live page. No surface reports exactly that set " +
-          "today — `memrain reconcile-links` checks wikilink entities against " +
-          "documents, which is an adjacent but different condition.",
+          "to a slug with no live page. The `find_orphans` tool lists them with " +
+          "`dead_links`.",
         collector: "usage-shape",
       });
     }

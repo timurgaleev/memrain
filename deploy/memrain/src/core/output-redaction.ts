@@ -15,6 +15,7 @@
  * MAX_RESPONSE_CHARS scanned or MAX_FIELDS strings is replaced with
  * OUTPUT_LIMIT_MARKER instead of being returned unscanned.
  */
+import { keyMarkers } from "./secret-marker-key.ts";
 import {
   type EchoDictionary,
   scanSecrets,
@@ -73,6 +74,7 @@ class Redactor {
   readonly findings: SecretFinding[] = [];
   readonly echo: EchoDictionary = new Map();
   limited = 0;
+  rekeyed = false;
   private chars = 0;
   private fields = 0;
   /** Scanned strings and the echo dictionary size when they were scanned. */
@@ -97,7 +99,14 @@ class Redactor {
     this.chars += text.length;
     const r = scanSecrets(text, this.allow, { echo: this.echo, highEntropy: this.highEntropy });
     for (const f of r.findings) this.findings.push(f);
-    return r.text;
+    return this.keyed(r.text);
+  }
+
+  /** A marker stored before markers were keyed is shown keyed, also while the restamp still runs. */
+  private keyed(text: string): string {
+    const out = keyMarkers(text);
+    if (out !== text) this.rekeyed = true;
+    return out;
   }
 
   private scanKey(key: string): string {
@@ -108,7 +117,7 @@ class Redactor {
     this.chars += key.length;
     const r = scanSecrets(key, this.allow, { echo: this.echo, highEntropy: this.highEntropy });
     for (const f of r.findings) this.findings.push(f);
-    return r.text;
+    return this.keyed(r.text);
   }
 
   put(holder: Holder, key: string | number, v: unknown, depth: number, identity: boolean): void {
@@ -178,7 +187,7 @@ export function redactToolResult<T extends RedactableResult>(result: T, allow: R
   });
   redactor.finishEchoes();
   const count = redactor.findings.length;
-  if (count === 0 && redactor.limited === 0) return result;
+  if (count === 0 && redactor.limited === 0 && !redactor.rekeyed) return result;
   const content = blocks.map(({ block, wrapper, json }) => {
     if (block.type !== "text") return block;
     const value = wrapper[0];

@@ -1,7 +1,8 @@
 /**
  * Per-request search outcomes, rolled up into the existing search_telemetry
  * table under the reserved mode {@link SEARCH_OUTCOME_TELEMETRY_MODE}: no new
- * table, no new column. Each hybrid search lands in exactly one of five buckets:
+ * table, no new column. Each hybrid search, `recall` and `context_pack` call
+ * lands in exactly one of five buckets:
  *   - normal:           hits, every arm answered, nothing failed open
  *   - recovered:        hits with every retrieval arm intact after an optional
  *                       stage failed open (exact query cache read, expansion)
@@ -29,7 +30,10 @@ export const SEARCH_OUTCOME_KINDS = [
 ] as const;
 export type SearchOutcomeKind = (typeof SEARCH_OUTCOME_KINDS)[number];
 
-export const SEARCH_QUERY_FAMILIES = ["broad_unfiltered", "broad_source_scoped", "narrowed_filtered"] as const;
+/** The shapes of a hybrid search, then the two reads that answer without one. */
+export const SEARCH_QUERY_FAMILIES = [
+  "broad_unfiltered", "broad_source_scoped", "narrowed_filtered", "recall", "context_pack",
+] as const;
 export type SearchQueryFamily = (typeof SEARCH_QUERY_FAMILIES)[number];
 
 const LATENCY_BUCKETS = ["le_100", "le_500", "le_2000", "le_8000", "gt_8000"] as const;
@@ -123,7 +127,7 @@ export interface SearchOutcomeTelemetryRow {
   sumMs?: number;
 }
 
-/** One record → bounded rows (at most ~40 distinct intents a day). */
+/** One record → bounded rows (at most ~50 distinct intents a day). */
 export function encodeSearchOutcomeRows(record: SearchOutcomeRecord): SearchOutcomeTelemetryRow[] {
   const ms = Math.max(0, Math.round(record.latency_ms));
   const rows: SearchOutcomeTelemetryRow[] = [

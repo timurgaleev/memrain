@@ -213,14 +213,22 @@ describe("two members, the second reading only their own source", () => {
     const get = async (slug: string, who: string) => (await dispatchTool(storage, { name: "page_get", arguments: { slug } }, { authInfo: as(who) })).content[0]!.text;
     try {
       const missing = (await get("synthesis/none", "second")).replaceAll("synthesis/none", "<p>");
-      for (const slug of built) {
-        expect(await get(slug, "owner")).toContain("Carol designs");
-        expect((await get(slug, "second")).replaceAll(slug, "<p>")).toBe(missing);
-      }
+      const stayClosed = async () => {
+        for (const slug of built) {
+          const { suggestion, ...answer } = JSON.parse((await get(slug, "second")).replaceAll(slug, "<p>")) as { suggestion?: string };
+          expect(answer).toEqual(JSON.parse(missing));
+          // A hint may name another page they can open, never one built before.
+          const named = suggestion?.match(/`([^`]+)`/)?.[1];
+          if (named) expect(JSON.parse(await get(named, "second"))).not.toHaveProperty("error");
+          for (const closed of [...built, "<p>"]) expect(suggestion ?? "").not.toContain(closed);
+        }
+      };
+      for (const slug of built) expect(await get(slug, "owner")).toContain("Carol designs");
+      await stayClosed();
       expect(await get("people/carol", "second")).toContain("garden project");
       expect(await outcome(storage)).toEqual(NARROWED);
       // Its history still holds the earlier text, so a rewrite from what its readers may see does not open it.
-      for (const slug of built) expect((await get(slug, "second")).replaceAll(slug, "<p>")).toBe(missing);
+      await stayClosed();
     } finally {
       await e0("DELETE FROM collection_grants WHERE grantee_kind = 'group'");
     }

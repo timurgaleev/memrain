@@ -57,11 +57,13 @@ export async function runEvalTakesQuality(opts: EvalTakesQualityOptions): Promis
     console.error("memrain eval takes-quality: a paid run needs --out <run dir> (use --dry-run to price it first)");
     return 2;
   }
-  const load = opts.loadTakes ?? (async (n: number) => {
-    const storage = new Storage(loadConfig(opts.configPath));
-    return withStorage(storage, () => sampleTakes(storage.engine(), n));
-  });
-  const takes = await load(limit);
+  if (opts.loadTakes) return judgeTakes(opts, await opts.loadTakes(limit), maxUsd);
+  // The brain stays open for the whole run: the judge's calls are held and booked in its spend wallet.
+  const storage = new Storage(loadConfig(opts.configPath));
+  return withStorage(storage, async () => judgeTakes(opts, await sampleTakes(storage.engine(), limit), maxUsd));
+}
+
+async function judgeTakes(opts: EvalTakesQualityOptions, takes: TakeSample[], maxUsd: number): Promise<number> {
   if (opts.dryRun) {
     const worst = takes.reduce((sum, t) => sum + (worstCaseUsd({
       operation: "takes-quality", model: DEFAULT_HAIKU_MODEL, worstCase: { input: JUDGE_SYSTEM + judgePrompt(t), maxOutputTokens: JUDGE_MAX_TOKENS },

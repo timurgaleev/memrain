@@ -67,7 +67,7 @@ export interface EntityAnchorOptions {
   onError?: (error: unknown) => void;
 }
 
-const identSql = (expr: string) => `btrim(regexp_replace(lower(${expr}), '[^[:alnum:]]+', ' ', 'g'))`;
+const identSql = (expr: string) => `btrim(regexp_replace(lower(memrain_fold_accents(${expr})), '[^[:alnum:]]+', ' ', 'g'))`;
 
 function containsRun(haystack: string[], needle: string[]): boolean {
   for (let i = 0; i + needle.length <= haystack.length; i++) {

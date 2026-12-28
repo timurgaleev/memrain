@@ -130,6 +130,9 @@ export async function setPageAliases(
  * `excludeSlug` in SQL; it pulls up to 2 live claimants and only resolves
  * when there is exactly one and it isn't the source.
  *
+ * A contact page (a `contacts` source) repeats the addresses of the person page
+ * it stands for, so it claims an alias only where no other page does.
+ *
  * Pre-migration-034 brains (no `page_aliases` table) return null; any OTHER
  * DB error rethrows so a real fault never silently degrades to a wrong-slug
  * fuzzy match.
@@ -139,6 +142,8 @@ export async function resolveAliasUnique(
   aliasNorm: string,
   excludeSlug: string,
   sourceIds?: string[],
+  /** ` AND` test from code over `pa.slug`: a page closed to the reader neither resolves nor collides. */
+  andOpen = "",
 ): Promise<string | null> {
   if (!isIndexableAlias(aliasNorm)) return null;
   try {
@@ -148,16 +153,17 @@ export async function resolveAliasUnique(
     // tenant's declared alias can neither collide nor resolve. Omitted ->
     // unscoped (whole-brain).
     const scopeFilter = andSourceScope("pa.source_id", sourceIds, params);
-    const r = await storage.engine().query<{ slug: string }>(
-      `SELECT pa.slug AS slug
+    const r = await storage.engine().query<{ slug: string; contact: boolean }>(
+      `SELECT pa.slug AS slug, EXISTS (SELECT 1 FROM sources s WHERE s.id = pa.source_id AND s.kind = 'contacts') AS contact
          FROM page_aliases pa
          JOIN pages p ON p.slug = pa.slug AND p.deleted_at IS NULL
-        WHERE pa.alias_norm = $1${scopeFilter}
-        LIMIT 2`,
+        WHERE pa.alias_norm = $1${scopeFilter}${andOpen}
+        ORDER BY contact LIMIT 2`,
       params,
     );
-    if (r.rows.length !== 1) return null; // miss or collision
-    const only = r.rows[0]!.slug;
+    const [first, second] = r.rows;
+    if (first === undefined || (second !== undefined && second.contact === first.contact)) return null; // miss or collision
+    const only = first.slug;
     return only === excludeSlug ? null : only;
   } catch (e) {
     if (isUndefinedTableError(e)) return null; // pre-034 brain — degrade

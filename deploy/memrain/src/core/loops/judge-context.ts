@@ -40,7 +40,7 @@ import type { FolderAccess } from "../folder-access.ts";
 import { andFolderPage, andFolderSlug, folderClosedRows } from "../folder-access.ts";
 import { andSourceScope } from "../source-scope.ts";
 import { closedPageSlugs } from "../owner-only.ts";
-import { modelReadablePageSql } from "../model-read-opt-out.ts";
+import { factSourceOptOutSql, modelReadablePageSql } from "../model-read-opt-out.ts";
 import { listFacts } from "../facts.ts";
 import { Storage } from "../storage.ts";
 import { notDiaryPageSql } from "./store.ts";
@@ -344,7 +344,11 @@ async function personFacts(engine: Engine, slug: string, reader: JudgeReader): P
       ...(reader.readSources !== undefined ? { sourceIds: reader.readSources } : {}),
       ...(reader.remote ? { visibility: ["world"], excludeDiary: true } : {}),
     });
-    const closed = await folderClosedRows(engine, "fact", facts.map(f => String(f.id)));
+    const closed = new Set(await folderClosedRows(engine, "fact", facts.map(f => String(f.id))));
+    const optedOut = await engine.query<{ id: string }>(
+      // scope: upstream the facts the reader's own scoped read returned; this only drops some
+      `SELECT f.id::text AS id FROM entity_facts f WHERE f.id = ANY($1::bigint[]) AND ${factSourceOptOutSql("f")}`, [facts.map(f => f.id)]);
+    for (const row of optedOut.rows) closed.add(row.id);
     return facts.filter(f => !closed.has(String(f.id))).map(f => flat(f.fact).slice(0, 120));
   } catch {
     // A slug listFacts refuses (an unusual page name) has no facts to add.

@@ -323,13 +323,13 @@ describe("every invoke site carries a label", () => {
     expect(rows[0]!.spend_cents).toBeCloseTo(0.2, 6);
   });
 
-  it("query expansion — a failed call books its attempt before failing open", async () => {
+  it("query expansion — a failed call books its attempt and says it failed", async () => {
     const client = {
       send: mock(async () => {
         throw new Error("bedrock 503");
       }),
     } as unknown as BedrockRuntimeClient;
-    expect(await expandQuery("memrain master plan", { client })).toEqual([]);
+    await expect(expandQuery("memrain master plan", { client })).rejects.toThrow("bedrock 503");
     const rows = await ledger();
     expect(rows).toHaveLength(1);
     expect(rows[0]!.operation).toBe("query-expansion");

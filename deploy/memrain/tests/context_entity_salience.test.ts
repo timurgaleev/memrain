@@ -5,6 +5,7 @@ import { describe, expect, it } from "bun:test";
 import {
   extractCandidates,
   extractCandidatesFromWindow,
+  lowercaseNamesOfWindow,
   MAX_CANDIDATES,
   type WindowTurn,
 } from "../src/core/context/entity-salience.ts";
@@ -42,6 +43,24 @@ describe("extractCandidates", () => {
   it("keeps a soft common word seen capitalized mid-sentence", () => {
     const out = extractCandidates("I love Apple products from Apple.");
     expect(out.map((c) => c.query)).toContain("Apple");
+  });
+
+  it("tries the name behind a sentence opener too, and keeps the whole run", () => {
+    const q = (text: string) => extractCandidates(text).map((c) => c.query);
+    expect(q("Did Dana ever hear back?")).toEqual(["Did Dana", "Dana"]);
+    expect(q("Will Reed called.")).toContain("Will Reed");
+    expect(q("On Monday we start.")).not.toContain("Monday");
+  });
+
+  it("finds a lowercase name only when it is known and the turn is typed without capitals", () => {
+    const known = new Set(["dana", "dana reed", "mark"]);
+    const q = (text: string) => extractCandidates(text, known).map((c) => c.query);
+    expect(q("did dana's memo arrive?")).toEqual(["dana"]);
+    expect(q("ask dana reed about it")).toEqual(["dana reed"]);
+    expect(q("did someone send it?")).toEqual([]);
+    expect(q("mark the task as done")).toEqual([]);
+    expect(q("Tell Priya that dana is a word here")).not.toContain("dana");
+    expect(lowercaseNamesOfWindow([{ role: "user", text: "Tell Priya about dana" }])).toEqual([]);
   });
 
   it("drops pure numbers and single chars", () => {

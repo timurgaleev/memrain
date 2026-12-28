@@ -202,6 +202,8 @@ function snapshotForCaller(auth: AuthInfo, raw: unknown): AgentAuthority | null 
     return null;
   }
   if (snap.clientId !== auth.clientId || snap.spender !== auth.clientId) return null;
+  // The answer was read as that member, or as a client of no one; whoever holds the client now may see less.
+  if (snap.memberId !== undefined && snap.memberId !== (auth.memberId ?? null)) return null;
   const read = effectiveReadSourceIds(auth);
   if (!read || !sameList(read, snap.readSourceIds)) return null;
   if ((auth.sourceId ?? null) !== snap.sourceId) return null;

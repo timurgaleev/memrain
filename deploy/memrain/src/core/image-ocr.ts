@@ -21,7 +21,8 @@
  *     back, never written into the page (the page says it was held and names
  *     the families matched, never the text). What is written is stored as
  *     outside text like every folder page (secret scan, neutralized).
- *   - A failed call leaves the image unread; the next sync tries again.
+ *   - A failed call leaves the image unread; a later sync tries again, after a
+ *     longer wait each time (folder-source.ts), or at once when the file changes.
  */
 import type { Engine } from "./engine/interface.ts";
 import { brainDailyCapUsd, daySpendUsd, isBudgetRefusal, runWithSpendClient } from "./budget.ts";

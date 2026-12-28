@@ -63,6 +63,15 @@ describe("renamePage", () => {
     expect(acmeOut.some((l) => (l as { target_slug: string }).target_slug === "people/robert")).toBe(true);
   });
 
+  // Value: protects=a renamed conversation is not read and paid for again; fails_when=the record of the revision the
+  // loops extractor read goes with the old name.
+  it("keeps what the loops extractor read of the page", async () => {
+    const p = await putPage(storage, { slug: "calls/intro", type: "call", allowAdHocType: true, markdown_body: "Ana: I will send it." });
+    await storage.engine().query(`INSERT INTO loop_extract_scans (source_id, page_slug, content_hash, outcome) VALUES ('default', 'calls/intro', $1, 'empty')`, [p.content_hash]);
+    await renamePage(storage, "calls/intro", "calls/first-call");
+    expect((await storage.engine().query(`SELECT page_slug, content_hash FROM loop_extract_scans`)).rows).toEqual([{ page_slug: "calls/first-call", content_hash: p.content_hash }]);
+  });
+
   it("is a no-op when the target slug already exists", async () => {
     await putPage(storage, { slug: "a", type: "note" });
     await putPage(storage, { slug: "b", type: "note" });

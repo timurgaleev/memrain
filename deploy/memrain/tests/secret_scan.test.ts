@@ -162,6 +162,16 @@ describe("scanSecrets", () => {
     }
   });
 
+  it("scans a long line of escaped assignments that never open a value in bounded time", () => {
+    const line = "token%3D".repeat(32_768);
+    const times = [0, 1, 2].map(() => {
+      const t = performance.now();
+      expect(scanSecrets(line).text).toBe(line);
+      return performance.now() - t;
+    });
+    expect(Math.min(...times)).toBeLessThan(1000);
+  });
+
   it("stays linear on adversarial text", () => {
     const time = (n: number) => {
       const s = `${"AKIA".repeat(n)}${"-----BEGIN ".repeat(n / 4)}${"memex_at_".repeat(n / 4)}${"x".repeat(n)}`;
@@ -349,14 +359,6 @@ describe("the other writes", () => {
     expect((await auditRows("secret-redacted")).map((r) => r.source_ref)).toContain("timeline:notes/day");
   });
 
-  it("redacts a hot memory fact", async () => {
-    const { recordHotFact, listHotFacts } = await import("../src/core/hot_memory.ts");
-    await recordHotFact(storage, { entity_slug: "people/ops", fact: `token ${GH}` });
-    const rows = await listHotFacts(storage, "people/ops");
-    expect(rows[0]!.fact).not.toContain(GH);
-    expect((await auditRows("secret-redacted"))[0]!.source_ref).toBe("hot:people/ops");
-  });
-
   it("redacts a chronicle event projection", async () => {
     const { upsertEventProjection } = await import("../src/core/chronicle.ts");
     await putPage(storage, { slug: "notes/depth", markdown_body: "depth" });
@@ -400,18 +402,16 @@ describe("the other writes", () => {
   it("audits a rejected write before refusing it, on every path", async () => {
     process.env.MEMRAIN_SECRET_SCAN_DISPOSITION = "reject";
     const { addFact } = await import("../src/core/facts.ts");
-    const { recordHotFact } = await import("../src/core/hot_memory.ts");
     const { putRawData } = await import("../src/core/raw-data.ts");
     await expect(putPage(storage, { slug: "notes/nope", markdown_body: "ok", title: `t ${AWS}` })).rejects.toMatchObject({ code: "invalid_params" });
     await expect(addFact(storage, { entity_slug: "people/ops", fact: `k ${AWS}` })).rejects.toMatchObject({ code: "invalid_params" });
-    await expect(recordHotFact(storage, { entity_slug: "people/ops", fact: `k ${GH}` })).rejects.toMatchObject({ code: "invalid_params" });
     await expect(putRawData(storage, "notes/nope", "http", { h: GH })).rejects.toMatchObject({ code: "invalid_params" });
     const facts = await storage.engine().query(`SELECT 1 FROM entity_facts`);
     expect(facts.rows).toHaveLength(0);
     const audit = await auditRows("secret-rejected");
-    expect(audit.map((a) => a.source_ref).sort()).toEqual(["fact:people/ops", "hot:people/ops", "notes/nope", "notes/nope#http"]);
+    expect(audit.map((a) => a.source_ref).sort()).toEqual(["fact:people/ops", "notes/nope", "notes/nope#http"]);
     for (const a of audit) {
-      expect(a.summary).toMatch(/^(aws-access-key|github-token):[0-9a-f]{16}$/);
+      expect(a.summary).toMatch(/^(aws-access-key|github-token):k:[0-9a-f]{16}$/);
       expect(a.summary).not.toContain(AWS);
     }
   });

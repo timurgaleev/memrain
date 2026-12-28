@@ -35,6 +35,7 @@ import { answerHeld } from "./helpers/held-deletes.ts";
 import { confirmHeld, keepHeld, RunEnded } from "../src/core/connectors/sync-store.ts";
 import { currentProblems } from "../src/core/notifications/store.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
+import { pageMirrorDocIds } from "../src/core/synthesis/derived-cleanup.ts";
 import { deterministicEmbed } from "./det-embed.ts";
 
 const OWNER = "owner@example.org";
@@ -234,6 +235,41 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect((await e.query("SELECT concept_slug FROM synth_concepts")).rows).toEqual([{ concept_slug: "Hiring" }]);
     expect((await e.query("SELECT 1 FROM pages WHERE slug = 'concepts/hiring'")).rows).toHaveLength(1);
     expect((await e.query("SELECT 1 FROM pages WHERE slug = 'atoms/connector-derived'")).rows).toHaveLength(0);
+  });
+
+  it("finds an atom page written before the origin was stored, by the Source line in its text", async () => {
+    const e = db.storage.engine();
+    const page = await ingest(mailPage("t3", "plainwords"));
+    const doc = (await e.query<{ id: string }>(
+      `SELECT id FROM documents WHERE source_id = 'inbox' AND source_path LIKE 'page://%' LIMIT 1`)).rows[0]!.id;
+    const old = (slug: string, body: string) => putPage(db.storage, { slug, type: "atom", allowAdHocType: true, title: "Atom",
+      markdown_body: body, source_id: "inbox", written_by: "extract-atoms" });
+    await old("atoms/older", `> Distilled\n\nSource: ${doc} (abcdabcdabcdabcd)`);
+    await old("atoms/other", "> Distilled\n\nSource: doc_ffffffffffffffff (abcdabcdabcdabcd)");
+    // Only an atom page counts: a note that quotes the same line is not one.
+    await putPage(db.storage, { slug: "notes/quotes-source", markdown_body: `mine\n\nSource: ${doc} (abcdabcdabcdabcd)`, source_id: "inbox" });
+
+    const result = await hardDeleteConnectorPage(db.storage, scope, { slug: page.slug, reason: "disconnect" });
+    expect(result.counts.atom_pages).toBe(1);
+    expect(result.counts.atom_pages_kept).toBe(0);
+    expect((await e.query("SELECT slug FROM pages WHERE slug IN ('atoms/older', 'atoms/other', 'notes/quotes-source') ORDER BY slug")).rows)
+      .toEqual([{ slug: "atoms/other" }, { slug: "notes/quotes-source" }]);
+  });
+
+  it("a take the gate held from an item goes with it, deleted here or at the provider", async () => {
+    const e = db.storage.engine();
+    const held = async (thread: string) => {
+      const page = await ingest(mailPage(thread, `plain${thread}`));
+      const doc = pageMirrorDocIds(page.slug, "inbox")[0]!;
+      await e.query(
+        `INSERT INTO write_gate_row_holds (kind, source_id, slug, fingerprint, detector_version, payload, reason_families, origin, tier)
+         VALUES ('take', 'inbox', $1, 'f', 'v', '{}'::jsonb, ARRAY['x'], 'external', 'external')`, [doc]);
+      return { page, doc };
+    };
+    const [gone, upstream, kept] = [await held("h1"), await held("h2"), await held("h3")];
+    await hardDeleteConnectorPage(db.storage, scope, { slug: gone.page.slug, reason: "disconnect" });
+    await softDeleteUpstreamPage(db.storage, scope, { slug: upstream.page.slug });
+    expect((await e.query("SELECT slug FROM write_gate_row_holds WHERE kind = 'take'")).rows).toEqual([{ slug: kept.doc }]);
   });
 
   it("keeps an atom page someone edited, and says so in the counts", async () => {
@@ -576,9 +612,11 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(await live([page.slug, part.slug])).toEqual([{ slug: page.slug, deleted: true }, { slug: part.slug, deleted: true }]);
     expect(await versions(page.slug)).toEqual([...before, { written_by: "connector-delete", deleted: true }]);
     expect((await versions(part.slug)).at(-1)).toEqual({ written_by: "connector-delete", deleted: true });
-    // Hidden while deleted, as page_delete leaves a page: out of search, its fence facts gone.
+    // Hidden while deleted, as page_delete leaves a page: out of search, its fence facts retired.
+    const fencedCause = async () => (await e.query<{ cause: string | null }>(
+      "SELECT forgotten_cause AS cause FROM entity_facts WHERE id = $1", [fenced.id])).rows;
     expect((await e.query("SELECT 1 FROM documents WHERE source_id = 'inbox'")).rows).toHaveLength(0);
-    expect((await e.query("SELECT 1 FROM entity_facts WHERE id = $1", [fenced.id])).rows).toHaveLength(0);
+    expect(await fencedCause()).toEqual([{ cause: "page_delete" }]);
     const receipts = (await e.query<{ source_ref: string; summary: string }>(
       "SELECT source_ref, summary FROM ingest_log WHERE source_type = 'connector-delete'")).rows;
     expect(receipts).toHaveLength(1);
@@ -590,6 +628,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     // Recoverable until the purge.
     expect((await restorePage(db.storage, page.slug)).restored).toBe(true);
     expect(await live([page.slug])).toEqual([{ slug: page.slug, deleted: false }]);
+    expect(await fencedCause()).toEqual([{ cause: null }]);
     await softDeleteUpstreamPage(db.storage, scope, { slug: page.slug });
     const purged = await purgeDeletedPages(e, 0);
     expect(purged.slugs.sort()).toEqual([page.slug, part.slug].sort());

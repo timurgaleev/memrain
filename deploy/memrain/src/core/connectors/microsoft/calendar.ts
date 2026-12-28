@@ -18,6 +18,12 @@
  *     the round's state (410, or syncStateNotFound and friends), the adapter
  *     re-lists a fresh window; once through, every stored event of the
  *     calendar it did not touch is missing, and asked about by its id.
+ *   - A first round or a relist can take several runs. Beside its place the
+ *     cursor keeps where the changes are read from (the delta link from before
+ *     a relist; with none, the calendar's events by `lastModifiedDateTime`),
+ *     and every run reads them before it lists on (loadsOld), so a new event
+ *     does not wait for the listing to end. They are only read early: the
+ *     listing's end has them all, so a filter Graph refuses costs nothing else.
  *   - A longer history or keep time chosen later moves the floor back, by a
  *     relist started at once instead of within the week (CalendarReach in
  *     google/calendar.ts), under the backfill caps. The cursor keeps how far
@@ -375,6 +381,10 @@ export function normalizeOutlookEvent(
  * starts; it is left out for a window one view covers. For a calendar listed
  * without a delta, `wholeAt` is when its last listing of the whole window
  * finished, and `recentFrom` where a listing of the recent days alone starts.
+ * `changes` is where the changes are read from in every run a full pass takes:
+ * the delta a relist was begun from, or one without a delta link, which asks
+ * for what was modified from `modifiedFrom` on and keeps in `since` when it
+ * asked, the next one's `modifiedFrom`.
  */
 interface PassState extends ListedWindow {
   v: 1;
@@ -388,6 +398,8 @@ interface PassState extends ListedWindow {
   part?: string;
   recentFrom?: string;
   wholeAt?: string;
+  modifiedFrom?: string;
+  changes?: PassState;
 }
 
 function isoOrNull(v: unknown): string | null | undefined {
@@ -417,8 +429,12 @@ export function parseOutlookCursor(cursor: string | null): PassState | null {
   if (recentFrom === null || wholeAt === null || (raw.recentFrom !== undefined && recentFrom === undefined) || (raw.wholeAt !== undefined && wholeAt === undefined)) return null;
   if (listed === null || part === null || (raw.part !== undefined && (part === undefined || timeMax === null))) return null;
   const link = raw.link === null ? null : isGraphPath(raw.link) ? raw.link : undefined;
-  if (link === undefined || (raw.mode === "delta" && link === null) || (raw.atRest && (raw.mode !== "delta" || link === null))) return null;
-  return { v: 1, mode: raw.mode, timeMin, timeMax, link, atRest: raw.atRest, since, listedAt, ...(part === undefined ? {} : { part }), ...(recentFrom === undefined ? {} : { recentFrom }), ...(wholeAt === undefined ? {} : { wholeAt }), ...listed };
+  const modifiedFrom = raw.modifiedFrom === undefined ? null : isoOrNull(raw.modifiedFrom) ?? null;
+  if (link === undefined || (raw.mode === "delta" && link === null && modifiedFrom === null) || (raw.atRest && (raw.mode !== "delta" || link === null))) return null;
+  // One this version cannot read is only left out: the relist goes on, and its end reads everything.
+  const changes = raw.mode === "full" && isRecord(raw.changes) ? parseOutlookCursor(JSON.stringify(raw.changes)) : null;
+  const kept = changes?.mode === "delta" ? { changes } : {};
+  return { v: 1, mode: raw.mode, timeMin, timeMax, link, atRest: raw.atRest, since, listedAt, ...(part === undefined ? {} : { part }), ...(recentFrom === undefined ? {} : { recentFrom }), ...(wholeAt === undefined ? {} : { wholeAt }), ...listed, ...(modifiedFrom === null ? {} : { modifiedFrom }), ...kept };
 }
 
 function invalid(res: ConnectorResponse, what: string): PageResult {
@@ -433,6 +449,12 @@ function endsBefore(ev: Json, lo: number): boolean {
   return Number.isFinite(at) && at < lo;
 }
 
+/** Whether an event starts after `end`; unknown times do not. */
+function startsAfter(ev: Json, end: string | null): boolean {
+  const start = graphTime(ev.start, ev.isAllDay === true);
+  return start !== null && end !== null && Date.parse(start) > Date.parse(end);
+}
+
 function version(ev: Json): string | null {
   return str(ev.changeKey) ?? str(ev["@odata.etag"]);
 }
@@ -442,6 +464,8 @@ class Adapter implements SyncAdapter {
   private readonly reach: CalendarReach;
   /** Series already fetched this run: two of its occurrences on different pages fetch it once. */
   private readonly seriesDone = new Set<string>();
+  /** Streams whose changes this run has read. */
+  private readonly changesRead = new Set<string>();
 
   /** Widened by a relist in the stream's own cursor, so there is nothing for the older loader to read. */
   readonly older: OlderItems = {
@@ -485,7 +509,20 @@ class Adapter implements SyncAdapter {
     const st: PassState = { v: 1, mode: "full", timeMin, timeMax: this.horizon(), link: null, atRest: false, since, listedAt: null, ...listed };
     const lo = this.windowLo(st);
     const passFrom = new Date(lo).toISOString();
-    return { ...st, passFrom, ...(Date.parse(st.timeMax!) - lo > MAX_VIEW_MS ? { part: passFrom } : {}) };
+    return {
+      ...st, passFrom, ...(Date.parse(st.timeMax!) - lo > MAX_VIEW_MS ? { part: passFrom } : {}),
+      changes: this.modifiedSince(st, this.now() - RECONCILE_CLOCK_MARGIN_MS),
+    };
+  }
+
+  /** The changes since `at` (ms) in the window of `st`, for a pass that has no delta link to read them with. */
+  private modifiedSince({ timeMin, timeMax }: PassState, at: number): PassState {
+    return { v: 1, mode: "delta", timeMin, timeMax, link: null, atRest: false, since: null, listedAt: null, modifiedFrom: new Date(at).toISOString() };
+  }
+
+  /** `next`, begun from the resting `st`, reading its changes from there: its delta link, or, listed without one, when it was last listed. */
+  private from(st: PassState, next: PassState): PassState {
+    return { ...next, changes: st.atRest ? st : this.modifiedSince(next, Date.parse(st.listedAt!) - RECONCILE_CLOCK_MARGIN_MS) };
   }
 
   private firstPass(): PassState {
@@ -520,6 +557,12 @@ class Adapter implements SyncAdapter {
     return this.reach.widens(st, this.through(st));
   }
 
+  /** Before a run lists on, or begins a relist, it reads what changed. */
+  loadsOld(stream: string, cursor: string | null): boolean | undefined {
+    const st = parseOutlookCursor(cursor);
+    return st !== null && (this.resting(st) ? this.relistDue(st) : st.mode === "full") ? this.changesRead.has(stream) : undefined;
+  }
+
   /** Where the part of the window under way ends; null in its last part, or in a window one view covers. */
   private partEnd(st: PassState): string | null {
     if (st.part === undefined || st.timeMax === null) return null;
@@ -530,6 +573,10 @@ class Adapter implements SyncAdapter {
 
   private requestPath(calendarId: string, st: PassState): string {
     if (st.link !== null) return st.link;
+    if (st.modifiedFrom !== undefined) {
+      const base = calendarId === "primary" ? "/v1.0/me/calendar" : calendarBase(calendarId);
+      return `${base}/events?${new URLSearchParams({ $filter: `lastModifiedDateTime ge ${st.modifiedFrom}` }).toString()}`;
+    }
     const end = this.partEnd(st);
     const q = new URLSearchParams({
       startDateTime: st.part ?? st.recentFrom ?? new Date(this.windowLo(st)).toISOString(),
@@ -565,11 +612,14 @@ class Adapter implements SyncAdapter {
   async page({ client, stream, cursor, budget }: Parameters<SyncAdapter["page"]>[0]): Promise<PageResult> {
     const calendarId = this.calendars.get(stream);
     if (calendarId === undefined) throw new Error(`outlook calendar adapter has no stream ${stream}`);
-    const prefer = this.pagePrefer(budget);
-    let st = parseOutlookCursor(cursor) ?? this.firstPass();
+    let st = parseOutlookCursor(cursor);
+    if (st === null) {
+      st = this.firstPass();
+      this.changesRead.add(stream);
+    }
     const listed = calendarId !== "primary";
     if (this.relistDue(st)) {
-      st = this.relist(st);
+      st = this.from(st, this.relist(st));
     } else if (listed && this.resting(st)) {
       // A listed calendar rests between passes; within the hour nothing is asked.
       if (this.now() - Date.parse(st.listedAt!) < LIST_EVERY_MS) {
@@ -577,11 +627,40 @@ class Adapter implements SyncAdapter {
         const reached = this.reach.listedFrom(st, true);
         return { ok: true, items: [], deletions: [], checkpoint: reached.listedFrom === st.listedFrom ? null : JSON.stringify({ ...st, ...reached }), done: true };
       }
-      st = this.nextListing(st);
+      st = this.from(st, this.nextListing(st));
+      this.changesRead.add(stream);
     }
+    if (st.mode === "full" && !this.changesRead.has(stream)) return this.changesPage(client, stream, calendarId, st, budget);
+    const res = await this.passPage(client, calendarId, st, budget);
+    if (res !== "lost") return res;
+    this.changesRead.add(stream);
+    return await this.passPage(client, calendarId, this.relist(st), budget) as PageResult;
+  }
+
+  /** One page of what changed since the full pass `st` began, or since the last run read it. */
+  private async changesPage(client: ConnectorClient, stream: string, calendarId: string, st: PassState, budget: ItemBudget | undefined): Promise<PageResult> {
+    // A pass begun before the changes were kept: what it began with is a day back, or when the relist says.
+    const { changes = this.modifiedSince(st, st.since === null ? this.now() - DAY_MS : Date.parse(st.since)), ...listing } = st;
+    const asked = changes.link === null ? { ...changes, since: new Date(this.now() - RECONCILE_CLOCK_MARGIN_MS).toISOString() } : changes;
+    const res = await this.passPage(client, calendarId, asked, budget);
+    if (res === "lost") {
+      // The listing reads everything anyway, so it goes on.
+      this.changesRead.add(stream);
+      return { ok: true, items: [], deletions: [], checkpoint: JSON.stringify({ ...listing, changes: this.modifiedSince(st, this.now() - DAY_MS) }), done: false };
+    }
+    if (!res.ok || res.checkpoint === null) return res;
+    if (res.done) this.changesRead.add(stream);
+    return { ...res, checkpoint: JSON.stringify({ ...listing, changes: parseOutlookCursor(res.checkpoint) }), done: false };
+  }
+
+  /** One page of the pass `st` stands in; "lost" when Graph no longer reads changes from where it stands. */
+  private async passPage(client: ConnectorClient, calendarId: string, st: PassState, budget: ItemBudget | undefined): Promise<PageResult | "lost"> {
+    const prefer = this.pagePrefer(budget);
+    const listed = calendarId !== "primary";
     let res = await graphGet(client, this.requestPath(calendarId, st), { prefer, maxBytes: GRAPH_MAX_RESPONSE_BYTES });
+    if (st.mode === "delta" && (isSyncStateLost(res) || (st.modifiedFrom !== undefined && (res.status === 400 || res.class === "forbidden")))) return "lost";
     if (st.link !== null && isSyncStateLost(res)) {
-      st = this.relist(st);
+      st = { ...this.relist(st), ...(st.changes === undefined ? {} : { changes: st.changes }) };
       res = await graphGet(client, this.requestPath(calendarId, st), { prefer, maxBytes: GRAPH_MAX_RESPONSE_BYTES });
     }
     if (res.status === 404 && calendarId !== "primary") return this.calendarGone(calendarId);
@@ -621,6 +700,8 @@ class Adapter implements SyncAdapter {
         seen.push(itemKey(calendarId, id));
         continue;
       }
+      // Past the window's end: the calendar view does not list it yet.
+      if (st.modifiedFrom !== undefined && startsAfter(ev, st.timeMax)) continue;
       items.push(this.renderItem(calendarId, ev, version(ev)));
     }
     for (const seriesId of touchedSeries) {
@@ -649,6 +730,9 @@ class Adapter implements SyncAdapter {
       if (next === null) return invalid(res, "calendar view delta (next link off Graph or too long)");
       return { ok: true, items: written, ...gone, seen, checkpoint: JSON.stringify({ ...st, link: next, atRest: false }), done: false };
     }
+    if (st.modifiedFrom !== undefined) {
+      return { ok: true, items: written, ...gone, seen, checkpoint: JSON.stringify({ ...st, link: null, since: null, modifiedFrom: st.since }), done: true };
+    }
     const partEnd = this.partEnd(st);
     if (partEnd !== null) {
       return { ok: true, items: written, ...gone, seen, checkpoint: JSON.stringify({ ...st, link: null, part: partEnd }), done: false };
@@ -658,7 +742,7 @@ class Adapter implements SyncAdapter {
       ? { prefix: `${calendarKey(calendarId)}:`, unseenSince: st.since, activeSince: st.passFrom ?? new Date(lo).toISOString() }
       : null;
     const through = { items: written, ...gone, seen, cleared: [`calendar:${calendarKey(calendarId)}`], ...(reconcile ? { reconcile } : {}) };
-    const { part: _part, passFrom, recentFrom, wholeAt, listedFrom: _listed, ...pass } = st;
+    const { part: _part, passFrom, recentFrom, wholeAt, listedFrom: _listed, changes: _changes, ...pass } = st;
     const reached: ListedWindow = !full || recentFrom !== undefined ? this.reach.listedFrom(st, true) : passFrom === undefined ? {} : { listedFrom: passFrom };
     if (listed) {
       const listedAt = new Date(this.now()).toISOString();

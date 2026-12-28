@@ -8,7 +8,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
 import { extractAll } from "../src/core/extract.ts";
-import { entityId, extractEntities, TEXT_ENTITY_TYPES } from "../src/core/entities.ts";
+import { findBacklinks } from "../src/core/backlinks.ts";
+import { countSharedEntityRows, entityId, extractEntities, TEXT_ENTITY_TYPES } from "../src/core/entities.ts";
 import { codeDefs, codeIndexReadiness } from "../src/core/code-graph.ts";
 
 let tmp: string;
@@ -163,5 +164,35 @@ describe("extractAll", () => {
     expect(r.documents).toBe(0); // doc with no chunks is skipped before increment
     expect(r.chunks).toBe(0);
     expect(r.errors).toEqual([]);
+  });
+});
+
+describe("names with letters outside a-z", () => {
+  const ANNA = "\u0410\u043D\u043D\u0430";
+  const OLEG = "\u041E\u043B\u0435\u0433";
+
+  it("two names get two rows, and a row stored before keeps its id", async () => {
+    const db = storage.raw();
+    // Both names shared one row; Anna's name was stored first.
+    await db.exec(`
+      INSERT INTO documents (id, source_path, title) VALUES ('d1', '/vault/a.md', 'A'), ('d2', '/vault/b.md', 'B'), ('d3', '/vault/c.md', 'C');
+      INSERT INTO chunks (id, document_id, chunk_index, content) VALUES
+        ('d1c0', 'd1', 0, 'met [[${ANNA}]]'), ('d2c0', 'd2', 0, 'met [[${OLEG}|him]]'), ('d3c0', 'd3', 0, 'met [[${OLEG}]]');
+      INSERT INTO entities (id, type, name) VALUES ('ent_wikilink_x', 'wikilink', '${ANNA}');
+      INSERT INTO entity_mentions (chunk_id, entity_id, surface_form) VALUES
+        ('d1c0', 'ent_wikilink_x', '[[${ANNA}]]'), ('d2c0', 'ent_wikilink_x', '[[${OLEG}|him]]');`);
+    expect(await countSharedEntityRows(db)).toBe(1);
+    // Read before anything is indexed again: the shared row answers each name with its own pages.
+    expect((await findBacklinks(storage, ANNA)).map((h) => h.documentId)).toEqual(["d1"]);
+
+    expect((await extractAll(storage)).errors).toEqual([]);
+    const rows = await db.query<{ id: string; name: string }>("SELECT id, name FROM entities ORDER BY id");
+    expect(rows.rows).toEqual([
+      { id: "ent_wikilink_x", name: ANNA },
+      { id: entityId("wikilink", OLEG), name: OLEG },
+    ]);
+    expect(await countSharedEntityRows(db)).toBe(0);
+    expect((await findBacklinks(storage, ANNA)).map((h) => h.documentId)).toEqual(["d1"]);
+    expect((await findBacklinks(storage, OLEG)).map((h) => h.documentId).sort()).toEqual(["d2", "d3"]);
   });
 });

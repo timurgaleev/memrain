@@ -44,6 +44,7 @@ import {
   InvalidTokenError,
   OAuthProvider,
   patGrantView,
+  holdGrantSources,
   resolvePatGrant,
   unboundAllowed,
   validateTokenEndpointAuthMethod,
@@ -776,6 +777,7 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
       // JSONB params are JS objects, never pre-stringified (double-encode bug class).
       // The key and its collections scope land together (in legacy mode the scope records nothing).
       const { inserted, scope } = await engine.transaction(async (tx) => {
+        await holdGrantSources(tx, grant.sourceGrant);
         const inserted = await tx.query<{ id: number | string }>(
           // A re-minted name keeps its predecessor's daily cap (spend is booked
           // under the name).

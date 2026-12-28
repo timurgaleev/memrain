@@ -77,6 +77,8 @@ export interface CorrectCaller {
   remote: boolean;
   /** The caller's single write source; undefined = unscoped (operator). */
   writeSource: string | undefined;
+  /** The sources it reads; undefined = every one. The owner decides rules proposed in any of them. */
+  readSources: string[] | undefined;
 }
 
 /** The fact a correction names, read in the caller's write scope. */
@@ -227,10 +229,11 @@ async function readReplay(engine: Engine, caller: CorrectCaller, input: CorrectI
 async function readRuleFor(engine: Engine, caller: CorrectCaller, scope: RuleScope, name: string): Promise<RuleRow | null> {
   // The owner reads any author's rule; anyone else only its own ($3 = null means any author).
   const params: unknown[] = [scope, name, caller.owner ? null : caller.principal];
+  const sources = caller.owner ? caller.readSources : caller.writeSource !== undefined ? [caller.writeSource] : undefined;
   const r = await engine.query<RuleRow>(
-    // scope: the caller's write source via andSourceScope (the unscoped operator: every source)
+    // scope: the owner's read sources, anyone else's write source, via andSourceScope (the unscoped operator: every source)
     `SELECT ${COLUMNS} FROM standing_rules
-      WHERE scope = $1 AND name = $2 AND ($3::text IS NULL OR author = $3::text)${andSourceScope("source_id", caller.writeSource !== undefined ? [caller.writeSource] : undefined, params)}
+      WHERE scope = $1 AND name = $2 AND ($3::text IS NULL OR author = $3::text)${andSourceScope("source_id", sources, params)}
       ORDER BY (status IN ('proposed', 'active')) DESC, id DESC LIMIT 1`,
     params,
   );

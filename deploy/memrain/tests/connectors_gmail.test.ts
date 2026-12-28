@@ -16,6 +16,8 @@ import { storageEngines } from "./helpers/storage-engines.ts";
 import { fixtureMessages, GMAIL_FIXTURES, gmailFetch, listCalls, plainMessage, threadCalls, type GmailWorld, type RawMessage } from "./helpers/gmail-fake.ts";
 import { GOOGLE_ACCESS_TOKEN } from "./helpers/google-calendar-fake.ts";
 import { LEAKED_TOKEN } from "./github-recorded.ts";
+import { addOwnerTables, NO_TABLES, OWNER_TABLES, ownerTables } from "./helpers/owner-tables.ts";
+import { purgeDeletedPages } from "../src/core/pages-purge.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { putPage } from "../src/core/pages.ts";
 import { kekFromBytes } from "../src/core/connectors/vault.ts";
@@ -243,6 +245,39 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
+  // Value: protects=a thread moved back from the bin is the same page, with the tables its owner added; fails_when=the
+  // connector's write over its own deleted page starts a new one, or a purged page's tables come back.
+  it("a thread back from the bin has its owner's facts and takes again, unless the page was purged", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const id = await connected(db.storage);
+      const w = world();
+      await run(db.storage, w, id);
+      await addOwnerTables(db.storage, SLUG_E);
+      expect(await ownerTables(db.storage, SLUG_E)).toEqual(OWNER_TABLES);
+      let at = 120000;
+      const move = async (to: "TRASH" | "INBOX") => {
+        const from = String(at);
+        const message = { id: "18c0e1", threadId: "18c0e1", labelIds: [to] };
+        w.messages = w.messages.map(m => (m.id === "18c0e1" ? { ...m, labelIds: [to] } : m));
+        at += 100;
+        const history = [{ id: String(at - 1), ...(to === "TRASH" ? { labelsAdded: [{ message, labelIds: ["TRASH"] }] } : { labelsRemoved: [{ message, labelIds: ["TRASH"] }] }) }];
+        w.history = start => (start === from ? { status: 200, body: { history, historyId: String(at) } } : { status: 200, body: { historyId: String(at) } });
+        await run(db.storage, w, id, ENV, T0 + (at - 120000) * 60_000);
+      };
+      await move("TRASH");
+      expect(await ownerTables(db.storage, SLUG_E)).toBeNull();
+      await move("INBOX");
+      expect(await ownerTables(db.storage, SLUG_E)).toEqual(OWNER_TABLES);
+
+      await move("TRASH");
+      await purgeDeletedPages(e, 0, undefined, { slugs: [SLUG_E] });
+      await move("INBOX");
+      expect(await ownerTables(db.storage, SLUG_E)).toEqual(NO_TABLES);
+    } finally { await db.close(); }
+  });
+
   it("a thread whose first message is deleted moves to its new slug and leaves no page behind with the deleted text", async () => {
     const db = await open();
     try {
@@ -369,6 +404,54 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(cur.historyId).toBe("150000");
       expect(cur.walk).toBeNull();
       expect(await count(e, `SELECT count(*)::int AS n FROM pages WHERE source_id = $1 AND slug LIKE 'mail/%'`, [SOURCE])).toBe(4);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=mail deleted while Google had dropped the history leaves the brain once the mailbox shows it gone,
+  // and what only left the listing stays; fails_when=the window walked again never asks about what it did not list.
+  it("asks about the stored threads a walk after an expired history did not list", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const id = await connected(db.storage);
+      const w = world({ pageSize: 1 });
+      await run(db.storage, w, id);
+      // A page another service of the account wrote is not mail: the walk says nothing about it.
+      await e.query(`UPDATE pages SET compiled_truth = jsonb_set(compiled_truth, '{connector}', '"calendar"') WHERE slug = (SELECT page_slug FROM connector_items WHERE external_id = '18c0h1')`);
+      w.messages = w.messages.filter(m => m.threadId !== "18c0b1" && m.threadId !== "18c0h1").map(m => (m.threadId === "18c0e1" ? { ...m, labelIds: ["CATEGORY_PROMOTIONS"] } : m));
+      w.history = start => (start === "120000" ? { status: 404, body: GMAIL_FIXTURES.error404History } : "historyEmpty");
+      w.profile = "profileAfterExpiry";
+      const result = await run(db.storage, w, id, ENV, T0 + DAY);
+      expect(result.counts).toMatchObject({ deletions_applied: 1, deletions_held: 2 });
+      const live = (await livePages(e)).rows.map(r => r.slug);
+      expect(live).not.toContain(SLUG_B);
+      expect(live).toContain(SLUG_E);
+      expect(live).toHaveLength(3);
+      expect((await cursorOf(e, id))!.relist).toBeUndefined();
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a star is the owner's way to say "keep this one" about mail the bulk setting leaves out;
+  // fails_when=the label flip is skipped as one that changes no page.
+  it("a star put on a thread the bulk mail setting left out brings it in; taking one away reads nothing", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const id = await connected(db.storage, { mail_tiers: "none" });
+      const w = world();
+      await run(db.storage, w, id);
+      const left = STORED.length - (await livePages(e)).rows.length;
+      expect(left).toBeGreaterThan(0);
+      expect((await livePages(e)).rows.map(r => r.slug)).not.toContain(SLUG_B);
+      const star = (key: "labelsAdded" | "labelsRemoved") => ({ id: "120011", messages: [{ id: "18c0b1", threadId: "18c0b1" }], [key]: [{ message: { id: "18c0b1", threadId: "18c0b1" }, labelIds: ["STARRED"] }] });
+      w.messages = w.messages.map(m => (m.id === "18c0b1" ? { ...m, labelIds: [...m.labelIds, "STARRED"], historyId: "120011" } : m));
+      w.history = start => (start === "120000" ? { status: 200, body: { history: [star("labelsAdded")], historyId: "120012" } } : "historyEmpty");
+      await run(db.storage, w, id, ENV, T0 + DAY);
+      expect((await livePages(e)).rows.map(r => r.slug)).toContain(SLUG_B);
+      w.history = start => (start === "120012" ? { status: 200, body: { history: [star("labelsRemoved")], historyId: "120013" } } : "historyEmpty");
+      w.calls.length = 0;
+      await run(db.storage, w, id, ENV, T0 + 2 * DAY);
+      expect(threadCalls(w)).toEqual([]);
     } finally { await db.close(); }
   });
 

@@ -17,6 +17,7 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { keyMarkers, plainFingerprint } from "./secret-marker-key.ts";
 import type { Engine } from "./engine/interface.ts";
 import { resolveConfigDir } from "./config.ts";
 import { loadKek, unseal, VaultError, type Kek } from "./connectors/vault.ts";
@@ -171,7 +172,7 @@ function readBackup(file: string): BackupBody & { kek_id: string } {
 function entryOpens(row: BackupEntryRow, kek: Kek): boolean {
   try {
     const value = unseal(kek, row, secretStoreAad(row.source_id, row.fingerprint, row.kek_id));
-    return createHash("sha256").update(value, "utf8").digest("hex").slice(0, 16) === row.fingerprint;
+    return plainFingerprint(value) === row.fingerprint;
   } catch {
     return false;
   }
@@ -190,7 +191,8 @@ export async function restoreSecretStoreBackup(engine: Engine, file: string): Pr
       }
       const places = body.occurrences.filter((o) => o.source_id === row.source_id && o.fingerprint === row.fingerprint);
       const held: BackupOccurrenceRow[] = [];
-      for (const o of places) {
+      // A backup made before markers were keyed names them in the old form; the page may hold either.
+      for (const o of places.flatMap((p) => [...new Set([p.marker, keyMarkers(p.marker)])].map((marker) => ({ ...p, marker })))) {
         const page = await tx.query<{ holds: boolean }>(
           `SELECT strpos(CASE $3::text WHEN 'body' THEN p.markdown_body WHEN 'title' THEN COALESCE(p.title, '') ELSE p.compiled_truth::text END, $4) > 0 AS holds
              FROM pages p WHERE p.slug = $1 AND p.source_id = $2 AND p.deleted_at IS NULL

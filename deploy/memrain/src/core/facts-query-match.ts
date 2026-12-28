@@ -4,7 +4,7 @@ import { andSourceScope } from "./source-scope.ts";
 import { factSourceEligibleSql } from "./quarantine.ts";
 import { factRemoteEligibleSql } from "./fact-visibility.ts";
 import { RELAXED_STOPWORDS } from "./search/keyword.ts";
-import { applySlotEnds, buildSlotHistory, deriveSlotEnds, factTypesEnabled, knownAsOfLiveSql, readSlotRows, type SlotReadScope } from "./fact-slots.ts";
+import { applySlotEnds, buildSlotHistory, deriveSlotEnds, factTypesEnabled, knownAsOfLiveSql, readSlotRows, readWithSlotEnds, type SlotReadScope } from "./fact-slots.ts";
 import { slotHistoryDimensions } from "./fact-slot-history.ts";
 import { slugCandidatesForPath } from "./search/page-slug.ts";
 
@@ -23,11 +23,11 @@ export interface QueryFact {
  * The terms a fact is matched on under typed facts: its text, the words of its
  * entity key, and the first word of the key's last segment (`people/ora-lee`
  * adds `ora`, which the key's own `people/ora` token hides). The same
- * expression as migration 229's idx_entity_facts_terms, so the index serves it.
+ * expression as migration 265's idx_entity_facts_terms, so the index serves it.
  */
 export function factTermsSql(f: string): string {
-  return `(to_tsvector('simple'::regconfig, ${f}.fact || ' ' || replace(COALESCE(${f}.entity_slug, ''), '-', ' '))
-    || to_tsvector('simple'::regconfig, COALESCE(substring(${f}.entity_slug from '/([^/-]+)(?:-[^/]*)?$'), '')))`;
+  return `(to_tsvector('simple'::regconfig, memrain_fold_accents(${f}.fact || ' ' || replace(COALESCE(${f}.entity_slug, ''), '-', ' ')))
+    || to_tsvector('simple'::regconfig, memrain_fold_accents(COALESCE(substring(${f}.entity_slug from '/([^/-]+)(?:-[^/]*)?$'), ''))))`;
 }
 
 /** Facts the block shows, and the rows it reads so ended slot values never shorten it. */
@@ -82,29 +82,32 @@ export async function matchQueryFacts(
   const params: unknown[] = [words, minimum];
   const scope = andSourceScope("f.source_id", sourceIds, params);
   const bounded = factBoundsSql("f", bounds, params);
-  const orQuery = words.map((_, i) => `plainto_tsquery('simple', ($1::text[])[${i + 1}])`).join(" || ");
+  const orQuery = words.map((_, i) => `plainto_tsquery('simple', memrain_fold_accents(($1::text[])[${i + 1}]))`).join(" || ");
   const key = "entity_slug, COALESCE(attributed_to, ''), memrain_fact_claim_key(fact)";
   const typed = factTypesEnabled();
   // A history question ("who led X before") keeps the ended values of the slots it names, oldest first.
   const history = typed ? slotHistoryDimensions(query) : [];
-  const result = await engine.query<QueryFact & { source_id: string; slot_dimension: string | null; valid_until: string | null }>(
+  // The word queries and each row's terms are built once: per word and row, a long question cost seconds.
+  const read = async (limit: number) => (await engine.query<QueryFact & { source_id: string; slot_dimension: string | null; valid_until: string | null }>(
     `WITH eligible AS (
-       SELECT f.*, ${typed ? factTermsSql("f") : "to_tsvector('simple', f.fact)"} AS terms FROM entity_facts f
+       SELECT f.*, ${typed ? factTermsSql("f") : "to_tsvector('simple', memrain_fold_accents(f.fact))"} AS terms FROM entity_facts f
         WHERE ${bounded.live} AND f.dimension IS NULL${bounded.window}
           AND ${factSourceEligibleSql("f")}${scope}
           ${remote ? `AND f.visibility = 'world' AND ${factRemoteEligibleSql("f")}` : ""}${andMemberLineage("fact", "f.id")}
+     ), hit AS MATERIALIZED (
+       SELECT * FROM eligible WHERE terms @@ (${orQuery})
+     ), asked AS MATERIALIZED (
+       SELECT plainto_tsquery('simple', memrain_fold_accents(word)) AS q FROM unnest($1::text[]) word
      ), matching AS (
-       SELECT *, (SELECT count(*)::int FROM unnest($1::text[]) word
-                   WHERE terms @@ plainto_tsquery('simple', word)) AS matched
-         FROM eligible WHERE terms @@ (${orQuery})
+       SELECT *, (SELECT count(*)::int FROM asked WHERE terms @@ q) AS matched FROM hit
      ), collapsed AS (
        SELECT DISTINCT ON (${key}) * FROM matching WHERE matched >= $2
         ORDER BY ${key}, written_at DESC, id DESC
      )
      SELECT id AS fact_id, entity_slug, fact, valid_from::text AS valid_from,
             'entity_facts'::text AS follow_up, source_id, slot_dimension, valid_until::text AS valid_until
-       FROM collapsed ORDER BY matched DESC, written_at DESC, id DESC LIMIT ${QUERY_FACTS_READ}`, params,
-  );
+       FROM collapsed ORDER BY matched DESC, written_at DESC, id DESC LIMIT $${params.length + 1}`, [...params, limit],
+  )).rows.map(r => ({ ...r, id: Number(r.fact_id) }));
   // A slot value a later one ended is no longer current, like a lapsed valid_until.
   const slotScope: SlotReadScope = {
     ...(sourceIds !== undefined ? { sourceIds } : {}),
@@ -113,14 +116,15 @@ export async function matchQueryFacts(
   };
   const strip = <T extends { id: number; source_id: string; slot_dimension: string | null; valid_until: string | null; slot_end?: unknown }>(rows: T[]) =>
     rows.map(({ id, source_id: _s, slot_dimension: _d, valid_until: _v, slot_end: _e, ...r }) => ({ ...r, fact_id: id }));
-  const rows = result.rows.map(r => ({ ...r, id: Number(r.fact_id) }));
-  if (history.length === 0) return strip((await applySlotEnds(engine, slotScope, rows, { activeOnly: true })).rows).slice(0, QUERY_FACTS);
+  const current = async () =>
+    strip(await readWithSlotEnds(engine, slotScope, read, { need: QUERY_FACTS, first: QUERY_FACTS_READ, activeOnly: true })).slice(0, QUERY_FACTS);
+  if (history.length === 0) return current();
   // A history question anchors on every matched slot fact, an ended one included: the old value may be the only match.
-  const all = (await applySlotEnds(engine, slotScope, rows, { activeOnly: false })).rows;
+  const all = (await applySlotEnds(engine, slotScope, await read(QUERY_FACTS_READ), { activeOnly: false })).rows;
+  const stints = await slotHistoryRows(engine, slotScope, all, history, bounds);
+  if (stints.length === 0) return current();
   const now = bounds.until !== undefined ? new Date(bounds.until).getTime() : Date.now();
   const shown = strip(all.filter(r => !(r.slot_end && r.slot_end.at.getTime() <= now)));
-  const stints = await slotHistoryRows(engine, slotScope, all, history, bounds);
-  if (stints.length === 0) return shown.slice(0, QUERY_FACTS);
   const listed = new Set(stints.map(f => f.fact_id));
   return [...stints, ...shown.filter(f => !listed.has(f.fact_id))].slice(0, QUERY_FACTS);
 }

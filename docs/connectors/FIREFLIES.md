@@ -92,6 +92,9 @@ outside text; nothing in it is ever acted on.
   pass finds no transcript it had not seen, so a
   meeting added or deleted while the run pages through the list is not
   skipped; a list that keeps changing leaves the window open for the next run.
+- While that window stays open over several runs, each run first lists the last 48
+  hours and stores the new meetings in it, and then goes on with the rest. This
+  costs one more list request a run.
 - A transcript with no summary yet is not stored. Its id and summary status
   are kept; it is fetched again when the listing shows its summary status
   changed, and once 48 hours after the meeting began (it is then stored

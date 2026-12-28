@@ -253,6 +253,32 @@ describe("the source of a take", () => {
   });
 });
 
+// Value: protects=a page switched to "no model reads" takes the facts it gave earlier out of the paid probe, on both
+// fact streams; fails_when=the fact side is read without the opt-out rule the take side has.
+describe("facts of a page that opted out later", () => {
+  it("are not paired with another fact or a take", async () => {
+    await seedDoc("doc_a");
+    await seedTake("tk-bob", "doc_a", "Bob Stone lives in Rome", "people");
+    await engine.query(`INSERT INTO entity_facts (entity_slug, fact, written_by, source_slug) VALUES
+      ('people/bob-stone', 'lives in Paris', 't', 'notes/bob'), ('people/bob-stone', 'lives in Lyon', 't', NULL)`);
+    await putPage(storage, { slug: "notes/bob", markdown_body: "Bob lives in Paris" });
+    const texts = async () => {
+      const sent: string[] = [];
+      await probeContradictionsPhase(engine, { sonnetFn: async (input) => {
+        sent.push(JSON.stringify(input));
+        return { text: NEGATIVE, modelId: "eu.anthropic.claude-sonnet-4-6", usage: { inputTokens: 1, outputTokens: 1 } };
+      } });
+      await engine.query(`DELETE FROM synth_contradiction_verdicts`);
+      return sent;
+    };
+    expect((await texts()).filter((t) => t.includes("Paris"))).toHaveLength(2);
+    await putPage(storage, { slug: "notes/bob", compiled_truth: { facts_extraction: false } });
+    const after = await texts();
+    expect(after.filter((t) => t.includes("Paris"))).toEqual([]);
+    expect(after.filter((t) => t.includes("Lyon"))).toHaveLength(1);
+  });
+});
+
 describe("verdict TTL cache", () => {
   it("caches a negative verdict so the pair is not re-judged", async () => {
     await engine.query(

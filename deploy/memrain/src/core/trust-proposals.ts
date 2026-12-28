@@ -11,19 +11,32 @@
  * Both re-read the two facts under lock; a proposal whose facts changed in
  * the meantime goes `stale` and changes nothing.
  *
+ * A page write that would change a more trusted writer's row in the page's
+ * facts or takes table files one too, naming the page and the row instead of
+ * two facts (guard `page_row`, core/fence-guard.ts). Accepting it writes the
+ * page as the owner; what the writer wanted is cleared once it is decided.
+ *
  * Tiers are compared by the readers' own effective rank (factRankSql), so a
  * fact written before migration 158 counts at the tier its evidence gives it.
  */
 import type { Engine } from "./engine/interface.ts";
 import { supersededValidUntilSql } from "./fact-validity.ts";
-import { factRankSql, tierOfRank, trustRank, type TrustTier } from "./trust-tier.ts";
+import { factRankSql, principalTier, tierOfRank, trustRank, type TrustTier } from "./trust-tier.ts";
 import { forgetInTx } from "./facts-recall.ts";
 import { deadlockSafeTransaction } from "./retry.ts";
 import { factRemoteEligibleSql } from "./fact-visibility.ts";
+import { readFence, renderFence, rowHash } from "./fence-guard.ts";
+import type { FenceKind } from "./fence-shared.ts";
+import type { ParsedFact } from "./facts-fence.ts";
+import type { ParsedFenceTake } from "./synthesis/takes-fence.ts";
+import { putPage, VersionConflictError } from "./pages.ts";
+import { reconcileFactsForPage } from "./facts-reconcile.ts";
+import { syncTakesForPage } from "./synthesis/takes-canon.ts";
+import { Storage } from "./storage.ts";
 
 type Queryable = Pick<Engine, "query">;
 
-export type TrustProposalGuard = "conflict" | "replaces" | "ontology" | "remote_forget";
+export type TrustProposalGuard = "conflict" | "replaces" | "ontology" | "remote_forget" | "page_row";
 export type TrustProposalAction = "supersede_fact" | "forget";
 export type TrustProposalStatus = "pending" | "accepted" | "rejected" | "stale";
 export type TrustDecisionStatus = "accepted" | "rejected" | "stale" | "already_decided" | "not_found";
@@ -81,6 +94,44 @@ export async function contestIfLessTrusted(
   }
   if (id === undefined) throw new Error("trust proposal insert conflicted but no pending row was found");
   return { proposal_id: Number(id), fact_id: input.oldId };
+}
+
+/**
+ * Inside an ontology write, when an open quarantined row already holds the
+ * value on the same key: a row less trusted than the writer is retired and its
+ * proposal goes stale, so the writer's own statement can land. Returns the
+ * retired id, or null when the row stays (as trusted as the writer, or decided
+ * meanwhile). `currentId`'s row is locked with it, in the order a decision
+ * takes the two.
+ */
+export async function retireOutrankedValue(
+  tx: Queryable,
+  key: { sourceId: string; entitySlug: string; dimension: string; valueHash: string; sourceSlug: string | null },
+  currentId: number | null,
+  principal: string | null,
+): Promise<number | null> {
+  const waiting = async (): Promise<number | undefined> => (await tx.query<{ id: number }>(
+    // scope: upstream the axis the calling write holds locked, in its own source
+    `SELECT id FROM entity_facts
+      WHERE source_id = $1 AND entity_slug = $2 AND dimension = $3 AND value_hash = $4 AND source_slug IS NOT DISTINCT FROM $5
+        AND valid_until IS NULL AND forgotten_at IS NULL AND dim_status = 'quarantined'`,
+    [key.sourceId, key.entitySlug, key.dimension, key.valueHash, key.sourceSlug],
+  )).rows[0]?.id;
+  const found = await waiting();
+  if (found === undefined) return null;
+  await lockFacts(tx, currentId === null ? [Number(found)] : [currentId, Number(found)]);
+  const id = await waiting();
+  if (id === undefined) return null;
+  const tier = (await factTiers(tx, [Number(id)])).get(Number(id));
+  if (tier === undefined || trustRank(tier) >= trustRank(principalTier(principal))) return null;
+  await tx.query(
+    // scope: upstream the row just locked
+    `UPDATE entity_facts SET forgotten_at = NOW(), forgotten_reason = 'stated by a more trusted writer', forgotten_cause = 'supersede' WHERE id = $1`, [id]);
+  await tx.query(
+    // scope: upstream the proposals that name the row just retired
+    `UPDATE trust_proposals SET status = 'stale', decided_at = NOW(), decided_by = $2 WHERE related_id = $1 AND status = 'pending'`,
+    [id, principal ?? "operator"]);
+  return Number(id);
 }
 
 /**
@@ -190,9 +241,13 @@ export interface TrustProposal {
   source_id: string;
   entity_slug: string | null;
   dimension: string | null;
-  target_id: number;
-  /** Null for a `forget` proposal. */
+  /** Null when the proposal names a page row. */
+  target_id: number | null;
+  /** Null for a `forget` proposal and for a page row. */
   related_id: number | null;
+  /** The row of the page's facts or takes table a `page_row` proposal names. */
+  fence: FenceKind | null;
+  row_num: number | null;
   old_tier: TrustTier;
   /** The replacing fact's tier; for a `forget`, the tier of the caller that asked. */
   new_tier: TrustTier;
@@ -216,10 +271,12 @@ export async function listTrustProposals(
     // scope: operator-only the owner's review queue
     `SELECT tp.id, tp.action, tp.guard, tp.source_id, tp.target_id, tp.related_id, tp.before_state, tp.proposer_principal, tp.status,
             tp.created_at::text AS created_at, tp.decided_at::text AS decided_at, tp.decided_by,
-            o.entity_slug, o.dimension, o.fact AS old_fact, n.fact AS new_fact
+            tp.fence, tp.row_num, tp.proposed_row->>'claim' AS proposed_claim, pg.markdown_body,
+            COALESCE(tp.page_slug, o.entity_slug) AS entity_slug, o.dimension, o.fact AS old_fact, n.fact AS new_fact
        FROM trust_proposals tp
        LEFT JOIN entity_facts o ON o.id = tp.target_id
        LEFT JOIN entity_facts n ON n.id = tp.related_id
+       LEFT JOIN pages pg ON pg.slug = tp.page_slug AND pg.deleted_at IS NULL AND tp.status = 'pending'
       WHERE ($1::text = 'all' OR tp.status = 'pending')
       ORDER BY tp.id
       LIMIT $2`,
@@ -229,6 +286,9 @@ export async function listTrustProposals(
     const before = (typeof row.before_state === "string" ? JSON.parse(row.before_state) : row.before_state) as {
       old: { tier: TrustTier }; new: { tier: TrustTier };
     };
+    const fence = (row.fence as FenceKind | null) ?? null;
+    const current = fence === null || typeof row.markdown_body !== "string" ? undefined
+      : readFence(row.markdown_body, fence).rows.find(x => x.rowNum === Number(row.row_num));
     return {
       id: Number(row.id),
       action: row.action as TrustProposalAction,
@@ -236,12 +296,14 @@ export async function listTrustProposals(
       source_id: String(row.source_id),
       entity_slug: (row.entity_slug as string | null) ?? null,
       dimension: (row.dimension as string | null) ?? null,
-      target_id: Number(row.target_id),
+      target_id: row.target_id === null ? null : Number(row.target_id),
       related_id: row.related_id === null || row.related_id === undefined ? null : Number(row.related_id),
+      fence,
+      row_num: row.row_num === null ? null : Number(row.row_num),
       old_tier: before.old.tier,
       new_tier: before.new.tier,
-      old_fact: (row.old_fact as string | null) ?? null,
-      new_fact: (row.new_fact as string | null) ?? null,
+      old_fact: (row.old_fact as string | null) ?? current?.claim ?? null,
+      new_fact: (row.new_fact as string | null) ?? (row.proposed_claim as string | null) ?? null,
       proposer_principal: (row.proposer_principal as string | null) ?? null,
       status: row.status as TrustProposalStatus,
       created_at: String(row.created_at),
@@ -275,6 +337,11 @@ export async function decideTrustProposal(
   decision: "accept" | "reject",
   decidedBy: string,
 ): Promise<{ id: number; status: TrustDecisionStatus }> {
+  const named = await engine.query<PageRowProposal>(
+    // scope: operator-only a decision names one proposal by id from the owner's queue
+    `SELECT page_slug, fence, row_num, proposed_row, before_state->'old'->>'hash' AS old_hash, status
+       FROM trust_proposals WHERE id = $1 AND guard = 'page_row'`, [id]);
+  if (named.rows[0]) return { id, status: await decidePageRow(engine, id, named.rows[0], decision, decidedBy) };
   const status = await deadlockSafeTransaction(engine, async (tx): Promise<TrustDecisionStatus> => {
     // Facts first, then the proposal: the order a writer filing a proposal
     // takes them in (it holds the facts while it files), so the two never
@@ -356,4 +423,74 @@ async function decideForget(tx: Engine, id: number, factId: number, decision: "a
     [id, next, decidedBy],
   );
   return next;
+}
+
+interface PageRowProposal {
+  page_slug: string; fence: FenceKind; row_num: number; proposed_row: ParsedFact | ParsedFenceTake | string | null; old_hash: string; status: string;
+}
+
+class AlreadyDecided extends Error {}
+
+/** Marks a page-row proposal decided and drops the text it held. */
+async function closePageRow(tx: Queryable, id: number, status: TrustProposalStatus, decidedBy: string): Promise<void> {
+  const r = await tx.query(
+    // scope: operator-only the one proposal the owner decides
+    `UPDATE trust_proposals SET status = $2, decided_at = NOW(), decided_by = $3, proposed_row = NULL
+      WHERE id = $1 AND status = 'pending' RETURNING id`, [id, status, decidedBy]);
+  if (r.rows.length === 0) throw new AlreadyDecided();
+}
+
+/**
+ * A proposal on a page's facts or takes row. Rejecting keeps the page as it is.
+ * Accepting writes the row the writer asked for, as the owner, through the
+ * ordinary page write: the page lock first, then the proposal, both in one
+ * transaction. A row that changed since makes the proposal stale.
+ */
+async function decidePageRow(engine: Engine, id: number, p: PageRowProposal, decision: "accept" | "reject", decidedBy: string): Promise<TrustDecisionStatus> {
+  if (p.status !== "pending") return "already_decided";
+  const storage = new Storage(engine);
+  const rowNum = Number(p.row_num);
+  const proposed = typeof p.proposed_row === "string" ? JSON.parse(p.proposed_row) as ParsedFact | ParsedFenceTake : p.proposed_row;
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const page = (await engine.query<{ markdown_body: string; title: string | null; compiled_truth: Record<string, unknown> | null; version_n: number }>(
+        // scope: operator-only the page of the one proposal the owner decides
+        `SELECT p.markdown_body, p.title, p.compiled_truth, (SELECT MAX(version_n) FROM page_versions v WHERE v.slug = p.slug) AS version_n
+           FROM pages p WHERE p.slug = $1 AND p.deleted_at IS NULL`, [p.page_slug])).rows[0];
+      const fence = page ? readFence(page.markdown_body, p.fence) : null;
+      const target = fence?.rows.find(r => r.rowNum === rowNum);
+      if (!page || !fence?.block || !fence.readable || !target || rowHash(target) !== p.old_hash) {
+        await closePageRow(engine, id, "stale", decidedBy);
+        return "stale";
+      }
+      if (decision === "reject") {
+        await closePageRow(engine, id, "rejected", decidedBy);
+        return "rejected";
+      }
+      // A struck row, not a missing one: the row keeps its number and the claim leaves the index.
+      const rows = fence.rows.map(r => (r !== target ? r : proposed === null ? { ...r, active: false } : { ...proposed, rowNum }));
+      const body = page.markdown_body.slice(0, fence.block.start) + renderFence(p.fence, rows, fence.block.brand) + page.markdown_body.slice(fence.block.end);
+      try {
+        const put = await putPage(storage, {
+          slug: p.page_slug, markdown_body: body, expectedVersion: Number(page.version_n),
+          compiled_truth: page.compiled_truth ?? {}, ...(page.title !== null ? { title: page.title } : {}),
+          written_by: "trust-proposal", written_by_principal: "operator", change_reason: `accepted trust proposal ${id}`,
+          withinWrite: tx => closePageRow(tx, id, "accepted", decidedBy),
+        });
+        const owner = (await engine.query<{ source_id: string }>(
+          // scope: operator-only the page just written, its own source
+          `SELECT source_id FROM pages WHERE slug = $1`, [p.page_slug])).rows[0]?.source_id;
+        // As after any page write: the decision stands, and the next write of the page repairs a projection that failed.
+        await reconcileFactsForPage(storage, p.page_slug, put.content_hash, owner);
+        await syncTakesForPage(storage, p.page_slug);
+        return "accepted";
+      } catch (e) {
+        if (!(e instanceof VersionConflictError)) throw e;
+      }
+    }
+  } catch (e) {
+    if (e instanceof AlreadyDecided) return "already_decided";
+    throw e;
+  }
+  throw new Error(`page '${p.page_slug}' kept changing; decide the proposal again`);
 }

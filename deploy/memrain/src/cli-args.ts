@@ -585,3 +585,11 @@ export function parseArgs(raw: readonly string[], opts: ParseArgsOptions = {}): 
   if (opts.strict !== false) validateFlags(parsed);
   return parsed;
 }
+
+/** Where `serve` listens. An environment value left empty (a blank line in .env) counts as not set. */
+export function serveAddress(given: { host?: string | undefined; port?: string | undefined }, env: Readonly<Record<string, string | undefined>>): { host: string; port: string } {
+  return {
+    host: given.host ?? (env.MEMRAIN_HOST?.trim() || "127.0.0.1"),
+    port: given.port ?? (env.BRAIN_PORT?.trim() || "18790"),
+  };
+}

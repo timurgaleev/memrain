@@ -17,6 +17,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { documentFormat, extractText } from "../src/core/file-extract.ts";
+import { TextBudget } from "../src/core/file-extract/budget.ts";
+import { extractSvgText } from "../src/core/file-extract/svg.ts";
 import { addFolderSource } from "../src/core/folder-source.ts";
 import { syncFolderSource } from "../src/core/folder-sync.ts";
 import { checkImageOcr, imageFormat, ocrImage, readOcrCounters } from "../src/core/image-ocr.ts";
@@ -84,6 +86,28 @@ describe("svg hiding places", () => {
     await extractText(new TextEncoder().encode(`<svg>${"<!DOCTYPE x".repeat(20_000)}`), "b.svg");
     await extractText(new TextEncoder().encode(`<svg><text>${"<![CDATA[".repeat(20_000)}`), "c.svg");
     expect(performance.now() - t1).toBeLessThan(1000);
+  });
+
+  // Value: protects=what a script or style holds stays out of the page in a malformed file; fails_when=any skipped element's end tag ends the skip.
+  it("ends a skipped element only at its own end tag", async () => {
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg"><title>Shown</title><script></style><text>steal()</text></script><text>After</text></svg>`;
+    const r = await extractText(new TextEncoder().encode(svg), "a.svg");
+    expect(r.ok && r.text.trim().split("\n")).toEqual(["Shown", "After"]);
+  });
+
+  // Value: protects=memory while one text element holds far more than a page keeps; fails_when=the whole element is collected before the cap is asked.
+  it("stops reading a text element at the character cap", () => {
+    const budget = new TextBudget({ maxBytes: 1e9, maxChars: 100, maxParts: 1, maxRows: 1, timeoutMs: 60_000, maxMemoryMb: 512 });
+    const pushed: number[] = [];
+    const push = budget.push.bind(budget);
+    budget.push = (t) => {
+      pushed.push(t.length);
+      push(t);
+    };
+    extractSvgText(`<svg><text>${"<tspan>word word\n</tspan>".repeat(10_000)}</text><text>after</text></svg>`, budget);
+    expect(budget.text()).toBe("word word ".repeat(10));
+    expect(budget.truncated).toBe(true);
+    expect(Math.max(...pushed)).toBeLessThan(200);
   });
 
   it("never reads a quoted bracket's entity or a script ended inside a comment", async () => {
@@ -237,5 +261,38 @@ describe("image OCR", () => {
     await syncFolderSource(storage, "pics", { embedFn, ocrFn: again.fn, env: ON });
     expect(again.calls).toHaveLength(1);
     expect(await page("later.png")).toContain("INVOICE 1042");
+  });
+
+  // Value: protects=the day's image budget from one image the model cannot read; fails_when=a failed image is sent again on every sync.
+  it("folder sync: a failed image waits longer after each try, and a changed one is sent at once", async () => {
+    const root = join(tmp, "broken");
+    mkdirSync(root);
+    writeFileSync(join(root, "a.png"), PNG("invoice"));
+    const e = storage.engine();
+    await addFolderSource(e, { root, id: "broken" });
+    let calls = 0;
+    const ocrFn: LlmFn = async () => {
+      calls++;
+      throw new Error("the model refused the image");
+    };
+    const sync = () => syncFolderSource(storage, "broken", { embedFn: async (t: string) => deterministicEmbed(t), ocrFn, env: ON });
+    const age = (hours: number) => e.query(`UPDATE folder_files SET updated_at = updated_at - $1 * interval '1 hour' WHERE source_id = 'broken'`, [hours]);
+    await sync();
+    await sync();
+    expect(calls).toBe(1);
+    await age(1.1);
+    await sync();
+    expect(calls).toBe(2);
+    await age(1.1);
+    const waiting = await sync();
+    expect(calls).toBe(2);
+    expect(waiting.failed_unchanged).toBe(1);
+    await age(1);
+    await sync();
+    expect(calls).toBe(3);
+    writeFileSync(join(root, "a.png"), PNG("invoice, second version"));
+    await sync();
+    expect(calls).toBe(4);
+    expect((await e.query<{ attempts: number }>(`SELECT attempts FROM folder_files WHERE source_id = 'broken'`)).rows[0]!.attempts).toBe(1);
   });
 });

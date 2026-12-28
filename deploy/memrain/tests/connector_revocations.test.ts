@@ -14,7 +14,7 @@ import { registerSource } from "../src/core/sources.ts";
 import { createAccount, getAccount, readCredential, storeCredential } from "../src/core/connectors/accounts.ts";
 import { kekFromBytes } from "../src/core/connectors/vault.ts";
 import { builtinProviders } from "../src/core/connectors/providers.ts";
-import { clearRevocation, openRevocations, REVOKE_GIVE_UP_MS, runRevocations } from "../src/core/connectors/revocations.ts";
+import { clearRevocation, openRevocations, queueSupersededGrant, REVOKE_GIVE_UP_MS, runRevocations } from "../src/core/connectors/revocations.ts";
 import { vaultCredentialStore } from "../src/core/connectors/runtime.ts";
 import { setOAuthClient } from "../src/core/connectors/oauth-clients.ts";
 import { completeConnect, connectorCallbackUri, startConnect, type ConnectDeps } from "../src/core/connectors/oauth-connect.ts";
@@ -43,9 +43,9 @@ const NEW_APP = "new-app.apps.googleusercontent.com";
 const SUB = String((GOOGLE_FIXTURES.userinfo as { sub: string }).sub);
 const OWNER = String((GOOGLE_FIXTURES.userinfo as { email: string }).email);
 
-async function account(e: Engine, source: string, label: string, opts: { sub?: string; refresh?: string } = {}): Promise<string> {
+async function account(e: Engine, source: string, label: string, opts: { sub?: string; refresh?: string; provider?: string } = {}): Promise<string> {
   const a = await createAccount(e, {
-    sourceId: source, provider: "google", services: ["calendar"], principalRef: "admin:operator", accountLabel: label,
+    sourceId: source, provider: opts.provider ?? "google", services: ["calendar"], principalRef: "admin:operator", accountLabel: label,
     ...(opts.sub ? { config: { provider_user_id: opts.sub } } : {}),
   });
   await storeCredential(e, kek, a, { access_token: `at-${label}`, refresh_token: opts.refresh ?? `rt-${label}` }, { scopes: [], expiresAt: null });
@@ -195,6 +195,35 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
+  // Value: protects=the owner hears that the old Microsoft app still has access after an app switch, once, when the last
+  // account of that login left it; fails_when=no to-do is written, since Memrain cannot end it there; why_new=above, Google
+  // can be told
+  it("makes the old app's access the owner's to-do at a provider Memrain cannot end it at", async () => {
+    const { db, e } = await setup();
+    try {
+      const microsoft = builtinProviders().get("microsoft")!;
+      const ids = [];
+      for (const source of ["owner-cal", "owner-mail"]) {
+        const id = await account(e, source, OWNER, { sub: SUB, provider: "microsoft" });
+        await pinTo(e, id, OLD_APP);
+        ids.push(id);
+      }
+      const move = (id: string) => e.transaction(async (tx) => {
+        await queueSupersededGrant(tx, microsoft, id, NEW_APP);
+        await tx.query(`UPDATE connector_accounts SET config = config || jsonb_build_object('oauth_client_id', $2::text) WHERE id = $1`, [id, NEW_APP]);
+      });
+      await move(ids[0]!);
+      expect(await queue(e)).toEqual([]);
+      await move(ids[1]!);
+      await move(ids[1]!);
+      expect(await queue(e)).toEqual([
+        { account_id: ids[1]!, reason: "app_switched", decision: "manual", state: "manual", oauth_client_id: OLD_APP, provider_user_id: SUB, sealed: false, last_error: null },
+      ]);
+      expect((await openRevocations(e))[0]).toMatchObject({ reason: "app_switched", step: expect.stringContaining("remove the old app in the account's Microsoft settings") });
+      expect((await currentProblems(e)).filter((p) => p.kind === "provider_access_open").map((p) => p.ref)).toEqual(["app:-:microsoft"]);
+    } finally { await db.close(); }
+  });
+
   // Value: protects=a renewal by the old app that finishes after the reconnect pinned the new one is ended at Google;
   // fails_when=the renewal is refused by the pin and dropped, so the old app's freshly rotated token stays live with no
   // copy
@@ -234,20 +263,27 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
-  // Value: protects=a revoke the connector key cannot open stays queued and fails doctor once past a day, and a queued
-  // token sealed by another key is named; fails_when=each run moves the row's next try forward and nobody hears
-  it("keeps a revoke it cannot open queued, and doctor reports it once past a day", async () => {
+  // Value: protects=a revoke the connector key cannot open waits a day for the key, named by doctor when another key
+  // sealed it, then becomes the owner's to-do; fails_when=it stays queued for good and the owner is never told to end
+  // the access at the provider; why_new=the outage above has a key
+  it("gives a revoke it cannot open a day for the key, then tells the owner to end it at the provider", async () => {
     const { db, e } = await setup();
     try {
       await switched(e);
-      await e.query(`UPDATE connector_revocations SET created_at = now() - interval '25 hours'`);
-      await runRevocations({ engine: e, keys: [], providers: builtinProviders(), fetch: googleFetch(world()), env: ENV, now: () => Date.now() + 1_000 });
+      const w = world();
+      const noKey = (afterMs: number) => {
+        const at = Date.now() + afterMs;
+        return runRevocations({ engine: e, keys: [], providers: builtinProviders(), fetch: googleFetch(w), env: ENV, now: () => at });
+      };
+      expect(await noKey(1_000)).toMatchObject({ retrying: 1, failed: 0 });
       expect((await queue(e))[0]).toMatchObject({ state: "pending", sealed: true, last_error: "key_missing" });
-      const stuck = await checkConnectorAccounts(e, ENV);
-      expect(stuck.detail).toContain("still pending a day after");
-      expect({ ok: stuck.ok, status: stuck.status }).toEqual({ ok: false, status: "fail" });
       await e.query(`UPDATE connector_revocations SET kek_id = 'other-key'`);
       expect((await checkConnectorAccounts(e, ENV)).detail).toMatch(/1 queued revoke\(s\) sealed by another key/);
+      expect(await noKey(REVOKE_GIVE_UP_MS + 60_000)).toMatchObject({ failed: 1 });
+      expect((await queue(e))[0]).toMatchObject({ state: "failed", sealed: false, last_error: "key_missing" });
+      expect(revokeCalls(w)).toEqual([]);
+      expect((await openRevocations(e))[0]!.step).toMatch(/could not end the old app's access/);
+      expect((await currentProblems(e)).filter((p) => p.kind === "provider_access_open")).toHaveLength(1);
     } finally { await db.close(); }
   });
 

@@ -105,9 +105,33 @@ describe("profile facets", () => {
       await e.query(`DELETE FROM members WHERE id = 'm1'`);
     }
   });
+
+  it("the trust floor is applied before the row cap: many newer agent rows never hide the owner's", async () => {
+    await storage.engine().query(`INSERT INTO entity_facts (entity_slug, source_id, fact, kind, visibility, written_by, written_by_principal, trust_tier, written_at)
+      SELECT 'memory/owner', 'default', 'Agent guess ' || n, 'preference', 'world', 'client:agent-1', 'client:agent-1', 'agent', now() + interval '1 minute' FROM generate_series(1, 205) n`);
+    const floored = (await call("context_pack", { profile: true }, client({ minTrust: "owner" }))).body.profile;
+    expect(floored.facets.map((f: any) => f.facet).sort()).toEqual(["diet", "size.shoe"]);
+    expect(floored.preferences).toEqual([]);
+    expect(floored.truncated).toBe(false);
+  });
 });
 
 describe("check_claims", () => {
+  it("compares the newest lines and the first claims of an oversized call, and says what it left out", async () => {
+    await putPage(storage, {
+      slug: "claims/huge", type: "note", compiled_truth: { claims: "allowed" }, written_by: "test",
+      markdown_body: `${"- 2020-01-01: 40 llamas.\n".repeat(2500)}- 2030-01-01: 41 llamas.`,
+    });
+    const { body } = await call("check_claims", { text: `We have 41 llamas. ${"We have 40 llamas. ".repeat(600)}` });
+    expect(body.lines_truncated).toBe(true);
+    expect(body.claims).toHaveLength(500);
+    expect(body.claims_unchecked).toBe(101);
+    expect(body.note).toContain("101 claim(s) were not checked");
+    expect(body.claims[0]).toMatchObject({ status: "supported", cited: { date: "2030-01-01" } });
+    expect(body.claims[1]).toMatchObject({ status: "conflicts" });
+    await storage.engine().query(`UPDATE pages SET deleted_at = NOW() WHERE slug = 'claims/huge'`);
+  });
+
   it("matches $2,100,000 to $2.1M, reports conflicts and not_found, and skips agent-written pages", async () => {
     await putPage(storage, {
       slug: "company/facts", type: "note", title: "Company facts", compiled_truth: { claims: "allowed" }, written_by: "test",

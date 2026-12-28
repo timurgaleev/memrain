@@ -18,14 +18,14 @@
  *
  * Both engines treat the `to_tsvector('simple', ...)` GENERATED column the
  * same way. `plainto_tsquery` lowercases / strips operators so callers
- * can pass user input verbatim.
+ * can pass user input verbatim; memrain_keyword_query (migration 265) is that
+ * query, with a word typed with an accent matching as typed or without it.
  */
 import { addressesBesideNames, addressLocalParts, typedNames } from "./address-probe.ts";
 import { scanIdentifierProbe } from "./identifier-probe.ts";
 import type { Engine } from "../engine/interface.ts";
-import { fenceOwnerOnlyHits } from "../owner-only.ts";
-import { isDiarySourcePath } from "../pages.ts";
-import { visibilityClause } from "../visibility.ts";
+import { openPageWhere } from "../links-privacy.ts";
+import { rankedThenReadable, visibilityClause, visibleBeforeFolderRules } from "../visibility.ts";
 import { chunkFilterClauses, type ChunkFilters } from "./filters.ts";
 import {
   buildCurationBoostCaseSql,
@@ -59,6 +59,8 @@ export interface KeywordSearchOptions {
   sourceBoost?: boolean;
   /** A non-operator caller: no address is read off a diary or owner-only page for it (storedAddresses). */
   remote?: boolean;
+  /** The public ingress, which returns no `page://` hit: no address is read off such a page for it either. */
+  redact?: boolean;
 }
 
 export async function keywordSearch(
@@ -78,6 +80,9 @@ export interface KeywordRow {
   score: number;
 }
 
+/** What is read of a pasted text; a chunk that holds this many words of it in full is the text itself. */
+const MAX_AND_CHARS = 8000;
+
 /** {@link keywordSearch} with each row's document and FTS score kept. */
 export async function keywordSearchScored(
   engine: Engine,
@@ -85,7 +90,9 @@ export async function keywordSearchScored(
   limit: number,
   opts: KeywordSearchOptions = {},
 ): Promise<KeywordRow[]> {
-  return runKeywordQuery(engine, [query], "plainto_tsquery('simple', $1)", limit, opts);
+  // Postgres walks a word query by recursion: some 7,000 words overrun the stack and kill the embedded database.
+  const words = query.length <= MAX_AND_CHARS ? query : query.slice(0, MAX_AND_CHARS).replace(/(?<!\S)\S+$/, "");
+  return runKeywordQuery(engine, [words], "memrain_keyword_query($1)", limit, opts);
 }
 
 /** The same keyword query, restricted to identifiers when prose makes the full AND too narrow. */
@@ -98,7 +105,7 @@ export async function keywordIdentifierSearch(
   const { tokens, hasProse, incomplete } = scanIdentifierProbe(query);
   if (incomplete) throw new Error("identifier probe limit exceeded");
   if (tokens.length === 0 || !hasProse) return [];
-  const tsquery = `(${tokens.map((_, i) => `plainto_tsquery('simple', $${i + 1})`).join(" && ")})`;
+  const tsquery = `(${tokens.map((_, i) => `memrain_keyword_query($${i + 1})`).join(" && ")})`;
   return runKeywordQuery(engine, tokens, tsquery, limit, opts);
 }
 
@@ -117,8 +124,8 @@ export async function keywordSearchAliasRequired(
   opts: KeywordSearchOptions = {},
 ): Promise<string[]> {
   if (!/[\p{L}\p{N}]/u.test(name)) return [];
-  const phrase = "phraseto_tsquery('simple', $1)";
-  const rank = `(${[phrase, ...terms.map((_, i) => `plainto_tsquery('simple', $${i + 2})`)].join(" || ")})`;
+  const phrase = "memrain_keyword_query($1, true)";
+  const rank = `(${[phrase, ...terms.map((_, i) => `memrain_keyword_query($${i + 2})`)].join(" || ")})`;
   const rows = await runKeywordQuery(engine, [name, ...terms], rank, limit, opts, undefined, `c.search_vector @@ ${phrase}`);
   return rows.map((row) => row.id);
 }
@@ -187,7 +194,7 @@ export async function keywordSearchRelaxed(
     .filter((l) => l.length >= MIN_RELAXED_LEXEME_LENGTH && !RELAXED_STOPWORDS.has(l))
     .slice(0, MAX_RELAXED_LEXEMES);
   if (lexemes.length === 0) return [];
-  const tsquery = `(${lexemes.map((_, i) => `plainto_tsquery('simple', $${i + 1})`).join(" || ")})`;
+  const tsquery = `(${lexemes.map((_, i) => `memrain_keyword_query($${i + 1})`).join(" || ")})`;
   // The rarity read only orders the rows: when it fails, the plain OR still answers.
   const counts = await lexemeChunkCounts(engine, lexemes, opts.sourceIds, opts.filters).catch(() => null);
   if (counts === null) return runKeywordQuery(engine, lexemes, tsquery, limit, opts);
@@ -211,7 +218,8 @@ const NAME_POOL = 200;
  * The addresses shown beside a name the query types, on pages the caller may
  * read: the same sources, visibility, folder rules and trust floor as the
  * search itself, and the diary, owner-only and member fences its hits meet
- * later, so a probe never rests on a page the caller cannot open.
+ * later, so a probe never rests on a page the caller cannot open. All are
+ * asked before the pool is cut: closed pages take no place in it.
  *
  * A common name matches a large part of the table: the pool is cut before the
  * sort, and the name index is read on its own (OFFSET 0) so that the cut does
@@ -227,22 +235,30 @@ async function storedAddresses(engine: Engine, query: string, opts: KeywordSearc
     sourceFilter = " AND d.source_id = ANY($2::text[])";
   }
   sourceFilter += chunkFilterClauses(params, { minTrust: opts.filters?.minTrust });
-  const r = await engine.query<{ content: string; sourcePath: string }>(
-    `SELECT h.content, h.source_path AS "sourcePath" FROM unnest($1::text[]) AS u(name)
+  // isPageSourcePath, in the query so hidden pages take no place in the pool.
+  if (opts.redact) sourceFilter += " AND d.source_path NOT LIKE 'page://%' AND d.source_path NOT LIKE 'page-truth://%'";
+  if (opts.remote) sourceFilter += " AND d.source_path NOT LIKE '%/life/diary/%'";
+  // fenceOwnerOnlyHits in the query: a mirror path names `<slug>` or `<source>/<slug>`, so both readings are asked.
+  const openPage = openPageWhere("pg.slug", opts.remote);
+  if (openPage !== null) {
+    sourceFilter += ` AND NOT EXISTS (SELECT 1 FROM unnest(ARRAY[regexp_replace(d.source_path, '^page(-truth)?://', ''),
+                     regexp_replace(d.source_path, '^page(-truth)?://[^/]+/', '')]) AS pg(slug)
+                   WHERE d.source_path ~ '^page(-truth)?://' AND (${openPage}) IS NOT TRUE)`;
+  }
+  const r = await engine.query<{ content: string }>(
+    `SELECT h.content FROM unnest($1::text[]) AS u(name)
        CROSS JOIN LATERAL (
          SELECT x.* FROM (
-           SELECT c.id, c.content, d.source_path
+           SELECT c.id, c.content
              FROM (SELECT n.id, n.document_id, n.content FROM chunks n
-                    WHERE n.search_vector @@ phraseto_tsquery('simple', u.name) AND n.content LIKE '%@%' OFFSET 0) c
+                    WHERE n.search_vector @@ memrain_keyword_query(u.name, true) AND n.content LIKE '%@%' OFFSET 0) c
              JOIN documents d ON d.id = c.document_id
             WHERE ${visibilityClause("d")}${sourceFilter}${buildHardExcludeClauseSql("d.source_path")}
             LIMIT ${NAME_POOL}) x
           ORDER BY x.id COLLATE "C" LIMIT ${NAME_CHUNKS}) h`,
     params,
   );
-  const remote = opts.remote === true;
-  const open = await fenceOwnerOnlyHits(engine, remote ? r.rows.filter((row) => !isDiarySourcePath(row.sourcePath)) : r.rows, remote);
-  return addressesBesideNames(query, RELAXED_STOPWORDS, open.map((row) => row.content));
+  return addressesBesideNames(query, RELAXED_STOPWORDS, r.rows.map((row) => row.content));
 }
 
 /**
@@ -294,7 +310,7 @@ async function lexemeChunkCounts(
             (SELECT count(*)::int FROM (
                SELECT 1 FROM chunks c
                  JOIN documents d ON d.id = c.document_id
-                WHERE c.search_vector @@ plainto_tsquery('simple', u.lex)
+                WHERE c.search_vector @@ memrain_keyword_query(u.lex)
                   AND ${visibilityClause("d")}${sourceFilter}${buildHardExcludeClauseSql("d.source_path")}
                 LIMIT $2::int) x) AS n
        FROM unnest($1::text[]) AS u(lex)`,
@@ -329,7 +345,7 @@ export async function termPageCounts(
             (SELECT count(*)::int FROM (
                SELECT DISTINCT c.document_id FROM chunks c
                  JOIN documents d ON d.id = c.document_id
-                WHERE c.search_vector @@ plainto_tsquery('simple', u.term)
+                WHERE c.search_vector @@ memrain_keyword_query(u.term)
                   AND ${visibilityClause("d")}${sourceFilter}${buildHardExcludeClauseSql("d.source_path")}
                 LIMIT $2::int) x) AS n
        FROM unnest($1::text[]) AS u(term)`,
@@ -360,7 +376,7 @@ async function runKeywordQuery(
   // `= ANY('{}')` matches no row. Collapsing the two — `opts.sourceIds ?? []`
   // plus a length check — handed the caller with no grant the whole brain.
   const sourceIds = opts.sourceIds;
-  const vis = visibilityClause("d");
+  const vis = visibleBeforeFolderRules("d");
   // Join documents so the visibility filter (deleted/archived/quarantine)
   // applies — soft-deleted/quarantined docs must never be candidates.
   const params: unknown[] = [...queryParams];
@@ -382,10 +398,10 @@ async function runKeywordQuery(
   let byRarity = "";
   let byPooledRarity = "";
   if (rare && rare.length > 0) {
-    match = `c.search_vector @@ (${rare.map((t) => `plainto_tsquery('simple', $${t.index + 1})`).join(" || ")})`;
+    match = `c.search_vector @@ (${rare.map((t) => `memrain_keyword_query($${t.index + 1})`).join(" || ")})`;
     const rarity = rare.map((t) => {
       params.push(t.weight);
-      return `CASE WHEN c.search_vector @@ plainto_tsquery('simple', $${t.index + 1}) THEN $${params.length}::float8 ELSE 0 END`;
+      return `CASE WHEN c.search_vector @@ memrain_keyword_query($${t.index + 1}) THEN $${params.length}::float8 ELSE 0 END`;
     }).join(" + ");
     rarityCol = `, (${rarity}) AS rarity`;
     byRarity = "rarity DESC, ";
@@ -400,12 +416,12 @@ async function runKeywordQuery(
   // the tiebreak `score DESC, id` pins the surviving chunk deterministically;
   // the outer query re-ranks the pooled rows by score. Same matched set + WHERE
   // as the flat path — only the per-page collapse differs.
-  const sql = opts.maxPool
-    ? `SELECT bpp.id, bpp.document_id, bpp.score FROM (
+  const sql = rankedThenReadable((place) => opts.maxPool
+    ? `SELECT bpp.id, bpp.document_id, bpp.score${place && `${rarityCol && ", bpp.rarity"}, bpp.source_id, bpp.source_path`} FROM (
          SELECT DISTINCT ON (COALESCE(d.source_id, 'default'), c.document_id)
                 c.id AS id,
                 c.document_id AS document_id,
-                ts_rank_cd(c.search_vector, ${tsquery}) * ${boostCase} AS score${rarityCol}
+                ts_rank_cd(c.search_vector, ${tsquery}) * ${boostCase} AS score${rarityCol}${place}
            FROM chunks c
            JOIN documents d ON d.id = c.document_id
           WHERE ${match}
@@ -413,16 +429,15 @@ async function runKeywordQuery(
           ORDER BY COALESCE(d.source_id, 'default'), c.document_id,
                    ${byRarity}score DESC, c.id COLLATE "C" ASC
        ) bpp
-       ORDER BY ${byPooledRarity}bpp.score DESC, bpp.id COLLATE "C" ASC
-       LIMIT ${limitParam}`
+       ORDER BY ${byPooledRarity}bpp.score DESC, bpp.id COLLATE "C" ASC`
     : `SELECT c.id, c.document_id,
-              ts_rank_cd(c.search_vector, ${tsquery}) * ${boostCase} AS score${rarityCol}
+              ts_rank_cd(c.search_vector, ${tsquery}) * ${boostCase} AS score${rarityCol}${place}
          FROM chunks c
        JOIN documents d ON d.id = c.document_id
        WHERE ${match}
          AND ${vis}${sourceFilter}${filterClauses}${excludeClause}
-       ORDER BY ${byRarity}score DESC, c.id COLLATE "C" ASC
-       LIMIT ${limitParam}`;
+       ORDER BY ${byRarity}score DESC, c.id COLLATE "C" ASC`,
+  "r.id, r.document_id, r.score", `${byRarity && "r.rarity DESC, "}r.score DESC, r.id COLLATE "C" ASC`, limitParam);
   const r = await engine.query<{ id: string; document_id: string; score: number | string }>(sql, params);
   return r.rows.map((row) => ({ id: row.id, documentId: row.document_id, score: Number(row.score) }));
 }

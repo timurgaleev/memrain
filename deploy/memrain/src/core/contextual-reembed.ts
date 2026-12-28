@@ -61,6 +61,7 @@ import type { LlmFn } from "./llm/haiku.ts";
 import { bumpDocumentClock } from "./generation.ts";
 import { clearCache } from "./search/query-cache.ts";
 import { docOptOutSql } from "./model-read-opt-out.ts";
+import { isConnectorPageMirror } from "./connectors/page-kind.ts";
 
 export interface ContextualReembedOptions {
   /** Re-embed even chunks already marked `contextual_embedded`. Default false. */
@@ -123,6 +124,7 @@ export interface ContextualReembedResult {
 
 interface CandidateDoc {
   id: string;
+  source_path: string;
   title: string | null;
   /** The document opts out of model reads (model-read-opt-out.ts): no paid per-chunk call. */
   opted_out: boolean;
@@ -158,7 +160,7 @@ async function findCandidateDocs(
     ? "length(btrim(c.content)) > 0"
     : "length(btrim(c.content)) > 0 AND NOT c.contextual_embedded";
   const r = await engine.query<CandidateDoc>(
-    `SELECT d.id, d.title, ${docOptOutSql("d")} AS opted_out
+    `SELECT d.id, d.source_path, d.title, ${docOptOutSql("d")} AS opted_out
        FROM documents d
       WHERE ${embeddableDocFragment()}
         AND EXISTS (
@@ -311,7 +313,8 @@ async function runContextualReembedBody(
       if (pending.length === 0) continue;
 
       // The per-chunk LLM tier needs the whole document; load it once per doc.
-      const docLlm = llmActive && doc.opted_out !== true;
+      // Outside text a connector brought in never gets a paid call per chunk, as on write.
+      const docLlm = llmActive && doc.opted_out !== true && !(await isConnectorPageMirror(engine, doc.source_path));
       const docText = docLlm ? await documentText(engine, doc.id) : "";
 
       // Embed OUTSIDE the transaction so a Bedrock failure never half-writes a

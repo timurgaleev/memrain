@@ -19,7 +19,7 @@ import { needsReauth } from "./types.ts";
 import { CONNECTOR_RECIPE_PREFIX, listConnectorStates } from "./watermark.ts";
 import { listOpenNotices, type OpenNotice } from "./sync-store.ts";
 import { endingSecrets } from "./oauth-clients.ts";
-import { grantExpiryText, listAccountStatus, runCountsText, type AccountStatus } from "./account-status.ts";
+import { grantExpiryText, idleEndText, keyEndText, listAccountStatus, runCountsText, type AccountStatus } from "./account-status.ts";
 
 const DEFAULT_STALL_DAYS = 7;
 const DAY_MS = 86_400_000;
@@ -60,18 +60,23 @@ function accountLine(a: AccountStatus, stallDays: number, now: number): { text: 
   const run = a.last_run;
   if (a.needs_reconnect) {
     const why = a.status_reason ? ` (${a.status_reason})` : "";
-    const cause = a.grant_expiry?.state === "lapsed" ? `; ${grantExpiryText(a.grant_expiry)}` : "";
+    const cause = a.grant_expiry?.state === "lapsed" ? `; ${grantExpiryText(a.grant_expiry)}`
+      : a.key_ends_at !== null && Date.parse(a.key_ends_at) <= now ? `; ${keyEndText(a.key_ends_at, now)}`
+        : a.idle_ends_at !== null && Date.parse(a.idle_ends_at) <= now ? `; ${idleEndText(a.idle_ends_at, now)}` : "";
     return { text: `${ref}: needs a reconnect since ${a.reconnect_since}${why}${cause}`, problem: true };
   }
   const clean = a.last_success_at ? `, last clean sync ${a.last_success_at}` : ", no clean sync yet";
   const lastRun = run ? `, last run ${run.status}${run.stop_reason ? ` (${run.stop_reason})` : ""} at ${run.at}, ${runCountsText(run)}` : "";
   const text = `${ref}: ${a.state}${clean}${lastRun}`;
+  // Sync being off is what lets it lapse, so it is told before the accounts that are off are passed over.
+  if (a.status === "active" && a.idle_ends_at !== null) return { text: `${text}; ${idleEndText(a.idle_ends_at, now)}`, problem: true };
   if (a.status !== "active" || !a.enabled) return { text, problem: false };
   if (run && (run.status === "forbidden" || run.status === "auth_required")) return { text, problem: true };
   if (run?.stop_reason === "listing_stalled") return { text: `${text}; stalled, ${run.error}`, problem: true };
   if (a.grant_expiry?.state === "upcoming" && a.grant_expiry.due_soon) {
     return { text: `${text}; ${grantExpiryText(a.grant_expiry)}`, problem: true };
   }
+  if (a.key_ends_at !== null) return { text: `${text}; ${keyEndText(a.key_ends_at, now)}`, problem: true };
   const lastSuccess = a.last_success_at === null ? Number.NaN : Date.parse(a.last_success_at);
   if (Number.isFinite(lastSuccess) && now - lastSuccess > stallDays * DAY_MS) {
     return { text: `${text}; stalled, no clean sync in over ${stallDays} day(s)`, problem: true };

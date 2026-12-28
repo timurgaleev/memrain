@@ -24,7 +24,7 @@ import { builtinProviders, ProviderRegistry } from "../src/core/connectors/provi
 import { connectorRuntime } from "../src/core/connectors/runtime.ts";
 import { runConnectorSync } from "../src/core/connectors/sync-engine.ts";
 import { olderStream, parseOlderCursor } from "../src/core/connectors/older.ts";
-import { heldItemCount, readCursor, recordItemSettled } from "../src/core/connectors/sync-store.ts";
+import { heldItemCount, readCursor, recordItemSettled, writeCursor } from "../src/core/connectors/sync-store.ts";
 import { listAccountStatus } from "../src/core/connectors/account-status.ts";
 import { privateChatPagesInSharedSources } from "../src/core/connectors/slack/restamp.ts";
 import { markChatDayPrivate } from "../src/core/connectors/render.ts";
@@ -137,9 +137,9 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     return (await getAccount(e, account.id))!;
   }
 
-  async function run(storage: Storage, w: SlackWorld, accountId: string, at: number = T0) {
+  async function run(storage: Storage, w: SlackWorld, accountId: string, at: number = T0, env: NodeJS.ProcessEnv = ENV) {
     const rt = connectorRuntime(storage, {
-      kek, providers: providers(), fetch: slackFetch(w), env: ENV, now: () => at, sleep: async () => {},
+      kek, providers: providers(), fetch: slackFetch(w), env, now: () => at, sleep: async () => {},
       embedFn: async (t: string) => deterministicEmbed(t),
     });
     const account = (await rt.loadAccount(accountId))!;
@@ -278,7 +278,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       // Five days per channel on the first sync, one history read each.
       expect(slackCalls(w, "conversations.history")).toHaveLength(10);
       expect(slackCalls(w, "conversations.replies")).toHaveLength(1);
-      expect(JSON.parse((await readCursor(e, account.id, slackStream(GENERAL)))!)).toEqual({ v: 1, through: "2026-11-16" });
+      expect(JSON.parse((await readCursor(e, account.id, slackStream(GENERAL)))!)).toEqual({ v: 1, through: "2026-11-16", threads: "2026-11-16" });
       const truth = (await e.query<{ compiled_truth: Record<string, unknown>; type: string }>(
         `SELECT compiled_truth, type FROM pages WHERE slug = $1`, [daySlug(GENERAL, "2026-11-14")])).rows[0]!;
       expect(truth.type).toBe("connector-chat");
@@ -329,7 +329,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       w.messages[RANDOM] = w.messages[RANDOM]!.slice(5);
       await run(db.storage, w, account.id, T0 + HOUR);
       expect(await body(e, daySlug(RANDOM, "2026-11-14"))).not.toContain("Only part of this day");
-      expect(JSON.parse((await readCursor(e, account.id, slackStream(RANDOM)))!)).toEqual({ v: 1, through: "2026-11-16" });
+      expect(JSON.parse((await readCursor(e, account.id, slackStream(RANDOM)))!)).toEqual({ v: 1, through: "2026-11-16", threads: "2026-11-16" });
     } finally { await db.close(); }
   });
 
@@ -448,6 +448,46 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
+  // Value: protects=a reply in a thread that began before the lookback reaches its page within a day; fails_when=only the last days are ever read again.
+  it("picks up a reply in a thread older than the lookback the next day, once, and leaves unchanged days alone", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const w = world();
+      const account = await pasteToken(db.storage, w, [GENERAL]);
+      await run(db.storage, w, account.id);
+      await run(db.storage, w, account.id, T0 + 10 * DAY);
+      const parent = w.messages[GENERAL]![0]!;
+      const late = slackTs("2026-11-26T18:00:00Z", 9);
+      w.messages[GENERAL]![0] = { ...parent, reply_count: 2, latest_reply: late };
+      w.replies![`${GENERAL}:${parent.ts}`]!.push({ ts: late, user: "U0ANA00001", text: "rolled back", thread_ts: parent.ts });
+
+      w.calls.length = 0;
+      const next = await run(db.storage, w, account.id, T0 + 11 * DAY);
+      expect(next.status).toBe("success");
+      expect(next.counts.pages_written).toBe(1);
+      expect(slackCalls(w, "conversations.replies").map(q => q.get("ts"))).toEqual([parent.ts]);
+      expect(await body(e, daySlug(GENERAL, "2026-11-14"))).toContain("rolled back");
+
+      // Once a day: the next run of the day reads its lookback only.
+      w.calls.length = 0;
+      await run(db.storage, w, account.id, T0 + 11 * DAY + HOUR);
+      expect(slackCalls(w, "conversations.history")).toHaveLength(4);
+
+      // A rate limit puts the check off to tomorrow and does not fail the run.
+      const later = slackTs("2026-11-27T18:00:00Z", 10);
+      w.messages[GENERAL]![0] = { ...parent, reply_count: 3, latest_reply: later };
+      w.replies![`${GENERAL}:${parent.ts}`]!.push({ ts: later, user: "U0ANA00001", text: "closed", thread_ts: parent.ts });
+      w.rateLimit = { method: "conversations.replies", retryAfter: "120" };
+      expect((await run(db.storage, w, account.id, T0 + 12 * DAY)).status).toBe("nothing_new");
+      delete w.rateLimit;
+      await run(db.storage, w, account.id, T0 + 12 * DAY + HOUR);
+      expect(await body(e, daySlug(GENERAL, "2026-11-14"))).not.toContain("closed");
+      await run(db.storage, w, account.id, T0 + 13 * DAY);
+      expect(await body(e, daySlug(GENERAL, "2026-11-14"))).toContain("closed");
+    } finally { await db.close(); }
+  });
+
   it("keeps a reply posted on a later day with its thread, dated", async () => {
     const db = await open();
     try {
@@ -528,6 +568,48 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       w.messages[RANDOM] = [];
       expect((await run(db.storage, w, account.id, later + 8 * HOUR)).counts.deletions_applied).toBe(1);
       expect(await body(e, daySlug(RANDOM, day))).toBeNull();
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a message sent while a channel's first sync still walks its days is stored by the next run, with a
+  // cursor from before too; fails_when=it waits until the walk reaches today, or the walk ends with a day left out or
+  // written twice; why_new=no test adds messages between the runs of a first sync cut by the caps.
+  it("reads the newest days first in every run of a first sync that takes several", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const w = world();
+      const dayOf = (at: number) => new Date(at).toISOString().slice(0, 10);
+      const say = (at: number, text: string) => w.messages[RANDOM]!.push({ ts: slackTs(new Date(at).toISOString(), w.messages[RANDOM]!.length + 50), user: "U0ANA00001", text });
+      w.messages[RANDOM] = [];
+      for (let i = 12; i > 0; i--) say(T0 - i * DAY, `day minus ${i}`);
+      const account = await pasteToken(db.storage, w, [RANDOM]);
+      await setAccountConfig(e, account.id, { history_days: 14 });
+      const env = { ...ENV, MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "2" };
+      const cursor = async () => JSON.parse((await readCursor(e, account.id, slackStream(RANDOM)))!) as Record<string, unknown>;
+
+      await run(db.storage, w, account.id, T0, env);
+      expect(await cursor()).toMatchObject({ through: dayOf(T0 - 11 * DAY), live: dayOf(T0) });
+      expect(await body(e, daySlug(RANDOM, dayOf(T0 - DAY)))).toBeNull();
+      say(T0 + HOUR / 2, "sent meanwhile");
+      await run(db.storage, w, account.id, T0 + HOUR, env);
+      expect(await body(e, daySlug(RANDOM, dayOf(T0)))).toContain("sent meanwhile");
+      expect((await cursor()).through).toBe(dayOf(T0 - 9 * DAY));
+
+      // A cursor from before the newest days were read apart.
+      const { live: _, ...old } = await cursor();
+      await writeCursor(e, account.id, slackStream(RANDOM), JSON.stringify(old));
+      say(T0 + 1.5 * HOUR, "and one more");
+      await run(db.storage, w, account.id, T0 + 2 * HOUR, env);
+      expect(await body(e, daySlug(RANDOM, dayOf(T0)))).toContain("and one more");
+      expect((await cursor()).through).toBe(dayOf(T0 - 7 * DAY));
+
+      for (let i = 3; i < 8; i++) await run(db.storage, w, account.id, T0 + i * HOUR, env);
+      expect(await cursor()).toEqual({ v: 1, through: dayOf(T0), threads: dayOf(T0) });
+      for (let i = 12; i > 0; i--) expect(await body(e, daySlug(RANDOM, dayOf(T0 - i * DAY)))).toContain(`day minus ${i}`);
+      expect(await count(e, `SELECT count(*)::int AS n FROM pages WHERE source_id = $1 AND deleted_at IS NULL`, [SOURCE])).toBe(13);
+      // Only the day that got a second message has a second version.
+      expect(await count(e, `SELECT count(*)::int AS n FROM (SELECT slug FROM page_versions GROUP BY slug HAVING count(*) > 1) v`)).toBeLessThanOrEqual(1);
     } finally { await db.close(); }
   });
 
@@ -897,6 +979,39 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         expect((await daysOf(e, GENERAL)).slice(0, -2)).toEqual(old);
         expect(written).toBe(7);
         expect((await olderOf(e, account.id, GENERAL))!.range).toBeNull();
+      } finally { await db.close(); }
+    });
+
+    // Value: protects=every older thread gets its turn when Slack's limit cuts the look short each day; fails_when=each day starts again at the oldest day.
+    it("goes on with the older threads where Slack's limit stopped it the day before", async () => {
+      const db = await open();
+      try {
+        const e = db.storage.engine();
+        const w = world();
+        const parents = ["2026-11-14", "2026-11-15"].map((day, i) => ({
+          ts: slackTs(`${day}T09:00:00Z`, 40 + i), user: "U0ANA00001", text: `question ${i}`, thread_ts: slackTs(`${day}T09:00:00Z`, 40 + i),
+          reply_count: 1, latest_reply: slackTs(`${day}T18:00:00Z`, 50 + i),
+        }));
+        w.messages[GENERAL] = parents;
+        for (const m of parents) w.replies![`${GENERAL}:${m.ts}`] = [m, { ts: m.latest_reply, user: "U0ANA00001", text: "first answer", thread_ts: m.ts }];
+        const account = await pasteToken(db.storage, w, [GENERAL]);
+        await syncWith(db.storage, w, account.id, T0);
+        await syncWith(db.storage, w, account.id, T0 + 10 * DAY);
+        // Both threads get a reply every day, and Slack answers one thread a day.
+        const inner = slackFetch(w);
+        for (const n of [11, 12]) {
+          for (const [i, m] of parents.entries()) {
+            const ts = slackTs(new Date(T0 + n * DAY - HOUR).toISOString(), 60 + i);
+            w.messages[GENERAL]![i] = { ...m, reply_count: n, latest_reply: ts };
+            w.replies![`${GENERAL}:${m.ts}`]!.push({ ts, user: "U0ANA00001", text: `answer of day ${n}`, thread_ts: m.ts });
+          }
+          let asked = 0;
+          const fetch: typeof inner = async (raw, init) =>
+            raw.includes("conversations.replies") && ++asked > 1 ? new Response("{}", { status: 429, headers: { "retry-after": "3600" } }) : inner(raw, init);
+          await syncWith(db.storage, w, account.id, T0 + n * DAY, { fetch });
+        }
+        expect(await body(e, daySlug(GENERAL, "2026-11-14"))).toContain("answer of day 11");
+        expect(await body(e, daySlug(GENERAL, "2026-11-15"))).toContain("answer of day 12");
       } finally { await db.close(); }
     });
 

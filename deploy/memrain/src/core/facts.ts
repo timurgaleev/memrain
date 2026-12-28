@@ -47,10 +47,10 @@ import { guardFields } from "./secret-scan.ts";
 import { withdrawLockKey } from "./fact-withdrawals.ts";
 import { deadlockSafeTransaction } from "./retry.ts";
 import { OperationError } from "./operation-error.ts";
-import { flagRowAt, holdIfQuarantined, type RowHeld } from "./write-gate-rows.ts";
+import { flagRowAt, holdIfQuarantined, rowHoldVerdict, RowGateError, type ProspectiveFact, type RowHeld } from "./write-gate-rows.ts";
 import { readEntityIdentity, type EntityIdentity } from "./person-identity.ts";
 import { contestedWith } from "./typed-conflicts.ts";
-import { applySlotEnds, knownAsOfLiveSql, normalizeSlot, slotValueHash, type SlotReadScope } from "./fact-slots.ts";
+import { knownAsOfLiveSql, normalizeSlot, readWithSlotEnds, slotValueHash, type SlotReadScope } from "./fact-slots.ts";
 import { contestIfLessTrusted, type Contested } from "./trust-proposals.ts";
 
 /**
@@ -157,8 +157,8 @@ export interface AddFactInput {
    */
   slot?: { dimension: string; value: string };
   /**
-   * `throw`: the write gate fails closed for this write — a row it cannot
-   * assess throws RowGateError instead of being stored (write-gate-rows.ts).
+   * `throw`: a fact whose trust tier the write gate cannot read is refused
+   * with RowGateError instead of being held (write-gate-rows.ts).
    */
   gate_on_error?: "throw";
   /**
@@ -671,7 +671,13 @@ export async function addFact(
     { fact: input.fact, context: input.context, slot_value: requestedSlot?.value },
   );
   const factContext = normaliseText(context);
-  const slot = requestedSlot && slotValue ? { dimension: requestedSlot.dimension, value: slotValue } : null;
+  // Judged on its own, before any path below stores it: the restatement paths
+  // write the slot value onto a row that never passes the insert's gate.
+  const slot = requestedSlot && slotValue && await slotValuePasses(storage.engine(), input.entity_slug, slotValue, {
+    principal: input.written_by_principal ?? null, sourceId: effectiveSource, sourceSlug, chunkId,
+  })
+    ? { dimension: requestedSlot.dimension, value: slotValue }
+    : null;
   const stale = { id: null, entity_slug: input.entity_slug, inserted: false, stale: true } as const;
   if (input.publish_if && !(await pageStillAt(storage.engine(), input.publish_if))) return stale;
 
@@ -1009,6 +1015,16 @@ export async function addFact(
   return { id: landed.id, entity_slug: input.entity_slug, inserted: landed.inserted, ...(landed.contested ? { contested: landed.contested } : {}) };
 }
 
+/** False when the write gate would hold this slot value, or cannot judge it: the fact is then stored without a slot. */
+async function slotValuePasses(engine: Engine, entitySlug: string, value: string, newFact: ProspectiveFact): Promise<boolean> {
+  try {
+    return await rowHoldVerdict(engine, { table: "entity_facts", fields: [{ field: "slot_value", text: value }], slug: entitySlug }, { newFact }) === "pass";
+  } catch (e) {
+    if (!(e instanceof RowGateError)) throw e;
+    return false;
+  }
+}
+
 /**
  * Fold a restatement into the claim already on file. `written_at` always moves:
  * the claim WAS asserted again just now, and it is the anchor decay ages from —
@@ -1045,6 +1061,24 @@ async function refreshClaim(
       WHERE id = $1`,
     [id, patch.confidence, patch.validFrom, patch.slot?.dimension ?? null, patch.slot?.value ?? null,
       patch.slot ? slotValueHash(patch.slot.value) : null, patch.narrowToPrivate === true],
+  );
+}
+
+/**
+ * Narrow every live copy of the claim fact `id` holds (same subject and
+ * source, whoever wrote or said it) to private. For a claim its speaker asked
+ * to keep quiet: one world copy left behind would still tell it.
+ */
+export async function narrowClaimCopies(q: Queryable, id: number): Promise<void> {
+  await q.query(
+    `UPDATE entity_facts SET visibility = 'private'
+       FROM entity_facts k
+      WHERE k.id = $1 AND entity_facts.id <> k.id
+        AND entity_facts.entity_slug = k.entity_slug AND entity_facts.source_id = k.source_id
+        AND memrain_fact_claim_key(entity_facts.fact) = memrain_fact_claim_key(k.fact)
+        AND entity_facts.forgotten_at IS NULL AND entity_facts.dimension IS NULL
+        AND entity_facts.visibility IS DISTINCT FROM 'private'${andMemberLineage("fact", "entity_facts.id")}`,
+    [id],
   );
 }
 
@@ -1295,18 +1329,8 @@ export async function listFacts(
     ...(opts.excludeDiary ? { excludeDiary: true } : opts.excludeOwnerOnly ? { excludeOwnerOnly: true } : {}),
     ...(knownAsOf !== undefined ? { knownAsOf } : {}),
   };
-  // Ended slot values are dropped before the limit cut: widen the read until
-  // it fills or runs dry, so an ended value never shortens the answer.
-  let n = sqlLimit;
-  for (;;) {
-    const fetched = await fetch(n);
-    const ended = await applySlotEnds(storage.engine(), scope, fetched, { activeOnly: opts.includeEnded !== true });
-    const rows = ended.rows.map(withSlot);
-    if (ended.dropped === 0 || fetched.length < n || n >= DECAY_FETCH_CAP) {
-      return wantDecay ? rankByDecay(rows, limit) : rows.slice(0, limit);
-    }
-    n = Math.min(DECAY_FETCH_CAP, n + ended.dropped * 2 + limit);
-  }
+  const rows = (await readWithSlotEnds(storage.engine(), scope, fetch, { need: sqlLimit, first: sqlLimit, activeOnly: opts.includeEnded !== true })).map(withSlot);
+  return wantDecay ? rankByDecay(rows, limit) : rows.slice(0, limit);
 }
 
 type SlottedFactRow = FactRow & { slot_dimension: string | null; slot_value: string | null; said_at: string };

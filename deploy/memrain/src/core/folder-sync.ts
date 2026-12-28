@@ -39,7 +39,6 @@ import { mirrorPage, removePageFromSearch } from "./page-index.ts";
 import { syncWikilinksForPage } from "./links.ts";
 import { imageFormat, imageOcrEnabled, imagePageText, isImageName, ocrImage } from "./image-ocr.ts";
 import type { LlmFn } from "./llm/haiku.ts";
-import { purgeFenceFactsForPage } from "./facts-reconcile.ts";
 import { logIngest } from "./ingest-log.ts";
 import { OperationError } from "./operation-error.ts";
 import { SecretRejectedError } from "./secret-scan.ts";
@@ -253,6 +252,10 @@ class FolderRun {
     // An image refused as unsupported before OCR was switched on is read again now.
     // Checked once by content (an image may carry any name): a file refused while OCR was on is marked so.
     const imageNowRead = row?.reason_code === "unsupported" && imageOcrEnabled(this.opts.env) && !(row.reason ?? "").includes(OCR_CHECKED);
+    if (sameStat && row.ocr_waits) {
+      this.result.failed_unchanged++;
+      return;
+    }
     if (sameStat && row.status === "failed" && !row.retryable && !refusalIsStale(row.reason_code, row.reason) && !imageNowRead) {
       this.result.failed_unchanged++;
       return;
@@ -285,7 +288,7 @@ class FolderRun {
       return;
     }
     if (ocr?.status === "failed") {
-      await this.fail(entry, slug, pageSha, "ocr_failed", "the image could not be read by the model; it is tried again", true);
+      await this.fail(entry, slug, pageSha, "ocr_failed", "the image could not be read by the model; it is tried again, after a longer wait each time", true, (sameStat ? row.attempts ?? 0 : 0) + 1);
       return;
     }
     const text = ocr !== null && ocr.status !== "unsupported"
@@ -416,12 +419,12 @@ class FolderRun {
    * holds when it has one: that page stays until the file reads again or is
    * removed, and the deletion pass still retires it.
    */
-  private async fail(entry: FolderEntry, slug: string, pageSha: string | null, code: string, reason: string, retryable: boolean): Promise<void> {
+  private async fail(entry: FolderEntry, slug: string, pageSha: string | null, code: string, reason: string, retryable: boolean, attempts = 0): Promise<void> {
     this.result.failed++;
     if (this.result.failures.length < FAILURE_SAMPLE) this.result.failures.push({ path: entry.rel, code, reason });
     await upsertFolderFile(this.storage.engine(), this.id, {
       rel_path: entry.rel, slug, size: entry.size, mtime_ms: entry.mtimeMs, sha256: pageSha,
-      status: "failed", reason_code: code, reason: reason.slice(0, 500), retryable,
+      status: "failed", reason_code: code, reason: reason.slice(0, 500), retryable, attempts,
     });
   }
 
@@ -453,7 +456,6 @@ class FolderRun {
     const r = await deletePage(this.storage, slug, `folder:${this.id}`, this.id, { changeReason: "the file was removed from the folder" });
     if (r.held) throw new OperationError("conflict", `retiring ${slug} was held: ${r.held}`);
     if (r.already_deleted) return;
-    await purgeFenceFactsForPage(this.storage, slug);
     await removePageFromSearch(this.storage, slug, this.id);
   }
 }

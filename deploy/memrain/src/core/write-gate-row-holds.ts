@@ -12,7 +12,8 @@
  *   drop     the row stays out, and the same content stays dropped
  *
  * A hold keeps the row's text, like the row would have; its receipt names
- * families and a hash only.
+ * families and a hash only. Decided holds and receipts go after
+ * WRITE_GATE_KEEP_DAYS (purgeWriteGateRecords).
  */
 import { createHash } from "node:crypto";
 import type { Engine } from "./engine/interface.ts";
@@ -21,12 +22,18 @@ import { wellFormForText } from "./well-form.ts";
 import { gateBaseView, type GateField } from "./write-gate.ts";
 import { flagGatedRow, type GatedRowTable } from "./write-gate-rows.ts";
 import type { TrustTier } from "./trust-tier.ts";
+import { factSourceEligibleSql } from "./quarantine.ts";
+import { rowPagesSql } from "./member-isolation.ts";
+import { deadlockSafeTransaction } from "./retry.ts";
 import type { Storage } from "./storage.ts";
 
 export type RowHoldKind = "fact" | "take" | "timeline";
 export type RowHoldStatus = "held" | "released" | "dropped";
 
 export const ROW_HOLD_AUDIT_SOURCE_TYPE = "write_gate";
+
+/** The writer cycle/consolidate-facts.ts stamps on a consolidated copy. */
+const CONSOLIDATE_WRITER = "facts-consolidate";
 
 const TABLE_OF: Readonly<Record<RowHoldKind, GatedRowTable>> = {
   fact: "entity_facts",
@@ -60,6 +67,13 @@ const RELEASE_COLUMNS: Readonly<Record<GatedRowTable, readonly string[]>> = {
     "slug", "occurred_at", "event", "detail", "source_label", "source_chunk_id", "written_by_principal", "source_id", "event_slug",
   ],
 };
+
+/**
+ * The page a held row was drawn from, as its writer named it in the payload
+ * (null when it named none): purging that page removes the hold too.
+ */
+export const HELD_ORIGIN_SQL =
+  "COALESCE(payload->>'drawn_from', payload->'publish_if'->>'slug', payload->>'source_markdown_slug', payload->>'source_slug', payload->>'event_slug')";
 
 /**
  * Dedupe key for a held row: its kind plus every gated field as the detector
@@ -122,7 +136,7 @@ export async function findRowHold(
  * Hold a row instead of inserting it, with its `quarantine` receipt. The same
  * content again bumps the existing hold and leaves its status as it is; while
  * it is still held, the newest payload replaces the older one. Null when the
- * source does not exist (nothing written; the caller stores the row as before).
+ * source does not exist (nothing written; the caller refuses the row).
  * Every statement is an upsert that cannot violate a constraint, so a writer
  * calling this inside its own transaction is never aborted by it.
  */
@@ -234,8 +248,17 @@ async function insertReleased(engine: Engine, hold: RowHold): Promise<string | n
   const table = TABLE_OF[hold.kind];
   // The row keeps the tier the gate saw when it held it; the insert trigger
   // only ever lowers it further (a payload never names trust_tier itself).
-  const cols = [...releaseColumns(table, hold.payload), "trust_tier"];
-  const params = cols.map(c => (c === "trust_tier" ? hold.tier : hold.payload[c] ?? null));
+  const extra: Record<string, unknown> = { trust_tier: hold.tier };
+  // A consolidated copy restates one of its members word for word: without a
+  // live one its text was forgotten or purged since, and must not come back.
+  const members = hold.kind === "fact" && hold.payload["written_by"] === CONSOLIDATE_WRITER ? await liveRestatedFacts(engine, hold) : null;
+  if (members !== null) {
+    if (members.length === 0) return null;
+    extra["consolidated"] = true;
+    extra["consolidated_at"] = new Date().toISOString();
+  }
+  const cols = [...releaseColumns(table, hold.payload), ...Object.keys(extra)];
+  const params = cols.map(c => extra[c] ?? hold.payload[c] ?? null);
   const values = cols.map((_, i) => `$${i + 1}`).join(", ");
   let stored: string | null;
   if (table === "synth_takes") {
@@ -252,12 +275,32 @@ async function insertReleased(engine: Engine, hold: RowHold): Promise<string | n
     const id = r.rows[0]?.id;
     stored = id === undefined ? null : String(id);
   }
+  // The copy is as closed as the claim it restates; the next consolidation run points the members at it.
+  if (stored !== null && members !== null) {
+    await engine.query(
+      `INSERT INTO derived_origins (row_kind, row_id, origin_source_id)
+       SELECT DISTINCT 'fact', $1::text, d.origin_source_id FROM derived_origins d
+        WHERE d.row_kind = 'fact' AND d.row_id = ANY($2::text[])
+       UNION SELECT 'fact', $1::text, d.origin_source_id FROM derived_origins d
+        WHERE d.row_kind = 'page' AND d.row_id IN (${rowPagesSql("fact", "drow.id = ANY($2::text[]::bigint[])")})
+       ON CONFLICT DO NOTHING`, [stored, members]);
+  }
   if (stored !== null) {
     await flagGatedRow(engine, {
       table, targetId: stored, sourceId: hold.source_id, tier: hold.tier as TrustTier, fields: payloadFields(hold.kind, hold.payload),
     });
   }
   return stored;
+}
+
+/** The live facts a held consolidated copy restates. */
+async function liveRestatedFacts(engine: Engine, hold: RowHold): Promise<string[]> {
+  const r = await engine.query<{ id: number }>(
+    `SELECT id FROM entity_facts
+      WHERE source_id = $1 AND entity_slug = $2 AND fact = $3 AND forgotten_at IS NULL AND written_by IS DISTINCT FROM $4 AND ${factSourceEligibleSql()}
+      ORDER BY id FOR SHARE`,
+    [hold.source_id, hold.payload["entity_slug"], hold.payload["fact"], CONSOLIDATE_WRITER]);
+  return r.rows.map(row => String(row.id));
 }
 
 const str = (v: unknown): string | null => (typeof v === "string" && v.length > 0 ? v : null);
@@ -272,6 +315,20 @@ function publishIfOf(payload: Record<string, unknown> | undefined): { slug: stri
 }
 
 /**
+ * A storage whose writers run inside the open transaction `tx`: a writer that
+ * opens its own transaction joins this one, so what it stores commits or rolls
+ * back with the hold.
+ */
+async function joinedStorage(tx: Engine): Promise<Storage> {
+  const { Storage } = await import("./storage.ts");
+  const joined: Engine = Object.create(tx, {
+    root: { value: tx.root ?? tx },
+    transaction: { value: <T>(fn: (inner: Engine) => Promise<T>) => fn(joined) },
+  });
+  return new Storage(joined);
+}
+
+/**
  * Store a released row. A fence row is re-projected from its page as the page
  * reads now, so a page edited since the hold is never overwritten with the
  * held text; an ontology observation goes back through its merge, which
@@ -283,7 +340,7 @@ function publishIfOf(payload: Record<string, unknown> | undefined): { slug: stri
 type WriterPath = "fence_take" | "fence_fact" | "ontology";
 
 /** Which writer re-stores a released row; null for a row inserted as written. */
-function writerPath(hold: RowHold): WriterPath | null {
+function writerPath(hold: Pick<RowHold, "kind" | "payload">): WriterPath | null {
   const p = hold.payload;
   const rowNum = typeof p["row_num"] === "number";
   if (hold.kind === "take" && rowNum && str(p["source_ref"])) return "fence_take";
@@ -292,29 +349,18 @@ function writerPath(hold: RowHold): WriterPath | null {
   return null;
 }
 
-async function publishReleased(storage: Storage, hold: RowHold, path: WriterPath): Promise<string | null> {
-  const engine = storage.engine();
+async function publishReleased(tx: Engine, hold: RowHold, path: WriterPath): Promise<string | null> {
+  const storage = await joinedStorage(tx);
   const p = hold.payload;
   const rowNum = typeof p["row_num"] === "number" ? p["row_num"] : null;
   if (path === "fence_take" && rowNum !== null) {
-    const { getPage, lockPageSlugs } = await import("./pages.ts");
+    const { getPage } = await import("./pages.ts");
     const { syncTakesFromFence } = await import("./synthesis/takes-canon.ts");
     const page = await getPage(storage, p["source_ref"] as string);
     if (!page) return null;
-    // Under the page's lock, and only while the page is still the one read: a
-    // page edit that commits meanwhile ran its own sync, which found the
-    // content released.
-    const current = await engine.transaction(async (tx) => {
-      await lockPageSlugs(tx, page.slug);
-      // scope: upstream the page slug comes from the released hold's own payload
-      const now = await tx.query<{ content_hash: string }>(`SELECT content_hash FROM pages WHERE slug = $1 AND deleted_at IS NULL`, [page.slug]);
-      if (now.rows[0]?.content_hash !== page.content_hash) return false;
-      await syncTakesFromFence(tx, page.slug, page.markdown_body, { changedRowNums: [rowNum], deactivateMissing: false });
-      return true;
-    });
-    if (!current) return null;
+    await syncTakesFromFence(tx, page.slug, page.markdown_body, { changedRowNums: [rowNum], deactivateMissing: false });
     // scope: upstream the take key comes from the released hold's own payload
-    const r = await engine.query<{ take_key: string }>(
+    const r = await tx.query<{ take_key: string }>(
       `SELECT take_key FROM synth_takes WHERE take_key = $1 AND claim_text = $2`, [p["take_key"], p["claim_text"]]);
     return r.rows[0]?.take_key ?? null;
   }
@@ -326,7 +372,7 @@ async function publishReleased(storage: Storage, hold: RowHold, path: WriterPath
     if (!page) return null;
     await reconcileFactsForPage(storage, slug, page.content_hash, str(p["source_id"]) ?? undefined);
     // scope: upstream the page and row number come from the released hold's own payload
-    const r = await engine.query<{ id: number }>(
+    const r = await tx.query<{ id: number }>(
       `SELECT id FROM entity_facts WHERE source_markdown_slug = $1 AND row_num = $2 AND fact = $3 AND forgotten_at IS NULL
         ORDER BY id DESC LIMIT 1`, [slug, rowNum, p["fact"]]);
     const id = r.rows[0]?.id;
@@ -363,69 +409,64 @@ async function logRelease(engine: Engine, hold: RowHold, by: string, targetId: s
   });
 }
 
+/** The page whose write lock a release takes: the one a fence row is re-projected from, or a guarded fact was read from. */
+function releasePageSlug(kind: RowHoldKind, payload: Record<string, unknown>): string | undefined {
+  const path = writerPath({ kind, payload });
+  if (path === "fence_take") return payload["source_ref"] as string;
+  if (path === "fence_fact") return payload["source_markdown_slug"] as string;
+  return kind === "fact" && path === null ? publishIfOf(payload)?.slug : undefined;
+}
+
 /**
- * Release a held row. A row inserted as written is stored and marked released
- * in one transaction. A row its writer re-stores (fence rows, ontology
- * observations) is marked released first, because that writer looks for the
- * released content, then stored; should storing fail, the hold goes back to
- * `held`. Authorization is the caller's (operator CLI, admin session).
+ * Release a held row: the decision and the stored row commit in one
+ * transaction, so a crash leaves it either held or released with its row. The
+ * hold is marked before storing because a writer that re-stores the row (fence
+ * rows, ontology observations) looks for released content. Authorization is the
+ * caller's (operator CLI, admin session).
  */
 export async function releaseRowHold(
   storage: Storage, id: number, decidedBy: string,
 ): Promise<{ status: RowHoldDecisionStatus; target_id?: string | null }> {
   const by = decidedBy.trim().slice(0, 200) || "operator";
   const engine = storage.engine();
-  // A fact an extraction run held is stored only while its page still holds the
-  // body the run read. The page lock is taken before the hold's row lock: a page
-  // write that sees the same fact again re-records the hold under the page lock.
+  const { lockPageSlugs } = await import("./pages.ts");
+  const { pageStillAt } = await import("./facts.ts");
+  // The page lock is taken before the hold's row lock: a page write that sees
+  // the same row again re-records the hold under the page lock.
   // scope: operator-only a decision names one hold by id from the operator's queue
-  const before = await engine.query<{ payload: Record<string, unknown> }>(
-    `SELECT payload FROM write_gate_row_holds WHERE id = $1 AND kind = 'fact'`, [id]);
-  let guardSlug = publishIfOf(before.rows[0]?.payload)?.slug;
-  type Decided = RowHold | "already_decided" | "not_found" | { direct: string | null } | { retry: string };
-  let decided: Decided;
+  const before = await engine.query<{ kind: RowHoldKind; payload: Record<string, unknown> }>(
+    `SELECT kind, payload FROM write_gate_row_holds WHERE id = $1`, [id]);
+  if (!before.rows[0]) return { status: "not_found" };
+  let pageSlug = releasePageSlug(before.rows[0].kind, before.rows[0].payload);
+  type Decided = "already_decided" | "not_found" | { target: string | null } | { retry: string | undefined };
   for (let attempt = 1; ; attempt++) {
-    decided = await engine.transaction(async (tx): Promise<Decided> => {
-      const { lockPageSlugs } = await import("./pages.ts");
-      if (guardSlug !== undefined) await lockPageSlugs(tx, guardSlug);
+    const decided = await deadlockSafeTransaction(engine, async (tx): Promise<Decided> => {
+      if (pageSlug !== undefined) await lockPageSlugs(tx, pageSlug);
       const hold = await lockHeld(tx, id);
       if (typeof hold === "string") return hold;
-      if (writerPath(hold) !== null) {
-        await tx.query(`UPDATE write_gate_row_holds SET status = 'released', decided_at = NOW(), decided_by = $2 WHERE id = $1`, [id, by]);
-        return hold;
-      }
-      const guard = hold.kind === "fact" ? publishIfOf(hold.payload) : undefined;
-      // The same fact was held again from another page since the read above: start
+      // The same row was held again from another page since the read above: start
       // over with that page locked first, never after the row lock.
-      if (guard !== undefined && guard.slug !== guardSlug) return { retry: guard.slug };
-      const { pageStillAt } = await import("./facts.ts");
-      const targetId = guard !== undefined && !(await pageStillAt(tx, guard)) ? null : await insertReleased(tx, hold);
-      await tx.query(
-        `UPDATE write_gate_row_holds SET status = 'released', decided_at = NOW(), decided_by = $2, released_target_id = $3 WHERE id = $1`,
-        [id, by, targetId]);
-      await logRelease(tx, hold, by, targetId);
-      return { direct: targetId };
+      const needed = releasePageSlug(hold.kind, hold.payload);
+      if (needed !== pageSlug) return { retry: needed };
+      await tx.query(`UPDATE write_gate_row_holds SET status = 'released', decided_at = NOW(), decided_by = $2 WHERE id = $1`, [id, by]);
+      const path = writerPath(hold);
+      // A fact an extraction run held is stored only while its page still holds the body the run read.
+      const guard = hold.kind === "fact" ? publishIfOf(hold.payload) : undefined;
+      const target = path !== null
+        ? await publishReleased(tx, hold, path)
+        : guard !== undefined && !(await pageStillAt(tx, guard)) ? null : await insertReleased(tx, hold);
+      await tx.query(`UPDATE write_gate_row_holds SET released_target_id = $2 WHERE id = $1`, [id, target]);
+      await logRelease(tx, hold, by, target);
+      return { target };
     });
-    if (typeof decided === "string" || !("retry" in decided)) break;
+    if (typeof decided === "string") return { status: decided };
+    if ("target" in decided) return { status: "released", target_id: decided.target };
     if (attempt >= 3) throw new Error(`held row h${id} keeps changing while it is released; try again`);
-    guardSlug = decided.retry;
+    pageSlug = decided.retry;
   }
-  if (typeof decided === "string") return { status: decided };
-  if ("direct" in decided) return { status: "released", target_id: decided.direct };
-  let targetId: string | null;
-  try {
-    targetId = await publishReleased(storage, decided, writerPath(decided)!);
-  } catch (e) {
-    await engine.query(
-      `UPDATE write_gate_row_holds SET status = 'held', decided_at = NULL, decided_by = NULL WHERE id = $1 AND status = 'released'`, [id]);
-    throw e;
-  }
-  await engine.query(`UPDATE write_gate_row_holds SET released_target_id = $2 WHERE id = $1`, [id, targetId]);
-  await logRelease(engine, decided, by, targetId);
-  return { status: "released", target_id: targetId };
 }
 
-/** Drop a held row: it stays out, kept as a decided record. */
+/** Drop a held row: it stays out. The decided record goes once the content has not arrived for WRITE_GATE_KEEP_DAYS. */
 export async function dropRowHold(engine: Engine, id: number, decidedBy: string): Promise<{ status: RowHoldDecisionStatus }> {
   const by = decidedBy.trim().slice(0, 200) || "operator";
   return engine.transaction(async (tx) => {
@@ -440,4 +481,48 @@ export async function dropRowHold(engine: Engine, id: number, decidedBy: string)
     });
     return { status: "dropped" as const };
   });
+}
+
+/** Days a decided hold or a receipt is kept after it was last decided or seen. */
+const WRITE_GATE_KEEP_DAYS = 180;
+
+/**
+ * Remove decided holds and receipts older than WRITE_GATE_KEEP_DAYS; returns
+ * how many went. Kept past that age: whatever still waits for the owner, a
+ * release whose row is stored (a page's fence is written again on every edit
+ * and would be held anew without it), and the decision on a document's
+ * current content (it would queue for review again). Content the owner dropped
+ * that arrives after its record went is held again, never stored.
+ */
+export async function purgeWriteGateRecords(engine: Engine, now: Date = new Date()): Promise<number> {
+  const cutoff = [new Date(now.getTime() - WRITE_GATE_KEEP_DAYS * 86_400_000).toISOString()];
+  // scope: upstream housekeeping over every source, run by the maintenance cycle
+  const rows = await engine.query(
+    `DELETE FROM write_gate_row_holds h
+      WHERE h.status <> 'held' AND GREATEST(h.decided_at, h.last_seen_at) < $1::text::timestamptz
+        AND (h.status = 'dropped' OR NOT (
+          CASE h.kind
+            WHEN 'fact' THEN EXISTS (SELECT 1 FROM entity_facts f
+              WHERE f.source_id = h.source_id AND f.entity_slug = h.payload->>'entity_slug'
+                AND md5(f.fact) = md5(h.payload->>'fact') AND f.forgotten_at IS NULL)
+            WHEN 'take' THEN EXISTS (SELECT 1 FROM synth_takes t WHERE t.take_key = h.payload->>'take_key')
+            ELSE EXISTS (SELECT 1 FROM timeline_events e
+              WHERE e.source_id = h.source_id AND e.slug = h.payload->>'slug' AND e.event = h.payload->>'event')
+          END))
+      RETURNING h.id`, cutoff);
+  // scope: upstream housekeeping, as above
+  const documents = await engine.query(
+    `DELETE FROM write_gate_holds h
+      WHERE h.decided_at < $1::text::timestamptz
+        AND NOT EXISTS (SELECT 1 FROM documents d
+                         WHERE d.id = h.document_id AND d.frontmatter -> 'write_gate' ->> 'binding' = h.binding)
+      RETURNING h.id`, cutoff);
+  // scope: upstream housekeeping, as above
+  const receipts = await engine.query(
+    `DELETE FROM write_gate_receipts r
+      WHERE r.last_seen_at < $1::text::timestamptz
+        AND NOT (r.target_table = 'write_gate_row_holds'
+                 AND EXISTS (SELECT 1 FROM write_gate_row_holds h WHERE h.id::text = r.target_id AND h.status = 'held'))
+      RETURNING r.id`, cutoff);
+  return rows.rows.length + documents.rows.length + receipts.rows.length;
 }

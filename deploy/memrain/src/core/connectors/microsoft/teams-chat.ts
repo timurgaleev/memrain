@@ -37,14 +37,22 @@
  * oldest day it stored, and the next page resumes with `createdDateTime lt
  * hi`; no message text is ever kept in the cursor.
  *
+ * A round can take many runs (a first sync, hundreds of busy chats). Each run
+ * that finds one open first reads what the chats got since the last such look
+ * (`live` in the cursor): the chats listed newest message first, down to that
+ * time, and only the days changed since then. The round's own queue and
+ * watermarks stay as they are, so it reads those days once more and nothing
+ * depends on the look. An edit or a deletion waits for the next round.
+ *
  * The listing only shows each chat's last message time, which an edit or a
  * deletion does not move. So once an hour a round also queues every chat
  * whose last message is at most EDIT_LOOKBACK_DAYS old; its detect step costs
- * one request and finds nothing unless something there changed. An edit in a
- * chat quiet for longer is seen when the chat next gets a message. A chat
- * Graph will not show (left,
- * removed: 403 or 404) is one held item, not a stopped run; a refused chat
- * list stops the run as forbidden with the permission named.
+ * one request and finds nothing unless something there changed. A chat quiet
+ * for longer is asked the same once a week: each has its hour of the week, so
+ * the requests spread over it, and hours without a run are made up in the next
+ * one. A chat Graph will not show (left, removed: 403 or 404) is one held
+ * item, not a stopped run; a refused chat list stops the run as forbidden with
+ * the permission named.
  *
  * A waiting deletion of a day is proven by reading that day once more. A chat
  * the user left answers 403 or 404 as a whole, so its days are never deleted
@@ -106,6 +114,10 @@ const MAX_WALK_PAGES = 20;
 /** A single UTC day is read whole up to this many pages (10,000 messages). */
 const MAX_DAY_PAGES = 200;
 const CHAT_LIST_PATH = `/v1.0/me/chats?$expand=lastMessagePreview&$top=${PAGE_SIZE}`;
+/** Newest message first, the one order Graph has for chats (learn.microsoft.com/graph/api/chat-list). */
+const NEWEST_CHATS_PATH = `${CHAT_LIST_PATH}&$orderby=${encodeURIComponent("lastMessagePreview/createdDateTime desc")}`;
+/** How far before its start a look at the newest chats is taken to have read, for what Graph shows late. */
+const LIVE_MARGIN_MS = 5 * 60_000;
 /** Chats queued in one round; the rest wait for the next round. */
 const MAX_QUEUE = 500;
 const MAX_ID_CHARS = 512;
@@ -123,6 +135,8 @@ const KEY_RE = /^[0-9a-f]{16}$/;
 const EDIT_CHECK_MS = 3_600_000;
 /** A chat is checked for edits while its last message is at most this many days old. */
 const EDIT_LOOKBACK_DAYS = 3;
+/** A chat quiet for longer is checked once in this many hours. */
+const QUIET_CHECK_HOURS = 7 * 24;
 
 type Json = Record<string, unknown>;
 
@@ -157,6 +171,15 @@ function enc(v: string): string {
 
 export function chatKey(chatId: string): string {
   return shortHash(`tchat:${chatId}`);
+}
+
+/** Whether a quiet chat's hour of the week lies after `from` and up to `to`. */
+function quietCheckDue(key: string, from: string | undefined, to: string | undefined): boolean {
+  if (from === undefined || to === undefined) return false;
+  const start = Math.floor(Date.parse(from) / EDIT_CHECK_MS);
+  const hours = Math.floor(Date.parse(to) / EDIT_CHECK_MS) - start;
+  const slot = Number.parseInt(key.slice(0, 8), 16) % QUIET_CHECK_HOURS;
+  return (((slot - start - 1) % QUIET_CHECK_HOURS) + QUIET_CHECK_HOURS) % QUIET_CHECK_HOURS < hours;
 }
 
 /** Whether a value can be a chat's id. */
@@ -225,6 +248,17 @@ export interface TeamsChatState {
   editsAt?: string;
   /** The round still listing is one that checks recent chats for edits. */
   editRound?: boolean;
+  /** When the edit round before the one still listing began: the quiet chats due since then are checked. */
+  editsFrom?: string;
+  /** While a round takes several runs: up to when every chat's new messages were read apart from it. */
+  live?: string;
+}
+
+/** Whether a round is under way: chats wait, or the list is not through. */
+const roundOpen = (state: TeamsChatState): boolean => state.queue.length > 0 || state.listing !== null;
+
+function writeCursorState(state: TeamsChatState): string {
+  return JSON.stringify(roundOpen(state) ? state : { ...state, live: undefined });
 }
 
 function isoOrNull(v: unknown): string | null | undefined {
@@ -273,9 +307,13 @@ export function parseTeamsChatCursor(cursor: string | null): TeamsChatState | nu
   const editsAt = raw.editsAt === undefined ? undefined : isoOrNull(raw.editsAt);
   if (editsAt === null || (raw.editsAt !== undefined && editsAt === undefined)) return null;
   if (raw.editRound !== undefined && raw.editRound !== true) return null;
+  const editsFrom = raw.editsFrom === undefined ? undefined : isoOrNull(raw.editsFrom);
+  if (editsFrom === null || (raw.editsFrom !== undefined && editsFrom === undefined)) return null;
+  const live = isoOrNull(raw.live);
   return {
-    v: 1, floor: raw.floor as string, marks, queue, listing,
+    v: 1, floor: raw.floor as string, marks, queue, listing, ...(typeof live === "string" ? { live } : {}),
     ...(editsAt !== undefined ? { editsAt } : {}), ...(raw.editRound === true ? { editRound: true } : {}),
+    ...(editsFrom !== undefined ? { editsFrom } : {}),
   };
 }
 
@@ -451,6 +489,10 @@ class ChatAdapter implements SyncAdapter {
 
   /** The whole chat list, read once per run for an older load. */
   private allChats: ListedChat[] | null = null;
+  /** The chats with new messages an open round's run reads first, once listed, and up to when that list goes. */
+  private newest: { queue: QueuedChat[]; to: string } | null = null;
+  /** Whether this run read those, or began the round itself. */
+  private newestRead = false;
   /** Chats left out: never queued, never walked, whatever an earlier run queued. */
   private readonly excluded: ReadonlySet<string>;
 
@@ -497,23 +539,30 @@ class ChatAdapter implements SyncAdapter {
     return typeof v === "string" && v !== "" ? v : null;
   }
 
+  loadsOld(_stream: string, cursor: string | null): boolean | undefined {
+    const state = parseTeamsChatCursor(cursor);
+    return state !== null && roundOpen(state) && !this.newestRead ? false : undefined;
+  }
+
   async page({ client, cursor, budget }: Parameters<SyncAdapter["page"]>[0]): Promise<PageResult> {
     const stored: TeamsChatState = parseTeamsChatCursor(cursor)
       ?? { v: 1 as const, floor: this.firstFloor(), marks: {}, queue: [], listing: null };
     // A chat left out leaves the queue with its watermark where it was, so taken back it is read on from there.
     const state = { ...stored, queue: stored.queue.filter(q => !this.excluded.has(q.id)) };
+    if (roundOpen(state) && !this.newestRead) return this.newestPage(client, state, budget);
+    this.newestRead = true;
     // A list still under way goes on while the queue has room for one more page of chats.
     if (state.queue.length === 0 || (state.listing !== null && state.queue.length + PAGE_SIZE <= MAX_QUEUE)) {
       const listed = await this.listChats(client, state);
       if ("response" in listed) return { ok: false, response: listed.response };
-      return { ok: true, items: [], checkpoint: JSON.stringify(listed), done: listed.listing === null && listed.queue.length === 0 };
+      return { ok: true, items: [], checkpoint: writeCursorState(listed), done: !roundOpen(listed) };
     }
     const [head, ...rest] = state.queue as [QueuedChat, ...QueuedChat[]];
     const through = (chat: QueuedChat, items: SyncItem[], deletions: string[] = []): PageResult => {
       const marks = { ...state.marks };
       if (chat.mark !== null) marks[chatKey(chat.id)] = chat.mark;
       return {
-        ok: true, items, deletions, checkpoint: JSON.stringify({ ...state, marks, queue: rest }), done: rest.length === 0 && state.listing === null,
+        ok: true, items, deletions, checkpoint: writeCursorState({ ...state, marks, queue: rest }), done: rest.length === 0 && state.listing === null,
         // A chat that reads again settles the failure held for it.
         ...(items.some(i => i.externalId === chatItemId(chat.id)) ? {} : { cleared: [chatItemId(chat.id)] }),
       };
@@ -530,7 +579,63 @@ class ChatAdapter implements SyncAdapter {
     if ("response" in walked) return this.chatFailed(walked.response, chat, through);
     if (walked.finished) return through(chat, walked.items, walked.deletions);
     const queue = [{ ...chat, hi: walked.hi }, ...rest];
-    return { ok: true, items: walked.items, deletions: walked.deletions, checkpoint: JSON.stringify({ ...state, queue }), done: false };
+    return { ok: true, items: walked.items, deletions: walked.deletions, checkpoint: writeCursorState({ ...state, queue }), done: false };
+  }
+
+  /** One chat of those with messages newer than `live`: only its days changed since, before the open round goes on. */
+  private async newestPage(client: ConnectorClient, state: TeamsChatState, budget: ItemBudget | undefined): Promise<PageResult> {
+    const since = state.live ?? state.editsAt ?? isoOf(this.now() - DAY_MS);
+    if (this.newest === null) {
+      const to = isoOf(Math.max(Date.parse(since), this.now() - LIVE_MARGIN_MS));
+      const queue = await this.newestChats(client, state, Date.parse(since));
+      if ("response" in queue) {
+        if (queue.response.class !== "forbidden" && queue.response.status !== 400) return { ok: false, response: queue.response };
+        // Refused in this order: the round reads the chats in its own.
+        this.newestRead = true;
+        return { ok: true, items: [], checkpoint: null, done: false };
+      }
+      this.newest = { queue, to };
+    }
+    const { queue, to } = this.newest;
+    let items: SyncItem[] = [];
+    let deletions: string[] = [];
+    const head = queue[0];
+    if (head !== undefined) {
+      let chat: QueuedChat | { response: ConnectorResponse } = head;
+      if (!head.detected) {
+        const key = chatKey(head.id);
+        const mark = state.marks[key];
+        const from = mark !== undefined && mark > since ? mark : since;
+        chat = await this.detect(client, head, { ...state, marks: { [key]: from } });
+        // More changes than one look reads: the days since then, not the whole chat.
+        if (!("response" in chat) && chat.days === null) chat.lo = isoOf(dayStartMs(dayOf(Date.parse(from))));
+      }
+      const walked = "response" in chat ? chat : chat.days?.length === 0 ? null : await this.walk(client, chat, budget);
+      // A chat Graph does not show is the round's to hold.
+      if (walked !== null && "response" in walked) {
+        if (walked.response.class !== "forbidden" || walked.response.status === 0) return { ok: false, response: walked.response };
+      } else if (walked !== null) ({ items, deletions } = walked);
+      if (walked !== null && "finished" in walked && !walked.finished) queue[0] = { ...(chat as QueuedChat), hi: walked.hi };
+      else queue.shift();
+    }
+    this.newestRead = queue.length === 0;
+    return { ok: true, items, deletions, checkpoint: this.newestRead ? writeCursorState({ ...state, live: to }) : null, done: false };
+  }
+
+  /** The chats whose last message is newer than `since` and than what is stored of them, the newest first. */
+  private async newestChats(client: ConnectorClient, state: TeamsChatState, since: number): Promise<QueuedChat[] | { response: ConnectorResponse }> {
+    const chats = new Map<string, QueuedChat>();
+    let path: string | null = NEWEST_CHATS_PATH;
+    for (let p = 0; p < MAX_CHAT_LIST_PAGES && path !== null; p++) {
+      const listed = await chatListPage(client, path);
+      if ("response" in listed) return listed;
+      for (const { key, chat, last } of listed.chats) {
+        const mark = state.marks[key];
+        if (last > since && !(mark !== undefined && last <= Date.parse(mark)) && !this.excluded.has(chat.id)) chats.set(key, chat);
+      }
+      path = listed.chats.some(c => c.last <= since) ? null : listed.next;
+    }
+    return [...chats.values()];
   }
 
   /**
@@ -564,16 +669,20 @@ class ChatAdapter implements SyncAdapter {
     const now = this.now();
     const editRound = fresh ? state.editsAt === undefined || now - Date.parse(state.editsAt) >= EDIT_CHECK_MS : state.editRound === true;
     const editsAt = fresh && editRound ? isoOf(now) : state.editsAt;
+    const editsFrom = fresh ? state.editsAt : state.editsFrom;
     const recent = now - EDIT_LOOKBACK_DAYS * DAY_MS;
+    const oldest = this.renderFloorMs(state);
     let path: string | null = state.listing ?? CHAT_LIST_PATH;
     for (let p = 0; p < MAX_CHAT_LIST_PAGES && path !== null && queue.length + PAGE_SIZE <= MAX_QUEUE; p++) {
       const listed = await chatListPage(client, path);
       if ("response" in listed) return listed;
       for (const { key, chat, last } of listed.chats) {
         if (queued.has(chat.id) || this.excluded.has(chat.id)) continue;
-        if (!Number.isFinite(last) || last < floor) continue;
+        const quietDue = editRound && quietCheckDue(key, editsFrom, editsAt);
+        // The weekly check also reaches chats of the longer history, which end before the live floor.
+        if (!Number.isFinite(last) || last < (quietDue ? oldest : floor)) continue;
         const mark = marks[key];
-        if (mark !== undefined && last <= Date.parse(mark) && !(editRound && last >= recent)) continue;
+        if (mark !== undefined && last <= Date.parse(mark) && !(editRound && (last >= recent || quietDue))) continue;
         queue.push(chat);
         queued.add(chat.id);
         if (queue.length >= MAX_QUEUE) break;
@@ -582,10 +691,10 @@ class ChatAdapter implements SyncAdapter {
     }
     // A full queue keeps the list's place: the listing resumes there once the queue drains.
     const listing = path;
-    const { editRound: _, ...rest } = state;
+    const { editRound: _, editsFrom: __, ...rest } = state;
     return {
-      ...rest, marks, queue, listing,
-      ...(editsAt !== undefined ? { editsAt } : {}), ...(editRound && listing !== null ? { editRound: true } : {}),
+      ...rest, marks, queue, listing, ...(fresh ? { live: isoOf(now - LIVE_MARGIN_MS) } : {}),
+      ...(editsAt !== undefined ? { editsAt } : {}), ...(editRound && listing !== null ? { editRound: true, ...(editsFrom !== undefined ? { editsFrom } : {}) } : {}),
     };
   }
 

@@ -29,8 +29,9 @@ import { callWithTruncationRetry } from "../llm/truncation.ts";
 import { parseModelJson } from "../llm/json-output.ts";
 import { excludeEmptyExtractionTombstone } from "./takes.ts";
 import { quarantineFilterFragment } from "../quarantine.ts";
-import { takeSourceOptOutSql } from "../model-read-opt-out.ts";
+import { factSourceOptOutSql, takeSourceOptOutSql } from "../model-read-opt-out.ts";
 import { takeOwnerSourceSql } from "./takes-owner.ts";
+import { phaseFenceCheck } from "../cycle/phase-context.ts";
 
 export const PROBE_CONTRADICTIONS_PROMPT_VERSION = "v3-sonnet";
 
@@ -284,11 +285,11 @@ export function wilsonInterval(
 /**
  * Only a live claim is worth a paid verdict: a forgotten or superseded fact
  * (forgotten_at set) and a fact already folded into a consolidated one are
- * retired, and a take that is inactive, rejected, superseded, resolved or whose
+ * retired, a fact whose page keeps models away is not read, and a take that is inactive, rejected, superseded, resolved or whose
  * document was deleted is no longer a standing position.
  */
 function liveFact(f: string): string {
-  return `${f}.forgotten_at IS NULL AND ${f}.consolidated = false`;
+  return `${f}.forgotten_at IS NULL AND ${f}.consolidated = false AND NOT ${factSourceOptOutSql(f)}`;
 }
 
 function liveTake(t: string): string {
@@ -606,6 +607,7 @@ export async function probeContradictionsPhase(
 
   const ttlDays = verdictTtlDays();
   const startedAt = Date.now();
+  await phaseFenceCheck();
   try {
     await dropMisplacedTakeFindings(engine);
   } catch (e) {
@@ -695,6 +697,7 @@ export async function probeContradictionsPhase(
     if (!judgment) {
       result.parseFailures += 1;
       result.errors.push(`pair ${pair.a_ref}/${pair.b_ref} parse: no verdict in judge reply`);
+      await phaseFenceCheck();
       await putParseFailure(engine, key, cached.failedAttempts + 1, usedModel);
       if (overCap) break;
       continue;
@@ -703,6 +706,7 @@ export async function probeContradictionsPhase(
 
     // Cache every parsed verdict — negatives included — so an unchanged pair
     // is not re-spent until the TTL expires.
+    await phaseFenceCheck();
     await putCachedVerdict(engine, key, judgment, usedModel, ttlDays);
 
     // Only a SUSPECTED contradiction is stored as a finding, now with a typed
@@ -747,6 +751,7 @@ export async function probeContradictionsPhase(
   // fails the probe.
   const runId = `probe-${new Date().toISOString().slice(0, 19).replace(/[-:T]/g, "")}-${randomUUID().slice(0, 8)}`;
   const ci = wilsonInterval(result.contradictionsFound, result.judged);
+  await phaseFenceCheck();
   try {
     await engine.query(
       `INSERT INTO synth_contradiction_runs

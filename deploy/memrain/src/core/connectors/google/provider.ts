@@ -54,7 +54,7 @@ const USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo";
 const IDENTITY_TIMEOUT_MS = 15_000;
 const MAX_USERINFO_BYTES = 16 * 1024;
 /** Google's `sub`: the account's id, a decimal string that never changes when the address does. */
-const GOOGLE_SUB_RE = /^[0-9]{1,200}$/;
+const GOOGLE_SUB_RE = /^\d{1,200}$/;
 
 async function identify(fetch: FetchFn, accessToken: string): Promise<ProviderIdentity> {
   const res = await fetch(USERINFO_URL, {

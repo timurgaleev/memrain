@@ -314,12 +314,12 @@ export function digestItemLoops(data: DigestData): DigestLoop[] {
 export function displayName(label: string): string {
   let name = label.trim();
   let addr = "";
-  const m = /^(.*?)\s*<([^<>]*)>$/.exec(name);
+  const m = /^(.*)(?<!\s)\s*<([^<>]*)>$/.exec(name);
   if (m) {
     name = m[1]!;
     addr = m[2]!.trim();
   }
-  name = name.replace(/^["'\s]+|["'\s]+$/g, "");
+  name = name.replace(/^["'\s]+|(?<!["'\s])["'\s]+$/g, "");
   if (name === "") name = addr;
   return /^[^\s@]+@[^\s@]+$/.test(name) ? name.slice(0, name.indexOf("@")) : name;
 }

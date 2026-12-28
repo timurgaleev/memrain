@@ -25,7 +25,8 @@
  */
 import type { Storage } from "./storage.ts";
 import { normalizeScope } from "./source-scope.ts";
-import { andFolderLinkEnds, andFolderPage } from "./folder-access.ts";
+import { openPagesOnly, openPageWhere } from "./links-privacy.ts";
+import { rankedThenReadable } from "./visibility.ts";
 
 export interface RecentSalienceOptions {
   /** Filter to a single page `type` (exact match). */
@@ -48,6 +49,8 @@ export interface RecentSalienceOptions {
    * Non-empty → only pages whose `source_id` is in the list.
    */
   sourceIds?: string[];
+  /** A non-owner remote read. */
+  remote?: boolean;
 }
 
 export interface SalientPage {
@@ -115,11 +118,12 @@ export async function getRecentSalience(
       ? `salience / (1 + GREATEST(0, EXTRACT(EPOCH FROM (NOW() - updated_at)) / 86400))`
       : `salience`;
   const res = await storage.engine().query<SalienceQueryRow>(
-    `SELECT slug, type, title, salience, updated_at::text AS updated_at
+    rankedThenReadable((place) => `SELECT slug, type, title, salience, updated_at::text AS updated_at${place}
        FROM pages
-       WHERE ${where.join(" AND ")}${andFolderPage("pages.slug")}
-       ORDER BY ${rank} DESC, updated_at DESC
-       LIMIT ${limitParam}`,
+       WHERE ${where.join(" AND ")}
+       ORDER BY ${rank} DESC, updated_at DESC`,
+    "slug, type, title, salience, updated_at", "r.rank DESC, r.updated_at DESC", limitParam,
+    openPageWhere("r.slug", opts.remote), `, ${rank} AS rank`),
     params,
   );
 
@@ -156,6 +160,8 @@ export interface FindAnomaliesOptions {
    * consider only the listed sources' pages and count only their edges.
    */
   sourceIds?: string[];
+  /** A non-owner remote read. */
+  remote?: boolean;
 }
 
 export interface Anomaly {
@@ -237,18 +243,17 @@ export async function findAnomalies(
     edgeSourceFilter = ` WHERE source_id = ANY($1::text[])`;
     pageSourceFilter = ` AND p.source_id = ANY($1::text[])`;
   }
-  // Under folder rules an edge counts only when both of its ends pass them.
-  const edgeFolder = andFolderLinkEnds("links");
-  if (edgeFolder !== "") edgeSourceFilter = edgeSourceFilter === "" ? ` WHERE TRUE${edgeFolder}` : `${edgeSourceFilter}${edgeFolder}`;
-  pageSourceFilter += andFolderPage("p.slug");
+  // An edge counts only when the caller may see both of its ends.
+  const only = openPagesOnly(opts.remote, sources ? " AND op.source_id = ANY($1::text[])" : "");
+  pageSourceFilter += only.page;
 
   // Degree = distinct in+out neighbours per slug, gated to live target pages —
   // identical to recompute-salience so the two views never disagree on degree.
   const res = await storage.engine().query<AnomalyQueryRow>(
-    `WITH edges AS (
-       SELECT source_slug AS slug, target_slug AS neighbour FROM links${edgeSourceFilter}
+    `WITH ${only.cte}edges AS (
+       SELECT source_slug AS slug, target_slug AS neighbour FROM ${only.links}${edgeSourceFilter}
        UNION ALL
-       SELECT target_slug AS slug, source_slug AS neighbour FROM links${edgeSourceFilter}
+       SELECT target_slug AS slug, source_slug AS neighbour FROM ${only.links}${edgeSourceFilter}
      ),
      degrees AS (
        SELECT e.slug, COUNT(DISTINCT e.neighbour) AS degree

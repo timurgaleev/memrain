@@ -50,7 +50,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const [p] = await listTrustProposals(db.storage.engine(), { status: "pending" });
     const r = await decideTrustProposal(db.storage.engine(), p!.id, "accept", "operator");
     expect(r.status).toBe("accepted");
-    const old = await fact(p!.target_id);
+    const old = await fact(p!.target_id!);
     expect(old.forgotten_cause).toBe("supersede");
     expect(Number(old.superseded_by)).toBe(p!.related_id!);
     expect((await fact(p!.related_id!)).forgotten_at).toBeNull();
@@ -115,6 +115,20 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect((await decideTrustProposal(db.storage.engine(), agent.contested!.proposal_id, "accept", "operator")).status).toBe("accepted");
     const after = await getOntology(db.storage, "people/gil", { sourceIds: ["default"] });
     expect(after.find(v => v.dimension === "employer")?.value).toBe("Globex");
+  });
+
+  it("the owner's own statement of a value that waits from an agent takes its place", async () => {
+    const say = (value: string, principal: string) => mergeOntologyFact(db.storage, { entitySlug: "people/gus", dimension: "employer", value, sourceId: "default", principal });
+    await say("Acme", "operator");
+    const waits = await say("Globex", "client:bot");
+    // The agent repeating itself changes nothing.
+    expect((await say("Globex", "client:bot")).action).toBe("noop");
+    const own = await say("Globex", "operator");
+    expect(own.action).toBe("superseded_prior");
+    expect((await getOntology(db.storage, "people/gus", { sourceIds: ["default"] })).find((v) => v.dimension === "employer")).toMatchObject({ value: "Globex", fact_id: own.factId });
+    expect(await fact(waits.factId!)).toMatchObject({ forgotten_cause: "supersede" });
+    expect(Number((await fact(waits.factId!)).superseded_by)).toBe(own.factId!);
+    expect((await listTrustProposals(db.storage.engine(), { status: "all" })).find((p) => p.id === waits.contested!.proposal_id)?.status).toBe("stale");
   });
 
   it("add_fact reports the contested replacement to the agent", async () => {

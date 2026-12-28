@@ -33,7 +33,6 @@
   "core/eval-replay.ts": 1,
   "core/extract.ts": 2,
   "core/facts-recall.ts": 2,
-  "core/facts-reconcile.ts": 1,
   "core/facts-replace.ts": 1,
   "core/facts.ts": 2,
   "core/forgotten-erasure.ts": 2,

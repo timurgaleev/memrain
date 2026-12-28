@@ -45,7 +45,7 @@ import {
   factsExtractionEnabled,
   type ExtractForPageResult,
 } from "../facts-extract.ts";
-import { resolveFactsModel } from "../llm/sonnet.ts";
+import { resolveFactsModel, resolveSonnetFn } from "../llm/sonnet.ts";
 import type { SonnetCallInput, SonnetFn } from "../llm/sonnet.ts";
 import type { LlmFn } from "../llm/haiku.ts";
 import { filterWorthwhile, worthGateEnabled } from "../synthesis/worth-gate.ts";
@@ -54,7 +54,6 @@ import { quarantineFilterFragment } from "../quarantine.ts";
 import { modelReadablePageSql } from "../model-read-opt-out.ts";
 import { PAGE_MIRROR_PATH_SQL, notSynthesizedPageSql, pageSourcePath } from "../page-index.ts";
 import { recordSynthFailure, clearSynthFailure, type SynthPhase } from "../synthesis/synth-failures.ts";
-import { resolveSonnetFn } from "../llm/sonnet.ts";
 import { FACT_TYPE_SLOT_TAG_SYSTEM, SLOT_TAG_SYSTEM } from "../fact-slot-tagging.ts";
 import {
   BATCH_MIN_RECORDS,

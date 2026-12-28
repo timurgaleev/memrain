@@ -48,6 +48,14 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     expect(result).toMatchObject({ pagesGathered: 1, window_source: "question", evidence_truncated: true });
   });
 
+  it("a month asked about reads every day of it, on graph evidence too", async () => {
+    let prompt = "";
+    const ask = async (question: string) => runThink(db.storage, { fenceOwnerOnly: false, question, anchors: ["notes/matching", "notes/later"], pagesFn: async () => [], sonnetFn: async req => { prompt = req.user; return model(req); } });
+    expect(await ask("What happened in February 2026?")).toMatchObject({ window_source: "question", window: { since: "2026-02-01", until: "2026-02-28" } });
+    expect(prompt).toContain("matching evidence");
+    expect(prompt).not.toContain("later evidence");
+  });
+
   // Value: protects=an explicit until keeps later graph pages and later takes out of the prompt;
   // fails_when=the anchor-subgraph or take gather ignores the window (only the hybrid pages honoured it); why_new=no test passed until with anchors or takes; seam=none
   it("bounds graph evidence and takes by an explicit until", async () => {

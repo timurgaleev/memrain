@@ -30,9 +30,11 @@
  */
 import { createHash } from "node:crypto";
 import type { Storage } from "./storage.ts";
+import type { Engine } from "./engine/interface.ts";
 import { lockPageSlugs } from "./pages.ts";
+import { normalizeAlias } from "./page-aliases.ts";
 import {
-  MAX_GAZETTEER_ENTRIES, buildGazetteer, compileGazetteer, gazetteerEnabled, gazetteerFromClaims, loadGazetteerClaims, scanCompiled,
+  MAX_GAZETTEER_ENTRIES, buildGazetteer, compileGazetteer, gazetteerEnabled, gazetteerFromClaims, isUsablePhrase, loadGazetteerClaims, scanCompiled,
   type CompiledGazetteer,
 } from "./gazetteer.ts";
 
@@ -152,6 +154,31 @@ export async function previewMentionsPass(storage: Storage, opts: { sourceId?: s
   return out;
 }
 
+/**
+ * The planned targets that are still an entity page answering to a name in
+ * `body`: one renamed, retyped, merged or deleted since the plan was built is
+ * left out. Read under the targets' slug locks.
+ */
+async function stillNamed(tx: Engine, item: MentionsPassItem, body: string): Promise<string[]> {
+  if (item.add.length === 0) return [];
+  const r = await tx.query<{ slug: string; name: string | null }>(
+    // scope: operator-only the trusted local pass re-reads the names of the pages it planned to link, in their own source
+    `SELECT p.slug, n.name FROM pages p
+      CROSS JOIN LATERAL (SELECT p.title AS name UNION SELECT pa.alias_norm FROM page_aliases pa WHERE pa.slug = p.slug) n
+      WHERE p.slug = ANY($1::text[]) AND p.source_id = $2 AND p.deleted_at IS NULL AND p.type IN ('person', 'company')`,
+    [item.add, item.source_id],
+  );
+  const claims = new Map<string, Set<string>>();
+  for (const row of r.rows) {
+    const phrase = normalizeAlias(row.name);
+    if (isUsablePhrase(phrase)) claims.set(phrase, (claims.get(phrase) ?? new Set()).add(row.slug));
+  }
+  const entries = gazetteerFromClaims(claims);
+  if (entries.length === 0) return [];
+  const named = new Set(scanCompiled(body, compileGazetteer(entries)));
+  return item.add.filter((t) => named.has(t));
+}
+
 /** Apply the preview's plan, refused unless it still hashes to `expect`. */
 export async function applyMentionsPass(storage: Storage, expect: string, opts: { sourceId?: string; cap?: number } = {}): Promise<MentionsPassPreview & { applied: number; changed_since: number }> {
   if (!gazetteerEnabled()) {
@@ -165,9 +192,9 @@ export async function applyMentionsPass(storage: Storage, expect: string, opts: 
   let changed_since = 0;
   for (const item of p.items) {
     const done = await storage.engine().transaction(async (tx) => {
-      await lockPageSlugs(tx, item.slug);
-      const row = await tx.query<{ content_hash: string }>(
-        `SELECT content_hash FROM pages WHERE slug = $1 AND source_id = $2 AND deleted_at IS NULL`,
+      await lockPageSlugs(tx, item.slug, ...item.add);
+      const row = await tx.query<{ content_hash: string; markdown_body: string | null }>(
+        `SELECT content_hash, markdown_body FROM pages WHERE slug = $1 AND source_id = $2 AND deleted_at IS NULL`,
         [item.slug, item.source_id],
       );
       if (row.rows[0]?.content_hash !== item.content_hash) return false;
@@ -176,11 +203,10 @@ export async function applyMentionsPass(storage: Storage, expect: string, opts: 
             AND link_source = 'mentions' AND target_slug = ANY($3::text[])`,
         [item.slug, item.source_id, item.remove],
       );
-      for (const target of item.add) {
+      for (const target of await stillNamed(tx, item, row.rows[0]!.markdown_body ?? "")) {
         await tx.query(
           `INSERT INTO links (source_slug, target_slug, type, inferred_confidence, link_kind, resolution_type, link_source, source_id)
-           SELECT $1, $2, 'mentions', 1.0, 'plain', 'qualified', 'mentions', $3
-            WHERE EXISTS (SELECT 1 FROM pages WHERE slug = $2 AND source_id = $3 AND deleted_at IS NULL)
+           VALUES ($1, $2, 'mentions', 1.0, 'plain', 'qualified', 'mentions', $3)
            ON CONFLICT (source_slug, target_slug, type, source_id, link_source) DO NOTHING`,
           [item.slug, target, item.source_id],
         );

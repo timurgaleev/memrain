@@ -246,7 +246,7 @@ async function consolidateBucket(
         -- dimensional ontology rows have their own read path, not consolidation.
         AND dimension IS NULL
         AND attributed_to IS DISTINCT FROM 'assistant'
-      ORDER BY written_at DESC
+      ORDER BY written_at DESC, id DESC
       LIMIT $3`,
     [bucket.source_id, bucket.entity_slug, cfg.maxFacts],
   );

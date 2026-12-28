@@ -29,7 +29,7 @@ import { registerSource } from "../src/core/sources.ts";
 import { kekFromBytes } from "../src/core/connectors/vault.ts";
 import { createAccount, getAccount, setAccountConfig, setAccountEnabled, storeCredential } from "../src/core/connectors/accounts.ts";
 import { ProviderRegistry } from "../src/core/connectors/providers.ts";
-import { readCursor } from "../src/core/connectors/sync-store.ts";
+import { readCursor, writeCursor } from "../src/core/connectors/sync-store.ts";
 import { runConnectorSync } from "../src/core/connectors/sync-engine.ts";
 import { connectorRuntime } from "../src/core/connectors/runtime.ts";
 import { olderStream } from "../src/core/connectors/older.ts";
@@ -297,6 +297,71 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
+  // Value: protects=mail that arrives while a folder's first listing, or one after a lost sync state, takes several runs
+  // is stored by the next run, in every folder and with the day's history allowance used up, and the listing still ends
+  // whole with nothing written twice; fails_when=it waits for the listing's end, or a refused query or a cursor from
+  // before stops the listing. why_new=the test above adds no mail between the runs.
+  it("reads new mail first in every run of a listing that takes several", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const id = await connected(db.storage);
+      const w = outlookWorld();
+      const env = { ...ENV, MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "2", MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_DAY: "4" };
+      const HOUR = DAY / 24;
+      const arrive = (conv: string, at: number, folder: string) =>
+        addMessage(w, { ...(OUTLOOK_FIXTURES.newMail as GraphMessage), id: `m-${conv}`, conversationId: conv, receivedDateTime: gd(at), sentDateTime: gd(at), parentFolderId: FOLDERS[folder]! });
+      const has = async (...convs: string[]) => expect((await items(e, id)).filter(c => convs.includes(c))).toEqual(convs);
+
+      // Two runs, so that both folders are part-way through their listing.
+      await run(db.storage, w, id, env);
+      await run(db.storage, w, id, env);
+      const first = await items(e, id);
+      expect(first).toHaveLength(4);
+      for (const stream of [INBOX, SENT]) expect(await cursorOf(e, id, stream)).toMatchObject({ live: T0 - 300_000 });
+      arrive("conv-X1", T0 + HOUR / 2, "inbox");
+      arrive("conv-X2", T0 + HOUR / 2, "sentitems");
+      w.calls.length = 0;
+      await run(db.storage, w, id, env, T0 + HOUR);
+      expect(await items(e, id)).toEqual([...first, "conv-X1", "conv-X2"].sort());
+      expect(conversationCalls(w).sort()).toEqual(["conv-X1", "conv-X2"]);
+      // A round begun before the new mail was read apart.
+      for (const stream of [INBOX, SENT]) {
+        const st = JSON.parse((await readCursor(e, id, stream))!);
+        delete st.live;
+        await writeCursor(e, id, stream, JSON.stringify(st));
+      }
+      arrive("conv-X3", T0 + 1.5 * HOUR, "inbox");
+      w.calls.length = 0;
+      await run(db.storage, w, id, env, T0 + 2 * HOUR);
+      await has("conv-X1", "conv-X2", "conv-X3");
+      // What is stored already is not read again.
+      expect(conversationCalls(w)).toEqual(["conv-X3"]);
+
+      for (let day = 1; day < 6; day++) await run(db.storage, w, id, env, T0 + day * DAY);
+      expect(await items(e, id)).toEqual([...STORED, "conv-X1", "conv-X2", "conv-X3"].sort());
+      for (const stream of [INBOX, SENT]) {
+        expect(await cursorOf(e, id, stream)).toMatchObject({ linkKind: "delta", pending: null });
+        expect(await readCursor(e, id, stream)).not.toContain("live");
+      }
+
+      // The same once Graph has lost the state, read in that very run; a refused query leaves the mail to the round.
+      let lost = true;
+      w.delta = url => (lost && url.searchParams.has("$deltatoken") ? { status: 410, body: OUTLOOK_FIXTURES.error410SyncState } : undefined);
+      const small = { ...ENV, MEMRAIN_CONNECTOR_MAX_ITEMS_PER_RUN: "1" };
+      arrive("conv-X4", T0 + 5.5 * DAY, "inbox");
+      await run(db.storage, w, id, small, T0 + 6 * DAY);
+      await has("conv-X4");
+      lost = false;
+      expect((await e.query<{ n: number }>(`SELECT max(n)::int AS n FROM (SELECT count(*) AS n FROM page_versions GROUP BY slug) v`)).rows[0]!.n).toBe(1);
+      const list = w.messages;
+      for (let i = 1; i < 12; i++) await run(db.storage, w, id, small, T0 + 6 * DAY + i * HOUR);
+      expect(w.messages).toBe(list);
+      expect(await items(e, id)).toEqual([...STORED, "conv-X1", "conv-X2", "conv-X3", "conv-X4"].sort());
+      expect(await cursorOf(e, id)).toMatchObject({ linkKind: "delta", pending: null });
+    } finally { await db.close(); }
+  });
+
   it("the next round starts from the deltaLink: new mail comes in, a read flag alone reads nothing", async () => {
     const db = await open();
     try {
@@ -402,11 +467,32 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(relist.map(u => u.pathname)).toEqual(["/v1.0/me/mailFolders/inbox/messages/delta", "/v1.0/me/mailFolders/sentitems/messages/delta"]);
       expect(relist[0]!.searchParams.get("$filter")).toBe(`receivedDateTime ge ${gd(T0 + DAY - 90 * DAY)}`);
       // The backfill after the re-listed round lists that same window, not the first sync's older floor.
-      const lists = w.calls.filter(c => c.url.pathname === "/v1.0/me/mailFolders/inbox/messages");
+      const lists = w.calls.filter(c => c.url.pathname === "/v1.0/me/mailFolders/inbox/messages" && !c.url.searchParams.has("$orderby"));
       expect(lists.map(c => c.url.searchParams.get("$filter"))).toEqual([`receivedDateTime ge ${gd(T0 + DAY - 90 * DAY)}`]);
       expect(await items(e, id)).toEqual(STORED);
       expect(await livePages(e)).toHaveLength(STORED.length);
       expect(result.counts.pages_written).toBe(0);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=mail deleted while Graph had lost the sync state leaves the brain once the mailbox shows it gone, and a
+  // conversation filed elsewhere stays; fails_when=the round that starts over never asks about what it did not name.
+  it("asks about the stored conversations a round after a lost sync state did not name", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const id = await connected(db.storage);
+      const w = outlookWorld();
+      await run(db.storage, w, id);
+      // Graph never reports either change: the delta that would is lost.
+      w.messages = w.messages.filter(m => m.id !== "b1").map(m => (m.id === "e1" ? { ...m, parentFolderId: FOLDERS.archive! } : m));
+      w.delta = url => (url.searchParams.has("$deltatoken") ? { status: 410, body: OUTLOOK_FIXTURES.error410SyncState } : undefined);
+      await run(db.storage, w, id, ENV, T0 + DAY);
+      const live = await livePages(e);
+      expect(live).not.toContain(SLUG_B);
+      expect(live).toContain(SLUG_E);
+      expect(live).toHaveLength(STORED.length - 1);
+      expect(parseOutlookMailCursor(await readCursor(e, id, outlookMailStream("inbox")))!.relist).toBeUndefined();
     } finally { await db.close(); }
   });
 
@@ -582,7 +668,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await run(db.storage, w, id, ENV, T0 + DAY);
       const floor = `receivedDateTime ge ${gd(T0 - 90 * DAY)}`;
       expect(deltaCalls(w).filter(u => u.searchParams.has("$filter")).map(u => u.searchParams.get("$filter"))).toEqual([floor, floor]);
-      expect(w.calls.filter(c => c.url.pathname.endsWith("/inbox/messages")).map(c => c.url.searchParams.get("$filter"))).toEqual([floor]);
+      expect(w.calls.filter(c => c.url.pathname.endsWith("/inbox/messages") && !c.url.searchParams.has("$orderby")).map(c => c.url.searchParams.get("$filter"))).toEqual([floor]);
       expect((await cursorOf(e, id))!.floorMs).toBe(T0 - 90 * DAY);
       expect(await items(e, id)).toEqual([...STORED, "conv-OLD"].sort());
     } finally { await db.close(); }

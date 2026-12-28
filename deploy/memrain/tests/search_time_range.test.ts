@@ -11,6 +11,16 @@ import { deterministicEmbed } from "./det-embed.ts";
 describe("parseQueryTimeRange", () => {
   const ref = "2026-11-21"; // a Saturday
 
+  // Value: protects=a pasted query with a long run of spaces does not hold the server;
+  // fails_when=a rule looks back over the run from every character (4.8 s for 10,000 spaces).
+  it("reads a query with 10,000 spaces at once, and a month after them", () => {
+    const spaces = " ".repeat(10_000);
+    const started = performance.now();
+    expect(parseQueryTimeRange(`budget${spaces}review`, ref)).toBeNull();
+    expect(parseQueryTimeRange(`the${spaces}June deadline`, ref)).toMatchObject({ start: "2026-06-01", end: "2026-06-30" });
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
   it("resolves last month in English, Russian and German to the previous calendar month", () => {
     for (const q of ["what did we decide last month", "\u0447\u0442\u043E \u043C\u044B \u0440\u0435\u0448\u0438\u043B\u0438 \u0432 \u043F\u0440\u043E\u0448\u043B\u043E\u043C \u043C\u0435\u0441\u044F\u0446\u0435", "was haben wir letzten Monat beschlossen"]) {
       expect(parseQueryTimeRange(q, ref)).toMatchObject({ start: "2026-10-01", end: "2026-10-31" });

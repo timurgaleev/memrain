@@ -34,11 +34,13 @@ import { putPage } from "../pages.ts";
 import { resolveSonnetFn, type SonnetFn, type SonnetUsage } from "../llm/sonnet.ts";
 import { sanitizeForPrompt } from "../llm/sanitize.ts";
 import { BudgetTracker, BudgetExhausted } from "../budget.ts";
+import { slugInSource } from "./over-sources.ts";
 import { callWithTruncationRetry } from "../llm/truncation.ts";
 import { parseModelJson } from "../llm/json-output.ts";
 import { quarantineFilterFragment } from "../quarantine.ts";
 import { modelReadableDocSql } from "../model-read-opt-out.ts";
 import { recordDerivationOrigins } from "../owner-only.ts";
+import { phaseFenceCheck } from "../cycle/phase-context.ts";
 
 export interface DriftPhaseResult {
   ran: boolean;
@@ -100,7 +102,7 @@ function driftEnabled(): boolean {
   return v === "1" || v === "true";
 }
 
-function defaultBudget(): number {
+export function defaultBudget(): number {
   const raw = (process.env.MEMRAIN_DRIFT_BUDGET_USD ?? "").trim();
   const n = Number.parseFloat(raw);
   // An explicit 0 is a real cap ("spend nothing"), not a fallback to the default.
@@ -343,7 +345,8 @@ export async function driftPhase(
     return { ...base, ran: true };
   }
 
-  const slug = reportSlugFor();
+  await phaseFenceCheck();
+  const slug = slugInSource(reportSlugFor(), sourceId);
   try {
     const pageWrite = await putPage(storage, {
       slug,

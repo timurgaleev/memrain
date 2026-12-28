@@ -68,6 +68,9 @@ export function fmtDue(iso: string, now = new Date()): string {
   return fmtDate(iso, now, new Date(iso).getTime() % 86_400_000 === 0 ? "UTC" : undefined);
 }
 
+/** The end of an app's id, to tell two apps apart that gave themselves one name; nothing where the id is the name. */
+export const appIdEnd = (id: string, name: string): string | undefined => (id === name ? undefined : `id …${id.slice(-6)}`);
+
 export function lastSegment(slug: string, max = 18): string {
   const parts = slug.split("/").filter((p) => p !== "");
   const seg = parts[parts.length - 1] ?? slug;

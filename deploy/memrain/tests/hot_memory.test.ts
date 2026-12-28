@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
 import {
   listHotFacts,
-  recordHotFact,
+  listRecentHotFacts,
   supersedeHotFact,
 } from "../src/core/hot_memory.ts";
 
@@ -26,43 +26,17 @@ afterEach(async () => {
   rmSync(tmp, { recursive: true, force: true });
 });
 
-describe("recordHotFact", () => {
-  it("inserts a row about a soft-stub entity", async () => {
-    const r = await recordHotFact(storage, {
-      entity_slug: "people/ghost",
-      fact: "first observation",
-      effective_confidence: 0.7,
-      session_id: "sess-1",
-    });
-    expect(r.id).toBeGreaterThan(0);
-  });
-
-  it("rejects empty fact", async () => {
-    await expect(
-      recordHotFact(storage, { entity_slug: "x", fact: "" }),
-    ).rejects.toThrow(/non-empty/);
-  });
-
-  it("rejects out-of-range confidence", async () => {
-    await expect(
-      recordHotFact(storage, {
-        entity_slug: "x",
-        fact: "y",
-        effective_confidence: 1.7,
-      }),
-    ).rejects.toThrow(/\[0, 1\]/);
-  });
-
-  it("validates source_slug grammar", async () => {
-    await expect(
-      recordHotFact(storage, {
-        entity_slug: "x",
-        fact: "y",
-        source_slug: "Bad Slug",
-      }),
-    ).rejects.toThrow(/kebab-case/);
-  });
-});
+/** A stored row, written straight to the table: nothing in the code writes it any more. */
+async function recordHotFact(
+  s: Storage,
+  row: { entity_slug: string; fact: string; effective_confidence?: number; session_id?: string },
+): Promise<{ id: number }> {
+  const r = await s.engine().query<{ id: number }>(
+    `INSERT INTO hot_memory (entity_slug, fact, effective_confidence, session_id) VALUES ($1, $2, $3, $4) RETURNING id`,
+    [row.entity_slug, row.fact, row.effective_confidence ?? 1, row.session_id ?? null],
+  );
+  return r.rows[0]!;
+}
 
 describe("supersedeHotFact", () => {
   it("marks old row as superseded by new", async () => {
@@ -166,5 +140,15 @@ describe("listHotFacts", () => {
     });
     const r = await listHotFacts(storage, "x");
     expect(r[0]!.fact).toBe("high");
+  });
+});
+
+describe("rows written at the same moment", () => {
+  it("list newest id first, so a cut list is the same on every read", async () => {
+    for (let i = 0; i < 6; i++) await recordHotFact(storage, { entity_slug: "people/tie", fact: `fact ${i}`, effective_confidence: 0.5 });
+    await storage.engine().query("UPDATE hot_memory SET written_at = '2026-01-01T00:00:00Z'");
+    const ids = [6, 5, 4];
+    expect((await listHotFacts(storage, "people/tie", { limit: 3 })).map((r) => Number(r.id))).toEqual(ids);
+    expect((await listRecentHotFacts(storage, { limit: 3 })).map((r) => Number(r.id))).toEqual(ids);
   });
 });

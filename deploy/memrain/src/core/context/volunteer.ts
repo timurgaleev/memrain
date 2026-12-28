@@ -2,7 +2,7 @@
  * Push-based context — the brain VOLUNTEERS relevant pages from a rolling
  * conversation window instead of waiting to be asked.
  *
- *   window text -> parseWindow() -> turns[] -> extractCandidatesFromWindow()
+ *   window text -> parseWindow() -> turns[] -> windowCandidates()
  *        |                                       (recency + frequency +
  *        |                                        user-role weights)
  *        v
@@ -28,13 +28,10 @@
 import type { OnGatherFailure } from "../gather-degraded.ts";
 import type { Storage } from "../storage.ts";
 import { normalizeAlias } from "../page-aliases.ts";
-import {
-  extractCandidatesFromWindow,
-  type WindowTurn,
-  type WindowEntityCandidate,
-} from "./entity-salience.ts";
+import type { WindowEntityCandidate, WindowTurn } from "./entity-salience.ts";
 import {
   resolveEntitiesToPointers,
+  windowCandidates,
   ARM_CONFIDENCE,
   type ResolveArm,
 } from "./reflex.ts";
@@ -82,6 +79,8 @@ export interface VolunteerOpts {
    * unscoped (local CLI / `memrain watch`, which run as the operator).
    */
   sourceIds?: string[];
+  /** A non-owner remote read (ResolvePointersOpts.remote). */
+  remote?: boolean;
 }
 
 /** Shared wire protocol for window turns — watch.ts imports this so the two
@@ -144,6 +143,13 @@ function rationaleFor(
   return parts.join("; ");
 }
 
+/** Whether `text` holds `slug` as a whole slug: `people/anna` does not mention `people/ann`. */
+function namesSlug(text: string, slug: string): boolean {
+  const before = String.raw`(?<![\p{L}\p{M}\p{N}_-]|(?<!/)/)`;
+  const after = String.raw`(?![\p{L}\p{M}\p{N}_/-]|\.[\p{L}\p{N}])`;
+  return new RegExp(before + slug.replace(/[$()*+.?[\\\]^{|}]/g, "\\$&") + after, "u").test(text);
+}
+
 /**
  * Volunteer confidence-gated pages for a conversation window. Pure read —
  * event logging is the CALLER's job (through volunteer-events.ts). Returns []
@@ -155,7 +161,7 @@ export async function volunteerContext(
 ): Promise<VolunteeredPage[]> {
   const turns = opts.window;
   if (!turns?.length) return [];
-  const candidates = extractCandidatesFromWindow(turns);
+  const candidates = await windowCandidates(storage, turns, opts);
   if (!candidates.length) return [];
 
   const byNorm = new Map<string, WindowEntityCandidate>();
@@ -177,6 +183,7 @@ export async function volunteerContext(
   const pointers = await resolveEntitiesToPointers(storage, candidates, {
     maxPointers: VOLUNTEER_MAX_PAGES_CAP * 2,
     onDegraded: opts.onDegraded,
+    remote: opts.remote,
     ...(opts.sourceIds !== undefined ? { sourceIds: opts.sourceIds } : {}),
   });
   if (!pointers.length) return [];
@@ -184,7 +191,7 @@ export async function volunteerContext(
   const out: VolunteeredPage[] = [];
   for (const p of pointers) {
     if (opts.excludeSlugs?.has(p.slug)) continue; // before gate + cap
-    if (opts.priorContext && opts.priorContext.includes(p.slug)) continue;
+    if (opts.priorContext && namesSlug(opts.priorContext, p.slug)) continue;
     const cand =
       (p.matchedNorm ? byNorm.get(p.matchedNorm) : undefined) ??
       byNorm.get(normalizeAlias(p.display));

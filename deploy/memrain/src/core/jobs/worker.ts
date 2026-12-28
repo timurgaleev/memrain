@@ -16,7 +16,7 @@
 import { type BatchScope, runInBatchScope } from "../llm/bedrock-errors.ts";
 import { hostname } from "node:os";
 import { randomUUID } from "node:crypto";
-import { isDailyCapRefusal, isRolloverDailyCapRefusal, runWithSpendClient, runWithSpendTags, utcDayStart } from "../budget.ts";
+import { isDailyCapRefusal, isRolloverDailyCapRefusal, runWithSpendClient, runWithSpendTags, utcDayStart, type WalletRefusal } from "../budget.ts";
 import { getHandler } from "./handlers.ts";
 import { kindDefaultTimeoutMs } from "./kind-defaults.ts";
 import { haltOf, llmHaltEnabled, noteHalt } from "./llm-halt.ts";
@@ -43,6 +43,8 @@ export const MAX_DEFERS = 48;
 export const DEFAULT_DRAIN_MS = 8000;
 /** How long stop() waits for aborted jobs to hand their rows back. */
 const HAND_BACK_WAIT_MS = 5000;
+/** How long an aborted handler gets to notice before the worker lock goes to the next worker. */
+const ABANDONED_WAIT_MS = 1000;
 const DAY_MS = 86_400_000;
 /** How long a job refused a provider lease waits before its next attempt. */
 const LEASE_DEFER_MS = 30_000;
@@ -150,6 +152,8 @@ export class Worker {
   /** The tick in progress, so stop() can wait out a claim that is mid-flight. */
   private currentTick: Promise<void> | null = null;
   private ticked = false;
+  /** Handlers still executing, the ones whose attempt was abandoned included. */
+  private handlers = 0;
   // Unique per Worker INSTANCE (not just per process): two Worker objects in
   // one process must be distinct holders, else both would re-acquire the same
   // lock (own-holder re-acquire always succeeds) and the guard would be moot.
@@ -212,6 +216,12 @@ export class Worker {
       if (this.inflight > 0) {
         this.log("warn", `${this.inflight} job(s) did not hand back in time; the stall sweep will recover them`);
       }
+    }
+    // An aborted attempt settles at once; its handler may still be writing. The
+    // next worker must not start the same job beside it.
+    const abandonedDeadline = Date.now() + ABANDONED_WAIT_MS;
+    while (this.handlers > 0 && Date.now() < abandonedDeadline) {
+      await sleep(25);
     }
     // Release the single-worker lock so a replacement can take over at once
     // (rather than waiting for the TTL to lapse).
@@ -490,7 +500,14 @@ export class Worker {
         // Paid calls book against this job, and against the client that
         // queued it, so a tenant's queued work counts toward its own cap.
         const spender = jobSpendClient(job);
-        const inScope = () => runInBatchScope(scope, () => handler(job.payload, ctx));
+        const inScope = () => runInBatchScope(scope, async () => {
+          this.handlers++;
+          try {
+            return await handler(job.payload, ctx);
+          } finally {
+            this.handlers--;
+          }
+        });
         const run = () =>
           runWithSpendTags({ jobId: job.id }, () =>
             spender ? runWithSpendClient(spender, inScope) : inScope(),
@@ -542,9 +559,11 @@ export class Worker {
         // handler marked unrecoverable.
         const timedOut = e instanceof JobTimeoutError;
         // A cap refusal the next day would repeat (an unpriced model, one call
-        // above the cap) is as final as an unrecoverable failure.
+        // above the cap) is as final as an unrecoverable failure. A hold that could
+        // not be written is a database fault: the job is retried like any other.
         const unrecoverable =
-          !timedOut && (isUnrecoverable(e) || (isDailyCapRefusal(e) && !isRolloverDailyCapRefusal(e)));
+          !timedOut && (isUnrecoverable(e) ||
+            (isDailyCapRefusal(e) && !isRolloverDailyCapRefusal(e) && (e as WalletRefusal).scope !== "accounting"));
         if (!timedOut && !unrecoverable && (await this.deferForOutage(job, gen, e, message))) {
           return;
         }

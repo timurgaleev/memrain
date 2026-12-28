@@ -16,10 +16,13 @@ import { andSourceScope } from "../source-scope.ts";
 import { eligiblePageSql } from "../bounded-read.ts";
 import { andFolderPage, andFolderSlug } from "../folder-access.ts";
 import { isQuarantined } from "../quarantine.ts";
-import { allowedLines, checkClaim, extractClaims, type AllowedLine } from "./check.ts";
+import { allowedLines, checkClaim, claimsWithin, extractClaims, type AllowedLine } from "./check.ts";
 
 export const CHECK_CLAIMS_MAX_CHARS = 20_000;
 const MAX_ALLOWED_PAGES = 200;
+/** Allowed lines compared per call, the newest ones, and numbers checked per draft: every number is compared with every line. */
+const MAX_ALLOWED_LINES = 2000;
+const MAX_CLAIM_NUMBERS = 500;
 export type SkipReason = "quarantined" | "external" | "written_by_agent";
 
 export async function checkClaims(
@@ -53,7 +56,11 @@ export async function checkClaims(
     read++;
     lines.push(...allowedLines({ slug: page.slug, source_id: page.source_id, body: page.markdown_body }));
   }
-  const claims = extractClaims(text).map((claim) => checkClaim(claim, lines));
+  const linesTruncated = lines.length > MAX_ALLOWED_LINES;
+  if (linesTruncated) lines.sort((a, b) => b.date.localeCompare(a.date)).splice(MAX_ALLOWED_LINES);
+  const found = extractClaims(text);
+  const checked = claimsWithin(found, MAX_CLAIM_NUMBERS);
+  const claims = checked.map((claim) => checkClaim(claim, lines));
   const count = (status: string) => claims.filter((c) => c.status === status).length;
   const truncated = pages.length >= MAX_ALLOWED_PAGES;
   return {
@@ -62,8 +69,12 @@ export async function checkClaims(
     allowed_pages: read,
     ...(skipped.length ? { skipped } : {}),
     ...(truncated ? { pages_truncated: true } : {}),
+    ...(linesTruncated ? { lines_truncated: true } : {}),
+    ...(checked.length < found.length ? { claims_unchecked: found.length - checked.length } : {}),
     note: "not_found means no allowed claim covers the sentence, not that it is false."
       + (skipped.length ? ` ${skipped.length} allowed-claims page(s) were not used; skipped names each and why.` : "")
-      + (truncated ? ` Only the ${MAX_ALLOWED_PAGES} most recently changed allowed-claims pages were read.` : ""),
+      + (truncated ? ` Only the ${MAX_ALLOWED_PAGES} most recently changed allowed-claims pages were read.` : "")
+      + (linesTruncated ? ` Only the ${MAX_ALLOWED_LINES} newest allowed lines were compared.` : "")
+      + (checked.length < found.length ? ` The last ${found.length - checked.length} claim(s) were not checked: send the rest of the draft in another call.` : ""),
   };
 }

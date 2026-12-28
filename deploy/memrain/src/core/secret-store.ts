@@ -15,6 +15,11 @@
  * alone. Purging a page removes its places and every entry no other page
  * still holds. No function here logs, returns or stores a value, except
  * revealSecret, whose caller decides who may call it.
+ *
+ * `secret_store.fingerprint` is the plain SHA-256 prefix: it proves that an
+ * opened value is the right one, keeps one entry per value and survives a
+ * change of the marker key. It never leaves this module; everything returned,
+ * logged or printed carries the keyed form the marker shows.
  */
 import { createHash } from "node:crypto";
 import type { Engine } from "./engine/interface.ts";
@@ -23,14 +28,15 @@ import { loadKek, seal, unseal, VaultError, type Kek } from "./connectors/vault.
 import { logIngest } from "./ingest-log.ts";
 import { appendAudit, auditDir } from "./audit-week-file.ts";
 import { OperationError } from "./operation-error.ts";
+import { keyedFingerprint, MARKER_FINGERPRINT, plainFingerprint } from "./secret-marker-key.ts";
 import type { SecretOriginal } from "./secret-scan.ts";
 import { carryForwardFences, OUTSIDE_NEUTRALIZED } from "./fence-carry.ts";
 
 export type SecretField = "body" | "title" | "truth";
-const MARKER = /\[REDACTED:([a-z0-9-]{1,64}):([0-9a-f]{16})\]/g;
-const FINGERPRINT = /^[0-9a-f]{16}$/;
-/** A body full of credential-shaped assignments must not turn one write into thousands of sealed rows. */
-const MAX_SEALED_PER_WRITE = 256;
+const MARKER = new RegExp(String.raw`\[REDACTED:([a-z0-9-]{1,64}):(${MARKER_FINGERPRINT})\]`, "g");
+const FINGERPRINT = new RegExp(`^${MARKER_FINGERPRINT}$`);
+/** Rows of one INSERT: a page may hold thousands of redacted values, and every one is kept. */
+const SEAL_BATCH = 500;
 
 export function secretStoreAad(sourceId: string, fingerprint: string, kekId: string): string {
   return `memrain:secret-store:v1|${sourceId}|${fingerprint}|${kekId}`;
@@ -66,50 +72,55 @@ export async function allowedSecretFingerprints(engine: Engine, sourceId: string
 
 /**
  * Inside the page write's transaction: seal each collected original whose
- * marker the stored fields hold, and record where. Returns the number of
- * places recorded; 0 when no key is configured.
+ * marker the stored fields hold, and record where. All of them, whatever
+ * their number: a value that is not kept is gone. Returns the number of places
+ * recorded; 0 when no key is configured.
  */
 export async function sealPageOriginals(
   tx: Engine,
   page: { slug: string; sourceId: string; fields: Record<SecretField, string> },
   originals: ReadonlyMap<string, SecretOriginal>,
 ): Promise<number> {
-  const places: Array<{ original: SecretOriginal; field: SecretField; marker: string }> = [];
+  const kept = new Map<string, SecretOriginal>();
+  const places: Array<{ plain: string; field: SecretField; marker: string }> = [];
   for (const [field, text] of Object.entries(page.fields) as Array<[SecretField, string]>) {
-    for (const m of text.matchAll(MARKER)) {
-      const original = originals.get(m[2]!);
-      if (original) places.push({ original, field, marker: m[0] });
+    for (const marker of new Set(Array.from(text.matchAll(MARKER), (m) => m[0]))) {
+      const original = originals.get(marker.slice(marker.indexOf(":", "[REDACTED:".length) + 1, -1));
+      if (!original) continue;
+      const plain = plainFingerprint(original.value);
+      kept.set(plain, original);
+      places.push({ plain, field, marker });
     }
   }
   if (places.length === 0) return 0;
-  // One lock order for every writer and the purge (by fingerprint), so two writes cannot deadlock on two shared entries.
-  places.sort((a, b) => a.original.fingerprint.localeCompare(b.original.fingerprint));
-  if (new Set(places.map((p) => p.original.fingerprint)).size > MAX_SEALED_PER_WRITE) {
-    console.warn(`[secret_store] page '${page.slug}': more than ${MAX_SEALED_PER_WRITE} redacted values in one write; the rest are not kept`);
-  }
   const kek = sealingKey();
   if (kek === null) return 0;
-  const entryIds = new Map<string, number>();
+  // One lock order for every writer and the purge (by fingerprint), so two writes cannot deadlock on two shared entries.
+  const entries = [...kept].sort(([a], [b]) => (a < b ? -1 : 1));
+  const ids = new Map<string, string>();
+  for (let i = 0; i < entries.length; i += SEAL_BATCH) {
+    const rows = entries.slice(i, i + SEAL_BATCH).map(([plain, o]) => ({
+      fingerprint: plain, kind: o.kind, ...seal(kek, o.value, secretStoreAad(page.sourceId, plain, kek.id)),
+    }));
+    const r = await tx.query<{ id: string; fingerprint: string }>(
+      `INSERT INTO secret_store (source_id, fingerprint, kind, kek_id, nonce, ciphertext)
+       SELECT $1, e.fingerprint, e.kind, e.kek_id, e.nonce, e.ciphertext
+         FROM jsonb_to_recordset($2::text::jsonb) AS e(fingerprint text, kind text, kek_id text, nonce text, ciphertext text)
+        ORDER BY e.fingerprint
+       ON CONFLICT (source_id, fingerprint) DO UPDATE SET updated_at = secret_store.updated_at
+       RETURNING id::text AS id, fingerprint`,
+      [page.sourceId, JSON.stringify(rows)],
+    );
+    for (const row of r.rows) ids.set(row.fingerprint, row.id);
+  }
   let recorded = 0;
-  for (const { original, field, marker } of places) {
-    let id = entryIds.get(original.fingerprint);
-    if (id === undefined) {
-      if (entryIds.size >= MAX_SEALED_PER_WRITE) continue;
-      const sealed = seal(kek, original.value, secretStoreAad(page.sourceId, original.fingerprint, kek.id));
-      const r = await tx.query<{ id: string }>(
-        `INSERT INTO secret_store (source_id, fingerprint, kind, kek_id, nonce, ciphertext)
-         VALUES ($1, $2, $3, $4, $5, $6)
-         ON CONFLICT (source_id, fingerprint) DO UPDATE SET updated_at = secret_store.updated_at
-         RETURNING id::text AS id`,
-        [page.sourceId, original.fingerprint, original.kind, sealed.kek_id, sealed.nonce, sealed.ciphertext],
-      );
-      id = Number(r.rows[0]!.id);
-      entryIds.set(original.fingerprint, id);
-    }
+  for (let i = 0; i < places.length; i += SEAL_BATCH) {
+    const batch = places.slice(i, i + SEAL_BATCH);
     const r = await tx.query(
-      `INSERT INTO secret_store_occurrences (entry_id, slug, field, marker) VALUES ($1, $2, $3, $4)
+      `INSERT INTO secret_store_occurrences (entry_id, slug, field, marker)
+       SELECT o.entry_id, $1, o.field, o.marker FROM unnest($2::bigint[], $3::text[], $4::text[]) AS o(entry_id, field, marker)
        ON CONFLICT DO NOTHING RETURNING 1`,
-      [id, page.slug, field, marker],
+      [page.slug, batch.map((p) => ids.get(p.plain)!), batch.map((p) => p.field), batch.map((p) => p.marker)],
     );
     recorded += r.rows.length;
   }
@@ -119,6 +130,8 @@ export async function sealPageOriginals(
 interface EntryRow {
   id: string;
   source_id: string;
+  /** The fingerprint to show for it; `fingerprint` is the plain one. */
+  shown: string;
   fingerprint: string;
   kind: string;
   kek_id: string;
@@ -130,36 +143,46 @@ interface EntryRow {
 /**
  * The entry the page's recorded places bind to this fingerprint, while the
  * page or one of its versions still holds such a marker (a revert could bring
- * it back); otherwise not_found.
+ * it back); otherwise not_found. The old, plain form is accepted too: a person
+ * may hold a copy of the page from before markers were keyed.
  */
 async function entryOnPage(engine: Engine, slug: string, fingerprint: string): Promise<EntryRow> {
   if (!FINGERPRINT.test(fingerprint)) {
-    throw new OperationError("invalid_params", "fingerprint must be the 16 hex digits the marker shows",
+    throw new OperationError("invalid_params", "fingerprint must be what the marker shows: k: and 16 hex digits",
       "Copy it from the page's [REDACTED:<kind>:<fingerprint>] marker.");
   }
-  const r = await engine.query<EntryRow>(
+  const wanted = keyedFingerprint(fingerprint);
+  const places = await engine.query<{ id: string; fingerprint: string; marker: string }>(
+    // scope: upstream the recorded places of the one page the slug names; which source may read them is judged below
+    `SELECT s.id::text AS id, s.fingerprint, o.marker
+       FROM secret_store_occurrences o JOIN secret_store s ON s.id = o.entry_id WHERE o.slug = $1`,
+    [slug],
+  );
+  // By the recorded marker as well: after a downgrade the page can hold markers of an earlier key.
+  const ids = new Set(places.rows.filter((p) => p.marker.endsWith(`:${wanted}]`) || keyedFingerprint(p.fingerprint) === wanted).map((p) => p.id));
+  const r = await engine.query<Omit<EntryRow, "shown">>(
     // scope: the slug names one page (pages.slug is the key); its own source binds the entry
     `SELECT s.id::text AS id, s.source_id, s.fingerprint, s.kind, s.kek_id, s.nonce, s.ciphertext, s.status
        FROM secret_store s JOIN pages p ON p.slug = $1 AND p.source_id = s.source_id
-      WHERE s.fingerprint = $2
+      WHERE s.id = ANY($2::bigint[])
         AND EXISTS (
           SELECT 1 FROM secret_store_occurrences o WHERE o.entry_id = s.id AND o.slug = $1
              AND (strpos(COALESCE(p.title, '') || ' ' || p.markdown_body || ' ' || p.compiled_truth::text, o.marker) > 0
                   OR EXISTS (SELECT 1 FROM page_versions v WHERE v.slug = $1
                                 AND strpos(v.body_snapshot || ' ' || COALESCE(v.compiled_truth_snapshot::text, ''), o.marker) > 0)))`,
-    [slug, fingerprint],
+    [slug, [...ids]],
   );
   const row = r.rows[0];
   if (!row) {
-    throw new OperationError("not_found", `no kept original for marker ${fingerprint} on page '${slug}'`,
+    throw new OperationError("not_found", `no kept original for marker ${wanted} on page '${slug}'`,
       "Only values redacted after the secret store was added are kept, and only on the page the redaction wrote them to.");
   }
-  return row;
+  return { ...row, shown: wanted };
 }
 
 function openEntry(row: EntryRow): string {
   const value = unseal(readingKey(), row, secretStoreAad(row.source_id, row.fingerprint, row.kek_id));
-  if (createHash("sha256").update(value, "utf8").digest("hex").slice(0, 16) !== row.fingerprint) {
+  if (plainFingerprint(value) !== row.fingerprint) {
     throw new VaultError("vault_tamper", "secret store record failed authentication");
   }
   return value;
@@ -169,11 +192,11 @@ async function auditSecretAccess(engine: Engine, event: "revealed" | "restored",
   await logIngest(engine, {
     source_type: `secret-${event}`,
     source_ref: slug,
-    summary: `${row.kind}:${row.fingerprint} by ${actor}`,
+    summary: `${row.kind}:${row.shown} by ${actor}`,
     source_id: row.source_id,
   });
   const dir = auditDir();
-  if (dir) appendAudit(dir, { ts: new Date().toISOString(), event: `secret-${event}`, slug, kind: row.kind, fingerprint: row.fingerprint, actor });
+  if (dir) appendAudit(dir, { ts: new Date().toISOString(), event: `secret-${event}`, slug, kind: row.kind, fingerprint: row.shown, actor });
 }
 
 export interface RevealedSecret {
@@ -196,7 +219,7 @@ export async function revealSecret(engine: Engine, ref: { slug: string; fingerpr
   );
   await auditSecretAccess(engine, "revealed", row, ref.slug, actor);
   return {
-    slug: ref.slug, fingerprint: row.fingerprint, kind: row.kind, source_id: row.source_id, status: row.status, value,
+    slug: ref.slug, fingerprint: row.shown, kind: row.kind, source_id: row.source_id, status: row.status, value,
     slugs: slugs.rows.map((s) => s.slug),
   };
 }
@@ -228,7 +251,7 @@ export async function listSecretOriginals(engine: Engine, filter: { slug?: strin
     [filter.sourceId ?? null, filter.slug ?? null, filter.limit ?? 1000],
   );
   const kekId = loadKek().kek?.id ?? null;
-  return r.rows.map((row) => ({ ...row, id: Number(row.id), readable: row.kek_id === kekId }));
+  return r.rows.map((row) => ({ ...row, id: Number(row.id), fingerprint: keyedFingerprint(row.fingerprint), readable: row.kek_id === kekId }));
 }
 
 export interface SecretRestorePreview {
@@ -278,17 +301,17 @@ export async function previewSecretRestore(engine: Engine, ref: { slug: string; 
   );
   const held = page ? places.rows.filter((p) => fieldText(page, p.field).includes(p.marker)) : [];
   if (!page || held.length === 0) {
-    throw new OperationError("not_found", `page '${ref.slug}' no longer holds marker ${ref.fingerprint}`,
+    throw new OperationError("not_found", `page '${ref.slug}' no longer holds marker ${row.shown}`,
       "A restore puts an original back only into a live page that still holds its marker.");
   }
   const fields = [...new Set(held.map((p) => p.field))].sort();
   const markers = [...new Set(held.map((p) => p.marker))].sort();
   const hash = createHash("sha256")
-    .update(JSON.stringify(["secret-restore-v1", ref.slug, row.fingerprint, row.status, page.version_n, fields, markers]))
+    .update(JSON.stringify(["secret-restore-v1", ref.slug, row.shown, row.status, page.version_n, fields, markers]))
     .digest("hex").slice(0, 16);
   return {
-    slug: ref.slug, fingerprint: row.fingerprint, kind: row.kind, status: row.status, version_n: page.version_n,
-    fields, markers, hash, command: `memrain secrets restore ${ref.slug} ${row.fingerprint} --apply --plan-hash ${hash}`,
+    slug: ref.slug, fingerprint: row.shown, kind: row.kind, status: row.status, version_n: page.version_n,
+    fields, markers, hash, command: `memrain secrets restore ${ref.slug} ${row.shown} --apply --plan-hash ${hash}`,
   };
 }
 
@@ -330,15 +353,11 @@ export async function applySecretRestore(
   // every fence the brain added. Its fences are carried forward, so the restored body must be what they give back.
   const neutralized = truth[OUTSIDE_NEUTRALIZED] === 1;
   if (neutralized && carryForwardFences({ slug: ref.slug, markdown_body: page.markdown_body, compiled_truth: truth }, body) !== body) {
-    throw new OperationError("conflict", `restoring ${row.fingerprint} on '${ref.slug}' would change a fence the page's re-import carries forward`,
+    throw new OperationError("conflict", `restoring ${row.shown} on '${ref.slug}' would change a fence the page's re-import carries forward`,
       "Edit the fence by hand, or leave the value redacted.");
   }
   const { putPage } = await import("./pages.ts");
-  // Allowed before the write, so no concurrent write redacts it again in between; a failed write puts the status back.
-  await engine.query(`UPDATE secret_store SET status = 'allowed', updated_at = NOW() WHERE id = $1`, [row.id]);
-  let put: Awaited<ReturnType<typeof putPage>>;
-  try {
-    put = await putPage(storage, {
+  const put = await putPage(storage, {
     slug: ref.slug,
     source_id: page.source_id,
     title: preview.fields.includes("title") ? replaceAll(page.title ?? "", preview.markers, value) : (page.title ?? undefined),
@@ -348,18 +367,18 @@ export async function applySecretRestore(
     compiled_truth: preview.fields.includes("truth")
       ? JSON.parse(replaceAll(JSON.stringify(truth), preview.markers, jsonValue)) as Record<string, unknown>
       : truth,
-    change_reason: `restore redacted ${row.kind}:${row.fingerprint}`,
+    change_reason: `restore redacted ${row.kind}:${row.shown}`,
     written_by: "secrets-restore",
     expectedVersion: preview.version_n,
     allowSecretFingerprints: [row.fingerprint],
-    });
-  } catch (error) {
-    await engine.query(`UPDATE secret_store SET status = $2, updated_at = NOW() WHERE id = $1`, [row.id, row.status]);
-    throw error;
-  }
+    // With the page or not at all: a failed restore must not undo the status another page's restore just set.
+    withinWrite: async (tx) => {
+      await tx.query(`UPDATE secret_store SET status = 'allowed', updated_at = NOW() WHERE id = $1`, [row.id]);
+    },
+  });
   // The page version is committed; a failed audit row must not report the restore as failed.
   await auditSecretAccess(engine, "restored", row, ref.slug, actor).catch((e: unknown) => {
-    console.warn(`[secret_store] restore of ${row.fingerprint} on '${ref.slug}' not audited:`, e instanceof Error ? e.message : e);
+    console.warn(`[secret_store] restore of ${row.shown} on '${ref.slug}' not audited:`, e instanceof Error ? e.message : e);
   });
   if (put.changed) {
     const { mirrorPage } = await import("./page-index.ts");
@@ -369,7 +388,7 @@ export async function applySecretRestore(
         source_id: fresh.source_id }, { remote: false, timingLabel: "secrets-restore", logLabel: ref.slug }).catch(() => false);
     }
   }
-  return { slug: ref.slug, fingerprint: row.fingerprint, version_n: put.version_n, content_hash: put.content_hash, fields: preview.fields, status: "allowed" };
+  return { slug: ref.slug, fingerprint: row.shown, version_n: put.version_n, content_hash: put.content_hash, fields: preview.fields, status: "allowed" };
 }
 
 /**

@@ -27,6 +27,8 @@ for (const spec of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) descri
   const run = (overrides: Record<string, unknown> = {}) => runTakeMutation(db.storage, {
     slug: "notes/takes", expectedVersion: 1, mutation: add, actor, sourceIds: ["a"], writeSource: "a", ...overrides,
   });
+  // The page is the owner's; these rows are the writer's own to change.
+  const ownRows = () => engine().query("UPDATE page_versions SET written_by_principal = $1", [actor.principal]);
   const state = async () => ({
     pages: (await engine().query<Record<string, unknown>>("SELECT * FROM pages ORDER BY slug")).rows,
     versions: (await engine().query<Record<string, unknown>>("SELECT * FROM page_versions ORDER BY slug, version_n")).rows,
@@ -44,6 +46,12 @@ for (const spec of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) descri
     expect(after.versions.at(-1)?.written_by_principal).toBe("client:test");
     expect(after.pages[0]?.markdown_body).toContain("<!-- keep -->");
     expect(result.content_hash).toBe(result.after_hash);
+  });
+
+  it("does not change the owner's row in a table with a broken row, and says why", async () => {
+    const before = await state();
+    await expect(run({ mutation: { op: "update", rowNum: 1, claim: "Changed claim" } })).rejects.toThrow("written by someone more trusted");
+    expect(await state()).toEqual(before);
   });
 
   it("numbers a new take after the stored rows when the page lost its takes fence", async () => {
@@ -105,6 +113,7 @@ for (const spec of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) descri
   });
 
   it("preserves full resolution precision through unrelated mutation and clears only a changed claim", async () => {
+    await ownRows();
     await run({ mutation: { op: "resolve", rowNum: 1, quality: "correct", value: 12.34567 } });
     await run({ expectedVersion: 2 });
     const resolved = (await engine().query<{ resolved_value: string | null; resolved_quality: string | null }>("SELECT resolved_value,resolved_quality FROM synth_takes WHERE row_num = 1")).rows[0];
@@ -191,6 +200,7 @@ for (const spec of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) descri
   });
 
   it("pins resolve previews independently of runtime resolution timestamps", async () => {
+    await ownRows();
     const mutation = { op: "resolve", rowNum: 1, quality: "partial", value: 12.34567 };
     const preview = await run({ mutation, dryRun: true, actor: { ...actor, resolvedAt: "2026-11-09T00:00:00Z" } });
     const applied = await run({ mutation, planHash: preview.plan_hash, actor: { ...actor, resolvedAt: "2026-11-09T00:00:01Z" } });
@@ -217,6 +227,7 @@ for (const spec of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) descri
   });
 
   it("cannot publish an in-flight verdict onto a concurrently changed canonical claim", async () => {
+    await ownRows();
     await engine().query("UPDATE synth_takes SET generated_at = '2020-01-01', active = (row_num = 1)");
     const result = await gradeTakesPhase(engine(), { minAgeDays: 0, evidenceFn: async () => {
       await run({ mutation: { op: "update", rowNum: 1, claim: "New live claim" } });

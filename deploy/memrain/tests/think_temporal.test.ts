@@ -4,6 +4,7 @@ import {
   ReferenceDateError,
   dayInZone,
   pageContentDate,
+  questionDateWindow,
   parseReferenceDate,
   resolveThinkTemporalContext,
   thinkTimeZone,
@@ -68,5 +69,22 @@ describe("pageContentDate", () => {
   it("renders a timed instant in the zone", () => {
     expect(pageContentDate("2026-03-05T20:00:00.000Z", "published", "Asia/Tokyo")).toBe("2026-03-06");
     expect(dayInZone(new Date("2026-03-05T20:00:00Z"), "UTC")).toBe("2026-03-05");
+  });
+});
+
+describe("questionDateWindow", () => {
+  it("reads one day, or one month asked about with \"in\"", () => {
+    expect(questionDateWindow("What happened on 2026-05-03?")).toEqual({ since: "2026-05-03", until: "2026-05-03" });
+    const may = { since: "2026-05-01", until: "2026-05-31" };
+    expect(questionDateWindow("What did we decide in 2026-05?")).toEqual(may);
+    expect(questionDateWindow("what did we decide in May 2026")).toEqual(may);
+    expect(questionDateWindow("Who left during Feb 2028?")).toEqual({ since: "2028-02-01", until: "2028-02-29" });
+  });
+
+  it("leaves ranges, other days and anything that is no date alone", () => {
+    for (const q of [
+      "since 2026-05", "between March 2026 and May 2026", "in April and May 2026", "plans for May 2026",
+      "on 5 May 2026", "on May 5, 2026", "ticket 2026-13", "in 2026-13", "in 2026-05-33", "in 2026-05-3", "in 2026", "we may 2026 times",
+    ]) expect(questionDateWindow(q)).toBeUndefined();
   });
 });

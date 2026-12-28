@@ -47,7 +47,6 @@ import { resolveDateBoundary, validatePageFilters, type PageFilters } from "../c
 import { indexDocument, indexFile } from "../core/indexer.ts";
 import { findBacklinks } from "../core/backlinks.ts";
 import {
-  brainHealthMetrics,
   collectPerSourceHealth,
   operationalHealth,
   sharedBrainHealth,
@@ -127,6 +126,7 @@ import { relationalRecallLlm } from "../core/search/relational-llm.ts";
 import { getLinksPage, listLinkSources } from "../core/links-read.ts";
 import {
   findOrphans,
+  listDeadLinks,
   findExperts,
   findContradictions,
   listProbedContradictions,
@@ -143,6 +143,7 @@ import { purgeDeletedPages } from "../core/pages-purge.ts";
 import { daemonsStatus } from "../core/daemons/status.ts";
 import { closeLoop, isLoopType, reopenJudgedLoop, type OpenLoopRow, listLoops, LOOPS_MAX_SYNC_AGE_HOURS as WAITING_MAX_SYNC_AGE_HOURS, muteLoop, syncFreshness, type LoopStatus } from "../core/loops/store.ts";
 import { queryRefine } from "../core/search/query-refine.ts";
+import { countOutcome } from "../core/search/telemetry.ts";
 import type { SupersededPass } from "../core/search/superseded.ts";
 import { codeCallers, codeCallees, codeDefs, codeRefs } from "../core/code-graph.ts";
 import { runRecursiveWalk } from "../core/code-walk.ts";
@@ -168,13 +169,9 @@ import {
 } from "../core/synthesis/reads.ts";
 import { listRecentTranscripts } from "../core/transcripts-read.ts";
 import { setTakeStatus } from "../core/synthesis/takes.ts";
-import { syncTakesFromFence } from "../core/synthesis/takes-canon.ts";
-import { hasFenceMarker } from "../core/fence-shared.ts";
+import { syncTakesForPage } from "../core/synthesis/takes-canon.ts";
 import { VERSION } from "../version.ts";
-import {
-  reconcileFactsForPage,
-  purgeFenceFactsForPage,
-} from "../core/facts-reconcile.ts";
+import { reconcileFactsForPage } from "../core/facts-reconcile.ts";
 import {
   factsExtractionEnabled,
   isFactsExtractionEligible,
@@ -307,7 +304,7 @@ import {
 } from "../core/write-requests.ts";
 import { hasScope } from "../core/scope.ts";
 import { insufficientScopeChallenge } from "../http/oauth-metadata.ts";
-import { ADMIN_PANEL_ONLY_TOOLS, dispatchRefusal, forcedSurfaceRefusal, packsOffRefusal, SLUG_PARAMS_BY_WRITE_TOOL } from "./visibility.ts";
+import { ADMIN_PANEL_ONLY_TOOLS, dispatchRefusal, forcedSurfaceRefusal, ownerRefusal, packsOffRefusal, SLUG_PARAMS_BY_WRITE_TOOL, SOURCE_WRITE_TOOLS, type OwnerGate } from "./visibility.ts";
 import { READ_FLOOR_FILTERED, strictestFloor } from "./read-floor.ts";
 import { narrowReadSources, readsFederatedScope } from "./read-source-filter.ts";
 import { withRequestCost } from "../core/request-cost.ts";
@@ -316,7 +313,7 @@ import { listQuarantined } from "../core/quarantine-list.ts";
 import { extractionReview } from "../core/extraction-review.ts";
 import { findTypedConflicts } from "../core/typed-conflicts.ts";
 import { markGeneratedChunks } from "../core/search/generated-provenance.ts";
-import { OPERATOR_ACCESS, readBrainAccess, readServesPolicy, resolveCallerAccess, type CallerAccess } from "../core/caller-access.ts";
+import { OPERATOR_ACCESS, ownerOnlyWriteClosed, readBrainAccess, readServesPolicy, resolveCallerAccess, type CallerAccess } from "../core/caller-access.ts";
 import { decideRule, parseCorrectInput, rulesSectionFor, runCorrect, type CorrectCaller, type FactSteps } from "../core/rules/standing-rules.ts";
 import { recordReceipt, slugsInResult } from "../core/worker-receipts.ts";
 import { LOOKUP_TOOLS } from "./surface.ts";
@@ -501,6 +498,8 @@ export interface DispatchOptions {
   mcpIngress?: boolean;
   /** Set by the /mcp transport only: this request's full `tools/call` predicate (ingress walls included). */
   toolCallable?: (name: string) => boolean;
+  /** Set by dispatch itself once it has read the caller's access: what the owner-only tools ask. */
+  ownerGate?: OwnerGate;
   /** Set by the /mcp transport only: the caller's tool-pack key (mcp/pack-state.ts), null when it keeps no packs. */
   toolPackKey?: string | null;
   /** Set by the /mcp transport only: asks it to send tools/list_changed with this response; true when it will. */
@@ -798,7 +797,7 @@ async function dispatchToolInner(
   // ingress, not on what the caller may read: the owner's agent is still an agent.
   const untrusted = (opts.isPublic ?? false) || opts.authInfo !== undefined;
   try {
-    if (req.name === "search" || req.name === "query") opts.signal?.throwIfAborted();
+    if (req.name === "search" || req.name === "query" || req.name === "entity_recall") opts.signal?.throwIfAborted();
     // A malformed or out-of-grant source_ids is refused before anything is read.
     narrowReadSources(req.name, args, grantedReadSources);
     access = await resolveCallerAccess(() => storage.engine(), opts.authInfo, opts.isPublic ?? false);
@@ -841,7 +840,10 @@ async function dispatchToolInner(
       // The member's own in-process writes (/app paste, a saved chat answer) name it by memberPrincipal,
       // which transports never set.
       const writer = reader.member ?? (opts.memberPrincipal !== undefined && !(opts.isPublic ?? false) ? opts.memberPrincipal.slice("member:".length) : null);
-      if (!isOperator && memberSources.team) setWriteFence({ member: writer, holders: memberSources.holders });
+      // An owner-only source is held by the owner here: another caller could write into it but never read it back.
+      if (!isOperator && memberSources.team) {
+        setWriteFence({ member: writer, holders: new Map([...memberSources.holders, ...brain.ownerOnlySources.map((id) => [id, brain.ownerMember ?? ""] as const)]) });
+      }
       // Folder rules inside a source (core/folder-access.ts): every caller but the operator CLI.
       const folder = brain.folderRulesActive ? await resolveFolderAccess(storage.engine(), reader) : null;
       // Whole-brain counts would count what the rules close: those run from the brain host CLI only.
@@ -851,6 +853,7 @@ async function dispatchToolInner(
       setFolderAccess(folder);
     }
     chronicleTrusted = chronicleTrustedWrite(opts, writeSource, access, memberSources, req.name);
+    const ownerOnlyWrite = ownerOnlyWriteClosed(access, writeSource);
     // Tool-level gates, in order: the fail-closed write gate (a scopeless
     // authenticated principal on a write op, default-OFF unless
     // MEMRAIN_TENANT_FAIL_CLOSED=1), operator-only tools for any authenticated
@@ -865,6 +868,13 @@ async function dispatchToolInner(
         "permission_denied",
         `no write source is granted to this client for '${req.name}'`,
         "Request a write scope for your client, or use a scoped token.",
+      );
+    }
+    if (ownerOnlyWrite && SOURCE_WRITE_TOOLS.has(req.name)) {
+      throw new OperationError(
+        "permission_denied",
+        `'${req.name}': this credential's write source is only for the brain owner`,
+        "Ask the brain owner for a write source of your own.",
       );
     }
     if (refusal?.kind === "operator_only") {
@@ -934,7 +944,9 @@ async function dispatchToolInner(
     // to the switch default. Throws OperationError('invalid_params'), rendered
     // by the catch below.
     const op = OP_BY_NAME.get(req.name);
-    if (op) validateParams(op, args);
+    opts = { ...opts, ownerGate: { owner: isOperator || access.owner, folderRules: folderRestricted() } };
+    // Whoever an owner-only tool refuses is told that, not what was wrong with the arguments.
+    if (op && ownerRefusal(req.name, opts.ownerGate) === null) validateParams(op, args);
     // A credential's read floor holds whatever the call asks for: the tools
     // that filter by tier read the stricter of the two (mcp/read-floor.ts).
     const floor = opts.authInfo?.minTrust;
@@ -1161,7 +1173,7 @@ async function dispatchToolInner(
       case "entity_timeline":
         return await callEntityTimeline(storage, args, redact, readSources, remote, untrusted);
       case "entity_recall":
-        return await callEntityRecall(storage, args, redact, readSources, remote, untrusted);
+        return await callEntityRecall(storage, args, redact, readSources, remote, untrusted, opts);
       case "jobs_submit":
         return await callJobsSubmit(storage, args);
       case "jobs_list":
@@ -1252,11 +1264,12 @@ async function dispatchToolInner(
           owner: isOperator || access.owner,
           remote,
           writeSource,
+          readSources,
         });
       case "get_brain_identity":
         return await callGetBrainIdentity(storage, readSources);
       case "whoami":
-        return await callWhoami(storage, opts.authInfo, readSources, opts.isPublic ?? false, access, memberSources, toolPacksReport(packContext(opts)), args["explain"], isOperator || access.owner);
+        return await callWhoami(storage, opts.authInfo, readSources, opts.isPublic ?? false, access, memberSources, toolPacksReport(packContext(opts)), args["explain"], opts.ownerGate);
       case "purge_deleted_pages":
         requireOwnWriteSource(req.name, opts.authInfo, writeSource);
         return await callPurgeDeletedPages(storage, args, writeSource);
@@ -1308,7 +1321,7 @@ async function dispatchToolInner(
         return await withClientSpend(storage, opts.authInfo, "extract_facts", () =>
           callExtractFacts(storage, args, readSources, {
             ...(writeSource ? { writeSource } : {}),
-            canPersist: canPersist && !(opts.isPublic ?? false),
+            canPersist: canPersist && !ownerOnlyWrite && !(opts.isPublic ?? false),
             principal: writerPrincipal(opts),
           }, { remote, untrusted }),
         );
@@ -1340,7 +1353,7 @@ async function dispatchToolInner(
       case "get_job_progress":
         return await callGetJobProgress(storage, args);
       case "sources_list":
-        return await callSourcesList(storage, args, readSources, opts.authInfo);
+        return await callSourcesList(storage, args, readSources);
       case "sources_status":
         return await callSourcesStatus(storage, args, readSources, remote);
       case "get_status_snapshot":
@@ -1414,7 +1427,8 @@ async function dispatchToolInner(
     if (databaseError) return errResult(JSON.stringify(databaseError.toEnvelope(withhold)));
     // A raw exception (Postgres schema, DSN host, stack internals) must NOT
     // leak across the public boundary; fully redact it there, log server-side.
-    return errResult(publicSafeErrorMessage(e, withhold));
+    // The same for every credential but the owner's: the log keeps the detail under the incident id.
+    return errResult(publicSafeErrorMessage(e, withhold || (opts.authInfo !== undefined && !access.owner)));
   }
 }
 
@@ -1674,7 +1688,7 @@ async function callSearch(
     typeof args["offset"] === "number"
       ? Math.max(0, Math.floor(args["offset"] as number))
       : 0;
-  const searchOpts: SearchOptions = { k: k + offset, ...(remote ? { remote: true } : {}) };
+  const searchOpts: SearchOptions = { k: k + offset, ...(remote ? { remote: true } : {}), ...(redact ? { redact: true } : {}) };
   // Per-call mode bundle — OPERATOR ONLY (a tenant token cannot escalate to
   // the paid tokenmax bundle; its mode is silently ignored). Mapped onto
   // per-call knobs, which win over env + active bundle.
@@ -2029,11 +2043,22 @@ async function callIndex(
     const r = await indexDocument(
       storage,
       { sourcePath, text, ...(writeSource ? { sourceId: writeSource } : {}) },
-      { remote, trustTier },
+      { remote, trustTier, ...(remote && writeSource === undefined ? { createOnly: true, beforeCommit: (tx) => refuseExistingDocument(tx, sourcePath) } : {}) },
     );
     return jsonResult({ ok: true, ...r });
   }
   return errResult("index: pass either `path` or both `sourcePath` and `text`");
+}
+
+/** A caller with no source of its own (the public bearer) only adds: the ownership check of the write compares sources, and it names none. */
+async function refuseExistingDocument(tx: Pick<Engine, "query">, sourcePath: string): Promise<void> {
+  // A page's own document is refused whether or not it is there, so the answer does not tell which pages exist.
+  if (!isPageSourcePath(sourcePath)) {
+    // scope: upstream only whether the label the caller named is taken
+    const r = await tx.query(`SELECT 1 FROM documents WHERE source_path = $1 LIMIT 1`, [sourcePath]);
+    if (r.rows.length === 0) return;
+  }
+  throw new OperationError("permission_denied", `document '${sourcePath}' is owned by another source`, "Index under another source_path.");
 }
 
 async function callBacklinks(
@@ -2371,7 +2396,7 @@ async function afterPageWrite(
     }
     // Attendance on meeting pages no connector wrote (exact identity only).
     if (page) {
-      await syncAttendanceForPage(storage.engine(), { slug: r.slug, type: page.type, body, compiledTruth: page.compiled_truth, sourceId: page.source_id });
+      await syncAttendanceForPage(storage.engine(), { slug: r.slug, type: page.type, body, compiledTruth: page.compiled_truth, sourceId: page.source_id, contentHash: page.content_hash });
     }
     // Dated body lines (`## Timeline` bullets, `### date` headers, citations)
     // become this page's own timeline rows; a keyed diff, so an unchanged
@@ -2405,16 +2430,8 @@ async function afterPageWrite(
     writeSource ?? (await getPage(storage, r.slug))?.source_id ?? undefined;
   const facts = await reconcileFactsForPage(storage, r.slug, r.content_hash, factsSource);
   // Takes-fence canon sync (mig 090): the page fence is the operator-authored
-  // source of truth for takes — parse + upsert/supersede rows on every put.
-  // Best-effort: a malformed fence must never fail the page write.
-  try {
-    const fenceBody = (await getPage(storage, r.slug))?.markdown_body ?? "";
-    if (!skipTakesSync && hasFenceMarker(fenceBody, "takes")) {
-      await syncTakesFromFence(storage.engine(), r.slug, fenceBody);
-    }
-  } catch (e) {
-    console.error("[memrain] takes-fence sync failed (non-fatal):", e);
-  }
+  // source of truth for takes, on every put.
+  if (!skipTakesSync) await syncTakesForPage(storage, r.slug);
   return {
     ...mirror,
     ...(brokenLinks ? { broken_links: brokenLinks } : {}),
@@ -2784,7 +2801,7 @@ async function callPageAppend(
       await syncVerbLinksForPage(storage, r.slug, fresh.type, body, derivedSource);
     }
     if (fresh) {
-      await syncAttendanceForPage(storage.engine(), { slug: r.slug, type: fresh.type, body, compiledTruth: fresh.compiled_truth, sourceId: derivedSource ?? fresh.source_id });
+      await syncAttendanceForPage(storage.engine(), { slug: r.slug, type: fresh.type, body, compiledTruth: fresh.compiled_truth, sourceId: derivedSource ?? fresh.source_id, contentHash: fresh.content_hash });
     }
     await syncBodyTimelineForPage(storage, r.slug, derivedSource);
     await stampLinksExtracted(storage.engine(), r.slug, derivedSource); // watermark (mig 051)
@@ -2798,6 +2815,7 @@ async function callPageAppend(
   }
   const factsSource = writeSource ?? (await getPage(storage, r.slug))?.source_id;
   const facts = await reconcileFactsForPage(storage, r.slug, r.content_hash, factsSource);
+  await syncTakesForPage(storage, r.slug);
   const { append_start: _appendStart, ...response } = r;
   return jsonResult({
     ok: true,
@@ -2825,10 +2843,7 @@ async function callPageDelete(
     ...writePrecondition("page_delete", args),
     ...(principal !== undefined ? { writtenByPrincipal: principal } : {}),
   });
-  // A soft-deleted page must stop serving its fence-derived facts; explicit
-  // (NULL source_markdown_slug) facts are left intact.
   if (!r.already_deleted) {
-    await purgeFenceFactsForPage(storage, args["slug"]);
     // Drop the page's search mirror so a deleted page stops appearing in
     // search hits. Best-effort — the soft-delete already succeeded. A tenant's
     // mirror lives under `page://<source>/<slug>`; removing only the legacy
@@ -2869,8 +2884,9 @@ async function callPageRestore(
   const r = await restorePage(storage, args["slug"], writtenBy, writeSource, principal !== undefined ? { writtenByPrincipal: principal } : {});
   let supersededRows: number[] = [];
   if (r.restored) {
-    // Re-derive ONLY what delete tore down: facts (purged on delete) and the
-    // search mirror (dropped on delete). Links/mentions/typed-links are NOT
+    // Re-derive ONLY what delete tore down: the search mirror (dropped on
+    // delete). restorePage brought the facts back; the reconcile fills in what
+    // a page deleted by an older release lost. Links/mentions/typed-links are NOT
     // touched by a soft-delete, so they're already intact — no re-sync needed
     // (this is why restore is narrower than revert, which changes the body).
     const page = await getPage(storage, r.slug);
@@ -2919,11 +2935,12 @@ async function callPageRevert(
       if (linkVerbInferEnabled()) {
         await syncVerbLinksForPage(storage, r.slug, page.type, page.markdown_body, derivedSource);
       }
-      await syncAttendanceForPage(storage.engine(), { slug: r.slug, type: page.type, body: page.markdown_body, compiledTruth: page.compiled_truth, sourceId: page.source_id });
+      await syncAttendanceForPage(storage.engine(), { slug: r.slug, type: page.type, body: page.markdown_body, compiledTruth: page.compiled_truth, sourceId: page.source_id, contentHash: page.content_hash });
       await syncBodyTimelineForPage(storage, r.slug, derivedSource);
       await stampLinksExtracted(storage.engine(), r.slug, derivedSource); // watermark (mig 051)
       const facts = await reconcileFactsForPage(storage, r.slug, page.content_hash, derivedSource);
       supersededRows = facts.superseded_rows ?? [];
+      await syncTakesForPage(storage, r.slug);
       await mirrorPage(storage, page, { remote: isPublic || writeSource !== undefined, timingLabel: "page_revert" });
     }
   }
@@ -3336,6 +3353,11 @@ async function callGraphQuery(
   });
 }
 
+/** A driver error (it carries a SQLSTATE or a socket code), whose text names tables and hosts: dispatch words it for the caller. */
+function raisedByDatabase(e: unknown): boolean {
+  return !isOperationError(e) && typeof (e as { code?: unknown } | null)?.code === "string";
+}
+
 async function callTraverseGraph(
   storage: Storage,
   args: Record<string, unknown>,
@@ -3364,6 +3386,7 @@ async function callTraverseGraph(
       ...(result.truncated ? { hint: "Reduce max_depth or narrow type to inspect this graph within the result limit." } : {}),
     });
   } catch (e) {
+    if (raisedByDatabase(e)) throw e;
     return errResult(
       `traverse_graph: ${e instanceof Error ? e.message : String(e)}`,
     );
@@ -3442,7 +3465,7 @@ async function callAddTag(
     return jsonResult({ ok: true, slug: args["slug"], tag: args["tag"] });
   } catch (e) {
     // A refusal keeps its code, so the caller can tell it from a bad argument.
-    if (e instanceof PageNotFoundError || (isOperationError(e) && e.code === "permission_denied")) throw e;
+    if (e instanceof PageNotFoundError || (isOperationError(e) && e.code === "permission_denied") || raisedByDatabase(e)) throw e;
     return errResult(`add_tag: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
@@ -3585,8 +3608,10 @@ function seesPrincipal(opts: DispatchOptions): boolean {
 
 /** What request_tools, whoami and get_skill need to know about this caller's tool packs. */
 function packContext(opts: DispatchOptions): RequestToolsContext {
+  const callable = opts.toolCallable ?? callerCanCall(opts);
   return {
-    callable: opts.toolCallable ?? callerCanCall(opts),
+    // The transport's predicate does not read the owner; dispatch has.
+    callable: (tool) => callable(tool) && ownerRefusal(tool, opts.ownerGate) === null,
     // Only /mcp has a tools/list to narrow; the CLI and in-process callers keep no packs.
     key: opts.mcpIngress === true ? opts.toolPackKey ?? null : null,
     ...(opts.notifyToolListChanged !== undefined ? { notify: opts.notifyToolListChanged } : {}),
@@ -3597,7 +3622,7 @@ function packContext(opts: DispatchOptions): RequestToolsContext {
 function callerCanCall(opts: DispatchOptions): (tool: string) => boolean {
   const isPublic = opts.isPublic ?? false;
   return (tool) =>
-    dispatchRefusal(tool, opts.authInfo) === null && !(isPublic && isPublicMcpToolForbidden(tool));
+    dispatchRefusal(tool, opts.authInfo) === null && ownerRefusal(tool, opts.ownerGate) === null && !(isPublic && isPublicMcpToolForbidden(tool));
 }
 
 async function callAddFact(
@@ -3929,6 +3954,7 @@ async function callEntityRecall(
   readSources?: string[],
   remote = false,
   untrusted = remote,
+  caller: Pick<DispatchOptions, "embedQuery" | "signal"> = {},
 ): Promise<ToolCallResult> {
   if (typeof args["slug"] !== "string")
     return errResult("entity_recall: `slug` is required");
@@ -3936,6 +3962,13 @@ async function callEntityRecall(
   // a non-operator caller, mirroring the soft-stub miss (page null, no rows).
   if (remote && (await isRemoteDiaryFenced(storage, args["slug"], readSources))) {
     return jsonResult({ ok: true, page: null, facts: [], timeline: [] });
+  }
+  // The owner's key is not remote, yet folder rules and members' private sources close pages to it too.
+  if (!remote && (folderRestricted() || currentIsolation() !== null)) {
+    const named = await getPage(storage, args["slug"], readSources);
+    if (named !== null && (await closedPageSlugs(storage.engine(), [named.slug], false)).has(named.slug)) {
+      return jsonResult({ ok: true, page: null, facts: [], timeline: [] });
+    }
   }
   const opts: EntityRecallOptions = {};
   // `query` re-orders facts by semantic similarity to caller-supplied text.
@@ -3946,6 +3979,12 @@ async function callEntityRecall(
   // public recall keeps the fixed confidence order.
   if (!redact && typeof args["query"] === "string" && args["query"].trim())
     opts.query = args["query"];
+  // A read the browser dropped stops waiting for its embed, as a dropped search does.
+  const { signal } = caller;
+  if (opts.query && (caller.embedQuery || signal)) {
+    const { embedText } = await import("../core/embedding.ts");
+    opts.embed = caller.embedQuery ?? ((t) => embedText(t, signal ? { abortSignal: signal } : {}));
+  }
   // Confidence decay is INTERNAL ONLY for the same reason: it REORDERS facts
   // (and DROPS expired ones) using hidden `kind`/`valid_until` metadata. On the
   // public path the fact text is stripped but stable ids/confidence remain, so
@@ -3974,6 +4013,7 @@ async function callEntityRecall(
   }
   if (untrusted) opts.untrusted = true;
   const recalled = await entityRecall(storage, args["slug"], opts);
+  signal?.throwIfAborted();
   const r = { ...recalled, page: recalled.page
     ? (await applyQuarantineVisibility(storage.engine(), [recalled.page], untrusted))[0]!
     : null };
@@ -4202,10 +4242,12 @@ async function callFindOrphans(
   readSources?: string[],
   remote = false,
 ): Promise<ToolCallResult> {
-  const opts: FindOrphansOptions = {};
+  const opts: FindOrphansOptions = { remote };
   if (typeof args["type"] === "string") opts.type = args["type"];
   if (typeof args["limit"] === "number") opts.limit = args["limit"];
   if (readSources !== undefined) opts.sourceIds = readSources;
+  if (args["dead_links"] === true) return jsonResult({ ok: true, dead_links: await listDeadLinks(storage, opts) });
+  if (args["strict"] === true) opts.strict = true;
   let pages = await findOrphans(storage, opts);
   // Diary fence: these are page rows (slug + title) — a diary page must not
   // surface as an enrichment target for a non-operator caller.
@@ -4235,7 +4277,7 @@ async function callFindExperts(
   readSources?: string[],
   remote = false,
 ): Promise<ToolCallResult> {
-  const opts: FindExpertsOptions = {};
+  const opts: FindExpertsOptions = { remote };
   if (typeof args["type"] === "string") opts.type = args["type"];
   if (typeof args["limit"] === "number") opts.limit = args["limit"];
   if (typeof args["topic"] === "string") opts.topic = args["topic"];
@@ -4268,7 +4310,7 @@ async function callFindContradictions(
     })), truncated: result.truncated });
   }
   if (args.entity_slug !== undefined) throw new OperationError("invalid_params", "entity_slug requires typed mode");
-  const opts: FindContradictionsOptions = {};
+  const opts: FindContradictionsOptions = { remote };
   if (typeof args["slug"] === "string") opts.slug = args["slug"];
   if (typeof args["limit"] === "number") opts.limit = args["limit"];
   if (readSources !== undefined) opts.sourceIds = readSources;
@@ -4332,7 +4374,7 @@ async function callGetRecentSalience(
   readSources?: string[],
   remote = false,
 ): Promise<ToolCallResult> {
-  const opts: Parameters<typeof getRecentSalience>[1] = {};
+  const opts: Parameters<typeof getRecentSalience>[1] = { remote };
   if (typeof args["type"] === "string") opts.type = args["type"];
   if (typeof args["days"] === "number") opts.days = args["days"];
   if (typeof args["slug_prefix"] === "string" && args["slug_prefix"])
@@ -4353,7 +4395,7 @@ async function callFindAnomalies(
   readSources?: string[],
   remote = false,
 ): Promise<ToolCallResult> {
-  const opts: Parameters<typeof findAnomalies>[1] = {};
+  const opts: Parameters<typeof findAnomalies>[1] = { remote };
   if (typeof args["sigma"] === "number") opts.sigma = args["sigma"];
   if (typeof args["staleDays"] === "number") opts.staleDays = args["staleDays"];
   if (typeof args["salienceFloor"] === "number") opts.salienceFloor = args["salienceFloor"];
@@ -4375,7 +4417,8 @@ async function callRecall(
   if (!Number.isInteger(id) || (id as number) < 1) {
     return errResult("recall: `id` must be a positive integer");
   }
-  const fact = await recallFact(storage, id as number, readSources, { remote });
+  const fact = await countOutcome(storage.engine(), "recall",
+    () => recallFact(storage, id as number, readSources, { remote }), (f) => ({ found: Boolean(f) }));
   // Diary fence: the row carries `source_slug` — the page the fact was extracted
   // from. A diary-sourced fact reads as unknown to a non-operator caller, the
   // same posture the ontology read takes (isDiarySourced).
@@ -4474,6 +4517,14 @@ async function callCorrect(
       // The replacement keeps the replaced fact's visibility, so whoever read the wrong fact reads the right one.
       const r = await addOneFact(storage, { entity_slug: entity, fact: text, replaces: factId, visibility }, sourceId, false, writerIdentity(opts), undefined, false, caller.principal);
       if (r.id === null || r.id === undefined) return { newFactId: null, error: "that wording was forgotten earlier and stays forgotten; reword the corrected fact" };
+      if (r.replaced === false) {
+        // Another runner took this step over and replaced the fact while this one was writing: its copy stays, ours goes.
+        const theirs = await steps.replacedBy(factId, sourceId, text);
+        if (theirs !== null && (theirs === r.id || (await replaceFact(storage.engine(), r.id, theirs, [sourceId])).replaced)) {
+          invalidateHotMemoryMeta();
+          return { newFactId: theirs, error: null };
+        }
+      }
       if (r.replaced === false) return { newFactId: r.id, error: `the new fact was saved but the old one was not replaced (${r.replace_reason ?? "unknown"})` };
       invalidateHotMemoryMeta();
       return { newFactId: r.id, error: null };
@@ -4697,15 +4748,12 @@ async function callWhoami(
   memberSources: MemberSources | null = null,
   toolPacks: ReturnType<typeof toolPacksReport> = null,
   explain: unknown = undefined,
-  owner = false,
+  ownerGate?: OwnerGate,
 ): Promise<ToolCallResult> {
+  const caller = { authInfo, isPublic, forbidPublic: isPublicMcpToolForbidden, ...(ownerGate !== undefined ? { ownerGate } : {}) };
   const explained = explain === undefined ? undefined
-    : explainTools(explain, { authInfo, isPublic, forbidPublic: isPublicMcpToolForbidden, owner, loadedPacks: toolPacks?.loaded ?? [] });
-  const capabilities = await describeCaller(storage.engine(), {
-    authInfo,
-    isPublic,
-    forbidPublic: isPublicMcpToolForbidden,
-  });
+    : explainTools(explain, { ...caller, loadedPacks: toolPacks?.loaded ?? [] });
+  const capabilities = await describeCaller(storage.engine(), caller);
   return jsonResult({
     ok: true,
     client_id: authInfo?.clientId ?? null,
@@ -5112,7 +5160,7 @@ async function callVolunteerContext(
   if (!turns.length) return jsonResult({ ok: true, pages: [] });
 
   const diagnostics = gatherDiagnostics();
-  const opts: Parameters<typeof volunteerContext>[1] = { window: turns, onDegraded: diagnostics.note };
+  const opts: Parameters<typeof volunteerContext>[1] = { window: turns, onDegraded: diagnostics.note, remote };
   if (typeof args["max_pages"] === "number") opts.maxPages = args["max_pages"];
   if (typeof args["min_confidence"] === "number") opts.minConfidence = args["min_confidence"];
   if (typeof args["prior_context"] === "string" && args["prior_context"])
@@ -5174,22 +5222,16 @@ async function callContextPack(
     opts.decay = false;
     opts.redact = true;
   }
-  const pack = await buildContextPack(storage, opts);
+  const pack = await countOutcome(storage.engine(), "context_pack", () => buildContextPack(storage, opts), (p) => ({
+    found: p.cards.length > 0 || p.facts.length > 0 || p.core !== undefined,
+    degraded: p.gather_degraded !== undefined,
+  }));
   const rules = (args["include_rules"] === true || sessionStart) && rulesReader !== null
     ? await rulesSectionFor(storage.engine(), { ...rulesReader, readSources })
     : null;
   const profile = (args["profile"] === true || sessionStart) && rulesReader !== null
-    ? await readProfile(storage.engine(), rulesReader, { sourceIds: readSources, remote })
+    ? await readProfile(storage.engine(), rulesReader, { sourceIds: readSources, remote, ...(minTrust ? { minTrust } : {}) })
     : null;
-  if (profile && minTrust) {
-    // The credential's trust floor holds for the profile block as for the rest of the pack.
-    const all = [...profile.facets, ...profile.constraints, ...profile.preferences];
-    const tiers = (await readTrustTiers(storage.engine(), { facts: all.map((f) => f.fact_id) }, readSources)).facts;
-    const keep = (f: { fact_id: number }) => meetsMinTrust(tiers.get(f.fact_id) ?? "external", minTrust);
-    profile.facets = profile.facets.filter(keep);
-    profile.constraints = profile.constraints.filter(keep);
-    profile.preferences = profile.preferences.filter(keep);
-  }
   if (!sessionStart) return jsonResult({ ok: true, ...pack, ...(rules ? { rules } : {}), ...(profile ? { profile } : {}) });
   // The first-session suggestion: the owner's own sessions only, at most three, counted when delivered.
   let firstSession: string | null = null;
@@ -5887,7 +5929,7 @@ async function callPutRawData(
     return jsonResult({ ok: true, ...r });
   } catch (e) {
     // A refusal keeps its code, so the caller can tell it from a bad argument.
-    if (e instanceof PageNotFoundError || (isOperationError(e) && e.code === "permission_denied")) throw e;
+    if (e instanceof PageNotFoundError || (isOperationError(e) && e.code === "permission_denied") || raisedByDatabase(e)) throw e;
     return errResult(`put_raw_data: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
@@ -6078,7 +6120,6 @@ async function callSourcesList(
   storage: Storage,
   args: Record<string, unknown>,
   readSources?: string[],
-  authInfo?: AuthInfo,
 ): Promise<ToolCallResult> {
   const kindArg = typeof args["kind"] === "string" && args["kind"] ? args["kind"] : undefined;
   if (kindArg !== undefined && !(SOURCE_KINDS as readonly string[]).includes(kindArg)) {
@@ -6178,7 +6219,7 @@ async function callRunDoctor(storage: Storage): Promise<ToolCallResult> {
     });
   }
   try {
-    const health = await brainHealthMetrics(engine);
+    const health = await sharedBrainHealth(engine);
     const covPct = Math.round(health.embed_coverage_pct * 100);
     const covered =
       health.embeddable_chunks === 0 || health.embed_coverage_pct >= 0.5;

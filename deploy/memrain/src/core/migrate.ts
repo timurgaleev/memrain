@@ -14,7 +14,7 @@
  * migration in-place — write a new one. Same rule as Rails / sqlx /
  * Diesel migrations.
  */
-import type { Engine } from "./engine/interface.ts";
+import type { Engine, ServerNotice } from "./engine/interface.ts";
 import { withDirectEngine } from "./engine/direct.ts";
 import { forgetEmbeddingVectorType } from "./embedding-column.ts";
 import { isDeadlockError, isRetryableConnError, isStatementTimeoutError } from "./retry.ts";
@@ -260,6 +260,7 @@ async function applyOneWithRetry(
   f: MigrationFile,
   lockTimeout: string,
   stmtTimeout: string,
+  onNotice?: (notice: ServerNotice) => void,
 ): Promise<boolean> {
   const backoffs = migrationBackoffs();
   let lastErr: Error | null = null;
@@ -300,7 +301,7 @@ async function applyOneWithRetry(
         // switch runs here, under the migrations lock and in 221's own transaction, so it is decided once across
         // concurrent runners and a refused proof rolls back with 221, leaving the database at 220.
         if (f.id === LEGACY_ACCESS_REMOVED.id && f.name === LEGACY_ACCESS_REMOVED.name) await switchLegacyAccess(tx);
-        await tx.exec(f.sql);
+        await tx.exec(f.sql, onNotice);
         await tx.query("INSERT INTO migrations (id, name) VALUES ($1, $2)", [
           f.id,
           f.name,
@@ -378,6 +379,15 @@ export async function runMigrations(
   return result;
 }
 
+/**
+ * What a migration says about its own work (rows it repaired, a step it had to
+ * skip). The server's "already exists, skipping" lines carry another code.
+ */
+function logMigrationNotice(id: number, n: ServerNotice): void {
+  if (n.code !== "00000" && n.severity !== "WARNING") return;
+  console.error(`[memrain] migration ${id}: ${n.message ?? ""}`);
+}
+
 async function applyPending(engine: Engine, dir: string): Promise<MigrationResult> {
   // Read before writing: a database with nothing pending sees no DDL at all,
   // not even the idempotent bootstrap below.
@@ -408,6 +418,8 @@ async function applyPending(engine: Engine, dir: string): Promise<MigrationResul
   const stmtTimeout = resolveMigrationStatementTimeout();
   const applied: { id: number; name: string }[] = [];
   let skipped = 0;
+  // A new local brain has nothing to repair and no roles to report on.
+  const quiet = fresh && engine.kind === "pglite";
 
   for (const f of files) {
     if (seen.has(f.id)) {
@@ -424,7 +436,7 @@ async function applyPending(engine: Engine, dir: string): Promise<MigrationResul
     // transactional DDL on the surfaces we use. The transaction is retried
     // on a transient statement_timeout / connection reset (see
     // applyOneWithRetry); a rolled-back attempt records nothing.
-    if (await applyOneWithRetry(engine, f, lockTimeout, stmtTimeout)) {
+    if (await applyOneWithRetry(engine, f, lockTimeout, stmtTimeout, quiet ? undefined : (n) => logMigrationNotice(f.id, n))) {
       applied.push({ id: f.id, name: f.name });
     } else {
       skipped++;

@@ -41,7 +41,11 @@ export async function runTakeMutation(storage: Storage, input: RunTakeMutationIn
     written_by: `takes_${input.mutation.op}`, written_by_principal: input.actor.principal,
     change_reason: input.reason, takeMutation: input });
   if (!result.take_mutation) throw new OperationError("conflict", "Take mutation was not applied");
+  const asked = result.take_mutation;
+  const kept = result.kept_rows?.some((k) => k.fence === "takes" && k.row === asked.row_num) === true;
   return { ok: true as const, dry_run: false, slug: input.slug, version_n: result.version_n,
     content_hash: result.content_hash, changed: result.changed,
-    take_key: fenceTakeKey(input.slug, result.take_mutation.row_num), ...result.take_mutation };
+    take_key: fenceTakeKey(input.slug, asked.row_num), ...asked, after_hash: result.content_hash,
+    ...(kept ? { row_diff: { ...asked.row_diff, after: asked.row_diff.before } } : {}),
+    ...(result.kept_rows ? { kept_rows: result.kept_rows, warnings: [...asked.warnings, ...(result.warnings ?? [])] } : {}) };
 }

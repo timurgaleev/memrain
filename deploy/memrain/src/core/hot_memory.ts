@@ -5,7 +5,8 @@
  * unsuperseded subset for each entity, decides what to promote into
  * `entity_facts`, and ages out / discards the rest.
  *
- * No MCP surface in A.5 -- only internal recipes write here today.
+ * No MCP surface, and nothing writes here today: rows are those an older
+ * version left.
  * The schema is in place so future phases can build the consolidate
  * + supersede behaviour without another migration.
  *
@@ -20,21 +21,8 @@
  */
 import type { Storage } from "./storage.ts";
 import { validateSlug } from "./pages.ts";
-import { guardFields } from "./secret-scan.ts";
 
-const MAX_FACT_LEN = 4000;
-const MAX_FREEFORM_LEN = 256;
 const MAX_LIST_LIMIT = 1000;
-
-export interface RecordHotFactInput {
-  entity_slug: string;
-  fact: string;
-  effective_confidence?: number;
-  session_id?: string;
-  source_slug?: string;
-  source_chunk_id?: string;
-  written_by?: string;
-}
 
 export interface HotFactRow {
   id: number;
@@ -47,75 +35,6 @@ export interface HotFactRow {
   written_by: string | null;
   superseded_by: number | null;
   written_at: string;
-}
-
-function normaliseConfidence(c: number | undefined): number {
-  if (c === undefined) return 1.0;
-  if (typeof c !== "number" || Number.isNaN(c)) {
-    throw new TypeError("effective_confidence must be a number in [0, 1]");
-  }
-  if (c < 0 || c > 1) {
-    throw new Error("effective_confidence must be in [0, 1]");
-  }
-  return c;
-}
-
-function boundFreeform(
-  value: string | undefined,
-  label: string,
-): string | null {
-  if (value === undefined || value === null) return null;
-  if (typeof value !== "string") {
-    throw new TypeError(`${label} must be a string`);
-  }
-  if (value.length > MAX_FREEFORM_LEN) {
-    throw new Error(
-      `${label} exceeds ${MAX_FREEFORM_LEN} chars (${value.length})`,
-    );
-  }
-  return value;
-}
-
-export async function recordHotFact(
-  storage: Storage,
-  input: RecordHotFactInput,
-): Promise<{ id: number; entity_slug: string }> {
-  validateSlug(input.entity_slug);
-  if (typeof input.fact !== "string" || input.fact.length === 0) {
-    throw new Error("fact must be a non-empty string");
-  }
-  if (input.fact.length > MAX_FACT_LEN) {
-    throw new Error(`fact exceeds ${MAX_FACT_LEN} chars (${input.fact.length})`);
-  }
-  const { fact } = await guardFields(
-    storage.engine(),
-    `hot:${input.entity_slug}`,
-    null,
-    `hot fact on '${input.entity_slug}'`,
-    { fact: input.fact },
-  );
-  const conf = normaliseConfidence(input.effective_confidence);
-  if (input.source_slug !== undefined) validateSlug(input.source_slug);
-  const sessionId = boundFreeform(input.session_id, "session_id");
-  const sourceChunkId = boundFreeform(input.source_chunk_id, "source_chunk_id");
-  const writtenBy = boundFreeform(input.written_by, "written_by");
-  const r = await storage.engine().query<{ id: number }>(
-    `INSERT INTO hot_memory
-       (entity_slug, fact, effective_confidence,
-        session_id, source_slug, source_chunk_id, written_by)
-     VALUES ($1, $2, $3, $4, $5, $6, $7)
-     RETURNING id`,
-    [
-      input.entity_slug,
-      fact,
-      conf,
-      sessionId,
-      input.source_slug ?? null,
-      sourceChunkId,
-      writtenBy,
-    ],
-  );
-  return { id: r.rows[0]!.id, entity_slug: input.entity_slug };
 }
 
 /**
@@ -196,7 +115,7 @@ export async function listHotFacts(
             written_at::text AS written_at
        FROM hot_memory
        WHERE ${where.join(" AND ")}
-       ORDER BY effective_confidence DESC, written_at DESC
+       ORDER BY effective_confidence DESC, written_at DESC, id DESC
        LIMIT $${params.length}`,
     params,
   );
@@ -241,7 +160,7 @@ export async function listRecentHotFacts(
             written_at::text AS written_at
        FROM hot_memory
        WHERE ${where.join(" AND ")}
-       ORDER BY written_at DESC
+       ORDER BY written_at DESC, id DESC
        LIMIT $${params.length}`,
     params,
   );

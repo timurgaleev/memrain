@@ -21,7 +21,6 @@ AGENTS.md|COMPAT-DOC|10|compatibility paragraph: legacy names kept on purpose
 ARCHITECTURE.md|COMPAT-DOC|1|the legacy compose network alias
 CHANGELOG.md|HISTORY|810|release history from before the rename (memex-v* sections)
 CLAUDE.md|COMPAT-DOC|11|compatibility paragraph and the memex-v* archive tags
-TODO.md|HISTORY|198|backlog items written before the rename
 UPGRADING.md|COMPAT-DOC|39|the upgrade guide for installs from before the rename
 deploy/cloudflared/docs/OPERATIONS.md|COMPAT-DOC|2|tunnel origins through the legacy network alias
 deploy/cloudflared/docs/README.md|COMPAT-DOC|1|tunnel origins through the legacy network alias
@@ -168,6 +167,7 @@ deploy/memrain/tests/config.test.ts|COMPAT-TEST|2|covers legacy names or legacy 
 deploy/memrain/tests/config_cli.test.ts|COMPAT-TEST|7|covers legacy names or legacy data (may also carry incidental pre-rename test strings)
 deploy/memrain/tests/config_paths.test.ts|COMPAT-TEST|27|covers legacy names or legacy data (may also carry incidental pre-rename test strings)
 deploy/memrain/tests/connector_kek_not_in_db.test.ts|COMPAT-TEST|1|clears both the MEMRAIN_ and the legacy MEMEX_ connector key variables before asserting none is set
+deploy/memrain/tests/fence_guard.test.ts|COMPAT-TEST|1|covers a facts table under the pre-rename marker
 deploy/memrain/tests/notify_webhook_secret_not_in_db.test.ts|COMPAT-TEST|1|clears both the MEMRAIN_ and the legacy MEMEX_ webhook secret variables before asserting none is set
 deploy/memrain/tests/connectors_github.test.ts|COMPAT-TEST|6|covers legacy names or legacy data (may also carry incidental pre-rename test strings)
 deploy/memrain/tests/content_flag.test.ts|COMPAT-TEST|1|incidental: pre-rename temp-dir prefix only; no legacy behaviour under test
@@ -263,7 +263,6 @@ deploy/memrain/tests/hot_memory_meta.test.ts|COMPAT-TEST|2|covers legacy names o
 deploy/memrain/tests/http_ingest.test.ts|COMPAT-TEST|3|covers legacy names or legacy data (may also carry incidental pre-rename test strings)
 deploy/memrain/tests/hybrid_cache.test.ts|COMPAT-TEST|1|incidental: pre-rename temp-dir prefix only; no legacy behaviour under test
 deploy/memrain/tests/identity_purge.test.ts|COMPAT-TEST|1|incidental: pre-rename temp-dir prefix only; no legacy behaviour under test
-deploy/memrain/tests/import_chat_history.test.ts|COMPAT-TEST|1|incidental: pre-rename temp-dir prefix only; no legacy behaviour under test
 deploy/memrain/tests/indexer_code_grammar_fallback.test.ts|COMPAT-TEST|2|incidental: pre-rename temp-dir prefix only; no legacy behaviour under test
 deploy/memrain/tests/indexer_fence_trust.test.ts|COMPAT-TEST|2|covers legacy names or legacy data (may also carry incidental pre-rename test strings)
 deploy/memrain/tests/indexer_parallel_chunks.test.ts|COMPAT-TEST|1|incidental: pre-rename temp-dir prefix only; no legacy behaviour under test

@@ -80,7 +80,8 @@ When you untick a repository later, choose whether its pages stay or are removed
 ## What syncs
 
 Each picked repository's issues and pull requests, newest change last. The
-first sync of a large repository is spread over several runs. After that, a
+first sync of a large repository is spread over several runs, and each run first
+reads what was opened or changed since the run before. After that, a
 run asks only for what changed since the last one, and a repository with no
 change costs nothing: GitHub answers `304 Not Modified`, which does not count
 against the token's limit.
@@ -97,14 +98,20 @@ stored as outside text: the write gate reads it, and credentials in it are
 redacted. Issues and pull requests are not read for facts, so the account has
 no fact extraction to turn on; they stay searchable.
 
-GitHub does not tell Memrain when an issue is deleted, so its page stays. The
-same goes for an issue moved to another repository. To remove such a page,
-delete it in Memrain.
+GitHub's list of changes does not name a deleted issue, or one moved to
+another repository. So once a week Memrain lists each repository whole and
+[asks GitHub about each issue](./ENABLE.md#when-items-disappear-at-the-service)
+that is no longer in the list. Its page goes only when GitHub says the issue
+was deleted or moved. When GitHub answers only "not found", the page stays:
+that is also what it says when the token lost access. The command-line sync
+does not do this check; delete such a page in Memrain yourself.
 
 A repository the token can no longer read (access removed, renamed, deleted)
 is skipped with a note and the other repositories go on. If GitHub refuses
 the token itself (deleted or expired), the account shows **Needs reconnect**:
-paste a new token and sync goes on where it stopped.
+paste a new token and sync goes on where it stopped. GitHub names a token's
+end date with every answer; Memrain keeps it, and `memrain doctor` warns from
+14 days before.
 
 ## Rate limits
 

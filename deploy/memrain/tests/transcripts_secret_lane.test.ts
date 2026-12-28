@@ -22,7 +22,7 @@ import { mintIngestPat } from "./helpers/ingest-principal.ts";
 
 const SID = ["SYNTH", "cookieA0001fake"].join("");
 const KEY = ["Synth3tic", "ApiKeyValue0042"].join("");
-const MARKER = /\[REDACTED:([a-z0-9-]+):([0-9a-f]{16})\]/g;
+const MARKER = /\[REDACTED:([a-z0-9-]+):(k:[0-9a-f]{16})\]/g;
 const CT = "application/x-memrain-transcript+jsonl";
 
 function session(id: string, texts: string[]): TranscriptSession {
@@ -76,7 +76,7 @@ describe("prepareSession", () => {
     const p = prepareSession(session("dangle-1", ["here is my API key:", KEY, `I set it to ${KEY} in the config`]));
     const text = JSON.stringify(p.session);
     expect(text).not.toContain(KEY);
-    expect(p.session.messages[1]!.text).toMatch(/^\[REDACTED:labeled-credential:[0-9a-f]{16}\]$/);
+    expect(p.session.messages[1]!.text).toMatch(/^\[REDACTED:labeled-credential:k:[0-9a-f]{16}\]$/);
     expect(p.originals.size).toBe(1);
   });
   it("leaves a value two messages after its label alone", () => {

@@ -23,6 +23,7 @@
  * exactly equals the query — the entity-query signal ("the user knows the
  * name; the page named that wins the tie").
  */
+import { foldAccents } from "./accent-fold.ts";
 import type { Intent } from "./intent.ts";
 import type { QueryTaxonomy } from "./query-intent.ts";
 
@@ -92,14 +93,14 @@ export function exactMatchIndices(
   query: string,
 ): Set<number> {
   const touched = new Set<number>();
-  const q = query.toLowerCase().trim();
+  const q = foldAccents(query).toLowerCase().trim();
   if (!q) return touched;
   const qKebab = q.replace(/\s+/g, "-");
   for (let i = 0; i < candidates.length; i++) {
     const c = candidates[i]!;
-    const title = (c.title ?? "").toLowerCase().trim();
+    const title = foldAccents(c.title ?? "").toLowerCase().trim();
     const slugHit = c.slugs.some((raw) => {
-      const slug = raw.toLowerCase();
+      const slug = foldAccents(raw).toLowerCase();
       return slug === q || slug === qKebab || slug.endsWith(`/${qKebab}`);
     });
     if (slugHit || (title.length > 0 && title === q)) {

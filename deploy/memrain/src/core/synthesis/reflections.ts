@@ -34,12 +34,14 @@ import { resolveSonnetFn, resolveFactsModel, type SonnetFn, type SonnetUsage } f
 import type { LlmFn } from "../llm/haiku.ts";
 import { sanitizeForPrompt } from "../llm/sanitize.ts";
 import { BudgetTracker, BudgetExhausted } from "../budget.ts";
+import { nightSources, slugInSource } from "./over-sources.ts";
 import { callWithTruncationRetry } from "../llm/truncation.ts";
 import { filterWorthwhile, worthGateEnabled } from "./worth-gate.ts";
 import { quarantineFilterFragment } from "../quarantine.ts";
 import { modelReadablePageSql } from "../model-read-opt-out.ts";
 import { PAGE_MIRROR_PATH_SQL } from "../page-index.ts";
 import { recordSynthFailure, recordSynthSkip } from "./synth-failures.ts";
+import { phaseFenceCheck } from "../cycle/phase-context.ts";
 
 export interface ReflectionsPhaseResult {
   ran: boolean;
@@ -124,7 +126,12 @@ export function reflectionsSourceId(): string {
   return (process.env.MEMRAIN_REFLECTIONS_SOURCE ?? "").trim() || "default";
 }
 
-function defaultBudget(): number {
+/** The sources both passes run over: the one MEMRAIN_REFLECTIONS_SOURCE names, else all of the brain's own. */
+export async function synthesisSources(engine: Engine): Promise<string[]> {
+  return (process.env.MEMRAIN_REFLECTIONS_SOURCE ?? "").trim() ? [reflectionsSourceId()] : nightSources(engine);
+}
+
+export function defaultBudget(): number {
   const raw = (process.env.MEMRAIN_REFLECTIONS_BUDGET_USD ?? "").trim();
   const n = Number.parseFloat(raw);
   // An explicit 0 is a real cap ("spend nothing"), not a fallback to the default.
@@ -366,6 +373,7 @@ export async function reflectionsPhase(
     const declined = DECLINED_STOP_REASONS.has(first.resp.stopReason ?? "") || first.resp.text.includes("{");
     if (parsed.status === "unreadable" && !first.truncated && first.resp.text.trim() !== "" && declined) {
       // No follow-up, but the batch must not be paid for again every run: park it with the usual backoff.
+      await phaseFenceCheck();
       for (const t of transcripts) {
         await recordSynthFailure(engine, { docId: t.docId, phase: "reflections", contentHash: t.contentHash, model, kind: "unparseable" });
       }
@@ -379,6 +387,7 @@ export async function reflectionsPhase(
           // Still prose after the one follow-up: asking again later pays for the
           // same answer, so the transcripts are parked for good on this content
           // and model. An edit or another model opens them again.
+          await phaseFenceCheck();
           for (const t of transcripts) {
             await recordSynthFailure(engine, { docId: t.docId, phase: "reflections", contentHash: t.contentHash, model, kind: "unparseable", forever: true });
           }
@@ -391,6 +400,7 @@ export async function reflectionsPhase(
     return { ...base, ran: true, spentUsd: budget.totalSpent(), errors: [String(e instanceof Error ? e.message : e)] };
   }
 
+  await phaseFenceCheck();
   if (parsed.status === "empty") {
     for (const t of transcripts) {
       await recordSynthSkip(engine, { docId: t.docId, phase: "reflections", contentHash: t.contentHash, model });
@@ -410,10 +420,11 @@ export async function reflectionsPhase(
   // Evidence of a draft that was held or failed to write stays open for the next run.
   const pending = new Set<string>();
   for (const d of drafts) {
-    const slug = `${prefix}${d.topic_slug}`;
+    const slug = slugInSource(`${prefix}${d.topic_slug}`, sourceId, reflectionsSourceId());
     const sourcesMd = d.evidence.map((s) => `- [[${s}]]`).join("\n");
     const quotes = verifyQuotes(d.body, transcripts.filter(t => d.evidence.includes(t.slug)).map(t => t.body));
     const body = `${unverifiedQuotesFrontmatter(quotes.unverified_quotes)}${quotes.answer}\n\n## Sources\n${sourcesMd}\n`;
+    await phaseFenceCheck();
     try {
       const pageWrite = await putPage(storage, {
         slug,

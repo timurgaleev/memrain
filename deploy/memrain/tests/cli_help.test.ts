@@ -54,6 +54,12 @@ describe("per-command --help", () => {
     expect(r.out).toBe(WATCH_HELP);
   });
 
+  it("answers the short -h after a command as well", () => {
+    const r = memex("watch", "-h");
+    expect(r.code).toBe(0);
+    expect(r.out).toBe(WATCH_HELP);
+  });
+
   it("still validates when help was not asked for", () => {
     const r = memex("watch", "--window-turns");
     expect(r.code).toBe(1);

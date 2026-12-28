@@ -137,10 +137,10 @@ describe("truncated extractor output", () => {
 
   /** Records every call; replies per the canned script. */
   function scriptedFn(replies: { text: string; stopReason?: string }[]) {
-    const seen: { maxTokens: number }[] = [];
+    const seen: { maxTokens: number; user: string }[] = [];
     const fn: SonnetFn = async (input) => {
       const r = replies[Math.min(seen.length, replies.length - 1)]!;
-      seen.push({ maxTokens: input.maxTokens });
+      seen.push({ maxTokens: input.maxTokens, user: input.user });
       return {
         text: r.text,
         modelId: "eu.anthropic.claude-sonnet-4-6-v1:0",
@@ -281,15 +281,21 @@ describe("truncated extractor output", () => {
     expect(result.facts).toHaveLength(3);
   });
 
-  it("takes the retry's facts when it yields as many as the first reply", async () => {
+  it("asks for the rest of a cut reply and keeps both parts", async () => {
     const retryText = cutAfter(4, (i) => `Bob signed contract ${i}`);
     const complete = `${retryText.slice(0, retryText.lastIndexOf(',{"fact"'))}]}`;
-    const { fn } = scriptedFn([
+    const { fn, seen } = scriptedFn([
       { text: cutAfter(4), stopReason: "max_tokens" },
       { text: complete, stopReason: "end_turn" },
     ]);
     const result = await extractFactsFromTurn("Bob: contracts", { sonnetFn: fn, canAffordRetry: () => true });
-    expect(result.facts.map((f) => f.fact)).toEqual([0, 1, 2, 3].map((i) => `Bob signed contract ${i}`));
+    // The second question names the facts already read, as data.
+    expect(seen[1]!.user).toContain("Alice confirmed rollout detail 3");
+    expect(seen[1]!.user.match(/<data>/g)).toHaveLength(1);
+    expect(result.facts.map((f) => f.fact)).toEqual([
+      ...[0, 1, 2, 3].map((i) => `Alice confirmed rollout detail ${i}`),
+      ...[0, 1, 2, 3].map((i) => `Bob signed contract ${i}`),
+    ]);
   });
 
   it("keeps the first reply's facts when the retry finishes with none", async () => {

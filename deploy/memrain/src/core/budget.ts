@@ -24,6 +24,7 @@ import { keywordOnlyMode } from "./llm/gateway.ts";
 import { appendAudit, auditDir } from "./audit-week-file.ts";
 import { withProviderLease } from "./jobs/rate-leases.ts";
 import type { Engine } from "./engine/interface.ts";
+import { getRecipeState, setRecipeState } from "./recipe-state.ts";
 import type { SonnetUsage } from "./llm/sonnet.ts";
 import { pricingOverrides, ratesAt, type ModelPricing } from "./pricing-overrides.ts";
 
@@ -345,6 +346,9 @@ export class BudgetTracker {
 export const SPEND_RESERVATION_TTL_MS = 120_000;
 
 const CENTS_PER_USD = 100;
+
+/** Float slack when comparing an actual with the hold priced by the same table. */
+const OVERRUN_EPSILON_USD = 1e-9;
 
 function usdToCents(usd: number): number;
 function usdToCents(usd: number | null): number | null;
@@ -1313,10 +1317,45 @@ async function firstPausedPath(engine: Engine | null, roles: string[]): Promise<
   return r.rows[0]?.path ?? null;
 }
 
-/** Wallet paths in scope fail closed on an accounting error when any of them
- *  is a new paid path; the paths that predate the wallet keep failing open. */
-function walletFailsClosed(frames: readonly WalletFrame[]): boolean {
-  return frames.some((f) => f.path.requiresBrainCap === true);
+/**
+ * Whether a call is stopped when the accounting itself cannot be read or
+ * written. Background work (a cycle phase, a job, a daemon) and a new paid path
+ * stop: nobody waits for them and they can spend a night uncounted. A person
+ * who waits gets the answer, and an Ask turn, on any channel, was counted in
+ * full when it began (the outer hold).
+ */
+function accountingFailsClosed(frames: readonly WalletFrame[]): boolean {
+  if (_outerHold.getStore() !== undefined) return false;
+  const tags = currentSpendTags();
+  return tags.phase !== undefined || tags.jobId !== undefined || frames.some((f) => f.path.requiresBrainCap === true);
+}
+
+/** Where doctor finds the calls that went out unheld (recipe_state). */
+const UNHELD_STATE = ["spend-wallet", "unheld"] as const;
+
+export interface UnheldCalls {
+  calls: number;
+  last_at: string;
+}
+
+/** Calls let through unheld in this process and not yet written down. */
+let _unheld: UnheldCalls | null = null;
+
+/** Write the unheld calls down once the database takes writes again; never throws. */
+async function recordUnheld(engine: Engine): Promise<void> {
+  if (_unheld === null) return;
+  const note = _unheld;
+  _unheld = null;
+  try {
+    await setRecipeState(engine, ...UNHELD_STATE, note);
+  } catch {
+    _unheld = { calls: note.calls + ((_unheld as UnheldCalls | null)?.calls ?? 0), last_at: note.last_at };
+  }
+}
+
+/** The last calls that went out without a hold, or null. */
+export async function lastUnheldCalls(engine: Engine): Promise<UnheldCalls | null> {
+  return getRecipeState<UnheldCalls>(engine, ...UNHELD_STATE);
 }
 
 /**
@@ -1339,7 +1378,7 @@ async function walletPreflight(
   try {
     paused = await firstPausedPath(engine, [...new Set(frames.map((f) => f.path.role))]);
   } catch {
-    if (walletFailsClosed(frames)) {
+    if (accountingFailsClosed(frames)) {
       return refuse("accounting", innermost, `'${call.operation}' was not sent: the spend pause table could not be read`,
         "Check the database, then retry.");
     }
@@ -1452,10 +1491,34 @@ function retryableAttempt(err: unknown): boolean {
   return cls === "throttle" || cls === "timeout" || cls === "server";
 }
 
-/** Full-jitter exponential backoff, the SDK's own bases and ceiling. */
+/** The wait the service asked for (Retry-After, in seconds or as a date), in ms; 0 when it named none. */
+function askedWaitMs(err: unknown): number {
+  const headers = (err as { $response?: { headers?: Record<string, string> } } | null)?.$response?.headers ?? {};
+  const raw = Object.entries(headers).find(([name]) => name.toLowerCase() === "retry-after")?.[1];
+  if (raw === undefined) return 0;
+  const ms = /^\d+$/.test(raw.trim()) ? Number(raw) * 1000 : Date.parse(raw) - Date.now();
+  return Number.isFinite(ms) ? Math.max(0, ms) : 0;
+}
+
+/** Full-jitter exponential backoff, the SDK's own bases and ceiling, never shorter than the wait the service asked for. */
 function retryDelayMs(err: unknown, attempt: number): number {
   const base = classifyBedrockError(err) === "throttle" ? THROTTLE_RETRY_BASE_MS : RETRY_BASE_MS;
-  return Math.random() * Math.min(RETRY_MAX_DELAY_MS, base * 2 ** (attempt - 1));
+  return Math.max(askedWaitMs(err), Math.random() * Math.min(RETRY_MAX_DELAY_MS, base * 2 ** (attempt - 1)));
+}
+
+/**
+ * Retries every call of this process may still make, with the SDK's own
+ * numbers. Many calls that fail together (an outage, a throttled account) use
+ * it up and then fail at their first attempt, instead of each sending four;
+ * calls that get through fill it again.
+ */
+const RETRY_BUDGET = 500;
+const RETRY_COST = 5;
+let retryBudget = RETRY_BUDGET;
+
+/** Test seam: how much of the shared retry budget is left; called with no argument it is full again. */
+export function __setRetryBudgetForTest(left = RETRY_BUDGET): void {
+  retryBudget = left;
 }
 
 async function invokeTracked<T>(
@@ -1473,12 +1536,18 @@ async function invokeTracked<T>(
   for (let attempt = 1; ; attempt++) {
     const state: AttemptState = { sent: false, reported: false };
     try {
-      return await attemptTracked(call, send, state);
+      const result = await attemptTracked(call, send, state);
+      retryBudget = Math.min(RETRY_BUDGET, retryBudget + (attempt > 1 ? RETRY_COST : 1));
+      return result;
     } catch (err) {
       // A hold refused before sending, a call that reported usage (it reached
       // the model and billed) and a caller that gave up are never retried.
       if (attempt >= maxAttempts || !state.sent || state.reported || call.signal?.aborted || !retryableAttempt(err)) throw err;
-      await new Promise((resolve) => setTimeout(resolve, retryDelayMs(err, attempt)));
+      const delay = retryDelayMs(err, attempt);
+      // A longer wait than this belongs to the caller's next run, not to a held request.
+      if (delay > RETRY_MAX_DELAY_MS || retryBudget < RETRY_COST) throw err;
+      retryBudget -= RETRY_COST;
+      await new Promise((resolve) => setTimeout(resolve, delay));
       if (call.signal?.aborted) throw err;
     }
   }
@@ -1628,10 +1697,10 @@ function walletDurableCaps(frames: readonly WalletFrame[]): DurableCap[] {
  * client is in scope, else under `BRAIN_SPEND_ID`; every other sum counts the
  * hold by its phase, path or daemon columns whatever its key.
  *
- * With no cap in scope (the default) nothing is held and no query runs. A
- * failure of the accounting query itself ALLOWS the call unheld — accounting
- * must never break a paid path that predates the wallet, the same contract
- * `bookSpend` keeps — except under a new paid path, which refuses instead.
+ * With no cap in scope (the default) nothing is held and no query runs. When
+ * the client's cap cannot be read or the hold cannot be written, background
+ * work stops and a call a person waits for goes out unheld, noted for doctor
+ * (accountingFailsClosed).
  */
 async function holdDurable(
   call: TrackedCall,
@@ -1647,16 +1716,28 @@ async function holdDurable(
   const cycleCap = cycleDailyCapUsd();
   const walletCaps = walletDurableCaps(frames);
   if (!ctx && brainCap === null && cycleCap === null && walletCaps.length === 0) return null;
+  const letThroughUnheld = (): null => {
+    _unheld = { calls: (_unheld?.calls ?? 0) + 1, last_at: new Date().toISOString() };
+    return null;
+  };
+  const notSent = async (what: string, err: unknown): Promise<WalletRefusal> => {
+    await bookRefusal(call);
+    return new WalletRefusal("accounting", frames.at(-1)?.path.role ?? currentSpendTags().phase ?? "job",
+      `'${call.operation}' was not sent: ${what} (${err instanceof Error ? err.message : String(err)})`,
+      "Check the database, then retry.");
+  };
   let clientCap: number | null = null;
+  let capUnread = false;
   if (ctx) {
     try {
       clientCap = ctx.capUsd !== undefined ? ctx.capUsd : await lookupClientCap(engine, ctx.clientId);
-    } catch {
-      // A failed lookup only waives the client's own cap; the brain and cycle caps still bind.
-      clientCap = null;
+    } catch (err) {
+      if (failClosed || accountingFailsClosed(frames)) throw await notSent("its client's cap could not be read", err);
+      // For a person who waits this waives only the client's own cap; the brain and cycle caps still bind.
+      capUnread = true;
     }
   }
-  if (clientCap === null && brainCap === null && cycleCap === null && walletCaps.length === 0) return null;
+  if (clientCap === null && brainCap === null && cycleCap === null && walletCaps.length === 0) return capUnread ? letThroughUnheld() : null;
   const phase = currentSpendTags().phase ?? null;
   // A cap cannot be charged for a call nobody can price: it would book an
   // unknown cost and the cap would never see it. (A wallet path refused such
@@ -1723,11 +1804,8 @@ async function holdDurable(
   } catch (err) {
     // A cap the operator set on a wallet path, daemon or source binds even
     // when the ledger cannot be written: the call is not sent unheld.
-    if (!failClosed && !walletFailsClosed(frames) && walletCaps.length === 0) return null;
-    await bookRefusal(call);
-    throw new WalletRefusal("accounting", frames[frames.length - 1]!.path.role,
-      `'${call.operation}' was not sent: its hold could not be written (${err instanceof Error ? err.message : String(err)})`,
-      "Check the database, then retry.");
+    if (!failClosed && !accountingFailsClosed(frames) && walletCaps.length === 0) return letThroughUnheld();
+    throw await notSent("its hold could not be written", err);
   }
   if ("held" in held) return held.held;
   await bookRefusal(call);
@@ -1888,10 +1966,6 @@ function mayHaveBilled(err: unknown): boolean {
   return /timed? ?out|socket hang up|ECONNRESET/i.test(err.message);
 }
 
-
-/** Float slack when comparing an actual with the hold priced by the same table. */
-const OVERRUN_EPSILON_USD = 1e-9;
-
 /**
  * Append one call to the durable ledger. Every failure is logged and swallowed:
  * accounting must never break a paid path, the same contract search telemetry
@@ -1931,6 +2005,7 @@ async function bookSpend(
   }
   if (!engine) return;
   const holdId = keepHold ? null : (hold?.id ?? null);
+  await recordUnheld(engine);
   try {
     if (!holdId) {
       await logSpend(engine, entry);

@@ -27,6 +27,7 @@ import {
   BACKLINK_BOOST_COEF,
   type BacklinkScorable,
 } from "../src/core/search/backlink-boost.ts";
+import { applyGraphSignals } from "../src/core/search/graph-signals.ts";
 import { cosineReScore } from "../src/core/search/cosine-rescore.ts";
 import type { ChunkScore } from "../src/core/search/dedup.ts";
 import { deterministicEmbed, deterministicEmbedQuery } from "./det-embed.ts";
@@ -223,6 +224,27 @@ describe("defaultBacklinkCounts (global in-degree over links)", () => {
     const counts = await defaultBacklinkCounts(storage.engine(), ["hub"]);
     // src-a + src-b count; the 'mentions' row (src-c) and the self-link are out.
     expect(counts.get("hub")).toBe(2);
+  });
+
+  it("a page dated after `until` lends no link to the tally or to the hub signal", async () => {
+    await storage.raw().exec(`
+      INSERT INTO documents (id, source_path, effective_date, source_id) VALUES
+        ('bl-a', 'page://src-a', '2026-01-10T00:00:00Z', 'default'),
+        ('bl-b', 'page://src-b', '2026-06-10T00:00:00Z', 'default');
+    `);
+    const tally = async (until?: string) =>
+      (await defaultBacklinkCounts(storage.engine(), ["hub"], undefined, until)).get("hub");
+    expect(await tally("2026-02-01")).toBe(1);
+    expect(await tally("2026-06-10")).toBe(2);
+    expect(await tally()).toBe(2);
+
+    const hubScore = async (until?: string) => {
+      const hits = ["hub", "src-a", "src-b"].map((s) => ({ score: 1, payload: { sourcePath: `page://${s}` } }));
+      await applyGraphSignals(hits, storage.engine(), { enabled: true, ...(until ? { until } : {}) });
+      return hits[0]!.score;
+    };
+    expect(await hubScore("2026-02-01")).toBe(1);
+    expect(await hubScore()).toBeGreaterThan(1);
   });
 
   it("returns an empty map for an unknown slug", async () => {

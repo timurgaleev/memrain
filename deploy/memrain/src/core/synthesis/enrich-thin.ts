@@ -40,6 +40,7 @@ import { modelReadablePageSql } from "../model-read-opt-out.ts";
 import { PAGE_MIRROR_PATH_SQL } from "../page-index.ts";
 import { lockAccessRules, recordLineageRefs } from "../folder-rules.ts";
 import { recordDerivationOrigins } from "../owner-only.ts";
+import { phaseFenceCheck } from "../cycle/phase-context.ts";
 
 export interface EnrichThinPhaseResult {
   ran: boolean;
@@ -110,7 +111,7 @@ function enrichEnabled(): boolean {
   return v === "1" || v === "true";
 }
 
-function defaultBudget(): number {
+export function defaultBudget(): number {
   const raw = (process.env.MEMRAIN_ENRICH_THIN_BUDGET_USD ?? "").trim();
   const n = Number.parseFloat(raw);
   // An explicit 0 is a real cap ("spend nothing"), not a fallback to the default.
@@ -502,6 +503,7 @@ async function enrichThinRun(
 
     const quotes = verifyQuotes(draft.markdown, [page.body, ...evidence.map(e => e.body)]);
     const inputs = { pages: evidence.map((e) => e.slug), takes: [], facts: [], events: [] };
+    await phaseFenceCheck();
     try {
       await putPage(storage, {
         slug: page.slug,

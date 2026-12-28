@@ -62,7 +62,7 @@ export interface DestinationView {
 
 /** Permanent failures in a row that mark a destination `failing`. */
 export const FAILURES_TO_FAIL = 3;
-const REF_RE = /^[A-Za-z0-9_-]{16}$/;
+const REF_RE = /^[\w-]{16}$/;
 
 export class DestinationError extends Error {
   constructor(readonly code: "bad_email" | "not_found" | "not_allowed", message: string) {

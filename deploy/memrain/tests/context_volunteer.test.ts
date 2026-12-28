@@ -125,6 +125,22 @@ describe("volunteerContext", () => {
     expect(p?.rationale).toContain("newest turn");
   });
 
+  it("a page is already in the prior context only when its whole slug is there", async () => {
+    const slugs = async (priorContext: string) =>
+      (await volunteerContext(storage, { window: win(["user", "tell me about Ally"]), priorContext })).map((p) => p.slug);
+    expect(await slugs("we read people/alice-moore and old-people/alice")).toEqual(["people/alice"]);
+    expect(await slugs("we read people/alice.")).toEqual([]);
+    expect(await slugs("[[people/alice|Ally]]")).toEqual([]);
+    expect(await slugs("page://people/alice")).toEqual([]);
+  });
+
+  it("a lowercase name resolves only inside the caller's sources", async () => {
+    const slugs = async (sourceIds?: string[]) =>
+      (await volunteerContext(storage, { window: win(["user", "what did ally say?"]), ...(sourceIds ? { sourceIds } : {}) })).map((p) => p.slug);
+    expect(await slugs()).toEqual(["people/alice"]);
+    expect(await slugs(["other"])).toEqual([]);
+  });
+
   it("gates out a slug-suffix hit at the default min_confidence", async () => {
     // "Alice" resolves only via slug-suffix (0.6 + 0.05 = 0.65 < 0.7).
     const out = await volunteerContext(storage, { window: win(["user", "who is Alice"]) });

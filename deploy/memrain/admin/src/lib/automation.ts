@@ -635,11 +635,18 @@ function idleGrantNote(a: ConnectorAccountView, now: number): { warn: boolean; t
 
 /**
  * What the owner should know about when a grant ends: a test-mode grant's
- * expected end (Google), or an idle grant's (Microsoft), or that either likely
- * ended the account's access. `warn` asks for action.
+ * expected end (Google), an idle grant's (Microsoft), a pasted token's own
+ * (GitHub), or that one of them likely ended the account's access. `warn` asks for action.
  */
 export function grantNote(a: ConnectorAccountView, now: number = Date.now()): { warn: boolean; text: string } | null {
   if (a.provider === "microsoft") return idleGrantNote(a, now);
+  if (a.provider === "github" && a.credential?.expires_at) {
+    const ends = Date.parse(a.credential.expires_at);
+    const on = fmtDate(a.credential.expires_at, new Date(now));
+    return ends <= now
+      ? { warn: true, text: `The GitHub token ended on ${on}. Paste a new one.` }
+      : { warn: ends - now <= 14 * DAY_MS, text: `The GitHub token ends on ${on}.` };
+  }
   const g = a.grant_expiry;
   if (g === null) return null;
   const day = fmtDate(g.expires_at, new Date(now));
@@ -1041,16 +1048,19 @@ export interface TrustProposal {
   id: number;
   /** `forget`: a less trusted credential asked to forget the fact; there is no new fact. */
   action: "supersede_fact" | "forget";
-  guard: "conflict" | "replaces" | "ontology" | "remote_forget";
+  guard: "conflict" | "replaces" | "ontology" | "remote_forget" | "page_row";
   source_id: string;
   entity_slug: string | null;
   dimension: string | null;
-  target_id: number;
+  /** Null when the proposal names a row of a page's table. */
+  target_id: number | null;
   related_id: number | null;
   old_tier: string;
   new_tier: string;
   old_fact: string | null;
   new_fact: string | null;
+  /** Set when the text belongs to a member alone and is left out. */
+  withheld?: string;
   status: "pending" | "accepted" | "rejected" | "stale";
   created_at: string;
   decided_at: string | null;

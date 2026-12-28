@@ -88,6 +88,7 @@
  */
 import { extname } from "node:path";
 import type { ConnectorClient, ConnectorResponse } from "../client.ts";
+import { GENERATED_CODE, isGeneratedCode, isGeneratedName } from "../generated-code.ts";
 import { driveFileSlug, renderDriveFile } from "../render.ts";
 import { refetchOutcome, syncItemFromPage } from "../sync-item.ts";
 import { getItem, inTransaction, oversizeSkipMessage, priorSkip, releaseScopeHolds, skipStillHolds, triesSpent } from "../sync-store.ts";
@@ -1241,6 +1242,7 @@ class Adapter implements SyncAdapter {
     if (scope === "unknown") {
       return fail("folder_unread", "a folder above the file could not be read, so it is not known whether the file lies in an excluded folder; it is tried again later");
     }
+    if (isGeneratedName(name)) return skip(GENERATED_CODE.code, GENERATED_CODE.message);
     if (Number.isFinite(size) && size > this.limits.maxBytes) return skip("oversize", oversizeSkipMessage(this.limits.maxBytes));
     // Skipped at this very version for a reason that still holds: skipped again, not downloaded again.
     if (this.engine !== null) {
@@ -1271,6 +1273,7 @@ class Adapter implements SyncAdapter {
       if (PERMANENT_EXTRACT.has(code)) return skip(`extract_${code}`, EXTRACT_MESSAGES[code]);
       return fail(`extract_${code}`, EXTRACT_MESSAGES[code], extractFailureIsFinal(code));
     }
+    if (isGeneratedCode(name, mimeType, text.text)) return skip(GENERATED_CODE.code, GENERATED_CODE.message);
     const driveFile: DriveFile = {
       id: externalId,
       name,

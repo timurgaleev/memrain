@@ -98,6 +98,19 @@ describe("pre-auth token-verification throttle", () => {
       body: PING,
     });
 
+  // Value: protects=a person's sign-in during a database outage; fails_when=a token nobody could check is answered as a bad one.
+  it("answers 503, not 401, when the token could not be checked", async () => {
+    const down = { verifyAccessToken: async () => { throw new Error("connection refused"); } } as unknown as OAuthProvider;
+    const url = await boot(down, new RateLimiter({ capacity: 20, refillPerSecond: 0 }));
+    const mcp = await post(url, "good-token", "9.9.9.2");
+    expect(mcp.status).toBe(503);
+    expect(mcp.headers.get("Retry-After")).toBe("5");
+    expect(mcp.headers.get("WWW-Authenticate")).toBeNull();
+    expect(await mcp.text()).not.toContain("connection refused");
+    const ingest = await fetch(`${url}/ingest`, { method: "POST", headers: { Authorization: "Bearer good-token" }, body: "x" });
+    expect(ingest.status).toBe(503);
+  });
+
   it("429s a junk bearer BEFORE the DB lookup once the bucket is empty", async () => {
     const { provider, calls } = stubProvider("good-token");
     const url = await boot(

@@ -14,7 +14,10 @@ import type { Engine } from "../src/core/engine/interface.ts";
 import { pgTestEngine } from "./helpers/pg-test-engine.ts";
 import { waitFor } from "./helpers/wait-for.ts";
 import { googleFetch, GOOGLE_FIXTURES } from "./helpers/google-calendar-fake.ts";
-import { registerSource } from "../src/core/sources.ts";
+import { deleteSource, getSource, registerSource, updateSource } from "../src/core/sources.ts";
+import { holdGrantSources } from "../src/core/oauth-provider.ts";
+import { setConnectorFacts } from "../src/core/connector-facts-settings.ts";
+import type { MemberActor } from "../src/core/members.ts";
 import { Storage } from "../src/core/storage.ts";
 import { createAccount, getAccount, readCredential, storeCredential } from "../src/core/connectors/accounts.ts";
 import { connectApiKey } from "../src/core/connectors/api-key-connect.ts";
@@ -33,6 +36,7 @@ const APP = "env-client.apps.googleusercontent.com";
 const ENV: NodeJS.ProcessEnv = { MEMRAIN_CONNECTORS_ENABLED: "1", MEMRAIN_GOOGLE_OAUTH_CLIENT_ID: APP, MEMRAIN_GOOGLE_OAUTH_CLIENT_SECRET: "env-client-secret-value" };
 const REDIRECT = connectorCallbackUri("https://brain.example.test", "google");
 const ADMIN: ConnectSession = { kind: "admin", id: `admin-session-id-${"l".repeat(24)}` };
+const OPS: MemberActor = { actor: "ops", via: "cli" };
 const userinfo = GOOGLE_FIXTURES.userinfo as { sub: string; email: string };
 
 /** `a` and `b` run the two sides; `c` holds the contested row and watches them wait. */
@@ -106,6 +110,41 @@ async function contend(db: Db, id: string, first: () => Promise<unknown>, second
 }
 
 describe.skipIf(!URL_)("account, credential: one lock order on Postgres", () => {
+  // Value: protects=a change of what a source holds and an edit of an account connected a moment earlier both finish;
+  // fails_when=the change holds the source and waits for the account, while the edit waits for the source.
+  it("a source changing its kind while an account just connected to it is edited", async () => {
+    const db = await fresh();
+    try {
+      await registerSource(db.a, { id: "files", kind: "drive", pathPrefix: "/files" });
+      let account = "";
+      let edit: Promise<Outcome> | null = null;
+      const waiting = async () => (await db.c.query<{ n: number }>(
+        `SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`)).rows[0]!.n;
+      const hooked = (e: Engine): Engine => new Proxy(e, { get: (t, k) => {
+        if (k === "transaction") return (fn: (tx: Engine) => Promise<unknown>) => t.transaction((tx) => fn(hooked(tx)));
+        if (k !== "query") { const v = Reflect.get(t, k) as unknown; return typeof v === "function" ? v.bind(t) : v; }
+        return async (sql: string, params?: unknown[]) => {
+          const r = await t.query(sql, params);
+          if (account === "" && /FROM connector_accounts .*FOR UPDATE/.test(sql)) {
+            account = await seedAccount(db.c, { sourceId: "files", provider: "google", service: "drive", label: "a@example.test" });
+            await db.c.query(`UPDATE connector_accounts SET facts_extraction = TRUE, facts_cap_usd_daily = 0.1 WHERE id = $1`, [account]);
+          } else if (account !== "" && edit === null && /^UPDATE sources|FROM sources .*FOR UPDATE/.test(sql)) {
+            edit = settled(setConnectorFacts(new Storage(db.b), account, { enable: false }, OPS));
+            await waitFor(async () => await waiting() > 0, { label: "the edit waits for the source", timeoutMs: 20_000 });
+          }
+          return r;
+        };
+      } });
+      const change = await settled(updateSource(hooked(db.a), { id: "files", kind: "mailbox" }));
+      expect(change).toEqual({ ok: true });
+      expect(await edit!).toEqual({ ok: true });
+      expect((await getSource(db.a, "files"))!.kind).toBe("mailbox");
+      expect((await db.a.query(`SELECT 1 FROM connector_accounts WHERE facts_extraction`)).rows).toHaveLength(0);
+    } finally {
+      await db.close();
+    }
+  });
+
   // Value: protects=a disconnect and a reconnect of one account both finish; fails_when=the disconnect deletes the
   // credential before it locks the account; why_new=the race tests cover renewals only, never two of these writers
   it("a disconnect while the account is reconnected", async () => {
@@ -127,6 +166,39 @@ describe.skipIf(!URL_)("account, credential: one lock order on Postgres", () => 
     }
   });
 
+  // Value: protects=a sibling account of one Google user, connected while the first is disconnected; fails_when=it is stored
+  // between the last look at who shares the grant and the revoke, which then ends its access; why_new=two accounts, not one
+  it("a sibling connect while the disconnect is at the provider", async () => {
+    const db = await fresh();
+    try {
+      await registerSource(db.a, { id: "owner-cal", kind: "calendar", pathPrefix: "/owner-cal" });
+      await registerSource(db.a, { id: "owner-cal-2", kind: "calendar", pathPrefix: "/owner-cal-2" });
+      const id = await seedAccount(db.a, { sourceId: "owner-cal", provider: "google", service: "calendar", label: userinfo.email, userId: userinfo.sub });
+      const started = await startConnect(deps(db.b), {
+        provider: "google", sourceId: "owner-cal-2", services: ["calendar"], principalRef: "admin:operator", session: ADMIN, redirectUri: REDIRECT, placement: { collection: null },
+      });
+      const state = new URL(started.authorizeUrl).searchParams.get("state")!;
+      let sibling: Promise<Outcome> | null = null;
+      let landed = false;
+      const d = deps(db.a);
+      const fetch: ConnectDeps["fetch"] = async (url, init) => {
+        if (String(url) === "https://oauth2.googleapis.com/revoke") {
+          sibling = settled(completeConnect(deps(db.b), { provider: "google", state, code: "4/0test-auth-code", session: ADMIN })).then((r) => { landed = true; return r; });
+          // Google answers only once the other side is stored, or waits for this one.
+          await waitFor(async () => landed || (await db.c.query<{ n: number }>(
+            `SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`)).rows[0]!.n === 1,
+          { label: "the sibling connect waits", timeoutMs: 20_000 });
+          expect(landed).toBe(false);
+        }
+        return d.fetch!(url, init);
+      };
+      expect(await disconnectAccount({ ...d, fetch }, id)).toEqual({ revoked: true, credentialKept: false });
+      expect(await sibling!).toEqual({ ok: true });
+    } finally {
+      await db.close();
+    }
+  });
+
   // Value: protects=a pasted key or token and a disconnect of one account both finish; fails_when=the paste stores the
   // credential before it locks the account; why_new=as above
   for (const paste of [
@@ -143,6 +215,28 @@ describe.skipIf(!URL_)("account, credential: one lock order on Postgres", () => 
         () => connectApiKey(deps(db.b), { provider: paste.provider, sourceId: "owner-src", apiKey: pasted, principalRef: "admin:operator", placement: { collection: null } }))).toEqual([{ ok: true }, { ok: true }]);
       expect((await getAccount(db.a, id))!.status).toBe("active");
       expect((await readCredential(db.a, kek, id))!.tokens.access_token).toBe(pasted);
+    } finally {
+      await db.close();
+    }
+  });
+
+  // Value: protects=a new key for a source and the removal of that source both finish; fails_when=the removal locks the
+  // grant tables before the source; why_new=the removal was only tested alone
+  it("a new key while its source is deleted", async () => {
+    const db = await fresh();
+    try {
+      await registerSource(db.a, { id: "old-src", kind: "other", pathPrefix: "/old-src" });
+      let removal: Promise<Outcome> | null = null;
+      const key = await settled(db.b.transaction(async (tx) => {
+        await holdGrantSources(tx, "old-src");
+        removal = settled(deleteSource(db.a, "old-src").then((gone) => { expect(gone).toBe(false); }));
+        await waitFor(async () => (await db.c.query<{ n: number }>(
+          `SELECT count(*)::int AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'`)).rows[0]!.n === 1,
+        { label: "the removal waits", timeoutMs: 20_000 });
+        await tx.query(`INSERT INTO access_tokens (name, token_hash, scopes, permissions) VALUES ('k', $1, '{read}', '{"source_id":"old-src"}')`, ["b".repeat(64)]);
+      }));
+      expect([key, await removal!]).toEqual([{ ok: true }, { ok: true }]);
+      expect(await getSource(db.a, "old-src")).not.toBeNull();
     } finally {
       await db.close();
     }

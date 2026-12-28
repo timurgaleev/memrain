@@ -24,7 +24,6 @@ import { readBrainAccess } from "../caller-access.ts";
 import { andFolderPage } from "../folder-access.ts";
 import { calendarKey as googleCalendarKey, calendarOfItem, selectedCalendars } from "./google/calendar.ts";
 import { CONSUMER_TENANT_ID, MAX_LINK_CHARS, PROVIDER_TENANT_ID, SERVICE_PROVIDER, type ConnectorService } from "./model.ts";
-import { driveLink } from "./render.ts";
 import { slackTeamOf } from "./slack/adapter.ts";
 
 /** What a link can lead to: a connector's service, or GitHub, whose pages come from a sync of their own. */

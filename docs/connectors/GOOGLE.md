@@ -181,6 +181,9 @@ Up to 19 calendars besides primary. To read more than the last 90 days, choose
 ([how that works](./ENABLE.md#how-far-back-an-account-goes)); it applies to all of
 the account's calendars, those already synced included.
 
+While a first sync or the weekly full read takes several runs, each run first
+reads the events added, changed or cancelled since the run before.
+
 When you untick a calendar, choose whether its pages stay or are removed
 ([how that works](./ENABLE.md#leave-something-out-of-an-account)).
 

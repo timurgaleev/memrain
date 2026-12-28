@@ -23,6 +23,7 @@ import { listStaleChunkerDocIds } from "./chunker-version.ts";
 import { SUPPORTED_EXTENSIONS } from "./chunkers/parsers.ts";
 import { backfillDocumentSources, loadRereadGuard, type StoredDocument } from "./sources.ts";
 import { LEGACY_DATA_DIR } from "./brand.ts";
+import { recordRefusedFiles, type RefusedFile } from "./sweep.ts";
 import {
   codePruneAutoEnabled,
   heldCodePruneDocIds,
@@ -274,6 +275,7 @@ async function sweepCodeRootsInner(
       result.perRoot.push(perRoot);
       continue;
     }
+    const refused: RefusedFile[] = [];
     for (const file of walkFiles(root, {
       extensions: SUPPORTED_EXTENSIONS,
       ignore,
@@ -294,6 +296,7 @@ async function sweepCodeRootsInner(
       const verdict = mayReread(canonical, stored);
       if (!verdict.ok) {
         console.warn(`[sweep-code] not indexing ${canonical}: ${verdict.reason}`);
+        refused.push({ path: canonical, reason: verdict.reason });
         continue;
       }
       // A returned file may carry an old mtime and new content, so its pruned
@@ -352,6 +355,7 @@ async function sweepCodeRootsInner(
       }
     }
     result.perRoot.push(perRoot);
+    await recordRefusedFiles(storage.raw(), "code", root, refused, !budgetBroke);
   }
 
   if (prune) {

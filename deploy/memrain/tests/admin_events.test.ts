@@ -104,6 +104,18 @@ describe("admin SSE feed", () => {
     await reader.cancel();
   });
 
+  // Value: protects=sign-out ending what it opened; fails_when=an open feed outlives the admin session it was opened with.
+  it("ends an open feed once its admin session is over", async () => {
+    let signedIn = true;
+    const reader = handleAdminEventsRoute(req(), () => signedIn)!.body!.getReader();
+    await reader.read(); // connected comment
+    adminEventBus.ping();
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain("ping");
+    signedIn = false;
+    adminEventBus.ping();
+    expect((await reader.read()).done).toBe(true);
+  });
+
   it("publish is a no-op with no subscribers (never throws)", () => {
     // After the prior streams cancel, the bus may still hold them until GC; just
     // assert publish never throws regardless of subscriber state.

@@ -499,7 +499,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(first).toMatchObject({ status: "partial", stop_reason: "item_cap_reached" });
     // The 15 the cap would have dropped are never fetched, so no request of the daily quota is wasted.
     expect(fetched()).toBe(10);
-    expect(await readCursor(e, account.id, STREAM_TRANSCRIPTS)).toBeNull();
+    expect(parseTranscriptsCursor(await readCursor(e, account.id, STREAM_TRANSCRIPTS)).since).toBeNull();
 
     await runAt(T0 + HOUR);
     await runAt(T0 + 2 * HOUR);
@@ -507,6 +507,53 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(await count(e, `SELECT count(*)::int AS n FROM connector_items WHERE account_id = $1 AND page_slug IS NOT NULL`, [account.id])).toBe(30);
     // The window's end is committed only once every transcript in it is stored.
     expect(await readCursor(e, account.id, STREAM_TRANSCRIPTS)).toBe(new Date(T0 + 2 * HOUR).toISOString());
+  });
+
+  // Value: protects=a meeting held while the first listing takes several runs is stored by the next run although the
+  // day's history allowance is used up, with a cursor from before too; fails_when=it waits for the listing's turn, or
+  // the look closes the window; why_new=the test above adds no meeting between its runs.
+  it("reads new transcripts first in every run of a first listing that takes several", async () => {
+    // Listed oldest first: nothing about the order is documented.
+    const all = Array.from({ length: 12 }, (_, i) => listed(`ff-old-${String(i).padStart(2, "0")}`, { date: T0 - (30 - i) * 24 * HOUR }));
+    const fake = firefliesFetch({
+      user: () => "user",
+      list: (vars) => listing(all.filter(t => t.date >= Date.parse(String(vars.fromDate)) && t.date <= Date.parse(String(vars.toDate))).slice(Number(vars.skip), Number(vars.skip) + Number(vars.limit))),
+      ids: () => listing(all.map(t => ({ id: t.id }))),
+      transcript: (id) => transcript(id, [{ speaker_name: "Ana Lee", text: `Notes for ${id}.` }], { date: all.find(t => t.id === id)?.date ?? T0 }),
+    });
+    const account = await connect(fake.fetch);
+    const env = { ...ENV, MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "3", MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_DAY: "3" };
+    const runAt = async (at: number) => {
+      const runtime = connectorRuntime(db.storage, {
+        kek, providers: providers(), fetch: fake.fetch, env, now: () => at, sleep: async () => {}, embedFn: async (t: string) => deterministicEmbed(t),
+      });
+      const loaded = (await runtime.loadAccount(account.id))!;
+      return runConnectorSync(db.storage, loaded, runtime.depsFor(loaded));
+    };
+    const stored = async () => (await e.query<{ id: string }>(`SELECT external_id AS id FROM connector_items WHERE account_id = $1 AND page_slug IS NOT NULL ORDER BY 1`, [account.id])).rows.map(r => r.id);
+    const cursor = async () => parseTranscriptsCursor(await readCursor(e, account.id, STREAM_TRANSCRIPTS));
+
+    await runAt(T0);
+    expect(await stored()).toEqual(["ff-old-00", "ff-old-01", "ff-old-02"]);
+    expect(await cursor()).toMatchObject({ since: null, live: new Date(T0).toISOString() });
+    all.push(listed("ff-new-1", { date: T0 + HOUR / 2 }));
+    await runAt(T0 + HOUR);
+    expect(await stored()).toEqual(["ff-new-1", "ff-old-00", "ff-old-01", "ff-old-02"]);
+
+    // A window an earlier release left open, with one transcript still waiting on its summary.
+    await writeCursor(e, account.id, STREAM_TRANSCRIPTS, JSON.stringify({
+      v: 2, since: null, pending: { "ff-wait": { at: new Date(T0).toISOString(), status: "processing", fails: 0 } }, checked: new Date(T0).toISOString(),
+    }));
+    all.push(listed("ff-new-2", { date: T0 + 1.5 * HOUR }));
+    await runAt(T0 + 2 * HOUR);
+    expect(await stored()).toEqual(["ff-new-1", "ff-new-2", "ff-old-00", "ff-old-01", "ff-old-02"]);
+    expect(Object.keys((await cursor()).pending)).toEqual(["ff-wait"]);
+
+    for (let day = 1; day < 5; day++) await runAt(T0 + day * 24 * HOUR);
+    expect(await stored()).toEqual([...all.map(t => t.id), "ff-wait"].sort());
+    expect(await cursor()).toMatchObject({ since: new Date(T0 + 4 * 24 * HOUR).toISOString() });
+    expect((await cursor()).live).toBeUndefined();
+    expect(await count(e, `SELECT max(n)::int AS n FROM (SELECT count(*) AS n FROM page_versions GROUP BY slug) v`)).toBe(1);
   });
 
   it("under a daily cap, stores new transcripts before re-reading the recent ones it already has", async () => {
@@ -527,9 +574,10 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(await stored()).toBe(3);
     fake.requests.length = 0;
     // The next UTC day the first three are due a re-read, but the three never stored go first.
+    // All are of the last two days, so no longer part of the first listing: the fourth place is theirs too.
     await sync(db.storage, account.id, fake.fetch, T0 + 24 * HOUR);
     expect(await stored()).toBe(6);
-    expect(ops(fake.requests).filter(op => op.startsWith("FirefliesTranscript:"))).toEqual(["FirefliesTranscript:ff-new-3", "FirefliesTranscript:ff-new-4", "FirefliesTranscript:ff-new-5"]);
+    expect(ops(fake.requests).filter(op => op.startsWith("FirefliesTranscript:"))).toEqual(["FirefliesTranscript:ff-new-3", "FirefliesTranscript:ff-new-4", "FirefliesTranscript:ff-new-5", "FirefliesTranscript:ff-new-0"]);
   });
 
   // Value: protects=a transcript somebody else unshared keeps its page; fails_when=object_not_found alone deletes;
@@ -833,7 +881,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(run.stop_reason).toBe("fetch_failed");
     expect(run.error).toContain("listing_unbounded");
     expect(fake.requests.filter(r => r.operation === "FirefliesTranscripts")).toHaveLength(400);
-    expect(await readCursor(e, account.id, STREAM_TRANSCRIPTS)).toBeNull();
+    expect(parseTranscriptsCursor(await readCursor(e, account.id, STREAM_TRANSCRIPTS)).since).toBeNull();
   });
 
   // Value: protects=an arrival during the walk is still listed in the same run, and the window closes only
@@ -885,7 +933,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const account = await connect(fake.fetch);
     await sync(db.storage, account.id, fake.fetch, T0);
     expect(fake.requests.filter(r => r.operation === "FirefliesTranscripts")).toHaveLength(6);
-    expect(await readCursor(e, account.id, STREAM_TRANSCRIPTS)).toBeNull();
+    expect(parseTranscriptsCursor(await readCursor(e, account.id, STREAM_TRANSCRIPTS)).since).toBeNull();
   });
 
   // Value: protects=an upgrade keeps the cursor older releases wrote (ISO text) instead of re-reading 90 days;

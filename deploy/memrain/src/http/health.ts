@@ -19,6 +19,8 @@
  * without credentials. The key is absent otherwise, and no switch detail or
  * count is ever exposed here. `keyword_only: true` marks a brain running
  * without embeddings or model calls (`MEMRAIN_KEYWORD_ONLY`), on the same terms.
+ *
+ * Before the server is ready, `startWaitingServer` answers instead.
  */
 import type { Storage } from "../core/storage.ts";
 import { VERSION } from "../version.ts";
@@ -66,9 +68,6 @@ export async function probeLiveness(
         // Which edition answers, so a client or an upgrade check can tell this
         // build from another one.
         edition: "lite",
-        // Measured at boot, never per probe. Informational: a rolled-back image
-        // under a newer schema still serves, so this never turns /health red.
-        schema_ahead: storage.schemaAhead(),
         ...(maintenance ? { maintenance: true } : {}),
         ...(keywordOnlyMode() ? { keyword_only: true } : {}),
         // Only where a scheduler runs (MEMRAIN_DAEMONS=1): whether this process
@@ -102,4 +101,27 @@ export async function handleHealth(
 ): Promise<Response> {
   const result = await probeLiveness(storage, HEALTH_TIMEOUT_MS, maintenance);
   return Response.json(result.body, { status: result.status });
+}
+
+/** Why the server is not ready yet: no database answers, or it does and the start is still running. */
+export type NotReadyReason = "db_unavailable" | "starting";
+
+/**
+ * Holds the port until the start is through, so a brain that waits for its
+ * database says so instead of refusing connections. It reads nothing: every
+ * route answers 503 with the reason. `stop()` frees the port in the same tick.
+ */
+export function startWaitingServer(host: string, port: number): { port: number; starting: () => void; stop: () => void } {
+  let error: NotReadyReason = "db_unavailable";
+  const server = Bun.serve({
+    hostname: host,
+    port,
+    // `Connection: close`: a client that kept the connection would go on talking to this listener.
+    fetch: () => Response.json({ ok: false, error }, { status: 503, headers: { "retry-after": "5", "connection": "close" } }),
+  });
+  return {
+    port: server.port ?? port,
+    starting: () => { error = "starting"; },
+    stop: () => { void server.stop(true); },
+  };
 }

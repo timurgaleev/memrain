@@ -15,8 +15,14 @@
  * contacts folder gets a new id there, and that folder is not read: its page
  * goes too. A next link Graph no longer takes (404 or 410) starts the listing
  * over.
+ *
+ * A listing can take several runs. Each later one first asks for the contacts
+ * modified since the last listing or the last such read (`live`, livePage),
+ * so a new contact does not wait for the listing to end. Graph documents no
+ * such filter for contacts by name; where it refuses one, the listing alone
+ * brings them.
  */
-import type { ConnectorResponse } from "../client.ts";
+import type { ConnectorClient, ConnectorResponse } from "../client.ts";
 import { renderContact } from "../render.ts";
 import { syncItemFromPage } from "../sync-item.ts";
 import { refScope, type Contact, type ConnectorContext } from "../model.ts";
@@ -45,7 +51,7 @@ const str = (v: unknown): string | null => (typeof v === "string" && v !== "" ? 
 /**
  * `link` mid-listing; `since` when the listing began; `incomplete` once it met
  * a contact it could not name (it then deletes nothing); `listedAt` when the
- * last listing finished.
+ * last listing finished. `live`, mid-listing: what changed before it was read already.
  */
 export interface OutlookContactsCursor {
   v: 1;
@@ -53,6 +59,7 @@ export interface OutlookContactsCursor {
   since: string | null;
   incomplete: boolean;
   listedAt: string | null;
+  live?: string;
 }
 
 export function parseOutlookContactsCursor(cursor: string | null): OutlookContactsCursor | null {
@@ -68,7 +75,7 @@ export function parseOutlookContactsCursor(cursor: string | null): OutlookContac
   if (!(raw.link === null || (typeof raw.link === "string" && raw.link.length <= MAX_CURSOR_FIELD && graphLinkPath(`https://graph.microsoft.com${raw.link}`) === raw.link))) return null;
   if (!date(raw.since) || !date(raw.listedAt) || typeof raw.incomplete !== "boolean") return null;
   if (raw.link !== null && raw.since === null) return null;
-  return { v: 1, link: raw.link as string | null, since: raw.since as string | null, incomplete: raw.incomplete, listedAt: raw.listedAt as string | null };
+  return { v: 1, link: raw.link as string | null, since: raw.since as string | null, incomplete: raw.incomplete, listedAt: raw.listedAt as string | null, ...(typeof raw.live === "string" && date(raw.live) ? { live: raw.live } : {}) };
 }
 
 export function contactFromGraph(c: Json): Contact | null {
@@ -98,6 +105,10 @@ function invalid(res: ConnectorResponse, what: string): PageResult {
 
 class OutlookContactsAdapter implements SyncAdapter {
   private readonly ctx: ConnectorContext;
+  /** Whether this run has read what changed. */
+  private changesRead = false;
+  /** Where that read stands; only its end is stored, so a run cut short starts it over. */
+  private livePass: { asked: string; link: string } | null = null;
 
   constructor(private readonly account: SyncAccount, private readonly now: () => number) {
     this.ctx = { service: "outlook_contacts", accountLabel: account.accountLabel ?? "", refScope: refScope(account.config) };
@@ -112,8 +123,43 @@ class OutlookContactsAdapter implements SyncAdapter {
     return st !== null && st.listedAt === null;
   }
 
+  /** Before a run lists on, it reads what changed. */
+  loadsOld(_stream: string, cursor: string | null): boolean | undefined {
+    return (parseOutlookContactsCursor(cursor)?.link ?? null) === null ? undefined : this.changesRead;
+  }
+
+  /** `at` (ms), or a moment before it for a clock that may have stepped back. */
+  private justBefore(at: number): string {
+    return new Date(at - RECONCILE_CLOCK_MARGIN_MS).toISOString();
+  }
+
   private start(listedAt: string | null): OutlookContactsCursor {
-    return { v: 1, link: null, since: new Date(this.now() - RECONCILE_CLOCK_MARGIN_MS).toISOString(), incomplete: false, listedAt };
+    this.changesRead = true;
+    return { v: 1, link: null, since: this.justBefore(this.now()), incomplete: false, listedAt, live: this.justBefore(listedAt === null ? this.now() : Date.parse(listedAt)) };
+  }
+
+  /** One page of the contacts changed since the listing `st` began, or since the last run read them. */
+  private async livePage(client: ConnectorClient, st: OutlookContactsCursor, budget: ItemBudget | undefined): Promise<PageResult> {
+    // A listing begun before the changes were kept says when it began.
+    const pass = this.livePass ??= { asked: this.justBefore(this.now()), link: `${this.firstPath(budget)}&$filter=${encodeURIComponent(`lastModifiedDateTime ge ${st.live ?? st.since}`)}` };
+    const res = await graphGet(client, pass.link, { prefer: preferHeader({ maxPageSize: PAGE_SIZE }), maxBytes: MAX_RESPONSE_BYTES });
+    if (res.status === 400 || res.status === 410 || res.class === "forbidden") {
+      // The listing reads everything anyway, so it goes on.
+      this.changesRead = true;
+      return { ok: true, items: [], deletions: [], checkpoint: null, done: false };
+    }
+    if (res.class !== "ok") return { ok: false, response: res };
+    if (!isRecord(res.body) || !Array.isArray(res.body.value)) return invalid(res, "contacts");
+    const { items } = this.read(res.body.value);
+    const nextRaw = res.body["@odata.nextLink"];
+    if (nextRaw !== undefined) {
+      const next = graphLinkPath(nextRaw);
+      if (next === null) return invalid(res, "contacts (next link off Graph or too long)");
+      pass.link = next;
+      return { ok: true, items, deletions: [], checkpoint: null, done: false };
+    }
+    this.changesRead = true;
+    return { ok: true, items, deletions: [], checkpoint: JSON.stringify({ ...st, live: pass.asked }), done: false };
   }
 
   private firstPath(budget: ItemBudget | undefined): string {
@@ -152,7 +198,10 @@ class OutlookContactsAdapter implements SyncAdapter {
   async page({ client, cursor, budget }: Parameters<SyncAdapter["page"]>[0]): Promise<PageResult> {
     const stored = parseOutlookContactsCursor(cursor);
     let st: OutlookContactsCursor;
-    if (stored !== null && stored.link !== null) st = stored;
+    if (stored !== null && stored.link !== null) {
+      if (!this.changesRead) return this.livePage(client, stored, budget);
+      st = stored;
+    }
     else if (stored !== null && stored.listedAt !== null && this.now() - Date.parse(stored.listedAt) < LIST_EVERY_MS) {
       // Listed within the last six hours: nothing is asked.
       return { ok: true, items: [], deletions: [], checkpoint: null, done: true };
@@ -160,25 +209,15 @@ class OutlookContactsAdapter implements SyncAdapter {
     const prefer = preferHeader({ maxPageSize: PAGE_SIZE });
     let res = await graphGet(client, st.link ?? this.firstPath(budget), { prefer, maxBytes: MAX_RESPONSE_BYTES });
     if (st.link !== null && (res.status === 404 || res.status === 410)) {
-      st = this.start(st.listedAt);
+      st = { ...this.start(st.listedAt), ...(st.live === undefined ? {} : { live: st.live }) };
       res = await graphGet(client, this.firstPath(budget), { prefer, maxBytes: MAX_RESPONSE_BYTES });
     }
     if (res.class !== "ok") return { ok: false, response: res };
     if (!isRecord(res.body) || !Array.isArray(res.body.value)) return invalid(res, "contacts");
 
-    const items: SyncItem[] = [];
-    const nowIso = new Date(this.now()).toISOString();
-    let incomplete = st.incomplete;
-    for (const raw of (res.body.value as unknown[])) {
-      const c = isRecord(raw) ? contactFromGraph(raw) : null;
-      if (c === null) {
-        // A contact the adapter cannot name: this listing must not delete anything.
-        incomplete = true;
-        continue;
-      }
-      const externalId = `${OUTLOOK_CONTACT_PREFIX}${c.id}`;
-      items.push(this.contactItem(raw as Json, c, externalId, nowIso));
-    }
+    const { items, unnamed } = this.read(res.body.value);
+    // A contact the adapter cannot name: this listing must not delete anything.
+    const incomplete = st.incomplete || unnamed;
     const nextRaw = res.body["@odata.nextLink"];
     if (nextRaw !== undefined) {
       const next = graphLinkPath(nextRaw);
@@ -187,8 +226,21 @@ class OutlookContactsAdapter implements SyncAdapter {
     }
     const reconcile = st.since !== null && !incomplete ? { prefix: OUTLOOK_CONTACT_PREFIX, unseenSince: st.since } : null;
     // `incomplete` stays on the rest point so a dry run can tell; the next listing starts clean.
-    const rest: OutlookContactsCursor = { v: 1, link: null, since: null, incomplete, listedAt: nowIso };
+    const rest: OutlookContactsCursor = { v: 1, link: null, since: null, incomplete, listedAt: new Date(this.now()).toISOString() };
     return { ok: true, items, deletions: [], checkpoint: JSON.stringify(rest), done: true, ...(reconcile ? { reconcile } : {}) };
+  }
+
+  /** The items in a page of contacts; `unnamed` when it holds one the adapter cannot name. */
+  private read(contacts: readonly unknown[]): { items: SyncItem[]; unnamed: boolean } {
+    const items: SyncItem[] = [];
+    const nowIso = new Date(this.now()).toISOString();
+    let unnamed = false;
+    for (const raw of contacts) {
+      const c = isRecord(raw) ? contactFromGraph(raw) : null;
+      if (c === null) unnamed = true;
+      else items.push(this.contactItem(raw as Json, c, `${OUTLOOK_CONTACT_PREFIX}${c.id}`, nowIso));
+    }
+    return { items, unnamed };
   }
 }
 

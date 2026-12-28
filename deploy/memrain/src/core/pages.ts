@@ -35,6 +35,9 @@ import { deadlockSafeTransaction } from "./retry.ts";
 import { recordWriteRequest, type WriteRequestKey } from "./write-requests.ts";
 import { applyPageEdits, assertScanKeptFences, pageEditResponse, type PageEdit } from "./page-edit.ts";
 import { decodePageListCursor, encodePageListCursor, type PageListPosition } from "./page-list-cursor.ts";
+import { leaveDeletedPageRows, restorePageFacts, retirePageFacts } from "./page-facts.ts";
+import { fileKeptRows, keepTrustedRows, keptRowsNote, type GuardedWrite, type KeptRow } from "./fence-guard.ts";
+import { hasFenceMarker } from "./fence-shared.ts";
 import { carryForwardFences, FenceCarryHeldError, OUTSIDE_NEUTRALIZED, preservesOutsideText } from "./fence-carry.ts";
 import { prepareTakeMutation, takeMutationSummary, type PreparedTakeMutation, type TakePageMutation } from "./synthesis/takes-write-plan.ts";
 import { assertTakeMutationHolder } from "./synthesis/takes-write.ts";
@@ -401,6 +404,8 @@ export interface PutResult {
   edited?: { before: string; after: string };
   /** Append boundary from the locked original body; internal extraction context. */
   append_start?: number;
+  /** Fact and take rows of a more trusted writer this write asked to change; they stayed as they were. */
+  kept_rows?: KeptRow[];
   /** Exact locked importer result for its deferred mirror, including carried fences. */
   outside_body?: string;
 }
@@ -635,6 +640,7 @@ async function putPageScanned(
   const writtenByPrincipal = input.written_by_principal ?? null;
   let edited: PutResult["edited"];
   let takePrepared: PreparedTakeMutation | undefined;
+  let kept: GuardedWrite["kept"] = [];
   let appendStart: number | undefined;
   const warnings: string[] = [];
   let body = input.markdown_body === undefined ? "" : scanned.body;
@@ -754,6 +760,10 @@ async function putPageScanned(
     checkExpectedVersion(input.slug, currentVersion, input.expectedVersion);
 
     const current = existing.rows[0];
+    // An importer that finds its item again writes the page of that item: the tables added to it and their facts are
+    // that page's. Any other write on a deleted name starts a new page.
+    const returns = current !== undefined && current.deleted_at !== null && input.outsideText === true
+      && (current.compiled_truth as Record<string, unknown> | null)?.[OUTSIDE_NEUTRALIZED] === 1;
     if (input.expectedAtomPage && !await atomPageMatches(tx, input.slug, input.expectedAtomPage, sourceId)) {
       return { slug: input.slug, version_n: currentVersion, content_hash: current?.content_hash ?? "",
         changed: false, created: false, held: "authored_edit" };
@@ -831,7 +841,7 @@ async function putPageScanned(
       const lockedTruth = wellFormJsonbValue(current.compiled_truth ?? {}) as Record<string, unknown>;
       aliasNorms = extractAliasNorms(lockedTruth);
       truthJson = JSON.stringify(lockedTruth);
-    } else if (current !== undefined && input.markdown_body === undefined) {
+    } else if (current !== undefined && current.deleted_at === null && input.markdown_body === undefined) {
       // An omitted body keeps the page's own — a title or truth update must not
       // blank the page underneath it.
       body = current.markdown_body;
@@ -866,6 +876,16 @@ async function putPageScanned(
       secretFindings.push(...guarded.findings);
       body = guarded.text;
       hashNew = hashBody(body);
+    }
+    // No body gets past this point with a more trusted writer's fact or take row changed.
+    if (current !== undefined && (current.deleted_at === null || returns)) {
+      const guarded = await keepTrustedRows(tx, { slug: input.slug, writtenBy, principal: writtenByPrincipal, body },
+        { markdown_body: current.markdown_body, version_n: currentVersion });
+      kept = guarded.kept;
+      if (guarded.body !== body) {
+        body = guarded.body;
+        hashNew = hashBody(body);
+      }
     }
     // Only a body this write changes is measured, so a page already over the
     // cap can still have its title or truth edited.
@@ -1020,7 +1040,7 @@ async function putPageScanned(
       await refuseTrustLowering(tx, input.slug, prev.source_id ?? sourceId, writtenBy, writtenByPrincipal, input.trust_tier);
     }
 
-    const nextVersion = prev.version_n + 1;
+    const nextVersion = prev.version_n + (returns ? 2 : 1);
     // An explicit re-put restores the page; guarded mirrors have already
     // refused a deletion or edit by another writer above.
     const updated = await tx.query(
@@ -1040,6 +1060,12 @@ async function putPageScanned(
     if (updated.rows.length !== 1) {
       throw new OperationError("conflict", `page '${input.slug}' vanished during the write`, "Retry the write.");
     }
+    if (returns) {
+      await restorePageFacts(tx, input.slug);
+      await insertRestoredVersion(tx, { slug: input.slug, content_hash: prev.content_hash, source_id: prev.source_id ?? sourceId }, nextVersion - 1, writtenBy, writtenByPrincipal);
+      // A deletion at the provider removes the takes the table put into the index.
+      if (hasFenceMarker(body, "takes")) await syncTakesFromFence(tx, input.slug, body);
+    } else if (prev.deleted_at !== null) await leaveDeletedPageRows(tx, input.slug, writtenByPrincipal);
     await tx.query(
       `INSERT INTO page_versions
          (slug, version_n, hash_prev, hash_new,
@@ -1079,11 +1105,18 @@ async function putPageScanned(
   const result = await engine.transaction(async (tx) => {
     if (input.beforeWrite) await input.beforeWrite(tx);
     const r = await writeLocked(tx);
+    if (kept.length > 0) {
+      // scope: upstream the page this write just judged and holds locked; its own source
+      const owned = await tx.query<{ source_id: string }>(`SELECT source_id FROM pages WHERE slug = $1`, [input.slug]);
+      r.kept_rows = await fileKeptRows(tx, { slug: input.slug, sourceId: owned.rows[0]!.source_id }, { writtenBy, principal: writtenByPrincipal }, kept);
+      warnings.push(keptRowsNote(r.kept_rows));
+    }
     if (input.withinWrite) await input.withinWrite(tx, r);
     if (takePrepared && r.changed) {
-      const projected = await syncTakesFromFence(tx, input.slug, body, { changedRowNums: takePrepared.changedRowNums, deactivateMissing: false });
+      const changedRowNums = takePrepared.changedRowNums.filter(n => !kept.some(k => k.fence === "takes" && k.row === n));
+      const projected = await syncTakesFromFence(tx, input.slug, body, { changedRowNums, deactivateMissing: false });
       // A row the write gate held is accounted for: the page keeps it, the owner decides.
-      if (projected.rowsUpserted + projected.rowsHeld !== takePrepared.changedRowNums.length) throw new OperationError("conflict", "Take mutation could not be projected");
+      if (projected.rowsUpserted + projected.rowsHeld !== changedRowNums.length) throw new OperationError("conflict", "Take mutation could not be projected");
     }
     if (r.changed && secretFindings.length > 0) await auditSecrets(tx, secretFindings, input.slug, callerSource);
     if (r.changed && secretScope !== null && secretScope.originals.size > 0) {
@@ -1510,7 +1543,8 @@ export async function deletePage(
   const engine = storage.engine();
   const memberFence = currentWriteFence();
   const guardedReason = await guardWrite(engine, slug, scope, () => guardSecrets(reason ?? "", `page '${slug}'`));
-  return engine.transaction(async (tx) => {
+  // Deadlock-safe: the page's facts are row-locked here, as a concurrent forget locks them.
+  return deadlockSafeTransaction(engine, async (tx) => {
     const slugs = [slug, ...(opts.expectedOriginVersion ? [opts.expectedOriginVersion.slug] : [])];
     if (opts.expectedOriginDocument) {
       if (opts.expectedOriginDocument.sourceId === null || opts.expectedOriginDocument.sourceId !== scope) {
@@ -1564,14 +1598,15 @@ export async function deletePage(
 
 /**
  * The soft delete itself, for a live page the caller has locked and read
- * inside `tx`: set `deleted_at` and append a tombstone version, so the history
- * shows the deletion and restorePage can undo it.
+ * inside `tx`: set `deleted_at`, mark the facts its table listed and append a
+ * tombstone version, so the history shows the deletion and restorePage can undo
+ * it. Returns the ids of the marked facts.
  */
 export async function softDeleteLockedPage(
   tx: Engine,
   page: { slug: string; content_hash: string; source_id: string },
   by: { writtenBy: string | null; writtenByPrincipal: string | null; changeReason: string | null },
-): Promise<void> {
+): Promise<string[]> {
   const ts = new Date().toISOString();
   const updated = await tx.query(
     `UPDATE pages SET deleted_at = NOW(), updated_at = NOW()
@@ -1581,6 +1616,7 @@ export async function softDeleteLockedPage(
   if (updated.rows.length !== 1) {
     throw new OperationError("conflict", `page '${page.slug}' vanished during the write`, "Retry the write.");
   }
+  const factIds = await retirePageFacts(tx, page.slug);
   const nextN = await tx.query<{ n: number }>(
     `SELECT COALESCE(MAX(version_n), 0)::int + 1 AS n
        FROM page_versions WHERE slug = $1`,
@@ -1597,6 +1633,7 @@ export async function softDeleteLockedPage(
     [page.slug, nextN.rows[0]!.n, page.content_hash, tombstone, by.writtenBy, page.source_id, by.writtenByPrincipal, by.changeReason],
   );
   await bumpPageGeneration(tx, page.slug);
+  return factIds;
 }
 
 export interface RestoreResult {
@@ -1605,8 +1642,22 @@ export interface RestoreResult {
   restored: boolean;
 }
 
+/** The version that says the page came back: what stands before the deletion is the same page's history. */
+async function insertRestoredVersion(
+  tx: Engine, page: { slug: string; content_hash: string; source_id: string }, version: number, writtenBy: string | null, principal: string | null,
+): Promise<void> {
+  await tx.query(
+    `INSERT INTO page_versions
+       (slug, version_n, hash_prev, hash_new,
+        body_snapshot, compiled_truth_snapshot, written_by, written_at, source_id, written_by_principal)
+     VALUES ($1, $2, $3, $3, '', $4::text::jsonb, $5, NOW(), $6, $7)`,
+    [page.slug, version, page.content_hash, JSON.stringify({ restored_at: new Date().toISOString() }), writtenBy, page.source_id, principal],
+  );
+}
+
 /**
- * Undelete a soft-deleted page (clear `deleted_at`). The page row + its full
+ * Undelete a soft-deleted page (clear `deleted_at`) with the facts its table
+ * listed. The page row + its full
  * version history are kept on delete specifically so this is possible; without
  * it an accidental `page_delete` is unrecoverable. Records a restore event in
  * the version chain. No-op (restored:false) when the page is missing or live.
@@ -1652,25 +1703,20 @@ export async function restorePage(
     if (updated.rows.length !== 1) {
       throw new OperationError("conflict", `page '${slug}' vanished during the write`, "Retry the write.");
     }
+    await restorePageFacts(tx, slug);
     const nextN = await tx.query<{ n: number }>(
       `SELECT COALESCE(MAX(version_n), 0)::int + 1 AS n
          FROM page_versions WHERE slug = $1`,
       [slug],
     );
-    const marker = JSON.stringify({ restored_at: new Date().toISOString() });
-    await tx.query(
-      `INSERT INTO page_versions
-         (slug, version_n, hash_prev, hash_new,
-          body_snapshot, compiled_truth_snapshot, written_by, written_at, source_id, written_by_principal)
-       VALUES ($1, $2, $3, $3, '', $4::text::jsonb, $5, NOW(), $6, $7)`,
-      [slug, nextN.rows[0]!.n, r.rows[0]!.content_hash, marker, writtenBy ?? null, r.rows[0]!.source_id, opts.writtenByPrincipal ?? null],
-    );
+    await insertRestoredVersion(tx, { slug, content_hash: r.rows[0]!.content_hash, source_id: r.rows[0]!.source_id }, nextN.rows[0]!.n,
+      writtenBy ?? null, opts.writtenByPrincipal ?? null);
     await bumpPageGeneration(tx, slug);
     // References written while it was deleted wait in wanted_links.
     await reconnectWithStoredAliases(tx, slug, r.rows[0]!.source_id);
     return { slug, restored: true };
   };
-  return opts.tx === undefined ? engine.transaction(restore) : restore(opts.tx);
+  return opts.tx === undefined ? deadlockSafeTransaction(engine, restore) : restore(opts.tx);
 }
 
 export interface RevertResult {
@@ -1683,6 +1729,9 @@ export interface RevertResult {
   /** The NEW version number created by the revert (null when no change). */
   new_version: number | null;
   reason?: string;
+  /** Rows of a more trusted writer the old version did not have as they are now; they stayed. */
+  kept_rows?: KeptRow[];
+  warnings?: string[];
 }
 
 /**
@@ -1772,6 +1821,7 @@ export async function revertPage(
     reverted: put.changed,
     from_version: targetVersion,
     new_version: put.changed ? put.version_n : null,
+    ...(put.kept_rows ? { kept_rows: put.kept_rows, warnings: put.warnings } : {}),
   };
 }
 
@@ -1950,6 +2000,18 @@ export async function renamePage(
     );
     // The hashes of pruned versions follow the page, so its purge still tombstones them.
     await tx.query(`UPDATE page_version_pruned_hashes SET slug = $2 WHERE slug = $1`, [fromSlug, toSlug]);
+    await tx.query(`UPDATE trust_proposals SET page_slug = $2 WHERE page_slug = $1`, [fromSlug, toSlug]);
+    // The verdicts on competing links, and the owner's dismissals, follow too. Their evidence hash holds the old
+    // name, so it is marked: the next edge-contradictions run gives them the hash under the new one.
+    const renamed = (col: string) => `CASE WHEN ${col} = $1 THEN $2 ELSE ${col} END`;
+    await tx.query(
+      `UPDATE edge_contradiction_proposals
+          SET subject_slug = ${renamed("subject_slug")}, a_slug = LEAST(${renamed("a_slug")}, ${renamed("b_slug")}),
+              b_slug = GREATEST(${renamed("a_slug")}, ${renamed("b_slug")}),
+              evidence_hash = CASE WHEN evidence_hash LIKE 'moved:%' THEN evidence_hash ELSE 'moved:' || evidence_hash END
+        WHERE $1 IN (subject_slug, a_slug, b_slug)`,
+      [fromSlug, toSlug],
+    );
     await move(
       "timeline_events",
       `UPDATE timeline_events SET slug = $2 WHERE slug = $1 RETURNING 1 AS one`,
@@ -1960,6 +2022,9 @@ export async function renamePage(
       `UPDATE page_aliases SET slug = $2 WHERE slug = $1 RETURNING 1 AS one`,
       [fromSlug, toSlug],
     );
+    // Which revision the loops extractor read: the page is not paid for again under its new name. The target name
+    // can hold no row of its own: a row goes with its page, and the target has none.
+    await tx.query(`UPDATE loop_extract_scans SET page_slug = $2 WHERE page_slug = $1`, [fromSlug, toSlug]);
     await move(
       "wanted_links",
       `UPDATE wanted_links SET from_slug = $2 WHERE from_slug = $1 RETURNING 1 AS one`,

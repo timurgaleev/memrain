@@ -21,7 +21,7 @@ import type { Storage } from "./storage.ts";
 import { andSourceScope } from "./source-scope.ts";
 import { factSourceEligibleSql } from "./quarantine.ts";
 import { packFactText } from "./fact-text.ts";
-import { applySlotEnds } from "./fact-slots.ts";
+import { readWithSlotEnds } from "./fact-slots.ts";
 
 const DEFAULT_TTL_MS = 30_000;
 const DEFAULT_TOP_K = 10;
@@ -88,11 +88,10 @@ export async function getBrainHotMemoryMeta(
   }
 
   const nowIso = new Date(now).toISOString();
-  // Read past topK so slot values a later one ended never shorten the list.
-  const params: unknown[] = [nowIso, MAX_AGE_HOURS, DECAY_HALF_LIFE_HOURS, topK + SLOT_HEADROOM];
+  const params: unknown[] = [nowIso, MAX_AGE_HOURS, DECAY_HALF_LIFE_HOURS];
   const scope = andSourceScope("source_id", opts.sourceIds, params);
   const collapseKey = "entity_slug, COALESCE(attributed_to, ''), memrain_fact_claim_key(fact)";
-  const r = await storage.engine().query<{
+  const read = async (limit: number) => (await storage.engine().query<{
     id: number | string;
     entity_slug: string;
     fact: string;
@@ -121,11 +120,12 @@ export async function getBrainHotMemoryMeta(
             ))::float8 AS score
        FROM collapsed
       ORDER BY score DESC, written_at DESC, id DESC
-      LIMIT $4`,
-    params,
-  );
-  const current = (await applySlotEnds(storage.engine(), opts.sourceIds !== undefined ? { sourceIds: opts.sourceIds } : {},
-    r.rows.map((row) => ({ ...row, id: Number(row.id) })), { activeOnly: true })).rows.slice(0, topK);
+      LIMIT $${params.length + 1}`,
+    [...params, limit],
+  )).rows.map((row) => ({ ...row, id: Number(row.id) }));
+  // Read past topK so slot values a later one ended never shorten the list.
+  const current = (await readWithSlotEnds(storage.engine(), opts.sourceIds !== undefined ? { sourceIds: opts.sourceIds } : {}, read,
+    { need: topK, first: topK + SLOT_HEADROOM, activeOnly: true })).slice(0, topK);
   if (current.length === 0) {
     _cache.set(cacheKey, { expiresAt: now + ttl, payload: undefined });
     return undefined;

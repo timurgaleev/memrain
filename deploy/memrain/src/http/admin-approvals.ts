@@ -92,7 +92,9 @@ export async function handleAdminApprovals(req: Request, url: URL, storage: Stor
   if (p === "/admin/api/trust/proposals" && req.method === "GET") {
     const status = url.searchParams.get("status") ?? "pending";
     if (status !== "pending" && status !== "all") return json({ error: "status must be pending or all" }, 400);
-    return json({ proposals: await listTrustProposals(engine, { status }) });
+    const closed = await panelClosedSources(engine);
+    return json({ proposals: (await listTrustProposals(engine, { status })).map((t) =>
+      closed.has(t.source_id) ? { ...t, old_fact: null, new_fact: null, withheld: "member_personal_source" } : t) });
   }
   const proposal = /^\/admin\/api\/trust\/proposals\/([^/]+)\/decide$/.exec(p);
   if (proposal && req.method === "POST") {

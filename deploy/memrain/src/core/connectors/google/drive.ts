@@ -55,7 +55,7 @@
  *   - Folders, shortcuts, other Google types (Forms, Sites, Drawings, Maps)
  *     and media (images, audio, video, fonts) are not documents and are left
  *     out without a record.
- *   - Any other type, a file over MEMRAIN_FILE_EXTRACT_MAX_BYTES, one its
+ *   - Minified or generated code (generated-code.ts), any other type, a file over MEMRAIN_FILE_EXTRACT_MAX_BYTES, one its
  *     owner blocked from download, an export Google refuses as too large, and
  *     an encrypted, damaged or textless file is one failing item held at once
  *     with its reason (the connector's refusal ledger), until the file changes.
@@ -93,6 +93,7 @@
  */
 import { extname } from "node:path";
 import type { ConnectorClient, ConnectorResponse } from "../client.ts";
+import { GENERATED_CODE, isGeneratedCode, isGeneratedName } from "../generated-code.ts";
 import { driveFileSlug, renderDriveFile } from "../render.ts";
 import { refetchOutcome, syncItemFromPage } from "../sync-item.ts";
 import { getItem, inTransaction, LEFT_OUT_KEPT, oversizeSkipMessage, priorSkip, readCursor, releaseScopeHolds, skipStillHolds, triesSpent, writeCursor } from "../sync-store.ts";
@@ -1058,6 +1059,7 @@ class Adapter implements SyncAdapter {
       return skip("download_refused", "the file's owner does not allow it to be downloaded");
     }
     const size = Number(str(file.size) ?? "0");
+    if (isGeneratedName(name)) return skip(GENERATED_CODE.code, GENERATED_CODE.message);
     if (Number.isFinite(size) && size > this.limits.maxBytes) return skip("oversize", oversizeSkipMessage(this.limits.maxBytes));
     // Skipped at this very version for a reason that still holds: skipped again, not downloaded again.
     if (this.engine !== null) {
@@ -1093,6 +1095,7 @@ class Adapter implements SyncAdapter {
       if (PERMANENT_EXTRACT.has(code)) return skip(`extract_${code}`, EXTRACT_MESSAGES[code]);
       return fail(`extract_${code}`, EXTRACT_MESSAGES[code], extractFailureIsFinal(code));
     }
+    if (isGeneratedCode(name, mimeType, text.text)) return skip(GENERATED_CODE.code, GENERATED_CODE.message);
     const driveFile: DriveFile = {
       id: externalId,
       name,

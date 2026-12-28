@@ -165,7 +165,10 @@ export async function policyReserve(engine: Engine, caller: LedgerCaller, input:
       [actionId, input.request_id ?? null, caller.principal, caller.member, caller.writeSource, input.verb, input.summary, input.merchant ?? null, input.harness ?? null,
         input.amount.currency, input.amount.value, expires.toISOString(), policy.rule?.id ?? null, policy.decision === "allow" ? "policy" : "none"],
     );
-    for (const b of budgets) b.held += input.amount.value, b.left = Math.max(0, Math.round((b.left - input.amount.value) * 100) / 100);
+    for (const b of budgets) {
+      b.held += input.amount.value;
+      b.left = Math.max(0, Math.round((b.left - input.amount.value) * 100) / 100);
+    }
     return { policy, budgets, reserved: { action_id: actionId, amount: input.amount.value, currency: input.amount.currency, expires_at: expires.toISOString() } };
   });
 }

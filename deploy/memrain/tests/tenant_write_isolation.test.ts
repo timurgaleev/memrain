@@ -529,6 +529,26 @@ describe("inline index strips gate-owned markers from every token holder", () =>
 // Value: protects=a credential with no write source cannot replace the text of another source's indexed document;
 // fails_when=inline index runs unfenced for such a caller; why_new=only callers that name a source were covered.
 describe("inline index with no write source", () => {
+  // The public bearer names no source and no credential; it reaches `index` with MEMRAIN_PUBLIC_WRITE on.
+  it("lets the public bearer add a document, never replace one", async () => {
+    const embed = spyOn(embedding, "embedText").mockImplementation(async () => new Array(1024).fill(0.1));
+    try {
+      await indexDocument(storage, { sourcePath: "shared/plan.md", text: "Original plan of B.", sourceId: B });
+      const index = (sourcePath: string) => dispatchTool(storage, { name: "index", arguments: { sourcePath, text: "Public text." } }, { isPublic: true });
+      expect((await index("shared/plan.md")).content[0]!.text).toContain("permission_denied");
+      const { rows } = await storage.engine().query<{ content: string }>(
+        `SELECT c.content FROM chunks c JOIN documents d ON d.id = c.document_id WHERE d.source_path = 'shared/plan.md'`);
+      expect(rows.map((x) => x.content).join("")).toContain("Original plan of B.");
+      expect((await index("shared/public-new.md")).isError).toBeUndefined();
+      // Somebody else added it after the check: the write itself refuses, so the later text never lands.
+      await expect(indexDocument(storage, { sourcePath: "shared/plan.md", text: "Late text." }, { remote: true, createOnly: true })).rejects.toThrow("owned by another source");
+      // Taken or free, a page's address gives one answer.
+      expect((await index("page://people/nobody")).content[0]!.text).toBe((await index("shared/plan.md")).content[0]!.text);
+    } finally {
+      embed.mockRestore();
+    }
+  });
+
   it("leaves another source's document as it was", async () => {
     const embed = spyOn(embedding, "embedText").mockImplementation(async () => new Array(1024).fill(0.1));
     try {
@@ -565,6 +585,10 @@ describe("tools that change existing rows, over MCP with no write source", () =>
       ["page_put", { slug: slug("put"), markdown_body: "over" }],
       ["page_append", { slug: slug("append"), content: "over" }],
       ["add_tag", { slug: slug("put"), tag: "over" }],
+      ["add_fact", { entity_slug: slug("put"), fact: `${prefix} new`, replaces: Number(fact.id) }],
+      ["add_timeline_event", { slug: slug("put"), occurred_at: "2026-01-02", event: "over" }],
+      ["link", { source_slug: slug("put"), target_slug: slug("append"), type: "mentions" }],
+      ["ontology_propose", { entity: slug("put"), dimension: "role", value: "over" }],
       ["put_raw_data", { slug: slug("put"), source: "x", data: { a: 1 } }],
       ["set_take_status", { take_key: take.rows[0]!.take_key, status: "rejected" }],
       ["takes_add", { slug: slug("takes"), expected_version: 1, claim: "Added", kind: "take", holder: "world" }],
@@ -603,7 +627,11 @@ describe("tools that change existing rows, over MCP with no write source", () =>
     await readsExactly(storage.engine(), { kind: "client", id: client.clientId }, ["default"]);
     for (const [prefix, token] of [["pat", "memrain_laptop"], ["oauth", oauth.access_token]] as const) {
       const authInfo: AuthInfo = { ...await provider.verifyAccessToken(token), isPublic: false };
-      for (const [name, args] of await seed(prefix, "default")) {
+      const calls = await seed(prefix, "default");
+      // The takes are the caller's own; a row the owner wrote would stay as it is and wait as a proposal.
+      await storage.raw().query("UPDATE page_versions SET written_by_principal = $1 WHERE slug = $2",
+        [prefix === "pat" ? "token:laptop" : `client:${client.clientId}`, `${prefix}/takes`]);
+      for (const [name, args] of calls) {
         const r = await dispatchTool(storage, { name, arguments: args }, { authInfo });
         expect({ prefix, name, text: r.isError ? r.content[0]!.text : "ok" }).toEqual({ prefix, name, text: "ok" });
       }

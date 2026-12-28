@@ -98,6 +98,7 @@ describe("doctor categorize", () => {
       "secret-exposure",
       "secret-store",
       "settings-env-pinned",
+      "shared-entity-rows",
       "shared-sources",
       "skillpack",
       "source-health",
@@ -109,6 +110,7 @@ describe("doctor categorize", () => {
       // it is named in OPS so the categorizer does not bucket it as `meta`
       // with an "uncategorized" warning at the moment something is wrong.
       "storage-teardown",
+      "sweep-refused",
       "synthesis-breaker",
       "tenancy-isolation-config",
       "trust-tiers",

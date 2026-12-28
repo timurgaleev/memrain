@@ -36,6 +36,8 @@ export interface GraphWorld {
   delta: (calendar: string, query: URLSearchParams, prefer: string | null) => GraphAnswer;
   /** Answer for a plain calendar view: of a calendar other than the default one, or of an early part of a long window. */
   view?: (calendar: string, query: URLSearchParams) => GraphAnswer;
+  /** Answer for a calendar's events by `lastModifiedDateTime`, what a listing under way asks for first; by default nothing changed. */
+  modified?: (calendar: string, query: URLSearchParams) => GraphAnswer;
   /** Answer for GET of a calendar itself; it is there when unset. */
   calendar?: (calendar: string) => GraphAnswer;
   /** Answer for GET of one event; not found when unset. */
@@ -100,6 +102,8 @@ export function graphFetch(world: GraphWorld): FetchFn {
     if (p === "/v1.0/me/calendarView") return answer(world.view?.("primary", url.searchParams) ?? NOT_FOUND);
     const list = /^\/v1\.0\/me\/calendars\/([^/]+)\/calendarView$/.exec(p);
     if (list) return answer(world.view?.(decodeURIComponent(list[1]!), url.searchParams) ?? NOT_FOUND);
+    const changed = /^\/v1\.0\/me\/(?:calendar|calendars\/([^/]+))\/events$/.exec(p);
+    if (changed) return answer(world.modified?.(changed[1] === undefined ? "primary" : decodeURIComponent(changed[1]), url.searchParams) ?? { status: 200, body: { value: [] } });
     const own = /^\/v1\.0\/me\/(?:calendar|calendars\/([^/]+))$/.exec(p);
     if (own) {
       const calendar = own[1] === undefined ? "primary" : decodeURIComponent(own[1]);

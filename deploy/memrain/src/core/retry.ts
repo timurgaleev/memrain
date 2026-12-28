@@ -66,6 +66,18 @@ export function isRetryableConnError(err: unknown): boolean {
   );
 }
 
+/** Codes a connect fails with while the database (or its name, or the way to it) is not there yet. */
+const DB_AWAY_CODES = new Set([
+  "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "EPIPE",
+  "CONNECT_TIMEOUT", "CONNECTION_CLOSED", "CONNECTION_DESTROYED",
+  "57P01", "57P02", "57P03", // shutting down, crashed, starting up
+]);
+
+/** True when a first connect failed because no database answers, not because it refused this caller. */
+export function isDbAwayError(err: unknown): boolean {
+  return DB_AWAY_CODES.has(errCode(err)) || isRetryableConnError(err);
+}
+
 /**
  * SQLSTATE 57014: query_canceled / statement_timeout. Postgres signals this
  * when a statement exceeds `statement_timeout`. Deliberately NOT part of

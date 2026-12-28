@@ -6,7 +6,8 @@
  * brain serves one person or several. The provenance backfill for rows written
  * before migration 181 is metadata only.
  */
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
+import { BedrockRuntimeClient } from "@aws-sdk/client-bedrock-runtime";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { addFact } from "../src/core/facts.ts";
 import { putPage } from "../src/core/pages.ts";
@@ -18,6 +19,8 @@ import { provenanceBackfill, provenanceBackfilled, recordConceptPageOrigins, set
 import { dispatchTool } from "../src/mcp/dispatch.ts";
 import { consolidateFactsPhase } from "../src/core/cycle/consolidate-facts.ts";
 import type { AuthInfo } from "../src/core/auth-info.ts";
+import { indexPageIntoSearch } from "../src/core/page-index.ts";
+import { deterministicEmbed } from "./det-embed.ts";
 import { persistThinkSynthesis, saveThinkTake } from "../src/core/synthesis/think-persist.ts";
 import type { ThinkResult } from "../src/core/synthesis/think.ts";
 import { seedMember } from "./helpers/member-seed.ts";
@@ -104,6 +107,46 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     expect(await history("ora")).toHaveLength(1);
     expect(await facts({ authInfo: auth("ora") })).toEqual(["from mail", "from team notes"]);
     expect(await visible("mail/thread-1", { authInfo: auth("ora") })).toBe(true);
+  });
+
+  it("no graph or link list names a page derived from the source, in either direction", async () => {
+    const { addLink } = await import("../src/core/links.ts");
+    // Before any link leads to it the concept is an orphan, and its own dangling link a wanted page.
+    await db.storage.engine().query("INSERT INTO wanted_links (source_id, from_slug, target_slug, surface) SELECT source_id, slug, 'places/lisbon-flat', 'Lisbon flat' FROM pages WHERE slug = 'concepts/relocation'");
+    const listed = async (memberId?: string) => (await Promise.all(
+      [["find_orphans", {}], ["find_orphans", { strict: true }], ["get_recent_salience", {}], ["wanted_pages", {}]].map(async ([name, args]) =>
+        JSON.stringify((await call(name as string, args as Record<string, unknown>, { authInfo: auth(memberId) })).body))));
+    for (const a of await listed()) expect(a).not.toMatch(/relocation|lisbon-flat/i);
+    for (const a of await listed("ora")) expect(a).toMatch(/relocation|lisbon-flat/i);
+    await addLink(db.storage, { source_slug: "concepts/relocation", target_slug: "people/bob", type: "mentions" });
+    await addLink(db.storage, { source_slug: "notes/team", target_slug: "people/bob", type: "mentions" });
+    await addLink(db.storage, { source_slug: "people/bob", target_slug: "concepts/relocation", type: "mentions" });
+    await addLink(db.storage, { source_slug: "concepts/relocation", target_slug: "places/lisbon-flat", type: "mentions" });
+    await addLink(db.storage, { source_slug: "concepts/relocation", target_slug: "notes/team", type: "contradicts" });
+    const answers = async (memberId?: string) => {
+      const opts = { authInfo: auth(memberId) };
+      const out: string[] = [];
+      for (const [name, args] of [
+        ["graph_neighbors", { slug: "people/bob", direction: "both" }],
+        ["traverse_graph", { start_slug: "people/bob", direction: "both" }],
+        ["get_links", { slug: "people/bob" }],
+        ["get_links", { slug: "concepts/relocation" }],
+        ["find_orphans", { dead_links: true }],
+        ["find_contradictions", {}],
+        ["find_experts", {}],
+      ] as const) {
+        const r = await call(name, args, opts);
+        expect(r.isError).toBe(false);
+        // The slug asked for is echoed back; only what the lists name counts.
+        const { slug: _slug, start_slug: _start, ...lists } = r.body;
+        out.push(`${name}: ${JSON.stringify(lists)}`);
+      }
+      return out;
+    };
+    const closed = await answers();
+    for (const a of closed) expect(a).not.toContain("concepts/relocation");
+    expect(closed[0]).toContain("notes/team");
+    for (const a of await answers("ora")) expect(a).toContain("concepts/relocation");
   });
 
   it("a think answer and take built on a fact from the owner-only source stay closed with it", async () => {
@@ -199,6 +242,51 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     expect(await facts(granted)).toEqual(["from team notes"]);
   });
 
+  // Value: protects=only the owner puts anything into a source nobody else can check; fails_when=another member's key, or
+  // one bound to nobody, writes blind into it on a shared brain; the owner's key and a one-person brain keep writing.
+  it("on a shared brain only the owner's key writes into the source", async () => {
+    const e = db.storage.engine();
+    const as = (memberId?: string) => ({ authInfo: { ...auth(memberId), scopes: ["read", "write"], sourceId: "me-mail", allowedSources: ["me-mail"] } });
+    const saves: Array<[string, Record<string, unknown>]> = [
+      ["page_put", { slug: "mail/blind", markdown_body: "blind" }], ["page_append", { slug: "mail/thread-1", content: "blind" }],
+      ["add_fact", { entity_slug: "people/bob", fact: "blind", visibility: "world" }], ["index", { sourcePath: "mail/blind.md", text: "blind" }],
+      ["log_ingest", { source_type: "x", source_ref: "y" }],
+    ];
+    for (const who of ["alice", undefined]) {
+      for (const [name, args] of saves) expect({ name, error: (await call(name, args, as(who))).body.error }).toEqual({ name, error: "permission_denied" });
+    }
+    expect((await call("page_put", { slug: "mail/mine", markdown_body: "mine" }, as("ora"))).body.ok).toBe(true);
+    // A write that names no source is judged by the page it lands on.
+    expect((await call("page_append", { slug: "mail/thread-1", content: "blind" }, { isPublic: true })).isError).toBe(true);
+    await e.query(`UPDATE members SET status = 'disabled' WHERE id = 'alice'`);
+    try { expect((await call("page_put", { slug: "mail/captured", markdown_body: "captured" }, as())).body.ok).toBe(true); }
+    finally {
+      await e.query(`UPDATE members SET status = 'enabled' WHERE id = 'alice'`);
+      await e.query(`DELETE FROM pages WHERE slug IN ('mail/mine', 'mail/captured')`);
+    }
+  });
+
+  // Value: protects=table names and hosts stay with the owner; fails_when=an unexpected error reaches another credential
+  // word for word, or the owner and the operator lose the detail.
+  it("an unexpected error is worded for everyone but the owner and the operator", async () => {
+    const e = db.storage.engine();
+    await e.query(`ALTER TABLE tags RENAME TO tags_away`);
+    try {
+      const text = async (name: string, args: Record<string, unknown>, opts: Parameters<typeof dispatchTool>[2]) =>
+        (await dispatchTool(db.storage, { name, arguments: args }, opts)).content[0]!.text;
+      const rw = (memberId?: string) => ({ authInfo: { ...auth(memberId), scopes: ["read", "write"], sourceId: "shared", allowedSources: ["shared"] } });
+      for (const [name, args] of [["get_tags", { slug: "notes/team" }], ["add_tag", { slug: "notes/team", tag: "x" }]] as const) {
+        for (const who of ["alice", undefined]) {
+          const said = await text(name, args, rw(who));
+          expect(said).toContain("incident");
+          expect(said).not.toContain("tags");
+        }
+        expect(await text(name, args, rw("ora"))).toContain(`"tags" does not exist`);
+        expect(await text(name, args, {})).toContain(`"tags" does not exist`);
+      }
+    } finally { await e.query(`ALTER TABLE tags_away RENAME TO tags`); }
+  });
+
   it("turning the flag off opens the lineage again, to a member whose grant names the mailbox", async () => {
     const e = db.storage.engine();
     await setSourceOwnerOnly(e, "me-mail", false);
@@ -246,5 +334,42 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     expect(await facts({ authInfo: auth("alice") })).toEqual(["from team notes"]);
     expect((await e.query(`SELECT fact, written_at, visibility, source_id FROM entity_facts WHERE id = $1`, [old.id])).rows).toEqual(before.rows);
     expect((await provenanceBackfill(e, { apply: false })).kinds.fact.missing).toBe(0);
+  });
+
+  // Last: it adds the pages to the search index.
+  // Value: protects=the prompt of `think` holds nothing its caller may not read; fails_when=the pages or the
+  // history of a person reach the model without the owner-only fence; why_new=no test read the prompt; seam=none
+  it("think shows the model the source's pages and history for the owner only", async () => {
+    const e = db.storage.engine();
+    for (const [slug, body, source_id] of [["mail/thread-1", "Bob is moving to Lisbon", "me-mail"], ["notes/team", "Bob joined the team notes", "shared"]] as const) {
+      await indexPageIntoSearch(db.storage, { slug, title: slug, markdown_body: body, source_id }, { embedFn: async (t: string) => deterministicEmbed(t) });
+    }
+    const saved = process.env["MEMRAIN_THINK"];
+    process.env["MEMRAIN_THINK"] = "1";
+    const prompts: string[] = [];
+    const send = spyOn(BedrockRuntimeClient.prototype, "send").mockImplementation((async (cmd: { input: { messages: { content: { text: string }[] }[] } }) => {
+      prompts.push(cmd.input.messages[0]!.content[0]!.text);
+      return { output: { message: { content: [{ text: JSON.stringify({ answer: "Bob joined.", citations: [], gaps: [] }) }] } }, usage: { inputTokens: 1, outputTokens: 1 } };
+    }) as never);
+    try {
+      const asked = async (opts: Parameters<typeof dispatchTool>[2]) => {
+        prompts.length = 0;
+        const r = await call("think", { question: "How has Bob changed over time?", anchor: "people/bob" }, { ...opts, embedQuery: async (t: string) => deterministicEmbed(t) });
+        expect(r.body.synthesis?.answer).toBe("Bob joined.");
+        expect(prompts).toHaveLength(1);
+        return { page: prompts[0]!.includes("Lisbon"), history: prompts[0]!.includes("from mail"), own: prompts[0]!.includes("from team notes") };
+      };
+      expect(await asked({})).toEqual({ page: true, history: true, own: true });
+      expect(await asked({ authInfo: { ...auth("ora"), scopes: ["read", "write"] } })).toEqual({ page: true, history: true, own: true });
+      // A member, and a key bound to nobody, whose reads no member rule narrows.
+      for (const memberId of ["alice", undefined]) {
+        const other = { ...auth(memberId), scopes: ["read", "write"], sourceId: "shared", allowedSources: ["shared", "me-mail"] };
+        expect(await asked({ authInfo: other })).toEqual({ page: false, history: false, own: true });
+      }
+    } finally {
+      send.mockRestore();
+      if (saved === undefined) delete process.env["MEMRAIN_THINK"];
+      else process.env["MEMRAIN_THINK"] = saved;
+    }
   });
 });

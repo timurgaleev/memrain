@@ -56,7 +56,7 @@ export async function embedFactsPhase(
         -- a forgotten or withdrawn claim (mig112 stamps forgotten_at) must never
         -- reach the embedding provider again.
         AND forgotten_at IS NULL
-      ORDER BY written_at DESC
+      ORDER BY written_at DESC, id DESC
       LIMIT $1`,
     [maxPerCycle],
   );

@@ -47,6 +47,7 @@ import {
   type MirrorPagesResult,
 } from "./mirror-pages.ts";
 import { purgePhase, type PurgeResult } from "./purge.ts";
+import { accentRefoldPhase, type AccentRefoldResult } from "./accent-refold.ts";
 import { lintPhase, type LintPhaseResult } from "./lint.ts";
 import {
   resolveSymbolEdgesPhase,
@@ -78,22 +79,28 @@ import {
 import { runEdgeContradictionsPhase, type EdgeContradictionsResult } from "../synthesis/edge-contradictions.ts";
 import { runPeopleSynthPhase, type PeopleSynthResult } from "../synthesis/people.ts";
 import {
+  defaultBudget as reflectionsBudget,
   reflectionsPhase,
+  synthesisSources,
   type ReflectionsPhaseResult,
 } from "../synthesis/reflections.ts";
 import {
+  defaultBudget as patternsBudget,
   patternsPhase,
   type PatternsPhaseResult,
 } from "../synthesis/patterns.ts";
 import {
+  defaultBudget as enrichThinBudget,
   enrichThinPhase,
   type EnrichThinPhaseResult,
 } from "../synthesis/enrich-thin.ts";
 import {
+  defaultBudget as autoThinkBudget,
   autoThinkPhase,
   type AutoThinkPhaseResult,
 } from "../synthesis/auto-think.ts";
 import {
+  defaultBudget as driftBudget,
   driftPhase,
   type DriftPhaseResult,
 } from "../synthesis/drift.ts";
@@ -114,7 +121,8 @@ import type { LlmFn } from "../llm/haiku.ts";
 import { heldLockOf } from "../db-lock.ts";
 import { runInPhaseContext } from "./phase-context.ts";
 import { recordPhaseRun } from "./phase-runs.ts";
-import { runWithSpendTags } from "../budget.ts";
+import { BudgetTracker, runWithSpendTags } from "../budget.ts";
+import { nightSources, overSources } from "../synthesis/over-sources.ts";
 
 export type PhaseName =
   | "lint"
@@ -132,6 +140,7 @@ export type PhaseName =
   | "timeline-anchor"
   | "snapshot"
   | "purge"
+  | "accent-refold"
   // Synthesis phases (Wave 5) — opt-in, LLM-backed, default-OFF (NOT in
   // ALL_PHASES). Run only when explicitly requested via options.phases.
   | "extract-atoms"
@@ -179,6 +188,7 @@ export const ALL_PHASES: readonly PhaseName[] = [
   "timeline-anchor",
   "snapshot",
   "purge",
+  "accent-refold",
 ];
 
 /**
@@ -260,6 +270,7 @@ export interface PhaseResult {
     | TimelineAnchorResult
     | MirrorPagesResult
     | PurgeResult
+    | AccentRefoldResult
     | LintPhaseResult
     | ResolveSymbolEdgesResult
     | SnapshotResult
@@ -1008,6 +1019,9 @@ async function runPhases(
       case "purge":
         r = await runFenced(engine, p, () => purgePhase(engine), progress, signal);
         break;
+      case "accent-refold":
+        r = await runFenced(engine, p, () => accentRefoldPhase(engine), progress, signal);
+        break;
       // Synthesis phases (Wave 5) — LLM-backed, opt-in. Order matters:
       // atoms -> concepts -> takes -> grade -> calibration.
       case "extract-atoms":
@@ -1114,7 +1128,8 @@ async function runPhases(
           p,
           () =>
             storage
-              ? reflectionsPhase(storage, {})
+              ? overSources(synthesisSources(engine), reflectionsBudget(), (sourceId, usd) =>
+                  reflectionsPhase(storage, { sourceId, budget: new BudgetTracker(usd, "reflections") }))
               : Promise.resolve<ReflectionsPhaseResult>({
                   pagesHeld: 0,
                   ran: false,
@@ -1140,7 +1155,8 @@ async function runPhases(
           p,
           () =>
             storage
-              ? patternsPhase(storage, {})
+              ? overSources(synthesisSources(engine), patternsBudget(), (sourceId, usd) =>
+                  patternsPhase(storage, { sourceId, budget: new BudgetTracker(usd, "patterns") }))
               : Promise.resolve<PatternsPhaseResult>({
                   pagesHeld: 0,
                   ran: false,
@@ -1165,7 +1181,8 @@ async function runPhases(
           p,
           () =>
             storage
-              ? enrichThinPhase(storage, {})
+              ? overSources(nightSources(engine), enrichThinBudget(), (sourceId, usd) =>
+                  enrichThinPhase(storage, { sourceId, budget: new BudgetTracker(usd, "enrich-thin") }))
               : Promise.resolve<EnrichThinPhaseResult>({
                   ran: false,
                   reason: "no storage handle",
@@ -1191,7 +1208,8 @@ async function runPhases(
           p,
           () =>
             storage
-              ? autoThinkPhase(storage, {})
+              ? overSources(nightSources(engine), autoThinkBudget(), (sourceId, usd) =>
+                  autoThinkPhase(storage, { sourceId, budgetUsd: usd }))
               : Promise.resolve<AutoThinkPhaseResult>({
                   pagesHeld: 0,
                   ran: false,
@@ -1215,7 +1233,8 @@ async function runPhases(
           p,
           () =>
             storage
-              ? driftPhase(storage, {})
+              ? overSources(nightSources(engine), driftBudget(), (sourceId, usd) =>
+                  driftPhase(storage, { sourceId, budget: new BudgetTracker(usd, "drift") }))
               : Promise.resolve<DriftPhaseResult>({
                   pagesHeld: 0,
                   ran: false,

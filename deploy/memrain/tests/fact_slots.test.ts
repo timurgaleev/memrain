@@ -53,6 +53,23 @@ describe("deriveSlotEnds", () => {
     expect(deriveSlotEnds([row(1, "acme", "2024-01-01", "notes/a"), row(2, "beta", "2025-06-01", "notes/b", "Alice joined Beta")]).get(1)?.by).toBe(2);
   });
 
+  it("reads a stated change in German and Russian, and no change in a plain statement", () => {
+    const changed = [
+      "Anna ist nach Berlin umgezogen.", "Anna ist im März nach Hamburg gezogen.", "Anna zog 2025 nach Wien.", "Anna wechselte zu Beta.",
+      "Anna verließ Acme.", "Anna hat bei Acme gekündigt.", "Anna wurde zum CTO ernannt.", "Anna arbeitet jetzt bei Beta.", "Anna arbeitet nicht mehr bei Acme.",
+      "Анна переехала в Берлин.", "Иван перешёл в Бета.", "Анна уволилась из Акме.", "Анну назначили директором.", "Анна стала директором.",
+      "Анна теперь живёт в Вене.", "Анна больше не работает в Акме.",
+    ];
+    const plain = [
+      "Anna arbeitet bei Beta.", "Anna wurde 1980 in Berlin geboren.", "Beta wurde 2001 gegründet.", "Anna lebt seit 2015 in Köln.",
+      "Anna kündigte die Veranstaltung in Berlin an.", "Das Treffen begann eine Stunde früher.",
+      "Анна работает в Бета.", "Анна родилась в Берлине.", "Перешли это письмо Анне.", "Иван работает на заводе стали.", "Анна больше года работает в Акме.",
+    ];
+    const ends = (fact: string) => deriveSlotEnds([row(1, "acme", "2024-01-01", "notes/a"), row(2, "beta", "2025-06-01", "notes/b", fact)]).size > 0;
+    expect(changed.filter(f => !ends(f))).toEqual([]);
+    expect(plain.filter(ends)).toEqual([]);
+  });
+
   it("a restatement continues the stint and every row of it ends together", () => {
     const ends = deriveSlotEnds([row(1, "acme", "2024-01-01", "notes/a"), row(2, "acme", "2024-05-01", "notes/c"),
       row(3, "beta", "2025-06-01", "notes/b", "Alice moved to Beta")]);
@@ -118,6 +135,39 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     expect(rows).toHaveLength(3);
     expect(rows.map((f) => f.id)).not.toContain(ids.acme);
     expect(rows.map((f) => f.id)).not.toContain(ids.paris);
+  });
+
+  it("a window full of ended values never shortens a list, the search fact block or hot memory", async () => {
+    const slug = "people/nomad-example";
+    // 30 employers in a row, each ending the one before it on the same page, and older plain facts behind them.
+    await db.storage.engine().query(
+      `INSERT INTO entity_facts (entity_slug, fact, confidence, source_id, source_slug, written_by_principal, written_at, valid_from, slot_dimension, slot_value, slot_value_hash)
+       SELECT $1, 'Nomad worked at employer number ' || i, 0.9, 'default', 'notes/nomad', 'operator', NOW() - INTERVAL '1 minute' + i * INTERVAL '1 second',
+              DATE '2020-01-01' + i * 30, 'employer', 'Employer ' || i, md5('employer ' || i) FROM generate_series(1, 30) i
+       UNION ALL
+       SELECT $1, 'Nomad worked with hobby number ' || i, 0.5, 'default', 'notes/nomad', 'operator', NOW() - INTERVAL '1 hour', NULL, NULL, NULL, NULL FROM generate_series(1, 6) i`, [slug]);
+    const matched = await matchQueryFacts(db.storage.engine(), "Nomad worked number");
+    expect(matched.filter(f => f.fact.includes("employer")).map(f => f.fact)).toEqual(["Nomad worked at employer number 30"]);
+    expect(matched).toHaveLength(3);
+    const prior = process.env["MEMRAIN_HOT_MEMORY_META"];
+    process.env["MEMRAIN_HOT_MEMORY_META"] = "1";
+    try {
+      invalidateHotMemoryMeta();
+      const meta = await getBrainHotMemoryMeta(db.storage) as { brain_hot_memory: { facts: Array<{ entity_slug: string; fact: string }> } };
+      expect(meta.brain_hot_memory.facts.filter(f => f.entity_slug === slug).length).toBeGreaterThan(1);
+    } finally {
+      if (prior === undefined) delete process.env["MEMRAIN_HOT_MEMORY_META"];
+      else process.env["MEMRAIN_HOT_MEMORY_META"] = prior;
+      invalidateHotMemoryMeta();
+    }
+    await db.storage.engine().query(
+      `INSERT INTO entity_facts (entity_slug, fact, confidence, source_id, source_slug, written_by_principal, valid_from, slot_dimension, slot_value, slot_value_hash)
+       SELECT $1, 'Rover worked at employer number ' || i, 0.9, 'default', 'notes/rover', 'operator',
+              DATE '2020-01-01' + i, 'employer', 'Employer ' || i, md5('employer ' || i) FROM generate_series(1, 1200) i
+       UNION ALL SELECT $1, 'Rover likes tea', 0.5, 'default', 'notes/rover', 'operator', NULL, NULL, NULL, NULL`, ["people/rover-example"]);
+    const list = await listFacts(db.storage, "people/rover-example", { decay: false, limit: 5 });
+    expect(list.map(f => f.fact)).toEqual(["Rover worked at employer number 1200", "Rover likes tea"]);
+    await db.storage.engine().query(`UPDATE entity_facts SET forgotten_at = NOW() WHERE entity_slug IN ($1, 'people/rover-example')`, [slug]);
   });
 
   it("entity_recall and the search fact block read the current value only", async () => {

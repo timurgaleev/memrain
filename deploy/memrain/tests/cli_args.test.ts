@@ -11,6 +11,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   parseArgs,
+  serveAddress,
   COMMAND_FLAGS,
   SAFETY_FLAG_COMMANDS,
   VALUELESS_FLAGS,
@@ -488,5 +489,12 @@ describe("migrate-engine flags", () => {
 
   it("refuses --tables without a value", () => {
     expect(() => parseArgs(["migrate-engine", "--tables"])).toThrow(/requires a value/);
+  });
+});
+
+describe("serveAddress", () => {
+  it("reads an empty environment value as not set, and a flag before the environment", () => {
+    expect(serveAddress({}, { MEMRAIN_HOST: "", BRAIN_PORT: " " })).toEqual({ host: "127.0.0.1", port: "18790" });
+    expect(serveAddress({ port: "9000" }, { MEMRAIN_HOST: "0.0.0.0", BRAIN_PORT: "1" })).toEqual({ host: "0.0.0.0", port: "9000" });
   });
 });

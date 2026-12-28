@@ -3,7 +3,7 @@
  * each with its login and the repositories it reads, answering GET /user,
  * GET /user/repos (paged) and GET /repos/:owner/:repo/issues (sorted by
  * update, `since` inclusive, paged by `page`, with an ETag a conditional
- * request matches). Every request is recorded with its method, so a test can
+ * request matches), GET /repos/:owner/:repo and one issue by its number. Every request is recorded with its method, so a test can
  * assert nothing but reads was sent. No request leaves the process.
  */
 import { createHash } from "node:crypto";
@@ -29,6 +29,8 @@ export interface FakeToken {
   repos: Record<string, FakeIssue[]>;
   /** Extra repositories /user/repos lists, by full name. */
   listed?: string[];
+  /** When the token ends, as GitHub's header words it. */
+  ends?: string;
 }
 
 export interface GithubCall {
@@ -43,6 +45,10 @@ export interface GithubWorld {
   calls: GithubCall[];
   /** Answers the next requests in order before the world does (a secondary limit, a 502). */
   inject?: Response[];
+  /** What GitHub answers for an issue that is not in its repository, by `owner/repo#n` (404 when it names none). */
+  left?: Record<string, 301 | 410>;
+  /** Repositories (owner/repo) that answer a redirect for themselves and all they hold: renamed. */
+  renamed?: string[];
 }
 
 function issueJson(owner: string, repo: string, i: FakeIssue) {
@@ -63,6 +69,17 @@ function issueJson(owner: string, repo: string, i: FakeIssue) {
 const etagOf = (body: string) => `"${createHash("sha256").update(body).digest("hex").slice(0, 32)}"`;
 
 export function githubFetch(world: GithubWorld): FetchFn {
+  const answer = answerOf(world);
+  return async (raw, init) => {
+    const res = await answer(raw, init);
+    const token = new Headers(init.headers).get("authorization")?.slice(7) ?? "";
+    const ends = world.tokens[token]?.ends;
+    if (ends !== undefined) res.headers.set("GitHub-Authentication-Token-Expiration", ends);
+    return res;
+  };
+}
+
+function answerOf(world: GithubWorld): FetchFn {
   return async (raw, init) => {
     const url = new URL(raw);
     const headers = new Headers(init.headers);
@@ -90,6 +107,19 @@ export function githubFetch(world: GithubWorld): FetchFn {
         slice.map((full) => ({ full_name: full, private: full.includes("private"), archived: false })),
         more ? { headers: { link: `<${next.toString()}>; rel="next"` } } : {},
       );
+    }
+
+    const one = /^\/repos\/([^/]+\/[^/]+)(?:\/issues\/(\d+))?$/.exec(url.pathname);
+    if (one) {
+      const full = one[1]!;
+      if (world.renamed?.includes(full)) return Response.json({ message: "Moved Permanently" }, { status: 301, headers: { location: `${GITHUB_API}/repositories/1` } });
+      const held = who.repos[full];
+      if (held === undefined) return Response.json({ message: "Not Found" }, { status: 404 });
+      if (one[2] === undefined) return Response.json({ full_name: full, has_issues: true });
+      const found = held.find((i) => i.number === Number(one[2]));
+      if (found !== undefined) return Response.json(issueJson(...full.split("/") as [string, string], found));
+      const status = world.left?.[`${full}#${one[2]}`] ?? 404;
+      return Response.json({ message: status === 410 ? "This issue was deleted" : status === 301 ? "Moved Permanently" : "Not Found" }, { status });
     }
 
     const m = /^\/repos\/([^/]+)\/([^/]+)\/issues$/.exec(url.pathname);

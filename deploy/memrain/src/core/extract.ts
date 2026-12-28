@@ -16,10 +16,11 @@
 import type { Storage } from "./storage.ts";
 import {
   extractEntities,
-  entityId,
+  storedEntityIds,
   TEXT_ENTITY_TYPES,
   type ExtractedEntity,
 } from "./entities.ts";
+import { phaseFenceCheck } from "./cycle/phase-context.ts";
 
 // Bump to the ship date whenever extractEntities()'s logic changes in a way that
 // should re-run over the whole corpus — a doc whose entities_extracted_at predates
@@ -116,6 +117,7 @@ export async function extractAll(
   );
 
   for (const doc of docs.rows) {
+    await phaseFenceCheck();
     try {
       const chunks = await db.query<ChunkRow>(
         "SELECT id, chunk_index, content FROM chunks WHERE document_id = $1 ORDER BY chunk_index",
@@ -179,8 +181,9 @@ async function persistMentionsViaTx(
   entities: readonly ExtractedEntity[],
 ): Promise<void> {
   if (entities.length === 0) return;
-  for (const e of entities) {
-    const eid = entityId(e.type, e.name);
+  const ids = await storedEntityIds(tx, entities);
+  for (const [i, e] of entities.entries()) {
+    const eid = ids[i]!;
     await tx.query(
       `INSERT INTO entities (id, type, name)
        VALUES ($1, $2, $3)

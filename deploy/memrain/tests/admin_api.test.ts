@@ -928,7 +928,11 @@ describe("admin tool route", () => {
   });
 
   it("B-T6 allowlist holds 16 read tools, the two tag writes and the owner's reveal_secret", () => {
-    expect(ADMIN_TOOLS.size).toBe(19);
+    expect([...ADMIN_TOOLS].sort()).toEqual([
+      "add_tag", "chronicle_day", "chronicle_on_this_day", "chronicle_since", "entity_facts", "entity_recall",
+      "entity_timeline", "fact_supersessions", "get_links", "get_tags", "graph_neighbors", "page_get",
+      "page_list", "page_versions", "recall", "remove_tag", "resolve_slugs", "reveal_secret", "search",
+    ]);
     for (const name of ADMIN_TOOLS) {
       const op = OPERATIONS.find((o) => o.name === name);
       expect(op).toBeDefined();
@@ -962,6 +966,9 @@ describe("admin tool route", () => {
     expect(sanitizeAdminToolArgs("recall", { id: "42" })).toEqual({ ok: true, args: { id: 42 } });
     expect(sanitizeAdminToolArgs("recall", { id: "0x2a" })).toEqual({ ok: true, args: {} });
     expect(sanitizeAdminToolArgs("recall", { id: 0 })).toEqual({ ok: true, args: { id: 1 } });
+    // A marker's fingerprint is `k:` and 16 hex digits.
+    const marker = { slug: "a", fingerprint: `k:${"0a".repeat(8)}` };
+    expect(sanitizeAdminToolArgs("reveal_secret", marker)).toEqual({ ok: true, args: marker });
     expect(sanitizeAdminToolArgs("chronicle_day", { date: "2026-10-01", narrative: true })).toEqual({ ok: true, args: { date: "2026-10-01" } });
   });
 
@@ -1129,6 +1136,14 @@ describe("admin tool route", () => {
     expect(embeds).toBe(0);
     expect((await call(TOOL, post(body), { embedQuery }))?.status).toBe(200);
     expect(embeds).toBe(1);
+    // The entity page asks entity_recall with a topic, which embeds too.
+    await seedPage("people/alice");
+    const recall = { name: "entity_recall", arguments: { slug: "people/alice", query: "graphs" } };
+    const gone = await call(TOOL, { ...post(recall), signal: dropped.signal }, { embedQuery });
+    expect(gone?.status).toBe(499);
+    expect(embeds).toBe(1);
+    expect((await call(TOOL, post(recall), { embedQuery }))?.status).toBe(200);
+    expect(embeds).toBe(2);
   });
 
   it("B-T15 search runs with every paid stage off under every paid env flag", async () => {
@@ -1479,6 +1494,22 @@ describe("admin overview charts, graph hubs and onboarding", () => {
     const tied = await getJson<GraphHubs>("/admin/api/graph/hubs");
     // Equal degree orders by in-degree, then by slug.
     expect(tied.hubs.map((h) => h.slug)).toEqual(["notes/b", "notes/c", "notes/f", "notes/a", "notes/e"]);
+  });
+
+  // Value: protects=a held or archived page is not shown as a hub; fails_when=the hub list reads the pages table alone.
+  it("graph hubs leave out a page whose document is archived or quarantined", async () => {
+    for (const s of ["notes/a", "notes/b", "notes/archived", "notes/held"]) await page(s);
+    await link("notes/a", "notes/b");
+    for (const s of ["notes/archived", "notes/held"]) {
+      await link("notes/a", s);
+      await link(s, "notes/b");
+      await writeDocumentTransaction(storage, { documentId: s, sourcePath: `page://${s}`, title: s, frontmatter: s === "notes/held" ? { quarantine: { patterns: ["test"] } } : {} },
+        [{ text: s, entities: [] }]);
+    }
+    await storage.engine().query(`UPDATE documents SET archived = TRUE WHERE id = 'notes/archived'`);
+    const body = await getJson<GraphHubs>("/admin/api/graph/hubs");
+    expect(body.hubs.map((h) => [h.slug, h.degree])).toEqual([["notes/b", 1], ["notes/a", 1]]);
+    expect([body.total_links, body.linked_pages, body.total_pages]).toEqual([1, 2, 2]);
   });
 
   it("graph hubs on a brain with no links", async () => {

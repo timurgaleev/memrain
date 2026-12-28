@@ -19,6 +19,8 @@
  *   - stopwords ("the", "a", "of", …) don't count toward the content-token floor.
  */
 
+import { foldAccents } from "./accent-fold.ts";
+
 const MIN_CONTENT_TOKENS = 2;
 
 /** Default title-phrase boost multiplier (scale-invariant ratio). */
@@ -32,14 +34,14 @@ const STOPWORDS = new Set([
 ]);
 
 /**
- * Normalize text to a token array: lowercase, NFKC, split on any run of
+ * Normalize text to a token array: accents off, lowercase, NFKC, split on any run of
  * non-alphanumeric (Unicode-aware for letters/numbers), drop empties. CJK
  * characters are letters under \p{L}, so a CJK title collapses to one token
  * per contiguous run — fine for the exact-match path.
  */
 export function tokenizeTitle(s: string): string[] {
   if (!s) return [];
-  return s
+  return foldAccents(s)
     .toLowerCase()
     .normalize("NFKC")
     .split(/[^\p{L}\p{N}]+/u)

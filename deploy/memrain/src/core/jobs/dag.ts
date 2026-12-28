@@ -320,16 +320,16 @@ export async function drainDoneInbox(
 }
 
 /**
- * Cancel a job and (optionally) its still-pending descendants. Only
- * touches rows in `pending` -- running children carry on; the worker
- * is responsible for noticing the parent is cancelled and stopping
- * gracefully.
+ * Cancel a pending or running job and (optionally) its still-pending
+ * descendants. A running job's worker loses its claim at the next lease
+ * renewal and aborts the attempt; running descendants carry on. When nothing
+ * was cancelled, `status` says why: the job's own state, or null for no such job.
  */
 export async function cancelJob(
   engine: Engine,
   jobId: string,
   opts: { cascade?: boolean; reason?: string } = {},
-): Promise<{ cancelled_ids: string[] }> {
+): Promise<{ cancelled_ids: string[]; status?: string | null }> {
   const cascade = opts.cascade !== false;
   const reason = opts.reason ?? "cancelled via cancelJob";
   const visited = new Set<string>([jobId]);
@@ -340,9 +340,13 @@ export async function cancelJob(
   // for any realistic agent / recipe workload; beyond that the
   // operator must purge the tree directly rather than via cancel.
   const CASCADE_CAP = 10_000;
+  // Finished and running descendants are only walked through, so a parent with
+  // a long history of them can still be cancelled; this bounds the walk.
+  const WALK_CAP = 100_000;
   return engine.transaction(async (tx) => {
     if (cascade) {
-      // Breadth-first walk of pending descendants via job_children.
+      // Breadth-first walk of every descendant via job_children: a pending job
+      // may sit under a running or a finished one. Only pending ones are kept.
       // The idempotency-key path in submitJob can re-link an existing
       // job to a new parent, which means `job_children` may contain
       // cycles in pathological cases. `visited` deduplicates so the
@@ -350,22 +354,22 @@ export async function cancelJob(
       let frontier = [jobId];
       let safety = 1000;
       while (frontier.length > 0 && safety-- > 0) {
-        const next = await tx.query<{ child_id: string }>(
-          `SELECT jc.child_id
+        const next = await tx.query<{ child_id: string; pending: boolean }>(
+          `SELECT jc.child_id, j.status = 'pending' AS pending
              FROM job_children jc
              JOIN jobs j ON j.id = jc.child_id
-             WHERE jc.parent_id = ANY($1::text[]) AND j.status = 'pending'`,
+             WHERE jc.parent_id = ANY($1::text[])`,
           [frontier],
         );
         const newIds: string[] = [];
         for (const r of next.rows) {
           if (!visited.has(r.child_id)) {
             visited.add(r.child_id);
-            ids.push(r.child_id);
+            if (r.pending) ids.push(r.child_id);
             newIds.push(r.child_id);
-            if (ids.length > CASCADE_CAP) {
+            if (ids.length > CASCADE_CAP || visited.size > WALK_CAP) {
               throw new Error(
-                `cancelJob: cascade exceeds ${CASCADE_CAP} descendants -- ` +
+                `cancelJob: cascade exceeds ${ids.length > CASCADE_CAP ? CASCADE_CAP : WALK_CAP} descendants -- ` +
                   `purge the tree directly rather than via cancel`,
               );
             }
@@ -386,12 +390,16 @@ export async function cancelJob(
          SET status = 'cancelled',
              last_error = $2,
              finished_at = NOW(),
-             updated_at = NOW()
-       WHERE id = ANY($1::text[]) AND status = 'pending'
+             updated_at = NOW(),
+             lock_until = NULL
+       WHERE id = ANY($1::text[])
+         AND (status = 'pending' OR (status = 'running' AND id = $3))
        RETURNING id`,
-      [ids, reason],
+      [ids, reason, jobId],
     );
-    return { cancelled_ids: r.rows.map((x) => x.id) };
+    if (r.rows.length > 0) return { cancelled_ids: r.rows.map((x) => x.id) };
+    const job = await tx.query<{ status: string }>(`SELECT status FROM jobs WHERE id = $1`, [jobId]);
+    return { cancelled_ids: [], status: job.rows[0]?.status ?? null };
   });
 }
 

@@ -28,7 +28,7 @@ import {
   parseSearch,
   parseTagWrite,
 } from "../admin/src/lib/tool-result.ts";
-import { fmtAgo, fmtDue, fmtInt, fmtUsd, lastSegment } from "../admin/src/lib/format.ts";
+import { appIdEnd, fmtAgo, fmtDue, fmtInt, fmtUsd, lastSegment } from "../admin/src/lib/format.ts";
 import { capUse } from "../admin/src/admin-types.ts";
 
 describe("route", () => {
@@ -461,4 +461,11 @@ describe("a due date on screen", () => {
       if (tz === undefined) delete process.env.TZ; else process.env.TZ = tz;
     }
   });
+});
+
+// Value: protects=telling apps apart in "Who uses the brain"; fails_when=two apps that chose one name read the same.
+it("two apps with the same name show different id endings; a key's own name needs none", () => {
+  expect(appIdEnd("memrain_cl_aaaaaa111111", "Desk Agent")).toBe("id …111111");
+  expect(appIdEnd("memrain_cl_aaaaaa222222", "Desk Agent")).toBe("id …222222");
+  expect(appIdEnd("laptop", "laptop")).toBeUndefined();
 });

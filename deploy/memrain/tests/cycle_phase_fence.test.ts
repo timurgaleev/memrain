@@ -23,6 +23,15 @@ import {
   PhaseStoppedError,
   runInPhaseContext,
 } from "../src/core/cycle/phase-context.ts";
+import { Storage } from "../src/core/storage.ts";
+import { putPage } from "../src/core/pages.ts";
+import { extractAll } from "../src/core/extract.ts";
+import { reconcilePageMirrors } from "../src/core/page-index.ts";
+import { timelineAnchorPhase } from "../src/core/timeline-anchor.ts";
+import { extractMeetingTimelinePhase } from "../src/core/timeline-meetings.ts";
+import { autoThinkPhase } from "../src/core/synthesis/auto-think.ts";
+import { proposeTakesPhase } from "../src/core/synthesis/takes.ts";
+import { reflectionsPhase } from "../src/core/synthesis/reflections.ts";
 import { NOOP_PROGRESS } from "../src/core/output/progress.ts";
 
 const MIGRATIONS_DIR = join(import.meta.dir, "../src/core/migrations");
@@ -171,6 +180,59 @@ describe("cycle phases stop when their run no longer owns them", () => {
       expect(Number(s.rows[0]!.salience)).toBeCloseTo(0.5);
     } finally {
       hb.stop();
+    }
+  });
+
+  // Value: protects=a run that lost its lock writes nothing more, whichever phase it is in; fails_when=one of these loops loses its stop check; why_new=only the embed loop was covered; seam=injected models
+  it("a run that no longer owns the lock writes nothing, in every writing loop", async () => {
+    const storage = new Storage(engine);
+    const modelId = "eu.anthropic.claude-sonnet-4-6";
+    const usage = { inputTokens: 10, outputTokens: 10 };
+    const text = "Kept weighing the deadline with the team, again and again. ".repeat(12);
+    for (let i = 1; i <= 3; i++) {
+      await putPage(storage, { slug: `talks/t-${i}`, type: "note", title: `Talk ${i}`, markdown_body: text, source_id: "default" });
+    }
+    await putPage(storage, {
+      slug: "meetings/2026-01-05-plan", type: "meeting", title: "Plan", markdown_body: text, source_id: "default",
+      compiled_truth: { date: "2026-01-05" },
+    });
+    await reconcilePageMirrors(storage, { embedFn: async () => VEC });
+    await engine.query(`UPDATE documents SET effective_date = '2026-01-05', effective_date_source = 'filename', entities_extracted_at = NULL`);
+    await engine.query(`UPDATE pages SET title = title || ' two'`);
+    const counts = async () => (await engine.query(
+      `SELECT (SELECT count(*)::int FROM pages) AS pages, (SELECT count(*)::int FROM timeline_events) AS events,
+              (SELECT count(*)::int FROM synth_takes) AS takes, (SELECT count(*)::int FROM synth_failures) AS failures,
+              (SELECT count(*)::int FROM documents WHERE entities_extracted_at IS NOT NULL) AS extracted,
+              (SELECT count(*)::int FROM documents WHERE frontmatter->>'page_title' LIKE '% two') AS mirrored`,
+    )).rows[0];
+    const before = await counts();
+    const loops: Record<string, () => Promise<unknown>> = {
+      extract: () => extractAll(storage),
+      "mirror-pages": () => reconcilePageMirrors(storage, { embedFn: async () => VEC }),
+      "timeline-anchor": () => timelineAnchorPhase(storage),
+      "timeline-meetings": () => extractMeetingTimelinePhase(storage),
+      "auto-think": () => autoThinkPhase(storage, {
+        questions: ["What about the deadline?"], embedFn: null, cooldownHours: 0,
+        sonnetFn: async () => ({ text: JSON.stringify({ answer: "Weighed.", citations: [], gaps: [] }), modelId, usage }),
+      }),
+      takes: () => proposeTakesPhase(engine, { llmFn: async () => ({ text: "not json", modelId }) }),
+      reflections: () => reflectionsPhase(storage, { sonnetFn: async () => ({ text: "[]", modelId, usage }) }),
+    };
+    const saved = { a: process.env.MEMRAIN_TIMELINE_ANCHOR, m: process.env.MEMRAIN_MEETING_TIMELINE };
+    process.env.MEMRAIN_TIMELINE_ANCHOR = "1";
+    process.env.MEMRAIN_MEETING_TIMELINE = "1";
+    try {
+      const ended: Record<string, string> = {};
+      for (const [name, run] of Object.entries(loops)) {
+        const ctx = { signal: new AbortController().signal, fence: async () => false };
+        ended[name] = await runInPhaseContext(ctx, () => run().then(() => "ran on", (e: unknown) => String((e as Error).message)));
+      }
+      expect(ended).toEqual(Object.fromEntries(Object.keys(loops).map((n) => [n, "phase stopped: lock_stolen"])));
+      expect(await counts()).toEqual(before);
+    } finally {
+      for (const [k, v] of [["MEMRAIN_TIMELINE_ANCHOR", saved.a], ["MEMRAIN_MEETING_TIMELINE", saved.m]] as const) {
+        if (v === undefined) delete process.env[k]; else process.env[k] = v;
+      }
     }
   });
 

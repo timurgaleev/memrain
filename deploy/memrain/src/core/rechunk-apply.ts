@@ -2,7 +2,7 @@ import type { Storage } from "./storage.ts";
 import { BedrockRuntimeClient } from "@aws-sdk/client-bedrock-runtime";
 import type { Engine } from "./engine/interface.ts";
 import { indexDocument, type EmbedFn } from "./indexer.ts";
-import { indexCodeDocument } from "./indexer-code.ts";
+import { IncompleteParseError, indexCodeDocument } from "./indexer-code.ts";
 import { EmbedSpendCap } from "./code-embed.ts";
 import { embedText } from "./embedding.ts";
 import { bedrockClientConfig, embedTimeoutMs } from "./llm/gateway.ts";
@@ -61,7 +61,7 @@ export async function applyRechunkPlan(storage: Storage, opts: RechunkOptions, p
           embedCap: new EmbedSpendCap(Number.POSITIVE_INFINITY) });
         if (result.skipped) {
           skipped.push({ document_id: target.document_id, reason: "unsupported_code" });
-          break;
+          continue;
         }
       } else {
         await indexDocument(storage, { sourcePath: target.source_path, text: input.text,
@@ -72,6 +72,11 @@ export async function applyRechunkPlan(storage: Storage, opts: RechunkOptions, p
       }
       completed.push(target.document_id);
     } catch (error) {
+      // One file that cannot be read as code keeps its old chunks; the rest of the batch goes on.
+      if (error instanceof IncompleteParseError) {
+        skipped.push({ document_id: target.document_id, reason: "parse_incomplete" });
+        continue;
+      }
       skipped.push({ document_id: target.document_id, reason: error instanceof OperationError ? error.code : "target_failed" });
       break;
     } finally {

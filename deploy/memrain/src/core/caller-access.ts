@@ -100,3 +100,12 @@ export async function resolveCallerAccess(engine: () => Pick<Engine, "query">, a
   }
   return { owner: callerIsOwner(isPublic ? undefined : auth, brain), brain };
 }
+
+/**
+ * A write into an owner-only source by somebody who may never read it. On a
+ * brain of one person an unbound key is that person's own, so a key that only
+ * captures keeps working there.
+ */
+export function ownerOnlyWriteClosed(access: CallerAccess, writeSource: string | undefined): boolean {
+  return !access.owner && writeSource !== undefined && access.brain?.serves.several === true && access.brain.ownerOnlySources.includes(writeSource);
+}

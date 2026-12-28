@@ -31,11 +31,10 @@ export function normalizeIssuer(raw: string): string {
   if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error("memrain connect: --issuer must be http or https");
   if (url.username || url.password || url.search || url.hash) throw new Error("memrain connect: --issuer takes no credentials, query or fragment");
   // The origin is printed into shell lines and a TOML file: a host name, an IPv4 or a bracketed IPv6 only.
-  if (!/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$|^\[[0-9a-f:.]+\]$/i.test(url.hostname)) {
+  if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$|^\[[0-9a-f:.]+\]$/i.test(url.hostname)) {
     throw new Error(`memrain connect: --issuer has an unusable host name (${JSON.stringify(url.hostname)})`);
   }
-  const path = url.pathname.replace(/\/+$/, "");
-  if (path !== "" && path !== "/mcp") throw new Error("memrain connect: --issuer is the server's origin, e.g. https://brain.example.com");
+  if (!/^(?:\/mcp)?\/*$/.test(url.pathname)) throw new Error("memrain connect: --issuer is the server's origin, e.g. https://brain.example.com");
   return url.origin;
 }
 

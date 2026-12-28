@@ -9,6 +9,7 @@
  * - `filterHint`: the query names a date the time parser could not turn into a
  *   range, and no since/until was passed: suggest the filter.
  */
+import { foldAccents } from "./accent-fold.ts";
 import { RELAXED_STOPWORDS } from "./keyword.ts";
 import { parseQueryTimeRange } from "./time-range.ts";
 
@@ -46,8 +47,8 @@ function holdsWordStart(hay: string, term: string): boolean {
 
 /** Content words of `query` that none of `rows` holds (every word when there are no rows). */
 export function missingFromResults(query: string, rows: ReadonlyArray<{ content?: string | null; title?: string | null }>): string[] {
-  const hays = rows.map((r) => `${r.title ?? ""}\n${r.content ?? ""}`.normalize("NFKC").toLowerCase());
-  return queryContentTerms(query).filter((t) => !hays.some((h) => holdsWordStart(h, t)));
+  const hays = rows.map((r) => `${r.title ?? ""}\n${r.content ?? ""}`.normalize("NFKC")).map((h) => foldAccents(h).toLowerCase());
+  return queryContentTerms(query).filter((t) => !hays.some((h) => holdsWordStart(h, foldAccents(t))));
 }
 
 const DATE_WORDS = /\b(?:199\d|20[0-3]\d|q[1-4]|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?|today|yesterday|ago|(?:last|this|past|next) (?:week|month|quarter|year))\b/i;

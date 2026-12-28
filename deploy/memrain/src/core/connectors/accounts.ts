@@ -244,7 +244,7 @@ export interface AccountPage {
   next_cursor: string | null;
 }
 
-const ACCOUNT_CURSOR_RE = /^([01])\|([0-9][0-9 :.+\-T]{9,40})\|([0-9a-f-]{36})$/;
+const ACCOUNT_CURSOR_RE = /^([01])\|(\d[0-9 :.+\-T]{9,40})\|([0-9a-f-]{36})$/;
 
 function accountCursor(raw: string | null | undefined): { member: boolean; at: string; id: string } | null {
   if (!raw) return null;
@@ -366,6 +366,8 @@ export interface StoredCredential {
   tokens: TokenSet;
   scopes: string[];
   expiresAt: string | null;
+  /** The consent it came from (`created_at`, to the microsecond): a reconnect restarts it, a refresh keeps it. */
+  grant: string;
 }
 
 function parseTokens(text: string): TokenSet {
@@ -426,6 +428,8 @@ export async function renewCredential(
     expiresAt: Date | null;
     /** The OAuth client that renewed the tokens: stored only while the account is still pinned to it (or to none). */
     issuedBy?: string;
+    /** The grant that was renewed (StoredCredential.grant): a reconnect since then stored a newer one, which stays. */
+    grant?: string;
   },
 ): Promise<boolean> {
   if (typeof tokens.access_token !== "string" || tokens.access_token === "") {
@@ -452,8 +456,8 @@ export async function renewCredential(
     const r = await tx.query(
       // scope: operator-only the sync worker renews the credential of the account it is running
       `UPDATE connector_credentials SET kek_id = $2, nonce = $3, ciphertext = $4, expires_at = $5, updated_at = NOW()
-        WHERE account_id = $1 RETURNING account_id`,
-      [account.id, sealed.kek_id, sealed.nonce, sealed.ciphertext, opts.expiresAt?.toISOString() ?? null],
+        WHERE account_id = $1 AND ($6::text IS NULL OR created_at = $6::text::timestamptz) RETURNING account_id`,
+      [account.id, sealed.kek_id, sealed.nonce, sealed.ciphertext, opts.expiresAt?.toISOString() ?? null, opts.grant ?? null],
     );
     return r.rows.length > 0;
   });
@@ -476,9 +480,10 @@ export async function readCredential(
     ciphertext: string;
     scopes: string[];
     expires_at: Date | string | null;
+    grant_at: string;
   }>(
     // scope: operator-only the sync worker and operator disconnect open a credential; no member request reads one
-    `SELECT a.provider, c.kek_id, c.nonce, c.ciphertext, c.scopes, c.expires_at
+    `SELECT a.provider, c.kek_id, c.nonce, c.ciphertext, c.scopes, c.expires_at, c.created_at::text AS grant_at
        FROM connector_credentials c JOIN connector_accounts a ON a.id = c.account_id
       WHERE c.account_id = $1`,
     [accountId],
@@ -490,7 +495,7 @@ export async function readCredential(
     opts.echo.set(tokens.access_token, "connector-token");
     if (tokens.refresh_token) opts.echo.set(tokens.refresh_token, "connector-token");
   }
-  return { tokens, scopes: [...(row.scopes ?? [])], expiresAt: iso(row.expires_at) };
+  return { tokens, scopes: [...(row.scopes ?? [])], expiresAt: iso(row.expires_at), grant: row.grant_at };
 }
 
 export interface CredentialMeta {

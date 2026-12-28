@@ -35,6 +35,7 @@ import { fenceAsData, sanitizeForPrompt } from "../llm/sanitize.ts";
 import { liveEndpointSql, SINGLE_VALUE_LINK_TYPES } from "../links.ts";
 import { modelReadablePageSql } from "../model-read-opt-out.ts";
 import { ownerSourceSql } from "./enrich-thin.ts";
+import { phaseFenceCheck } from "../cycle/phase-context.ts";
 
 export const EDGE_CONTRADICTIONS_ROLE = "edge-contradictions";
 export const EDGE_CONTRADICTIONS_PROMPT_VERSION = "v1";
@@ -146,20 +147,41 @@ async function subjectBatch(engine: Engine, after: [string, string, string] | nu
 type SubjectKey = [string, string, string];
 const CURSOR_KEY = "edge_contradictions.cursor";
 const keyOf = (s: Subject): SubjectKey => [s.sourceId, s.slug, s.linkType];
-/** Byte order, as the scan's COLLATE "C" sorts. */
+/** UTF-8 byte order, as the scan's COLLATE "C" sorts; a plain string compare goes by UTF-16 units. */
 const compareKeys = (a: SubjectKey, b: SubjectKey): number => {
-  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i]! < b[i]! ? -1 : 1;
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return Buffer.compare(Buffer.from(a[i]!), Buffer.from(b[i]!));
   return 0;
 };
 
-async function readCursor(engine: Engine): Promise<SubjectKey | null> {
+async function readCursor(engine: Engine): Promise<{ key: SubjectKey | null; raw: string | null }> {
   const r = await engine.query<{ value: string }>(`SELECT value FROM config WHERE key = $1`, [CURSOR_KEY]);
+  const raw = r.rows[0]?.value ?? null;
   try {
-    const v = JSON.parse(r.rows[0]?.value ?? "null") as unknown;
-    return Array.isArray(v) && v.length === 3 && v.every((x) => typeof x === "string") ? (v as SubjectKey) : null;
+    const v = JSON.parse(raw ?? "null") as unknown;
+    return { raw, key: Array.isArray(v) && v.length === 3 && v.every((x) => typeof x === "string") ? (v as SubjectKey) : null };
   } catch {
-    return null;
+    return { raw, key: null };
   }
+}
+
+/**
+ * What renamePage (core/pages.ts) puts before the evidence hash of a renamed
+ * page's verdicts: the hash holds the old name.
+ */
+const MOVED = "moved:";
+
+/** Gives each renamed pair's latest verdict the hash its evidence has now, so it is not judged, or shown, again. */
+async function adoptMoved(engine: Engine, found: ReadonlyArray<{ s: Subject; pairs: Pair[] }>): Promise<void> {
+  const rows = found.flatMap(({ s, pairs }) => pairs.map((p) => [s.slug, s.linkType, p.a.target, p.b.target, p.hash] as const));
+  await engine.query(
+    `UPDATE edge_contradiction_proposals e SET evidence_hash = w.hash
+       FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[]) AS w(subject, type, x, y, hash)
+      WHERE e.id = (SELECT m.id FROM edge_contradiction_proposals m
+                     WHERE m.subject_slug = w.subject AND m.link_type = w.type AND m.a_slug = LEAST(w.x, w.y) AND m.b_slug = GREATEST(w.x, w.y)
+                       AND m.evidence_hash LIKE '${MOVED}%' ORDER BY m.id DESC LIMIT 1)
+        AND NOT EXISTS (SELECT 1 FROM edge_contradiction_proposals k WHERE k.evidence_hash = w.hash)`,
+    [0, 1, 2, 3, 4].map((i) => rows.map((r) => r[i]!)),
+  );
 }
 
 /**
@@ -172,7 +194,7 @@ async function readCursor(engine: Engine): Promise<SubjectKey | null> {
 async function findSubjects(engine: Engine): Promise<{ subjects: Array<{ s: Subject; fresh: Pair[] }>; skippedKnown: number }> {
   const subjects: Array<{ s: Subject; fresh: Pair[] }> = [];
   let skippedKnown = 0;
-  const start = await readCursor(engine);
+  const { key: start, raw: startRaw } = await readCursor(engine);
   let after = start;
   let wrapped = start === null;
   let scanned = 0;
@@ -181,6 +203,7 @@ async function findSubjects(engine: Engine): Promise<{ subjects: Array<{ s: Subj
   while (!done && subjects.length < MAX_SUBJECTS && scanned < EDGE_SCAN.maxScanned) {
     const batch = await subjectBatch(engine, after);
     const withPairs = batch.map((s) => ({ s, pairs: pairsOf(s) }));
+    if (batch.length > 0) await adoptMoved(engine, withPairs);
     const judged = batch.length === 0 ? { rows: [] } : await engine.query<{ evidence_hash: string }>(
       `SELECT evidence_hash FROM edge_contradiction_proposals
         WHERE evidence_hash = ANY($1::text[]) AND (verdict <> 'failed' OR attempts >= $2)`,
@@ -208,10 +231,11 @@ async function findSubjects(engine: Engine): Promise<{ subjects: Array<{ s: Subj
     }
   }
   if (last !== null) {
+    // Only over the value this run started from: a run that finished meanwhile keeps its place.
     await engine.query(
       `INSERT INTO config (key, value, updated_at) VALUES ($1, $2, now())
-       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
-      [CURSOR_KEY, JSON.stringify(last)],
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now() WHERE config.value = $3::text`,
+      [CURSOR_KEY, JSON.stringify(last), startRaw],
     );
   }
   return { subjects, skippedKnown };
@@ -316,11 +340,12 @@ async function run(engine: Engine, opts: EdgeContradictionsOptions, env: NodeJS.
     // MAX_ATTEMPTS. A call that failed (an outage, a timeout) is no answer and counts nothing.
     const failed = (p: Pair) => engine.query(
       `INSERT INTO edge_contradiction_proposals (subject_slug, link_type, a_slug, b_slug, evidence_hash, verdict, model_id)
-       VALUES ($1, $2, $3, $4, $5, 'failed', $6)
+       VALUES ($1, $2, LEAST($3, $4), GREATEST($3, $4), $5, 'failed', $6)
        ON CONFLICT (subject_slug, link_type, a_slug, b_slug, evidence_hash)
        DO UPDATE SET attempts = edge_contradiction_proposals.attempts + 1 WHERE edge_contradiction_proposals.verdict = 'failed'`,
       [s.slug, s.linkType, p.a.target, p.b.target, p.hash, modelId],
     );
+    await phaseFenceCheck();
     if (verdict === null) {
       if (!threw) for (const p of fresh) await failed(p);
       result.errors.push(`${s.slug}: ${failure}`);
@@ -337,11 +362,22 @@ async function run(engine: Engine, opts: EdgeContradictionsOptions, env: NodeJS.
         const conflict = v.conflict && v.confidence >= MIN_CONFIDENCE;
         await engine.query(
           `INSERT INTO edge_contradiction_proposals (subject_slug, link_type, a_slug, b_slug, evidence_hash, verdict, confidence, model_id)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+           VALUES ($1, $2, LEAST($3, $4), GREATEST($3, $4), $5, $6, $7, $8)
            ON CONFLICT (subject_slug, link_type, a_slug, b_slug, evidence_hash)
            DO UPDATE SET verdict = EXCLUDED.verdict, confidence = EXCLUDED.confidence, model_id = EXCLUDED.model_id, created_at = now()
            WHERE edge_contradiction_proposals.verdict = 'failed'`,
           [s.slug, s.linkType, p.a.target, p.b.target, p.hash, conflict ? "conflict" : "compatible", v.confidence, modelId],
+        );
+        // The answer over the older evidence is out of date, unless another source still records the same two links.
+        await engine.query(
+          // scope: operator-only the owner's review list
+          `UPDATE edge_contradiction_proposals SET status = 'dismissed', reviewed_at = now()
+            WHERE subject_slug = $1 AND link_type = $2 AND a_slug = LEAST($3, $4) AND b_slug = GREATEST($3, $4) AND evidence_hash <> $5
+              AND verdict = 'conflict' AND status = 'open'
+              AND (SELECT count(*) FROM (SELECT 1 ${LIVE_LINKS_SQL}
+                     AND l.source_slug = $1 AND l.type = $2 AND l.target_slug IN ($3, $4)
+                   GROUP BY l.source_id HAVING count(DISTINCT l.target_slug) = 2) sources) <= 1`,
+          [s.slug, s.linkType, p.a.target, p.b.target, p.hash],
         );
         if (conflict) result.conflicts++;
         else result.compatible++;

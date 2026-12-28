@@ -13,7 +13,7 @@
  */
 import { readFileSync } from "node:fs";
 import postgres, { type Sql } from "postgres";
-import type { Engine, PoolerMode, QueryResult } from "./interface.ts";
+import type { Engine, PoolerMode, QueryResult, ServerNotice } from "./interface.ts";
 import { poolerMigrationRefused } from "./direct.ts";
 import { assertCallerMemberEnabled, needsMemberCheck } from "../member-write-guard.ts";
 
@@ -119,8 +119,8 @@ export function buildPostgresOptions(opts: PostgresEngineOptions) {
         ...appName,
         ...(opts.role ? { role: opts.role } : {}),
       },
-    // Suppress the default debug logger; we route via the cycle / progress
-    // channels instead.
+    // Suppress the default debug logger: only a statement that asks hears its
+    // notices (PostgresEngine.exec).
     onnotice: () => {},
   };
 }
@@ -139,7 +139,23 @@ export class PostgresEngine implements Engine {
     }
     this.opts = opts;
     if (opts.pooler) this.pooler = opts.pooler;
-    this.sql = postgres(opts.url, buildPostgresOptions(opts));
+    this.sql = postgres(opts.url, { ...buildPostgresOptions(opts), onnotice: (n) => this.onNotice?.(n) });
+  }
+
+  /** postgres-js takes one notice handler for the whole pool, so a statement that listens sets it while it runs. */
+  private onNotice: ((notice: ServerNotice) => void) | undefined;
+
+  private async hearing(onNotice: ((notice: ServerNotice) => void) | undefined, run: () => Promise<unknown>): Promise<void> {
+    if (!onNotice) {
+      await run();
+      return;
+    }
+    this.onNotice = onNotice;
+    try {
+      await run();
+    } finally {
+      this.onNotice = undefined;
+    }
   }
 
   /** The options handed to postgres-js. */
@@ -181,11 +197,11 @@ export class PostgresEngine implements Engine {
     return { rows: Array.from(r) as T[] };
   }
 
-  async exec(sql: string): Promise<void> {
+  async exec(sql: string, onNotice?: (notice: ServerNotice) => void): Promise<void> {
     // `simple()` switches the protocol to "simple query" so multi-statement
     // SQL (BEGIN; ...; COMMIT) executes as one round trip — that matches
     // PGLite's `exec()` semantics.
-    await this.sql.unsafe(sql).simple();
+    await this.hearing(onNotice, () => this.sql.unsafe(sql).simple());
   }
 
   async close(): Promise<void> {
@@ -211,8 +227,8 @@ export class PostgresEngine implements Engine {
           const r = await sql.unsafe<U[]>(text, params as never[]);
           return { rows: Array.from(r) as U[] };
         },
-        async exec(text: string): Promise<void> {
-          await sql.unsafe(text).simple();
+        exec: async (text: string, onNotice?: (notice: ServerNotice) => void): Promise<void> => {
+          await this.hearing(onNotice, () => sql.unsafe(text).simple());
         },
         async close() {
           /* noop — outer .end() owns the connection */

@@ -11,9 +11,9 @@ import { bodyOptsOut, pageOptOutSql } from "./model-read-opt-out.ts";
 import type { Storage } from "./storage.ts";
 import { createHash } from "node:crypto";
 import { pageEntityHints } from "./facts-extract-hints.ts";
-import { addFact, isClaimWithdrawn } from "./facts.ts";
+import { addFact, isClaimWithdrawn, narrowClaimCopies } from "./facts.ts";
 import { DEFAULT_FACT_KIND } from "./facts-decay.ts";
-import { sanitizeForPrompt } from "./llm/sanitize.ts";
+import { fenceAsData, sanitizeForPrompt } from "./llm/sanitize.ts";
 import {
   calendarDay,
   DATE_GROUNDING_BLOCK,
@@ -81,6 +81,12 @@ export type FactKind = (typeof FACT_KINDS)[number];
 /** Who asserted a claim (mig130 `entity_facts.attributed_to`). */
 export const FACT_ATTRIBUTIONS = ["user", "assistant", "other"] as const;
 export type FactAttribution = (typeof FACT_ATTRIBUTIONS)[number];
+
+/** Bedrock Converse stop reasons for an answer the model declined to give. */
+const DECLINED_STOP_REASONS: ReadonlySet<string> = new Set(["content_filtered", "guardrail_intervened", "refusal"]);
+
+/** Resolver stages that name an existing page exactly (no prefix, name-variant or fuzzy guess). */
+const EXACT_RESOLVE_STAGES: ReadonlySet<string> = new Set(["redirect", "exact", "alias", "exact_tail"]);
 
 export interface ExtractedFact {
   fact: string;
@@ -490,8 +496,9 @@ export function parseFactsResponse(
  *  1.3K-1.4K tokens and some pass 2K, more for German or Russian text. A cut
  *  answer keeps only the facts that closed before the cut, so the cap leaves
  *  room for the largest; Bedrock bills only the tokens produced. A truncated
- *  call that holds fewer than ten complete facts is retried once at double
- *  this — but only when the caller says the retry fits its budget. */
+ *  call that holds fewer than ten complete facts gets one more call at double
+ *  this, for the facts it did not reach — but only when the caller says that
+ *  call fits its budget. */
 export const DEFAULT_EXTRACTION_MAX_TOKENS = 4000;
 
 export interface ExtractTurnOptions {
@@ -600,6 +607,18 @@ export function buildExtractorUserMessage(
 }
 
 /**
+ * What a cut answer is asked next: only the facts it had not reached. The ones
+ * that closed are listed as data, since their words come from the page.
+ */
+function resumeAfter(facts: readonly ExtractedFact[]): string {
+  return "\n\nYour last answer to this was cut short. The facts below are already saved: do not repeat them. " +
+    `Return only the facts still missing, at most ${MAX_FACTS_PER_TURN - facts.length}, in the same JSON shape, or {"facts":[]} when none is missing.\n` +
+    fenceAsData(JSON.stringify(facts.map((f) => f.fact)));
+}
+/** Tokens of `resumeAfter`'s own words, on top of the facts it lists. */
+const RESUME_PROMPT_TOKENS = 100;
+
+/**
  * Extract facts from one conversation turn. Sanitizes + DATA-fences the
  * untrusted turn, calls the model, parses. Returns the usage so the caller's
  * BudgetTracker can price the call. Throws on a model error — the caller's loop
@@ -621,8 +640,8 @@ export async function extractFactsFromTurn(
     ...(opts.document ? { document: opts.document } : {}),
   });
   const maxTokens = opts.maxTokens ?? DEFAULT_EXTRACTION_MAX_TOKENS;
-  const call = (cap: number) =>
-    fn({ system: opts.document ? DOCUMENT_EXTRACTOR_SYSTEM : EXTRACTOR_SYSTEM, user, maxTokens: cap });
+  const call = (cap: number, more = "") =>
+    fn({ system: opts.document ? DOCUMENT_EXTRACTOR_SYSTEM : EXTRACTOR_SYSTEM, user: user + more, maxTokens: cap });
 
   let resp = await call(maxTokens);
   let usage = resp.usage;
@@ -635,17 +654,19 @@ export async function extractFactsFromTurn(
     r.stopReason === STOP_REASON_MAX_TOKENS ? closeCutFactsArray(r.text) : null;
   let parsed = parseFactsResponse(cutOf(resp) ?? resp.text);
   // A response the output cap cut short is NOT authoritative: the JSON never
-  // closes, and only the facts that closed before the cut can be read. Retry
-  // once with double the room — unless the cut answer already holds every
+  // closes, and only the facts that closed before the cut can be read. Ask once
+  // more with double the room, for the rest when some closed — unless the cut answer already holds every
   // fact the parser keeps — but the caller only pre-flighted ONE call against
   // its USD cap, so the second call has to clear that same cap first. Either
   // way, say so out loud rather than pretending the page had nothing to say.
   if (resp.stopReason === STOP_REASON_MAX_TOKENS && parsed.facts.length < MAX_FACTS_PER_TURN) {
     const retryCap = maxTokens * 2;
-    // The retry replays the identical prompt, so its input is the first call's
-    // actual input; only the output is open-ended, and `retryCap` bounds it.
+    const done = parsed.facts;
+    // The retry replays the prompt, so its input is the first call's actual
+    // input plus the facts it is told to skip (never more than the first
+    // answer); only the output is open-ended, and `retryCap` bounds it.
     const projected: SonnetUsage = {
-      inputTokens: usage.inputTokens * 2,
+      inputTokens: usage.inputTokens * 2 + (done.length > 0 ? usage.outputTokens + RESUME_PROMPT_TOKENS : 0),
       outputTokens: usage.outputTokens + retryCap,
     };
     if (opts.canAffordRetry?.(projected) ?? false) {
@@ -653,16 +674,22 @@ export async function extractFactsFromTurn(
         `[facts-extract] WARN: extractor output truncated at maxTokens=${maxTokens} ` +
           `(model=${resp.modelId}); retrying once at ${retryCap}\n`,
       );
-      const retry = await call(retryCap);
+      const retry = await call(retryCap, done.length > 0 ? resumeAfter(done) : "");
       // Both calls were paid for — the caller's BudgetTracker prices the sum.
       usage = {
         inputTokens: usage.inputTokens + retry.usage.inputTokens,
         outputTokens: usage.outputTokens + retry.usage.outputTokens,
       };
       const retryParsed = parseFactsResponse(cutOf(retry) ?? retry.text);
-      // A retry that yields fewer facts than the first reply, cut or not, keeps
-      // the first reply's: both were paid for.
-      if (retryParsed.facts.length >= parsed.facts.length) {
+      if (done.length > 0) {
+        // The first reply's facts stand whatever the second one holds: both were paid for.
+        const known = new Set(done.map((f) => f.fact));
+        parsed = {
+          ...parsed,
+          facts: [...done, ...retryParsed.facts.filter((f) => !known.has(f.fact))].slice(0, MAX_FACTS_PER_TURN),
+          junk_skipped: parsed.junk_skipped + retryParsed.junk_skipped,
+        };
+      } else {
         resp = retry;
         parsed = retryParsed;
       }
@@ -757,7 +784,7 @@ function namesOwner(f: ExtractedFact, owner: string, label: string | undefined):
   if (e === owner) return true;
   if (f.attributed_to !== "user" || !label || GENERIC_OWNER_LABELS.has(label.trim().toLowerCase())) return false;
   const full = label.trim().toLowerCase();
-  return e === full || e === full.replace(/\s*<[^<>]*>$/, "");
+  return e === full || e === full.replace(/(?<!\s)\s*<[^<>]*>$/, "");
 }
 
 /**
@@ -997,6 +1024,7 @@ export async function writeExtractedFacts(
         stale += 1;
         continue;
       }
+      if (keepPrivate && r.id !== null) await narrowClaimCopies(storage.engine(), r.id);
       if (r.inserted) written += 1;
       if (r.inserted && r.id !== null) factIds.push(r.id);
     } catch (e) {
@@ -1036,9 +1064,6 @@ async function gateHeldFirst(
   }
   return { order: [...held, ...passed], passed: new Set(passed) };
 }
-
-/** Resolver stages that name an existing page exactly (no prefix, name-variant or fuzzy guess). */
-const EXACT_RESOLVE_STAGES: ReadonlySet<string> = new Set(["redirect", "exact", "alias", "exact_tail"]);
 
 /**
  * Slots by planned index for facts about a live person page named exactly
@@ -1271,9 +1296,6 @@ export interface DeclinedRange {
   start: number;
   end: number;
 }
-
-/** Bedrock Converse stop reasons for an answer the model declined to give. */
-const DECLINED_STOP_REASONS: ReadonlySet<string> = new Set(["content_filtered", "guardrail_intervened", "refusal"]);
 
 /** Below this many characters a declined window is not split again. */
 const MIN_SPLIT_CHARS = 400;

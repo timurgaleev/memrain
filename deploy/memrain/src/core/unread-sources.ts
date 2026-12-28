@@ -25,13 +25,13 @@
 import type { Engine } from "./engine/interface.ts";
 import { effectiveReadSourceIds } from "./auth-info.ts";
 import { readBrainAccess } from "./caller-access.ts";
-import { legacyGrantFromRow, OAuthProvider, oauthGrantFromRow, oauthGrantSelect, patGrantView, patSelect, type GrantActor, type VerifierColumns } from "./oauth-provider.ts";
+import { legacyGrantFromRow, OAuthProvider, patGrantView, patSelect, type GrantActor, type VerifierColumns } from "./oauth-provider.ts";
 import { clientGrant } from "./read-shared.ts";
 import { MEMBER_ROWS_SELECT, memberAccessFrom, memberRequired, throughMember, type MemberRow } from "./members.ts";
 import { federatedScopeFrom } from "./sources.ts";
 import { heldByMember } from "./member-sources.ts";
 import { assertLegacyListsWritable } from "./collection-holders.ts";
-import { COLLECTION_ROWS_JSON, collectionReadSet, collectionRowsFrom, withCollectionReads, type CollectionRows } from "./collection-access.ts";
+import { COLLECTION_ROWS_JSON, collectionReadSet, collectionRowsFrom, withCollectionReads } from "./collection-access.ts";
 
 export const PRIVATE_OK_PREFIX = "sources.private_ok.";
 

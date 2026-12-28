@@ -11,6 +11,7 @@ import { storageEngines } from "./helpers/storage-engines.ts";
 import { addFact } from "../src/core/facts.ts";
 import { putPage } from "../src/core/pages.ts";
 import { registerSource } from "../src/core/sources.ts";
+import { renderFactsFence } from "../src/core/facts-fence.ts";
 import { addTimelineEvent } from "../src/core/timeline.ts";
 import { addLink } from "../src/core/links.ts";
 import type { MemberActor } from "../src/core/members.ts";
@@ -339,6 +340,14 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     expect(holds).not.toContain("Porto secret excerpt");
     expect(holds).toContain("member_personal_source");
     expect(rows).not.toContain("held Porto fact");
+    for (const [claim, by] of [["alice's own Porto row", "member:alice"], ["an agent's Porto row", "client:bot"]]) {
+      await putPage(db.storage, { slug: "notes/alice-table", source_id: "person-alice", written_by_principal: by!,
+        markdown_body: `# t\n\n${renderFactsFence([{ rowNum: 1, claim: claim!, confidence: 1, kind: "fact", active: true }])}\n` });
+    }
+    const proposals = await get("/admin/api/trust/proposals");
+    expect(proposals).toContain("notes/alice-table");
+    expect(proposals).toContain("member_personal_source");
+    expect(proposals).not.toContain("Porto row");
     await setOwnerReadsMembers(e, true);
     try {
       expect(await get("/admin/api/write-gate/holds?status=all")).toContain("Porto secret excerpt");

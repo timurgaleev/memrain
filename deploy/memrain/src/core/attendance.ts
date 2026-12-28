@@ -242,40 +242,44 @@ export type AttendeeResolution =
   | { status: "unmatched" }
   | { status: "skipped"; reason: "single_word" };
 
-/**
- * The one live `people/` page of `sourceId` that an entry names exactly.
- */
-export async function resolveAttendee(engine: Engine, e: AttendeeEntry, sourceId: string): Promise<AttendeeResolution> {
-  let rows: { slug: string }[];
-  if (e.email) {
-    rows = (await engine.query<{ slug: string }>(
-      `SELECT DISTINCT p.slug FROM pages p
-        WHERE p.source_id = $2 AND p.deleted_at IS NULL AND p.slug LIKE 'people/%'
-          AND (EXISTS (SELECT 1 FROM page_aliases pa WHERE pa.slug = p.slug AND pa.source_id = $2 AND pa.alias_norm = $1)
-               OR lower(btrim(p.compiled_truth->>'email')) = $1)
-        ORDER BY p.slug LIMIT 3`,
-      [e.email, sourceId],
-    )).rows;
-  } else {
-    // A person named with the parentheses ("Alex Kim (Jr.)") is that page, not the bare name's.
-    if (e.fullName) {
-      const full = await resolveAttendee(engine, { name: e.fullName }, sourceId);
-      if (full.status === "matched" || full.status === "ambiguous") return full;
-    }
-    const name = normalizeAlias(e.name);
-    if (!name.includes(" ")) return { status: "skipped", reason: "single_word" };
-    rows = (await engine.query<{ slug: string }>(
-      `SELECT DISTINCT p.slug FROM pages p
-        WHERE p.source_id = $2 AND p.deleted_at IS NULL AND p.slug LIKE 'people/%'
-          AND (EXISTS (SELECT 1 FROM page_aliases pa WHERE pa.slug = p.slug AND pa.source_id = $2 AND pa.alias_norm = $1)
-               OR lower(regexp_replace(btrim(coalesce(p.title, '')), '\\s+', ' ', 'g')) = $1)
-        ORDER BY p.slug LIMIT 3`,
-      [name, sourceId],
-    )).rows;
+/** The one live `people/` page of `sourceId` that each entry names exactly, in one read of its person pages for all of them. */
+async function resolveAttendees(engine: Engine, entries: readonly AttendeeEntry[], sourceId: string): Promise<AttendeeResolution[]> {
+  const emails = entries.flatMap((e) => e.email ?? []);
+  // A person named with the parentheses ("Alex Kim (Jr.)") is that page, not the bare name's.
+  const names = entries.flatMap((e) => (e.email ? [] : [e.fullName, e.name])).flatMap((n) => (n ? [normalizeAlias(n)] : [])).filter((n) => n.includes(" "));
+  const claims = new Map<string, Set<string>>();
+  if (emails.length + names.length > 0) {
+    const r = await engine.query<{ slug: string; field: "email" | "title" | "alias"; key: string }>(
+      `WITH people AS MATERIALIZED (
+         SELECT p.slug, lower(btrim(p.compiled_truth->>'email')) AS email,
+                lower(regexp_replace(btrim(coalesce(p.title, '')), '\\s+', ' ', 'g')) AS title
+           FROM pages p WHERE p.source_id = $1 AND p.deleted_at IS NULL AND p.slug LIKE 'people/%'
+       )
+       SELECT slug, 'email' AS field, email AS key FROM people WHERE email = ANY($2::text[])
+       UNION ALL
+       SELECT slug, 'title', title FROM people WHERE title = ANY($3::text[])
+       UNION ALL
+       SELECT pa.slug, 'alias', pa.alias_norm FROM page_aliases pa JOIN people USING (slug)
+        WHERE pa.source_id = $1 AND pa.alias_norm = ANY($2::text[] || $3::text[])
+       ORDER BY 1`,
+      [sourceId, emails, names],
+    );
+    for (const { slug, field, key } of r.rows) claims.set(`${field} ${key}`, (claims.get(`${field} ${key}`) ?? new Set()).add(slug));
   }
-  if (rows.length === 1) return { status: "matched", slug: rows[0]!.slug };
-  if (rows.length > 1) return { status: "ambiguous", candidates: rows.map((r) => r.slug) };
-  return { status: "unmatched" };
+  const resolve = (field: "email" | "title", key: string): AttendeeResolution => {
+    const slugs = [...new Set([...(claims.get(`${field} ${key}`) ?? []), ...(claims.get(`alias ${key}`) ?? [])])].sort();
+    if (slugs.length === 1) return { status: "matched", slug: slugs[0]! };
+    return slugs.length > 1 ? { status: "ambiguous", candidates: slugs.slice(0, 3) } : { status: "unmatched" };
+  };
+  const byName = (written: string): AttendeeResolution => {
+    const name = normalizeAlias(written);
+    return name.includes(" ") ? resolve("title", name) : { status: "skipped", reason: "single_word" };
+  };
+  return entries.map((e) => {
+    if (e.email) return resolve("email", e.email);
+    const full = e.fullName ? byName(e.fullName) : null;
+    return full?.status === "matched" || full?.status === "ambiguous" ? full : byName(e.name!);
+  });
 }
 
 export interface AttendancePlan {
@@ -297,8 +301,8 @@ export async function planAttendance(
 ): Promise<AttendancePlan> {
   const plan: AttendancePlan = { targets: [], ambiguous: 0, unmatched: 0, skipped: 0 };
   const targets = new Set<string>();
-  for (const e of extractAttendees(page.body, page.compiledTruth, { transcriptLike: isTranscriptLike(page) })) {
-    const r = await resolveAttendee(engine, e, page.sourceId);
+  const entries = extractAttendees(page.body, page.compiledTruth, { transcriptLike: isTranscriptLike(page) });
+  for (const r of await resolveAttendees(engine, entries, page.sourceId)) {
     if (r.status === "matched" && r.slug !== page.slug) targets.add(r.slug);
     else if (r.status === "ambiguous") plan.ambiguous++;
     else if (r.status === "unmatched") plan.unmatched++;
@@ -329,19 +333,17 @@ async function currentTargets(engine: Engine, slug: string, sourceId: string): P
 }
 
 /**
- * Replace the page's attendance links with `targets` (one transaction). With
- * `expectHash`, the page row is locked first and nothing is written (null)
- * unless its content is still the one the targets were planned from.
+ * Replace the page's attendance links with `targets` (one transaction). The
+ * page row is locked first and nothing is written (null) unless its content is
+ * still the one the targets were planned from (`expectHash`).
  */
-async function writeAttendance(engine: Engine, slug: string, sourceId: string, targets: readonly string[], expectHash?: string): Promise<{ added: number; removed: number } | null> {
+async function writeAttendance(engine: Engine, slug: string, sourceId: string, targets: readonly string[], expectHash: string): Promise<{ added: number; removed: number } | null> {
   return engine.transaction(async (tx) => {
-    if (expectHash !== undefined) {
-      const row = await tx.query<{ content_hash: string }>(
-        `SELECT content_hash FROM pages WHERE slug = $1 AND source_id = $2 AND deleted_at IS NULL FOR UPDATE`,
-        [slug, sourceId],
-      );
-      if (row.rows[0]?.content_hash !== expectHash) return null;
-    }
+    const row = await tx.query<{ content_hash: string }>(
+      `SELECT content_hash FROM pages WHERE slug = $1 AND source_id = $2 AND deleted_at IS NULL FOR UPDATE`,
+      [slug, sourceId],
+    );
+    if (row.rows[0]?.content_hash !== expectHash) return null;
     const del = await tx.query<{ source_slug: string }>(
       `DELETE FROM links
         WHERE origin_slug = $1 AND source_id = $2 AND target_slug = $1 AND type = 'attended' AND link_source = '${ATTENDANCE_LINK_SOURCE}'
@@ -367,17 +369,18 @@ async function writeAttendance(engine: Engine, slug: string, sourceId: string, t
 
 /**
  * Re-derive one page's attendance links after a write. A page that is not an
- * attendance origin (or stopped being one) keeps none.
+ * attendance origin (or stopped being one) keeps none. `contentHash` is that of
+ * the body given: a page written again meanwhile is left to that write.
  */
 export async function syncAttendanceForPage(
   engine: Engine,
-  page: { slug: string; type: string | null | undefined; body: string; compiledTruth: Record<string, unknown> | null | undefined; sourceId: string },
+  page: { slug: string; type: string | null | undefined; body: string; compiledTruth: Record<string, unknown> | null | undefined; sourceId: string; contentHash: string },
 ): Promise<{ added: number; removed: number }> {
   const targets = isAttendanceOrigin(page) && !(await connectorMapped(engine, page.slug, page.sourceId))
     ? (await planAttendance(engine, page)).targets
     : [];
   if (targets.length === 0 && (await currentTargets(engine, page.slug, page.sourceId)).length === 0) return { added: 0, removed: 0 };
-  return (await writeAttendance(engine, page.slug, page.sourceId, targets))!;
+  return (await writeAttendance(engine, page.slug, page.sourceId, targets, page.contentHash)) ?? { added: 0, removed: 0 };
 }
 
 export interface AttendanceBackfillItem {

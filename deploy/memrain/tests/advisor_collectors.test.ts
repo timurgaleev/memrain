@@ -107,13 +107,8 @@ describe("collectUsageShape", () => {
     const out = await collectUsageShape.collect(ctx());
     const byId = new Map(out.map((f) => [f.id, f]));
     expect(byId.get("orphan_pages")?.title).toContain("1 page has");
-    // Neither finding carries a fix_command any more. Every candidate measures
-    // a DIFFERENT set: `memrain orphans` purges orphaned DB rows, `find_orphans`
-    // ignores outbound links and dead sources, `memrain doctor` has no dead-link
-    // check, and `memrain reconcile-links` compares wikilink entities against
-    // documents. Naming any of them sends the operator somewhere that reports
-    // success while the counted condition persists — which is the bug this
-    // pair had twice. The exact condition is stated in `detail` instead.
+    // Neither finding carries a fix_command: no command fixes the counted set.
+    // The detail states the condition and names the tool that lists the same rows.
     expect(byId.get("orphan_pages")?.fix_command).toBeUndefined();
     expect(byId.get("orphan_pages")?.detail).toContain("no live inbound");
     expect(byId.get("dead_links")?.title).toContain("1 link point");

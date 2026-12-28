@@ -234,13 +234,13 @@ function WaitingQueues({ view }: { view: (typeof VIEWS)[number] }) {
             </p>
             {/* Fact text may be outside text: rendered as text nodes, never as markup. */}
             <div className="muted small">Now (written by {tierWho(p.old_tier)})</div>
-            <blockquote className="hold-excerpt">{p.old_fact ?? ""}</blockquote>
+            <blockquote className="hold-excerpt">{p.old_fact ?? (p.withheld ? WITHHELD : "")}</blockquote>
             {p.action === "forget" ? (
               <div className="muted small">Accepting removes this fact.</div>
             ) : (
               <>
                 <div className="muted small">Proposed (by {tierWho(p.new_tier)})</div>
-                <blockquote className="hold-excerpt">{p.new_fact ?? ""}</blockquote>
+                <blockquote className="hold-excerpt">{p.new_fact ?? (p.withheld ? WITHHELD : "")}</blockquote>
               </>
             )}
           </>

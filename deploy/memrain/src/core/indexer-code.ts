@@ -91,6 +91,13 @@ export interface IndexCodeInput {
   requireCompleteParse?: boolean;
 }
 
+/** `requireCompleteParse` met a file that does not parse; the stored document is untouched. */
+export class IncompleteParseError extends Error {
+  constructor() {
+    super("reviewed rechunk requires a complete code parse");
+  }
+}
+
 /** `MEMRAIN_CODE_SECRET_SCAN=0` indexes source text unscanned. On by default. */
 export function codeSecretScanOn(): boolean {
   return !["0", "false", "off", "no"].includes((process.env.MEMRAIN_CODE_SECRET_SCAN ?? "").trim().toLowerCase());
@@ -212,7 +219,7 @@ export async function indexCodeDocument(
     language,
   );
   if (input.requireCompleteParse && parsed.hasParseError) {
-    throw new Error("reviewed rechunk requires a complete code parse");
+    throw new IncompleteParseError();
   }
   const id = docId(input.sourcePath);
 

@@ -89,6 +89,14 @@ function assertAudience(resource: URL | undefined, issuer: string): void {
   }
 }
 
+/** The token could not be checked right now; it may be good, so the client keeps it and tries again. */
+function tokenCheckUnavailable(): Response {
+  return Response.json(
+    { ok: false, error: "the token could not be checked right now; try again shortly" },
+    { status: 503, headers: { "Retry-After": "5" } },
+  );
+}
+
 /** Failed pre-auth attempts per minute for a caller we can name. */
 export const ATTRIBUTED_AUTH_ATTEMPT_LIMITS: RateLimiterOptions = {
   capacity: 20,
@@ -553,13 +561,14 @@ export function startServer(opts: ServerOptions): ServerHandle {
               attemptLimiter.allow(attempt.key);
               // InvalidTokenError = a bad/expired token: fall through to the
               // public path silently. ANY OTHER error (DB outage, provider bug)
-              // is still fail-closed to public, but MUST be logged — otherwise an
-              // incident is indistinguishable from a routine bad token.
+              // says nothing about the token: a 401 would make the client drop
+              // a good one and ask its person to sign in again.
               if (!(e instanceof InvalidTokenError)) {
                 console.error(
                   "[memrain] self-issued token verification error:",
                   e,
                 );
+                return tokenCheckUnavailable();
               }
             }
           }
@@ -748,6 +757,7 @@ export function startServer(opts: ServerOptions): ServerHandle {
             } catch (e) {
               if (!(e instanceof InvalidTokenError)) {
                 console.error("[memrain] /ingest token verification error:", e);
+                return tokenCheckUnavailable();
               }
             }
           }

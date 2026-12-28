@@ -61,7 +61,8 @@ function logSafeDetail(detail: string): string {
  * Sanitize an error for a response that may cross the public boundary.
  * A raw exception message can leak Postgres schema/column names, the DSN
  * host, or stack internals — none of which a public-bearer (or the
- * unauthenticated `/health`) caller should see. On public ingress we log
+ * unauthenticated `/health`) caller should see, nor an authenticated caller
+ * other than the owner. With `isPublic` we log
  * the real detail server-side for the operator and return a generic
  * string carrying an incident id that the log line also carries; the
  * internal path keeps the detail so debugging is unaffected.
@@ -73,7 +74,7 @@ export function publicSafeErrorMessage(e: unknown, isPublic: boolean): string {
     // caller nothing, yet let the operator find this line from their report.
     const incident = randomBytes(8).toString("hex");
     console.error(
-      `[memrain] suppressed error on public ingress (incident ${incident}):`,
+      `[memrain] suppressed error (incident ${incident}):`,
       logSafeDetail(detail),
     );
     return `${PUBLIC_ERROR_MESSAGE} (incident ${incident})`;

@@ -26,6 +26,7 @@
 import type { Storage } from "./storage.ts";
 import { addTimelineEvent } from "./timeline.ts";
 import { PAGE_MIRROR_PATH_SQL } from "./page-index.ts";
+import { phaseFenceCheck } from "./cycle/phase-context.ts";
 
 /** Cap anchors written per run (backlog drains across cycles). */
 const MAX_ANCHORS_PER_RUN = 200;
@@ -87,6 +88,7 @@ export async function timelineAnchorPhase(
       0,
       MAX_TITLE_LEN,
     );
+    await phaseFenceCheck();
     const res = await addTimelineEvent(storage, {
       slug: row.slug,
       occurred_at: row.effective_date,

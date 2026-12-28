@@ -158,6 +158,8 @@ export interface IndexFileOptions {
   rereadGuard?: RereadGuard;
   /** Reviewed repairs retain old chunks if any requested embedding fails. */
   requireCompleteEmbeddings?: boolean;
+  /** Only add the document, never replace one (indexer-tx.ts). */
+  createOnly?: boolean;
   beforeCommit?: (tx: Engine) => Promise<void>;
 }
 
@@ -790,6 +792,7 @@ async function indexDocumentBody(
       sourceId: input.sourceId ?? null,
       ...(input.claimUnowned === true ? { claimUnowned: true } : {}),
       ...(input.expectOwner !== undefined ? { expectOwner: input.expectOwner } : {}),
+      ...(opts.createOnly === true ? { createOnly: true } : {}),
       ...(opts.beforeCommit ? { beforeCommit: opts.beforeCommit } : {}),
       ...(opts.trustTier ? { trustTier: opts.trustTier } : {}),
       ...(gate.afterWrite ? { afterWrite: gate.afterWrite } : {}),

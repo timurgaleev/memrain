@@ -17,4 +17,7 @@ bucket  = "your-tfstate-bucket-name"
 key     = "memrain/terraform.tfstate"
 region  = "eu-central-1"
 encrypt = true
+# A lock file beside the state, so two runs cannot write it at once. The
+# profile must be able to write and delete `<key>.tflock` in the bucket.
+use_lockfile = true
 profile = "default"

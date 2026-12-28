@@ -135,6 +135,7 @@ function numbersIn(text: string): Set<number> {
 const NUMBERS = `(?<!\\d)\\d{1,3}(?:(?:\\s*(?:[-\u2013,&/+]|and|or|und|oder|\u0438\u043B\u0438|\u0438))*\\s*(?<!\\d)\\d{1,3}){0,30}(?!\\d)`;
 /** Numbers right after a word that takes them out: "not 2", "nicht die 2 und 3", "except 3" (escaped, see the scrub audit). */
 const NOT_NUMBERS_RE = new RegExp(`(?<!\\p{L})(?:not|nor|neither|without|except|apart from|nicht|weder|noch|ohne|au\u00DFer|bis auf|\u043D\u0435|\u043D\u0438|\u0431\u0435\u0437|\u043A\u0440\u043E\u043C\u0435)(?!\\p{L})`
+  // eslint-disable-next-line regexp/no-useless-assertions -- NUMBERS starts with a look back only its other uses need
   + `(?:[\\s#\u2116:]|(?:the|for|to|on|number|items?|die|den|auf|nummer|nr\\.|punkte?|\u043D\u0430|\u043D\u043E\u043C\u0435\u0440|\u043F\u0443\u043D\u043A\u0442\\p{L}*)(?!\\p{L}))*(${NUMBERS})`, "giu");
 /** Any negation: "not", "isn't", "noch nicht", "kein" (escaped, see the scrub audit). */
 const NEGATION_RE = word(`not|no|nor|neither|never|cannot|cant|wont|\\p{L}+n\\P{L}t|(?:is|are|was|were|do|does|did|has|have)nt|nicht|kein\\p{L}*|nie|niemals|weder|\u043D\u0435|\u043D\u0435\u0442|\u043D\u0438|\u043D\u0438\u043A\u043E\u0433\u0434\u0430`);

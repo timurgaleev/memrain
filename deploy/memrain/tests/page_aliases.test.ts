@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
 import { deletePage, putPage } from "../src/core/pages.ts";
+import { registerSource } from "../src/core/sources.ts";
 import {
   extractAliasNorms,
   normalizeAlias,
@@ -171,6 +172,21 @@ describe("resolveAliasUnique", () => {
       compiled_truth: { aliases: ["Standup"] },
     });
     expect(await resolveAliasUnique(storage, "standup", "journal/x")).toBeNull();
+  });
+
+  // Value: protects=a person is still found by the address that a connected address book lists too; fails_when=the contact
+  // page counts as a second claimant, so nobody has the address.
+  it("lets a contact page claim an alias only where no other page does", async () => {
+    await registerSource(storage.engine(), { id: "book", kind: "contacts", pathPrefix: "/book" });
+    const contact = (slug: string, address: string) => putPage(storage, { slug, type: "person", source_id: "book", compiled_truth: { aliases: [address] } });
+    await contact("people/contact-1", "ana@example.net");
+    await contact("people/contact-2", "bob@example.net");
+    await contact("people/contact-3", "two@example.net");
+    await contact("people/contact-4", "two@example.net");
+    await putPage(storage, { slug: "people/ana-lee", type: "person", compiled_truth: { aliases: ["ana@example.net"] } });
+    expect(await resolveAliasUnique(storage, "ana@example.net", "journal/x")).toBe("people/ana-lee");
+    expect(await resolveAliasUnique(storage, "bob@example.net", "journal/x")).toBe("people/contact-2");
+    expect(await resolveAliasUnique(storage, "two@example.net", "journal/x")).toBeNull();
   });
 
   it("treats a source-vs-other collision as a collision (not a resolve)", async () => {

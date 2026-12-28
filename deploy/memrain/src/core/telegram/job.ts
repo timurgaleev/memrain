@@ -164,7 +164,7 @@ export type TelegramMessageKind = "start" | "help" | "note" | "question" | "dige
  */
 export function classifyTelegramMessage(text: string, forwarded: boolean): { kind: TelegramMessageKind; body: string } {
   const t = text.trim();
-  const command = /^\/(\w+)(?:@\w+)?(?:\s+(.*))?$/s.exec(t);
+  const command = /^\/(\w+)(?:@\w+)?(?:\s(.*))?$/s.exec(t);
   const name = command?.[1]?.toLowerCase();
   const rest = (command?.[2] ?? "").trim();
   if (name === "start") return { kind: "start", body: "" };
@@ -290,7 +290,9 @@ async function sendReply(
   }
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+function sleep(ms: number): Promise<unknown> {
+  return new Promise((r) => setTimeout(r, ms));
+}
 
 export interface TelegramNoteInput {
   /** The member holding the chat; null for the owner. */

@@ -16,6 +16,7 @@ import { createAccount } from "../src/core/connectors/accounts.ts";
 import { conversationFactsBackfillPhase } from "../src/core/cycle/conversation-facts-backfill.ts";
 import { isFactsExtractionEligible } from "../src/core/facts-extract.ts";
 import { isConnectorPageType } from "../src/core/connectors/page-kind.ts";
+import { contextualReembed } from "../src/core/contextual-reembed.ts";
 import { mirrorPage } from "../src/core/page-index.ts";
 import type { SonnetFn } from "../src/core/llm/sonnet.ts";
 import type { LlmFn } from "../src/core/llm/haiku.ts";
@@ -80,5 +81,11 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(await mirrorPage(db.storage, { slug: "notes/own", title: "o", markdown_body: BODY, content_hash: mine.content_hash },
       { remote: true, embedFn, contextualLlmFn })).toBe(true);
     expect(calls).toBeGreaterThan(0);
+
+    // Nor when the operator re-embeds everything: only the note's chunk is sent.
+    calls = 0;
+    const again = await contextualReembed(db.storage, { force: true, embed: embedFn, llmFn: contextualLlmFn });
+    expect(again.documents).toBe(2);
+    expect(calls).toBe(1);
   });
 });

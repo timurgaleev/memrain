@@ -8,14 +8,15 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { dispatchTool } from "../src/mcp/dispatch.ts";
 import { Storage } from "../src/core/storage.ts";
-import { putPage, deletePage } from "../src/core/pages.ts";
+import { putPage, deletePage, getPage, restorePage } from "../src/core/pages.ts";
+import { purgeDeletedPages } from "../src/core/pages-purge.ts";
 import { addFact } from "../src/core/facts.ts";
 import { forgetFact } from "../src/core/facts-recall.ts";
 import { renderFactsFence, type ParsedFact } from "../src/core/facts-fence.ts";
 import {
   factsFenceEnabled,
-  purgeFenceFactsForPage,
   reconcileFactsForPage,
 } from "../src/core/facts-reconcile.ts";
 
@@ -271,18 +272,61 @@ describe("reconcile honors forget vs supersede tombstones (mig062)", () => {
   });
 });
 
-describe("purgeFenceFactsForPage", () => {
-  it("removes a page's fence facts but keeps explicit ones", async () => {
+describe("a page's facts follow the page", () => {
+  const marks = async (slug: string) => (await storage.engine().query<{ id: string; fact: string; cause: string | null }>(
+    `SELECT id::text AS id, fact, forgotten_cause AS cause FROM entity_facts WHERE source_markdown_slug = $1 ORDER BY row_num`, [slug])).rows;
+  const table = (...claims: string[]) => fenceBody(claims.map((claim, i) => ({ rowNum: i + 1, claim, confidence: 1, active: true })));
+
+  it("page_delete marks them, page_restore brings the same rows back, and an explicit fact is left alone", async () => {
     await putPage(storage, { slug: "people/alice", type: "person" });
     await addFact(storage, { entity_slug: "people/alice", fact: "explicit fact" });
-    await putAndReconcile(
-      "people/alice",
-      fenceBody([{ rowNum: 1, claim: "fence fact", confidence: 1, active: true }]),
-    );
+    await putAndReconcile("people/alice", table("first claim", "second claim"));
+    const before = await marks("people/alice");
     await deletePage(storage, "people/alice");
-    const r = await purgeFenceFactsForPage(storage, "people/alice");
-    expect(r.removed).toBe(1);
-    const facts = await factsFor("people/alice");
-    expect(facts.map((f) => f.fact)).toEqual(["explicit fact"]);
+    const live = await storage.engine().query<{ fact: string }>("SELECT fact FROM entity_facts WHERE forgotten_at IS NULL");
+    expect(live.rows.map((r) => r.fact)).toEqual(["explicit fact"]);
+    expect((await marks("people/alice")).map((r) => r.cause)).toEqual(["page_delete", "page_delete"]);
+    // A claim forgotten while the page was away does not come back with it.
+    await storage.engine().query(
+      `INSERT INTO fact_withdrawals (source_id, visibility, entity_slug, claim_key) SELECT source_id, visibility, entity_slug, memrain_fact_claim_key(fact)
+         FROM entity_facts WHERE source_markdown_slug = 'people/alice' AND row_num = 2`);
+    expect((await restorePage(storage, "people/alice")).restored).toBe(true);
+    const after = await marks("people/alice");
+    expect(after.map((r) => r.id)).toEqual(before.map((r) => r.id));
+    expect(after.map((r) => r.cause)).toEqual([null, "forget"]);
+    const page = (await getPage(storage, "people/alice"))!;
+    expect(await reconcileFactsForPage(storage, "people/alice", page.content_hash)).toMatchObject({ removed: 0, added: 0, unchanged: 1 });
+  });
+
+  // Either half of the delete failing takes the other with it, through the tool an assistant calls.
+  for (const [half, event] of [["the page", "INSERT ON page_versions"], ["its facts", "UPDATE OR DELETE ON entity_facts"]] as const) {
+    it(`a delete that fails on ${half} leaves both as they were`, async () => {
+      await putAndReconcile("people/carol", table("a claim"));
+      const engine = storage.engine();
+      await engine.exec(`CREATE FUNCTION test_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'stopped here'; END $$;
+        CREATE TRIGGER test_refuse BEFORE ${event} FOR EACH ROW EXECUTE FUNCTION test_refuse()`);
+      try {
+        await dispatchTool(storage, { name: "page_delete", arguments: { slug: "people/carol" } }, {}).catch(() => undefined);
+      } finally {
+        await engine.exec(`DROP TRIGGER test_refuse ON ${event.split(" ON ")[1]}; DROP FUNCTION test_refuse()`);
+      }
+      expect(await getPage(storage, "people/carol")).not.toBeNull();
+      expect((await marks("people/carol")).map((r) => r.cause)).toEqual([null]);
+    });
+  }
+
+  it("a new page on the deleted slug keeps none of them, and the purge deletes them", async () => {
+    await putAndReconcile("people/dan", table("old claim"));
+    await deletePage(storage, "people/dan");
+    await putAndReconcile("people/dan", "# Another Dan\n\nno table");
+    expect(await marks("people/dan")).toEqual([]);
+
+    await putAndReconcile("people/erin", table("a claim"));
+    await deletePage(storage, "people/erin");
+    const plan = await purgeDeletedPages(storage.engine(), 0, undefined, { slugs: ["people/erin"], dryRun: true });
+    expect(plan.facts_retired).toBe(1);
+    const done = await purgeDeletedPages(storage.engine(), 0, undefined, { slugs: ["people/erin"] });
+    expect(done).toMatchObject({ count: 1, facts_retired: 1 });
+    expect(await marks("people/erin")).toEqual([]);
   });
 });

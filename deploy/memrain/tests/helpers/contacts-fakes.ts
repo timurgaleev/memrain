@@ -21,6 +21,8 @@ export interface FakePerson {
   phones?: string[];
   org?: string;
   deleted?: boolean;
+  /** When the card last changed. */
+  updated?: string;
   /** An address the card only inherits from a linked Google account. */
   linkedEmail?: string;
 }
@@ -29,7 +31,7 @@ export function person(p: FakePerson): Json {
   return {
     resourceName: `people/${p.id}`,
     etag: `%E${p.id}${(p.emails ?? []).join("")}${p.deleted ? "x" : ""}`,
-    metadata: { sources: [{ type: "CONTACT", id: p.id, updateTime: "2026-12-01T10:00:00Z" }], ...(p.deleted ? { deleted: true } : {}) },
+    metadata: { sources: [{ type: "CONTACT", id: p.id, updateTime: p.updated ?? "2026-12-01T10:00:00Z" }], ...(p.deleted ? { deleted: true } : {}) },
     ...(p.name ? { names: [{ displayName: p.name, metadata: { primary: true } }] } : {}),
     emailAddresses: [
       ...(p.emails ?? []).map((value) => ({ value, metadata: { source: { type: "CONTACT" } } })),

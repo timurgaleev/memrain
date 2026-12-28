@@ -9,7 +9,7 @@
  * Engine has the same `query` / `exec` / `close` shape regardless of the
  * underlying driver.
  */
-import { diffMigrationIds, discoverMigrations, runMigrations, type MigrationResult } from "./migrate.ts";
+import { runMigrations, type MigrationResult } from "./migrate.ts";
 import type { Engine } from "./engine/interface.ts";
 import { makeEngine } from "./engine/factory.ts";
 import { directEngineFor } from "./engine/direct.ts";
@@ -19,6 +19,7 @@ import { applyRuntimeEnvOverlay } from "./runtime-config.ts";
 import { applyFreshInstallDefaults } from "./fresh-install.ts";
 import { setSpendLedgerEngine } from "./budget.ts";
 import { assertNotWrapped } from "./startup-guard.ts";
+import { loadSecretMarkerKey } from "./secret-marker-key.ts";
 import { backfillPrivateOrigins, privateOriginsPending } from "./owner-only.ts";
 import { resolveQuiescence } from "./quiescence.ts";
 
@@ -31,7 +32,6 @@ export interface StorageStats {
 export class Storage {
   private _engine: Engine;
   private _config: Config | null;
-  private _schemaAhead = false;
   private _marksPending = false;
 
   constructor(engineOrConfig: Engine | Config | { dbPath: string }) {
@@ -92,6 +92,8 @@ export class Storage {
     } finally {
       await direct.close();
     }
+    // Before anything here can write: the secret scanner is synchronous and refuses to redact without it.
+    await loadSecretMarkerKey(this._engine);
     // Behind a pooler the migrations ran on another engine object.
     if (result.applied.length > 0) forgetEmbeddingVectorType(this._engine);
     if (result.fresh && opts.freshInstallDefaults) {
@@ -116,33 +118,12 @@ export class Storage {
     // which is the exact shape of defect the ledger exists to end. Same lazy
     // wiring the search telemetry writer uses.
     setSpendLedgerEngine(this._engine);
-    this._schemaAhead = await this.readSchemaAhead();
     return result;
-  }
-
-  /**
-   * True when the DB records migrations this build does not ship — the image
-   * was rolled back under a newer schema. Measured once at init so /health can
-   * report it without a query per probe.
-   */
-  schemaAhead(): boolean {
-    return this._schemaAhead;
   }
 
   /** True in maintenance while a page that must be closed is not marked so yet (core/owner-only.ts). */
   marksPending(): boolean {
     return this._marksPending;
-  }
-
-  private async readSchemaAhead(): Promise<boolean> {
-    try {
-      const r = await this._engine.query<{ id: number }>("SELECT id::int AS id FROM migrations");
-      const available = discoverMigrations().map((m) => m.id);
-      return diffMigrationIds(r.rows.map((row) => Number(row.id)), available).ahead.length > 0;
-    } catch {
-      // Unreadable migrations dir: the doctor check reports it; /health stays liveness.
-      return false;
-    }
   }
 
   /** Engine surface — issue arbitrary SQL via .query / .exec. */

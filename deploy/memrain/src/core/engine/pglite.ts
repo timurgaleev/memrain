@@ -14,7 +14,7 @@ import { classifyPgliteError } from "./pglite-diagnose.ts";
 import { acquireDataDirLock, type HeldLock } from "./pglite-lock.ts";
 import { vector } from "@electric-sql/pglite/vector";
 import { pg_trgm } from "@electric-sql/pglite/contrib/pg_trgm";
-import type { Engine, QueryResult } from "./interface.ts";
+import type { Engine, QueryResult, ServerNotice } from "./interface.ts";
 import { assertCallerMemberEnabled, needsMemberCheck } from "../member-write-guard.ts";
 import { cpSync, existsSync, statSync } from "node:fs";
 import { resolve } from "node:path";
@@ -101,8 +101,8 @@ export class PGliteEngine implements Engine {
     return { rows: r.rows };
   }
 
-  async exec(sql: string): Promise<void> {
-    await this.db.exec(sql);
+  async exec(sql: string, onNotice?: (notice: ServerNotice) => void): Promise<void> {
+    await this.db.exec(sql, onNotice ? { onNotice } : undefined);
   }
 
   async close(): Promise<void> {

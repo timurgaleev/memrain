@@ -41,6 +41,10 @@ export interface FolderFileRow {
   reason_code: string | null;
   reason: string | null;
   retryable: boolean;
+  /** Tries in a row in which the model could not read the image. */
+  attempts?: number;
+  /** The image failed lately: it is not sent to the model again yet. */
+  ocr_waits?: boolean;
 }
 
 export interface AddFolderSourceOptions {
@@ -122,7 +126,9 @@ export async function listFolderSources(engine: Engine): Promise<FolderSourceRow
 
 export async function folderFileRows(engine: Engine, sourceId: string): Promise<FolderFileRow[]> {
   const r = await engine.query<FolderFileRow & { size: string | number; mtime_ms: string | number }>(
-    `SELECT rel_path, slug, size, mtime_ms, sha256, status, reason_code, reason, retryable
+    // Each try is paid, so a failed image waits an hour, then twice as long each time, up to 128 hours.
+    `SELECT rel_path, slug, size, mtime_ms, sha256, status, reason_code, reason, retryable, attempts,
+            coalesce(reason_code = 'ocr_failed' AND updated_at + power(2, least(attempts - 1, 7)) * interval '1 hour' > now(), false) AS ocr_waits
        FROM folder_files WHERE source_id = $1`,
     [sourceId],
   );
@@ -154,13 +160,13 @@ export async function folderFileSummary(engine: Engine, sourceId: string, failur
 
 export async function upsertFolderFile(engine: Engine, sourceId: string, row: FolderFileRow): Promise<void> {
   await engine.query(
-    `INSERT INTO folder_files (source_id, rel_path, slug, size, mtime_ms, sha256, status, reason_code, reason, retryable, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
+    `INSERT INTO folder_files (source_id, rel_path, slug, size, mtime_ms, sha256, status, reason_code, reason, retryable, attempts, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now())
      ON CONFLICT (source_id, rel_path) DO UPDATE SET
        slug = EXCLUDED.slug, size = EXCLUDED.size, mtime_ms = EXCLUDED.mtime_ms, sha256 = EXCLUDED.sha256,
        status = EXCLUDED.status, reason_code = EXCLUDED.reason_code, reason = EXCLUDED.reason,
-       retryable = EXCLUDED.retryable, updated_at = now()`,
-    [sourceId, row.rel_path, row.slug, row.size, row.mtime_ms, row.sha256, row.status, row.reason_code, row.reason, row.retryable],
+       retryable = EXCLUDED.retryable, attempts = EXCLUDED.attempts, updated_at = now()`,
+    [sourceId, row.rel_path, row.slug, row.size, row.mtime_ms, row.sha256, row.status, row.reason_code, row.reason, row.retryable, row.attempts ?? 0],
   );
 }
 

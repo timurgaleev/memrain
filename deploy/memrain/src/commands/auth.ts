@@ -118,6 +118,7 @@ import {
   needsOperatorConsent,
   oauthRequireLoginFromEnv,
   parseTenantMode,
+  holdGrantSources,
   resolvePatGrant,
 } from "../core/oauth-provider.ts";
 import {
@@ -789,6 +790,7 @@ async function createToken(name: string, rest: string[]): Promise<void> {
     // "double-encode bug class"), which breaks permissions.source_id scope
     // resolution.
     await storage.raw().transaction(async (tx) => {
+      await holdGrantSources(tx, grant.sourceGrant);
       await tx.query(
         // A re-minted name keeps its predecessor's daily cap: spend is booked
         // under the name, so a new row with no cap would silently uncap it.
@@ -869,11 +871,14 @@ async function createWorkerToken(name: string, rest: string[]): Promise<void> {
     await assertCredentialScoped(storage.raw(), { memberId: null, sourceId: grant.sourceGrant ?? null }, "token", name);
     const existing = await storage.raw().query<{ id: number }>("SELECT id FROM access_tokens WHERE name = $1 AND revoked_at IS NULL", [name]);
     if (existing.rows.length > 0) throw new Error(`A token named "${name}" already exists. Revoke it first or use a different name.`);
-    await storage.raw().query(
-      `INSERT INTO access_tokens (name, token_hash, scopes, permissions, tool_surface, expires_at)
-       VALUES ($1, $2, $3::text[], $4::jsonb, 'lookup', $5)`,
-      [name, tokenHash, grant.scopes, { takes_holders: ["world"], ...(grant.sourceGrant !== undefined ? { source_id: grant.sourceGrant } : {}) }, expiresAt.toISOString()],
-    );
+    await storage.raw().transaction(async (tx) => {
+      await holdGrantSources(tx, grant.sourceGrant);
+      await tx.query(
+        `INSERT INTO access_tokens (name, token_hash, scopes, permissions, tool_surface, expires_at)
+         VALUES ($1, $2, $3::text[], $4::jsonb, 'lookup', $5)`,
+        [name, tokenHash, grant.scopes, { takes_holders: ["world"], ...(grant.sourceGrant !== undefined ? { source_id: grant.sourceGrant } : {}) }, expiresAt.toISOString()],
+      );
+    });
     // Reads go through collections like any source-scoped token: the owner's default, all open collections.
     await storage.engine().transaction((tx) => applyCreationScope(tx, { kind: "token", id: name }, undefined, { actor: cliActor(), via: "cli" }));
     return grant;
@@ -1096,6 +1101,18 @@ export function parseMcpBody(text: string): unknown {
 }
 
 /**
+ * Why an answer sent with HTTP 200 is still a failure: a JSON-RPC error, a
+ * tool that reported an error, or no MCP result at all. Null when it is fine.
+ */
+function mcpFailure(body: unknown): string | null {
+  const b = body as { error?: { message?: unknown }; result?: { isError?: unknown; content?: Array<{ text?: unknown }> } } | null;
+  if (b?.error) return String(b.error.message ?? "JSON-RPC error").slice(0, 300);
+  if (!b?.result) return "the answer is not an MCP result";
+  if (b.result.isError === true) return String(b.result.content?.[0]?.text ?? "the tool reported an error").slice(0, 300);
+  return null;
+}
+
+/**
  * Live end-to-end MCP smoke against a deployed brain: initialize handshake,
  * tools/list, then a real tools/call (`stats`). The ship-verify gate in CLI
  * form. Exported with an injectable fetch so tests run hermetic.
@@ -1147,6 +1164,8 @@ export async function runAuthTest(
       steps.push({ step: "initialize", ok: false, detail: `${res.status} ${res.statusText}` });
       return { ok: false, url, steps, toolCount, elapsedMs: Date.now() - started };
     }
+    const failure = mcpFailure(parseMcpBody(await res.text()));
+    if (failure !== null) throw new Error(failure);
     steps.push({ step: "initialize", ok: true });
   } catch (e) {
     steps.push({ step: "initialize", ok: false, detail: e instanceof Error ? e.message : String(e) });
@@ -1163,6 +1182,8 @@ export async function runAuthTest(
     const data = parseMcpBody(await res.text()) as {
       result?: { tools?: unknown[] };
     } | null;
+    const failure = mcpFailure(data);
+    if (failure !== null) throw new Error(failure);
     toolCount = data?.result?.tools?.length ?? 0;
     steps.push({ step: "tools/list", ok: true, detail: `${toolCount} tools` });
   } catch (e) {
@@ -1182,6 +1203,8 @@ export async function runAuthTest(
       steps.push({ step: "tools/call", ok: false, detail: `${res.status}` });
       return { ok: false, url, steps, toolCount, elapsedMs: Date.now() - started };
     }
+    const failure = mcpFailure(parseMcpBody(await res.text()));
+    if (failure !== null) throw new Error(failure);
     steps.push({ step: "tools/call", ok: true, detail: "stats" });
   } catch (e) {
     steps.push({ step: "tools/call", ok: false, detail: e instanceof Error ? e.message : String(e) });

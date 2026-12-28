@@ -47,8 +47,8 @@ export async function runTrust(opts: TrustCmdOptions): Promise<number> {
       for (const p of rows) {
         const state = p.status === "pending" ? "pending" : `${p.status} by ${p.decided_by}`;
         const what = p.dimension ? `${p.entity_slug} ${p.dimension}` : (p.entity_slug ?? "");
-        const change = p.action === "forget" ? `forget asked by an ${p.new_tier} credential` : `${p.new_tier} fact ${p.related_id}`;
-        console.log(`#${p.id}  ${p.created_at}  ${p.guard}  ${p.source_id}  ${what}  ${p.old_tier} fact ${p.target_id} <- ${change}  ${state}`);
+        const change = p.action === "forget" ? `forget asked by an ${p.new_tier} credential` : `${p.new_tier} ${p.fence ? "text" : `fact ${p.related_id}`}`;
+        console.log(`#${p.id}  ${p.created_at}  ${p.guard}  ${p.source_id}  ${what}  ${p.old_tier} ${p.fence ? `row ${p.row_num} of the ${p.fence} table` : `fact ${p.target_id}`} <- ${change}  ${state}`);
         // Fact text may be outside text: JSON-quoted so it cannot pose as CLI output.
         console.log(`      current:  ${JSON.stringify(p.old_fact ?? "")}`);
         if (p.action === "forget") console.log("      proposed: forget it (accept forgets the fact, reject keeps it)");

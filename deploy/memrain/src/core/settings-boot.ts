@@ -19,8 +19,8 @@
  * make the third apply the snapshot instead of the stored rows, keeping the
  * stored value where it is safer (safeRows); that holds until a setting changes.
  *
- * The database must be up to boot at all (migrations run first), so a down
- * database is no boot, as before; this only guards against bad settings.
+ * serve waits for its database before it counts a boot, so a down database is
+ * no failed boot; this only guards against bad settings.
  * MEMRAIN_NO_DB_CONFIG=1 on the host skips stored settings and this
  * bookkeeping entirely: the manual way out.
  */

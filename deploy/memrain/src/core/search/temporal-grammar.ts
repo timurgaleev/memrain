@@ -233,8 +233,9 @@ const RULES: Rule[] = [
   } },
   // A capitalized bare month name after a determiner or preposition ("the June deadline", "before
   // April"); "May" needs a preposition (modal verb), and a month name standing alone may be a person
-  // ("What did April say?").
-  { re: /(?<=\b(?:the|which|every|each|next|for|before|after|until|till|around|from|to|through|on|at)\s+)(January|February|March|April|June|July|August|September|October|November|December)\b/gi, resolve: (m, ref, dir) => {
+  // ("What did April say?"). The month is matched first and the word before it looked up from there:
+  // a look back tried at every character took 4.8 s on a query with 10,000 spaces.
+  { re: /\b(January|February|March|April|June|July|August|September|October|November|December)\b(?<=\b(?:the|which|every|each|next|for|before|after|until|till|around|from|to|through|on|at)\s+\1)/gi, resolve: (m, ref, dir) => {
     if (!/^[A-Z]/.test(m[1]!)) return null;
     const mo = month(m[1]!)!;
     return { ...monthRange(pickYearForMonth(mo, ref, dir), mo), kind: "relative", qualified: true };
@@ -307,7 +308,7 @@ const RULES: Rule[] = [
     return { ...lastCompleted(), kind: "relative", qualified: true };
   } },
   // last <weekday> / this past <weekday> / on <weekday>
-  { re: new RegExp(String.raw`\b(last|this past|this|next|on)\s+${WEEKDAY_RE}\b(?!s)`, "gi"), resolve: (m, ref, dir) => {
+  { re: new RegExp(String.raw`\b(last|this past|this|next|on)\s+${WEEKDAY_RE}\b`, "gi"), resolve: (m, ref, dir) => {
     const lead = m[1]!.toLowerCase();
     const target = WEEKDAYS.indexOf(m[2]!.toLowerCase());
     const dow = parseDay(ref).getUTCDay();

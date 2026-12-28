@@ -555,6 +555,20 @@ export async function resolvePatGrant(
   };
 }
 
+/**
+ * Holds the sources a new grant names, inside the transaction that writes it.
+ * A delete of the source needs the same rows, so either it sees this grant or
+ * the grant waits for it and is refused when the source is gone.
+ */
+export async function holdGrantSources(tx: Pick<Engine, "query">, sourceIds: string | readonly string[] | undefined): Promise<void> {
+  if (sourceIds === undefined) return;
+  const ids = [...new Set(typeof sourceIds === "string" ? [sourceIds] : sourceIds)].sort();
+  const held = await tx.query<{ id: string }>(`SELECT id FROM sources WHERE id = ANY($1::text[]) ORDER BY id FOR SHARE`, [ids]);
+  const known = new Set(held.rows.map((r) => r.id));
+  const missing = ids.filter((id) => !known.has(id));
+  if (missing.length > 0) throw new Error(`Unknown source '${missing.join("', '")}'`);
+}
+
 // ---------------------------------------------------------------------------
 // Provider
 // ---------------------------------------------------------------------------
@@ -878,7 +892,17 @@ export function grantPlanCanonical(clientId: string, revision: number, after: Cl
   return JSON.stringify({ client_id: clientId, revision, after: ordered });
 }
 
-function samePlanHash(a: string, b: string): boolean {
+/**
+ * The name a self-registered client gave itself, as the approval page, the
+ * request log and the server log may show it: one line, without the characters
+ * that reorder the text around them, and not longer than a name.
+ */
+function cleanClientName(raw: string | undefined): string {
+  const name = (raw ?? "").replace(/[\p{Cc}\u2028\u2029\u200E\u200F\u202A-\u202E\u2066-\u2069]+/gu, " ").trim();
+  return [...name].slice(0, 200).join("").trim() || "unnamed";
+}
+
+function sameHash(a: string, b: string): boolean {
   const x = Buffer.from(a, "utf8");
   const y = Buffer.from(b, "utf8");
   return x.length === y.length && timingSafeEqual(x, y);
@@ -1534,6 +1558,7 @@ export class OAuthProvider {
       );
     }
 
+    const clientName = cleanClientName(client.client_name);
     const clientId = generateToken("memrain_cl_");
     // Public clients (auth method 'none') authenticate via PKCE alone — the
     // server must NOT issue a secret for them (RFC 7591 §2). Confidential
@@ -1557,7 +1582,7 @@ export class OAuthProvider {
       [
         clientId,
         secretHash,
-        client.client_name || "unnamed",
+        clientName,
         (client.redirect_uris || []).map(String),
         grantTypes,
         clampedScope,
@@ -1570,7 +1595,7 @@ export class OAuthProvider {
 
     const response: OAuthClientInfo = {
       client_id: clientId,
-      client_name: client.client_name || "unnamed",
+      client_name: clientName,
       redirect_uris: (client.redirect_uris || []).map(String),
       grant_types: grantTypes,
       scope: clampedScope || undefined,
@@ -1811,7 +1836,7 @@ export class OAuthProvider {
       const revokedUnbound = movesTenant ? await countUnbound(tx, clientId) : NO_UNBOUND_REVOKED;
       return { clientId, revision: current, ...plan, dryRun: true, revokedUnbound, ttls };
     }
-    if (opts.expectedPlanHash !== undefined && (planHash === undefined || !samePlanHash(planHash, opts.expectedPlanHash))) {
+    if (opts.expectedPlanHash !== undefined && (planHash === undefined || !sameHash(planHash, opts.expectedPlanHash))) {
       throw new GrantPlanChangedError();
     }
     if (opts.stepUpFresh === false && widens.length > 0) throw new GrantReauthRequiredError(widens);
@@ -2477,6 +2502,7 @@ export class OAuthProvider {
     const expiresAt = new Date(Date.now() + ttl * 1000).toISOString();
     const spendId = prior ? (prior.spend_id ?? prior.id) : null;
     await this.engine.transaction(async (tx) => {
+      await holdGrantSources(tx, wanted);
       // The predecessor's member binding is read under its row lock (the lock
       // bindCredential takes), so a bind racing this issue cannot be missed.
       // scope: operator-only one row by id: the predecessor the operator named with --replaces
@@ -3720,7 +3746,7 @@ export class OAuthProvider {
       throw new Error("Invalid client");
     }
     const presentedHash = hashToken(presentedSecret);
-    if (client.client_secret !== presentedHash) {
+    if (!sameHash(client.client_secret, presentedHash)) {
       throw new Error("Invalid client");
     }
     await this.assertClientNotRevoked(clientId);
@@ -3746,7 +3772,7 @@ export class OAuthProvider {
     }
 
     const secretHash = hashToken(clientSecret);
-    if (client.client_secret !== secretHash) {
+    if (client.client_secret === undefined || !sameHash(client.client_secret, secretHash)) {
       throw new Error("Invalid client secret");
     }
 

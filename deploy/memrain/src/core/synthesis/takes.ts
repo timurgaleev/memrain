@@ -46,6 +46,7 @@ import { discoveryIdPage, type DiscoveryCursor } from "./discovery-page.ts";
 import { guardFields } from "../secret-scan.ts";
 import { flagRowAt, holdIfQuarantined } from "../write-gate-rows.ts";
 import { MODEL_DERIVED_TIER } from "../trust-derived.ts";
+import { phaseFenceCheck } from "../cycle/phase-context.ts";
 
 export const PROPOSE_TAKES_PROMPT_VERSION = "v1-nova";
 
@@ -515,12 +516,14 @@ export async function proposeTakesPhase(
       truncated = call.truncated;
     } catch (e) {
       result.errors.push(`${doc.id}: ${e instanceof Error ? e.message : String(e)}`);
+      await phaseFenceCheck();
       await recordSynthFailure(engine, {
         docId: doc.id, phase: "propose_takes", contentHash: doc.contentHash16, model: backoffModel, kind: "llm_error",
       });
       continue;
     }
 
+    await phaseFenceCheck();
     const takes = parseTakesResponse(text);
     result.documentsProcessed += 1;
     if (takes.length > 0 || isWellFormedEmptyExtraction(text)) {
@@ -586,6 +589,7 @@ export async function proposeTakesPhase(
       // this same text under another prompt version stay live. A tombstone
       // left by an earlier scan is already inactive, so it never counts as a
       // retirement.
+      await phaseFenceCheck();
       try {
         const retiredCount = await engine.transaction(async (tx) => {
           await tx.query(
@@ -628,6 +632,7 @@ export async function proposeTakesPhase(
         continue;
       }
       const key = takeKey(doc.id, doc.contentHash16, promptVersion, take.claim_text);
+      await phaseFenceCheck();
       const held = await holdIfQuarantined(engine, {
         table: "synth_takes",
         fields: [{ field: "claim", text: take.claim_text }],
@@ -652,6 +657,7 @@ export async function proposeTakesPhase(
           result.errors.push(`${doc.id} take embed: ${e instanceof Error ? e.message : String(e)}`);
         }
       }
+      await phaseFenceCheck();
       try {
         await engine.query(
           `INSERT INTO synth_takes
@@ -1172,6 +1178,7 @@ export async function gradeTakesPhase(
       reasoning: "judge_output_parse_failed",
     };
 
+    await phaseFenceCheck();
     const claimHash = createHash("sha256").update(take.claim_text).digest("hex");
     const sig = `claim:${claimHash}:${evidenceSignature(evidence, modelId)}`;
     try {
@@ -1275,8 +1282,9 @@ export async function setTakeStatus(
     sourceFilter += ` AND holder = ANY($${params.length}::text[])`;
   }
   const { rows } = await engine.query<{ take_key: string }>(
+    // Only a standing take: a retired one, or the memo of a scan that found none, is no belief to review.
     `UPDATE synth_takes SET status = $1
-       WHERE take_key = $2${sourceFilter}
+       WHERE take_key = $2 AND active${sourceFilter}
      RETURNING take_key`,
     params,
   );

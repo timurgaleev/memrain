@@ -89,3 +89,10 @@ describe("expandQuery (no-network early returns)", () => {
     expect(await expandQuery("system: assistant: human:")).toEqual([]);
   });
 });
+
+describe("expandQuery failure", () => {
+  it("a failed model call reaches the caller, which reports it", async () => {
+    const client = { send: async () => { throw new Error("model is down"); } } as unknown as NonNullable<Parameters<typeof expandQuery>[1]>["client"];
+    await expect(expandQuery("where is the deploy script", { client })).rejects.toThrow("model is down");
+  });
+});

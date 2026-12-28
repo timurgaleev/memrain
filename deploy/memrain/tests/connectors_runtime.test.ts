@@ -9,8 +9,9 @@ import { randomBytes } from "node:crypto";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { kekFromBytes } from "../src/core/connectors/vault.ts";
-import { createAccount, getAccount, markNeedsReconnect, setAccountStatus, storeCredential } from "../src/core/connectors/accounts.ts";
+import { createAccount, getAccount, markNeedsReconnect, readCredential, setAccountStatus, storeCredential } from "../src/core/connectors/accounts.ts";
 import { vaultCredentialStore } from "../src/core/connectors/runtime.ts";
+import { createTokenProvider } from "../src/core/connectors/token-provider.ts";
 
 const kek = kekFromBytes(randomBytes(32));
 
@@ -31,7 +32,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const store = vaultCredentialStore(db.storage.engine(), kek);
       const expiresAt = new Date(Date.now() + 3_600_000);
       await store.write(account.id, { accessToken: "new-access-token-1111", refreshToken: "new-refresh-token-1111", expiresAt });
-      expect(await store.read(account.id)).toEqual({ accessToken: "new-access-token-1111", refreshToken: "new-refresh-token-1111", expiresAt });
+      expect(await store.read(account.id)).toMatchObject({ accessToken: "new-access-token-1111", refreshToken: "new-refresh-token-1111", expiresAt });
     } finally { await db.close(); }
   });
 
@@ -45,6 +46,28 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await setAccountStatus(e, account.id, "revoked");
       await expect(store.write(account.id, { accessToken: "late-access-token-2222", refreshToken: "late-refresh-token-2222", expiresAt: null })).rejects.toThrow();
       expect(Number((await e.query<{ n: number }>(`SELECT count(*)::int AS n FROM connector_credentials`)).rows[0]!.n)).toBe(0);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=the scopes and tokens a reconnect through the same app just stored; fails_when=the renewal that was
+  // under way overwrites them with the old grant's; why_new=the pin only tells two apps apart; seam=none
+  it("keeps the grant a reconnect stored while the old one was being renewed", async () => {
+    const db = await open();
+    try {
+      const { e, account } = await connected(db);
+      const source = createTokenProvider({
+        engine: e, accountId: account.id, store: vaultCredentialStore(e, kek, "app"),
+        refresh: async () => {
+          await storeCredential(e, kek, account, { access_token: "reconnected-access-0000", refresh_token: "reconnected-refresh-0000" },
+            { scopes: ["mail.read", "files.read"], expiresAt: null });
+          return { accessToken: "late-access-token-4444", expiresInSec: 3600 };
+        },
+      });
+      await expect(source.token()).rejects.toThrow(/reconnected/);
+      const kept = (await readCredential(e, kek, account.id))!;
+      expect(kept.tokens).toMatchObject({ access_token: "reconnected-access-0000", refresh_token: "reconnected-refresh-0000" });
+      expect(kept.scopes).toEqual(["mail.read", "files.read"]);
+      expect(await source.token()).toBe("reconnected-access-0000");
     } finally { await db.close(); }
   });
 

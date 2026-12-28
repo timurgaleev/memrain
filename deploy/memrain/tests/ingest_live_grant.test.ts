@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import type { AuthInfo } from "../src/core/auth-info.ts";
 import { OAuthProvider, type OAuthClientInfo } from "../src/core/oauth-provider.ts";
+import { setSourceOwnerOnly } from "../src/core/owner-only.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { getPage } from "../src/core/pages.ts";
 import { getHandler } from "../src/core/jobs/handlers.ts";
@@ -172,6 +173,30 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     expectRefused(await runJob(INGEST_CAPTURE_JOB_KIND, jobId), /revoked/);
     expect(await getPage(db.storage, slug)).toBeNull();
     expect(JSON.stringify(await queuedPayload(jobId))).toContain(`capture ${slug}`);
+  });
+
+  // Value: protects=a source only the owner may read, against text nobody else can check; fails_when=a key of another
+  // person still captures into it once the brain serves several people, now or from the queue.
+  it("refuses a capture into an owner-only source of a shared brain", async () => {
+    const e = db.storage.engine();
+    await registerSource(e, { id: "private", kind: "other", pathPrefix: "/private" });
+    await setSourceOwnerOnly(e, "private", true);
+    const pat = await mintPat("private");
+    const auth = ingestAuth(await provider.verifyAccessToken(pat.token));
+    const alone = `notes/alone-${unique()}`;
+    expect(await runJob(INGEST_CAPTURE_JOB_KIND, await admitCapture(pat.token, alone))).not.toBeInstanceOf(Error);
+    const queued = await admitCapture(pat.token, `notes/late-${unique()}`);
+    await e.query(`INSERT INTO config (key, value) VALUES ('access.serves', 'several')`);
+    try {
+      expectRefused(await runJob(INGEST_CAPTURE_JOB_KIND, queued), /only for the brain owner/);
+      const res = await handleIngestRoute(
+        new Request("http://test/ingest", { method: "POST", headers: { "content-type": "text/markdown" }, body: "x" }),
+        { storage: db.storage, authInfo: auth, allowRequest: () => true, clientIp: "1.2.3.4" },
+      );
+      expect(res.status).toBe(403);
+    } finally {
+      await e.query(`DELETE FROM config WHERE key = 'access.serves'`);
+    }
   });
 
   it("refuses when the PAT loses the write scope", async () => {

@@ -167,6 +167,10 @@ a reviewer found in a shipped connector.
       (take a start token before listing when the provider allows it).
 - [ ] An unreadable stored cursor starts a first listing; it is never
       guessed at.
+- [ ] A listing that can take several runs keeps a second position for what
+      arrives meanwhile, in an optional cursor field, and `loadsOld`
+      answers false until this run has read it. The listing still reports
+      everything itself, so nothing depends on the second position.
 
 ### Caps and load
 

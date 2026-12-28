@@ -16,6 +16,8 @@ import { listStaleChunkerDocIds } from "./chunker-version.ts";
 import { reconcileDeletedDocuments } from "./reconcile-deletes.ts";
 import { backfillDocumentSources, loadRereadGuard, type StoredDocument } from "./sources.ts";
 import { LEGACY_VAULT_IGNORES } from "./brand.ts";
+import type { Engine } from "./engine/interface.ts";
+import { getRecipeState, setRecipeState } from "./recipe-state.ts";
 
 export interface SweepOptions {
   /** Filesystem root of the vault. */
@@ -99,6 +101,31 @@ const DEFAULT_IGNORES = [
   "node_modules",
 ];
 
+export interface RefusedFile {
+  path: string;
+  reason: string;
+}
+
+/** What the last walk of one root left out, as `memrain doctor` reads it. */
+export interface RefusedFiles {
+  count: number;
+  first: RefusedFile[];
+}
+
+export const REFUSED_FILES_STATE = "sweep-refused";
+
+/**
+ * Keeps what a walk refused for doctor (`sweep-refused`): the log line alone is
+ * gone with the container. Only a complete walk may say there is nothing left.
+ */
+export async function recordRefusedFiles(engine: Engine, kind: "vault" | "code", root: string, refused: readonly RefusedFile[], complete: boolean): Promise<void> {
+  if (refused.length === 0 && !complete) return;
+  const key = `${kind}:${normalizeSourcePath(root)}`;
+  if (refused.length === 0 && (await getRecipeState(engine, REFUSED_FILES_STATE, key)) === null) return;
+  const state: RefusedFiles = { count: refused.length, first: refused.slice(0, 5) };
+  await setRecipeState(engine, REFUSED_FILES_STATE, key, state);
+}
+
 function shortHash(s: string): string {
   return createHash("sha256").update(s).digest("hex").slice(0, 16);
 }
@@ -164,6 +191,7 @@ export async function sweepVault(
   // is the provenance fence for the source classification below — a path the
   // walk merely saw proves nothing about who wrote the row sitting at it.
   const indexed: string[] = [];
+  const refused: RefusedFile[] = [];
 
   for (const file of walkFiles(opts.vault, {
     extensions: [".md"],
@@ -184,6 +212,7 @@ export async function sweepVault(
     if (!verdict.ok) {
       console.warn(`[sweep] not indexing ${canonical}: ${verdict.reason}`);
       result.refused.push(verdict.canonical);
+      refused.push({ path: canonical, reason: verdict.reason });
       continue;
     }
     const lastIndexed = stored?.lastIndexedMtime ?? null;
@@ -221,6 +250,8 @@ export async function sweepVault(
       await new Promise((res) => setTimeout(res, perFileDelayMs));
     }
   }
+
+  await recordRefusedFiles(storage.raw(), "vault", opts.vault, refused, !budgetBroke);
 
   // Only meaningful on a COMPLETE walk: a maxFiles break leaves later stale
   // files unwalked-but-not-orphaned (they resume next run), so don't flag them.

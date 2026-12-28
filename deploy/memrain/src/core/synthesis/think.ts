@@ -707,7 +707,7 @@ export async function gatherGraphPages(
   limit: number,
   sourceIds?: readonly string[],
   onDegraded?: OnGatherFailure,
-  questionDay?: string,
+  questionWindow?: { since: string; until: string },
   window?: { since?: string; until?: string },
 ): Promise<SearchHit[]> {
   const engine = storage.engine();
@@ -744,9 +744,9 @@ export async function gatherGraphPages(
       params.push(sourceIds);
       scope = ` AND p.source_id = ANY($${params.length}::text[])`;
     }
-    if (questionDay) {
-      params.push(questionDay);
-      scope += ` AND left(COALESCE(p.compiled_truth->>'date', p.compiled_truth->>'event_date', p.compiled_truth->>'published'), 10) = $${params.length}`;
+    if (questionWindow) {
+      params.push(questionWindow.since, questionWindow.until);
+      scope += ` AND left(COALESCE(p.compiled_truth->>'date', p.compiled_truth->>'event_date', p.compiled_truth->>'published'), 10) BETWEEN $${params.length - 1} AND $${params.length}`;
     }
     // An explicit window bounds a page by the content date search uses (its
     // mirror's effective date), else by when the page last changed.
@@ -1070,6 +1070,7 @@ async function gatherTrajectories(
   onDegraded?: OnGatherFailure,
   remote = false,
   window?: { since?: string; until?: string },
+  fenceModelOptOut = false,
 ): Promise<Array<{ slug: string; points: TrajectoryPoint[] }>> {
   const slugs = Array.from(new Set(anchors.filter((s) => typeof s === "string" && s.length > 0))).slice(
     0,
@@ -1087,6 +1088,7 @@ async function gatherTrajectories(
           limit: TRAJECTORY_MAX_POINTS,
           ...(sourceIds !== undefined ? { sourceIds: [...sourceIds] } : {}),
           ...(remote ? { remote: true } : {}),
+          fenceModelOptOut,
           ...(window?.since ? { since: resolveDateBoundary(window.since, "since") } : {}),
           ...(window?.until ? { until: resolveDateBoundary(window.until, "until"), knownAsOf: resolveDateBoundary(window.until, "until") } : {}),
         });
@@ -1512,7 +1514,7 @@ async function runThinkSteps(
       : questionWindow;
   const windowFields = window ? { window_source: questionWindow ? "question" as const : "explicit" as const, window } : {};
   // A caller's explicit window bounds every stream (graph pages, takes,
-  // trajectories), not only the hybrid pages; an inferred question day keeps
+  // trajectories), not only the hybrid pages; an inferred question window keeps
   // its own narrower graph rule.
   const explicitWindow = questionWindow ? undefined : window;
   const fence = async (hits: SearchHit[]): Promise<SearchHit[]> => {
@@ -1546,7 +1548,7 @@ async function runThinkSteps(
   }
   const trajectories =
     intent !== "other" && anchors.length > 0
-      ? await gatherTrajectories(storage, anchors, opts.sourceIds, diagnostics.note, opts.fenceOwnerOnly, explicitWindow)
+      ? await gatherTrajectories(storage, anchors, opts.sourceIds, diagnostics.note, opts.fenceOwnerOnly, explicitWindow, opts.fenceModelOptOut)
       : [];
   const trajectoryBlock = renderTrajectoryBlock(trajectories);
   const shownPoints = trajectoryBlock === "" ? [] : trajectories.flatMap((t) => t.points);
@@ -1558,7 +1560,7 @@ async function runThinkSteps(
   let pages = hybridPages;
   if (anchors.length > 0) {
     const graphPages = await markExternalChunks(engine, await keepMinTrust(engine, await fence(await gatherGraphPages(
-      storage, anchors, k, scopeIds, diagnostics.note, questionWindow?.since, explicitWindow,
+      storage, anchors, k, scopeIds, diagnostics.note, questionWindow, explicitWindow,
     )), opts.minTrust, scopeIds), scopeIds);
     traceGather(trace, "graph", graphPages);
     if (graphPages.length > 0) pages = fusePageStreams(hybridPages, graphPages, Math.max(k, hybridPages.length));

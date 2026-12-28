@@ -43,9 +43,11 @@ import { verifyQuotes, unverifiedQuotesFrontmatter } from "./quote-verify.ts";
 import { resolveSonnetFn, resolveFactsModel, type SonnetFn, type SonnetUsage } from "../llm/sonnet.ts";
 import { sanitizeForPrompt } from "../llm/sanitize.ts";
 import { BudgetTracker, BudgetExhausted } from "../budget.ts";
+import { slugInSource } from "./over-sources.ts";
 import { callWithTruncationRetry } from "../llm/truncation.ts";
 import { parseModelJson } from "../llm/json-output.ts";
 import { reflectionsSourceId } from "./reflections.ts";
+import { phaseFenceCheck } from "../cycle/phase-context.ts";
 
 export interface PatternsPhaseResult {
   ran: boolean;
@@ -161,7 +163,7 @@ function patternsEnabled(): boolean {
   return v === "1" || v === "true";
 }
 
-function defaultBudget(): number {
+export function defaultBudget(): number {
   const raw = (process.env.MEMRAIN_PATTERNS_BUDGET_USD ?? "").trim();
   const n = Number.parseFloat(raw);
   // An explicit 0 is a real cap ("spend nothing"), not a fallback to the default.
@@ -395,10 +397,11 @@ export async function patternsPhase(
 
   let written = 0;
   for (const d of drafts) {
-    const slug = `patterns/${d.topic_slug}`;
+    const slug = slugInSource(`patterns/${d.topic_slug}`, sourceId, reflectionsSourceId());
     const evidenceMd = d.evidence.map((s) => `- [[${s}]]`).join("\n");
     const quotes = verifyQuotes(d.body, reflections.filter(r => d.evidence.includes(r.slug)).map(r => r.excerpt));
     const body = `${unverifiedQuotesFrontmatter(quotes.unverified_quotes)}${quotes.answer}\n\n## Evidence\n${evidenceMd}\n`;
+    await phaseFenceCheck();
     try {
       const pageWrite = await putPage(storage, {
         slug,
@@ -419,6 +422,7 @@ export async function patternsPhase(
 
   // The evidence mark moves only once every page is written, so a failed write is retried after the min interval.
   const keepMark = trimmed || base.errors.length > 0;
+  await phaseFenceCheck();
   await writeLastRun(engine, sourceId, {
     at: new Date().toISOString(),
     evidence_at: keepMark ? lastRun?.evidence_at ?? new Date(0).toISOString() : new Date(newestEvidenceMs).toISOString(),

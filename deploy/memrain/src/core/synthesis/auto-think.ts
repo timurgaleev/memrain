@@ -29,6 +29,8 @@ import { runThink, type ThinkResult } from "./think.ts";
 import { keepsStandingPage, readsForPageIn, recordPageDerivation, renderAnswerWithGaps } from "./think-persist.ts";
 import { unverifiedQuotesFrontmatter } from "./quote-verify.ts";
 import { resolveSonnetFn, resolveFactsModel, type SonnetFn } from "../llm/sonnet.ts";
+import { slugInSource } from "./over-sources.ts";
+import { phaseFenceCheck } from "../cycle/phase-context.ts";
 
 export interface AutoThinkPhaseResult {
   ran: boolean;
@@ -66,7 +68,7 @@ function autoThinkEnabled(): boolean {
   return v === "1" || v === "true";
 }
 
-function defaultBudget(): number {
+export function defaultBudget(): number {
   const raw = (process.env.MEMRAIN_AUTO_THINK_BUDGET_USD ?? "").trim();
   const n = Number.parseFloat(raw);
   // An explicit 0 is a real cap ("spend nothing"), not a fallback to the default.
@@ -247,7 +249,8 @@ export async function autoThinkPhase(
       continue;
     }
 
-    const slug = `drafts/think/${questionSlug(q)}`;
+    const slug = slugInSource(`drafts/think/${questionSlug(q)}`, sourceId);
+    await phaseFenceCheck();
     try {
       if (await keepsStandingPage(engine, slug, sourceId, result)) {
         if (result.budgetExhausted) break;

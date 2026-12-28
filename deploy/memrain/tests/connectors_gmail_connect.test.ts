@@ -391,6 +391,28 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       } finally { await db.close(); }
     });
 
+    // Value: protects=a sibling connect that lands while Google is being told to end the grant; fails_when=the revoke runs
+    // without the lock a connect takes; why_new=above, the sibling is stored before the provider is called. The two
+    // really run at once in connector_lock_order_race_pg.test.ts
+    it("holds the lock a connect takes while it revokes the grant", async () => {
+      const db = await open();
+      try {
+        const e = db.storage.engine();
+        const world: GoogleWorld = { calls: [], events: () => "eventsDelta" };
+        const { d, cal } = await withCalendar(e, world);
+        const held: number[] = [];
+        const fetch: ConnectDeps["fetch"] = async (url, init) => {
+          if (String(url) === "https://oauth2.googleapis.com/revoke") {
+            held.push((await e.query<{ n: number }>(`SELECT count(*)::int AS n FROM pg_locks l JOIN pg_database b ON b.oid = l.database
+              WHERE b.datname = current_database() AND l.locktype = 'advisory' AND l.mode = 'ExclusiveLock' AND l.granted`)).rows[0]!.n);
+          }
+          return d.fetch!(url, init);
+        };
+        expect(await disconnectAccount({ ...d, fetch }, cal.id)).toEqual({ revoked: true, credentialKept: false });
+        expect(held).toEqual([1]);
+      } finally { await db.close(); }
+    });
+
     // Value: protects=accounts connected before subs were stored learn theirs without a reconnect; fails_when=the sub is
     // never learned (refused grants stay unrevoked forever) or is learned under another address; why_new=backfill
     it("learns the sub of an older account at its next renewal, only under its own address", async () => {

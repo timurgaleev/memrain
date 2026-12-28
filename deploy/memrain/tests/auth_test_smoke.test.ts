@@ -13,6 +13,8 @@ function fakeServer(opts: {
   /** A tool description, which may itself contain SSE-looking text. */
   description?: string;
   failOn?: "initialize" | "tools/list" | "tools/call";
+  /** Answers one method with HTTP 200 and this body. */
+  answer?: { method: string; body: unknown };
 }): { fetchFn: FetchLike; seen: Array<{ method: string; auth: string | null }> } {
   const seen: Array<{ method: string; auth: string | null }> = [];
   const fetchFn = (async (_url: unknown, init?: RequestInit) => {
@@ -22,6 +24,7 @@ function fakeServer(opts: {
     if (opts.failOn === body.method) {
       return new Response("denied", { status: opts.status ?? 401, statusText: "Unauthorized" });
     }
+    if (opts.answer?.method === body.method) return new Response(JSON.stringify(opts.answer.body), { status: 200 });
     if (body.method === "tools/list") {
       const payload = JSON.stringify({
         result: { tools: [{ name: "search", description: opts.description ?? "" }, { name: "stats" }] },
@@ -71,6 +74,18 @@ describe("runAuthTest", () => {
     expect(r.ok).toBe(false);
     expect(r.steps[2]!.step).toBe("tools/call");
     expect(r.steps[2]!.ok).toBe(false);
+  });
+
+  it("fails on an error the server sends with HTTP 200", async () => {
+    const error = { error: { code: -32600, message: "not allowed" } };
+    for (const [i, method] of (["initialize", "tools/list", "tools/call"] as const).entries()) {
+      const r = await runAuthTest("https://brain/mcp", "tok", fakeServer({ answer: { method, body: error } }).fetchFn);
+      expect(r.ok).toBe(false);
+      expect(r.steps[i]).toEqual({ step: method, ok: false, detail: "not allowed" });
+    }
+    const tool = { result: { isError: true, content: [{ type: "text", text: "permission_denied" }] } };
+    const r = await runAuthTest("https://brain/mcp", "tok", fakeServer({ answer: { method: "tools/call", body: tool } }).fetchFn);
+    expect(r.steps[2]).toEqual({ step: "tools/call", ok: false, detail: "permission_denied" });
   });
 
   it("refuses to send the bearer over http:// to a non-local host", async () => {

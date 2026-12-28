@@ -3,7 +3,7 @@ import { api } from "../api.ts";
 import { useAsync, useNow } from "../hooks.ts";
 import type { AsyncState } from "../hooks.ts";
 import { Tile } from "../components/Tile.tsx";
-import { fmtAgo, fmtInt, fmtUsd } from "../lib/format.ts";
+import { appIdEnd, fmtAgo, fmtInt, fmtUsd } from "../lib/format.ts";
 import { advancedHref } from "../lib/features.ts";
 import { workName } from "../lib/work-names.ts";
 import { capUse } from "../admin-types.ts";
@@ -433,7 +433,10 @@ function TrendCharts({ trends, now }: { trends: AsyncState<AdminTimeseries>; now
                 <HBarList
                   label="Calls per app"
                   format={fmtInt}
-                  rows={d.top_agents.map((a) => ({ key: a.id, label: a.agent, title: a.id, value: a.calls }))}
+                  rows={d.top_agents.map((a) => {
+                    const note = appIdEnd(a.id, a.agent);
+                    return { key: a.id, label: a.agent, title: a.id, value: a.calls, ...(note ? { note } : {}) };
+                  })}
                 />
                 {rest > 0 && <p className="hint hbar-more">and {fmtInt(rest)} more calls</p>}
               </>

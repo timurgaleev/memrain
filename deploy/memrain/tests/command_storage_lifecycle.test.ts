@@ -15,6 +15,7 @@ import { Storage } from "../src/core/storage.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
 import { PGliteEngine } from "../src/core/engine/pglite.ts";
 import { withStorage } from "../src/commands/with-storage.ts";
+import { keyedFingerprint, setSecretMarkerKey } from "../src/core/secret-marker-key.ts";
 import { runConfig } from "../src/commands/config.ts";
 
 // These tests watch migrations run, so their databases start empty, not as a
@@ -126,6 +127,20 @@ describe("withStorage", () => {
     expect(r).toBe("body");
     expect(log).toEqual([]);
   });
+});
+
+describe("a command that runs no migrations", () => {
+  it("has the marker key, so it can redact a credential", async () => {
+    const dbPath = join(mkdtempSync(join(tmp, "marker-key-")), "db");
+    await withStorage(new Storage({ dbPath }), async () => {});
+    setSecretMarkerKey(null);
+    try {
+      const marker = await withStorage(new Storage({ dbPath }), async () => keyedFingerprint("0123456789abcdef"), { migrate: false });
+      expect(marker).toMatch(/^k:[0-9a-f]{16}$/);
+    } finally {
+      setSecretMarkerKey("0".repeat(64));
+    }
+  }, 120_000);
 });
 
 describe("command handlers", () => {

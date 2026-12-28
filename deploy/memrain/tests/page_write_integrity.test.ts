@@ -107,12 +107,15 @@ describe("the edges of the empty-body rule", () => {
     expect((await getPage(storage, "notes/via-mcp"))?.markdown_body).toBe("");
   });
 
-  it("keeps the old body when a deleted page is brought back without one", async () => {
+  // page_restore is the way to bring the page back; the deleted text stays in the versions.
+  it("starts a new, empty page when only a title is written on a deleted name", async () => {
     await putPage(storage, { slug: "notes/back", markdown_body: "kept through the delete" });
     await dispatchTool(storage, { name: "page_delete", arguments: { slug: "notes/back" } });
     await putPage(storage, { slug: "notes/back", title: "Back again" });
     const page = await getPage(storage, "notes/back");
     expect(page?.deleted_at).toBeNull();
-    expect(page?.markdown_body).toBe("kept through the delete");
+    expect(page?.markdown_body).toBe("");
+    const versions = await storage.engine().query("SELECT 1 FROM page_versions WHERE slug = 'notes/back' AND body_snapshot = 'kept through the delete'");
+    expect(versions.rows).toHaveLength(1);
   });
 });

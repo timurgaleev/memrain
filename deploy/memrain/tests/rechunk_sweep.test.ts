@@ -277,6 +277,19 @@ describe("rechunk-sweep: which documents it may re-read from disk", () => {
     expect(rows[0]?.v).toBe(0);
   });
 
+  // Value: protects=a note behind a tick's worth of rows it can only skip is still reached; fails_when=every tick starts at the top again; why_new=the case above fits in one tick; seam=none
+  it("goes on where the last tick stopped, and round to the start", async () => {
+    const e = storage.engine();
+    for (let i = 0; i < 10; i++) rmSync(await makeStale(`a-gone-${i}.md`, body(i)));
+    await makeStale("b-last.md", body(1));
+    const tick = () => rechunkSweepPhase(e, { maxDocs: 1, embedFn: embed, embeddingModel: "det" });
+    expect((await tick()).rechunked).toBe(0);
+    expect((await tick()).rechunked).toBe(1);
+    // A note that turns stale before that place is not left out.
+    await makeStale("a-early.md", body(2));
+    expect((await tick()).rechunked).toBe(1);
+  });
+
   it("does not read a daemon file outside the roots into a public label", async () => {
     const outside = join(tmp, "daemon.env.md");
     writeFileSync(outside, "SECRET=1");

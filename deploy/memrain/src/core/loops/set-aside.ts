@@ -52,7 +52,7 @@ export function isSetAsideKind(v: unknown): v is SetAsideKind {
   return typeof v === "string" && (SET_ASIDE_KINDS as readonly string[]).includes(v);
 }
 
-const ADDRESS = /\s*<[^<>\s@]+@[^<>\s]+>|\b[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+/g;
+const ADDRESS = /(?<!\s)\s*<[^<>\s@]+@[^<>\s]+>|\b[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+/g;
 
 function toItem(l: ClosedLoopRow, operator: boolean): SetAsideItem {
   const kind = (Object.keys(CLOSED_BY) as SetAsideKind[]).find((k) => CLOSED_BY[k].includes(l.closed_by ?? "")) ?? "judge";

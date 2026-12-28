@@ -12,13 +12,11 @@ import type { AuthInfo } from "../core/auth-info.ts";
 import { checkClientBudget } from "../core/budget.ts";
 import type { Engine } from "../core/engine/interface.ts";
 import { OperationError } from "../core/operation-error.ts";
-import { toolRefusal, visibleToolDefs, type ToolRefusal } from "./visibility.ts";
+import { toolRefusal, visibleToolDefs, type OwnerGate, type ToolRefusal } from "./visibility.ts";
 import { OPERATIONS } from "./operations.ts";
 import { nearest } from "../core/did-you-mean.ts";
 import { CORE_TOOLS, packForOp, toolPacksEnabled } from "./packs.ts";
 
-/** Tools only the brain owner may call, which the listing predicate cannot see (dispatch checks the owner). */
-const OWNER_ONLY_TOOLS: ReadonlySet<string> = new Set(["learned"]);
 export const EXPLAIN_MAX = 20;
 
 export interface ToolExplanation {
@@ -44,6 +42,8 @@ function refusalText(r: ToolRefusal): { reason: string; fix: string } {
       ? { reason: `outside the ${r.surface} tool surface the operator forces on /mcp`, fix: "Ask the operator to lift MEMRAIN_MCP_FORCE_SURFACE." }
       : { reason: `outside this credential's ${r.surface} tool surface`, fix: "Ask the operator for a credential with the full tool surface." };
     case "tool_packs_off": return { reason: "tool packs are off, so every callable tool is already listed", fix: "Nothing to load: call the tool you need directly." };
+    case "owner_only": return { reason: "for the brain owner only", fix: "Ask the brain owner; their own agent or the brain host can call it." };
+    case "folder_rules": return { reason: "folder rules are on, and this tool reads across every folder", fix: "Run it on the brain host (memrain CLI)." };
   }
 }
 
@@ -54,7 +54,7 @@ function refusalText(r: ToolRefusal): { reason: string; fix: string } {
  */
 export function explainTools(
   names: unknown,
-  input: Pick<DescribeCallerInput, "authInfo" | "isPublic" | "forbidPublic" | "internalAuthOk"> & { owner: boolean; loadedPacks: readonly string[] },
+  input: Pick<DescribeCallerInput, "authInfo" | "isPublic" | "forbidPublic" | "internalAuthOk" | "ownerGate"> & { loadedPacks: readonly string[] },
 ): ToolExplanation[] {
   if (!Array.isArray(names) || names.length === 0 || names.length > EXPLAIN_MAX || names.some((n) => typeof n !== "string" || n.length === 0 || n.length > 80)) {
     throw new OperationError("invalid_params", `whoami: \`explain\` takes 1 to ${EXPLAIN_MAX} tool names`, "Pass the tool names you want explained, e.g. [\"page_put\"].");
@@ -63,6 +63,7 @@ export function explainTools(
     isPublic: input.isPublic,
     ...(input.internalAuthOk !== undefined ? { internalAuthOk: input.internalAuthOk } : {}),
     ...(input.authInfo !== undefined ? { authInfo: input.authInfo } : {}),
+    ...(input.ownerGate !== undefined ? { ownerGate: input.ownerGate } : {}),
   };
   const known = OPERATIONS.map((o) => o.name);
   return (names as string[]).map((tool): ToolExplanation => {
@@ -72,9 +73,6 @@ export function explainTools(
     }
     const refusal = toolRefusal(tool, ctx, input.forbidPublic);
     if (refusal) return { tool, callable: false, ...refusalText(refusal) };
-    if (OWNER_ONLY_TOOLS.has(tool) && !input.owner) {
-      return { tool, callable: false, reason: "for the brain owner only", fix: "Ask the brain owner; their own agent or the brain host can call it." };
-    }
     const pack = packForOp(tool);
     const listed = !toolPacksEnabled() || CORE_TOOLS.has(tool) || (pack !== null && input.loadedPacks.includes(pack));
     return { tool, callable: true, listed, ...(pack ? { pack } : {}), ...(listed ? {} : { fix: `Callable now by name; request_tools {"pack": "${pack}"} adds it to your tools/list.` }) };
@@ -88,6 +86,8 @@ export interface DescribeCallerInput {
   forbidPublic: (toolName: string) => boolean;
   /** False only when the internal token is configured and was not sent. */
   internalAuthOk?: boolean;
+  /** Owner and folder state of the caller, for the owner-only tools. */
+  ownerGate?: OwnerGate;
   /** Clock seam for the spend day boundary (tests). */
   now?: Date;
 }
@@ -123,6 +123,7 @@ export async function describeCaller(
       isPublic: input.isPublic,
       ...(input.internalAuthOk !== undefined ? { internalAuthOk: input.internalAuthOk } : {}),
       ...(authInfo !== undefined ? { authInfo } : {}),
+      ...(input.ownerGate !== undefined ? { ownerGate: input.ownerGate } : {}),
     },
     input.forbidPublic,
   ).map((t) => t.name);

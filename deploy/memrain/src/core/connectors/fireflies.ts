@@ -117,7 +117,7 @@ export const STREAM_RECONCILE = "transcripts.reconcile";
 
 const USER_QUERY = "query FirefliesUser { user { user_id email name } }";
 /** Fireflies' id for a user: stays with the person when an address is reused. */
-const FIREFLIES_USER_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const FIREFLIES_USER_ID_RE = /^[\w-]{1,128}$/;
 const LIST_QUERY = `query FirefliesTranscripts($fromDate: DateTime, $toDate: DateTime, $limit: Int, $skip: Int) {
   transcripts(fromDate: $fromDate, toDate: $toDate, limit: $limit, skip: $skip) {
     id title date duration organizer_email participants meeting_info { summary_status }
@@ -479,7 +479,9 @@ function timeOf(value: string | null): number | null {
  * The transcripts cursor. With nothing deferred it is the end of the last
  * closed window as ISO text, the form older releases read; while transcripts
  * wait on Fireflies it is `{"v":2,"since":…,"pending":{"<id>":{…}},"checked":…}`,
- * `checked` being when the queue was last asked about by id.
+ * `checked` being when the queue was last asked about by id. It is that form
+ * too, with `live`, while a window longer than the lookback stays open: up to
+ * when the newest transcripts were read apart from it.
  */
 export interface PendingTranscript {
   /** When the meeting began. */
@@ -494,6 +496,7 @@ export interface TranscriptsState {
   since: string | null;
   pending: Readonly<Record<string, PendingTranscript>>;
   checked?: string | null;
+  live?: string;
 }
 
 const STATUS_RE = /^[\w-]{1,40}$/;
@@ -520,7 +523,7 @@ export function parseTranscriptsCursor(cursor: string | null): TranscriptsState 
   if (cursor === null) return { since: null, pending: {} };
   if (!cursor.startsWith("{")) return { since: timeOf(cursor) === null ? null : cursor, pending: {} };
   try {
-    const v = JSON.parse(cursor) as { v?: unknown; since?: unknown; pending?: unknown; checked?: unknown };
+    const v = JSON.parse(cursor) as { v?: unknown; since?: unknown; pending?: unknown; checked?: unknown; live?: unknown };
     if (v.v !== 2) return { since: null, pending: {} };
     const since = typeof v.since === "string" && timeOf(v.since) !== null ? v.since : null;
     const pending: Record<string, PendingTranscript> = {};
@@ -531,7 +534,7 @@ export function parseTranscriptsCursor(cursor: string | null): TranscriptsState 
       }
     }
     const checked = typeof v.checked === "string" && timeOf(v.checked) !== null ? v.checked : null;
-    return { since, pending, checked };
+    return { since, pending, checked, ...(typeof v.live === "string" && timeOf(v.live) !== null ? { live: v.live } : {}) };
   } catch {
     return { since: null, pending: {} };
   }
@@ -541,8 +544,8 @@ export function serializeTranscriptsCursor(state: TranscriptsState): string | nu
   // A transcript leaves the queue once final (SUMMARY_WAIT_MS after its meeting
   // at the latest), once gone, after MAX_PENDING_FAILURES failed fetches, or
   // PENDING_MAX_AGE_MS after its meeting whatever its fetches answer.
-  if (Object.keys(state.pending).length === 0) return state.since;
-  return JSON.stringify({ v: 2, since: state.since, pending: state.pending, checked: state.checked ?? null });
+  if (Object.keys(state.pending).length === 0 && state.live === undefined) return state.since;
+  return JSON.stringify({ v: 2, since: state.since, pending: state.pending, checked: state.checked ?? null, live: state.live });
 }
 
 /**
@@ -608,7 +611,10 @@ function idOf(row: unknown): string | null {
  *     the walk cannot skip one; after MAX_LISTING_PASSES unstable passes the
  *     window stays open for the next run. The cursor moves to the window's end
  *     only once the walk is stable and every transcript in it is stored or
- *     deferred. A transcript Fireflies is still processing (no summary yet,
+ *     deferred. While a window longer than LOOKBACK_MS is open over several
+ *     runs, each run first lists the last LOOKBACK_MS (or since the last such
+ *     look) and stores what is new there; the window is then walked from its
+ *     start as before. A transcript Fireflies is still processing (no summary yet,
  *     meeting under SUMMARY_WAIT_MS old) is deferred: its id and summary
  *     status are kept in the cursor. A listing that shows its status changed
  *     fetches it again; one whose status is unknown, or whose meeting is old
@@ -712,6 +718,14 @@ export function firefliesAdapter(account: SyncAccount, ctx: { engine: Engine; no
   let passPage = 0;
   let addedThisPass = 0;
   const windowIds = new Set<string>();
+  /** Whether this run read the newest transcripts of a window left open, or began the window itself. */
+  let newestRead = false;
+
+  /** Whether the cursor leaves a window longer than the lookback to walk; a first one that has not begun waits for its turn. */
+  const behind = (cursor: string | null): boolean => {
+    const since = timeOf(parseTranscriptsCursor(cursor).since);
+    return since === null ? cursor !== null : runAt - since > LOOKBACK_MS;
+  };
 
   const withPending = (s: TranscriptsState, id: string, entry: PendingTranscript | null): TranscriptsState => {
     const pending = { ...s.pending };
@@ -782,7 +796,10 @@ export function firefliesAdapter(account: SyncAccount, ctx: { engine: Engine; no
       } };
     }
     const since = timeOf(s.since);
-    const fromDate = new Date(since === null ? firstWindow() : since - LOOKBACK_MS).toISOString();
+    const windowStart = since === null ? firstWindow() : since - LOOKBACK_MS;
+    const newest = !newestRead && behind(cursor);
+    if (!newest) newestRead = true;
+    const fromDate = new Date(newest ? Math.max(windowStart, (timeOf(s.live ?? null) ?? runAt) - LOOKBACK_MS) : windowStart).toISOString();
     const toDate = new Date(runAt).toISOString();
     const res = await firefliesQuery<{ transcripts?: unknown }>(client, LIST_QUERY, { fromDate, toDate, limit: LIST_PAGE_SIZE, skip: passPage * LIST_PAGE_SIZE });
     if (!res.ok) return { ok: false, response: res.response };
@@ -841,6 +858,19 @@ export function firefliesAdapter(account: SyncAccount, ctx: { engine: Engine; no
       if (got.kind === "deferred") s = withPending(s, id, { at: got.startedAt, status: summaryStatusOf(listed.find(t => t.id === id)) ?? got.status, fails: 0 });
       else if (got.kind === "item") items.push(got.item);
     }
+    if (newest) {
+      if (rows.length < LIST_PAGE_SIZE || windowCut) {
+        newestRead = true;
+        if (!windowCut) s = { ...s, live: toDate };
+        windowCut = false;
+        passPage = 0;
+        addedThisPass = 0;
+        windowIds.clear();
+      }
+      state = s;
+      return { ok: true, items, checkpoint: serializeTranscriptsCursor(s), done: false };
+    }
+    if (since === null || runAt - since > LOOKBACK_MS) s = { ...s, live: s.live ?? toDate };
     state = s;
     // Never past the window's start, so every page is a resume point that keeps what was deferred.
     const keep = serializeTranscriptsCursor(s);
@@ -866,7 +896,7 @@ export function firefliesAdapter(account: SyncAccount, ctx: { engine: Engine; no
       console.warn(`[connectors] fireflies account ${account.id}: the transcript listing kept changing across ${MAX_LISTING_PASSES} passes; the window stays open for the next run`);
       return { ok: true, items, checkpoint: keep, done: true };
     }
-    state = { ...s, since: toDate };
+    state = { ...s, since: toDate, live: undefined };
     return { ok: true, items, checkpoint: serializeTranscriptsCursor(state), done: true };
   }
 
@@ -1001,6 +1031,7 @@ export function firefliesAdapter(account: SyncAccount, ctx: { engine: Engine; no
       page: olderPage,
     },
     streams: () => [STREAM_TRANSCRIPTS, STREAM_RECONCILE],
+    loadsOld: (stream, cursor) => (stream === STREAM_TRANSCRIPTS && !newestRead && behind(cursor) ? false : undefined),
     page: async ({ client, stream, cursor, page, budget }) => {
       if (stream === STREAM_TRANSCRIPTS) return transcriptsPage(client, cursor, budget);
       if (stream === STREAM_RECONCILE) return reconcilePage(client, cursor, page);

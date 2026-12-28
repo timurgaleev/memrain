@@ -115,3 +115,23 @@ export function orphanExclusionSql(
     params: [writers],
   };
 }
+
+/** The page aliased `p` has no link in or out whose other end is a live page. */
+// scope: upstream the query this goes into scopes `p`
+export const ISLANDED_SQL = `NOT EXISTS (
+                  SELECT 1 FROM links l JOIN pages s ON s.slug = l.source_slug AND s.deleted_at IS NULL
+                   WHERE l.target_slug = p.slug
+                )
+                AND NOT EXISTS (
+                  SELECT 1 FROM links l JOIN pages t ON t.slug = l.target_slug AND t.deleted_at IS NULL
+                   WHERE l.source_slug = p.slug
+                )`;
+
+/** The link aliased `l` leads from a live page to a slug with no live page. */
+// scope: upstream the query this goes into scopes `l`
+export const DEAD_LINK_SQL = `EXISTS (
+                SELECT 1 FROM pages s WHERE s.slug = l.source_slug AND s.deleted_at IS NULL
+              )
+                AND NOT EXISTS (
+                  SELECT 1 FROM pages t WHERE t.slug = l.target_slug AND t.deleted_at IS NULL
+                )`;

@@ -22,6 +22,7 @@ import {
   applyTuneRecommendation,
   buildRevertCommand,
 } from "../src/commands/search-stats.ts";
+import { dispatchTool } from "../src/mcp/dispatch.ts";
 import { getRuntimeConfig, unsetRuntimeConfig } from "../src/core/runtime-config.ts";
 import { putRuntimeConfigRow } from "./helpers/runtime-config-row.ts";
 import type { StatsWindow } from "../src/core/search/telemetry.ts";
@@ -156,6 +157,23 @@ describe("search outcome buckets", () => {
     expect(o.latency_buckets_ms).toEqual({ le_100: 1, le_500: 0, le_2000: 0, le_8000: 1, gt_8000: 1 });
     expect(o.degraded).toEqual({ keyword_timeout: 1 });
     expect(o.hard_errors_by_code).toEqual({ "57014": 1 });
+  });
+
+  it("counts recall and context_pack calls beside the searches", async () => {
+    const e = storage.engine();
+    await e.query("DELETE FROM search_telemetry");
+    const opts = { isPublic: false };
+    await dispatchTool(storage, { name: "context_pack", arguments: { slugs: [] } }, opts);
+    await e.query("INSERT INTO entity_facts (entity_slug, fact, confidence) VALUES ('people/one', 'likes tea', 1)");
+    const { rows } = await e.query<{ id: number }>("SELECT id FROM entity_facts LIMIT 1");
+    await dispatchTool(storage, { name: "recall", arguments: { id: rows[0]!.id } }, opts);
+    await dispatchTool(storage, { name: "recall", arguments: { id: rows[0]!.id + 1000 } }, opts);
+    // A call refused for its arguments never read anything.
+    await dispatchTool(storage, { name: "recall", arguments: { id: "x" } }, opts);
+    await getTelemetryWriter().flush();
+    const { by_query_family: families } = (await readSearchStats(e, { days: 7 })).outcomes;
+    expect(families.recall?.by_outcome).toEqual({ normal: 1, empty_legitimate: 1 });
+    expect(families.context_pack?.by_outcome).toEqual({ empty_legitimate: 1 });
   });
 
   it("classifies the five buckets", () => {

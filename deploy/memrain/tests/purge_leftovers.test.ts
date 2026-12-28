@@ -157,6 +157,8 @@ describe("purge leftovers", () => {
   it("exports, applies exactly the plan, and restores from the export", async () => {
     await seedLeftovers();
     const before = await snapshot();
+    const quoting = async () => (await engine.query<{ slug: string }>(`SELECT slug FROM page_versions WHERE body_snapshot LIKE 'LLM narrative%' ORDER BY slug`)).rows.map((v) => v.slug);
+    expect(await quoting()).toEqual(["concepts/allgone", "concepts/mixed"]);
     const plan = await planDerivedCleanup(engine, { orphans: true });
     const exportPath = join(tmp, "export.json");
     const r = await applyPurgeLeftovers(engine, { planHash: plan.plan_hash, exportPath });
@@ -169,10 +171,13 @@ describe("purge leftovers", () => {
     const mixed = (await engine.query<{ narrative: string }>(`SELECT narrative FROM synth_concepts WHERE concept_slug = 'mixed'`)).rows[0]!;
     expect(mixed.narrative).toContain("Live one");
     expect(mixed.narrative).not.toContain("Gone one");
+    expect(await quoting()).toEqual([]);
 
     const restored = await restorePurgeLeftovers(engine, exportPath);
     expect(restored.atoms).toBe(2);
     expect(await snapshot()).toEqual(before);
+    // The earlier version is back, and the restore is a version of its own.
+    expect(await quoting()).toEqual(["concepts/allgone", "concepts/allgone", "concepts/mixed", "concepts/mixed"]);
   });
 });
 });

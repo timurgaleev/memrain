@@ -329,7 +329,7 @@ describe("extract phase", () => {
 });
 
 describe("runCycleOnce orchestrator", () => {
-  it("runs all 15 phases by default; one phase failing doesn't stop others", async () => {
+  it("runs all 16 phases by default; one phase failing doesn't stop others", async () => {
     await seed();
     const e = storage.engine();
     // staleDays huge so embed-stale finds nothing — fastest cheap pass. The
@@ -338,7 +338,7 @@ describe("runCycleOnce orchestrator", () => {
       staleDays: 99999,
       embedGaps: { embed: async () => Array.from<number>({ length: EMBED_DIMENSIONS }).fill(0.01) },
     });
-    expect(r.phases.length).toBe(15);
+    expect(r.phases.length).toBe(16);
     expect(r.phases.map((p) => p.phase)).toEqual([
       "lint",
       "embed-stale",
@@ -355,6 +355,7 @@ describe("runCycleOnce orchestrator", () => {
       "timeline-anchor",
       "snapshot",
       "purge",
+      "accent-refold",
     ]);
     // every phase should record durationMs
     for (const p of r.phases) {

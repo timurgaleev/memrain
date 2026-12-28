@@ -177,6 +177,20 @@ describe("probe run status", () => {
     expect(evalTrendDetail(latest!)).not.toContain("EMPTY");
   });
 
+  // Value: protects=a failed probe sorts after the run that finished while it was going; fails_when=its row carries the start time; why_new=no test looked at the time; seam=none
+  it("stamps a failed run with the time it failed", async () => {
+    let failedAt = 0;
+    await expect(
+      probeOnce(storage, {}, replayStub(async () => {
+        await new Promise((r) => setTimeout(r, 50));
+        failedAt = Date.now();
+        throw new Error("boom");
+      })),
+    ).rejects.toThrow("boom");
+    const latest = await latestEvalSnapshot(storage.engine());
+    expect(new Date(latest!.ran_at).getTime()).toBeGreaterThanOrEqual(failedAt);
+  });
+
   it("does not read a failed run as an empty eval set", async () => {
     await recordFailedEvalSnapshot(storage.engine(), new Date().toISOString(), "boom");
     const findings = await collectEvalBlind.collect({

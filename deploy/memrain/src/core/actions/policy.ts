@@ -65,7 +65,7 @@ export function parseAmount(tool: string, amount: unknown, currency: unknown): {
   if (typeof amount !== "number" || !Number.isFinite(amount) || amount < 0 || amount > 1e12) {
     throw new OperationError("invalid_params", `${tool}: \`amount\` must be a non-negative number`, "Pass e.g. amount 60 with currency USD.");
   }
-  if (typeof currency !== "string" || !/^[A-Za-z]{3}$/.test(currency)) {
+  if (typeof currency !== "string" || !/^[A-Z]{3}$/i.test(currency)) {
     throw new OperationError("invalid_params", `${tool}: \`currency\` must be a three-letter code with an amount`, "Pass e.g. currency USD.");
   }
   return { value: Math.round(amount * 100) / 100, currency: currency.toUpperCase() };

@@ -176,8 +176,22 @@ export function slotValueHash(value: string): string {
   return valueHash(value);
 }
 
-/** Across source pages, a newer value ends the one before it only when its fact states the change in plain English. */
-export const CHANGE_CUE = /\b(?:moved|relocated|left|quit|joined|switched|transferred|promoted|resigned|retired|now (?:works|lives|is based|based)|started (?:at|as|working)|took over|stepped down|became|no longer|used to|formerly)\b/i;
+/**
+ * The change cue in German and Russian. `\b` is ASCII-only, so words are
+ * bounded by letters of any script. Left out because they also open plain
+ * statements: "wurde" alone (born, founded), "kündigte ... an" (announced),
+ * "früher" / "ранее" alone (earlier), "перешли" (also "forward this"), "стали" (also "of steel").
+ */
+const CHANGE_CUE_DE_RU = String.raw`(?<![\p{L}\p{N}])(?:`
+  + String.raw`umgezogen|nach\s+(?:[\p{L}-]+\s+){1,3}gezogen|(?:zog|zieht)\s+(?:\S+\s+){0,6}?(?:nach|um)|gewechselt|wechselte|wechselt\s+(?:zu|zur|zum|nach|in)|verlie(?:ß|ss)|hat\s+(?:\S+\s+){1,5}?verlassen`
+  + String.raw`|gekündigt|kündigte\s+bei|befördert|ernannt|berufen|zurückgetreten|trat\s+(?:\S+\s+){0,4}?zurück|in\s+(?:den\s+)?(?:Ruhestand|Rente)|pensioniert|übernahm|wurde\s+(?:zum|zur)`
+  + String.raw`|(?:arbeitet|wohnt|lebt|sitzt|leitet|führt|ist)\s+(?:jetzt|nun|inzwischen|mittlerweile)|(?:jetzt|nun|inzwischen|mittlerweile)\s+(?:in|bei|als)|nicht\s+mehr|ehemals|(?:arbeitete|wohnte|lebte|war)\s+früher|früher\s+(?:in|bei|als)`
+  + String.raw`|переехал[аи]?|перебрал(?:ся|ась|ись)|переш(?:[её]л|ла)|уш(?:[её]л|ла)|покинул[аи]?|уволил(?:ся|ась)|уволен[аы]?|устроил(?:ся|ась)|присоединил(?:ся|ась)|сменил[аи]?|повы(?:шен[аы]?|сили)|назнач(?:ен[аы]?|или)`
+  + String.raw`|стала?|возглавил[аи]?|начал[аи]?\s+работать|выш(?:ел|ла)\s+на\s+пенсию|теперь|больше\s+не|(?:раньше|ранее|прежде)\s+(?:жил|работал|был)[аи]?`
+  + String.raw`)(?![\p{L}\p{N}])`;
+
+/** Across source pages, a newer value ends the one before it only when its fact states the change in plain English, German or Russian. */
+export const CHANGE_CUE = new RegExp(String.raw`\b(?:moved|relocated|left|quit|joined|switched|transferred|promoted|resigned|retired|now (?:works|lives|is based|based)|started (?:at|as|working)|took over|stepped down|became|no longer|used to|formerly)\b|${CHANGE_CUE_DE_RU}`, "iu");
 
 /**
  * The change cue under typed facts: also self-corrections ("correction: …",
@@ -185,6 +199,7 @@ export const CHANGE_CUE = /\b(?:moved|relocated|left|quit|joined|switched|transf
  * (reports to, upgraded, raised, appointed, migrated, …).
  */
 const TYPED_CHANGE_CUE_PARTS: readonly string[] = [
+  CHANGE_CUE_DE_RU,
   String.raw`(?:^|[.!?\n]\s*)correction\s*[:—–-]`,
   String.raw`\bcorrected\s*[:—–-]`,
   String.raw`(?:^|[.!?;:—–,]\s+|\s[-–—]\s+|\bactually\s*[,;—–-]?\s+)scratch\s+(?:that|the\s+(?:earlier|previous|prior|old|last))\b`,
@@ -290,12 +305,14 @@ export interface SlotReadScope {
  * entity_facts): not retired then, or retired later by a replacement. Erased
  * stays erased: a row forgotten or purged is never read back, and neither is
  * a replaced copy of a claim that was later withdrawn or of a purged page.
+ * `::text` first: the Postgres driver reads a bare timestamptz parameter with
+ * `new Date(x)`, which throws on `-infinity`.
  */
 export function knownAsOfLiveSql(n: number, alias = "entity_facts"): string {
   if (!Number.isSafeInteger(n) || n < 1) throw new Error("invalid parameter index");
   assertSqlAlias(alias);
   const a = alias;
-  return `(${a}.forgotten_at IS NULL OR (${a}.forgotten_at > $${n}::timestamptz AND ${a}.forgotten_cause = 'supersede'
+  return `(${a}.forgotten_at IS NULL OR (${a}.forgotten_at > $${n}::text::timestamptz AND ${a}.forgotten_cause = 'supersede'
       AND NOT EXISTS (SELECT 1 FROM fact_withdrawals w
                        WHERE w.source_id = ${a}.source_id AND w.visibility = ${a}.visibility
                          AND w.entity_slug = ${a}.entity_slug AND w.claim_key = memrain_fact_claim_key(${a}.fact))
@@ -370,6 +387,25 @@ export async function applySlotEnds<T extends { id: number; source_id: string; e
     return [{ ...r, valid_until: end.at.toISOString().slice(0, 10), slot_end: end }];
   });
   return { rows: out, dropped };
+}
+
+// shortcut: a read stops at this many times its first limit, and not before this many rows, so a slot with thousands of ended values may answer short; page the ranking when that is seen.
+const SLOT_READ_FACTOR = 64;
+const SLOT_READ_FLOOR = 2_000;
+
+/**
+ * At least `need` rows of a ranked read after applySlotEnds, or all there are.
+ * `read(limit)` returns the first `limit` rows of the ranking; it is asked for
+ * twice as many until enough are current, so ended values do not shorten an answer.
+ */
+export async function readWithSlotEnds<T extends { id: number; source_id: string; entity_slug: string; valid_until?: string | null; slot_dimension?: string | null }>(
+  engine: Engine, scope: SlotReadScope, read: (limit: number) => Promise<T[]>, opts: { need: number; first: number; activeOnly: boolean },
+): Promise<Array<T & { slot_end?: SlotEnd }>> {
+  for (let limit = opts.first; ; limit *= 2) {
+    const rows = await read(limit);
+    const current = (await applySlotEnds(engine, scope, rows, { activeOnly: opts.activeOnly })).rows;
+    if (current.length >= opts.need || rows.length < limit || limit >= Math.max(opts.first * SLOT_READ_FACTOR, SLOT_READ_FLOOR)) return current;
+  }
 }
 
 /** One value an entity held in a slot, from when to when (null: still held). */

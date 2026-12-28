@@ -8,6 +8,7 @@ import { findTrajectory } from "../src/core/insights.ts";
 import { mirrorPagesPhase } from "../src/core/cycle/mirror-pages.ts";
 import { collectChronicle } from "../src/core/advisor/collectors.ts";
 import { registerSource } from "../src/core/sources.ts";
+import { factRankSql, pageRankSql, rankTierSql } from "../src/core/trust-tier.ts";
 import { runInPhaseContext } from "../src/core/cycle/phase-context.ts";
 
 const event = (what: string) => ({ when: "2026-01-01", who: [], what, kind: "meeting" });
@@ -39,6 +40,17 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     await restorePage(db.storage, rows[2]!.slug, "operator", "default");
     expect(await getEntityTimeline(db.storage, slug)).toHaveLength(4);
     expect((await getTimelineForDate(db.storage, "2026-01-01", { sourceIds: ["default"] })).filter(r => r.slug === slug)).toHaveLength(4);
+  });
+  it("an event page and its timeline entry never read as the owner's own text; the page they restate still does", async () => {
+    const slug = "meetings/tier";
+    const [first] = await seed(slug);
+    const e = db.storage.engine();
+    const tiers = async () => [
+      (await e.query<{ t: string }>(`SELECT ${rankTierSql(pageRankSql("p"))} AS t FROM pages p WHERE p.slug = $1`, [first!.slug])).rows[0]!.t,
+      (await e.query<{ t: string }>(`SELECT ${rankTierSql(factRankSql("e", "tt_p.slug IN (e.slug, e.event_slug)"))} AS t FROM timeline_events e WHERE e.event_slug = $1`, [first!.slug])).rows[0]!.t,
+    ];
+    expect(await tiers()).toEqual(["agent", "agent"]);
+    expect((await e.query<{ t: string }>(`SELECT ${rankTierSql(pageRankSql("p"))} AS t FROM pages p WHERE p.slug = $1`, [slug])).rows[0]!.t).toBe("owner");
   });
   it("holds severe shrink and never retires after incomplete or empty extraction", async () => {
     const slug = "meetings/hold";

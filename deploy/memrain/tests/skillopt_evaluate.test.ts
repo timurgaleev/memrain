@@ -12,7 +12,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ConverseFn, ConverseTurnInput } from "../src/core/llm/converse.ts";
-import { BudgetExhausted } from "../src/core/budget.ts";
+import { BudgetExhausted, DailyCapRefusal } from "../src/core/budget.ts";
 import { OperationError } from "../src/core/operation-error.ts";
 import { loadPackBenchmark, type RoutingCase } from "../src/core/skillopt/benchmark.ts";
 import {
@@ -249,6 +249,19 @@ describe("runRoutingEval", () => {
       expect(n).toBe(3);
       expect(r.rollouts).toHaveLength(2);
     }
+  });
+
+  // Value: protects=the operator's next step; fails_when=the brain's daily cap reads as this run's own budget, which a bigger --max-usd would not lift.
+  it("names the daily cap when the brain, not the run, is out of money", async () => {
+    let n = 0;
+    const converse: ConverseFn = async (input) => {
+      if (++n === 2) throw new DailyCapRefusal("external", "over the day's cap", "wait for the next day");
+      return router([])(input);
+    };
+    const r = await runRoutingEval({ cases: cases(3), variants: [{ name: "baseline", catalog: catalog() }], repeats: 1, maxUsd: 1, converse });
+    expect(r.stopReason).toBe("daily_cap");
+    expect(r.rollouts).toHaveLength(1);
+    expect(heldoutGate(r, 0.05)).toBeNull();
   });
 
   it("lets any other converse failure propagate", async () => {

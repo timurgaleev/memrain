@@ -315,6 +315,8 @@ export function whoCanRead(
 // ---------------------------------------------------------------------------
 
 const UNBOUND_WARN_EVERY_MS = 10 * 60_000;
+/** Entries kept per brain, here and in the read cache below. */
+const CACHE_CAP = 2000;
 // Per engine, like the read cache: one brain's warnings never silence another's.
 const unboundWarned = new WeakMap<object, Map<string, number>>();
 
@@ -336,8 +338,6 @@ export function unboundWarningDue(engine: object, key: string, nowMs: number = D
 // ---------------------------------------------------------------------------
 // The revision-checked cache
 // ---------------------------------------------------------------------------
-
-const CACHE_CAP = 2000;
 
 /** Read sets by `kind:id:member`, each valid for exactly one access_state revision. */
 export class CollectionReadCache {

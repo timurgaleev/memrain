@@ -100,12 +100,13 @@ export async function estimateConnectorFacts(
   // Worst, per window: the model declines it at the output cap, then reads
   // both halves and each answer is cut at the cap and retried once at twice
   // the cap. That is the text three times over with five prompts, and seven
-  // caps out. The two halves' twenty facts at most are then tagged with slots
+  // caps out, and each retry may list the facts of the cut answer (one cap at
+  // most). The two halves' twenty facts at most are then tagged with slots
   // in two more calls.
   const slot = slotTagWorstCase();
   const worst = priced
     ? costUsd(model, {
-        inputTokens: textTokens * 3 + worstWindows * (PROMPT_TOKENS * 5 + slot.inputTokens * 2),
+        inputTokens: textTokens * 3 + worstWindows * (PROMPT_TOKENS * 5 + DEFAULT_EXTRACTION_MAX_TOKENS * 2 + slot.inputTokens * 2),
         outputTokens: worstWindows * (DEFAULT_EXTRACTION_MAX_TOKENS * 7 + slot.outputTokens * 2),
       })
     : Number.NaN;

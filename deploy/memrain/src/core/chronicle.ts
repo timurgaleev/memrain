@@ -281,7 +281,7 @@ export async function upsertEventProjection(
       slug: input.depthSlug, occurred_at: occurredAt, event: summary, detail,
       source_label: `chronicle:event:${input.eventSlug}`, event_slug: input.eventSlug, source_id: input.sourceId,
     },
-  }, { newEvent: { sourceId: input.sourceId, slug: input.depthSlug } });
+  }, { newEvent: { sourceId: input.sourceId, slug: input.depthSlug, drawnFrom: input.eventSlug } });
   if (held !== null) return { projected: false };
   const r = await storage.engine().query<{ id: number }>(
     `INSERT INTO timeline_events

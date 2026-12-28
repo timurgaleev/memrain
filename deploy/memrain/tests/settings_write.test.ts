@@ -390,6 +390,12 @@ describe("search tune --apply", () => {
     }
     expect(await rows()).toEqual({});
   });
+
+  it("names as applied only what the settings writer stored", async () => {
+    const rec = (cmd: string) => ({ knob: "x", current: "", suggested: "", reason: "", apply_command: cmd });
+    const set = rec("memrain config set MEMRAIN_SEARCH_MODE balanced");
+    expect(await applyTuneRecommendations(engine, [set, rec("run the reindex by hand")] as never)).toEqual([set] as never);
+  });
 });
 
 describe("step-up is decided from the registry", () => {

@@ -83,6 +83,29 @@ describe("rerankWindow weighs the model's relevance", () => {
   });
 });
 
+describe("the window the reranker sees", () => {
+  // Value: protects=the best answer can come from below the cutoff; fails_when=the model is shown only the k rows
+  // that would be returned, or the rows behind the window lose their place.
+  it("is wider than the result, so a hit fused below k can come first", async () => {
+    const saved = process.env.MEMRAIN_RERANK_WINDOW;
+    const hits = [1, 2, 3, 4, 5, 6].map((n) => hit(`notes/n${n}`, 7 - n, "vault"));
+    const seen: number[] = [];
+    const best = async (q: string, w: Hit[]) => { seen.push(w.length); return scoring({ "notes/n5": 0.9 })(q, w); };
+    try {
+      process.env.MEMRAIN_RERANK_WINDOW = "5";
+      // k is 3: n5 would not have been returned.
+      expect((await run(hits, best)).order).toEqual(["notes/n5", "notes/n1", "notes/n2", "notes/n3", "notes/n4", "notes/n6"]);
+      // Never narrower than k.
+      process.env.MEMRAIN_RERANK_WINDOW = "1";
+      expect((await run(hits, best)).order.slice(0, 3)).toEqual(["notes/n1", "notes/n2", "notes/n3"]);
+      expect(seen).toEqual([5, 3]);
+    } finally {
+      if (saved === undefined) delete process.env.MEMRAIN_RERANK_WINDOW;
+      else process.env.MEMRAIN_RERANK_WINDOW = saved;
+    }
+  });
+});
+
 describe("rerankWindow when the call failed", () => {
   // Value: protects=callers can tell a fused order from a reranked one; fails_when=a failure reads "ran".
   it("reports the failure and leaves the fused order unweighed", async () => {

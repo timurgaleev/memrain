@@ -44,6 +44,7 @@ import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Storage } from "../core/storage.ts";
 import { withStorage } from "./with-storage.ts";
+import { visibilityClause } from "../core/visibility.ts";
 import { loadConfig } from "../core/config.ts";
 import { dispatchTool } from "../mcp/dispatch.ts";
 import { hybridSearch } from "../core/search/index.ts";
@@ -465,15 +466,15 @@ export function expectedTargets(qrels: Qrels): string[] {
   return distinctInOrder(qrels.queries.flatMap((q) => q.expected_paths));
 }
 
-/** The subset of `paths` held by a live (not soft-deleted) document. */
+/** The subset of `paths` held by a document search can return. */
 export async function presentTargetPaths(
   storage: Storage,
   paths: string[],
 ): Promise<Set<string>> {
   if (paths.length === 0) return new Set();
   const r = await storage.engine().query<{ source_path: string }>(
-    `SELECT DISTINCT source_path FROM documents
-      WHERE source_path = ANY($1::text[]) AND deleted_at IS NULL`,
+    `SELECT DISTINCT d.source_path FROM documents d
+      WHERE d.source_path = ANY($1::text[]) AND ${visibilityClause("d")}`,
     [paths],
   );
   return new Set(r.rows.map((row) => row.source_path));

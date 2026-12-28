@@ -435,7 +435,7 @@ Submit a durable job; `kind` must be a registered handler kind. Idempotent when 
 
 Scope: read. Effect: writes, destructive. Pack: ops. Operator only.
 
-Cancel a pending job. By default cascades to all pending descendants. WRITE — refused on public ingress.
+Cancel a pending or running job; a running one stops at its next lease renewal. By default cascades to all pending descendants. WRITE — refused on public ingress.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|
@@ -575,6 +575,8 @@ Pages with zero inbound links — nothing in the graph references them. The natu
 |---|---|---|---|
 | `type` | string | no | Restrict to a single page type (e.g. person). |
 | `limit` | integer (1–1000) | no |  |
+| `strict` | boolean | no | Only pages with no live page linked in either direction (the count the advisor reports). |
+| `dead_links` | boolean | no | Return the links that point to a page that no longer exists instead: [{source_slug, target_slug, type}]. |
 
 ### wanted_pages
 

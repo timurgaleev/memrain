@@ -41,6 +41,7 @@ import { ownerOnlySource, recordDerivationOrigins } from "../owner-only.ts";
 import { recordLineageRefs } from "../folder-rules.ts";
 import { verifyQuotes, unverifiedQuotesFrontmatter } from "./quote-verify.ts";
 import { ownerSourceSql } from "./enrich-thin.ts";
+import { phaseFenceCheck } from "../cycle/phase-context.ts";
 
 export const PEOPLE_SYNTH_ROLE = "people-synthesis";
 const MIN_MENTIONS = 2;
@@ -314,6 +315,7 @@ async function run(storage: Storage, opts: PeopleSynthOptions, env: NodeJS.Proce
     const { name, pages } = await evidenceFor(engine, slug);
     if (pages.length === 0) {
       // Counts as a try, so a person with nothing to read leaves the bounded selection after MAX_ATTEMPTS.
+      await phaseFenceCheck();
       await engine.query(`UPDATE people_candidates SET attempts = attempts + 1 WHERE slug = $1`, [slug]);
       result.skippedNoEvidence++;
       continue;
@@ -321,6 +323,7 @@ async function run(storage: Storage, opts: PeopleSynthOptions, env: NodeJS.Proce
     const prompt = buildPrompt(name, pages);
     const hold = budget.reserve(model, { inputTokens: Math.ceil(prompt.length / 4), outputTokens: MAX_OUTPUT_TOKENS });
     if (hold === null) { result.budgetExhausted = true; break; }
+    await phaseFenceCheck();
     await engine.query(`UPDATE people_candidates SET attempts = attempts + 1 WHERE slug = $1`, [slug]);
     let markdown = "";
     try {
@@ -343,6 +346,7 @@ async function run(storage: Storage, opts: PeopleSynthOptions, env: NodeJS.Proce
     if (markdown === "") { result.skippedNoEvidence++; if (result.budgetExhausted) break; continue; }
     const quotes = verifyQuotes(markdown, pages.map((p) => p.body));
     const inputs = { pages: pages.map((p) => p.slug), takes: [], facts: [], events: [] };
+    await phaseFenceCheck();
     try {
       await putPage(storage, {
         slug, type: "person", title: name.slice(0, 200), source_id: target,

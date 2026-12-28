@@ -17,7 +17,7 @@ const LANE: ScanOptions = { transcriptRules: true };
 
 /** Markers shortened to `<kind>` so the expected text reads like the input. */
 function one(text: string, opts: ScanOptions = LANE): string {
-  return scanSecrets(text, new Set(), opts).text.replace(/\[REDACTED:([a-z0-9-]+):[0-9a-f]{16}\]/g, "<$1>");
+  return scanSecrets(text, new Set(), opts).text.replace(/\[REDACTED:([a-z0-9-]+):k:[0-9a-f]{16}\]/g, "<$1>");
 }
 
 describe("cookie-header: cookie values are redacted, names kept", () => {

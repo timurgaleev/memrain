@@ -546,6 +546,11 @@ export async function bindCredential(
     }
   }
   return engine.transaction(async (tx) => {
+    if (memberId !== null) {
+      // Checked again under the member's lock: a disable may have ended the member meanwhile.
+      const now = (await tx.query<{ status: MemberStatus }>(`SELECT status FROM members WHERE id = $1 FOR SHARE`, [memberId])).rows[0]?.status;
+      if (now !== "enabled") throw new MemberError("member_not_enabled", `member "${memberId}" is ${now ?? "gone"}; only an enabled member can be bound`);
+    }
     const locked = await tx.query<{ member_id: string | null; status: MemberStatus | null }>(
       // scope: operator-only binds a credential the operator names
       `SELECT c.member_id, m.status FROM ${spec.table} c LEFT JOIN members m ON m.id = c.member_id
@@ -682,6 +687,10 @@ export interface MemberRow {
   status: MemberStatus;
 }
 
+/** The member columns the verify join reads, as a SELECT over `members m` that the caller ends with its own WHERE. */
+// scope: upstream the verifier resolves the grant of the credential being verified
+export const MEMBER_ROWS_SELECT = `SELECT m.id, m.status FROM members m`;
+
 /** The member rows for `ids`, in one statement, for `memberAccessFrom`. */
 export async function readMemberRows(engine: Pick<Engine, "query">, ids: readonly string[]): Promise<Map<string, MemberRow>> {
   const unique = [...new Set(ids)];
@@ -693,10 +702,6 @@ export async function readMemberRows(engine: Pick<Engine, "query">, ids: readonl
   );
   return new Map(r.rows.map((row) => [row.id, row]));
 }
-
-/** The member columns the verify join reads, as a SELECT over `members m` that the caller ends with its own WHERE. */
-// scope: upstream the verifier resolves the grant of the credential being verified
-export const MEMBER_ROWS_SELECT = `SELECT m.id, m.status FROM members m`;
 
 /** `memberAccess` over member rows already read (`readMemberRows` for every id `bound` names). Pure. */
 export function memberAccessFrom(bound: readonly unknown[], byId: ReadonlyMap<string, MemberRow>): MemberAccess | null {

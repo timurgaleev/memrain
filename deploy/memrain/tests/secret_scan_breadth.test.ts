@@ -259,15 +259,15 @@ describe("echoes", () => {
 });
 
 describe("format and options", () => {
-  it("fingerprints with 16 hex and names the scanner version", () => {
-    expect(fingerprintSecret("x")).toMatch(/^[0-9a-f]{16}$/);
+  it("fingerprints with 16 keyed hex and names the scanner version", () => {
+    expect(fingerprintSecret("x")).toMatch(/^k:[0-9a-f]{16}$/);
     expect(SECRET_SCAN_VERSION).toBe(9);
   });
 
-  it("allows a 16-to-64 hex prefix of the SHA-256 and ignores a 12-hex entry", () => {
+  it("allows a 16-to-64 hex prefix of the SHA-256 or the fingerprint a marker shows, and ignores a 12-hex entry", () => {
     const npm = `${"n"}pm_${rnd(36, 50)}`;
     const full = new Bun.CryptoHasher("sha256").update(npm).digest("hex");
-    for (const entry of [full.slice(0, 16), full.slice(0, 40), full]) {
+    for (const entry of [full.slice(0, 16), full.slice(0, 40), full, fingerprintSecret(npm)]) {
       process.env.MEMRAIN_SECRET_SCAN_ALLOW = `zz, ${entry.toUpperCase()}`;
       expect(guardSecrets(npm, "t").text).toBe(npm);
     }

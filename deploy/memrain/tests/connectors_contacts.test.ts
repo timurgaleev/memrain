@@ -31,7 +31,7 @@ import { getAccount, renewCredential, setAccountEnabled, storeCredential, type C
 import { completeConnect, connectorCallbackUri, startConnect, type ConnectDeps } from "../src/core/connectors/oauth-connect.ts";
 import { builtinProviders, ProviderRegistry } from "../src/core/connectors/providers.ts";
 import { runConnectorSync } from "../src/core/connectors/sync-engine.ts";
-import { RunEnded } from "../src/core/connectors/sync-store.ts";
+import { readCursor, RunEnded, writeCursor } from "../src/core/connectors/sync-store.ts";
 import { connectorRuntime } from "../src/core/connectors/runtime.ts";
 import { googleProvider } from "../src/core/connectors/google/provider.ts";
 import { microsoftProvider } from "../src/core/connectors/microsoft/provider.ts";
@@ -115,15 +115,15 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     return (await getAccount(e, account.id))!;
   }
 
-  function runtime(storage: Storage, fetch: ConnectDeps["fetch"], at: number) {
+  function runtime(storage: Storage, fetch: ConnectDeps["fetch"], at: number, env: NodeJS.ProcessEnv = ENV) {
     const r = new ProviderRegistry();
     r.register(googleProvider());
     r.register(microsoftProvider());
-    return { providers: r, rt: connectorRuntime(storage, { kek, providers: r, fetch, env: ENV, now: () => at, sleep: async () => {}, embedFn: async (t: string) => deterministicEmbed(t) }) };
+    return { providers: r, rt: connectorRuntime(storage, { kek, providers: r, fetch, env, now: () => at, sleep: async () => {}, embedFn: async (t: string) => deterministicEmbed(t) }) };
   }
 
-  async function run(storage: Storage, fetch: ConnectDeps["fetch"], accountId: string, at = T0) {
-    const { rt } = runtime(storage, fetch, at);
+  async function run(storage: Storage, fetch: ConnectDeps["fetch"], accountId: string, at = T0, env: NodeJS.ProcessEnv = ENV) {
+    const { rt } = runtime(storage, fetch, at, env);
     const account = (await rt.loadAccount(accountId))!;
     return runConnectorSync(storage, account, rt.depsFor(account));
   }
@@ -520,6 +520,33 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     }
   });
 
+  it("contacts are matched again when a person page's addresses change or it is purged, not on every edit of one", async () => {
+    // Value: protects=a sync every few minutes re-reads the address book only when an answer can change; fails_when=any
+    // edit of a person page starts a pass, or a page purged outright leaves its link until the next edit; seam=none
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      await registerSource(e, { id: SOURCE, kind: "contacts", pathPrefix: "people/" });
+      const person = (slug: string, body: string, email: string) => putPage(db.storage, { slug, type: "person", markdown_body: body, compiled_truth: { email } });
+      await person("people/ana-lee", "Ana.", "ana@example.net");
+      await putPage(db.storage, { slug: "people/contact-0123456789abcdef", type: "person", title: "Ana", markdown_body: "Ana.", source_id: SOURCE, compiled_truth: { emails: ["ana@example.net"], phones: [] } });
+      const linked = async () => (await rows<{ target_slug: string }>(e, `SELECT target_slug FROM links WHERE link_source = 'contacts'`)).map((r) => r.target_slug);
+      expect(await resettleContactIdentities(e, SOURCE)).toBe(1);
+      expect(await linked()).toEqual(["people/ana-lee"]);
+      await person("people/ana-lee", "Ana moved to another team.", "ana@example.net");
+      expect(await resettleContactIdentities(e, SOURCE)).toBe(0);
+      // The older of two holders purged outright: no date moves.
+      await person("people/ana-other", "Another Ana.", "ana@example.net");
+      expect(await resettleContactIdentities(e, SOURCE)).toBe(1);
+      expect(await linked()).toEqual([]);
+      await e.query(`DELETE FROM pages WHERE slug = 'people/ana-lee'`);
+      expect(await resettleContactIdentities(e, SOURCE)).toBe(1);
+      expect(await linked()).toEqual(["people/ana-other"]);
+    } finally {
+      await db.close();
+    }
+  });
+
   it("a run that ends while contacts are linked again writes nothing more, and the next one finishes the pass", async () => {
     // Value: protects=a paused, disconnected or superseded run changes no contact link, and the contacts it did not reach
     // are still rechecked; fails_when=a write skips the run's fence, RunEnded fails the job, or the stopped pass counts as
@@ -601,6 +628,74 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await run(storage, fetch, account.id, T0 + HOUR);
       expect(refused).toBe(1);
       expect((await contactPages(e)).filter((p) => !p.deleted).map((p) => p.title)).toEqual(["Ana Lee", "Bob Stone", "Front desk"]);
+    } finally {
+      await db.close();
+    }
+  });
+
+  // Value: protects=a contact added while a first listing or a relisting takes several runs has its page after the next
+  // run, with the day's history allowance used up, and the listing still ends whole; fails_when=it waits for the
+  // listing's end, or a refused query or a cursor from before stops the listing. why_new=no other test splits a listing.
+  for (const provider of ["google", "microsoft"] as const) it(`${provider}: reads new contacts first in every run of a listing that takes several`, async () => {
+    const db = await open();
+    const storage = db.storage;
+    const e = storage.engine();
+    try {
+      const card = (n: number, at = T0 - 30 * 24 * HOUR) => provider === "google"
+        ? person({ id: `p${n}`, name: `P${n}`, updated: new Date(at).toISOString() })
+        : { ...graphContact({ id: `P${n}`, name: `P${n}` }), lastModifiedDateTime: new Date(at).toISOString() };
+      let book = [1, 2, 3].map((n) => card(n));
+      let added: ReturnType<typeof card>[] = [];
+      let refused = false;
+      let asked = 0;
+      const live = (): { status: number; body: Record<string, unknown> } => {
+        asked++;
+        return refused ? { status: 400, body: { error: { code: 400, message: "not supported" } } } : { status: 200, body: provider === "google" ? { connections: [...added, ...book] } : { value: added } };
+      };
+      const fetch = provider === "google"
+        ? peopleFetch({
+          calls: [], grantedScope: `openid https://www.googleapis.com/auth/userinfo.email ${GOOGLE_CONTACTS_READONLY}`,
+          connections: (q) => {
+            if (q.get("syncToken")) return { status: 200, body: { connections: [], nextSyncToken: "sync-1" } };
+            if (q.get("sortOrder") !== null) return live();
+            const at = Number(q.get("pageToken") ?? 0);
+            return { status: 200, body: { connections: book.slice(at, at + 1), ...(at + 1 < book.length ? { nextPageToken: String(at + 1) } : { nextSyncToken: "sync-1" }) } };
+          },
+        })
+        : graphContactsFetch({
+          calls: [], grantedScope: `${MICROSOFT_CONTACTS_READ} User.Read profile openid email`,
+          contacts: (q) => {
+            if (q.get("$filter") !== null) return live();
+            const at = Number(q.get("$skip") ?? 0);
+            return { status: 200, body: { value: book.slice(at, at + 1), ...(at + 1 < book.length ? { "@odata.nextLink": `https://graph.microsoft.com/v1.0/me/contacts?$skip=${at + 1}` } : {}) } };
+          },
+        });
+      const account = await connect(storage, provider, fetch);
+      await e.query(`UPDATE connector_accounts SET config = config || '{"contacts_confirmed":true}'::jsonb WHERE id = $1`, [account.id]);
+      const env = { ...ENV, MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "1", MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_DAY: "1" };
+      const titles = async () => (await contactPages(e)).filter((p) => !p.deleted).map((p) => p.title);
+      await run(storage, fetch, account.id, T0, env);
+      expect(await titles()).toEqual(["P1"]);
+      expect(asked).toBe(0);
+
+      added = [card(7, T0 + HOUR / 2)];
+      await run(storage, fetch, account.id, T0 + HOUR, env);
+      expect(await titles()).toEqual(["P1", "P7"]);
+      expect(asked).toBe(1);
+      // A listing begun before the changes were kept.
+      const st = JSON.parse((await readCursor(e, account.id, "contacts"))!);
+      delete st.live;
+      await writeCursor(e, account.id, "contacts", JSON.stringify(st));
+      added = [card(8, T0 + 1.5 * HOUR), card(7, T0 + HOUR / 2)];
+      await run(storage, fetch, account.id, T0 + 2 * HOUR, env);
+      expect(await titles()).toEqual(["P1", "P7", "P8"]);
+      refused = true;
+      book = [...book, ...added];
+      for (let day = 1; day < 5; day++) await run(storage, fetch, account.id, T0 + day * 24 * HOUR, env);
+      expect(await titles()).toEqual(["P1", "P2", "P3", "P7", "P8"]);
+      const rest = (await readCursor(e, account.id, "contacts"))!;
+      expect(JSON.parse(rest)).toMatchObject(provider === "google" ? { mode: "sync", token: "sync-1" } : { link: null, incomplete: false });
+      expect(rest).not.toContain("live");
     } finally {
       await db.close();
     }

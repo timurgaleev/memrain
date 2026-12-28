@@ -23,6 +23,13 @@ export interface QueryResult<T = unknown> {
   rows: T[];
 }
 
+/** What the server says beside a statement's result (`RAISE NOTICE`), as both drivers hand it over. */
+export interface ServerNotice {
+  severity?: string | undefined;
+  code?: string | undefined;
+  message?: string | undefined;
+}
+
 export interface Engine {
   /** Adapter discriminator — use it to gate engine-specific code paths. */
   readonly kind: EngineKind;
@@ -58,8 +65,9 @@ export interface Engine {
    * Used for migrations and transaction-control statements.
    * Adapters route this through their statement-batching path so
    * multi-statement input works (PGLite's exec / postgres-js simple).
+   * `onNotice` hears the server's notices; without it they are dropped.
    */
-  exec(sql: string): Promise<void>;
+  exec(sql: string, onNotice?: (notice: ServerNotice) => void): Promise<void>;
 
   /** Release client / pool. Idempotent. */
   close(): Promise<void>;

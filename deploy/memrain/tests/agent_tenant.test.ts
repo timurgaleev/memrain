@@ -29,7 +29,7 @@ import { dispatchTool, type ToolCallRequest, type ToolCallResult } from "../src/
 import { listMessages, listToolExecutions } from "../src/core/subagent_ledger.ts";
 import { AGENT_JOB_TIMEOUT_MS, SUBAGENT_JOB_KIND, makeSubagentHandler } from "../src/core/agent/handler.ts";
 import { AgentGrantRevoked } from "../src/core/agent/authority.ts";
-import { submitTenantAgent } from "../src/core/agent/submit.ts";
+import { getAgentJobForOwner, submitTenantAgent } from "../src/core/agent/submit.ts";
 import type { AgentDispatch } from "../src/core/agent/tools.ts";
 import { A, B, KEYWORD, SHARED_PATH, SHARED_TITLE, seedTenantContract } from "./helpers/tenant_seed.ts";
 import { TENANT_B_TOKENS } from "./fixtures/tenant_isolation_matrix.ts";
@@ -443,6 +443,21 @@ describe("get_agent_job", () => {
     expect(r.isError).toBe(true);
     expect(body(r).error).toBe("not_found");
     expect(r.content[0]!.text).not.toContain("the answer");
+  });
+
+  it("is not found by whoever the client is bound to, or unbound from, after the job ran", async () => {
+    const a = await tenant(A);
+    const unbound = await answered(a);
+    // Same client, same sources: only the member differs.
+    const boss = { ...a.auth, memberId: "boss" };
+    const read = (auth: AuthInfo, id: string) => getAgentJobForOwner(storage, auth, id).then((v) => v.job_id, (e: { code?: string }) => e.code);
+    expect(await read(a.auth, unbound)).toBe(unbound);
+    expect(await read(boss, unbound)).toBe("not_found");
+
+    const own = (await submitTenantAgent(storage, boss, { task: "t" })).job_id;
+    expect(await read(boss, own)).toBe(own);
+    expect(await read(a.auth, own)).toBe("not_found");
+    expect(await read({ ...a.auth, memberId: "next" }, own)).toBe("not_found");
   });
 
   it("is not found once the client is rescoped off the source the job read", async () => {

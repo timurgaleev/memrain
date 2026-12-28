@@ -176,6 +176,19 @@ export function takeSourceOptOutSql(t: string): string {
            OR EXISTS (SELECT 1 FROM pages top WHERE top.slug = ${take}.source_ref AND ${pageOptOutSql("top")}))`;
 }
 
+/**
+ * SQL true when the source of the `entity_facts` row `f` opts out: the page it
+ * was written on or names, or the document of the chunk it was drawn from. A
+ * page that opts out later takes its earlier facts with it.
+ */
+export function factSourceOptOutSql(f: string): string {
+  const fact = alias(f);
+  // scope: upstream an opt-out check on the fact's own source; it only narrows the caller's read
+  return `(EXISTS (SELECT 1 FROM pages fop WHERE fop.slug IN (${fact}.source_markdown_slug, ${fact}.source_slug) AND ${pageOptOutSql("fop")})
+           OR EXISTS (SELECT 1 FROM chunks foc JOIN documents fod ON fod.id = foc.document_id
+                       WHERE foc.id = ${fact}.source_chunk_id AND ${docOptOutSql("fod")}))`;
+}
+
 /** SQL true when a model may read the `documents` row `d`. */
 export function modelReadableDocSql(d: string): string {
   return `NOT ${docOptOutSql(d)}`;

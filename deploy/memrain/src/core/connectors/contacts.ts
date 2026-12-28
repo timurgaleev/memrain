@@ -45,6 +45,30 @@ export function identityKeys(emails: readonly unknown[], phones: readonly unknow
   return { emails: [...new Set(e)], phones: [...new Set(p)] };
 }
 
+/** SQL: every key (`d.kind`, `d.key`) a live person page `p` declares, outside contacts sources and members' own sources. */
+const DECLARED_KEYS = `FROM pages p
+    CROSS JOIN LATERAL (
+      SELECT 'e' AS kind, pa.alias_norm AS key FROM page_aliases pa WHERE pa.slug = p.slug AND pa.source_id = p.source_id
+      UNION ALL
+      SELECT 'p', regexp_replace(pa.alias_norm, '\\D', '', 'g') FROM page_aliases pa
+       WHERE pa.slug = p.slug AND pa.source_id = p.source_id AND pa.alias_norm ~ '^[+0-9 ().-]+$'
+      UNION ALL
+      SELECT 'e', lower(btrim(p.compiled_truth->>'email'))
+      UNION ALL
+      SELECT 'p', regexp_replace(p.compiled_truth->>'phone', '\\D', '', 'g')
+      UNION ALL
+      SELECT 'e', lower(btrim(v)) FROM jsonb_array_elements_text(
+        CASE WHEN jsonb_typeof(p.compiled_truth->'emails') = 'array' THEN p.compiled_truth->'emails' ELSE '[]'::jsonb END) v
+      UNION ALL
+      SELECT 'p', regexp_replace(v, '\\D', '', 'g') FROM jsonb_array_elements_text(
+        CASE WHEN jsonb_typeof(p.compiled_truth->'phones') = 'array' THEN p.compiled_truth->'phones' ELSE '[]'::jsonb END) v
+    ) d
+    WHERE p.deleted_at IS NULL AND p.slug LIKE 'people/%'
+      AND NOT EXISTS (SELECT 1 FROM sources s WHERE s.id = p.source_id AND s.kind = 'contacts')
+      AND NOT EXISTS (SELECT 1 FROM member_sources ms WHERE ms.source_id = p.source_id)
+      AND NOT EXISTS (SELECT 1 FROM members m WHERE m.personal_source_id = p.source_id)
+      AND NOT EXISTS (SELECT 1 FROM member_handovers t WHERE t.personal_source_id = p.source_id AND t.policy = 'transfer' AND t.state = 'applied')`;
+
 /**
  * For each contact's keys, the live person pages that declare any of them,
  * outside contacts sources, sorted; at most MAX_CANDIDATES + 1 each. One
@@ -56,25 +80,7 @@ async function candidatesFor(engine: Engine, contacts: ReadonlyArray<{ emails: s
   if (emails.length === 0 && phones.length === 0) return contacts.map(() => []);
   // scope: operator-only the owner's own contacts source is matched against the owner's person pages
   const r = await engine.query<{ slug: string; kind: "e" | "p"; key: string }>(
-    `SELECT DISTINCT p.slug, d.kind, d.key FROM pages p
-      CROSS JOIN LATERAL (
-        SELECT 'e' AS kind, pa.alias_norm AS key FROM page_aliases pa WHERE pa.slug = p.slug AND pa.source_id = p.source_id
-        UNION ALL
-        SELECT 'p', regexp_replace(pa.alias_norm, '\\D', '', 'g') FROM page_aliases pa
-         WHERE pa.slug = p.slug AND pa.source_id = p.source_id AND pa.alias_norm ~ '^[+0-9 ().-]+$'
-        UNION ALL
-        SELECT 'e', lower(btrim(p.compiled_truth->>'email'))
-        UNION ALL
-        SELECT 'p', regexp_replace(p.compiled_truth->>'phone', '\\D', '', 'g')
-        UNION ALL
-        SELECT 'e', lower(btrim(v)) FROM jsonb_array_elements_text(
-          CASE WHEN jsonb_typeof(p.compiled_truth->'emails') = 'array' THEN p.compiled_truth->'emails' ELSE '[]'::jsonb END) v
-        UNION ALL
-        SELECT 'p', regexp_replace(v, '\\D', '', 'g') FROM jsonb_array_elements_text(
-          CASE WHEN jsonb_typeof(p.compiled_truth->'phones') = 'array' THEN p.compiled_truth->'phones' ELSE '[]'::jsonb END) v
-      ) d
-      WHERE p.deleted_at IS NULL AND p.slug LIKE 'people/%'
-        AND NOT EXISTS (SELECT 1 FROM sources s WHERE s.id = p.source_id AND s.kind = 'contacts')
+    `SELECT DISTINCT p.slug, d.kind, d.key ${DECLARED_KEYS}
         AND ((d.kind = 'e' AND d.key = ANY($1::text[])) OR (d.kind = 'p' AND d.key = ANY($2::text[])))
       ORDER BY p.slug`,
     [emails, phones],
@@ -162,8 +168,8 @@ export async function settleContactIdentity(
  * have changed since the contact last did (an address removed, a page that
  * now declares it, a second page declaring it), and an unchanged contact is
  * not written again. Run after each sync of a contacts account, in slug
- * order, at most `limit` contacts a run; a new pass starts only when a
- * person page outside contacts sources changed since the last pass began.
+ * order, at most `limit` contacts a run; a new pass starts only when the
+ * addresses and phones the person pages declare changed since the last began.
  * Returns how many it rechecked. `fence` is the sync run's: it is checked in
  * the transaction of every write, and throws RunEnded once the run is over.
  */
@@ -172,10 +178,10 @@ export async function resettleContactIdentities(engine: Engine, sourceId: string
     await tx.query(sql, params);
     await fence?.(tx);
   });
-  const setConfig = (name: string, value: string) => write(
-    `INSERT INTO config (key, value, updated_at) VALUES ($1, $2, now())
+  const setConfig = (values: Record<string, string>) => write(
+    `INSERT INTO config (key, value, updated_at) SELECT k, v, now() FROM unnest($1::text[], $2::text[]) AS t(k, v)
      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
-    [name, value],
+    [Object.keys(values), Object.values(values)],
   );
   // A contact page gone without its cleanup (a crash after the soft delete, a purge) loses its link and review here.
   await write(
@@ -191,20 +197,24 @@ export async function resettleContactIdentities(engine: Engine, sourceId: string
   // A larger address book is covered over several syncs: each picks up after the last slug the one before reached.
   const key = `contacts.resettle_after.${sourceId}`;
   const after = (await engine.query<{ value: string }>(`SELECT value FROM config WHERE key = $1`, [key])).rows[0]?.value ?? "";
-  // A full pass is repeated only once the person pages it matches against changed since the last one began:
-  // a sync every few minutes must not re-match a whole address book for nothing.
+  // A full pass is repeated only once the keys it matches against changed since the last one began: person pages are
+  // written all day, and a sync every few minutes must not re-match a whole address book for nothing. The keys
+  // themselves, not the newest date, so a page purged outright is noticed too.
   const markKey = `contacts.resettle_mark.${sourceId}`;
   const mark = (await engine.query<{ m: string | null }>(
     // scope: operator-only the owner's contacts are matched against the owner's person pages
-    `SELECT GREATEST(max(p.updated_at), max(p.deleted_at))::text AS m FROM pages p
-      WHERE p.slug LIKE 'people/%' AND NOT EXISTS (SELECT 1 FROM sources s WHERE s.id = p.source_id AND s.kind = 'contacts')`,
+    `SELECT md5(string_agg(k, chr(10) ORDER BY k)) AS m FROM (
+       SELECT DISTINCT p.slug || ' ' || d.kind || d.key AS k ${DECLARED_KEYS}
+          AND ((d.kind = 'e' AND d.key LIKE '%@%') OR (d.kind = 'p' AND length(d.key) >= 7))) t`,
   )).rows[0]?.m ?? "";
+  const last = (await engine.query<{ value: string }>(`SELECT value FROM config WHERE key = $1`, [markKey])).rows[0]?.value;
   if (after === "") {
-    const last = (await engine.query<{ value: string }>(`SELECT value FROM config WHERE key = $1`, [markKey])).rows[0]?.value;
-    if (last !== undefined && last === mark) return 0;
+    if (last === mark) return 0;
     // The pass starts before the first contact's slug, not at "": cut short, it goes on next time instead of counting as done.
-    await setConfig(key, "people/contact-");
-    await setConfig(markKey, mark);
+    await setConfig({ [key]: "people/contact-", [markKey]: mark });
+  } else if (last !== mark) {
+    // The keys changed in the middle of a pass: another one follows, also when they change back before it.
+    await setConfig({ [markKey]: "changed" });
   }
   const r = await engine.query<{ slug: string; compiled_truth: Record<string, unknown> }>(
     `SELECT p.slug, p.compiled_truth FROM pages p
@@ -214,7 +224,7 @@ export async function resettleContactIdentities(engine: Engine, sourceId: string
   );
   for (const row of r.rows) await settleContactIdentity(engine, { slug: row.slug, sourceId, truth: row.compiled_truth ?? {} }, fence);
   const next = r.rows.length < limit ? "" : r.rows.at(-1)!.slug;
-  await setConfig(key, next);
+  await setConfig({ [key]: next });
   return r.rows.length;
 }
 

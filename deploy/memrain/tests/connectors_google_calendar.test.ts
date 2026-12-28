@@ -408,11 +408,11 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const account = await connect(db.storage, world, env);
       const results = [];
       for (let i = 0; i < 3; i++) results.push(await run(db.storage, world, account.id, env));
-      expect(results.map(r => r.status)).toEqual(["partial", "partial", "success"]);
+      expect(results.map(r => r.status)).toEqual(["partial", "success", "success"]);
       expect(await storedToken(e, account.id, "primary")).toBe("cap-sync-token");
       expect(await count(e, `SELECT count(*)::int AS n FROM pages WHERE slug LIKE 'calendar/%'`)).toBe(100);
       // Every page asked for no more than one run may store, and none was read twice.
-      const lists = eventListCalls(world);
+      const lists = eventListCalls(world).filter(q => !q.has("updatedMin"));
       expect(lists.map(q => q.get("maxResults"))).toEqual(["40", "40", "40"]);
       expect(lists.map(q => q.get("pageToken"))).toEqual([null, "off:40", "off:80"]);
     } finally { await db.close(); }
@@ -436,8 +436,10 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const second = await run(db.storage, world, account.id, env);
       expect(second.status).toBe("success");
       const lists = eventListCalls(world);
-      expect(lists).toHaveLength(1);
-      expect(lists[0]!.get("pageToken")).toBe(PAGE_TOKEN);
+      // What is new, then the listing from where it stopped.
+      expect(lists).toHaveLength(2);
+      expect(lists[0]!.get("updatedMin")).not.toBeNull();
+      expect(lists[1]!.get("pageToken")).toBe(PAGE_TOKEN);
       expect(Date.parse(String(mid.timeMin))).toBe(T0 - 90 * DAY);
       expect(await storedToken(e, account.id, "primary")).toBe(FULL_TOKEN);
       expect(await count(e, `SELECT count(*)::int AS n FROM pages WHERE slug = $1`, [pageSlug("e2allday0001@google.com")])).toBe(1);
@@ -543,15 +545,15 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await run(db.storage, world, account.id, ENV, T1);
       expect(eventListCalls(world).map(q => q.get("syncToken"))).toEqual([FULL_TOKEN]);
 
-      // Eight days on, the token is set aside for a relist: the series is
-      // expanded afresh and the all-day event, deleted without a trace, goes.
+      // Eight days on, the token is read once more and set aside for a relist: the series
+      // is expanded afresh and the all-day event, deleted without a trace, goes.
       const T8 = T0 + 8 * DAY;
       world.calls.length = 0;
       const page2 = { ...GOOGLE_FIXTURES.eventsFullPage2!, items: [] };
-      world.events = (_cal, q) => (q.get("pageToken") === PAGE_TOKEN ? { status: 200, body: page2 } : "eventsFullPage1");
+      world.events = (_cal, q) => (q.get("syncToken") !== null ? { status: 200, body: { kind: "calendar#events", nextSyncToken: "quiet-week", items: [] } } : q.get("pageToken") === PAGE_TOKEN ? { status: 200, body: page2 } : "eventsFullPage1");
       const result = await run(db.storage, world, account.id, ENV, T8);
       expect(result.status).toBe("success");
-      expect(eventListCalls(world).map(q => q.get("syncToken"))).toEqual([null, null]);
+      expect(eventListCalls(world).map(q => q.get("syncToken"))).toEqual(["quiet-day", null, null]);
       const inst = world.calls.find(c => c.url.pathname.endsWith("/instances"))!;
       expect(Date.parse(inst.url.searchParams.get("timeMax")!)).toBe(T8 + 90 * DAY);
       expect(result.counts.deletions_applied).toBe(1);
@@ -660,7 +662,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       };
       const result = await run(db.storage, world, account.id);
       expect(result.status).toBe("success");
-      expect(eventListCalls(world).map(q => q.get("pageToken"))).toEqual(["stale-page-token", null, PAGE_TOKEN]);
+      expect(eventListCalls(world).filter(q => !q.has("updatedMin")).map(q => q.get("pageToken"))).toEqual(["stale-page-token", null, PAGE_TOKEN]);
       expect(await storedToken(e, account.id, "primary")).toBe(FULL_TOKEN);
     } finally { await db.close(); }
   });
@@ -1199,7 +1201,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await setAccountConfig(e, account.id, back(365));
       world.calls.length = 0;
       const result = await run(db.storage, world, account.id, ENV, T1);
-      expect(eventListCalls(world).map(q => q.get("syncToken"))).toEqual([null]);
+      // What is new first, then the longer listing.
+      expect(eventListCalls(world).map(q => q.get("syncToken"))).toEqual(["next", null]);
       expect(result.counts.deletions_applied + result.counts.deletions_held).toBe(0);
       expect(result.counts.pages_written).toBe(3);
       expect(await stored(e)).toEqual(["Now", "P100", "P200", "P300"]);
@@ -1230,7 +1233,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const env = { ...ENV, MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "1" };
       world.calls.length = 0;
       const first = await run(db.storage, world, account.id, env, T1);
-      expect(first.stop_reason).toBe("item_cap_reached");
+      // Everything new was read; only the older events wait.
+      expect(first).toMatchObject({ status: "success", stop_reason: "backfill_deferred" });
       expect(await stored(e)).toEqual(["Now", "P100"]);
       expect(await listedBack(e, account.id)).toBe(T0 - 90 * DAY);
       for (let i = 1; i < 5; i++) await run(db.storage, world, account.id, env, T1 + i * 3_600_000);
@@ -1238,6 +1242,87 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(await listedBack(e, account.id)).toBe(T0 - 365 * DAY);
       expect(eventListCalls(world).filter(q => q.get("syncToken") === null && q.get("pageToken") === null)).toHaveLength(1);
       expect(await count(e, `SELECT count(*)::int AS n FROM connector_items WHERE deleted_upstream_at IS NOT NULL`)).toBe(0);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a meeting booked while years of history load is there by the next run, also once the day's
+  // history allowance is used up; fails_when=the changes wait for the relisting to end. why_new=no test changed the
+  // calendar between two runs of one relisting.
+  it("reads new changes first in every run of a relisting that takes several", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const world = calendarOf(() => PAST.slice(0, 3));
+      const listing = world.events;
+      let changed: unknown[] = [];
+      let lost = false;
+      world.events = (c, q) => {
+        if (q.get("syncToken") === null) return listing(c, q);
+        return lost ? { status: 410, body: { error: { code: 410 } } } : list(changed);
+      };
+      const account = await connect(db.storage, world);
+      await run(db.storage, world, account.id);
+      await setAccountConfig(e, account.id, back(365));
+      const env = { ...ENV, MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "1", MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_DAY: "1" };
+      await run(db.storage, world, account.id, env, T1);
+      expect(await stored(e)).toEqual(["P100"]);
+      changed = [timed("new1", "1", T1, "Booked meanwhile")];
+      await run(db.storage, world, account.id, env, T1 + 3_600_000);
+      expect(await stored(e)).toEqual(["Booked meanwhile", "P100"]);
+      // A token Google no longer takes does not stop the relisting.
+      lost = true;
+      const later = { ...env, MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_DAY: "100" };
+      await run(db.storage, world, account.id, later, T1 + 2 * 3_600_000);
+      lost = false;
+      for (let i = 3; i < 8; i++) await run(db.storage, world, account.id, later, T1 + i * 3_600_000);
+      expect(await stored(e)).toEqual(["Booked meanwhile", "P100", "P200", "P300"]);
+      expect(await listedBack(e, account.id)).toBe(T0 - 365 * DAY);
+      expect(await readCursor(e, account.id, calendarStream("primary"))).not.toContain("changes");
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a meeting booked while a calendar's first listing takes several runs is stored by the next run, with
+  // the day's history allowance used up, and the listing still ends whole; fails_when=the new event waits for the
+  // listing's end, or a refused or missing place for the changes stops the listing. why_new=the test above has a sync token.
+  it("reads new events first in every run of a first listing that takes several", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const world = calendarOf(() => PAST.slice(0, 3));
+      let changed: unknown[] = [];
+      let refused = false;
+      const asked: string[] = [];
+      world.modified = (_c, q) => {
+        asked.push(q.get("updatedMin")!);
+        return refused ? { status: 410, body: { error: { code: 410 } } } : { status: 200, body: { items: changed } };
+      };
+      const account = await connect(db.storage, world);
+      await setAccountConfig(e, account.id, back(365));
+      const env = { ...ENV, MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "1", MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_DAY: "1" };
+      await run(db.storage, world, account.id, env);
+      expect(await stored(e)).toEqual(["P100"]);
+      changed = [timed("new1", "1", T0 + DAY, "Booked meanwhile")];
+      await run(db.storage, world, account.id, env, T0 + 3_600_000);
+      expect(await stored(e)).toEqual(["Booked meanwhile", "P100"]);
+      // Never later than the listing began, and nothing between two reads is left out.
+      expect(Date.parse(asked[0]!)).toBeLessThanOrEqual(T0);
+      changed = [timed("new2", "1", T0 + DAY, "Another")];
+      await run(db.storage, world, account.id, env, T0 + 2 * 3_600_000);
+      expect(asked).toHaveLength(2);
+      expect(Date.parse(asked[1]!)).toBeLessThanOrEqual(T0 + 3_600_000);
+      expect(await stored(e)).toEqual(["Another", "Booked meanwhile", "P100"]);
+      // A listing begun before the changes were kept, and changes Google does not list: it goes on all the same.
+      const st = JSON.parse((await readCursor(e, account.id, calendarStream("primary")))!);
+      delete st.changes;
+      await writeCursor(e, account.id, calendarStream("primary"), JSON.stringify(st));
+      changed = [timed("new3", "1", T0 + DAY, "Third")];
+      await run(db.storage, world, account.id, env, T0 + 3 * 3_600_000);
+      expect(await stored(e)).toEqual(["Another", "Booked meanwhile", "P100", "Third"]);
+      refused = true;
+      for (let i = 1; i < 4; i++) await run(db.storage, world, account.id, env, T0 + i * DAY);
+      expect(await stored(e)).toEqual(["Another", "Booked meanwhile", "P100", "P200", "P300", "Third"]);
+      expect(parsePassCursor(await readCursor(e, account.id, calendarStream("primary")))).toMatchObject({ mode: "delta", token: "next" });
+      expect(await readCursor(e, account.id, calendarStream("primary"))).not.toContain("changes");
     } finally { await db.close(); }
   });
 

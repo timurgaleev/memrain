@@ -81,6 +81,11 @@ neither Google nor Microsoft gives apps an address for a single contact. The pag
   another contacts folder gets a new id, and only the main folder is read, so
   its page goes too.
 
+While a listing of a large address book takes several runs, each run first reads
+the contacts added or changed since the run before. A contact deleted meanwhile
+goes when the listing ends. Microsoft does not promise to filter contacts by the
+time they changed: if it refuses, new Outlook contacts come with the listing.
+
 Contacts are never removed for age: a contact stays until you delete it.
 No model is called; only the usual embeddings of the person pages are paid,
 under the account's daily cap.

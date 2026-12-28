@@ -16,12 +16,15 @@
  *     that floor instead of starting over. Listed messages are read per thread.
  *   - The history lane reads `history.list` from the anchor at the start of
  *     every run, current mail before the walk goes on. A record that only
- *     flips UNREAD, STARRED or IMPORTANT is skipped: reading mail must not
- *     cost a thread read. Every other touched thread is read again. A 404 on
+ *     flips UNREAD or IMPORTANT, or takes a star away, is skipped: reading mail
+ *     must not cost a thread read. A star put on is read, since it brings in a
+ *     thread the bulk mail setting had left out. Every other touched thread is
+ *     read again. A 404 on
  *     the anchor means Google no longer has that history (it keeps it for about
  *     a week): a new anchor is taken and the window is walked again, which
- *     rewrites nothing that did not change. A deletion Google stopped
- *     reporting during that gap is not seen; retention still ages the page out.
+ *     rewrites nothing that did not change. A deletion during that gap is never
+ *     reported, so the stored threads of the window that walk did not list are
+ *     asked about by their ids (`relist`, proveGone).
  *     (developers.google.com/workspace/gmail/api/guides/sync)
  *
  * Nothing older than the window floor is ever stored: the floor is kept in
@@ -124,7 +127,7 @@ const API = "/gmail/v1/users/me";
 const DROPPED_LABELS = new Set(["SPAM", "TRASH", "DRAFT"]);
 /** Categories a thread is left out for when every message carries one. */
 const EXCLUDED_CATEGORIES = new Set(["CATEGORY_PROMOTIONS", "CATEGORY_SOCIAL"]);
-/** Label flips that change nothing on the page. */
+/** Label flips that change nothing on the page; a star put on still counts (touchesPage). */
 const VOLATILE_LABELS = new Set(["UNREAD", "STARRED", "IMPORTANT"]);
 /** The account config key the admin's Mail history choice and `connectors gmail-widen --apply` write: the window a backfill widens to. */
 export const GMAIL_HISTORY_DAYS = "gmail_history_days";
@@ -168,6 +171,8 @@ export interface GmailCursor {
   widenFloorMs: number | null;
   /** The listing of a widened window below `coveredLowMs`, part-way through. */
   backfill: GmailWalk | null;
+  /** The window is walked again because Google lost the history: since when, and how far back. Ends with the walk, in a reconcile. */
+  relist?: { sinceMs: number; lowMs: number };
 }
 
 function isRecord(v: unknown): v is Json {
@@ -221,7 +226,12 @@ export function parseGmailCursor(cursor: string | null): GmailCursor | null {
   const coveredLowMs = optionalMs(raw.coveredLowMs, floorMs);
   const widenFloorMs = optionalMs(raw.widenFloorMs, null);
   if (backfill === undefined || coveredLowMs === undefined || widenFloorMs === undefined) return null;
-  return { v: 1, historyId, historyPage, pending, floorMs, walk, coveredLowMs, widenFloorMs, backfill };
+  const sinceMs = isRecord(raw.relist) ? ms(raw.relist.sinceMs) : null;
+  const relistLow = isRecord(raw.relist) ? ms(raw.relist.lowMs) : null;
+  return {
+    v: 1, historyId, historyPage, pending, floorMs, walk, coveredLowMs, widenFloorMs, backfill,
+    ...(sinceMs === null || relistLow === null ? {} : { relist: { sinceMs, lowMs: relistLow } }),
+  };
 }
 
 function parseWalk(v: unknown): GmailWalk | undefined {
@@ -337,7 +347,7 @@ function touchesPage(rec: Json): boolean {
     if (!Array.isArray(changes)) continue;
     for (const c of changes) {
       const ids = isRecord(c) && Array.isArray(c.labelIds) ? c.labelIds : [];
-      if (ids.some(l => typeof l !== "string" || !VOLATILE_LABELS.has(l))) return true;
+      if (ids.some(l => typeof l !== "string" || !VOLATILE_LABELS.has(l) || (key === "labelsAdded" && l === "STARRED"))) return true;
     }
   }
   return false;
@@ -430,7 +440,19 @@ class Adapter implements SyncAdapter {
     return { lowMs: this.windowLow(), queryFloorMs: top, resumeFloorMs: top, pageToken: null };
   }
 
-  async page({ client, stream, cursor, page, budget }: Parameters<SyncAdapter["page"]>[0]): Promise<PageResult> {
+  async page(ctx: Parameters<SyncAdapter["page"]>[0]): Promise<PageResult> {
+    const res = await this.nextPage(ctx);
+    const st = res.ok && res.done ? parseGmailCursor(res.checkpoint) : null;
+    if (!res.ok || !st?.relist) return res;
+    const { relist, ...rest } = st;
+    // A thread id names no container, so the service does: an account can hold calendar events and files beside its mail.
+    return {
+      ...res, checkpoint: JSON.stringify(rest),
+      reconcile: { prefix: "", within: { connector: GOOGLE_GMAIL_SERVICE }, unseenSince: new Date(relist.sinceMs).toISOString(), activeSince: new Date(relist.lowMs).toISOString() },
+    };
+  }
+
+  private async nextPage({ client, stream, cursor, page, budget }: Parameters<SyncAdapter["page"]>[0]): Promise<PageResult> {
     if (stream !== GMAIL_STREAM) throw new Error(`gmail adapter has no stream ${stream}`);
     this.perRun = budget?.perRun ?? null;
     if (page === 0 && this.engine !== null) this.aliases = await refreshSendAs(client, this.engine, this.account, this.now());
@@ -588,7 +610,8 @@ class Adapter implements SyncAdapter {
     const floorMs = st.floorMs ?? this.legacyFloor();
     const coveredLowMs = st.coveredLowMs ?? floorMs;
     const walk = this.newWalk();
-    const next: GmailCursor = { ...st, historyId, historyPage: null, pending: null, floorMs, coveredLowMs, walk: { ...walk, lowMs: Math.max(walk.lowMs, coveredLowMs) } };
+    const lowMs = Math.max(walk.lowMs, coveredLowMs);
+    const next: GmailCursor = { ...st, historyId, historyPage: null, pending: null, floorMs, coveredLowMs, walk: { ...walk, lowMs }, relist: { sinceMs: this.now(), lowMs } };
     return { ok: true, items: [], checkpoint: JSON.stringify(next), done: false };
   }
 

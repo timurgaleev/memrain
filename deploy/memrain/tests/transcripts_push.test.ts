@@ -4,6 +4,7 @@
  * log), the `transcripts_ingest` job, and the `memrain transcripts push`
  * client's path confinement.
  */
+import { setSecretMarkerKey } from "../src/core/secret-marker-key.ts";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -350,6 +351,18 @@ describe("memrain transcripts push", () => {
     writeFileSync(brokenPath, `${emptyClaude.trimEnd()}\n{"type":"user","sessionId":"cc-em`);
     expect(await runTranscripts({ sub: "push", file: brokenPath, json: true, dryRun: true, pushRoots: roots })).toBe(1);
     expect(lastJson()).not.toMatchObject({ empty_session: true });
+  });
+
+  it("previews a log that holds a credential, though no brain is open to give the marker key", async () => {
+    const file = join(roots[0]!, "proj", "cc-with-key.jsonl");
+    const aws = ["AK", "IA", "Q3EXAMPLE7WXYZ12"].join("");
+    writeFileSync(file, readFileSync(logPath, "utf-8").replaceAll('"type":"text","text":"', `"type":"text","text":"${aws} `));
+    setSecretMarkerKey(null);
+    try {
+      expect(await runTranscripts({ sub: "push", file, dryRun: true, json: true, pushRoots: roots })).toBe(0);
+    } finally {
+      setSecretMarkerKey("0".repeat(64));
+    }
   });
 
   it("previews on --dry-run without sending", async () => {

@@ -35,6 +35,7 @@ import {
   withSecretOriginals,
 } from "../secret-scan.ts";
 import { allowedSecretFingerprints } from "../secret-store.ts";
+import { keyedFingerprint } from "../secret-marker-key.ts";
 import { loadKek, seal, unseal, type Sealed } from "../connectors/vault.ts";
 import { renderSession, sessionBaseSlug, type RenderedPart } from "./render.ts";
 import type { TranscriptSession } from "./types.ts";
@@ -135,8 +136,10 @@ export function openQueuedOriginals(raw: unknown, sourceId: string, clientId: st
     const list = JSON.parse(unseal(kek, raw as Sealed, queuedOriginalsAad(sourceId, clientId))) as unknown;
     if (!Array.isArray(list)) throw new Error("not a list");
     for (const o of list.slice(0, MAX_QUEUED_ORIGINALS) as SecretOriginal[]) {
-      // An entry must be the value its fingerprint names; nothing else is kept.
-      if (typeof o?.kind === "string" && typeof o.value === "string" && o.fingerprint === fingerprintSecret(o.value)) out.set(o.fingerprint, o);
+      // An entry must be the value its fingerprint names; nothing else is kept. One queued before markers were keyed names it plainly.
+      if (typeof o?.kind !== "string" || typeof o.value !== "string") continue;
+      const fingerprint = fingerprintSecret(o.value);
+      if (keyedFingerprint(o.fingerprint) === fingerprint) out.set(fingerprint, { ...o, fingerprint });
     }
   } catch {
     console.warn("[transcripts_ingest] the queued redacted originals could not be opened; they are not kept");

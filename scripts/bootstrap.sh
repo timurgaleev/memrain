@@ -390,6 +390,16 @@ fi
 # memrain-rotate-bearer). Absent, the units fail on first start.
 mkdir -p /var/log/memrain
 
+# The scheduled units, with this install's checkout path. Installed, never
+# enabled: that stays the operator's choice (docs/DEPLOYMENT.md). A unit that
+# is already there may carry the operator's edits, so it is left alone.
+UNIT_DIR="${UNIT_DIR:-/etc/systemd/system}"
+for unit in "${REPO_DIR}"/deploy/systemd/*.service "${REPO_DIR}"/deploy/systemd/*.timer; do
+  dest="${UNIT_DIR}/$(basename "$unit")"
+  [ -e "$dest" ] || sed "s#/opt/memrain/#${REPO_DIR}/#g" "$unit" > "$dest"
+done
+systemctl daemon-reload
+
 mkdir -p /home/ec2-user/.aws
 cat > /home/ec2-user/.aws/config <<AWSEOF
 [default]

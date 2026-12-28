@@ -44,6 +44,16 @@ const DAY_MS = 86_400_000;
 const HOUR_MS = 3_600_000;
 const MAX_ERROR = 300;
 
+/** Days before its end date a pasted key is reported, for the providers that name one; an OAuth credential's date is its access token's hour. */
+const KEY_WARN_DAYS: Readonly<Record<string, number>> = { github: 14 };
+/**
+ * Days a Microsoft refresh token lives unused (learn.microsoft.com/entra/identity-platform/refresh-tokens), and how
+ * long before that end it is reported. Every sync renews it, so only an account that does not sync gets near.
+ */
+const IDLE_GRANT_DAYS = 90;
+const IDLE_WARN_DAYS = 15;
+/** Run outcomes that prove the run got an access token, so the grant was used (admin/src/lib/automation.ts USED_RUNS). */
+const USED_RUNS = ["success", "nothing_new", "partial", "forbidden"];
 /** Days a provider's test-mode grant lasts after consent. */
 export const TEST_MODE_GRANT_DAYS: Readonly<Record<string, number>> = { google: 7 };
 /** From this many days after consent a test-mode grant is about to end: re-consent now. */
@@ -295,6 +305,45 @@ export interface AccountStatus {
   /** When it started waiting on a reconnect: the sync engine's notice, else the status change. */
   reconnect_since: string | null;
   grant_expiry: GrantExpiry | null;
+  /** When the pasted key ends, once that is near or past; null otherwise. */
+  key_ends_at: string | null;
+  /** When the provider ends the sign-in because nothing used it, once that is near or past; null otherwise. */
+  idle_ends_at: string | null;
+}
+
+export interface EndingAccess {
+  id: string;
+  source_id: string;
+  status: ConnectorAccountStatus;
+  /** ISO time it ends, or ended. */
+  ends_at: string;
+  /** `unused`: a Microsoft sign-in nothing renewed; `key`: a pasted key with an end date of its own (GitHub). */
+  why: "unused" | "key";
+}
+
+/** The accounts whose access ends soon, or has ended, though nothing at the provider refused it yet, in SQL; `and` narrows them. */
+// scope: operator-only the owner's notices and doctor date every account
+const endingSql = (and = ""): string => `SELECT id, source_id, status, why, ends_at FROM (
+       SELECT a.id::text AS id, a.source_id, a.status, 'unused' AS why,
+              GREATEST(c.created_at, a.last_success_at,
+                       (SELECT CASE WHEN run->>'at' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}' THEN (run->>'at')::timestamptz END FROM (
+                         SELECT CASE WHEN r.value #>> '{}' LIKE '{%}' THEN (r.value #>> '{}')::jsonb END AS run FROM recipe_state r
+                          WHERE r.recipe_id = '${ACCOUNT_RUN_RECIPE_PREFIX}' || a.id::text AND r.key = '${LAST_RUN_KEY}') last
+                         WHERE run->>'status' = ANY($2::text[]))) + INTERVAL '${IDLE_GRANT_DAYS} days' AS ends_at,
+              ${IDLE_WARN_DAYS} AS warn_days
+         FROM connector_accounts a JOIN connector_credentials c ON c.account_id = a.id WHERE a.provider = 'microsoft'
+       UNION ALL
+       SELECT a.id::text, a.source_id, a.status, 'key', c.expires_at, k.days
+         FROM unnest($3::text[], $4::int[]) AS k(provider, days)
+         JOIN connector_accounts a ON a.provider = k.provider JOIN connector_credentials c ON c.account_id = a.id
+     ) t
+      WHERE status <> 'revoked' AND ends_at <= $1::text::timestamptz + warn_days * INTERVAL '1 day'${and}`;
+const endingArgs = (now: number): unknown[] => [new Date(now).toISOString(), USED_RUNS, Object.keys(KEY_WARN_DAYS), Object.values(KEY_WARN_DAYS)];
+
+/** All of them. */
+export async function endingAccess(engine: Engine, now: number): Promise<EndingAccess[]> {
+  const r = await engine.query<Omit<EndingAccess, "ends_at"> & { ends_at: Date | string }>(`${endingSql()} ORDER BY id`, endingArgs(now));
+  return r.rows.map((row) => ({ ...row, ends_at: new Date(row.ends_at).toISOString() }));
 }
 
 function stateOf(a: ConnectorAccount, needsReconnect: boolean): AccountState {
@@ -314,18 +363,40 @@ export async function readAccountRuns(engine: Engine, accountIds: readonly strin
   );
   const out = new Map<string, AccountRunRecord>();
   for (const row of r.rows) {
-    let run: AccountRunRecord | null = null;
-    if (typeof row.value !== "string") run = row.value;
-    else {
-      try {
-        run = JSON.parse(row.value) as AccountRunRecord;
-      } catch {
-        run = null;
-      }
-    }
+    const run = runRecord(row.value);
     if (run !== null) out.set(row.recipe_id.slice(ACCOUNT_RUN_RECIPE_PREFIX.length), run);
   }
   return out;
+}
+
+function runRecord(value: AccountRunRecord | string | null): AccountRunRecord | null {
+  if (typeof value !== "string") return value;
+  try {
+    return JSON.parse(value) as AccountRunRecord;
+  } catch {
+    return null;
+  }
+}
+
+/** The last run of each account and, where that is near, when its access ends: both in one read. */
+export async function readRunsAndEnds(
+  engine: Engine, accountIds: readonly string[], now: number,
+): Promise<{ runs: Map<string, AccountRunRecord>; ending: Map<string, Pick<EndingAccess, "why" | "ends_at">> }> {
+  const runs = new Map<string, AccountRunRecord>();
+  const ending = new Map<string, Pick<EndingAccess, "why" | "ends_at">>();
+  if (accountIds.length === 0) return { runs, ending };
+  const r = await engine.query<{ id: string; run: AccountRunRecord | string | null; why: EndingAccess["why"] | null; ends_at: Date | string | null }>(
+    `SELECT x.id, r.value AS run, e.why, e.ends_at FROM unnest($5::text[]) AS x(id)
+       LEFT JOIN recipe_state r ON r.recipe_id = '${ACCOUNT_RUN_RECIPE_PREFIX}' || x.id AND r.key = '${LAST_RUN_KEY}'
+       LEFT JOIN (${endingSql(" AND id = ANY($5::text[])")}) e ON e.id = x.id`,
+    [...endingArgs(now), [...accountIds]],
+  );
+  for (const row of r.rows) {
+    const run = runRecord(row.run);
+    if (run !== null) runs.set(row.id, run);
+    if (row.why !== null && row.ends_at !== null) ending.set(row.id, { why: row.why, ends_at: new Date(row.ends_at).toISOString() });
+  }
+  return { runs, ending };
 }
 
 /**
@@ -343,13 +414,14 @@ export async function listAccountStatus(engine: Engine, now: number = Date.now()
     [ids],
   );
   const grantedAt = new Map(grants.rows.map((g) => [g.account_id, new Date(g.created_at).toISOString()]));
-  const runs = await readAccountRuns(engine, ids);
+  const { runs, ending } = await readRunsAndEnds(engine, ids, now);
   const proven = await provenApps(engine);
   const out: AccountStatus[] = [];
   for (const a of accounts) {
     const notice = notices.find((n) => n.account_id === a.id && n.kind === "needs_reconnect");
     const needsReconnect = a.status === "needs_reconnect" || notice !== undefined;
     const clientId = a.config[OAUTH_CLIENT_ID];
+    const ends = ending.get(a.id);
     const reconnectSince = !needsReconnect ? null : notice ? new Date(notice.created_at).toISOString() : a.updated_at;
     out.push({
       id: a.id,
@@ -371,9 +443,21 @@ export async function listAccountStatus(engine: Engine, now: number = Date.now()
         now,
         typeof clientId === "string" ? proven.get(appKey(a.provider, clientId)) ?? null : null,
       ),
+      key_ends_at: ends?.why === "key" ? ends.ends_at : null,
+      idle_ends_at: ends?.why === "unused" ? ends.ends_at : null,
     });
   }
   return out;
+}
+
+/** One sentence on a pasted key that ends soon or has ended, for the CLI and doctor. */
+export function keyEndText(endsAt: string, now: number): string {
+  return `its token ${Date.parse(endsAt) > now ? "ends" : "ended"} on ${endsAt.slice(0, 10)}: make a new one at the provider and reconnect the account with it`;
+}
+
+/** One sentence on a sign-in that ends because nothing uses it, for the CLI and doctor. */
+export function idleEndText(endsAt: string, now: number): string {
+  return `Microsoft ends a sign-in unused for ${IDLE_GRANT_DAYS} days, so this one ${Date.parse(endsAt) > now ? "ends" : "likely ended"} around ${endsAt.slice(0, 10)}: turn sync on, or reconnect the account`;
 }
 
 /** One sentence on a test-mode grant, for the CLI, doctor and notifications. */

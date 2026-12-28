@@ -254,15 +254,15 @@ export async function reconcileFactsForPage(
     //
     // Supersession applies only to the exact source/page/row/claim identity;
     // a corrected claim or another row remains eligible. Forget keeps its
-    // broader existing withdrawal semantics. A purge tombstone belongs to the
-    // page that was purged, never to a later page on the same slug.
+    // broader existing withdrawal semantics. A purge tombstone (or the mark of
+    // a deleted page) belongs to that page, never to a later page on the same slug.
     const tombParams: unknown[] = [pageSlug];
     if (scope !== null) tombParams.push(scope);
     const tomb = await tx.query<{ fact: string; row_num: number | null; source_id: string; forgotten_cause: string | null }>(
       `SELECT DISTINCT fact, row_num, source_id, forgotten_cause FROM entity_facts
         WHERE source_markdown_slug = $1
           AND forgotten_at IS NOT NULL
-          AND forgotten_cause IS DISTINCT FROM 'purge'
+          AND COALESCE(forgotten_cause, '') NOT IN ('purge', 'page_delete')
           ${delScope}`,
       tombParams,
     );
@@ -405,24 +405,4 @@ export async function reconcileFactsForPage(
       ...(held > 0 ? { held } : {}),
       ...(supersededRows.length > 0 ? { superseded_rows: supersededRows } : {}) };
   });
-}
-
-/**
- * Purge a page's fence-owned facts (used by page_delete). A soft-deleted page
- * must not keep serving its fence facts; explicit (NULL source_markdown_slug)
- * facts are left intact.
- */
-export async function purgeFenceFactsForPage(
-  storage: Storage,
-  pageSlug: string,
-): Promise<{ removed: number }> {
-  validateSlug(pageSlug);
-  const r = await storage.engine().query<{ c: number }>(
-    `WITH d AS (
-       DELETE FROM entity_facts WHERE source_markdown_slug = $1 RETURNING 1
-     )
-     SELECT COUNT(*)::int AS c FROM d`,
-    [pageSlug],
-  );
-  return { removed: r.rows[0]?.c ?? 0 };
 }

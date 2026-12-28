@@ -238,6 +238,26 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     expect(after).toEqual(before);
   });
 
+  it("a long question costs the facts block about what a short one does", async () => {
+    const engine = db.storage.engine();
+    const words = Array.from({ length: 32 }, (_, i) => `term${String.fromCharCode(97 + (i % 26))}${i}`);
+    await engine.query(
+      `INSERT INTO entity_facts (entity_slug, fact, confidence) SELECT 'notes/long', $1 || ' row ' || g, 1 FROM generate_series(1, 1000) g`,
+      [words.join(" ")]);
+    const fastest = async (q: string) => {
+      let best = Infinity;
+      for (let i = 0; i < 3; i++) {
+        const at = performance.now();
+        expect((await matchQueryFacts(engine, q)).length).toBeGreaterThan(0);
+        best = Math.min(best, performance.now() - at);
+      }
+      return best;
+    };
+    // Ten times and more while each row's terms were built again for every word.
+    expect(await fastest(words.join(" ")) / await fastest(words.slice(0, 2).join(" "))).toBeLessThan(5);
+    await engine.query("DELETE FROM entity_facts WHERE entity_slug = 'notes/long'");
+  });
+
   it("facts types --preview runs on the caller's storage without migrating or closing it", async () => {
     const log = console.log;
     let out = "";

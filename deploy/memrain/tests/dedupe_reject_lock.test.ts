@@ -9,6 +9,7 @@
  * why_new=the reject took no lock; seam=none
  */
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
+import { waitForLockWaiter } from "./helpers/pg-test-engine.ts";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { putPage } from "../src/core/pages.ts";
 import { mergePage } from "../src/core/entity-merge.ts";
@@ -20,7 +21,6 @@ setDefaultTimeout(60_000);
 
 const person = (s: Storage, slug: string, title: string, truth: Record<string, unknown>) =>
   putPage(s, { slug, type: "person", title, compiled_truth: truth, markdown_body: `${title}.` });
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) describe(`dedupe reject lock (${name})`, () => {
   it("the recheck scan reads the pair and the pages sharing a key with it, nothing else", async () => {
@@ -48,13 +48,19 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await person(s, "people/lu-b", "Lu Park", { email: "lu@example.net" });
       let release!: () => void;
       const gate = new Promise<void>((r) => { release = r; });
+      let entered!: () => void;
+      const holding = new Promise<void>((r) => { entered = r; });
+      const database = (await s.engine().query<{ d: string }>(`SELECT current_database() AS d`)).rows[0]!.d;
       const order: string[] = [];
-      const merging = mergePage(s, "people/lu-b", "people/lu-a", { source_id: "default", recheck: async () => { await gate; return null; } })
+      const merging = mergePage(s, "people/lu-b", "people/lu-a", { source_id: "default", recheck: async () => { entered(); await gate; return null; } })
         .then((r) => { order.push("merge"); return r; });
-      await sleep(200);
+      await holding;
       const rejecting = rejectDuplicatePair(s, "default", "people/lu-a", "people/lu-b").then((r) => { order.push("reject"); return r; });
-      await sleep(500);
-      release();
+      try {
+        await waitForLockWaiter(database, "the reject waits for the merge");
+      } finally {
+        release();
+      }
       const [merged] = await Promise.all([merging, rejecting]);
       expect(merged.merged).toBe(true);
       expect(order).toEqual(["merge", "reject"]);

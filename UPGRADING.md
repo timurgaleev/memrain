@@ -11,6 +11,7 @@ pre-Lite brain to Memrain Lite 0.26.0? Read [0.26.0](#0260). Moving a 0.26.x
 brain to 0.27.0? Read [0.26.x → 0.27.0](#026x--0270).
 Moving from 0.44.x to 0.45.0? Read [0.44.x → 0.45.0](#044x--0450).
 Moving from 0.48.x to 0.49.0? Read [0.48.x → 0.49.0](#048x--0490).
+Moving from 0.51 to 0.52? Read [From 0.51 to 0.52](#from-051-to-052).
 
 Memrain was called memex before 0.1.0. This guide takes an install of a
 pre-rename release (tags `memex-v1.x`) to Memrain 0.1.x without losing data.
@@ -970,3 +971,37 @@ spending limits stay UTC days.
 
 Rollback: stop the app, run `apply-migrations --down 260 --yes`, then `--down 259 --yes`,
 from a one-off container of the 0.51.0 image, then deploy `v0.50.0`.
+
+## From 0.51 to 0.52
+
+0.52.0 is a normal deploy: `git pull --ff-only`, then `bash deploy/deploy.sh`.
+The first start applies migrations 261 to 266. 266 drops an empty table that nothing
+used.
+
+**Marks of removed passwords are rewritten once.** The mark `[REDACTED:...]` carried
+part of a plain hash, which let a reader test guesses against it. The first start makes
+a key and rewrites the marks in the background; the server answers meanwhile. If a weak
+password stood behind such a mark in text others could read, change that password. Old
+exports and backups keep the old marks.
+
+**Accents.** New text is searchable with and without its accents at once. Text stored
+before the upgrade is found at once when you type the accents, and without them once
+the maintenance cycle has rewritten it: up to 5,000 passages a run, every 6 hours by
+default. `memrain cycle --phases accent-refold` runs the next part now.
+
+**An assistant's change to your fact or take rows waits for you** on the Approvals page
+instead of being saved. Its answer lists the rows that stayed as `kept_rows`.
+
+**A key with no source of its own writes nothing.** It was refused page writes before,
+and now facts, links and timeline entries too. `memrain auth list` shows the source of
+each key.
+
+**Terraform state lock.** New installs lock the state. For an existing one add
+`use_lockfile = true` to your `backend.hcl`; the profile must be able to write and
+delete the `.tflock` object beside the state.
+
+Rollback: decide the waiting row proposals first; 0.51 does not know them and would
+read one as a fact proposal. Then stop the app, run `apply-migrations --down 266 --yes`,
+and the same for 265, 264, 263, 262 and 261, from a one-off container of the 0.52.0
+image, then deploy `v0.51.1`. 0.51 shows the rewritten marks as text and does not reveal
+or restore what stands behind them; the next upgrade does again.

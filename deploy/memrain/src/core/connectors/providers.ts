@@ -92,6 +92,8 @@ export interface ProviderIdentity {
   noAddress?: boolean;
   /** The directory the user belongs to (Microsoft's tenant id), when the grant names one. */
   tenantId?: string;
+  /** When the pasted key that named the user ends, when the provider says so (GitHub). */
+  keyEndsAt?: Date;
 }
 
 /** Connect errors a provider can name from its own refusal. */
@@ -294,6 +296,8 @@ export interface ApiKeyProvider {
      * `requestsPerRun` requests before it ends and leaves the rest to the next.
      */
     keyBudget?: { requestsPerRun: number };
+    /** When the key ends, from the headers of any answer (GitHub), or null when they do not say. */
+    keyEndsAt?: (headers: Headers) => Date | null;
     adapter: (account: SyncAccount, ctx: { engine: Engine; now: () => number; env: NodeJS.ProcessEnv }) => SyncAdapter;
   };
 }

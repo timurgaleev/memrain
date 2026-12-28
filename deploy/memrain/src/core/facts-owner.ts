@@ -72,7 +72,7 @@ export function inferSubject(text: string, entries: GazetteerEntry[]): string | 
 }
 
 /** A word written in capitals, two letters at least: an initial is none. */
-const CAPITALS_RE = /^(?=.*\p{Lu}.*\p{Lu})[^\p{Ll}]+$/u;
+const CAPITALS_RE = /^(?=.*\p{Lu}.*\p{Lu})\P{Ll}+$/u;
 
 /**
  * A name as its words, given name first; case, accents and hyphens do not

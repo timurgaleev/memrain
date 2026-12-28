@@ -21,7 +21,7 @@ import {
   ConverseCommand,
 } from "@aws-sdk/client-bedrock-runtime";
 import { awsRegion, bedrockClientConfig, generationFields, responseText, SEARCH_LLM_BUDGET_MS, utilityTimeoutMs, withDeadline } from "../llm/gateway.ts";
-import { isBudgetRefusal, trackedInvoke } from "../budget.ts";
+import { trackedInvoke } from "../budget.ts";
 
 
 /** Upper bound on chars sent to / accepted from the expansion LLM. */
@@ -127,10 +127,11 @@ export async function expandQuery(
   const region = opts.region ?? awsRegion();
   const modelId = resolveModel("utility", opts.modelId, "expansion");
   const c = opts.client ?? client(region);
-  try {
-    return await trackedInvoke(
-      { operation: SPEND_OP, model: modelId, worstCase: { input: SYSTEM_PROMPT + safeQuery, maxOutputTokens: 120 }, maxAttempts: 1 },
-      async (meter) => {
+  // A failed call is thrown, not turned into "no variants": the caller goes on
+  // without expansion and reports `expansion_failed` in the answer's metadata.
+  return trackedInvoke(
+    { operation: SPEND_OP, model: modelId, worstCase: { input: SYSTEM_PROMPT + safeQuery, maxOutputTokens: 120 }, maxAttempts: 1 },
+    async (meter) => {
       const resp = await withDeadline(SEARCH_LLM_BUDGET_MS, (abortSignal) =>
         c.send(
           new ConverseCommand({
@@ -156,11 +157,6 @@ export async function expandQuery(
         .filter((l) => l.length > 0 && l.toLowerCase() !== lowerQuery);
       // Untrusted output — strip control chars / cap length / dedupe / cap count.
       return sanitizeExpansionOutput(lines, max);
-    });
-  } catch (err) {
-    if (isBudgetRefusal(err)) throw err;
-    // Expansion is a recall bonus, never a dependency — a failed call still
-    // books its row inside `trackedInvoke` before we fall back to no variants.
-    return [];
-  }
+    },
+  );
 }

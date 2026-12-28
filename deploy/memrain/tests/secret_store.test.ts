@@ -25,7 +25,7 @@ import {
 // Obviously fake key shapes, assembled so no literal key sits in the source.
 const AWS = ["AK", "IA", "Q3EXAMPLE7WXYZ12"].join("");
 const AWS2 = ["AK", "IA", "Q3EXAMPLE7WXYZ34"].join("");
-const MARKER = /\[REDACTED:([a-z0-9-]+):([0-9a-f]{16})\]/g;
+const MARKER = /\[REDACTED:([a-z0-9-]+):(k:[0-9a-f]{16})\]/g;
 
 let storage: Storage;
 const savedEnv: Record<string, string | undefined> = {};
@@ -113,10 +113,20 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const swapped = await storage.engine().query<{ ciphertext: string }>(`SELECT ciphertext FROM secret_store`);
       await putPage(storage, { slug: "notes/k2", markdown_body: `k ${AWS2}\n` });
       const [m2] = markersOf(await bodyOf("notes/k2"));
-      await storage.engine().query(`UPDATE secret_store SET ciphertext = $1 WHERE fingerprint = $2`, [swapped.rows[0]!.ciphertext, m2!.fingerprint]);
+      await storage.engine().query(`UPDATE secret_store SET ciphertext = $1 WHERE id IN (SELECT entry_id FROM secret_store_occurrences WHERE slug = 'notes/k2')`, [swapped.rows[0]!.ciphertext]);
       await expect(revealSecret(storage.engine(), { slug: "notes/k2", fingerprint: m2!.fingerprint }, "t")).rejects.toMatchObject({ code: "vault_tamper" });
       process.env.MEMRAIN_CONNECTOR_KEK = randomBytes(32).toString("base64");
       await expect(revealSecret(storage.engine(), { slug: "notes/k", fingerprint: m!.fingerprint }, "t")).rejects.toMatchObject({ code: "vault_wrong_key" });
+    });
+
+    it("keeps every original of a page with hundreds of them", async () => {
+      const values = Array.from({ length: 620 }, (_, i) => ["AK", "IA", "Q3EXAMPLE", String(i).padStart(3, "0"), "WXYZ"].join(""));
+      await putPage(storage, { slug: "notes/many", markdown_body: values.join("\n") });
+      const markers = markersOf(await bodyOf("notes/many"));
+      expect(markers).toHaveLength(620);
+      expect((await storage.engine().query<{ n: number }>(`SELECT count(*)::int AS n FROM secret_store`)).rows[0]!.n).toBe(620);
+      const shown = async (i: number) => (await revealSecret(storage.engine(), { slug: "notes/many", fingerprint: markers[i]!.fingerprint }, "t")).value;
+      expect([await shown(0), await shown(300), await shown(619)]).toEqual([values[0]!, values[300]!, values[619]!]);
     });
 
     it("without a key the write goes ahead and nothing is kept", async () => {
@@ -178,7 +188,25 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(await bodyOf("notes/new")).toContain(AWS);
     });
 
-    it("allows the value before writing it back, so a failed write leaves the entry as it was", async () => {
+    it("two restores of one value: the one that fails does not undo the status the other set", async () => {
+      for (const slug of ["notes/r1", "notes/r2"]) await putPage(storage, { slug, markdown_body: `${slug} ${AWS}\n` });
+      const [m] = markersOf(await bodyOf("notes/r1"));
+      const ref = (slug: string) => ({ slug, fingerprint: m!.fingerprint });
+      const [p1, p2] = [await previewSecretRestore(storage.engine(), ref("notes/r1")), await previewSecretRestore(storage.engine(), ref("notes/r2"))];
+      await storage.engine().query(`INSERT INTO page_purges (source_id, content_hash, slug) VALUES ('default', $1, 'notes/gone')`,
+        [createHash("sha256").update(`notes/r2 ${AWS}\n`, "utf8").digest("hex")]);
+      const [one, two] = await Promise.allSettled([
+        applySecretRestore(storage, { ...ref("notes/r1"), expect: p1.hash }, "t"),
+        applySecretRestore(storage, { ...ref("notes/r2"), expect: p2.hash }, "t"),
+      ]);
+      expect([one.status, two.status]).toEqual(["fulfilled", "rejected"]);
+      expect((await storage.engine().query<{ status: string }>(`SELECT status FROM secret_store`)).rows).toEqual([{ status: "allowed" }]);
+      // So a later edit of the restored page does not redact the value again.
+      await putPage(storage, { slug: "notes/r1", markdown_body: `${await bodyOf("notes/r1")}more\n` });
+      expect(await bodyOf("notes/r1")).toContain(AWS);
+    });
+
+    it("a failed write leaves the entry as it was", async () => {
       await putPage(storage, { slug: "notes/order", markdown_body: `x ${AWS}\n` });
       const [m] = markersOf(await bodyOf("notes/order"));
       const preview = await previewSecretRestore(storage.engine(), { slug: "notes/order", fingerprint: m!.fingerprint });

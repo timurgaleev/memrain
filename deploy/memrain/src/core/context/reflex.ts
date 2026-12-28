@@ -31,8 +31,16 @@ import { normalizeAlias, resolveAliasUnique } from "../page-aliases.ts";
 import { slugifyTarget } from "../links.ts";
 import { stripFactsFence } from "../facts-fence.ts";
 import { stripTakesFence } from "../synthesis/takes-fence.ts";
+import { andOpenPage } from "../links-privacy.ts";
 import { andSourceScope } from "../source-scope.ts";
-import type { EntityCandidate } from "./entity-salience.ts";
+import { ENTITY_TYPES } from "../search/entity-anchor.ts";
+import {
+  extractCandidatesFromWindow,
+  lowercaseNamesOfWindow,
+  type EntityCandidate,
+  type WindowEntityCandidate,
+  type WindowTurn,
+} from "./entity-salience.ts";
 
 const SYNOPSIS_MAX = 160;
 
@@ -81,6 +89,12 @@ export interface ResolvePointersOpts {
    * grant; `[]` resolves nothing. Omitted -> unscoped (local CLI / operator path).
    */
   sourceIds?: string[];
+  /**
+   * A non-owner remote read. A page closed to the caller, by its place or by
+   * what it was built from, is never looked up: it is no known name, resolves
+   * to nothing and takes no open page's place.
+   */
+  remote?: boolean;
 }
 
 interface PageRow {
@@ -93,6 +107,37 @@ interface PageRow {
 }
 
 const DEFAULT_MAX_POINTERS = 5;
+
+/**
+ * The window's candidates, with the names typed in lowercase that are the
+ * title or a declared alias of a person, company or project page in scope. The
+ * lookup runs only for a turn typed without capitals.
+ */
+export async function windowCandidates(
+  storage: Storage,
+  turns: WindowTurn[],
+  opts: Pick<ResolvePointersOpts, "sourceIds" | "onDegraded" | "remote"> = {},
+): Promise<WindowEntityCandidate[]> {
+  const names = lowercaseNamesOfWindow(turns);
+  if (names.length === 0) return extractCandidatesFromWindow(turns);
+  let known = new Set<string>();
+  try {
+    const params: unknown[] = [names, ENTITY_TYPES];
+    const scope = andSourceScope("p.source_id", opts.sourceIds, params);
+    const r = await storage.engine().query<{ name: string }>(
+      `SELECT lower(p.title) AS name FROM pages p
+        WHERE lower(p.title) = ANY($1::text[]) AND p.type = ANY($2::text[]) AND p.deleted_at IS NULL${scope}${andOpenPage("p.slug", opts.remote)}
+       UNION
+       SELECT a.alias_norm FROM page_aliases a JOIN pages p ON p.slug = a.slug
+        WHERE a.alias_norm = ANY($1::text[]) AND p.type = ANY($2::text[]) AND p.deleted_at IS NULL${scope}${andOpenPage("p.slug", opts.remote)}`,
+      params,
+    );
+    known = new Set(r.rows.map((row) => row.name));
+  } catch {
+    opts.onDegraded?.("alias_lookup_failed");
+  }
+  return extractCandidatesFromWindow(turns, known);
+}
 
 /**
  * Resolve candidates to pointers, confidence-ordered (alias > title >
@@ -150,7 +195,7 @@ export async function resolveEntitiesToPointers(
   // sentinel that matches no real page (so nothing is excluded).
   for (const norm of aliasNorms) {
     try {
-      const slug = await resolveAliasUnique(storage, norm, "", scope);
+      const slug = await resolveAliasUnique(storage, norm, "", scope, andOpenPage("pa.slug", opts.remote));
       if (slug) push(slug, "alias", norm);
     } catch {
       opts.onDegraded?.("alias_lookup_failed");
@@ -170,7 +215,7 @@ export async function resolveEntitiesToPointers(
         WHERE deleted_at IS NULL
           AND ( lower(title) = ANY($1::text[])
              OR slug = ANY($2::text[])
-             OR slug LIKE ANY($3::text[]) )${scopeFilter}
+             OR slug LIKE ANY($3::text[]) )${scopeFilter}${andOpenPage("pages.slug", opts.remote)}
         ORDER BY slug`,
       params,
     );

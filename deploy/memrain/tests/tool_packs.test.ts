@@ -7,6 +7,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
+import { setOwner } from "../src/core/brain-owner.ts";
 import type { AuthInfo } from "../src/core/auth-info.ts";
 import { makeMcpHandler, type McpRequestContext } from "../src/mcp/http_transport.ts";
 import { RateLimiter } from "../src/mcp/rate_limit.ts";
@@ -31,6 +32,7 @@ const fam = (id: string) => token({ principal: { kind: "oauth_family", id, clien
 const oauthTok = (id: string) => token({ principal: { kind: "oauth_token", id, client_id: "shared-connector" } });
 const pat = (id: string, scopes = ["read", "write"]) => token({ principal: { kind: "pat", id }, scopes });
 const ctxOf = (authInfo: AuthInfo): McpRequestContext => ({ isPublic: false, authInfo });
+const NOT_OWNER = { owner: false, folderRules: false };
 const OPERATOR: McpRequestContext = { isPublic: false, internalAuthOk: true };
 
 async function post(ctx: McpRequestContext, body: unknown, accept = "application/json"): Promise<Response> {
@@ -137,6 +139,37 @@ describe("listing", () => {
     for (const n of await listed(ctx)) expect(OPERATOR_ONLY_TOOLS.has(n), n).toBe(false);
   });
 
+  it("lists an owner-only tool only to who may call it, and says so in whoami and request_tools", async () => {
+    // Value: protects=an agent is never shown a tool that will refuse it; fails_when=tools/list, whoami or request_tools offers
+    // learned, propose_jobs or first_session to a non-owner, or the folder-wide two to the owner under folder rules; why_new=dispatch alone checked the owner; seam=none
+    const OWNER_ONLY = ["learned", "propose_jobs", "first_session"];
+    const e = storage.engine();
+    await e.query(`INSERT INTO members (id, display_name) VALUES ('m-own', 'Owner'), ('m-two', 'Second')`);
+    await setOwner(e, "m-own");
+    const owner = ctxOf(token({ principal: { kind: "pat", id: "o1" }, memberId: "m-own" }));
+    const other = ctxOf(token({ principal: { kind: "pat", id: "o2" }, memberId: "m-two" }));
+    const seen = async (ctx: McpRequestContext) => {
+      const loaded = (await call(ctx, "request_tools", { pack: "review" })).tools.map((t: { name: string }) => t.name) as string[];
+      const inList = await listed(ctx);
+      const who = await call(ctx, "whoami", { explain: OWNER_ONLY });
+      const explained = who.explain.filter((x: { callable: boolean }) => x.callable).map((x: { tool: string }) => x.tool) as string[];
+      return [loaded, inList, who.callable_tools as string[], explained].map((names) => OWNER_ONLY.filter((n) => names.includes(n)));
+    };
+    try {
+      expect(await seen(other)).toEqual([[], [], [], []]);
+      expect(await seen(owner)).toEqual([OWNER_ONLY, OWNER_ONLY, OWNER_ONLY, OWNER_ONLY]);
+      await e.query(`INSERT INTO config (key, value) VALUES ('access.folder_rules_enabled', '1')`);
+      await e.query(`INSERT INTO access_rules (source_id, prefix, rule_id, readers, revision, created_by) VALUES ('default', 'closed/', 'closed', '{}', 1, 'test')`);
+      const left = ["first_session"];
+      expect(await seen(owner)).toEqual([left, left, left, left]);
+      expect(await seen(OPERATOR)).toEqual([left, left, left, left]);
+    } finally {
+      await e.query(`DELETE FROM access_rules`);
+      await e.query(`DELETE FROM config WHERE key IN ('access.folder_rules_enabled', 'access.owner_member')`);
+      await e.query(`DELETE FROM members`);
+    }
+  });
+
   it("drops a pack tool from the listing once the grant no longer allows it", async () => {
     await call(ctxOf(pat("9", ["read", "write"])), "request_tools", { pack: "takes" });
     expect(await listed(ctxOf(pat("9", ["read", "write"])))).toContain("takes_add");
@@ -210,7 +243,7 @@ describe("whoami and get_skill", () => {
     const ctx = ctxOf(pat("4", ["read"]));
     await call(ctx, "request_tools", { pack: "code" });
     const w = await call(ctx, "whoami");
-    expect(w.callable_tools).toEqual(visibleToolDefs(ctx, isPublicMcpToolForbidden).map((t) => t.name));
+    expect(w.callable_tools).toEqual(visibleToolDefs({ ...ctx, ownerGate: NOT_OWNER }, isPublicMcpToolForbidden).map((t) => t.name));
     expect(w.callable_tools).toContain("find_orphans");
     expect(w.tool_packs.loaded).toEqual(["code"]);
     expect(w.tool_packs.available).toContain("graph");
@@ -260,7 +293,7 @@ describe("MEMRAIN_MCP_TOOL_PACKS=off", () => {
     process.env["MEMRAIN_MCP_TOOL_PACKS"] = "off";
     const ctx = ctxOf(fam("off"));
     const names = await listed(ctx);
-    expect(names).toEqual(visibleToolDefs(ctx, isPublicMcpToolForbidden).map((t) => t.name));
+    expect(names).toEqual(visibleToolDefs({ ...ctx, ownerGate: NOT_OWNER }, isPublicMcpToolForbidden).map((t) => t.name));
     expect(names).toContain("code_def");
     expect(names).not.toContain("request_tools");
     expect((await call(ctx, "request_tools", {})).error).toBe("permission_denied");

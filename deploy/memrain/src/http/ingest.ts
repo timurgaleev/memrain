@@ -35,6 +35,7 @@ import {
   isNoSourceSentinel,
   parsePrincipalRef,
 } from "../core/auth-info.ts";
+import { ownerOnlyWriteClosed, resolveCallerAccess } from "../core/caller-access.ts";
 import { InvalidTokenError, OAuthProvider, type PrincipalGrant } from "../core/oauth-provider.ts";
 import { LEGACY_HEADER_PREFIX } from "../core/brand.ts";
 import { hasScope } from "../core/scope.ts";
@@ -60,6 +61,8 @@ import {
 import { PUSH_TRANSCRIPT_FORMATS } from "../core/transcripts/types.ts";
 
 export { INGEST_CAPTURE_JOB_KIND, TRANSCRIPTS_INGEST_JOB_KIND };
+
+const OWNER_ONLY_WRITE = "this credential's write source is only for the brain owner; bind the credential to the owner, or give it another source";
 
 const DEFAULT_INGEST_MAX_BYTES = 1_048_576; // 1 MiB
 
@@ -294,6 +297,9 @@ export async function handleIngestRoute(
       "insufficient_scope",
       "POST /ingest requires the 'write' scope",
     );
+  }
+  if (ownerOnlyWriteClosed(await resolveCallerAccess(() => deps.storage.engine(), auth, auth.isPublic), auth.sourceId)) {
+    return err(403, "permission_denied", OWNER_ONLY_WRITE);
   }
 
   const headers = readIngestHeaders(req);
@@ -737,6 +743,9 @@ async function liveWriteAuth(storage: Storage, rawPrincipal: unknown, sourceId: 
   const writeSource = effectiveWriteSourceIdForIngress(auth, { failClosed: true });
   if (isNoSourceSentinel(writeSource) || (writeSource ?? "default") !== sourceId) {
     throw new UnrecoverableJobError(`refused: ${job}: the credential no longer writes to the job's source`);
+  }
+  if (ownerOnlyWriteClosed(await resolveCallerAccess(() => storage.engine(), auth, false), sourceId)) {
+    throw new UnrecoverableJobError(`refused: ${job}: ${OWNER_ONLY_WRITE}`);
   }
   const source = await storage.engine().query(`SELECT 1 FROM sources WHERE id = $1`, [sourceId]);
   if (source.rows.length === 0) throw new UnrecoverableJobError(`refused: ${job}: the job's source no longer exists`);

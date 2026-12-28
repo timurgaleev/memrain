@@ -111,6 +111,54 @@ describe("MCP learned", () => {
     expect(next.map((i) => i.id)).toContain(dan.id);
   });
 
+  it("an undo or keep that stopped after its mark is finished by the same call again", async () => {
+    const e = storage.engine();
+    const lone = Number((await addFact(storage, { entity_slug: "people/hal-example", fact: "Hal-example moved to Braga-example", written_by: "facts-extract" })).id);
+    await putPage(storage, { slug: "people/ida-example", type: "person", markdown_body: "Ida-example.", written_by: "test" });
+    await putPage(storage, { slug: "people/ida-example", type: "person", markdown_body: "Ida-example. Sings.", written_by: "enrichment" });
+    await e.query(`INSERT INTO synth_takes (take_key, source_ref, source_hash, prompt_version, claim_text, model_id) VALUES ('take-2', 'doc-1', 'h', 'v1', 'Rents will rise', 'm'), ('take-3', 'doc-1', 'h', 'v1', 'Rents will fall', 'm')`);
+    const a = Number((await addFact(storage, { entity_slug: "people/jo-example", fact: "Jo-example lives in Evora-example", written_by: "facts-extract" })).id);
+    const b = Number((await addFact(storage, { entity_slug: "people/jo-example", fact: "Jo-example lives in Lagos-example", written_by: "facts-extract" })).id);
+    await e.query(`INSERT INTO synth_contradictions (pair_key, a_kind, a_ref, a_text, b_kind, b_ref, b_text, prompt_version, model_id, source_id)
+      VALUES ('pk-stop', 'fact', $1, 'lives in Evora-example', 'fact', $2, 'lives in Lagos-example', 'v1', 'm', 'default')`, [String(a), String(b)]);
+    const items = (await call({ limit: 100 })).body.items as Array<Record<string, any>>;
+    const undone = [
+      itemOf(items, "fact_added", (i) => i.target.fact_id === lone)!, itemOf(items, "page_filled", (i) => i.subject === "people/ida-example")!,
+      itemOf(items, "take_proposed", (i) => i.target.take_key === "take-2")!, itemOf(items, "conflict_found", (i) => i.target.b_ref === String(b))!,
+    ].map((i) => i.id as number);
+    const kept = itemOf(items, "take_proposed", (i) => i.target.take_key === "take-3")!.id as number;
+    // Marked, then the process stopped: nothing was undone or accepted.
+    await e.query(`UPDATE learned_items SET state = 'undone', decided_at = now() WHERE id = ANY($1::bigint[])`, [undone]);
+    await e.query(`UPDATE learned_items SET state = 'kept', decided_at = now() WHERE id = $1`, [kept]);
+    const outcomes = async (action: string, ids: number[]) => ((await call({ action, ids })).body.results as Array<{ outcome: string }>).map((r) => r.outcome);
+    expect(await outcomes("undo", undone)).toEqual(["undone", "undone", "undone", "undone"]);
+    expect(await outcomes("keep", [kept])).toEqual(["kept"]);
+    const live = await e.query<{ id: number }>(`SELECT id::int AS id FROM entity_facts WHERE id = ANY($1::bigint[]) AND forgotten_at IS NULL`, [[lone, a, b]]);
+    expect(live.rows.map((r) => r.id)).toEqual([a]);
+    expect((await e.query<{ b: string }>(`SELECT markdown_body AS b FROM pages WHERE slug = 'people/ida-example'`)).rows[0]!.b).toBe("Ida-example.");
+    expect((await e.query<{ s: string }>(`SELECT status AS s FROM synth_takes WHERE take_key IN ('take-2', 'take-3') ORDER BY take_key`)).rows.map((r) => r.s)).toEqual(["rejected", "accepted"]);
+    // Finished now, so a third call decides nothing.
+    expect(await outcomes("undo", undone)).toEqual(["already_undone", "already_undone", "already_undone", "already_undone"]);
+    expect(await outcomes("keep", [kept])).toEqual(["already_kept"]);
+  });
+
+  it("a question is listed even behind more newer changes than one read looks at", async () => {
+    const e = storage.engine();
+    await e.query(`INSERT INTO synth_contradictions (pair_key, a_kind, a_ref, a_text, b_kind, b_ref, b_text, prompt_version, model_id, source_id, generated_at)
+      VALUES ('pk-old', 'page', 'notes/a', 'old question', 'page', 'notes/b', 'other side', 'v1', 'm', 'default', now() - interval '20 hours')`);
+    await e.query(`WITH f AS (INSERT INTO entity_facts (entity_slug, source_id, fact, written_by, written_at)
+        SELECT 'people/many-example', 'default', 'Fact number ' || n, 'test-bulk', now() FROM generate_series(1, 520) n RETURNING id)
+      INSERT INTO learned_items (source_id, kind, target_key, subject_slug, happened_at) SELECT 'default', 'fact_added', id::text, 'people/many-example', now() FROM f`);
+    try {
+      const { body } = await call({ limit: 10 });
+      expect(body.items.map((i: any) => String(i.summary)).join()).toContain("old question");
+    } finally {
+      await e.query(`DELETE FROM learned_items WHERE subject_slug = 'people/many-example'`);
+      await e.query(`DELETE FROM entity_facts WHERE written_by = 'test-bulk'`);
+      await e.query(`DELETE FROM synth_contradictions WHERE pair_key = 'pk-old'`);
+    }
+  });
+
   it("a conflict with one side already withdrawn is gone, and undoing it never takes the other side too", async () => {
     const e = storage.engine();
     const older = Number((await addFact(storage, { entity_slug: "people/bob-example", fact: "Bob-example works at Acme-example", written_by: "facts-extract" })).id);

@@ -1374,8 +1374,8 @@ async function disconnectLocked(
   const grant = await grantOf(deps.engine, accountId);
   // Another live account holds the same token (a workspace's user token) or grant (a Google user's): only this
   // account's copy goes.
-  const isShared = async () => provider !== null && (provider.tokenPerIdentity === true || provider.combinedGrants === true)
-    && await sharesTokenOfIdentity(deps.engine, accountId, provider);
+  const shares = provider !== null && (provider.tokenPerIdentity === true || provider.combinedGrants === true);
+  const isShared = async (via: Engine = deps.engine) => shares && await sharesTokenOfIdentity(via, accountId, provider);
   const canRevoke = !(await isShared()) && provider !== null && (provider.revoke !== undefined || provider.revokeUrl !== undefined);
   let revoked = false;
   if (grant !== null && canRevoke && deps.kek) {
@@ -1387,7 +1387,7 @@ async function disconnectLocked(
       const pinned = (await getAccount(deps.engine, accountId))?.config[OAUTH_CLIENT_ID];
       // Who shares the grant, its token and its app were read one by one: they belong together only while it is still
       // the account's and no other one was connected to it meanwhile. Nothing is sent to the provider before that is known.
-      const moved = async () => await grantOf(deps.engine, accountId) !== grant || await isShared();
+      const moved = async (via: Engine = deps.engine) => await grantOf(via, accountId) !== grant || await isShared(via);
       if (await moved()) return startOver();
       const token = provider.revokeWith === "access_token"
         ? await liveAccessToken(deps, provider, accountId, cred, client, grant, pinned)
@@ -1397,7 +1397,19 @@ async function disconnectLocked(
       // A token another app issued (the account was pinned before an app switch) goes alone: the current app's
       // credentials are not its own.
       const tokenOnly = typeof pinned === "string" && client !== null && pinned !== client.clientId;
-      const outcome = await revokeOutcome(provider, fetch, token, client, { tokenOnly });
+      const send = () => revokeOutcome(provider, fetch, token, client, { tokenOnly });
+      let outcome: Awaited<ReturnType<typeof send>> | null;
+      if (shares) {
+        // Held from the last look at who shares the grant until the provider answered: a sibling account connected at
+        // the same time is either seen here, or stored only after the revoke (as in revocations.ts).
+        outcome = await deps.engine.transaction(async (tx) => {
+          await tx.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [grantLockKey(provider.id)]);
+          return await moved(tx) ? null : send();
+        });
+        if (outcome === null) return startOver();
+      } else {
+        outcome = await send();
+      }
       // A refresh token, or one that does not expire, that the provider calls dead has nothing left to end. An access
       // token may only have run out.
       revoked = outcome === "revoked" || (outcome === "invalid" && (token === cred.tokens.refresh_token || cred.expiresAt === null));

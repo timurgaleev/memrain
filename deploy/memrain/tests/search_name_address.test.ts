@@ -21,6 +21,7 @@ import { runThink } from "../src/core/synthesis/think.ts";
 import { putPage } from "../src/core/pages.ts";
 import { indexPageIntoSearch } from "../src/core/page-index.ts";
 import { setSourceOwnerOnly } from "../src/core/owner-only.ts";
+import { dispatchTool } from "../src/mcp/dispatch.ts";
 import { deterministicEmbed } from "./det-embed.ts";
 
 const beside = (query: string, ...pages: string[]) => addressesBesideNames(query, RELAXED_STOPWORDS, pages);
@@ -173,6 +174,37 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const as = (readSet: string[]) => runWithIsolation({ closed: [], ownSources: [], readSet }, null, () => finds("Kim Vale", "m3", { remote: true }));
       expect(await as(["default", "bens"])).toBe(true);
       expect(await as(["default"])).toBe(false);
+    });
+
+    // Value: protects=an open page's address is found however many closed pages name the same person; fails_when=the
+    // pages read per name are cut before the closed ones are dropped.
+    it("and takes no place from an open page that shows one", async () => {
+      const e = db.storage.engine();
+      // 210 pages naming her that the caller may not read, stored and sorted before the open one.
+      await e.query(`INSERT INTO documents (id, source_path, title, source_id)
+        SELECT 'page://concepts/a' || i, 'page://concepts/a' || i, 'a', 'default' FROM generate_series(1, 210) i`);
+      await e.query(`INSERT INTO chunks (id, document_id, chunk_index, content)
+        SELECT 'a' || lpad(i::text, 3, '0'), 'page://concepts/a' || i, 0, 'From: Rosa Lund <old' || i || '@example.net>' FROM generate_series(1, 210) i`);
+      await e.query(`INSERT INTO derived_origins (row_kind, row_id, origin_source_id)
+        SELECT 'page', 'concepts/a' || i, CASE WHEN i % 2 = 0 THEN 'closed' ELSE 'bens' END FROM generate_series(1, 210) i`);
+      await e.query(`INSERT INTO documents (id, source_path, title, source_id) VALUES ('rosa', 'notes/zz-rosa.md', 'r', 'default'), ('fwd', 'notes/fwd.md', 'f', 'default')`);
+      await e.query(`INSERT INTO chunks (id, document_id, chunk_index, content) VALUES ('zz1', 'rosa', 0, 'From: Rosa Lund <rl9@example.net>'), ('zz2', 'fwd', 0, 'Forwarded by rl9@example.net on Monday.')`);
+      const found = () => keywordAddressSearch(e, "Rosa Lund", 20, { remote: true }).then((rows) => rows.map((r) => r.documentId).sort());
+      expect(await runWithIsolation({ closed: [], ownSources: [], readSet: ["default"] }, null, found)).toEqual(["fwd", "rosa"]);
+    });
+
+    // Value: protects=who is behind an address stays with the readers of the page that says so; fails_when=the public
+    // ingress, which drops page hits, still finds a plain document through one.
+    it("any page, for the public ingress", async () => {
+      await writeDocumentTransaction(db.storage, { documentId: "pub", sourceId: "default", sourcePath: "docs/pub.md", title: "pub", frontmatter: {}, embeddingModel: "test" },
+        [{ text: "Forwarded by np9@example.net on Monday.", entities: [], embedding: deterministicEmbed("pub") }]);
+      await page("people/nora", "From: Nora Pike <np9@example.net>");
+      const paths = async (isPublic: boolean): Promise<string[]> => {
+        const r = await dispatchTool(db.storage, { name: "search", arguments: { q: "Nora Pike" } }, { isPublic, embedQuery: async () => { throw new Error("offline"); } });
+        return (JSON.parse(r.content[0]!.text).hits as Array<{ sourcePath: string }>).map((h) => h.sourcePath);
+      };
+      expect(await paths(false)).toContain("docs/pub.md");
+      expect(await paths(true)).toEqual([]);
     });
 
     it("a page below the asked trust floor", async () => {

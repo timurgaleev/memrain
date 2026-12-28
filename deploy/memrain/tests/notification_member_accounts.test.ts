@@ -52,6 +52,9 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
       expect(await say("deletions_held", zoeMail)).toBe("Zoe's Gmail has pages that wait to be kept or removed");
       expect(await say("deletions_held", zoeMail, "recovery")).toBe("No pages of Zoe's Gmail wait for an answer any more");
 
+      expect(await say("access_ending", zoeMail)).toBe("Zoe's Gmail access ends soon");
+      expect(await say("access_ending", ownerMail)).toBe("A connector's access ends soon");
+
       expect(await say("connector_stalled", ownerMail)).toBe("Gmail sync has not worked for 5 hours");
       expect(await say("needs_reconnect", ownerMail)).toBe("A connector needs to be reconnected");
       expect(await say("items_held", ownerMail)).toBe("Some connector items are held");

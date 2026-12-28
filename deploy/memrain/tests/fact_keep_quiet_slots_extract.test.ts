@@ -10,6 +10,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
 import { putPage } from "../src/core/pages.ts";
+import { addFact } from "../src/core/facts.ts";
+import { registerSource } from "../src/core/sources.ts";
 import { extractFactsOnDemand } from "../src/core/facts-extract.ts";
 import { forgetFact } from "../src/core/facts-recall.ts";
 import { keepQuietClaims, keptQuiet, windowMessages } from "../src/core/fact-keep-quiet.ts";
@@ -190,6 +192,27 @@ describe("extraction stores keep-quiet facts private and tags slots", () => {
     await extractFactsOnDemand("Bob: Off the record, Beta Example signs the lease in May.", { sonnetFn: fn, persist: true, storage, visibility: "world" });
     const rows = (await storage.engine().query<{ visibility: string }>("SELECT visibility FROM entity_facts WHERE fact = $1", [fact.fact])).rows;
     expect(rows).toEqual([{ visibility: "private" }]);
+  });
+
+  it("a keep-quiet claim narrows every copy of it in its source, whoever wrote or said it, and nothing else", async () => {
+    const claim = "Eta Example hires a new lead";
+    const at = { entity_slug: "companies/acme-example", visibility: "world" as const, written_by: "mcp" };
+    await registerSource(storage.engine(), { id: "other-src", kind: "other", pathPrefix: "/other-src" });
+    const copies = [
+      await addFact(storage, { ...at, fact: claim }),
+      await addFact(storage, { ...at, fact: claim.toUpperCase(), written_by: "facts-extract", attributed_to: "Carol" }),
+    ];
+    const kept = [
+      await addFact(storage, { ...at, fact: "Eta Example hires a new cook" }),
+      await addFact(storage, { ...at, fact: claim, source_id: "other-src" }),
+    ];
+    const fn: SonnetFn = async (input) => input.system === SLOT_TAG_SYSTEM ? reply("{\"slots\":[]}")
+      : reply(JSON.stringify({ facts: [{ fact: claim, kind: "fact", entity: at.entity_slug, confidence: 0.9, notability: "high", attributed_to: "Bob" }] }));
+    await extractFactsOnDemand(`Bob: Off the record, ${claim}.`, { sonnetFn: fn, persist: true, storage, visibility: "world" });
+    const seen = async (rows: Array<{ id: number | null }>) =>
+      (await storage.engine().query<{ visibility: string }>("SELECT visibility FROM entity_facts WHERE id = ANY($1::bigint[])", [rows.map((r) => r.id)])).rows.map((r) => r.visibility);
+    expect(await seen(copies)).toEqual(["private", "private"]);
+    expect(await seen(kept)).toEqual(["world", "world"]);
   });
 
   it("a keep-quiet restatement of a claim forgotten while world-visible does not bring it back as private", async () => {

@@ -237,6 +237,9 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await storeThread(db.storage, SRC, "t-ask", [inbound(CLIENT, 30, "Can you review the contract?", "Contract review")]);
       await putPage(db.storage, { slug: "notes/held", title: "Held note", source_id: SRC, markdown_body: "HELD_TEXT about Cora Client", compiled_truth: { facts_extraction: false, ingest_tier: "private" } });
       await putPage(db.storage, { slug: "notes/open", title: "Open note", source_id: SRC, markdown_body: "OPEN_TEXT about Cora Client" });
+      // A fact the held page gave before it opted out stays out of the person's line.
+      await putPage(db.storage, { slug: "people/cora", title: "Cora Client", type: "person", source_id: SRC, markdown_body: "Client.", compiled_truth: { email: CLIENT } });
+      await e.query(`INSERT INTO entity_facts (entity_slug, fact, source_slug, source_id) VALUES ('people/cora', 'HELD_FACT', 'notes/held', $1), ('people/cora', 'OPEN_FACT', NULL, $1)`, [SRC]);
       // An earlier loop with the same person whose thread opts out: its summary (subject) stays out of the history too.
       const heldThread = await storeThread(db.storage, SRC, "t-held", [inbound(CLIENT, 300, "Private matter", "HELD_SUBJECT")]);
       await sweepLoops(e, SRC, new Date(NOW.getTime() - 250 * H));
@@ -246,6 +249,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await judgeReplyLoops(e, SRC, { llmFn: model.fn });
       const asked = model.calls.find(c => c.user.includes("Subject: Contract review"))!.user;
       expect(asked).toContain("OPEN_TEXT");
+      expect(asked).toContain("OPEN_FACT");
+      expect(asked).not.toContain("HELD_FACT");
       expect(asked).not.toContain("HELD_TEXT");
       expect(asked).not.toContain("HELD_SUBJECT");
     } finally { await db.close(); }

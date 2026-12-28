@@ -71,7 +71,7 @@ const TEAMS_OFFICE_PATH = /^\/webhookb2\/[\w@/.-]{8,512}$/;
 const TEAMS_LOGIC_HOST = /^[a-z0-9-]{1,63}(?:\.[a-z0-9-]{1,63})?\.logic\.azure\.com$/;
 const TEAMS_LOGIC_PATH = /^\/workflows\/[A-Za-z0-9]{8,64}\/triggers\/\w{1,64}\/paths\/invoke$/;
 const LOGIC_PARAMS = new Set(["api-version", "sp", "sv", "sig"]);
-const GOOGLE_CHAT_PATH = /^\/v1\/spaces\/[A-Za-z0-9_-]{4,128}\/messages$/;
+const GOOGLE_CHAT_PATH = /^\/v1\/spaces\/[\w-]{4,128}\/messages$/;
 const GOOGLE_CHAT_PARAMS = new Set(["key", "token"]);
 
 /** The URL if it is an incoming webhook of `type` on an allowed host; a reason otherwise. Never echoes the URL. */
@@ -93,7 +93,7 @@ export function checkChannelUrl(type: ChatType, raw: string): { url: URL } | { r
     if (host !== "chat.googleapis.com") return { reason: "a Google Chat webhook URL starts with https://chat.googleapis.com/" };
     const keys = [...url.searchParams.keys()];
     if (!GOOGLE_CHAT_PATH.test(url.pathname) || keys.length !== 2 || keys.some(k => !GOOGLE_CHAT_PARAMS.has(k)) || new Set(keys).size !== 2
-      || [...url.searchParams.values()].some(v => v === "")) {
+      || [...url.searchParams.values()].includes("")) {
       return { reason: "not a Google Chat incoming webhook URL" };
     }
     return { url };

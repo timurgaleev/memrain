@@ -7,7 +7,7 @@
  * Drives the real dispatchTool over PGLite; hiding a table is what makes the
  * catch arm reachable at all.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -49,6 +49,14 @@ describe("MCP run_doctor", () => {
       expect(["ok", "warn", "fail"]).toContain(c.status);
       expect(c.ok).toBe(c.status !== "fail");
     }
+  });
+
+  it("asked twice in a minute, it scans the chunks once", async () => {
+    const scans = spyOn(storage.engine(), "query");
+    await runDoctorTool();
+    await runDoctorTool();
+    expect(scans.mock.calls.filter(([sql]) => /AS embeddable\b[\s\S]*FROM chunks c/.test(sql))).toHaveLength(1);
+    scans.mockRestore();
   });
 
   it("runs the connector-health probe the CLI doctor runs", async () => {

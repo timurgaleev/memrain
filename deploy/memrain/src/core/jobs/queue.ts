@@ -576,7 +576,7 @@ export class Queue {
     const r = await this.engine.query<{ id: string }>(
       `UPDATE jobs
           SET status = 'pending',
-              last_error = 'worker_shutdown',
+              last_error = COALESCE(last_error, 'worker_shutdown'),
               started_at = NULL,
               lock_until = NULL,
               updated_at = NOW()

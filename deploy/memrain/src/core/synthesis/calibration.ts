@@ -24,6 +24,7 @@ import { resolveLlmFn, type LlmFn } from "../llm/haiku.ts";
 import { parseModelJson } from "../llm/json-output.ts";
 import { gateVoice } from "./voice-gate.ts";
 import { excludeEmptyExtractionTombstone } from "./takes.ts";
+import { phaseFenceCheck } from "../cycle/phase-context.ts";
 
 export const CALIBRATION_PROMPT_VERSION = "v1-nova";
 
@@ -551,6 +552,7 @@ export async function calibrationProfilePhase(
     per.voiceGatePassed = voiceGatePassed;
     per.voiceGateAttempts = voiceGateAttempts;
 
+    await phaseFenceCheck();
     try {
       await writeProfileRow(
         engine,

@@ -10,6 +10,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, spyOn
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setSecretMarkerKey } from "../src/core/secret-marker-key.ts";
 import { Storage } from "../src/core/storage.ts";
 import { getPage, putPage } from "../src/core/pages.ts";
 import { parseFactsFence } from "../src/core/facts-fence.ts";
@@ -405,6 +406,22 @@ describe("memrain transcripts ingest", () => {
     writeFileSync(odd, JSON.stringify([{ something: "else" }]));
     expect(await runTranscripts({ sub: "ingest", file: odd, json: true, configPath: cfgPath })).toBe(1);
     expect(lastJson()).toMatchObject({ ok: false, diagnostics: { format_drift: true, sessions: 0 } });
+  });
+
+  it("previews a chat that holds a credential without a brain to take the marker key from", async () => {
+    const file = join(cliTmp, "with-key.json");
+    const aws = ["AK", "IA", "Q3EXAMPLE7WXYZ12"].join("");
+    writeFileSync(file, JSON.stringify([{
+      uuid: "key-conv", name: "Keys", created_at: "2026-04-02T08:00:00Z",
+      chat_messages: [{ uuid: "k1", sender: "human", text: `the key is ${aws}`, created_at: "2026-04-02T08:00:01Z" }],
+    }]));
+    setSecretMarkerKey(null);
+    try {
+      expect(await runTranscripts({ sub: "ingest", file, dryRun: true, json: true, configPath: cfgPath })).toBe(0);
+      expect(lastJson()).toMatchObject({ ok: true, preview: { sessions: 1 } });
+    } finally {
+      setSecretMarkerKey("0".repeat(64));
+    }
   });
 
   it("previews on --dry-run without writing, then imports for real", async () => {

@@ -102,11 +102,11 @@ function v6ToBigInt(ip: string): bigint | null {
   const tail = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
   const missing = 8 - head.length - tail.length;
   if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
-  const groups = [...head, ...Array<string>(halves.length === 2 ? missing : 0).fill("0"), ...tail];
+  const groups = [...head, ...Array.from<string>({ length: halves.length === 2 ? missing : 0 }).fill("0"), ...tail];
   let n = 0n;
   for (const g of groups) {
     if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
-    n = (n << 16n) | BigInt(parseInt(g, 16));
+    n = (n << 16n) | BigInt(Number.parseInt(g, 16));
   }
   return n;
 }

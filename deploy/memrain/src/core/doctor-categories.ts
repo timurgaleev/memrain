@@ -115,6 +115,8 @@ export const BRAIN_CHECK_NAMES: ReadonlySet<string> = new Set([
   "junk-entity-hubs",
   "facts-without-entity-pages",
   "redaction-markers",
+  "sweep-refused",
+  "shared-entity-rows",
   "purge-leftovers",
   "facts-input-windows",
   "fence-rows-without-markers",
@@ -223,6 +225,7 @@ export const P0_CHECK_NAMES: ReadonlySet<string> = new Set([
   "oauth-client-hygiene",
   "pat-scopes-recorded",
   "redaction-markers",
+  "sweep-refused",
   "outside-content-fences",
   "fence-rows-without-markers",
 ]);

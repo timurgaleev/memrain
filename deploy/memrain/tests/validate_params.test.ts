@@ -92,6 +92,16 @@ describe("validateParams — unit", () => {
     expect(() => validateParams(search, { q: "x", k: "5" })).toThrow();
   });
 
+  // Value: protects=the code tools' language filter; fails_when=a caller can send any length of text as a language name.
+  it("rejects an over-long language name", () => {
+    expect(() => validateParams(search, { q: "x", lang: "typescript" })).not.toThrow();
+    for (const name of ["search", "code_def", "code_refs", "code_callers", "code_callees", "code_blast", "code_flow"]) {
+      const max = opByName(name).params["lang"]?.maxLength;
+      expect({ name, max }).toEqual({ name, max: 64 });
+    }
+    expect(() => validateParams(search, { q: "x", lang: "t".repeat(65) })).toThrow(/at most 64 characters/);
+  });
+
   it("rejects a bad enum value", () => {
     const backlinks = opByName("backlinks");
     expect(() => validateParams(backlinks, { name: "a", type: "wikilink" })).not.toThrow();

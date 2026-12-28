@@ -68,6 +68,8 @@ describe("what the code takes from the model and from the text", () => {
     expect(["fr", "pt-BR", "UK", "und", "french", "", 7, null].map(langOf)).toEqual(["fr", "pt", "uk", null, null, null, null, null]);
     expect(["firm", "FIRM", "sure", undefined].map(speechOf)).toEqual(["firm", null, null, null]);
     expect(["done", "cancelled", "finished", null].map(howOf)).toEqual(["done", "cancelled", null, null]);
+    // A dated promise nobody asked for was left out. Whether the model now names it takes a run with a real one.
+    expect(LOOPS_EXTRACT_SYSTEM_PROMPT).toContain("A promise counts also when nobody asked for it");
     for (const field of ["\"lang\"", "\"speech\"", "\"how\""]) expect(LOOPS_EXTRACT_SYSTEM_PROMPT).toContain(field);
   });
 

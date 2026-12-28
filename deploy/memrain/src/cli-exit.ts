@@ -43,6 +43,15 @@ export function resolveExitCode(
   return Number.isInteger(pe) && pe !== 0 ? pe : 0;
 }
 
+/**
+ * Wait until everything written to stdout has left the process. A pipe takes
+ * 64 KiB at once; `process.exit` drops the rest. `end` is the only call whose
+ * callback Bun holds back for the queued bytes.
+ */
+export function flushStdout(): Promise<void> {
+  return new Promise((done) => process.stdout.end(() => done()));
+}
+
 /** Exit code for an error that escaped a command. */
 export function exitCodeForError(err: unknown): number {
   const structured = isOperationError(err) ? err : databaseOperationError(err);

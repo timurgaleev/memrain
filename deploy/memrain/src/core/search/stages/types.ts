@@ -47,7 +47,7 @@ export interface StageInput {
   /** The trimmed query. */
   query: string;
   intent: Intent;
-  opts: Pick<SearchOptions, "detail" | "salience" | "recency" | "walkDepth" | "sourceIds">;
+  opts: Pick<SearchOptions, "detail" | "salience" | "recency" | "walkDepth" | "sourceIds" | "until">;
   detailResolved: SearchOptions["detail"];
   suggestions: QuerySuggestions;
   k: number;

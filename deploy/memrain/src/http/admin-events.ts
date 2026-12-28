@@ -1,5 +1,5 @@
 /**
- * http/admin-events.ts — the SSE live-activity feed for the admin Dashboard
+ * http/admin-events.ts — the SSE live-activity feed for the admin Overview
  * (deferred item #2). A `/admin/events` route: a process-local pub/sub bus +
  * a `text/event-stream` response.
  *
@@ -28,11 +28,12 @@ const MAX_SUBSCRIBERS = 50;
 const encoder = new TextEncoder();
 
 class AdminEventBus {
-  private subscribers = new Set<ReadableStreamDefaultController>();
+  /** Each stream, with whether its reader is still signed in. */
+  private subscribers = new Map<ReadableStreamDefaultController, () => boolean>();
 
-  add(c: ReadableStreamDefaultController): boolean {
+  add(c: ReadableStreamDefaultController, signedIn: () => boolean = () => true): boolean {
     if (this.subscribers.size >= MAX_SUBSCRIBERS) return false;
-    this.subscribers.add(c);
+    this.subscribers.set(c, signedIn);
     return true;
   }
   remove(c: ReadableStreamDefaultController): void {
@@ -44,7 +45,7 @@ class AdminEventBus {
   publish(evt: AdminEvent): void {
     if (this.subscribers.size === 0) return;
     const frame = encoder.encode(`data: ${JSON.stringify(evt)}\n\n`);
-    for (const c of [...this.subscribers]) {
+    for (const c of [...this.subscribers.keys()]) {
       // Drop the frame (not the connection) for a backpressured client so a slow
       // reader can't make the in-memory queue grow unbounded. The feed
       // is a live tail, so a dropped event is acceptable; a dead client still
@@ -60,7 +61,7 @@ class AdminEventBus {
 
   /** End every live feed, so a shutdown's drain does not wait on it. The browser reconnects to the next process. */
   closeAll(): void {
-    for (const c of [...this.subscribers]) {
+    for (const c of [...this.subscribers.keys()]) {
       try {
         c.close();
       } catch {
@@ -70,12 +71,21 @@ class AdminEventBus {
     this.subscribers.clear();
   }
 
-  /** SSE keepalive comment to every stream, so proxies don't reap an idle one. */
+  /**
+   * SSE keepalive comment to every stream, so proxies don't reap an idle one.
+   * A feed whose admin session has ended (signed out, expired) is closed here:
+   * the session is checked when the feed opens, and a feed stays open for days.
+   */
   ping(): void {
     const frame = encoder.encode(`: ping\n\n`);
-    for (const c of [...this.subscribers]) {
+    for (const [c, signedIn] of [...this.subscribers]) {
       try {
-        c.enqueue(frame);
+        if (signedIn()) {
+          c.enqueue(frame);
+        } else {
+          this.subscribers.delete(c);
+          c.close();
+        }
       } catch {
         this.subscribers.delete(c);
       }
@@ -162,7 +172,7 @@ export function handleAdminEventsRoute(req: Request, requireAdmin: (req: Request
   let controllerRef: ReadableStreamDefaultController | null = null;
   const stream = new ReadableStream({
     start(controller) {
-      if (!adminEventBus.add(controller)) return;
+      if (!adminEventBus.add(controller, () => requireAdmin(req))) return;
       controllerRef = controller;
       controller.enqueue(encoder.encode(`: connected\n\n`)); // initial comment
     },

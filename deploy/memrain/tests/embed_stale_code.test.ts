@@ -80,6 +80,17 @@ describe("embed-stale phase and code documents", () => {
     expect(rows).toEqual([{ kind: "code", content: "placeholder" }]);
   });
 
+  // Value: protects=a note behind a tick's worth of rows it can only skip is still refreshed; fails_when=every tick starts at the top again; why_new=no test filled a tick with skipped rows; seam=none
+  it("goes on where the last tick stopped", async () => {
+    for (let i = 0; i < 10; i++) await oldDoc(join(root, `a-gone-${i}.md`), {});
+    const notePath = join(root, "b-last.md");
+    writeFileSync(notePath, "---\nembed_skip: true\n---\n\n# last note\n");
+    await oldDoc(notePath, {});
+    const tick = () => embedStalePhase(storage.engine(), { staleDays: 30, maxPerCycle: 1 });
+    expect((await tick()).reembedded).toBe(0);
+    expect((await tick()).reembedded).toBe(1);
+  });
+
   // Value: protects=a re-read note leaves the stale list although its unchanged chunks keep their rows;
   // fails_when=the phase stops dating the vectors it verified; why_new=re-indexing used to rewrite
   // every vector, which dated them as a side effect; seam=none

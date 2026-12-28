@@ -23,13 +23,16 @@ shares or deletes a file. Every request it sends to Drive is a read.
 - **Left out without a trace:** folders, shortcuts, Google Forms, Sites,
   Drawings and Maps, images, audio, video and fonts.
 - **Skipped with a reason** (not a failure, not held, no notice): any other
-  file type (`unsupported_type`), a file over
+  file type (`unsupported_type`), minified or generated code
+  (`generated_code`; code a person wrote is read), a file over
   `MEMRAIN_FILE_EXTRACT_MAX_BYTES` (`oversize`), one whose owner blocked
   downloads (`download_refused`), a document Google will not export because
   it is too large (`export_too_large`), and a password-protected or textless
   file (`extract_encrypted`, `extract_empty`; a scanned PDF has no text
   layer). Such a file cannot be read until it changes: it is not downloaded
   again while it stays the same, and is read again as soon as it changes.
+  Generated code stored before 0.52.0 keeps its page; delete such a page by
+  hand if you do not want it.
   A file whose text starts past an extraction cap (`extract_cut_short`) is
   read again once the cap is raised and the listing names it, like an
   `oversize` one.

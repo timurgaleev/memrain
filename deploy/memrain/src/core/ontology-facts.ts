@@ -16,7 +16,7 @@
 import { andMemberLineage } from "./member-isolation.ts";
 import { ownerOnlyLineageSql } from "./owner-only.ts";
 import { supersededValidUntilSql } from "./fact-validity.ts";
-import { contestIfLessTrusted } from "./trust-proposals.ts";
+import { contestIfLessTrusted, retireOutrankedValue } from "./trust-proposals.ts";
 import type { Storage } from "./storage.ts";
 import { guardFields } from "./secret-scan.ts";
 import { flagRowAt, holdIfQuarantined } from "./write-gate-rows.ts";
@@ -176,7 +176,7 @@ export async function mergeOntologyFact(
 
     // New OPEN row (forward supersession or a first observation). The ON CONFLICT
     // arbiter is mig097's narrowed index — predicate must match it EXACTLY.
-    const ins = await tx.query<{ id: number }>(
+    const insertOpen = () => tx.query<{ id: number }>(
       `INSERT INTO entity_facts
          (entity_slug, fact, kind, visibility, dimension, value, value_hash, dim_status,
           confidence, source_slug, valid_from, valid_until, source_id, written_by_principal)
@@ -189,6 +189,16 @@ export async function mergeOntologyFact(
       [obs.entitySlug, factText, visibility, dimension, obs.value, vh, status, conf,
         sourceSlug, validFrom, validTo, obs.sourceId, principal],
     );
+    let ins = await insertOpen();
+    if (ins.rows.length === 0 && status === "active") {
+      // The same value may wait, quarantined, from a less trusted writer: this statement of it takes its place.
+      const retired = await retireOutrankedValue(tx,
+        { sourceId: obs.sourceId, entitySlug: obs.entitySlug, dimension, valueHash: vh, sourceSlug }, current ? Number(current.id) : null, principal);
+      if (retired !== null) {
+        ins = await insertOpen();
+        await tx.query(`UPDATE entity_facts SET superseded_by = $2 WHERE id = $1`, [retired, ins.rows[0]?.id ?? null]);
+      }
+    }
     if (ins.rows.length === 0) return { action: "noop", factId: null, supersededId: null };
     const newId = Number(ins.rows[0]!.id);
 

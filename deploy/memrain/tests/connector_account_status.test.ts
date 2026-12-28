@@ -38,6 +38,9 @@ import { connectorRuntime } from "../src/core/connectors/runtime.ts";
 import { runConnectorSync } from "../src/core/connectors/sync-engine.ts";
 import type { SyncRunResult } from "../src/core/connectors/sync-engine.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
+import { listNotifications, syncNotifications } from "../src/core/notifications/store.ts";
+import { revertMigration, runMigrations } from "../src/core/migrate.ts";
+import { migrationIdsFrom, revertLaterThan } from "./helpers/migrations.ts";
 
 const kek = kekFromBytes(randomBytes(32));
 const DAY = 86_400_000;
@@ -103,6 +106,50 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     await storeCredential(e, kek, a, { access_token: "at-1", refresh_token: "rt-1" }, { scopes: ["calendar.readonly"], expiresAt: null });
     return a;
   }
+
+  // Value: protects=an account whose sync is off is reported before Microsoft ends its unused sign-in, and a run counts as
+  // use; fails_when=doctor and notifications stay green until the owner turns sync on and finds it dead.
+  it("tells that an unused Microsoft sign-in ends soon, while sync is off", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const a = await seedAccount(e, "owner@example.test", "microsoft");
+      const g = await seedAccount(e, "other@example.test", "google");
+      await e.query(`UPDATE connector_credentials SET created_at = $1::text::timestamptz`, [new Date(G).toISOString()]);
+      const env = { MEMRAIN_ALERT_DISK_LOW: "0", MEMRAIN_ALERT_SOURCE_UNREAD: "0" };
+      const open = async (now: number) => {
+        await syncNotifications(e, { now: new Date(now), env });
+        return (await listNotifications(e, {})).filter((n) => n.kind === "access_ending").map((n) => n.ref);
+      };
+      const status = async (now: number) => (await listAccountStatus(e, now)).find((x) => x.id === a.id)!;
+      const ends = new Date(G + 90 * DAY).toISOString();
+      expect(await open(G + 74 * DAY)).toEqual([]);
+      expect((await status(G + 74 * DAY)).idle_ends_at).toBeNull();
+      expect(await open(G + 76 * DAY)).toEqual([a.id]);
+      expect((await status(G + 76 * DAY)).idle_ends_at).toBe(ends);
+      expect(accountStatusLine(await status(G + 76 * DAY)).join("\n")).toContain("Microsoft ends a sign-in unused for 90 days");
+      const health = await checkConnectorHealth(e, G + 76 * DAY);
+      expect(health.status).not.toBe("ok");
+      expect(health.detail).toContain(`around ${ends.slice(0, 10)}: turn sync on, or reconnect`);
+      // A refused run did not use the sign-in; one that got through did, so the notice closes.
+      await recordAccountRun(e, a.id, result({ status: "auth_required" }), new Date(G + 77 * DAY));
+      expect(await open(G + 78 * DAY)).toEqual([a.id]);
+      await recordAccountRun(e, a.id, result({ status: "partial", stop_reason: "item_cap_reached" }), new Date(G + 78 * DAY));
+      expect(await open(G + 79 * DAY)).toEqual([]);
+      expect(await open(G + 160 * DAY)).toEqual([a.id]);
+      // A run record nothing can read counts as no run, and does not take the list down.
+      for (const broken of ["not json", { status: "success", at: "yesterday" }]) {
+        await e.query(`UPDATE recipe_state SET value = $1::text::jsonb WHERE key = 'last_run'`, [JSON.stringify(broken)]);
+        expect((await status(G + 76 * DAY)).idle_ends_at).toBe(ends);
+      }
+      // Migration 263 comes and goes with the kind.
+      await revertLaterThan(e, 263);
+      await revertMigration(e, 263);
+      expect((await e.query(`SELECT 1 FROM notifications WHERE kind = 'access_ending'`)).rows).toHaveLength(0);
+      expect((await runMigrations(e)).applied.map((m) => m.id)).toEqual(migrationIdsFrom(263));
+      expect(g.provider).toBe("google");
+    } finally { await db.close(); }
+  });
 
   it("records the last run of an account without a token or an address, and forgets it with the account", async () => {
     const db = await open();

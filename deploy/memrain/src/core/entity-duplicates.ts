@@ -186,7 +186,7 @@ const BOTH: readonly EntityKind[] = ["person", "company"];
 
 function normEmail(raw: string, kind: EntityKind): string | null {
   const v = raw.toLowerCase();
-  if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(v)) return null;
+  if (!/^[^@\s]+@[^\s@][^\s.@]*\.[^\s@]+$/.test(v)) return null;
   // A shared role mailbox says two people work in one place, not that they are one person.
   if (kind === "person" && ROLE_MAILBOXES.has(v.slice(0, v.indexOf("@")))) return null;
   return v;
@@ -206,7 +206,7 @@ const KEY_SPECS: readonly KeySpec[] = [
   { key: "linkedin", key_class: "exclusive", fields: ["linkedin", "linkedin_url"], kinds: BOTH, norm: (raw, kind) => {
     const v = raw.toLowerCase();
     const m = /(?:^|\/)(in|company|pub)\/([^/?#\s][^?#\s]*)/.exec(v);
-    if (m) return `${m[1]}/${m[1] === "pub" ? m[2]!.replace(/\/+$/, "") : m[2]!.split("/")[0]}`;
+    if (m) return `${m[1]}/${m[1] === "pub" ? m[2]!.replace(/(?<!\/)\/+$/, "") : m[2]!.split("/")[0]}`;
     return /^[a-z0-9][\w%-]*$/.test(v) ? `${kind === "company" ? "company" : "in"}/${v}` : null;
   } },
   { key: "github", key_class: "exclusive", fields: ["github"], kinds: BOTH, norm: (raw) => {

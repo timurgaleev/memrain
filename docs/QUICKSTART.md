@@ -244,7 +244,7 @@ credential you are using. Step-by-step guides, each with a troubleshooting table
   plain pull and deploy is not enough.
 - **Operate.** `memrain doctor`, `memrain spend --days 7` and the `/admin` panel.
 - **Optional units.** `deploy/systemd` ships a nightly eval probe and a bearer
-  rotation timer. Bootstrap installs neither, and the static public bearer is
+  rotation timer. Bootstrap enables neither, and the static public bearer is
   meant to stay fixed; hand people PATs or OAuth clients instead.
 
 See [docs/DEPLOYMENT.md](./DEPLOYMENT.md) and [docs/CONFIGURATION.md](./CONFIGURATION.md).

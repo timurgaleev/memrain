@@ -154,13 +154,13 @@ describe("shared Bedrock transport", () => {
   });
 
   it("does not let an optional search-path LLM step hold a search hostage", async () => {
-    // Query expansion is a recall bonus that fails open; a hung call must give
+    // Query expansion is a recall bonus; a hung call must give
     // up at the search budget, not wait out a chat timeout.
     script = ["hang-long", "hang-long", "hang-long", "hang-long"];
     const started = performance.now();
-    const variants = await expandQuery("memex write latency", { client: client(60_000) });
+    // The failure reaches the search, which goes on without variants and says so (search_arm_failure.test.ts).
+    expect(await expandQuery("memex write latency", { client: client(60_000) }).then(() => null, (e: Error) => e.name)).toBe("TimeoutError");
     const took = performance.now() - started;
-    expect(variants).toEqual([]);
     expect(took).toBeGreaterThan(4_000);
     expect(took).toBeLessThan(8_000);
   }, 15_000);
@@ -170,9 +170,9 @@ describe("shared Bedrock transport", () => {
     // that sleep ignores an abort signal; the deadline has to cover it.
     script = ["throttle-retry-after", "ok"];
     const started = performance.now();
-    const variants = await expandQuery("memex write latency", { client: client(60_000) });
+    // The failure reaches the search, which goes on without variants and says so (search_arm_failure.test.ts).
+    expect(await expandQuery("memex write latency", { client: client(60_000) }).then(() => null, (e: Error) => e.name)).toBe("ThrottlingException");
     const took = performance.now() - started;
-    expect(variants).toEqual([]);
     expect(took).toBeLessThan(6_500);
   }, 20_000);
 

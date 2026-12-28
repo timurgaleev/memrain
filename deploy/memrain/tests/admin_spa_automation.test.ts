@@ -101,6 +101,18 @@ describe("grantNote", () => {
   });
 });
 
+describe("grantNote for GitHub", () => {
+  // Value: protects=the owner sees when a pasted token ends; fails_when=the row shows no date, or warns months early.
+  it("names the day the token ends, and warns two weeks before and after it", () => {
+    const gh: ConnectorAccountView = { ...base, provider: "github", services: ["github"], credential: { ...base.credential!, expires_at: "2026-12-31T09:00:00.000Z" } };
+    const at = (day: string) => grantNote(gh, Date.parse(day));
+    expect(at("2026-11-09T12:00:00Z")).toEqual({ warn: false, text: "The GitHub token ends on 31 Dec." });
+    expect(at("2026-12-20T12:00:00Z")).toMatchObject({ warn: true });
+    expect(at("2027-01-02T12:00:00Z")).toEqual({ warn: true, text: "The GitHub token ended on 31 Dec 2026. Paste a new one." });
+    expect(grantNote({ ...gh, credential: base.credential })).toBeNull();
+  });
+});
+
 describe("grantNote for Microsoft", () => {
   const NOW = Date.parse("2026-11-09T12:00:00Z");
   const ms: ConnectorAccountView = {

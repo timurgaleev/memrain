@@ -19,7 +19,8 @@
  *   cleared, so the next concepts run narrates it again. A concept left with
  *   no live member is retired: its row goes and its page is hidden, and the
  *   concepts phase brings it back once live atoms carry the tag again. A
- *   concept page someone edited keeps its text either way.
+ *   concept page someone edited keeps its text either way; the older versions
+ *   of the others go with the text they quote.
  * - Takes of the source are deleted (their grades by cascade), and so are the
  *   contradiction rows that snapshot one of them, a retired fact or the page.
  *
@@ -87,8 +88,16 @@ export async function deleteSynthesisDerived(
   return concepts;
 }
 
+/**
+ * Delete the takes the write gate held from the documents `docIds`: a held
+ * proposed take names its document, not the page, so nothing else finds it.
+ */
+export async function dropHeldTakes(tx: Engine, docIds: readonly string[]): Promise<void> {
+  if (docIds.length > 0) await tx.query(`DELETE FROM write_gate_row_holds WHERE kind = 'take' AND slug = ANY($1::text[])`, [[...docIds]]);
+}
+
 /** The source a legacy atom page names on the `Source:` line under its body. */
-const ATOM_PAGE_SOURCE = `COALESCE(p.compiled_truth #>> '{atom_origin,source_ref}',
+export const ATOM_PAGE_SOURCE = `COALESCE(p.compiled_truth #>> '{atom_origin,source_ref}',
   CASE WHEN NOT p.compiled_truth ? 'atom_origin' THEN substring(p.markdown_body from 'Source: (\\S+) [(]') END)`;
 
 export const ATOM_PAGE_WRITER = "extract-atoms";
@@ -350,6 +359,15 @@ async function hideLockedPage(tx: Engine, page: PlannedPage, writer: string, rea
   return dropPageMirrors(tx, page.slug, page.source_id);
 }
 
+/**
+ * Older versions of a concept page quote the atoms just purged, and whoever may
+ * read the page may read its versions. Only the version this cleanup wrote stays.
+ */
+async function dropOlderVersions(tx: Engine, slug: string): Promise<void> {
+  // scope: upstream a concept page the plan names, locked and checked against it
+  await tx.query(`DELETE FROM page_versions WHERE slug = $1 AND version_n < (SELECT max(version_n) FROM page_versions WHERE slug = $1)`, [slug]);
+}
+
 export interface DerivedCleanupResult extends SynthesisCounts {
   atom_pages: number;
   concepts_regenerated: number;
@@ -387,6 +405,7 @@ export async function applyDerivedCleanup(tx: Engine, plan: DerivedCleanupPlan, 
       out.concepts++;
       if (c.page?.action === "retire") {
         mirrors += await hideLockedPage(tx, c.page, CONCEPT_WRITER, "every atom this concept was built from was purged");
+        await dropOlderVersions(tx, c.page.slug);
         out.concept_pages++;
       }
       continue;
@@ -403,6 +422,7 @@ export async function applyDerivedCleanup(tx: Engine, plan: DerivedCleanupPlan, 
     if (c.page?.action === "regenerate") {
       mirrors += await rewriteLockedPage(tx, c.page, conceptPageBody(narrative, titles), CONCEPT_WRITER, "operator",
         "rebuilt from the atoms left after a purge");
+      await dropOlderVersions(tx, c.page.slug);
       out.concept_pages++;
     }
   }

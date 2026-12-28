@@ -126,8 +126,8 @@ import { runEvalQrelsBuild } from "./commands/eval-qrels.ts";
 import { runSalience } from "./commands/salience.ts";
 import { runWatch } from "./commands/watch.ts";
 import { runCycle, parsePhasesArg } from "./commands/cycle.ts";
-import { exitCodeForError, resolveExitCode } from "./cli-exit.ts";
-import { JSON_GUARDED_COMMANDS, parseArgs, validateFlags, type ParsedArgs } from "./cli-args.ts";
+import { exitCodeForError, flushStdout, resolveExitCode } from "./cli-exit.ts";
+import { JSON_GUARDED_COMMANDS, parseArgs, serveAddress, validateFlags, type ParsedArgs } from "./cli-args.ts";
 import { runJsonGuarded } from "./cli-json.ts";
 import { aliasDeprecationLine } from "./cli-alias.ts";
 import type { EntityType } from "./core/entities.ts";
@@ -539,8 +539,8 @@ async function main(argv: readonly string[]): Promise<number> {
   // the manual is the moment the rest of the line is likely half-typed, and a
   // command's own help was unreachable while validation went first.
   const run = async (): Promise<number> => {
-    if (cmd !== undefined && flags.has("--help")) {
-      if (!(await printCommandHelp(cmd, positional))) printUsage();
+    if (cmd !== undefined && (flags.has("--help") || positional.includes("-h"))) {
+      if (!(await printCommandHelp(cmd, positional.filter((p) => p !== "-h")))) printUsage();
       return 0;
     }
     validateFlags(parsed);
@@ -565,8 +565,7 @@ async function dispatch(parsed: ParsedArgs, argv: readonly string[]): Promise<nu
     }
     case "serve": {
       const http = flags.has("--http");
-      const host = values.get("--host") ?? process.env.MEMRAIN_HOST ?? "127.0.0.1";
-      const portStr = values.get("--port") ?? process.env.BRAIN_PORT ?? "18790";
+      const { host, port: portStr } = serveAddress({ host: values.get("--host"), port: values.get("--port") }, process.env);
       const port = Number(portStr);
       if (!Number.isInteger(port) || port < 1 || port > 65535) {
         throw new Error(`memrain serve: invalid port ${portStr}`);
@@ -2511,9 +2510,12 @@ const aliasNote = aliasDeprecationLine(process.argv, process.env);
 if (aliasNote) console.error(aliasNote);
 
 main(process.argv.slice(2)).then(
-  (code) => process.exit(resolveExitCode(code, process.exitCode ?? undefined)),
+  (code) => resolveExitCode(code, process.exitCode ?? undefined),
   (err) => {
     console.error(`[memrain] error:`, err instanceof Error ? err.message : err);
-    process.exit(exitCodeForError(err));
+    return exitCodeForError(err);
   },
-);
+).then(async (code) => {
+  await flushStdout();
+  process.exit(code);
+});

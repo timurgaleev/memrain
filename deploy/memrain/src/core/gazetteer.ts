@@ -90,7 +90,7 @@ function codePointLen(s: string, cap: number): number {
 /** A normalized phrase is usable iff in the length band, not a junk entity
  *  name (placeholders, pure numbers), not a stop-word. Length is counted in
  *  CODE POINTS. */
-function isUsablePhrase(phrase: string): boolean {
+export function isUsablePhrase(phrase: string): boolean {
   if (STOP_PHRASES.has(phrase)) return false;
   if (isJunkEntityName(phrase)) return false;
   const n = codePointLen(phrase, MAX_PHRASE_LEN + 1);

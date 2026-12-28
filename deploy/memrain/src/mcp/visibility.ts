@@ -28,6 +28,9 @@ import {
   type AuthInfo,
 } from "../core/auth-info.ts";
 import { hasScope } from "../core/scope.ts";
+import { resolveCallerAccess } from "../core/caller-access.ts";
+import { resolveFolderAccess } from "../core/folder-access.ts";
+import type { Engine } from "../core/engine/interface.ts";
 import { OPERATIONS, WRITE_SCOPED_TOOLS } from "./operations.ts";
 import { readForceSurfaceEnv, toolOnSurface } from "./surface.ts";
 import { refusedUnderFloor } from "./read-floor.ts";
@@ -131,6 +134,39 @@ export const SLUG_PARAMS_BY_WRITE_TOOL: Readonly<Record<string, readonly string[
   ontology_propose: ["entity"],
 };
 
+/**
+ * Tools dispatch answers for the brain owner only. `foldersClose` marks the
+ * ones whose reads carry no folder terms, so folder rules close them too.
+ */
+const OWNER_ONLY_TOOLS: Readonly<Record<string, { foldersClose: boolean }>> = {
+  learned: { foldersClose: true },
+  propose_jobs: { foldersClose: true },
+  first_session: { foldersClose: false },
+};
+
+/** What the owner-only tools ask about a caller. */
+export interface OwnerGate {
+  /** The operator, or a credential bound to the brain owner. */
+  owner: boolean;
+  /** The caller reads under folder rules. */
+  folderRules: boolean;
+}
+
+/** The owner gate of one caller, by the same reads dispatch does. */
+export async function readOwnerGate(engine: Pick<Engine, "query">, ctx: Pick<CallerContext, "isPublic" | "authInfo">): Promise<OwnerGate> {
+  const operator = ctx.authInfo === undefined && !ctx.isPublic;
+  const access = await resolveCallerAccess(() => engine, ctx.authInfo, operator || ctx.isPublic);
+  const owner = operator || access.owner;
+  const folderRules = access.brain?.folderRulesActive === true && await resolveFolderAccess(engine, { member: null, owner }) !== null;
+  return { owner, folderRules };
+}
+
+export function ownerRefusal(name: string, gate: OwnerGate | undefined): ToolRefusal | null {
+  if (gate === undefined || !Object.hasOwn(OWNER_ONLY_TOOLS, name)) return null;
+  if (!gate.owner) return { kind: "owner_only" };
+  return gate.folderRules && OWNER_ONLY_TOOLS[name]!.foldersClose ? { kind: "folder_rules" } : null;
+}
+
 export type ToolRefusal =
   | { kind: "public_ingress" }
   | { kind: "internal_token" }
@@ -140,7 +176,9 @@ export type ToolRefusal =
   | { kind: "slug_bound" }
   | { kind: "trust_floor"; floor: string }
   | { kind: "tool_surface"; surface: "starter" | "verbs" | "lookup"; forced?: true }
-  | { kind: "tool_packs_off" };
+  | { kind: "tool_packs_off" }
+  | { kind: "owner_only" }
+  | { kind: "folder_rules" };
 
 /** What the transport knows about the caller of one request. */
 export interface CallerContext {
@@ -148,6 +186,8 @@ export interface CallerContext {
   /** False only when the internal token is configured and was not sent. */
   internalAuthOk?: boolean;
   authInfo?: AuthInfo;
+  /** Read by whoever lists tools (readOwnerGate); absent = the owner-only tools are left to dispatch. */
+  ownerGate?: OwnerGate;
 }
 
 /**
@@ -171,13 +211,16 @@ export function ingressRefusal(
 }
 
 /**
- * Write tools that refuse an authenticated caller with no write source
- * whatever MEMRAIN_TENANT_FAIL_CLOSED says: their unscoped fallback would
- * reach every source's rows. An ordinary key or OAuth client carries `default` when none is named.
+ * The tools that store or change content in the caller's write source. They
+ * refuse an authenticated caller with no write source whatever
+ * MEMRAIN_TENANT_FAIL_CLOSED says: their unscoped fallback would reach every
+ * source's rows. An ordinary key or OAuth client carries `default` when none is
+ * named. Dispatch also refuses them on a shared brain when the write source is
+ * owner-only and the caller is not the owner.
  */
-const FAIL_CLOSED_WRITE_TOOLS: ReadonlySet<string> = new Set([
-  "loops_update", "correct", "page_put", "page_append", "page_delete", "page_restore", "page_revert", "index",
-  "unlink", "add_tag", "remove_tag", "put_raw_data", "forget_fact",
+export const SOURCE_WRITE_TOOLS: ReadonlySet<string> = new Set([
+  "loops_update", "correct", "page_put", "page_append", "page_edit", "page_rename", "page_delete", "page_restore", "page_revert", "index",
+  "link", "unlink", "add_tag", "remove_tag", "put_raw_data", "add_fact", "forget_fact", "add_timeline_event", "ontology_propose", "log_ingest",
   "set_take_status", "takes_add", "takes_update", "takes_resolve",
 ]);
 
@@ -193,7 +236,7 @@ export function dispatchRefusal(
 ): ToolRefusal | null {
   if (authInfo === undefined) return null;
   const writeDenied =
-    isNoSourceSentinel(effectiveWriteSourceIdForIngress(authInfo, { failClosed: failClosed || FAIL_CLOSED_WRITE_TOOLS.has(name) }));
+    isNoSourceSentinel(effectiveWriteSourceIdForIngress(authInfo, { failClosed: failClosed || SOURCE_WRITE_TOOLS.has(name) }));
   if (writeDenied && WRITE_SCOPED_TOOLS.has(name)) return { kind: "no_write_source" };
   if (OPERATOR_ONLY_TOOLS.has(name)) return { kind: "operator_only" };
   const scope = OP_BY_NAME.get(name)?.scope;
@@ -241,7 +284,7 @@ export function toolRefusal(
   ctx: CallerContext,
   forbidPublic: (name: string) => boolean,
 ): ToolRefusal | null {
-  return ingressRefusal(name, ctx, forbidPublic) ?? forcedSurfaceRefusal(name) ?? packsOffRefusal(name) ?? dispatchRefusal(name, ctx.authInfo);
+  return ingressRefusal(name, ctx, forbidPublic) ?? forcedSurfaceRefusal(name) ?? packsOffRefusal(name) ?? dispatchRefusal(name, ctx.authInfo) ?? ownerRefusal(name, ctx.ownerGate);
 }
 
 /** The `tools/list` answer for this caller: every tool it can actually call. */

@@ -13,6 +13,9 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { trackedInvoke } from "../src/core/budget.ts";
+import { loadConfig } from "../src/core/config.ts";
+import { Storage } from "../src/core/storage.ts";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import {
   judgePrompt,
@@ -113,6 +116,41 @@ describe("runTakesQuality", () => {
     expect(await runEvalTakesQuality({ loadTakes: async () => [] })).toBe(2);
     expect(await runEvalTakesQuality({ out, limit: 0, loadTakes: async () => [] })).toBe(2);
   });
+});
+
+describe("the command", () => {
+  it("books the judge's calls in the brain's spend wallet", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "memrain-tq-cmd-"));
+    try {
+      const configPath = join(dir, "config.json");
+      const config = {
+        database: { type: "pglite", path: join(dir, "db") },
+        embedding: { provider: "bedrock-titan", model: "amazon.titan-embed-text-v2:0", region: "eu-west-1" },
+        storage: {},
+      };
+      writeFileSync(configPath, JSON.stringify(config));
+      const seed = new Storage(loadConfig(configPath));
+      await seed.init();
+      await seed.engine().exec(`INSERT INTO documents (id, source_path, source_id, frontmatter) VALUES ('d-ok', 'notes/ok.md', 'default', '{}'::jsonb);
+        INSERT INTO synth_takes (take_key, source_ref, source_hash, prompt_version, claim_text, kind, model_id, active)
+        VALUES ('t-ok', 'd-ok', 'h', 'v1', 'readable claim', 'judgment', 'm', true)`);
+      await seed.close();
+      const judge: Pick<LmeBedrock, "converse"> = {
+        converse: ({ modelId }) => trackedInvoke({ operation: "takes-quality", model: modelId, worstCase: { input: "x", maxOutputTokens: 40 } }, async (m) => {
+          m.report({ inputTokens: 400, outputTokens: 40 });
+          return { text: GOOD, inputTokens: 400, outputTokens: 40 };
+        }),
+      };
+      expect(await runEvalTakesQuality({ out: join(dir, "run"), configPath, judge })).toBe(0);
+      const after = new Storage(loadConfig(configPath));
+      await after.init();
+      const booked = await after.engine().query(`SELECT 1 FROM mcp_spend_log WHERE operation = 'takes-quality'`);
+      await after.close();
+      expect(booked.rows).toHaveLength(1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });
 
 for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) describe(`sampleTakes ${engine.name}`, () => {

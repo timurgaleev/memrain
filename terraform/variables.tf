@@ -400,8 +400,9 @@ variable "caddy_manage_dns" {
 
 variable "alarm_email" {
   description = <<-EOT
-    Email address to notify when the EC2 instance fails a status check.
-    Leave empty to skip email alerts (alarm still fires in CloudWatch).
+    Email address subscribed to the stack's SNS topic. The stack ships no alarm:
+    nothing is sent until you point one of your own at the topic.
+    Leave empty to create neither the topic nor the subscription.
     Example: terraform apply -var='alarm_email=you@example.com'
   EOT
   type        = string

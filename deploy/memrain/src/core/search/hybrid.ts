@@ -415,6 +415,11 @@ export interface SearchOptions {
    * skip diary, journal and owner-only pages for it, as the remote fact readers do. Keyed into the query cache.
    */
   remote?: boolean;
+  /**
+   * The public ingress, which drops every `page://` hit from its answer: no page is read for alias fan-out or for
+   * the address of a typed name, so a hidden page does not show through what they find. Keyed into the query cache.
+   */
+  redact?: boolean;
 }
 
 export interface SearchCaptureInfo {
@@ -730,6 +735,9 @@ export function hybridSearch(
   });
 }
 
+/** Extra rows an excluding search ranks beyond k (at most 3k). */
+const EXCLUSION_EXTRA_POOL = 60;
+
 /**
  * With exclusions (`opts.exclude`), rank a wider pool with no token budget, drop
  * every row whose title or text holds an excluded word or phrase, trim back to k
@@ -748,9 +756,6 @@ async function runExcluding(storage: Storage, query: string, opts: SearchOptions
   const kept = dropExcludedRows(hits, exclude).slice(0, k);
   return superseded(budget === undefined ? kept : applyTokenBudget(kept, budget));
 }
-
-/** Extra rows an excluding search ranks beyond k (at most 3k). */
-const EXCLUSION_EXTRA_POOL = 60;
 
 async function runBounded(storage: Storage, query: string, opts: SearchOptions): Promise<SearchHit[]> {
   const hits = await hybridSearchUnbounded(storage, query, opts);
@@ -1030,6 +1035,7 @@ async function hybridSearchUnbounded(
       tokenBudget,
     }) +
     (opts.remote ? ":RM=1" : "") +
+    (opts.redact ? ":RD=1" : "") +
     (cacheEnabled ? await feedbackCacheSuffix(engine) : "");
   if (cacheEnabled) {
     try {
@@ -1087,7 +1093,7 @@ async function hybridSearchUnbounded(
 
   // Settle eagerly: no arm rejection is left unobserved while embedding runs.
   diagnostic?.mark("prepare_cache");
-  const keywordOpts = { sourceIds: opts.sourceIds, filters: chunkFilters, maxPool: maxPoolOn, sourceBoost: armSourceBoost, ...(opts.remote ? { remote: true } : {}) };
+  const keywordOpts = { sourceIds: opts.sourceIds, filters: chunkFilters, maxPool: maxPoolOn, sourceBoost: armSourceBoost, ...(opts.remote ? { remote: true } : {}), ...(opts.redact ? { redact: true } : {}) };
   // Rows found only by an address: they vote, but say nothing about how well the words separate pages.
   let addressRows = new Set<string>();
   let addressFailed = false;
@@ -1118,7 +1124,8 @@ async function hybridSearchUnbounded(
       ...(opts.remote ? { remote: true } : {}),
     }) : Promise.resolve<string[]>([]),
     // 3c. Alias fan-out: fail-open, an entity that cannot be resolved or searched adds no list.
-    aliasFanoutEnabled()
+    // Every name comes off a `page://` page, which the public ingress may not see.
+    aliasFanoutEnabled() && !opts.redact
       ? aliasFanoutPlan(engine, trimmed, { sourceIds: opts.sourceIds, ...(opts.remote ? { remote: true } : {}) })
           .then(async (plan) => {
             if (!plan) return [] as string[][];
@@ -1559,6 +1566,8 @@ async function hybridSearchUnbounded(
   //     (before the trim) so an injected page can't be trimmed out. A normal
   //     (non-alias) query is a no-op.
   opts.signal?.throwIfAborted();
+  // Pages the collapse folded away; the any-word fill must not bring them back.
+  const foldedPages = new Set<string>();
   const withAliasHop = async (hits: readonly HitScore[]): Promise<SearchHit[]> => {
     const mapped: SearchHit[] = hits.map((h) => ({
       ...h.payload?.provenance,
@@ -1588,8 +1597,6 @@ async function hybridSearchUnbounded(
     for (const h of hopped) if (!kept.has(pageOfHit(h))) foldedPages.add(pageOfHit(h));
     return collapsed;
   };
-  // Pages the collapse folded away; the any-word fill must not bring them back.
-  const foldedPages = new Set<string>();
   let organic: SearchHit[] = await withAliasHop(final);
   trace?.observe("alias-hop", organic.map((h) => h.chunkId));
 

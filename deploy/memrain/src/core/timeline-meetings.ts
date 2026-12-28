@@ -37,6 +37,7 @@ import { addTimelineEvent } from "./timeline.ts";
 import { readQuarantineVerdict } from "./quarantine.ts";
 import { extractDates } from "./entities.ts";
 import { isJunkEntityName, isJunkEntitySlug } from "./entity-junk.ts";
+import { phaseFenceCheck } from "./cycle/phase-context.ts";
 
 /** Resolver stages precise enough to attach a meeting to a person's timeline. */
 const PRECISE_STAGES: ReadonlySet<string> = new Set([
@@ -159,6 +160,7 @@ export async function extractMeetingTimelinePhase(
     // a corrected date, a removed attendee, or a now-undated meeting leaves no
     // stale row. Scoped to OUR synthetic source_chunk_id -- user/recipe events
     // (different or NULL source_chunk_id) are untouched.
+    await phaseFenceCheck();
     await storage.engine().query(
       `DELETE FROM timeline_events WHERE source_chunk_id = $1 AND source_id IN ($2, 'default')`,
       [sourceKey, m.source_id],
@@ -170,6 +172,7 @@ export async function extractMeetingTimelinePhase(
     const title = ((m.title && m.title.trim()) || m.slug).slice(0, MAX_TITLE_LEN);
 
     // 1. The meeting's own occurrence, on the meeting page.
+    await phaseFenceCheck();
     await addTimelineEvent(storage, {
       slug: m.slug,
       occurred_at: date,
@@ -191,6 +194,7 @@ export async function extractMeetingTimelinePhase(
       const attendee = res.slug;
       if (attendee === m.slug || seen.has(attendee) || isJunkEntitySlug(attendee)) continue;
       seen.add(attendee);
+      await phaseFenceCheck();
       await addTimelineEvent(storage, {
         slug: attendee,
         occurred_at: date,

@@ -9,6 +9,7 @@
  */
 import type { CheckStatus } from "./doctor-categories.ts";
 import type { Engine } from "./engine/interface.ts";
+import { countSharedEntityRows } from "./entities.ts";
 import { diffMigrationIds, discoverMigrations } from "./migrate.ts";
 import { EMBED_DIMENSIONS } from "./embedding.ts";
 import { embeddingVectorType } from "./embedding-column.ts";
@@ -22,6 +23,7 @@ import { currentRealEnv } from "./settings-effective.ts";
 import { settingDef } from "./settings-registry.ts";
 import { EXTRACT_WINDOW_CHARS } from "./facts-extract.ts";
 import { SINGLE_VALUE_LINK_TYPES } from "./links.ts";
+import { REFUSED_FILES_STATE, type RefusedFiles } from "./sweep.ts";
 
 export interface OpsCheckResult {
   /** Exit-code driver — false only on `status:"fail"`. */
@@ -57,6 +59,25 @@ export async function checkFactsInputWindows(engine: Engine): Promise<OpsCheckRe
   );
   const row = r.rows[0]!;
   return { ok: true, status: "ok", detail: `${row.n} live page(s) longer than the ${EXTRACT_WINDOW_CHARS}-character extraction window; ${row.chars} characters total, largest ${row.largest}; appends read the new tail; MEMRAIN_FACTS_MAX_WINDOWS bounds full-page extraction` };
+}
+
+/** Files on the server the folder and code sweeps would not read into the brain. */
+export async function checkSweepRefused(engine: Engine): Promise<OpsCheckResult> {
+  const r = await engine.query<{ value: RefusedFiles | string }>(
+    `SELECT value FROM recipe_state WHERE recipe_id = $1 ORDER BY key`, [REFUSED_FILES_STATE],
+  );
+  const roots = r.rows.map((row) => (typeof row.value === "string" ? JSON.parse(row.value) as RefusedFiles : row.value));
+  const count = roots.reduce((n, s) => n + s.count, 0);
+  if (count === 0) return { ok: true, status: "ok", detail: "the last sweeps refused no file" };
+  const named = roots.flatMap((s) => s.first).slice(0, 5).map((f) => `${f.path} (${f.reason})`);
+  const more = count > named.length ? ` and ${count - named.length} more` : "";
+  return { ok: true, status: "warn", detail: `${count} file(s) on disk are not in the brain, refused by the last sweep: ${named.join("; ")}${more}` };
+}
+
+/** No warning: the rows leave by themselves, and nobody has to act. */
+export async function checkSharedEntityRows(engine: Engine): Promise<OpsCheckResult> {
+  const n = await countSharedEntityRows(engine);
+  return { ok: true, status: "ok", detail: n === 0 ? "no entity row is shared by several names" : `${n} entity row(s) hold several names written outside a-z; a page leaves such a row when it is indexed again` };
 }
 
 export async function checkRedactionMarkers(engine: Engine): Promise<OpsCheckResult> {

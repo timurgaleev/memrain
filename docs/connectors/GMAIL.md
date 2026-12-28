@@ -206,7 +206,8 @@ backfill is running: remove `gmail_history_days` first.
   that point on.
 - The thread's labels (Inbox, Sent, categories, your own labels by id) in the
   page's truth. Read, starred and important flags are left out, so reading
-  mail does not rewrite pages or spend Gmail quota.
+  mail does not rewrite pages or spend Gmail quota. Starring a thread does make
+  the next sync read it, so a star can bring in a thread that was left out.
 - People: a sender or recipient whose address is an alias on an existing
   people page is linked to it; nobody new is created. Newsletters, auto-replies,
   mailing lists and machine senders (no-reply, postmaster, notification
@@ -238,8 +239,10 @@ backfill is running: remove `gmail_history_days` first.
   keeps its page.
 - Google keeps the change feed for about a week. If Memrain was off longer, it
   takes a new starting point and reads the 90-day window again; unchanged
-  threads are not rewritten. Deletions made while it was off are not seen;
-  retention ages those pages out.
+  threads are not rewritten. It then
+  [asks Gmail](./ENABLE.md#when-items-disappear-at-the-service) about each
+  stored thread in that window the new listing did not name, so a thread
+  deleted in the meantime goes too.
 
 ## The weekly reconnect
 

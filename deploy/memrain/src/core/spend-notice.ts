@@ -1,13 +1,14 @@
 /**
  * What the spend wallet tells the operator: a path paused after a call cost
- * more than its hold, overruns in the last week, and a paid daemon switched on
+ * more than its hold, overruns and calls that went out without a hold in the
+ * last week, and a paid daemon switched on
  * while the brain has no daily cap (it would be refused on every run). Read by
  * doctor (`spend-wallet`) and the advisor. Read-only.
  */
 import type { Engine } from "./engine/interface.ts";
 import type { OpsCheckResult } from "./doctor-ops.ts";
 import type { AdvisorCollector, AdvisorFinding } from "./advisor/types.ts";
-import { brainDailyCapUsd, pausedSpendPaths } from "./budget.ts";
+import { brainDailyCapUsd, lastUnheldCalls, pausedSpendPaths } from "./budget.ts";
 import { listDaemons } from "./daemons/registry.ts";
 
 const OVERRUN_WINDOW_DAYS = 7;
@@ -49,6 +50,10 @@ export async function checkSpendWallet(
   if (overruns > 0) {
     const roles = (over.rows[0]?.roles ?? []).slice(0, NAMED).join(", ");
     problems.push(`${overruns} call(s) overran their hold in the last ${OVERRUN_WINDOW_DAYS} days (${roles}); check MODEL_PRICING for the models they used`);
+  }
+  const unheld = await lastUnheldCalls(engine);
+  if (unheld !== null && Date.parse(unheld.last_at) >= Date.now() - OVERRUN_WINDOW_DAYS * 86_400_000) {
+    problems.push(`${unheld.calls} call(s) a person waited for went out uncounted, the last at ${unheld.last_at}: the daily cap could not be read or written; background work was stopped meanwhile`);
   }
   const stuck = await paidDaemonsWithoutBrainCap(engine, env);
   if (stuck.length > 0) {

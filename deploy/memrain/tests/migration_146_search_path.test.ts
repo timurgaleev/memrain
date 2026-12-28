@@ -35,7 +35,9 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await revertMigration(e, 146);
       const before = await functions(e);
       for (const row of before) expect(row.config).toEqual(row.signature === "memex_fact_claim_key(text)" ? null : ["search_path=pg_catalog, public"]);
-      expect(before.map(({ config, ...row }) => row)).toEqual(after.map(({ config, ...row }) => row));
+      // 265 gives the chunk trigger a new body; its down file puts the old one back.
+      const kept = (rows: typeof after) => rows.map(({ config: _config, body, ...row }) => ({ ...row, body: row.signature === "chunks_update_search_vector()" ? null : body }));
+      expect(kept(before)).toEqual(kept(after));
       await runMigrations(e);
       expect(await functions(e)).toEqual(after);
       expect(await factRows()).toEqual(data);

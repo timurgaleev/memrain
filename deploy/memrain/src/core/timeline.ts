@@ -83,7 +83,8 @@ async function timelineWriteResult(
   storage: Storage, input: AddTimelineEventInput, occurred: string,
   event: string, sourceLabel: string, insertedRow?: TimelineEventRow,
 ): Promise<AddTimelineEventResult> {
-  const result = { id: insertedRow?.id ?? null, slug: input.slug, occurred_at: occurred, inserted: !!insertedRow };
+  // Postgres hands a bigint id back as a string.
+  const result = { id: insertedRow ? Number(insertedRow.id) : null, slug: input.slug, occurred_at: occurred, inserted: !!insertedRow };
   if (!input.includeRow) return result;
   let row = insertedRow;
   if (!row) {
@@ -97,7 +98,7 @@ async function timelineWriteResult(
        WHERE slug = $1 AND occurred_at = $2::timestamptz AND source_id = $3 AND ${key}`, params,
     )).rows[0];
   }
-  return { ...result, row: row ? { ...row,
+  return { ...result, row: row ? { ...row, id: Number(row.id),
     occurred_at: new Date(row.occurred_at).toISOString(), written_at: new Date(row.written_at).toISOString(),
   } : null };
 }
@@ -223,6 +224,8 @@ export async function addTimelineEvent(
       payload: {
         slug: input.slug, occurred_at: occurred, event, detail, source_label: sourceLabel, source_chunk_id: chunkId,
         ...(sourceId !== null ? { source_id: sourceId } : {}), ...(principal !== null ? { written_by_principal: principal } : {}),
+        // Not a column: names the page to follow if that page is purged while the entry waits.
+        ...(input.drawn_from_slug ? { drawn_from: input.drawn_from_slug } : {}),
       },
     }, gateOrigin);
     if (held !== null) return { held };

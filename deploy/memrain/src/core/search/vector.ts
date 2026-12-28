@@ -7,7 +7,8 @@
 import type { Engine } from "../engine/interface.ts";
 import { hnswEfSearchFor } from "../vector-index.ts";
 import { embeddingCast } from "../embedding-column.ts";
-import { visibilityClause } from "../visibility.ts";
+import { andFolderDoc } from "../folder-access.ts";
+import { rankedThenReadable, visibleBeforeFolderRules } from "../visibility.ts";
 import { chunkFilterClauses, type ChunkFilters } from "./filters.ts";
 import {
   buildCurationBoostCaseSql,
@@ -139,7 +140,9 @@ export async function vectorSearch(
   // `= ANY('{}')` matches no row. Collapsing the two — `opts.sourceIds ?? []`
   // plus a length check — handed the caller with no grant the whole brain.
   const sourceIds = opts.sourceIds;
-  const vis = visibilityClause("d");
+  // The folder rules are tested on ranked rows, except where the index walk already ranks (`ann`).
+  const vis = visibleBeforeFolderRules("d");
+  const folder = andFolderDoc("d");
   // Join chunks→documents so the visibility filter applies to the ANN arm too.
   // Exclusions (deleted/archived/quarantined) are rare, so the filtered scan
   // barely dents recall; correctness (never surfacing hidden docs) wins.
@@ -183,10 +186,10 @@ export async function vectorSearch(
   const vectorCast = await embeddingCast(engine);
   const sql = opts.maxPool
     ? boostCase
-      ? `SELECT bpp.chunk_id FROM (
+      ? rankedThenReadable((place) => `SELECT bpp.chunk_id${place && ", bpp.sim, bpp.source_id, bpp.source_path"} FROM (
            SELECT DISTINCT ON (COALESCE(d.source_id, 'default'), c.document_id)
                   e.chunk_id AS chunk_id,
-                  (1 - (e.vector <=> $1${vectorCast})) * ${boostCase} AS sim
+                  (1 - (e.vector <=> $1${vectorCast})) * ${boostCase} AS sim${place}
              FROM embeddings e
              JOIN chunks c    ON c.id = e.chunk_id
              JOIN documents d ON d.id = c.document_id
@@ -194,12 +197,11 @@ export async function vectorSearch(
             ORDER BY COALESCE(d.source_id, 'default'), c.document_id,
                      sim DESC, e.chunk_id COLLATE "C" ASC
          ) bpp
-         ORDER BY bpp.sim DESC, bpp.chunk_id COLLATE "C" ASC
-         LIMIT ${limitParam}`
-      : `SELECT bpp.chunk_id FROM (
+         ORDER BY bpp.sim DESC, bpp.chunk_id COLLATE "C" ASC`, "r.chunk_id", `r.sim DESC, r.chunk_id COLLATE "C" ASC`, limitParam)
+      : rankedThenReadable((place) => `SELECT bpp.chunk_id${place && ", bpp.dist, bpp.source_id, bpp.source_path"} FROM (
            SELECT DISTINCT ON (COALESCE(d.source_id, 'default'), c.document_id)
                   e.chunk_id AS chunk_id,
-                  (e.vector <=> $1${vectorCast}) AS dist
+                  (e.vector <=> $1${vectorCast}) AS dist${place}
              FROM embeddings e
              JOIN chunks c    ON c.id = e.chunk_id
              JOIN documents d ON d.id = c.document_id
@@ -207,15 +209,13 @@ export async function vectorSearch(
             ORDER BY COALESCE(d.source_id, 'default'), c.document_id,
                      dist ASC, e.chunk_id COLLATE "C" ASC
          ) bpp
-         ORDER BY bpp.dist ASC, bpp.chunk_id COLLATE "C" ASC
-         LIMIT ${limitParam}`
+         ORDER BY bpp.dist ASC, bpp.chunk_id COLLATE "C" ASC`, "r.chunk_id", `r.dist ASC, r.chunk_id COLLATE "C" ASC`, limitParam)
     : boostCase
-      ? `SELECT e.chunk_id FROM embeddings e
+      ? rankedThenReadable((place) => `SELECT e.chunk_id${place && `, (1 - (e.vector <=> $1${vectorCast})) * ${boostCase} AS sim${place}`} FROM embeddings e
          JOIN chunks c     ON c.id = e.chunk_id
          JOIN documents d  ON d.id = c.document_id
          WHERE ${where}
-         ORDER BY (1 - (e.vector <=> $1${vectorCast})) * ${boostCase} DESC, e.chunk_id COLLATE "C" ASC
-         LIMIT ${limitParam}`
+         ORDER BY (1 - (e.vector <=> $1${vectorCast})) * ${boostCase} DESC, e.chunk_id COLLATE "C" ASC`, "r.chunk_id", `r.sim DESC, r.chunk_id COLLATE "C" ASC`, limitParam)
       : // The materialized CTE keeps the index scan (ORDER BY distance alone is
         // what HNSW serves) and re-sorts its rows by distance, then chunk id:
         // equal distances are common (chunks sharing the same terms, or values
@@ -227,7 +227,7 @@ export async function vectorSearch(
              FROM embeddings e
              JOIN chunks c     ON c.id = e.chunk_id
              JOIN documents d  ON d.id = c.document_id
-            WHERE ${where}
+            WHERE ${where}${folder}
             ORDER BY dist
             LIMIT ${limitParam}
          )
@@ -235,15 +235,15 @@ export async function vectorSearch(
   // Every sketch is scored, so the folder weight counts from the start and no source is missed; only
   // the pool reads full embeddings. cos(pi * share of differing bits) estimates the similarity.
   // Sketches need halfvec's pgvector (0.7), and carry no chunk column a lang or symbol filter could read.
+  const estimate = `cos(pi() * (s.bits <~> binary_quantize($1::halfvec)) / ${queryVector.length}) * docs.boost`;
   const sketchSql = boostCase && !opts.maxPool && vectorCast === "::halfvec" && !opts.filters?.lang && !opts.filters?.symbolKind
     ? // scope: upstream the caller's source filter, in `where`
       `WITH docs AS MATERIALIZED (
-         SELECT d.id, ${boostCase} AS boost FROM documents d WHERE ${where}
+         SELECT d.id, ${boostCase} AS boost${folder && ", d.source_id, d.source_path"} FROM documents d WHERE ${where}
        ), pool AS MATERIALIZED (
-         SELECT s.chunk_id, docs.boost
+         ${rankedThenReadable((place) => `SELECT s.chunk_id, docs.boost${place && `, ${estimate} AS sim, docs.source_id, docs.source_path`}
            FROM embedding_sketches s JOIN docs ON docs.id = s.document_id
-          ORDER BY cos(pi() * (s.bits <~> binary_quantize($1::halfvec)) / ${queryVector.length}) * docs.boost DESC, s.chunk_id COLLATE "C"
-          LIMIT ${Math.max(limit, SKETCH_POOL)}
+          ORDER BY ${estimate} DESC, s.chunk_id COLLATE "C"`, "r.chunk_id, r.boost", `r.sim DESC, r.chunk_id COLLATE "C"`, String(Math.max(limit, SKETCH_POOL)))}
        )
        SELECT e.chunk_id FROM pool JOIN embeddings e ON e.chunk_id = pool.chunk_id
         ORDER BY (1 - (e.vector <=> $1::halfvec)) * pool.boost DESC, e.chunk_id COLLATE "C"
@@ -281,7 +281,7 @@ export async function vectorSearch(
     // Postgres only: PGLite runs without the raised ef_search, so a large
     // fanout there always comes back short and would never be cached.
     const probeParams: unknown[] = [];
-    const probeWhere = whereFor(probeParams).sql;
+    const probeWhere = whereFor(probeParams).sql + folder;
     probeParams.push(limit);
     const probe = await engine.query<{ n: number }>(
       `SELECT count(*)::int AS n FROM (

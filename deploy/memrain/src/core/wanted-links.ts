@@ -18,6 +18,8 @@ import { lockPageSlugs } from "./pages.ts";
 import { normalizeAlias } from "./page-aliases.ts";
 import { andSourceScope } from "./source-scope.ts";
 import { andFolderPage, andFolderSlug, andFolderTest, folderRestricted } from "./folder-access.ts";
+import { andMemberLineage } from "./member-isolation.ts";
+import { ownerOnlyLineageSql } from "./owner-only.ts";
 
 const MAX_SURFACE_LEN = 512;
 /** Below this a basename is too short to claim a dangling reference. */
@@ -290,6 +292,8 @@ export async function listWantedPages(
   if (opts.excludePrefix) {
     params.push(`${escapeLike(opts.excludePrefix)}%`);
     exclude = ` AND w.from_slug NOT LIKE $${params.length} AND w.target_slug NOT LIKE $${params.length}`;
+    // The caller this is set for is no owner: a page an owner-only source was read for is no linker either.
+    exclude += ` AND ${ownerOnlyLineageSql("page", "w.from_slug")}`;
   }
   const r = await engine.query<{
     target_slug: string;
@@ -308,7 +312,7 @@ export async function listWantedPages(
       WHERE NOT EXISTS (SELECT 1 FROM pages t
                          WHERE t.slug = w.target_slug AND t.deleted_at IS NULL
                            AND t.source_id = w.source_id)
-        AND ${liveEndpointSql("w.from_slug")}${scope}${exclude}${andFolderSlug("o.source_id", "o.slug")}${andFolderPage("o.slug")}${andFolderTest((id) => `memrain_slug_denied(w.source_id, w.target_slug, ${id})`)}
+        AND ${liveEndpointSql("w.from_slug")}${scope}${exclude}${andMemberLineage("page", "w.from_slug")}${andFolderSlug("o.source_id", "o.slug")}${andFolderPage("o.slug")}${andFolderTest((id) => `memrain_slug_denied(w.source_id, w.target_slug, ${id})`)}
       GROUP BY w.target_slug
       ORDER BY referenced_by DESC, w.target_slug
       LIMIT $1`,

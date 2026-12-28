@@ -199,6 +199,10 @@ describe("MCP correct", () => {
       const boundDefault = client("default", { clientId: "owner-pat-2", memberId: "boss" });
       expect((await call("correct", { rule_id: elsewhere.body.rule_id, decision: "approve" }, boundDefault)).body.error).toBe("not_found");
       expect((await call("context_pack", { include_rules: true }, boundDefault)).body.rules).toBeUndefined();
+      // One that writes elsewhere but reads that source finds the rule and decides it; another person's key still does not.
+      const readsWork = client("default", { clientId: "owner-pat-3", memberId: "boss", allowedSources: ["default", "work"] });
+      expect((await call("correct", { rule_id: elsewhere.body.rule_id }, client("default", { allowedSources: ["default", "work"] }))).body.error).toBe("not_found");
+      expect((await call("correct", { rule_id: elsewhere.body.rule_id, decision: "approve" }, readsWork)).body.state).toBe("active");
     } finally {
       await e.query(`DELETE FROM config WHERE key = 'access.owner_member'`);
       await e.query(`DELETE FROM members WHERE id = 'boss'`);
@@ -213,6 +217,40 @@ describe("MCP correct", () => {
     const again = await call("correct", { rule_id: proposed.body.rule_id, decision: "approve" });
     expect(again.body).toMatchObject({ state: "proposed", effect: { fact: "pending" } });
     expect((await factRow(wrong)).forgotten_at).toBeNull();
+  });
+
+  it("a fact step taken over while its first runner still writes leaves one replacement fact", async () => {
+    const e = storage.engine();
+    await e.query(`INSERT INTO members (id) VALUES ('boss') ON CONFLICT DO NOTHING`);
+    await e.query(`INSERT INTO config (key, value) VALUES ('access.owner_member', 'boss') ON CONFLICT (key) DO UPDATE SET value = 'boss'`);
+    const query = e.query.bind(e);
+    try {
+      const first = client("work", { clientId: "owner-a", memberId: "boss" });
+      const second = client("work", { clientId: "owner-b", memberId: "boss" });
+      const wrong = Number((await addFact(storage, { entity_slug: "people/alice-example", fact: "Alice-example owns a kayak", source_id: "work", visibility: "world", written_by: "test", written_by_principal: "client:owner-a" })).id);
+      const proposed = await call("correct", { rule: "Alice-example owns a raft.", fact_id: wrong, corrected_fact: "Alice-example owns a raft" }, client("work"));
+      const approve = { rule_id: proposed.body.rule_id, decision: "approve" };
+      let taken: Record<string, any> | null = null;
+      // The first runner has read the live fact and stalls; past the stale window the second runs the whole step.
+      (e as { query: unknown }).query = async (sql: string, params?: unknown[]) => {
+        const r = await query(sql, params);
+        if (taken === null && sql.includes("entity_slug, source_id, visibility FROM entity_facts WHERE id = $1")) {
+          taken = {};
+          await query(`UPDATE standing_rules SET fact_started_at = now() - interval '6 minutes' WHERE fact_state = 'running'`);
+          taken = (await call("correct", approve, second)).body;
+        }
+        return r;
+      };
+      const late = await call("correct", approve, first);
+      expect(taken!).toMatchObject({ state: "active", effect: { fact: "replaced" } });
+      expect(late.body).toMatchObject({ state: "active", effect: { new_fact_id: (taken as any).effect.new_fact_id } });
+      const live = await query<{ id: number }>(`SELECT id::int AS id FROM entity_facts WHERE fact = 'Alice-example owns a raft' AND forgotten_at IS NULL`);
+      expect(live.rows.map((x) => x.id)).toEqual([(taken as any).effect.new_fact_id]);
+    } finally {
+      (e as { query: unknown }).query = query;
+      await e.query(`DELETE FROM config WHERE key = 'access.owner_member'`);
+      await e.query(`DELETE FROM members WHERE id = 'boss'`);
+    }
   });
 
   it("caps the rules one non-owner connection may leave waiting for the owner", async () => {

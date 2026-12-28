@@ -18,6 +18,8 @@
  */
 import { createHash } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
+import type { Storage } from "../storage.ts";
+import { lockPageSlugs } from "../pages.ts";
 import {
   parseTakesFence,
   normalizeWeightForStorage,
@@ -327,6 +329,28 @@ export async function syncTakesFromFence(
   );
   result.rowsDeactivated = deactivated.length;
   return result;
+}
+
+/**
+ * The takes sync every write of a page body runs after it commits. Best-effort:
+ * a table that cannot be read must never fail the page write. Under the page
+ * lock, so a slower earlier sync cannot put an older body's rows back.
+ */
+export async function syncTakesForPage(storage: Storage, slug: string): Promise<void> {
+  const read = async (q: Pick<Engine, "query">) =>
+    // scope: upstream the page the calling write just stored; its own table
+    (await q.query<{ markdown_body: string }>("SELECT markdown_body FROM pages WHERE slug = $1 AND deleted_at IS NULL", [slug])).rows[0]?.markdown_body ?? "";
+  try {
+    // Most pages have no takes table: those take no lock and no transaction.
+    if (!hasFenceMarker(await read(storage.engine()), "takes")) return;
+    await storage.engine().transaction(async (tx) => {
+      await lockPageSlugs(tx, slug);
+      const body = await read(tx);
+      if (hasFenceMarker(body, "takes")) await syncTakesFromFence(tx, slug, body);
+    });
+  } catch (e) {
+    console.error("[memrain] takes-fence sync failed (non-fatal):", e);
+  }
 }
 
 function fenceResolution(t: ParsedFenceTake): {

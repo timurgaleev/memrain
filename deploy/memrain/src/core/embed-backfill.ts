@@ -99,6 +99,12 @@ const DEFAULT_PAGE_SIZE = 500;
 const MAX_THROTTLE_RETRIES = 2;
 /** Base backoff (ms) for the first throttle retry; doubles each attempt. */
 const THROTTLE_BASE_DELAY_MS = 250;
+/**
+ * Fixed header characters a code embedding input adds around the path and the
+ * symbol names: the bracketed language label, spaces, ` (in )`, and the blank
+ * line and newline around the doc comment. A bound, not an exact count.
+ */
+const CODE_HEADER_FIXED_BYTES = 32;
 
 export interface EmbedBackfillOptions {
   /** Max chunks to embed this run. Default: no cap (all candidates). */
@@ -712,13 +718,6 @@ async function embedPage(
   await Promise.all(pool);
   if (fatal) throw fatal.err;
 }
-
-/**
- * Fixed header characters a code embedding input adds around the path and the
- * symbol names: the bracketed language label, spaces, ` (in )`, and the blank
- * line and newline around the doc comment. A bound, not an exact count.
- */
-const CODE_HEADER_FIXED_BYTES = 32;
 
 /** The embeddings index now and once `newRows` more vectors land, for the code dry run. */
 function indexProjection(budget: VectorIndexBudget, newRows: number): NonNullable<EmbedBackfillResult["vectorIndex"]> {

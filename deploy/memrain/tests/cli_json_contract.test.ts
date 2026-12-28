@@ -183,6 +183,25 @@ for (const engine of engines) {
   });
 }
 
+describe("a document larger than one pipe buffer", () => {
+  it("arrives whole, not cut at 65,536 bytes", () => {
+    const dir = mkdtempSync(join(tmpdir(), "memrain-json-pipe-"));
+    try {
+      const input = join(dir, "results.jsonl");
+      writeFileSync(input, Array.from({ length: 1500 }, (_, i) => JSON.stringify({
+        run_id: `run-${i}`, ran_at: "2026-01-01T00:00:00.000Z", suite: `suite-${i}-${"x".repeat(80)}`,
+        mode: "balanced", status: "failed", duration_ms: 1, error: "e".repeat(80),
+      })).join("\n"));
+      const p = Bun.spawnSync(["bun", "src/cli.ts", "eval", "compare", "--input", input, "--json"], { cwd: root, stdout: "pipe", stderr: "pipe" });
+      expect(p.exitCode).toBe(0);
+      expect(p.stdout.length).toBeGreaterThan(65_536);
+      parseOne({ code: 0, out: new TextDecoder().decode(p.stdout), err: "" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
+});
+
 describe("--json --help", () => {
   it("wraps the manual as text instead of printing prose", () => {
     const p = Bun.spawnSync(["bun", "src/cli.ts", "version", "--json", "--help"], { cwd: root, stdout: "pipe", stderr: "pipe" });

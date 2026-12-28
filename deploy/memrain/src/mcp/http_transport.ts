@@ -24,7 +24,7 @@
 import type { Storage } from "../core/storage.ts";
 import { MEMRAIN_RESPONSE_VERSION } from "./response-contract.ts";
 import { dispatchTool } from "./dispatch.ts";
-import { ingressRefusal, listedToolDefs, toolRefusal, visibleToolDefs } from "./visibility.ts";
+import { ingressRefusal, listedToolDefs, readOwnerGate, toolRefusal, visibleToolDefs } from "./visibility.ts";
 import { toolPacksEnabled } from "./packs.ts";
 import { packStateKey, touchPackState } from "./pack-state.ts";
 import { logToolCall } from "./param-redaction.ts";
@@ -300,7 +300,7 @@ export function makeMcpHandler(opts: McpHandlerOptions) {
 function acceptsEventStream(accept: string | null): boolean {
   return (accept ?? "").split(",").some((range) => {
     const [type, ...params] = range.split(";").map((p) => p.trim().toLowerCase());
-    return type === "text/event-stream" && !params.some((p) => /^q=0(\.0{0,3})?$/.test(p));
+    return type === "text/event-stream" && !params.some((p) => /^q=0(?:\.0{0,3})?$/.test(p));
   });
 }
 
@@ -417,8 +417,14 @@ async function handleSingle(
       // Advertise what this caller can call (the ingress walls plus the
       // credential's scope, operator-only and tenant gates, judged by the
       // same predicate tools/call and dispatch use), narrowed to core plus the
-      // tool packs this credential loaded.
-      return rpcOk(id, { tools: listedToolDefs(ctx, forbidPublic) });
+      // tool packs this credential loaded. If the owner check cannot be read,
+      // the owner-only tools are left out of the list; a call still asks dispatch.
+      return rpcOk(id, {
+        tools: listedToolDefs({
+          ...ctx,
+          ownerGate: await readOwnerGate(storage.engine(), ctx).catch(() => ({ owner: false, folderRules: true })),
+        }, forbidPublic),
+      });
     case "tools/call": {
       const params = (req.params ?? {}) as {
         name?: string;
@@ -512,7 +518,7 @@ async function handleSingle(
       } catch (e) {
         // Defensive: dispatchTool already catches + sanitizes, but if it
         // ever throws, don't echo raw exception text to a public caller.
-        return rpcError(id, ERR_INTERNAL, publicSafeErrorMessage(e, ctx.isPublic));
+        return rpcError(id, ERR_INTERNAL, publicSafeErrorMessage(e, ctx.isPublic || ctx.authInfo !== undefined));
       }
     }
     case "ping":

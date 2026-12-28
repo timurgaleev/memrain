@@ -24,6 +24,8 @@ export interface StoredCredential {
   refreshToken: string | null;
   /** When the access token stops working; null when the provider did not say. */
   expiresAt: Date | null;
+  /** Which grant (consent) the tokens belong to: a renewal is stored only over the grant it renewed. */
+  grant?: string;
 }
 
 /** Read and write one account's decrypted credential. The vault implements it. */
@@ -133,6 +135,7 @@ export function createTokenProvider(opts: TokenProviderOptions): TokenSource {
       accessToken: r.accessToken,
       refreshToken: r.refreshToken ? r.refreshToken : c.refreshToken,
       expiresAt: typeof secs === "number" && Number.isFinite(secs) && secs > 0 ? new Date(now() + secs * 1000) : null,
+      ...(c.grant === undefined ? {} : { grant: c.grant }),
     });
     return r.accessToken;
   };

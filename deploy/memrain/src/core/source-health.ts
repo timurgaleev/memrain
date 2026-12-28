@@ -140,7 +140,7 @@ const sharedHealth = new WeakMap<Engine, { value: Promise<BrainHealthMetrics>; u
  * `brainHealthMetrics` for polled and interactive readers: callers share one
  * scan while it runs, its result for a minute, and its failure for the cooldown
  * (the promise then rejects at once, without a query). A check that must see
- * the brain as it is now (doctor) calls `brainHealthMetrics` itself.
+ * the brain as it is now (the doctor command) calls `brainHealthMetrics` itself.
  */
 export function sharedBrainHealth(engine: Engine): Promise<BrainHealthMetrics> {
   const hit = sharedHealth.get(engine);

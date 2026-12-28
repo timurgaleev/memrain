@@ -18,12 +18,15 @@ import { kekFromBytes } from "../src/core/connectors/vault.ts";
 import { getAccount, listAccounts, readCredential, setAccountConfig, setAccountEnabled } from "../src/core/connectors/accounts.ts";
 import { ApiKeyConnectError, connectApiKey } from "../src/core/connectors/api-key-connect.ts";
 import { ProviderRegistry } from "../src/core/connectors/providers.ts";
-import { githubAccountRepos, githubProvider, listGithubRepos } from "../src/core/connectors/github-account.ts";
+import { FULL_LIST_PAGES, githubAccountRepos, githubAdapter, githubProvider, listGithubRepos } from "../src/core/connectors/github-account.ts";
 import { connectorRuntime, toSyncAccount } from "../src/core/connectors/runtime.ts";
 import { runConnectorSync, type SyncRunResult } from "../src/core/connectors/sync-engine.ts";
 import { _resetLimitersForTesting } from "../src/core/connectors/limiter.ts";
 import { accountRef } from "../src/core/connectors/model.ts";
-import type { FetchFn } from "../src/core/connectors/client.ts";
+import { readCursor, writeCursor } from "../src/core/connectors/sync-store.ts";
+import { listAccountStatus } from "../src/core/connectors/account-status.ts";
+import { checkConnectorHealth } from "../src/core/connectors/health.ts";
+import { ConnectorClient, type FetchFn } from "../src/core/connectors/client.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
 import type { Storage } from "../src/core/storage.ts";
 import { seedMember } from "./helpers/member-seed.ts";
@@ -69,8 +72,8 @@ async function team(e: Engine): Promise<void> {
   }
 }
 
-async function sync(storage: Storage, accountId: string, fetch: FetchFn, providers = registry(), env: NodeJS.ProcessEnv = ENV): Promise<SyncRunResult> {
-  const runtime = connectorRuntime(storage, { kek, providers, fetch, env, sleep: async () => {}, embedFn: async (t: string) => deterministicEmbed(t) });
+async function sync(storage: Storage, accountId: string, fetch: FetchFn, providers = registry(), env: NodeJS.ProcessEnv = ENV, now?: number): Promise<SyncRunResult> {
+  const runtime = connectorRuntime(storage, { kek, providers, fetch, env, ...(now === undefined ? {} : { now: () => now }), sleep: async () => {}, embedFn: async (t: string) => deterministicEmbed(t) });
   const account = (await runtime.loadAccount(accountId))!;
   return runConnectorSync(storage, account, runtime.depsFor(account));
 }
@@ -108,7 +111,7 @@ describe("the GitHub token check", () => {
   });
 
   // Value: protects=a token GitHub refuses is reported as refused, not as GitHub being down, and a 5xx as the
-  // reverse; fails_when=every failure maps to one code, so a member pastes a revoked token again and again.
+  // reverse; fails_when=every failure maps to one code, so the owner pastes a revoked token again and again.
   it("tells a refused token from an unreachable GitHub", async () => {
     const w = world();
     const refused = await githubProvider().verifyKey({ fetch: githubFetch(w), apiKey: fineToken("stranger") }).then(() => null, (x: unknown) => x);
@@ -244,6 +247,54 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect((await slugsIn(e, "gh-owner")).length).toBe(250);
   });
 
+  // Value: protects=an issue opened while a repository's first listing takes several runs is stored by the next run, for the
+  // one account and a second one alike, with a cursor from before too, and the listing goes on from its own place; fails_when=it
+  // waits for the listing's end, or the look moves the listing's cursor past issues not read; why_new=the test above
+  // opens no issue between its runs.
+  it("reads new issues first in every run of a first listing that takes several", async () => {
+    const w = world();
+    const t0 = Date.parse("2026-12-01T00:00:00Z");
+    const iso = (at: number) => new Date(at).toISOString().replace(".000Z", "Z");
+    const old = (n: number) => Array.from({ length: n }, (_, i) => ({ number: i + 1, title: `Old ${i + 1}`, updated_at: iso(t0 - (30 - i) * 86_400_000) }));
+    w.tokens[OWNER_TOKEN]!.repos["acme/big"] = old(20);
+    w.tokens[ALICE_TOKEN]!.repos["acme/big"] = old(20);
+    const owner = (await connectApiKey(deps(e, githubFetch(w)), { provider: "github", sourceId: "gh-owner", apiKey: OWNER_TOKEN, principalRef: "admin:operator" })).account;
+    await registerSource(e, { id: "gh-second", kind: "github", pathPrefix: "github-second/" });
+    await collect(e, "personal", ["gh-second"]);
+    const second = (await connectApiKey(deps(e, githubFetch(w)), { provider: "github", sourceId: "gh-second", apiKey: ALICE_TOKEN, principalRef: "admin:operator" })).account;
+    const env = { ...ENV, MEMRAIN_CONNECTOR_MAX_ITEMS_PER_RUN: "4", MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "4" };
+    const stream = "repo:acme/big";
+    for (const [id, token, source] of [[owner.id, OWNER_TOKEN, "gh-owner"], [second.id, ALICE_TOKEN, "gh-second"]] as const) {
+      await setAccountConfig(e, id, { repos: ["acme/big"] });
+      await setAccountEnabled(e, id, true);
+      const repo = w.tokens[token]!.repos["acme/big"]!;
+      const run = (at: number) => sync(db.storage, id, githubFetch(w), registry(), env, at);
+      const numbers = async () => (await slugsIn(e, source)).filter((s) => s.includes("/acme/big/")).map((s) => Number(s.split("/").at(-1))).sort((a, b) => a - b);
+      const cursor = async () => JSON.parse((await readCursor(e, id, stream))!) as { since: string; live?: unknown };
+
+      for (let i = 0; i < 3 && (await numbers()).length < 4; i++) await run(t0 + i * 60_000);
+      const first = await numbers();
+      const before = await cursor();
+      expect(first.length).toBeLessThan(10);
+      expect(before.live).toEqual({ since: expect.any(String), page: 1 });
+      repo.push({ number: 21, title: "Opened meanwhile", updated_at: iso(t0 + 1_800_000) });
+      await run(t0 + 3_600_000);
+      expect(await numbers()).toContain(21);
+      expect(Date.parse((await cursor()).since)).toBeLessThan(t0 - 86_400_000);
+
+      // A cursor from before the newest changes were read apart: this run already looks at them.
+      await writeCursor(e, id, stream, JSON.stringify({ ...(await cursor()), live: undefined }));
+      repo.push({ number: 22, title: "And one more", updated_at: iso(t0 + 5_400_000) });
+      await run(t0 + 7_200_000);
+      expect(await numbers()).toContain(22);
+
+      for (let i = 3; i < 20; i++) await run(t0 + i * 3_600_000);
+      expect(await numbers()).toEqual(Array.from({ length: 22 }, (_, i) => i + 1));
+      expect((await cursor()).live).toBeUndefined();
+    }
+    expect((await e.query<{ n: number }>(`SELECT max(n)::int AS n FROM (SELECT count(*) AS n FROM page_versions GROUP BY slug) v`)).rows[0]!.n).toBe(1);
+  });
+
   // Value: protects=a change to an issue that shares its update time with a full page of others is read although an
   // earlier listing ended past the first page; fails_when=the finished listing's page number is kept, so the next run
   // starts behind issues that moved to an earlier page and then moves its cursor past them.
@@ -318,6 +369,104 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const run = await sync(db.storage, account.id, githubFetch(w));
     expect(run.stop_reason).toBe("needs_reconnect");
     expect((await getAccount(e, account.id))!.status).toBe("needs_reconnect");
+  });
+
+  // Value: protects=an issue deleted or transferred on GitHub leaves the brain, and one that only looks gone (a 404, a
+  // renamed repository) stays, for each of two accounts; fails_when=no repository is ever listed whole again, so
+  // a deleted issue keeps its page forever, or a 404 or a rename's redirect is taken for a deletion.
+  it("removes an issue GitHub deleted or moved, a week later at most, and keeps what it merely does not show", async () => {
+    const w = world();
+    w.tokens[OWNER_TOKEN]!.repos["acme/widgets"] = issues(4);
+    w.tokens[ALICE_TOKEN]!.repos["acme/widgets"] = issues(4);
+    const owner = (await connectApiKey(deps(e, githubFetch(w)), { provider: "github", sourceId: "gh-owner", apiKey: OWNER_TOKEN, principalRef: "admin:operator" })).account;
+    await registerSource(e, { id: "gh-second", kind: "github", pathPrefix: "github-second/" });
+    await collect(e, "personal", ["gh-second"]);
+    const second = (await connectApiKey(deps(e, githubFetch(w)), { provider: "github", sourceId: "gh-second", apiKey: ALICE_TOKEN, principalRef: "admin:operator" })).account;
+    const accounts = [{ ...owner, source: "gh-owner" }, { ...second, source: "gh-second" }];
+    const t0 = Date.parse("2026-12-01T00:00:00Z");
+    for (const a of accounts) {
+      await setAccountConfig(e, a.id, { repos: a.id === owner.id ? ["acme/widgets", "acme/gadgets"] : ["acme/widgets"] });
+      await setAccountEnabled(e, a.id, true);
+      await sync(db.storage, a.id, githubFetch(w), registry(), ENV, t0);
+    }
+    w.tokens[OWNER_TOKEN]!.repos["acme/widgets"] = issues(1);
+    w.tokens[ALICE_TOKEN]!.repos["acme/widgets"] = issues(1);
+    w.left = { "acme/widgets#2": 410, "acme/widgets#3": 301 };
+    const numbers = async (source: string) => (await slugsIn(e, source)).filter((s) => s.includes("/acme/widgets/")).map((s) => s.split("/").at(-1));
+    for (const a of accounts) {
+      await sync(db.storage, a.id, githubFetch(w), registry(), ENV, t0 + 86_400_000);
+      expect(await numbers(a.source)).toEqual(["1", "2", "3", "4"]);
+      const run = await sync(db.storage, a.id, githubFetch(w), registry(), ENV, t0 + 8 * 86_400_000);
+      expect(run.stop_reason).toBeNull();
+      expect(await numbers(a.source)).toEqual(["1", "4"]);
+    }
+    // The whole listing is not repeated before its week is over, and it went on from the cursor of what changed.
+    const before = w.calls.length;
+    await sync(db.storage, owner.id, githubFetch(w), registry(), ENV, t0 + 9 * 86_400_000);
+    expect(w.calls.slice(before).filter((c) => c.path.includes("/issues?") && !c.path.includes("since="))).toEqual([]);
+
+    // Renamed while its listing still answers: every number redirects, and nothing is proven.
+    w.tokens[OWNER_TOKEN]!.repos["acme/gadgets"] = [];
+    w.renamed = ["acme/gadgets"];
+    await sync(db.storage, owner.id, githubFetch(w), registry(), ENV, t0 + 16 * 86_400_000);
+    expect((await slugsIn(e, "gh-owner")).filter((s) => s.includes("/acme/gadgets/"))).toHaveLength(2);
+  });
+
+  // Value: protects=a large repository's whole listing goes on over several runs within its share of requests and takes
+  // nothing for missing before its end; fails_when=the listing starts over each run and never ends, or reconciles early.
+  it("lists a large repository whole over several runs", async () => {
+    const w = world();
+    const all = issues((FULL_LIST_PAGES + 2) * 100);
+    w.tokens[OWNER_TOKEN]!.repos["acme/widgets"] = all;
+    const { account } = await connectApiKey(deps(e, githubFetch(w)), { provider: "github", sourceId: "gh-owner", apiKey: OWNER_TOKEN, principalRef: "admin:operator" });
+    const adapter = () => githubAdapter({ ...toSyncAccount(account), config: { repos: ["acme/widgets"] } }, { env: ENV, now: () => Date.parse("2026-12-20T00:00:00Z") });
+    const client = new ConnectorClient({ origin: "https://api.github.com", token: OWNER_TOKEN, fetch: githubFetch(w), sleep: async () => {} });
+    // A cursor from before whole listings were kept: due at once.
+    let cursor = JSON.stringify({ v: 1, since: all.at(-1)!.updated_at, page: 1 });
+    const seen = new Set<string>();
+    const runs: Array<{ pages: number; reconcile: unknown }> = [];
+    for (let run = 0; run < 2; run++) {
+      const a = adapter();
+      for (let pages = 1; ; pages++) {
+        const res = await a.page({ client, account: toSyncAccount(account), stream: "repo:acme/widgets", cursor, page: pages - 1 });
+        if (!res.ok) throw new Error("listing failed");
+        for (const id of res.seen ?? []) seen.add(id);
+        cursor = res.checkpoint ?? cursor;
+        if (!res.done) continue;
+        runs.push({ pages, reconcile: res.reconcile ?? null });
+        break;
+      }
+    }
+    expect(runs[0]).toEqual({ pages: FULL_LIST_PAGES + 1, reconcile: null });
+    expect(runs[1]!.reconcile).toEqual({ prefix: "acme/widgets#", unseenSince: "2026-12-20T00:00:00.000Z" });
+    expect(seen.size).toBe(all.length);
+  });
+
+  // Value: protects=the owner hears that a token ends before syncing stops, for each token he connected: the date GitHub
+  // sends is stored at connect and kept current by a sync, and doctor names it from two weeks before; fails_when=the date
+  // is dropped, so the first news is a stopped account.
+  it("stores when the token ends, at connect and at sync, and says so before it does", async () => {
+    const w = world();
+    w.tokens[OWNER_TOKEN]!.ends = "2026-12-31 09:00:00 UTC";
+    const owner = (await connectApiKey(deps(e, githubFetch(w)), { provider: "github", sourceId: "gh-owner", apiKey: OWNER_TOKEN, principalRef: "admin:operator" })).account;
+    await registerSource(e, { id: "gh-second", kind: "github", pathPrefix: "github-second/" });
+    await collect(e, "personal", ["gh-second"]);
+    const second = (await connectApiKey(deps(e, githubFetch(w)), { provider: "github", sourceId: "gh-second", apiKey: ALICE_TOKEN, principalRef: "admin:operator" })).account;
+    const ends = async (id: string) => (await readCredential(e, kek, id))!.expiresAt;
+    expect([await ends(owner.id), await ends(second.id)]).toEqual(["2026-12-31T09:00:00.000Z", null]);
+    // An account connected before the date was stored learns it from its next sync.
+    w.tokens[ALICE_TOKEN]!.ends = "2027-03-01 10:30:00 +0200";
+    await setAccountConfig(e, second.id, { repos: ["acme/widgets"] });
+    await setAccountEnabled(e, second.id, true);
+    await sync(db.storage, second.id, githubFetch(w));
+    expect(await ends(second.id)).toBe("2027-03-01T08:30:00.000Z");
+    const at = async (id: string, day: string) => (await listAccountStatus(e, Date.parse(day))).find((a) => a.id === id)!.key_ends_at;
+    expect(await at(owner.id, "2026-12-10T00:00:00Z")).toBeNull();
+    expect(await at(owner.id, "2026-12-20T00:00:00Z")).toBe("2026-12-31T09:00:00.000Z");
+    await setAccountEnabled(e, owner.id, true);
+    const health = await checkConnectorHealth(e, Date.parse("2026-12-20T00:00:00Z"));
+    expect(health.status).not.toBe("ok");
+    expect(health.detail).toContain("its token ends on 2026-12-31");
   });
 });
 

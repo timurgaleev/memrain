@@ -20,6 +20,7 @@
  * admin list, doctor and the operator's webhook).
  */
 import type { Engine } from "../engine/interface.ts";
+import { endingAccess } from "../connectors/account-status.ts";
 import { HEALTH_KINDS, healthKindsOff, healthProblems, type HealthOptions } from "./health.ts";
 
 export const NOTIFICATION_KINDS = [
@@ -32,6 +33,7 @@ export const NOTIFICATION_KINDS = [
   "oauth_client_rejected",
   "provider_access_open",
   "email_bouncing",
+  "access_ending",
   ...HEALTH_KINDS,
 ] as const;
 export type NotificationKind = (typeof NOTIFICATION_KINDS)[number];
@@ -108,8 +110,10 @@ export function notificationRetentionDays(env: NodeJS.ProcessEnv = process.env):
  * A needs_reconnect problem is the account's own status or the sync engine's
  * open notice for it; both name the account, so they are one problem. An
  * OAuth app its provider refused is one problem for the provider, however
- * many accounts renew with it, and stays open until the hold ends. The health
- * kinds come from health.ts.
+ * many accounts renew with it, and stays open until the hold ends. An active
+ * account whose access runs out unnoticed (a Microsoft sign-in nothing uses, a
+ * pasted key with an end date) is one until it is used, reconnected or
+ * disconnected. The health kinds come from health.ts.
  */
 export async function currentProblems(engine: Engine, opts: HealthOptions = {}): Promise<Problem[]> {
   // scope: operator-only notifications are the operator's view of every source's problems
@@ -144,7 +148,9 @@ export async function currentProblems(engine: Engine, opts: HealthOptions = {}):
      ORDER BY 1, 2`,
   );
   const recorded = r.rows.map(p => ({ kind: p.kind, ref: p.ref, source_id: p.source_id }));
-  return [...recorded, ...await healthProblems(engine, opts)];
+  const ending = (await endingAccess(engine, (opts.now ?? new Date()).getTime()))
+    .filter(a => a.status === "active").map(a => ({ kind: "access_ending" as const, ref: a.id, source_id: a.source_id }));
+  return [...recorded, ...ending, ...await healthProblems(engine, opts)];
 }
 
 const key = (kind: string, ref: string) => `${kind}\u0000${ref}`;

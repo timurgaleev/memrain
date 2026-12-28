@@ -45,10 +45,9 @@ export async function checkConnectorAccounts(engine: Engine, env: NodeJS.Process
   problems.push(...await memberAccountProblems(engine));
   problems.push(...await unknownIdentityProblems(engine));
   const rv = await revocationCounts(engine);
-  if (rv.failed > 0) problems.push(`${rv.failed} old OAuth app token(s) could not be revoked at the provider for a day and were deleted; end that access at the provider (memrain connectors revocations)`);
+  if (rv.failed > 0) problems.push(`${rv.failed} old OAuth app token(s) could not be revoked at the provider for a day (it refused, or the connector key could not open them) and were deleted; end that access at the provider (memrain connectors revocations)`);
   if (rv.manual > 0) problems.push(`${rv.manual} old OAuth app grant(s) to end by hand at the provider (memrain connectors revocations)`);
   if (rv.overdue > 0) problems.push(`${rv.overdue} revoke(s) of old OAuth app tokens pending past their time: is the job worker running, and does the connector key load?`);
-  if (rv.stuck > 0) problems.push(`${rv.stuck} revoke(s) of old OAuth app tokens still pending a day after they were queued: the connector key cannot open them (load the key they were sealed under) or the revoke job keeps failing (memrain connectors revocations run shows which), so those tokens are kept until it succeeds`);
 
   if (total === 0 && problems.length === 0) {
     const flagSet = (env.MEMRAIN_CONNECTORS_ENABLED ?? "").trim() !== "";
@@ -65,8 +64,6 @@ export async function checkConnectorAccounts(engine: Engine, env: NodeJS.Process
     const more = parked.length > NAMED ? ` and ${parked.length - NAMED} more` : "";
     problems.push(`${named.join("; ")}${more}`);
   }
-  // A grant still live a day on, with nothing able to end it until the key loads, fails doctor.
-  if (rv.stuck > 0) return { ok: false, status: "fail", detail: problems.join("; ") };
   if (problems.length === 0) return { ok: true, status: "ok", detail: `${total} connector account(s), all active` };
   return { ok: true, status: "warn", detail: problems.join("; ") };
 }

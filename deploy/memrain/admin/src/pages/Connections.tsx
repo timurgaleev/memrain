@@ -40,6 +40,7 @@ import { EmailCard } from "./ConnectionEmail.tsx";
 import { UnreadSourcesBanner } from "./ConnectionUnreadSources.tsx";
 import { FactsPanel, FactsSummary, OnOffBadge } from "./ConnectionFacts.tsx";
 import { KeepSettings } from "../components/KeepSettings.tsx";
+import { PrivateSendersCard } from "../components/PrivateSendersCard.tsx";
 import { HistoryRow, type HistoryCalls } from "../components/AccountHistory.tsx";
 import { PublicationsCard } from "./ConnectionPublications.tsx";
 import { withReauth } from "../lib/passkey-ceremony.ts";
@@ -278,7 +279,7 @@ export function ConnectionsPage() {
             )}
           </Section>
         )}
-        {tab === 0 && <KeepSettings />}
+        {tab === 0 && <><PrivateSendersCard /><KeepSettings /></>}
         {tab === 2 && (
           <>
             <p className="muted small mb-4">Slack, Teams and Google Chat channels are on <a href="#notifications">Notifications</a>.</p>

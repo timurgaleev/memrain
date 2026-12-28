@@ -12,6 +12,7 @@
  *   leftover     deleted by slug in the page purge transaction (pages-purge.ts)
  *   retired      facts written on the page are retired by the purge
  *   referenced   counted by sourceReferences, so deleting the source is refused
+ *   deleted      deleted by source_id in deleteSource, with the source
  *   via          hangs off a parent row by a cascading foreign key (checked)
  *   exempt       outlives the page/source on purpose; the reason says why
  *   gap          known to survive and should not; listed in TODO.md. This list
@@ -19,7 +20,7 @@
  */
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
 import { LEFTOVER_TABLES } from "../src/core/pages-purge.ts";
-import { sourceReferences } from "../src/core/sources.ts";
+import { deleteSource, registerSource, sourceReferences } from "../src/core/sources.ts";
 import { storageEngines } from "./helpers/storage-engines.ts";
 
 setDefaultTimeout(60000);
@@ -29,6 +30,7 @@ type Disposition =
   | { kind: "leftover" }
   | { kind: "retired" }
   | { kind: "referenced" }
+  | { kind: "deleted" }
   | { kind: "via"; parent: string }
   | { kind: "exempt"; reason: string }
   | { kind: "gap"; reason: string };
@@ -82,6 +84,7 @@ const PAGE_COLUMNS: Record<string, Disposition> = {
   "webhook_recordings.slug": { kind: "exempt", reason: "the webhook ledger pins a recording to the page slug it was filed under; it is the record of the recording, not of the page, and the next event for that recording writes the page again" },
   "open_loops.page_slug": { kind: "cascade" },
   "chat_messages.saved_slug": { kind: "exempt", reason: "names the page a chat answer was saved as; the answer is the owner's own record and outlives a purge of that page" },
+  "trust_proposals.page_slug": { kind: "cascade" },
   "retrieval_feedback.slug": { kind: "cascade" },
   "retrieval_weights.slug": { kind: "cascade" },
   "entity_dedupe_rejections.a_slug": { kind: "exempt", reason: "the owner's decision that two pages are different entities; it names slugs and fingerprints only, and keeps a page re-created on the slug from being proposed as that same pair again" },
@@ -149,21 +152,15 @@ const SOURCE_TABLES: Record<string, Disposition> = {
   "owner_only_retired_sources": { kind: "exempt", reason: "remembers that a deleted source was owner-only, so what was derived from it stays closed; ids only, no content" },
   "access_rule_audit": { kind: "exempt", reason: "the folder rule audit trail (actor, prefix, readers, outcome), no page content; it outlives a deleted source as history, and a new source with the same id inherits no rule from it" },
   "daemon_controls": { kind: "exempt", reason: "operator switches keyed by source id ('*' for all); a row for a deleted source is inert, since the scheduler only targets sources that exist, and holds no content" },
-  "fact_withdrawals": { kind: "gap", reason: "withdrawals survive the source; a new source with the same id inherits them" },
-  "ingest_log": { kind: "gap", reason: "the log survives the source; a new source with the same id reads it" },
-  "slug_aliases": { kind: "gap", reason: "aliases survive the source; a new source with the same id inherits its redirects" },
-  "synth_contradictions": { kind: "gap", reason: "findings survive the source; a new source with the same id reads them" },
-  "take_nudge_log": { kind: "gap", reason: "the nudge log survives the source; a new source with the same id inherits it" },
+  "fact_withdrawals": { kind: "deleted" },
+  "ingest_log": { kind: "deleted" },
+  "slug_aliases": { kind: "deleted" },
+  "synth_contradictions": { kind: "deleted" },
+  "take_nudge_log": { kind: "deleted" },
 };
 
-// Each is a TODO.md item ("Deletion inventory gaps"). Fix one, then delete its line.
-const KNOWN_GAPS = [
-  "fact_withdrawals",
-  "ingest_log",
-  "slug_aliases",
-  "synth_contradictions",
-  "take_nudge_log",
-];
+// Each is a TODO.md item. Fix one, then delete its line.
+const KNOWN_GAPS: string[] = [];
 
 interface ForeignKey { table: string; column: string; ref: string; del: string }
 
@@ -223,6 +220,10 @@ function check(
       return new RegExp(`FROM\\s+${table}\\s+WHERE`).test(sourceReferences.toString())
         ? null
         : `${key}: declared referenced but sourceReferences does not count it`;
+    case "deleted":
+      return new RegExp(`DELETE FROM ${table} WHERE source_id = \\$1`).test(deleteSource.toString())
+        ? null
+        : `${key}: declared deleted but deleteSource does not delete it`;
     case "via": {
       const f = fks.find(x => x.table === table && x.ref === d.parent && x.del === "c");
       return f ? null : `${key}: no cascading foreign key to ${d.parent}`;
@@ -262,6 +263,33 @@ describe("deletion inventory", () => {
       for (const key of Object.keys(PAGE_COLUMNS)) if (!pageKeys.includes(key)) problems.push(`${key}: stale entry, no such column`);
       for (const key of Object.keys(SOURCE_TABLES)) if (!sourceKeys.includes(key)) problems.push(`${key}: stale entry, no source_id column`);
       expect(problems).toEqual([]);
+    });
+
+    // Value: protects=a new source with a deleted source's id starts empty, and another source keeps its rows;
+    // fails_when=deleteSource leaves a table out, or deletes without the source id.
+    it(`deletes the rows no foreign key covers with their source, and only that source's, on ${engine.name}`, async () => {
+      const { storage, close } = await engine.open();
+      try {
+        const e = storage.engine();
+        for (const id of ["gone", "stays"]) {
+          await registerSource(e, { id, kind: "other", pathPrefix: `/${id}/` });
+          await e.query(`INSERT INTO fact_withdrawals (source_id, visibility, entity_slug, claim_key) VALUES ($1, 'private', 'people/ana', 'k')`, [id]);
+          await e.query(`INSERT INTO ingest_log (source_id, source_type, source_ref) VALUES ($1, 'note', 'r')`, [id]);
+          await e.query(`INSERT INTO slug_aliases (source_id, alias_slug, canonical_slug) VALUES ($1, 'people/old', 'people/ana')`, [id]);
+          await e.query(
+            `INSERT INTO synth_contradictions (pair_key, a_ref, a_text, b_ref, b_text, source_id, prompt_version, model_id)
+             VALUES ($1, '1', 'a', '2', 'b', $1, 'v1', 'm')`, [id]);
+          await e.query(`INSERT INTO take_nudge_log (source_id, take_id, nudge_pattern) VALUES ($1, 1, 'p')`, [id]);
+        }
+        expect(await deleteSource(e, "gone")).toBe(true);
+        for (const [table, d] of Object.entries(SOURCE_TABLES)) {
+          if (d.kind !== "deleted") continue;
+          const left = await e.query<{ source_id: string }>(`SELECT source_id FROM ${table} WHERE source_id IN ('gone', 'stays')`);
+          expect([table, left.rows.map(r => r.source_id)]).toEqual([table, ["stays"]]);
+        }
+      } finally {
+        await close();
+      }
     });
   }
 });

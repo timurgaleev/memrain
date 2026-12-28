@@ -75,6 +75,36 @@ describe("mentions pass", () => {
     expect((await previewMentionsPass(storage)).pages_changed).toBe(0);
   });
 
+  it("does not link a target renamed or retyped between the plan and the page's own write", async () => {
+    // Saved with the switch off, so the page has none of these links yet.
+    await putPage(storage, { slug: "notes/sync", markdown_body: "Met Ana Lee, Bob Ray and Cat Moe today." });
+    await putPage(storage, { slug: "people/ana-lee", type: "person", title: "Ana Lee", markdown_body: "Ana." });
+    await putPage(storage, { slug: "people/bob-ray", type: "person", title: "Bob Ray", markdown_body: "Bob." });
+    await putPage(storage, { slug: "people/cat-moe", type: "person", title: "Cat Moe", markdown_body: "Cat." });
+    process.env.MEMRAIN_GAZETTEER = "1";
+    const p = await previewMentionsPass(storage);
+    expect(p.links_to_add).toBe(3);
+    // Another writer lands after the apply built its plan again, right before the first page's write.
+    const engine = storage.engine();
+    const real = engine.transaction.bind(engine);
+    let raced = false;
+    engine.transaction = (async (fn: Parameters<typeof real>[0]) => {
+      if (!raced) {
+        raced = true;
+        await engine.query("UPDATE pages SET title = 'Zed Kim' WHERE slug = 'people/ana-lee'");
+        await engine.query("UPDATE pages SET type = 'note' WHERE slug = 'people/bob-ray'");
+      }
+      return real(fn);
+    }) as typeof engine.transaction;
+    try {
+      await applyMentionsPass(storage, p.plan_hash);
+    } finally {
+      engine.transaction = real;
+    }
+    expect(raced).toBe(true);
+    expect((await mentions("notes/sync")).map((r) => r.target_slug)).toEqual(["people/cat-moe"]);
+  });
+
   it("never duplicates or removes a mention link it does not own", async () => {
     const e = storage.engine();
     await putPage(storage, { slug: "people/ana-lee", type: "person", title: "Ana Lee", markdown_body: "Ana." });

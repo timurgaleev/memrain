@@ -94,6 +94,14 @@ interface StoredPage {
   principal: string | null;
 }
 
+// scope: operator-only the restamp's page read; each use adds its own filter (every source, or one page in its source)
+const STORED_PAGES = `
+  SELECT p.slug, p.source_id, p.markdown_body, p.compiled_truth, p.content_hash,
+         v.version_n, v.written_by, v.written_by_principal AS principal
+    FROM pages p
+    LEFT JOIN LATERAL (SELECT pv.version_n, pv.written_by, pv.written_by_principal FROM page_versions pv
+                        WHERE pv.slug = p.slug ORDER BY pv.version_n DESC LIMIT 1) v ON true`;
+
 function sortedJson(value: unknown): string {
   return JSON.stringify(value, (_k, v: unknown) => v !== null && typeof v === "object" && !Array.isArray(v)
     ? Object.fromEntries(Object.entries(v as Record<string, unknown>).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
@@ -250,14 +258,6 @@ function judge(page: StoredPage, thread: StoredThread, list: PrivateSenders | nu
   if (from === "record") return { from, verdict: { to: "record" } };
   return { from, verdict: { to: bulk ? "record" : "full" } };
 }
-
-// scope: operator-only the restamp's page read; each use adds its own filter (every source, or one page in its source)
-const STORED_PAGES = `
-  SELECT p.slug, p.source_id, p.markdown_body, p.compiled_truth, p.content_hash,
-         v.version_n, v.written_by, v.written_by_principal AS principal
-    FROM pages p
-    LEFT JOIN LATERAL (SELECT pv.version_n, pv.written_by, pv.written_by_principal FROM page_versions pv
-                        WHERE pv.slug = p.slug ORDER BY pv.version_n DESC LIMIT 1) v ON true`;
 
 /** What the restamp would change; changes nothing. */
 export async function previewTierRestamp(engine: Engine, env: NodeJS.ProcessEnv = process.env): Promise<RestampPreview> {

@@ -32,7 +32,7 @@ import { resolveDateBoundary } from "../core/search/filters.ts";
  * logs in the job queue, and the watermarks. `push` sends one session log to
  * a hosted brain's POST /ingest (see docs/TRANSCRIPTS.md).
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
 import { looksBinary } from "../core/binary-guard.ts";
@@ -42,6 +42,7 @@ import type { EmbedFn } from "../core/indexer.ts";
 import { TRANSCRIPTS_INGEST_JOB_KIND } from "../core/jobs/kinds.ts";
 import type { SonnetFn } from "../core/llm/sonnet.ts";
 import { getRecipeState, setRecipeState } from "../core/recipe-state.ts";
+import { setSecretMarkerKey } from "../core/secret-marker-key.ts";
 import { SecretRejectedError } from "../core/secret-scan.ts";
 import { Storage } from "../core/storage.ts";
 import {
@@ -487,6 +488,8 @@ export async function runTranscripts(opts: TranscriptsCmdOptions): Promise<numbe
   const recipeId = watermarkRecipeId(sourceId, opts.file);
   const storage = !opts.dryRun || since === "auto" ? new Storage(loadConfig(opts.configPath)) : null;
   if (storage === null) {
+    // No brain is open, so no key: the markers of a preview only have to look like markers.
+    setSecretMarkerKey(randomBytes(32).toString("hex"));
     return dryRun(sessions, { file, formatLabel, diagnostics, sinceInfo: sinceInfoFor(since, sinceMs, sessions.length), factsCap }, opts, sinceMs);
   }
   return withStorage(storage, async () => {
@@ -743,6 +746,7 @@ async function runPush(opts: TranscriptsCmdOptions): Promise<number> {
     return refuse(`${resolved.path}: ${d.skipped[0]?.reason ?? "no session"}; nothing was sent`, { diagnostics: d });
   }
   if (opts.dryRun) {
+    setSecretMarkerKey(randomBytes(32).toString("hex"));
     const p = preview(parsed.sessions);
     return done(
       0,

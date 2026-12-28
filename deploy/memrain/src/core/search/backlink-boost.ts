@@ -29,7 +29,7 @@
  * neutral, never a penalty.
  */
 import type { Engine } from "../engine/interface.ts";
-import { slugForSourcePath } from "./graph-signals.ts";
+import { andLinkedBy, slugForSourcePath } from "./graph-signals.ts";
 import { andSourceScope } from "../source-scope.ts";
 
 /** Score multiplier is 1 + COEF * ln(1 + inbound_link_count). */
@@ -55,11 +55,12 @@ export async function defaultBacklinkCounts(
   engine: Engine,
   slugs: string[],
   sourceIds?: readonly string[],
+  until?: string,
 ): Promise<Map<string, number>> {
   const result = new Map<string, number>();
   if (slugs.length === 0) return result;
   const params: unknown[] = [slugs];
-  const sourceFilter = andSourceScope("l.source_id", sourceIds, params);
+  const sourceFilter = andSourceScope("l.source_id", sourceIds, params) + andLinkedBy(until, params);
   const rows = await engine.query<{ to_slug: string; cnt: number }>(
     `SELECT l.target_slug AS to_slug,
             COUNT(DISTINCT l.source_slug)::int AS cnt
@@ -87,6 +88,8 @@ export interface BacklinkBoostOpts {
   floorThreshold?: number;
   /** Tenant scope — restricts the links tally to these sources. */
   sourceIds?: readonly string[];
+  /** The search's own `until`: a page dated after it lends no link. */
+  until?: string;
   /** Test seam: replaces the inline links tally. */
   countFn?: BacklinkCountFn;
 }
@@ -112,7 +115,7 @@ export async function applyBacklinkBoost(
   try {
     counts = opts.countFn
       ? await opts.countFn(uniqueSlugs)
-      : await defaultBacklinkCounts(engine, uniqueSlugs, opts.sourceIds);
+      : await defaultBacklinkCounts(engine, uniqueSlugs, opts.sourceIds, opts.until);
   } catch (err) {
     // Fail-open: leave results untouched. Log server-side so a real bug in the
     // tally isn't silently masked as "no backlinks".

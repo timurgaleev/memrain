@@ -1,7 +1,9 @@
 /**
  * purge phase — hard-deletes content that has aged past the soft-delete TTL,
- * and prunes telemetry tables (volunteer events, write requests, request log)
- * and Telegram's expired link rows (core/telegram/store.ts purgeTelegram).
+ * and prunes telemetry tables (volunteer events, write requests, request log),
+ * decided write-gate holds with old receipts,
+ * Telegram's expired link rows (core/telegram/store.ts purgeTelegram) and
+ * expired OAuth tokens and codes.
  *
  * Soft-delete (documents + pages) and archive (documents) are reversible column
  * flips; this phase is the reaper that finally frees the row once it's older
@@ -22,6 +24,8 @@ import { purgeOldChat } from "../chat/store.ts";
 import { chatConfig } from "../chat/config.ts";
 import { purgeTelegram } from "../telegram/store.ts";
 import { purgeSettingsAudit } from "../settings-write.ts";
+import { purgeWriteGateRecords } from "../write-gate-row-holds.ts";
+import { OAuthProvider } from "../oauth-provider.ts";
 import { phaseFenceCheck, PhaseStoppedError } from "./phase-context.ts";
 
 export interface PurgeResult {
@@ -47,6 +51,10 @@ export interface PurgeResult {
   purged_telegram_updates: number;
   /** settings_audit rows older than 180 days, beyond the newest 200. */
   purged_settings_audit: number;
+  /** Decided write-gate holds and receipts older than 180 days that nothing open needs. */
+  purged_write_gate: number;
+  /** Expired sign-in tokens, authorization codes and spent refresh tokens. */
+  purged_oauth_tokens: number;
   /** Retention failures; a non-empty list marks the phase warn. */
   errors: string[];
 }
@@ -104,6 +112,21 @@ export async function purgePhase(
   } catch (e) {
     errors.push(`settings_audit: ${e instanceof Error ? e.message : String(e)}`);
   }
+  let purged_write_gate = 0;
+  await phaseFenceCheck();
+  try {
+    purged_write_gate = await purgeWriteGateRecords(engine);
+  } catch (e) {
+    errors.push(`write_gate: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  // The start-up sweep alone would leave them growing on a server that runs for months.
+  let purged_oauth_tokens = 0;
+  await phaseFenceCheck();
+  try {
+    purged_oauth_tokens = await new OAuthProvider({ engine }).sweepExpiredTokens();
+  } catch (e) {
+    errors.push(`oauth_tokens: ${e instanceof Error ? e.message : String(e)}`);
+  }
   return {
     purged_documents_deleted: docs.purged_deleted,
     purged_documents_archived: docs.purged_archived,
@@ -120,6 +143,8 @@ export async function purgePhase(
     purged_telegram_leases: telegram.leases,
     purged_telegram_updates: telegram.updates,
     purged_settings_audit,
+    purged_write_gate,
+    purged_oauth_tokens,
     errors,
   };
 }

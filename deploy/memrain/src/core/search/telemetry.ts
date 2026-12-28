@@ -21,11 +21,13 @@
  * drift signal within a fixed corpus.
  */
 import type { Engine } from "../engine/interface.ts";
+import { isOperationError } from "../operation-error.ts";
 import type { Evidence } from "./evidence.ts";
 import type { SearchCacheState } from "./search-meta.ts";
 import {
   SEARCH_OUTCOME_TELEMETRY_MODE,
   SearchOutcomeAccumulator,
+  classifyOutcomeErrorCode,
   emptySearchOutcomeStats,
   encodeSearchOutcomeRows,
   type SearchOutcomeRecord,
@@ -282,6 +284,29 @@ export function recordSearchOutcome(engine: Engine, record: SearchOutcomeRecord)
     w.recordOutcome(record);
   } catch {
     // best-effort
+  }
+}
+
+/** Run one `recall` or `context_pack` read and count how it ended, as a search is counted. */
+export async function countOutcome<T>(
+  engine: Engine,
+  family: "recall" | "context_pack",
+  run: () => Promise<T>,
+  ended: (result: T) => { found: boolean; degraded?: boolean },
+): Promise<T> {
+  const startedAt = Date.now();
+  const record = (outcome: SearchOutcomeRecord["outcome"], code?: string): void => recordSearchOutcome(engine, {
+    outcome, query_family: family, latency_ms: Date.now() - startedAt, degraded: [], ...(code ? { hard_error_code: code } : {}),
+  });
+  try {
+    const result = await run();
+    const { found, degraded } = ended(result);
+    record(degraded ? "partial_degraded" : found ? "normal" : "empty_legitimate");
+    return result;
+  } catch (error) {
+    // A refusal (bad input, no permission) is an answer, not a failed read.
+    if (!isOperationError(error)) record("failed", classifyOutcomeErrorCode(error));
+    throw error;
   }
 }
 

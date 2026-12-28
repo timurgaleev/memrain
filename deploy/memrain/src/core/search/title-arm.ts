@@ -80,12 +80,12 @@ export interface TitleArmOptions {
 }
 
 /**
- * SQL for the identifier normal form: lowercase, non-alphanumerics collapsed to
+ * SQL for the identifier normal form: accents off, lowercase, non-alphanumerics collapsed to
  * single spaces, trimmed — the shape `tokenizeTitle(...).join(" ")` produces, so
  * a document's identifier and a query n-gram meet in one normal form.
  */
 function normalizeIdentifierSql(expr: string): string {
-  return `btrim(regexp_replace(lower(${expr}), '[^[:alnum:]]+', ' ', 'g'))`;
+  return `btrim(regexp_replace(lower(memrain_fold_accents(${expr})), '[^[:alnum:]]+', ' ', 'g'))`;
 }
 
 /**

@@ -8,8 +8,9 @@
  * a wasted resolve and, worse, a misleading volunteered pointer.
  *
  * DELIBERATE limits (documented, not bugs):
- *   - Proper-case + ASCII biased. Misses lowercase names ("dana") and many
- *     non-Latin scripts.
+ *   - Proper-case biased. A lowercase name ("dana") is found only when the
+ *     caller passes it in `known`: the names of people, companies and projects
+ *     the brain already holds (reflex.ts windowCandidates looks them up).
  *   - extractCandidates is single-turn. extractCandidatesFromWindow widens
  *     extraction across the last N turns (assistant-introduced entities and
  *     "what about her?" follow-ups whose antecedent was NAMED in the window now
@@ -73,6 +74,25 @@ const COMMON_WORDS = new Set<string>([
   "great", "nice", "thing", "something", "anything",
 ]);
 
+/**
+ * People's and companies' names that are also everyday lowercase words ("mark
+ * the task", "the target"). In lowercase such a word alone is never read as
+ * the name.
+ */
+const NAME_LIKE_WORDS = new Set<string>([
+  "art", "bill", "block", "bob", "box", "buddy", "cash", "chance", "chase",
+  "chime", "christian", "clay", "cook", "daily", "dawn", "dean", "delta",
+  "drew", "drift", "earl", "echo", "elastic", "faith", "frank", "front", "gap",
+  "gene", "grace", "grant", "guy", "holly", "hope", "hunter", "iris", "ivy",
+  "jack", "joy", "lance", "lily", "linear", "major", "mark", "mason", "max",
+  "meta", "miles", "modal", "nest", "nick", "norm", "olive", "orange", "page",
+  "pat", "pearl", "penny", "pierce", "progressive", "ramp", "ray", "remote",
+  "render", "rich", "ring", "rob", "robin", "rose", "ruby", "rusty", "sage",
+  "sandy", "segment", "sharp", "shell", "signal", "skip", "square", "stone",
+  "sue", "summer", "target", "united", "victor", "visa", "wade", "ward", "wren",
+  "zoom",
+]);
+
 const HANDLE_RE = /@(\w{2,})/g;
 // Capitalized token runs: an uppercase-initial word, up to 4 tokens total.
 // A token allows internal letters/digits/apostrophes/hyphens, plus internal
@@ -101,6 +121,48 @@ function isAtSentenceStart(text: string, idx: number): boolean {
   return /[.!?:;\n\r\u2022\-(["\u201C]/.test(prev);
 }
 
+/** Longest lowercase name looked up, in words, and most names looked up per window. */
+const MAX_NAME_WORDS = 3;
+const MAX_LOWERCASE_NAMES = 60;
+
+const LOWER_WORD_RE = /[\p{L}\p{N}][\p{L}\p{N}'\u2019-]*/gu;
+
+/**
+ * Word runs of a turn typed without capitals that could be somebody's name.
+ * Empty when the turn capitalizes a word inside a sentence: that writer uses
+ * capitals, so a lowercase word there is a plain word.
+ */
+function lowercaseNames(text: string): string[] {
+  for (const m of text.matchAll(CAP_RUN_RE)) {
+    const words = m[0].split(/\s+/).slice(isAtSentenceStart(text, m.index) ? 1 : 0);
+    if (words.some((w) => !/^I(?:['\u2019]|$)/.test(w))) return [];
+  }
+  const out: string[] = [];
+  for (const part of text.split(/[.,;:!?()"\u201C\u201D\n\r]+/)) {
+    const words = [...part.matchAll(LOWER_WORD_RE)].map((m) => stripPossessive(m[0]));
+    for (let i = 0; i < words.length; i++) {
+      for (let n = 1; n <= MAX_NAME_WORDS && i + n <= words.length; n++) {
+        const run = words.slice(i, i + n);
+        const ends = [run[0]!.toLowerCase(), run[n - 1]!.toLowerCase()];
+        if (n === 1) {
+          const w = ends[0]!;
+          if (w.length < 3 || isPureNumber(w) || STOPWORDS.has(w) || COMMON_WORDS.has(w) || NAME_LIKE_WORDS.has(w)) continue;
+        } else if (ends.some((w) => STOPWORDS.has(w))) {
+          continue;
+        }
+        out.push(run.join(" "));
+      }
+    }
+  }
+  return out;
+}
+
+/** The lowercase names of a window worth looking up, newest turn first, as normalizeAlias keys. */
+export function lowercaseNamesOfWindow(turns: WindowTurn[]): string[] {
+  const names = [...turns].reverse().flatMap((t) => lowercaseNames(t.text)).map(normalizeAlias).filter(Boolean);
+  return [...new Set(names)].slice(0, MAX_LOWERCASE_NAMES);
+}
+
 function isPureNumber(s: string): boolean {
   return /^\d[\d.,]*$/.test(s);
 }
@@ -108,9 +170,10 @@ function isPureNumber(s: string): boolean {
 /**
  * Extract candidate entity surface-forms from one turn's text. Deterministic,
  * precision-biased, capped at MAX_CANDIDATES. Deduped on normalizeAlias()
- * (so "Dana" and "dana" collapse), first display wins.
+ * (so "Dana" and "dana" collapse), first display wins. `known` holds the
+ * lowercase names (normalizeAlias keys) that belong to a page.
  */
-export function extractCandidates(text: string): EntityCandidate[] {
+export function extractCandidates(text: string, known?: ReadonlySet<string>): EntityCandidate[] {
   if (!text || typeof text !== "string") return [];
 
   interface Acc {
@@ -156,7 +219,23 @@ export function extractCandidates(text: string): EntityCandidate[] {
   for (const m of text.matchAll(CAP_RUN_RE)) {
     const surface = m[0];
     const idx = m.index ?? 0;
-    consider(surface, surface, !isAtSentenceStart(text, idx));
+    const opens = isAtSentenceStart(text, idx);
+    consider(surface, surface, !opens);
+    // "Did Dana ..." is one run: the name is also tried without its opener. The
+    // whole run stays, since "Will Reed" and "The Hague" open the same way.
+    if (opens) {
+      const words = surface.split(/\s+/);
+      const name = words.findIndex((w) => !STOPWORDS.has(w.toLowerCase()));
+      if (name > 0) consider(words.slice(name).join(" "), words.slice(name).join(" "), false);
+    }
+  }
+
+  // 2b. Lowercase names the brain knows; a longer one covers the words inside it.
+  if (known && known.size > 0) {
+    const hits = [...new Set(lowercaseNames(text))].filter((n) => known.has(normalizeAlias(n)));
+    for (const n of hits) {
+      if (!hits.some((h) => h !== n && ` ${h} `.includes(` ${n} `))) consider(n, n, true);
+    }
   }
 
   // 3. Filter for precision.
@@ -210,6 +289,7 @@ export interface WindowEntityCandidate extends EntityCandidate {
  */
 export function extractCandidatesFromWindow(
   turns: WindowTurn[],
+  known?: ReadonlySet<string>,
 ): WindowEntityCandidate[] {
   if (!turns?.length) return [];
   interface WAcc extends WindowEntityCandidate {
@@ -223,7 +303,7 @@ export function extractCandidatesFromWindow(
   for (let i = 0; i < turns.length; i++) {
     const turn = turns[i];
     if (!turn?.text) continue;
-    for (const c of extractCandidates(turn.text)) {
+    for (const c of extractCandidates(turn.text, known)) {
       const norm = normalizeAlias(c.query);
       if (!norm) continue;
       const existing = acc.get(norm);

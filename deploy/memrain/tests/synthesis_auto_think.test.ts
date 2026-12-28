@@ -8,8 +8,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
-import { getPage } from "../src/core/pages.ts";
+import { getPage, putPage } from "../src/core/pages.ts";
 import { autoThinkPhase } from "../src/core/synthesis/auto-think.ts";
+import { nightSources, overSources, slugInSource } from "../src/core/synthesis/over-sources.ts";
+import { registerSource } from "../src/core/sources.ts";
 import { runThink } from "../src/core/synthesis/think.ts";
 import type { SonnetFn } from "../src/core/llm/sonnet.ts";
 import type { SearchHit } from "../src/core/search/hybrid.ts";
@@ -103,6 +105,45 @@ describe("autoThinkPhase", () => {
     });
     expect(lastPrompt).toContain("Auth is planned for the roadmap");
     expect(lastPrompt).not.toContain("promised privately");
+  });
+
+  it("names the pages of two sources apart when their ids differ only in punctuation or case", () => {
+    const names = ["a-b", "a_b", "A-b"].map((id) => slugInSource("drafts/think/q", id));
+    expect(names[0]).toBe("drafts/think/q-a-b");
+    expect(new Set(names).size).toBe(3);
+    for (const name of names) expect(name).toMatch(/^[a-z0-9/-]+$/);
+  });
+
+  // Value: protects=the night's limit covers all sources together and no source is always last; fails_when=each source gets the whole limit, or the order never moves; why_new=the phase ran on one source; seam=injected model
+  it("shares one limit between all sources, starting with another one each night", async () => {
+    const e = storage.engine();
+    for (const id of ["a-docs", "b-chat", "c-mail"]) {
+      await registerSource(e, { id, kind: "other", pathPrefix: `/${id}` });
+      await putPage(storage, { slug: `x/${id}`, type: "note", title: id, markdown_body: "Some text.", source_id: id });
+    }
+    const day = 86_400_000;
+    const nights = [0, 1, 2].map((n) => nightSources(e, n * day));
+    expect((await Promise.all(nights)).map((s) => s[0])).toEqual(["a-docs", "b-chat", "c-mail"]);
+
+    const asked: number[] = [];
+    let calls = 0;
+    const dear: SonnetFn = async () => {
+      calls += 1;
+      return { text: JSON.stringify({ answer: "Planned.", citations: [], gaps: [] }), modelId: "eu.anthropic.claude-sonnet-4-6", usage: { inputTokens: 20_000, outputTokens: 1_000 } };
+    };
+    const r = await overSources(nightSources(e, 0), 0.1, (sourceId, budgetUsd) => {
+      asked.push(budgetUsd);
+      return autoThinkPhase(storage, {
+        sourceId, budgetUsd, sonnetFn: dear, pagesFn: fakePages("Auth is planned."), embedFn: null,
+        questions: ["What is the status of auth?"], cooldownHours: 0,
+      });
+    });
+    // $0.075 a call: the first source leaves $0.025, too little for a second one.
+    expect(asked[0]).toBeCloseTo(0.1);
+    expect(asked[1]).toBeCloseTo(0.025);
+    expect(calls).toBe(1);
+    expect(r).toMatchObject({ ran: true, draftsWritten: 1, budgetExhausted: true });
+    expect(r.spentUsd).toBeLessThanOrEqual(0.1);
   });
 
   it("does not persist an empty synthesis", async () => {

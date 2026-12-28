@@ -16,6 +16,7 @@ import { indexDocument } from "../indexer.ts";
 import { loadAllowedRootSpellings } from "../path_guard.ts";
 import { loadRereadGuard, readGuardedFile, REREAD_SCAN_FACTOR, rereadCandidateWhere } from "../sources.ts";
 import { OperationError } from "../operation-error.ts";
+import { getRecipeState, setRecipeState } from "../recipe-state.ts";
 import { phaseCheckpoint, phaseFenceCheck } from "./phase-context.ts";
 
 export interface EmbedStaleOptions {
@@ -98,15 +99,27 @@ export async function embedStalePhase(
   const scanBudget = maxPerCycle * REREAD_SCAN_FACTOR;
   let attempted = 0;
   const conflicts: string[] = [];
-  let after: string | null = null;
+  // The walk goes on where the last tick stopped, and once round at the end, so
+  // rows refused every tick cannot keep the ones behind them from their turn.
+  const start = (await getRecipeState<{ path: string | null }>(engine, "cycle", "embed-stale.after"))?.path ?? null;
+  let after: string | null = start;
+  let wrapped = start === null;
+  const seen = new Set<string>();
   while (attempted < maxPerCycle && result.scanned < scanBudget) {
     const limit = Math.min(maxPerCycle - attempted, scanBudget - result.scanned);
     const page = await findStale(engine, staleDays, limit, roots, after);
-    if (page.length === 0) break;
+    if (page.length === 0) {
+      after = null;
+      if (wrapped) break;
+      wrapped = true;
+      continue;
+    }
     result.scanned += page.length;
-    after = page[page.length - 1]!.source_path;
     for (const row of page) {
       phaseCheckpoint();
+      after = row.source_path;
+      if (seen.has(row.source_path)) continue;
+      seen.add(row.source_path);
       if (!existsSync(row.source_path)) continue; // orphans-purge handles
       await phaseFenceCheck();
       try {
@@ -152,6 +165,7 @@ export async function embedStalePhase(
       }
     }
   }
+  if (after !== start) await setRecipeState(engine, "cycle", "embed-stale.after", { path: after });
   logOwnerConflicts("embed-stale", conflicts);
   return result;
 }

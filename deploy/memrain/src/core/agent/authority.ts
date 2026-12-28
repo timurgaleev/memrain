@@ -28,6 +28,9 @@ export interface AgentAuthority {
   clientId: string;
   /** The spend ledger key: the enrollment id for an enrolled person, else the client id. */
   spender: string;
+  /** The member the client belonged to, so the job reads as that person (the owner included); null for a client
+   *  bound to no one, which is a different reader. Absent only on a job queued before this was recorded. */
+  memberId?: string | null;
   grantRevision: number;
   sourceId: string | null;
   /** The effective read set at submit; never empty (refused at submit). */
@@ -98,6 +101,7 @@ export function snapshotAuthority(
     v: 1,
     clientId: auth.clientId,
     spender: auth.spendId ?? auth.clientId,
+    memberId: auth.memberId ?? null,
     grantRevision: input.grantRevision,
     sourceId: auth.sourceId ?? null,
     readSourceIds: [...readSourceIds],
@@ -122,6 +126,7 @@ export function parseAuthority(raw: unknown): AgentAuthority {
   if (a.v !== 1) bad("version");
   if (typeof a.clientId !== "string" || a.clientId.length === 0) bad("clientId");
   if (typeof a.spender !== "string" || a.spender.length === 0) bad("spender");
+  if (a.memberId != null && (typeof a.memberId !== "string" || a.memberId.length === 0)) bad("memberId");
   if (typeof a.grantRevision !== "number" || !Number.isInteger(a.grantRevision)) bad("grantRevision");
   if (a.sourceId !== null && typeof a.sourceId !== "string") bad("sourceId");
   if (!stringArray(a.readSourceIds) || a.readSourceIds.length === 0) bad("readSourceIds");
@@ -142,6 +147,8 @@ interface ClientRow {
   deleted_at: string | Date | null;
   budget_usd_per_day: string | number | null;
   min_trust: string | null;
+  member_id: string | null;
+  member_enabled: boolean;
 }
 
 function sameSet(a: readonly string[], b: readonly string[]): boolean {
@@ -162,8 +169,9 @@ export async function resolveLiveAuthority(
 ): Promise<AuthInfo> {
   const r = await engine.query<ClientRow>(
     `SELECT client_id, scope, source_id, federated_read, bound_tools, grant_revision,
-            deleted_at, budget_usd_per_day, min_trust
-       FROM oauth_clients WHERE client_id = $1`,
+            deleted_at, budget_usd_per_day, min_trust,
+            member_id, EXISTS (SELECT 1 FROM members m WHERE m.id = c.member_id AND m.status = 'enabled') AS member_enabled
+       FROM oauth_clients c WHERE client_id = $1`,
     [snap.clientId],
   );
   const row = r.rows[0];
@@ -184,6 +192,10 @@ export async function resolveLiveAuthority(
   if (row.bound_tools !== null && !snap.tools.every((t) => row.bound_tools!.includes(t))) {
     return refuse("bound tools narrowed");
   }
+  // The client's own member is the one to compare: an enrolled person's session cannot submit (submit.ts).
+  if (snap.memberId !== undefined && (row.member_id !== snap.memberId || (row.member_id !== null && !row.member_enabled))) {
+    return refuse("member changed");
+  }
   const scopes = snap.scopes.filter((s) => hasScope(rowScopes, s));
   // A read floor set on the client after the job was queued holds for its
   // remaining tool calls; a value that names no tier stops the job.
@@ -196,6 +208,7 @@ export async function resolveLiveAuthority(
     ...(row.source_id ? { sourceId: row.source_id } : {}),
     allowedSources: [...snap.readSourceIds],
     ...(snap.spender !== snap.clientId ? { spendId: snap.spender } : {}),
+    ...(snap.memberId ? { memberId: snap.memberId } : {}),
     ...(isTrustTier(row.min_trust) ? { minTrust: row.min_trust } : {}),
   };
 }

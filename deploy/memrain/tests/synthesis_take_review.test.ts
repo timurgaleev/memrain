@@ -72,6 +72,13 @@ describe("setTakeStatus", () => {
     expect(alice.updated).toBe(true);
   });
 
+  it("does not review a retired take or the memo of a scan that found none", async () => {
+    await seedTake("d1", "alice", "t/1", "alpha holds");
+    await engine.query(`UPDATE synth_takes SET active = false, status = 'rejected' WHERE take_key = 't/1'`);
+    expect((await setTakeStatus(engine, "t/1", "accepted")).updated).toBe(false);
+    expect((await engine.query<{ status: string }>(`SELECT status FROM synth_takes WHERE take_key = 't/1'`)).rows[0]?.status).toBe("rejected");
+  });
+
   it("reports updated:false for an unknown take_key", async () => {
     const r = await setTakeStatus(engine, "does-not-exist", "accepted");
     expect(r.updated).toBe(false);

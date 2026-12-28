@@ -141,6 +141,10 @@ EFS filesystem, the RDS Postgres 16 instance (`db.t4g.micro`, private,
 encrypted, deletion-protected), the Secrets Manager secrets, IAM roles scoped to
 Bedrock + Secrets Manager, and (by default) CloudTrail.
 
+With `efs_backup = true` (the default) the first apply also turns on AWS Backup
+for the file system, so the identity that runs it needs `backup:*` and
+`iam:CreateServiceLinkedRole` besides the rights for the resources above.
+
 The instance boots and runs its first-boot bootstrap (step 6) while `apply` is
 still running, so anything bootstrap reads must exist before `apply` or be
 followed by the refresh steps below. The instance id and a ready SSM command
@@ -500,18 +504,25 @@ bootstrap token.
 ### Scheduled units
 
 `deploy/systemd/` ships the nightly retrieval-quality probe and the daily
-bearer rotation. Bootstrap does **not** install them; do it deliberately:
+bearer rotation. Bootstrap writes them to `/etc/systemd/system` with this
+install's path and leaves a unit that is already there alone. It does **not**
+enable them; do it deliberately:
 
 ```bash
-cd /opt/memrain
-sudo install -m 644 deploy/systemd/*.{service,timer} /etc/systemd/system/
-sudo systemctl daemon-reload
 sudo systemctl enable --now memrain-eval-probe.timer
 ```
 
-Both read `AWS_REGION` from `/opt/memrain/.env`. The units hardcode
-`/opt/memrain` and the `deploy-memrain-1` container, so they assume
-`project_name = "memrain"`; edit the paths first for any other name. Enable
+An install whose bootstrap ran before this step existed adds them by hand:
+
+```bash
+cd /opt/<project>
+for u in deploy/systemd/*.{service,timer}; do
+  sed "s#/opt/memrain/#$PWD/#g" "$u" | sudo tee "/etc/systemd/system/$(basename "$u")" >/dev/null
+done
+sudo systemctl daemon-reload
+```
+
+Both read `AWS_REGION` from `/opt/<project>/.env`. Enable
 `memrain-rotate-bearer.timer` only once you know what consumes the public
 bearer — rotation breaks any client holding the old value.
 
@@ -715,6 +726,12 @@ sudo docker exec deploy-memrain-1 wget -qO- http://localhost:18790/health    # {
 ```
 
 Check that `version` in `/health` matches the stamp `deploy.sh` just built.
+
+If the database does not answer while the server starts, the server keeps
+trying instead of exiting. Until it is ready, `/health` answers 503 with
+`"error":"db_unavailable"` (no database yet) or `"error":"starting"`
+(migrations and start checks are running), and every other address answers 503.
+A wrong password or a failed migration still ends the process.
 
 `deploy.sh` refuses a brain with 0 pages: it stops `memrain` and leaves the
 ingress down. On a fresh install that has indexed nothing yet, run

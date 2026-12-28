@@ -5,7 +5,8 @@
  * exclusion that keeps synthesis-written pages out of the facts-backfill
  * selector (paid synthetic recursion).
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { BedrockRuntimeClient } from "@aws-sdk/client-bedrock-runtime";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -16,6 +17,7 @@ import { conversationFactsBackfillPhase } from "../src/core/cycle/conversation-f
 import type { SonnetFn } from "../src/core/llm/sonnet.ts";
 import { QUARANTINE_KEY } from "../src/core/quarantine.ts";
 import { registerSource } from "../src/core/sources.ts";
+import { runCycleOnce } from "../src/core/cycle/index.ts";
 
 let tmp: string;
 let storage: Storage;
@@ -104,6 +106,53 @@ describe("reflectionsPhase", () => {
       "SELECT source_id FROM pages WHERE slug = 'reflections/deadline-weighing' AND deleted_at IS NULL",
     );
     expect(owner.rows.map((x) => x.source_id)).toEqual(["tom"]);
+  });
+
+  // Value: protects=every source of the brain gets the nightly pass and a member's own source never does; fails_when=the cycle runs the phase on one source, or on a member's; why_new=no test drove the phase through the cycle; seam=the Bedrock client
+  it("the cycle runs it on every source of the brain, and on no member's", async () => {
+    const e = storage.engine();
+    await e.query(`INSERT INTO members (id) VALUES ('kim')`);
+    for (const id of ["chat", "kim-notes"]) await registerSource(e, { id, kind: "other", pathPrefix: `/${id}` });
+    await e.query(`INSERT INTO member_sources (source_id, member_id, kind) VALUES ('kim-notes', 'kim', 'mailbox')`);
+    for (const source of ["default", "chat", "kim-notes"]) {
+      for (let i = 1; i <= 3; i++) {
+        await putPage(storage, {
+          slug: `talks/${source}-${i}`, type: "note", title: `Talk ${i}`,
+          markdown_body: `${transcriptBody(i)} Said in ${source}.`, source_id: source,
+        });
+      }
+    }
+    process.env.MEMRAIN_REFLECTIONS = "1";
+    const prompts: string[] = [];
+    const send = spyOn(BedrockRuntimeClient.prototype, "send").mockImplementation((async (cmd: unknown) => {
+      const prompt = JSON.stringify((cmd as { input: unknown }).input);
+      prompts.push(prompt);
+      const source = prompt.includes("talks/chat-1") ? "chat" : "default";
+      return {
+        output: { message: { role: "assistant", content: [{ text: JSON.stringify([{
+          topic_slug: "deadline", title: "Deadline", body: `Weighed the deadline, see [[talks/${source}-1]].`,
+          evidence: [`talks/${source}-1`, `talks/${source}-2`],
+        }]) }] } },
+        usage: { inputTokens: 200, outputTokens: 80 },
+        stopReason: "end_turn",
+      };
+    }) as never);
+    try {
+      const r = await runCycleOnce(e, { storage, phases: ["reflections"] });
+      expect(r.phases[0]).toMatchObject({ status: "ok", detail: { ran: true, reflectionsWritten: 2, errors: [] } });
+    } finally {
+      send.mockRestore();
+    }
+    expect(prompts).toHaveLength(2);
+    expect(prompts.join("")).not.toContain("kim-notes");
+    // A page name belongs to one source, so the second source's page carries its id.
+    const pages = await e.query<{ slug: string; source_id: string }>(
+      `SELECT slug, source_id FROM pages WHERE slug LIKE 'reflections/%' ORDER BY slug`,
+    );
+    expect(pages.rows).toEqual([
+      { slug: "reflections/deadline", source_id: "default" },
+      { slug: "reflections/deadline-chat", source_id: "chat" },
+    ]);
   });
 
   it("leaves a transcript the content gate quarantined out of the prompt", async () => {

@@ -71,7 +71,7 @@ export function mailTurns(body: string, signals: unknown): MailTurn[] | null {
     if (typeof s?.mine !== "boolean" || typeof s.from !== "string") return null;
     const head = `## Message ${i + 1}\n\nFrom: ${s.from}\n`;
     const start = body.indexOf(head);
-    if (start < 0 || body.indexOf(head, start + 1) >= 0 || (i > 0 && start < at[i - 1]!.end)) return null;
+    if (start < 0 || body.includes(head, start + 1) || (i > 0 && start < at[i - 1]!.end)) return null;
     at.push({ start, end: start + head.length, mine: s.mine, from: s.from, ...(typeof s.at === "string" ? { sentAt: s.at } : {}) });
   }
   return at.map((h, i) => {
@@ -87,6 +87,7 @@ export function mailOwnerNames(turns: readonly MailTurn[], env: NodeJS.ProcessEn
   const out = new Set(ownerNamesSetting(env[OWNER_NAMES_KEY]));
   for (const t of turns) {
     if (!t.mine) continue;
+    // eslint-disable-next-line regexp/no-super-linear-move -- one mail's From line; 10,000 "<" take 65 ms
     const name = t.from.replace(/<[^>]*>/g, "").trim();
     if (name !== "" && !/[@/]/.test(name)) out.add(name);
   }

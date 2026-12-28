@@ -900,7 +900,7 @@ export async function graphQuery(
             source_chunk_id, written_at::text AS written_at${linkValidityProjection(opts)}
        FROM links
        WHERE ${where.join(" AND ")}${validity}${diaryFilter}
-       ORDER BY inferred_confidence DESC, written_at DESC
+       ORDER BY inferred_confidence DESC, written_at DESC, id DESC
        LIMIT $${params.length}`,
     params,
   );

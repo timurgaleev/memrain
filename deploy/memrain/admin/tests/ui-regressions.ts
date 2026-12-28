@@ -93,6 +93,7 @@ const featureRows = () => [
   settingRow({ key: "MEMRAIN_LOOPS_EXTRACT_MAIL", label: "Promises and to-dos: mail", default: "on (=0 off)", domain: "facts" }),
   ...["MEETINGS", "VOICE", "CHATS"].map((k) => settingRow({ key: `MEMRAIN_LOOPS_EXTRACT_${k}`, label: `Promises and to-dos: ${k}`, default: "off (=1 on)", domain: "facts" })),
   settingRow({ key: "MEMRAIN_LOOPS_FRESH_DAYS", label: "Keep promises for (days)", type: "int", default: "7", domain: "facts" }),
+  settingRow({ key: "MEMRAIN_CONNECTOR_PRIVATE_SENDERS", label: "Private senders", type: "string", default: "unset", domain: "connectors", value: "doctor@example.test @bank.example.test", origin: "db", dbValue: "doctor@example.test @bank.example.test" }),
   ...["MAIL", "CHAT", "CALENDAR", "MEETING", "FILE"].map((k) => settingRow({ key: `MEMRAIN_CONNECTOR_RETENTION_DAYS_${k}`, label: `Keep ${k}`, type: "int", default: "0", domain: "connectors", risk: "step_up" })),
   settingRow({ key: "MEMRAIN_CHAT_RETENTION_DAYS", label: "Keep chats", type: "int", default: "365", domain: "chat", risk: "step_up" }),
   settingRow({ key: "MEMRAIN_PEOPLE_SYNTH", label: "People synth", default: "off (=1 on)", domain: "cycle", risk: "step_up", paid: true }),
@@ -1619,6 +1620,34 @@ try {
       [["MEMRAIN_CONNECTOR_RETENTION_DAYS_MAIL", "90"]], [["MEMRAIN_CHAT_RETENTION_DAYS", "730"]],
     ]);
   }, { before: () => { resetSettings(true, true); automation.reset(scenario()); } });
+  // Value: protects=the owner keeps private senders without the Settings page; fails_when=the list loses an entry, a wrong
+  // one is sent, or typed text is lost.
+  await check("Private mail: the owner's list opens one entry per line, names a wrong one and saves the rest as one setting", "connections", async (page) => {
+    await openTab(page, "Accounts");
+    const card = page.getByRole("region", { name: "Private mail" });
+    const list = card.getByRole("textbox", { name: "Private senders" });
+    assert.equal(await list.inputValue(), "doctor@example.test\n@bank.example.test");
+    const save = card.getByRole("button", { name: "Save", exact: true });
+    assert.equal(await save.isDisabled(), true, "nothing changed yet");
+    await shoot(page, "private-mail");
+    await list.fill("doctor@example.test\nbank example\n@family.example.test");
+    await save.click();
+    await card.getByText("“bank example” is not an address or a domain.", { exact: false }).waitFor();
+    assert.equal(await list.getAttribute("aria-invalid"), "true");
+    assert.deepEqual(settingsState.posts, []);
+    await shoot(page, "private-mail-error");
+    await list.fill("doctor@example.test\n@family.example.test");
+    await save.click();
+    await card.getByText("Private senders saved.", { exact: false }).waitFor();
+    assert.equal(await save.isDisabled(), true, "saved");
+    await shoot(page, "private-mail-saved");
+    await list.fill("");
+    await save.click();
+    await page.waitForFunction(() => !document.querySelector("form[aria-busy=true]"));
+    assert.deepEqual(settingsState.posts.map((p) => p.changes.map((c) => [c.key, c.value])), [
+      [["MEMRAIN_CONNECTOR_PRIVATE_SENDERS", "doctor@example.test, @family.example.test"]], [["MEMRAIN_CONNECTOR_PRIVATE_SENDERS", null]],
+    ]);
+  }, { before: () => { resetSettings(true, true); automation.reset(scenario()); } });
   await check("Email says what is still to fill in, and why a test cannot be sent yet", "connections", async (page) => {
     automation.reset(scenario());
     await openTab(page, "Channels");
@@ -1736,6 +1765,13 @@ try {
     await page.getByRole("button", { name: `Reconnect now: ${OWNER}` }).click();
     await page.waitForURL("https://accounts.example.test/**");
     assert.deepEqual(automation.posts, [{ path: "/admin/api/connectors/microsoft/start", body: { source_id: "me-mail", services: ["outlook_mail"], account_id: idle.id } }]);
+  });
+  // Value: protects=the owner pastes a new GitHub token in time; fails_when=the token's end date stays unsaid.
+  await check("A GitHub token near its end says the day", "connections", async (page) => {
+    automation.reset(scenario({ providers: [GITHUB], sources: [{ id: "code", kind: "github" }],
+      accounts: [account({ provider: "github", services: ["github"], source_id: "code", credential: { scopes: [], expires_at: "2026-11-15T12:00:00Z", granted_at: "2026-08-10T12:00:00.000Z" } })] }));
+    await page.getByText("The GitHub token ends on 15 Nov", { exact: false }).waitFor();
+    await shoot(page, "github-token-ends");
   });
   await check("A syncing Microsoft account renews itself and shows no access deadline", "connections", async (page) => {
     automation.reset(scenario({ providers: [MICROSOFT], sources: [{ id: "me-mail", kind: "mailbox" }],
@@ -2753,6 +2789,28 @@ try {
     await page.getByRole("region", { name: "Needs you" }).getByRole("link", { name: "Open alerts" }).waitFor();
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no sideways scroll");
   }, { before: () => automation.reset(scenario()), viewport: { width: 375, height: 800 } });
+  // Value: protects=the request log's filter; fails_when=a slow answer for the filter before replaces the newer one.
+  await check("The request log keeps the answer of the newest filter", "app#log", async (page) => {
+    const row = (agent: string) => ({ page: 1, per_page: 50, total: 1, rows: [{ id: 1, agent_name: agent, operation: "search", latency_ms: 5, status: "success", error_message: null, created_at: "2026-11-09T11:00:00Z" }] });
+    let answerSlow = () => {};
+    const slow = new Promise<void>((done) => { answerSlow = done; });
+    await page.route("**/admin/api/requests?*", async (route) => {
+      const agent = new URL(route.request().url()).searchParams.get("agent") ?? "everyone";
+      if (agent === "first") await slow;
+      await route.fulfill({ json: row(`${agent}-app`) });
+    });
+    const filter = page.getByLabel("Filter by app name");
+    const asked = page.waitForRequest((r) => r.url().includes("agent=first"));
+    await filter.fill("first");
+    await asked;
+    await filter.fill("second");
+    await page.getByRole("rowheader", { name: "second-app" }).waitFor();
+    const answered = page.waitForResponse((r) => r.url().includes("agent=first"));
+    answerSlow();
+    await answered;
+    await page.waitForTimeout(100);
+    assert.equal(await page.getByRole("rowheader", { name: "first-app" }).count(), 0);
+  }, { realClock: true });
   await check("The sidebar has ten items, and every old address opens its page under the right item and tab", "app#overview", async (page) => {
     const nav = page.getByRole("navigation", { name: "Main" });
     await nav.getByRole("link", { name: "Home", exact: true }).waitFor();

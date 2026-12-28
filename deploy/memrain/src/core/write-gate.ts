@@ -233,19 +233,26 @@ const ITERATORS: ReadonlyMap<string, RegExp> = new Map(
   WRITE_GATE_PATTERNS.filter(p => p.preceded && p.re).map(p => [p.name, new RegExp(p.re!.source, `${p.re!.flags}g`)]),
 );
 
+/** Matches of one pattern whose context is read in full, per field. Ordinary text has a handful. */
+const MAX_CONTEXT_CHECKS = 1000;
+
 /**
  * True when some match of `p` has its context before it. Every match is
  * tried, one character on from the last start, since a rejected match can
- * overlap the one that holds. The text start counts as a line start.
+ * overlap the one that holds. The text start counts as a line start. Text
+ * built of near misses costs seconds to read whole, so past
+ * MAX_CONTEXT_CHECKS it counts as a match: it was not judged to the end.
  */
 function matchesInContext(p: GatePattern, text: string): boolean {
   const rx = ITERATORS.get(p.name)!;
   rx.lastIndex = 0;
+  let checks = 0;
   for (let m = rx.exec(text); m; m = rx.exec(text)) {
     const at = m.index;
     rx.lastIndex = at + 1;
     const before = at > MAX_PRECEDING_CHARS ? text.slice(at - MAX_PRECEDING_CHARS, at) : `\n${text.slice(0, at)}`;
     if (p.near && !p.near.test(before)) continue;
+    if (++checks > MAX_CONTEXT_CHECKS) return true;
     const context = p.preceded!.exec(before);
     if (context && !context.groups?.["neg"]) return true;
   }

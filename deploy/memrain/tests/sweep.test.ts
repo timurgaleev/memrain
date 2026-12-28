@@ -9,11 +9,12 @@
  * covered by the existing storage/health tests.
  */
 import { afterAll, describe, expect, it } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { Storage } from "../src/core/storage.ts";
+import { checkSweepRefused } from "../src/core/doctor-ops.ts";
 import { sweepVault } from "../src/core/sweep.ts";
 import { normalizeSourcePath } from "../src/core/indexer.ts";
 import { registerSource } from "../src/core/sources.ts";
@@ -126,6 +127,27 @@ describe("vault sweep source classification", () => {
 });
 
 describe("vault sweep refused paths", () => {
+  // Value: protects=files left out by a source registered under the other spelling of its folder are named with the way out; fails_when=doctor stays silent or names no fix; why_new=the other case has no second spelling; seam=none
+  it("says so when a source is registered under the resolved spelling of a symlinked folder", async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "memrain-sweep-link-")));
+    const storage = new Storage({ dbPath: join(dir, "db") });
+    await storage.init();
+    try {
+      mkdirSync(join(dir, "real"));
+      symlinkSync(join(dir, "real"), join(dir, "link"));
+      writeFileSync(join(dir, "real", "a.md"), "# A\n\nbody\n");
+      await registerSource(storage.raw(), { id: "notes", kind: "vault", pathPrefix: join(dir, "real") });
+      const r = await sweepVault(storage, { vault: join(dir, "link") });
+      expect(r.refused).toHaveLength(1);
+      const seen = await checkSweepRefused(storage.raw());
+      expect(seen.status).toBe("warn");
+      expect(seen.detail).toContain("memrain sources update --path-prefix <folder> notes");
+    } finally {
+      await storage.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("reports a file the re-read guard refuses instead of only warning", async () => {
     const dbDir = mkdtempSync(join(tmpdir(), "memrain-sweep-refused-db-"));
     const vault = mkdtempSync(join(tmpdir(), "memrain-sweep-refused-vault-"));
@@ -152,6 +174,14 @@ describe("vault sweep refused paths", () => {
       expect(r.reindexed).toBe(0);
       expect(r.skipped).toBe(0);
       expect(r.refused).toEqual([realpathSync(planted)]);
+      const seen = await checkSweepRefused(storage.raw());
+      expect(seen.status).toBe("warn");
+      expect(seen.detail).toContain("1 file(s)");
+      expect(seen.detail).toContain(sourcePath);
+
+      rmSync(planted);
+      await sweepVault(storage, { vault });
+      expect((await checkSweepRefused(storage.raw())).status).toBe("ok");
     } finally {
       await storage.close();
       rmSync(dbDir, { recursive: true, force: true });

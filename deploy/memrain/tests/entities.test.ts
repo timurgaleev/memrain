@@ -98,4 +98,15 @@ describe("entityId", () => {
       "ent_wikilink_weird-name",
     );
   });
+
+  it("keeps names in other alphabets apart, and one name on one id", () => {
+    const anna = entityId("wikilink", "\u0410\u043D\u043D\u0430");
+    expect(anna).not.toBe(entityId("wikilink", "\u041E\u043B\u0435\u0433"));
+    expect(anna).toBe(entityId("wikilink", "\u0430\u043D\u043D\u0430"));
+    // The same letter written composed and decomposed.
+    expect(entityId("wikilink", "Zo\u00EB")).toBe(entityId("wikilink", "Zoe\u0308"));
+    expect(entityId("wikilink", "Zo\u00EB")).not.toBe(entityId("wikilink", "Zo"));
+    // Punctuation outside ASCII is no letter: the id stays as it was.
+    expect(entityId("wikilink", "A\u2013B")).toBe("ent_wikilink_a-b");
+  });
 });

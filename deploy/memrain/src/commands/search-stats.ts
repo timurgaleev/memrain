@@ -219,13 +219,15 @@ function tuneChange(rec: TuneRecommendation): SettingChange | null {
 }
 
 /** Write the recommendations through the audited settings path as one all-or-nothing batch. Throws when it is refused. */
-export async function applyTuneRecommendations(engine: Engine, recs: readonly TuneRecommendation[]): Promise<void> {
+export async function applyTuneRecommendations(engine: Engine, recs: readonly TuneRecommendation[]): Promise<TuneRecommendation[]> {
   const changes = recs.map(tuneChange).filter((c): c is SettingChange => c !== null);
-  if (changes.length === 0) return;
+  if (changes.length === 0) return [];
   // force: the commands are generated here, not typed; a known key's value is still checked.
   const out = await writeSettings(engine, changes, { via: "cli", who: cliActor() }, { env: currentRealEnv(), force: true });
   const refused = out.results.find((r) => !r.ok);
   if (refused && !refused.ok) throw new Error(`${refused.key}: ${refused.message}; nothing was applied`);
+  const stored = new Set(out.results.map((r) => r.key));
+  return recs.filter((r) => stored.has(tuneChange(r)?.key ?? ""));
 }
 
 export async function applyTuneRecommendation(engine: Engine, rec: TuneRecommendation): Promise<void> {
@@ -279,7 +281,7 @@ export async function runSearchTune(opts: SearchTuneOptions = {}): Promise<numbe
     const recs = buildTuneRecommendations(stats, mode);
 
     if (opts.json) {
-      if (opts.apply) await applyTuneRecommendations(engine, recs);
+      const applied = opts.apply ? await applyTuneRecommendations(engine, recs) : [];
       console.log(
         JSON.stringify(
           {
@@ -289,7 +291,7 @@ export async function runSearchTune(opts: SearchTuneOptions = {}): Promise<numbe
             cache_hit_rate: stats.cache_hit_rate,
             active_mode: mode,
             recommendations: recs,
-            applied: opts.apply ? recs.map((r) => r.apply_command) : [],
+            applied: applied.map((r) => r.apply_command),
           },
           null,
           2,
@@ -312,10 +314,10 @@ export async function runSearchTune(opts: SearchTuneOptions = {}): Promise<numbe
       console.log("");
     }
     if (opts.apply) {
-      await applyTuneRecommendations(engine, recs);
+      const applied = await applyTuneRecommendations(engine, recs);
       console.log("Applying recommendations:");
       const reverts: string[] = [];
-      for (const r of recs) {
+      for (const r of applied) {
         console.log(`  applied: ${r.apply_command}`);
         reverts.push(buildRevertCommand(r));
       }

@@ -25,6 +25,7 @@ import {
 import { handleAuthorizeRoute, handleTokenRoute } from "../src/http/oauth-endpoints.ts";
 import { createAdminAuth } from "../src/http/admin.ts";
 import { handleAdminApi } from "../src/http/admin-api.ts";
+import { purgePhase } from "../src/core/cycle/purge.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { parseClientTtlFlag } from "../src/commands/auth.ts";
 
@@ -230,6 +231,19 @@ describe("refresh token families", () => {
     expect(won.length).toBe(1);
     expect(results.filter((r) => r.status === "rejected").length).toBe(1);
     await provider.exchangeRefreshToken(client, won[0]!.value.refresh_token!);
+  });
+
+  // Value: protects=table size on a server that runs for months; fails_when=only a restart removes expired sign-in rows, or the nightly run removes live ones.
+  it("the nightly purge removes expired tokens and codes and keeps the live ones", async () => {
+    const client = await webClient();
+    const old = await signIn(client);
+    await storage.raw().query("UPDATE oauth_tokens SET expires_at = 1");
+    const live = await signIn(client);
+    const r = await purgePhase(storage.raw());
+    expect(r.errors).toEqual([]);
+    expect(r.purged_oauth_tokens).toBeGreaterThanOrEqual(2);
+    expect(await tokenRow(old.access_token)).toBeUndefined();
+    expect((await provider.verifyAccessToken(live.access_token)).clientId).toBe(client.client_id);
   });
 
   it("the sweep prunes a tombstone once the spent token would have expired", async () => {

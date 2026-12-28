@@ -76,7 +76,7 @@ describe("add_fact provenance", () => {
   it("credits the authenticated client by id", async () => {
     const written = await writtenByFor(
       { fact: "likes cocoa" },
-      { authInfo: { token: "t", clientId: "agent-7", scopes: ["write"], isPublic: false } },
+      { authInfo: { token: "t", clientId: "agent-7", scopes: ["write"], sourceId: "default", allowedSources: ["default"], isPublic: false } },
     );
     expect(written).toBe("client:agent-7");
   });

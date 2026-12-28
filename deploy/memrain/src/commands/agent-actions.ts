@@ -44,7 +44,7 @@ function fail(cmd: string, msg: string, json: boolean): number {
 
 /** "40 USD" → {value, currency}; null when malformed. */
 export function parseMoney(raw: string): { value: number; currency: string } | null {
-  const m = /^\s*(\d+(?:\.\d{1,2})?)\s*([A-Za-z]{3})\s*$/.exec(raw);
+  const m = /^\s*(\d+(?:\.\d{1,2})?)\s*([A-Z]{3})\s*$/i.exec(raw);
   return m ? { value: Number(m[1]), currency: m[2]!.toUpperCase() } : null;
 }
 

@@ -29,6 +29,10 @@
  *     source): the trust tier, owner-authored and folder-rule tests (a model
  *     version newer than the page's recorded inputs keeps it closed) ask who
  *     ever wrote a page and when they last did, and keep the same answer;
+ *   - what tells who wrote a facts or takes row (core/fence-guard.ts): on a page
+ *     written anew on a deleted name, the deletion and the version after it; and
+ *     the newest version with a facts table and with a takes table, whose rows
+ *     stay live when a later body has none. At most four versions a page;
  *   - every version of an atom page (its lineage is read from them) and of a
  *     soft-deleted page (restoring the page needs them);
  *   - a member's version in a meeting source, which no insert may write back.
@@ -38,6 +42,8 @@ import { closeSync, createReadStream, fsyncSync, openSync, readFileSync, statSyn
 import { createInterface } from "node:readline";
 import { dirname, resolve } from "node:path";
 import type { Engine } from "./engine/interface.ts";
+import { hasTableSql, PAGE_STARTS } from "./fence-guard.ts";
+import { keyMarkers } from "./secret-marker-key.ts";
 import { guardSecrets, guardSecretsDeep, type SecretFinding } from "./secret-scan.ts";
 
 const EXPORT_KIND = "memrain-page-versions-export";
@@ -88,15 +94,20 @@ export async function planVersionPrune(engine: Engine, rule: VersionPruneRule): 
   const checked = checkRule(rule);
   const { rows } = await engine.query<{ slug: string; version_n: number; hash_new: string; written_at: string; row_md5: string; bytes: string | number; export_bytes: string | number }>(
     // scope: operator-only the owner's prune preview counts versions over the whole brain
-    `WITH v AS (
+    `WITH starts AS (${PAGE_STARTS} GROUP BY d.slug), v AS (
        SELECT v.slug, v.version_n, v.hash_new, v.source_id, v.written_at, v.written_by_principal, md5(j.text) AS row_md5,
               octet_length(v.body_snapshot) + octet_length(v.compiled_truth_snapshot::text) AS bytes, octet_length(j.text) AS export_bytes,
               row_number() OVER (PARTITION BY v.slug ORDER BY v.version_n DESC) AS rk,
-              row_number() OVER (PARTITION BY v.slug, v.written_by, v.written_by_principal, v.source_id ORDER BY v.version_n DESC) AS writer_rk
-         FROM page_versions v JOIN pages p ON p.slug = v.slug CROSS JOIN LATERAL (SELECT to_jsonb(v)::text AS text) j
+              row_number() OVER (PARTITION BY v.slug, v.written_by, v.written_by_principal, v.source_id ORDER BY v.version_n DESC) AS writer_rk,
+              COALESCE(v.version_n IN (st.n, st.n + 1), FALSE)
+                OR (${hasTableSql("facts", "v.body_snapshot")}
+                    AND row_number() OVER (PARTITION BY v.slug, ${hasTableSql("facts", "v.body_snapshot")} ORDER BY v.version_n DESC) = 1)
+                OR (${hasTableSql("takes", "v.body_snapshot")}
+                    AND row_number() OVER (PARTITION BY v.slug, ${hasTableSql("takes", "v.body_snapshot")} ORDER BY v.version_n DESC) = 1) AS row_proof
+         FROM page_versions v JOIN pages p ON p.slug = v.slug LEFT JOIN starts st ON st.slug = v.slug CROSS JOIN LATERAL (SELECT to_jsonb(v)::text AS text) j
         WHERE p.deleted_at IS NULL AND p.type <> 'atom')
      SELECT slug, version_n, hash_new, written_at::text AS written_at, row_md5, bytes, export_bytes FROM v
-      WHERE rk > COALESCE($1::int, 1) AND writer_rk > 1
+      WHERE rk > COALESCE($1::int, 1) AND writer_rk > 1 AND NOT row_proof
         AND ($2::timestamptz IS NULL OR written_at < $2::timestamptz)
         AND NOT (COALESCE(written_by_principal, 'operator') <> 'operator'
                  AND EXISTS (SELECT 1 FROM meeting_participant_sources ps WHERE ps.source_id = v.source_id))
@@ -316,12 +327,13 @@ export interface VersionRestore {
 function holdsSecret(row: Record<string, unknown>): boolean {
   const where = `page '${String(row.slug)}' version ${String(row.version_n)}`;
   try {
-    const body = typeof row.body_snapshot === "string" ? row.body_snapshot : "";
+    // A marker of the old, plain form is not a credential: the restore below has it restamped.
+    const body = typeof row.body_snapshot === "string" ? keyMarkers(row.body_snapshot) : "";
     if (guardSecrets(body, where).text !== body) return true;
-    const reason = typeof row.change_reason === "string" ? row.change_reason : "";
+    const reason = typeof row.change_reason === "string" ? keyMarkers(row.change_reason) : "";
     if (guardSecrets(reason, where).text !== reason) return true;
     const findings: SecretFinding[] = [];
-    const truth = row.compiled_truth_snapshot ?? {};
+    const truth = JSON.parse(keyMarkers(JSON.stringify(row.compiled_truth_snapshot ?? {}))) as unknown;
     return JSON.stringify(guardSecretsDeep(truth, where, findings)) !== JSON.stringify(truth);
   } catch {
     return true; // the guard refuses credentials outright
@@ -373,6 +385,8 @@ export async function restoreVersionPrune(engine: Engine, path: string): Promise
        ON CONFLICT (slug, version_n) DO NOTHING RETURNING slug, version_n`,
       [kept],
     );
+    // The rows go back byte for byte; the next start turns the plain markers they hold into keyed ones (marker-restamp.ts).
+    if (keyMarkers(kept) !== kept) await tx.query(`UPDATE secret_marker_key SET restamped_at = NULL`);
     // A version back in history is no longer a pruned one.
     await tx.query(
       `DELETE FROM page_version_pruned_hashes h USING unnest($1::text[], $2::int[]) AS r(slug, version_n)

@@ -259,7 +259,7 @@ export interface UnchangedSyncItem {
  * retries it and it counts as no error. A new version is read again.
  * It has no page; one that had a page is the adapter's to hold instead (it
  * keeps that page), and the engine holds it too when the stored row still
- * points at a page. Seeing it again clears an earlier failure or hold.
+ * points at a page, except generated code, whose page goes. Seeing it again clears an earlier failure or hold.
  */
 export interface SkippedSyncItem {
   externalId: string;
@@ -326,6 +326,12 @@ export type PageResult =
      */
     reconcile?: {
       prefix: string;
+      /**
+       * For ids that share no prefix (a mail thread's), and only then may
+       * `prefix` be empty: the connector whose pages are meant, and a part the
+       * item's version has to hold (the folder an Outlook conversation lies in).
+       */
+      within?: { connector: string; versionPart?: string };
       unseenSince: string;
       scopeRevision?: number;
       /** Where the listing's window began, when it did not ask for everything: an item last active before it was not asked about. */
@@ -1167,7 +1173,8 @@ class Run {
 
   /** Whether the next page of a stream reads old items. */
   private loadsOld(stream: string, cursor: string | null, page: number): boolean {
-    return this.deps.adapter.loadsOld?.(stream, cursor, page) ?? this.backfillingStreams.has(stream);
+    return this.deps.adapter.loadsOld?.(stream, cursor, page)
+      ?? this.backfillingStreams.has(stream);
   }
 
   /** The new part of every stream not read yet in this run. */
@@ -1264,7 +1271,7 @@ class Run {
         if (reconcile !== undefined) {
           const scope = reconcile.scopeRevision;
           const retired = await markUnseenMissing(
-            tx, this.account.id, reconcile.prefix, new Date(reconcile.unseenSince), this.date(), scope, reconcile.activeSince,
+            tx, this.account.id, reconcile.prefix, new Date(reconcile.unseenSince), this.date(), scope, reconcile.activeSince, reconcile.within,
           );
           this.countHeld(retired);
           if (scope !== undefined && retired > 0) await refreshHeldNotice(tx, this.account.id, this.date());

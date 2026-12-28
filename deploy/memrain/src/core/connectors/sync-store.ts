@@ -96,6 +96,13 @@ export function holdBackoffMs(failCount: number): number {
  * version or the owner's retry starts them over; a provider outage is no try.
  */
 export const HOLD_RETRY_MAX = 10;
+/**
+ * The code of a file or mail whose folder could not be read. That says nothing
+ * about the item, so it uses up no tries: it is asked for once a day until the
+ * folder answers. Its count stops at the first one that waits a day.
+ */
+const FOLDER_UNREAD = "folder_unread";
+const FOLDER_UNREAD_TRIES = ITEM_HOLD_AFTER + 2;
 
 const CODE_RE = /^[a-z0-9_]{1,40}$/;
 /** An error code fit to store as a hold reason; never one of the deletion states. */
@@ -453,7 +460,7 @@ export async function priorSkip(
 }
 
 /** Skips decided by the file's bytes alone: the same version always repeats them. */
-const CONTENT_SKIPS: ReadonlySet<string> = new Set(["extract_encrypted", "extract_empty", "export_too_large"]);
+const CONTENT_SKIPS: ReadonlySet<string> = new Set(["extract_encrypted", "extract_empty", "export_too_large", "generated_code"]);
 
 /** The reason an oversize skip records: the cap it was measured against, so a raised cap reads the file again. */
 export function oversizeSkipMessage(maxBytes: number): string {
@@ -484,7 +491,8 @@ export interface FailureOutcome {
  * drops an old hold (as in recordItemSettled, a version forgotten here is not
  * a new one to `retention_kept`). At `ITEM_HOLD_AFTER` the item is held with a back-off;
  * `holdNow` holds at once (a refusal no retry can change). `refused` leaves
- * the next try to the owner (HOLD_RETRY_MAX). An item marked left out loses
+ * the next try to the owner (HOLD_RETRY_MAX); FOLDER_UNREAD never uses its
+ * tries up. An item marked left out loses
  * the mark: what a run still fetches lies in a container it reads (a file
  * moved to another drive). Only `enrich_failed` comes after the item was
  * settled, outside the run's fence: a mark it finds is newer, and stands.
@@ -515,8 +523,11 @@ export async function recordItemFailure(
   const failCount = Number(r.rows[0]!.fail_count);
   if (f.holdNow !== true && failCount < ITEM_HOLD_AFTER) return { failCount, held: false };
   await engine.query(
-    `UPDATE connector_items SET held_reason = $3, held_until = $4, fail_count = GREATEST(fail_count, $5) WHERE account_id = $1 AND external_id = $2`,
-    [f.accountId, f.externalId, holdCode(f.code), new Date(f.now.getTime() + holdBackoffMs(failCount)).toISOString(), f.refused === true ? HOLD_RETRY_MAX : 0],
+    `UPDATE connector_items SET held_reason = $3, held_until = $4, fail_count = LEAST(GREATEST(fail_count, $5), $6) WHERE account_id = $1 AND external_id = $2`,
+    [
+      f.accountId, f.externalId, holdCode(f.code), new Date(f.now.getTime() + holdBackoffMs(failCount)).toISOString(), f.refused === true ? HOLD_RETRY_MAX : 0,
+      f.code === FOLDER_UNREAD ? FOLDER_UNREAD_TRIES : 2 ** 31 - 1,
+    ],
   );
   return { failCount, held: true };
 }
@@ -581,11 +592,14 @@ async function markDeleted(engine: Engine, accountId: string, externalIds: reado
  * (where the listing's window began), an item whose page was last active
  * before it was never asked about: retention decides about that one, and one
  * whose page age deleted already is gone for that reason, not at the provider.
+ * An empty prefix is taken only with `within`, which keeps the marks to the
+ * pages one connector wrote, and to versions that name one place.
  */
 export async function markUnseenMissing(
   engine: Engine, accountId: string, prefix: string, since: Date, now: Date, scopeRevision?: number, activeSince?: string,
+  within?: { connector: string; versionPart?: string },
 ): Promise<number> {
-  if (prefix === "" || Number.isNaN(since.getTime())) throw new Error("reconcile needs a prefix and a valid start time");
+  if ((prefix === "" && !within?.connector) || Number.isNaN(since.getTime())) throw new Error("reconcile needs a prefix and a valid start time");
   const r = await engine.query<{ external_id: string }>(
     // scope: operator-only the sync worker reads the pages of the one account it syncs
     `UPDATE connector_items SET deleted_upstream_at = $4, held_reason = '${MASS_DELETE}', held_until = NULL, ${markedOn("$5")}, scope_revision = $6
@@ -594,8 +608,12 @@ export async function markUnseenMissing(
         AND ($7::text IS NULL OR EXISTS (
           SELECT 1 FROM pages p WHERE p.slug = connector_items.page_slug
             AND (p.compiled_truth->>'last_activity_at' IS NULL OR p.compiled_truth->>'last_activity_at' >= $7::text)))
+        AND ($8::text IS NULL OR EXISTS (
+          SELECT 1 FROM pages p WHERE p.slug = connector_items.page_slug AND p.compiled_truth->>'connector' = $8::text))
+        AND ($9::text IS NULL OR strpos(external_version, $9::text) > 0)
       RETURNING external_id`,
-    [accountId, prefix, since.toISOString(), now.toISOString(), scopeRevision === undefined ? ABSENT : null, scopeRevision ?? null, activeSince ?? null],
+    [accountId, prefix, since.toISOString(), now.toISOString(), scopeRevision === undefined ? ABSENT : null, scopeRevision ?? null, activeSince ?? null,
+      within?.connector ?? null, within?.versionPart ?? null],
   );
   return r.rows.length;
 }
@@ -971,13 +989,13 @@ export async function postponeHeldItem(engine: Engine, accountId: string, extern
   return r.rows.length > 0;
 }
 
-/** Held items whose wait is over and whose tries are not spent, the longest waiting first. */
+/** Held items whose wait is over and whose tries are not spent, the longest waiting first; those that only wait for a folder come last. */
 export async function dueHeldItems(engine: Engine, accountId: string, now: Date): Promise<Array<{ externalId: string; version: string | null }>> {
   const r = await engine.query<{ external_id: string; external_version: string | null }>(
     `SELECT external_id, external_version FROM connector_items
       WHERE account_id = $1 AND held_reason IS NOT NULL AND NOT (held_reason = ANY($2::text[]))
         AND held_until <= $3 AND fail_count < ${HOLD_RETRY_MAX}
-      ORDER BY held_until, external_id`,
+      ORDER BY held_reason = '${FOLDER_UNREAD}', held_until, external_id`,
     [accountId, [...DELETION_STATES], now.toISOString()],
   );
   return r.rows.map((row) => ({ externalId: row.external_id, version: row.external_version }));

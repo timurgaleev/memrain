@@ -240,7 +240,8 @@ keeps what it carried. If you find a live credential in the brain:
    is kept in the secret store in the same transaction that writes the new
    version, and a page is rewritten only when putting each original back over
    its marker gives the stored text exactly. Older versions of those pages
-   keep what they held.
+   keep what they held. The whole-brain audit keeps the originals of pages and
+   their versions too when the connector key is loaded, but does not need it.
 
    A live page gets a new version written by `secrets-audit` and is mirrored
    into search again. Older versions are rewritten in place and stamped
@@ -266,6 +267,26 @@ keeps what it carried. If you find a live credential in the brain:
 Add a fingerprint to `MEMRAIN_SECRET_SCAN_ALLOW` only for a value you have
 confirmed is not a credential.
 
+### What a marker shows
+
+`[REDACTED:<kind>:k:<16 hex>]`. The digits are an HMAC of the value under a
+random key each brain makes for itself, so the same value gives the same
+marker inside one brain, and a reader cannot test guesses against it. The key
+is in the database (`secret_marker_key`) and no tool, page, `memrain export`
+or log shows it. That protects against people who read pages, not against
+someone who holds the whole database or a full copy of it: they hold the key
+too.
+
+Markers written before v0.52 had no `k:` and showed the first digits of the
+value's plain SHA-256, which let a reader guess a weak password. The first
+start of the new version rewrites them in the background, in pages, versions,
+search copies, facts and every other table, and goes on at the next start if
+it is stopped. Embeddings are kept and no page version is added. Files that
+left the database keep the old form: exports, earlier backups and snapshots,
+the audit files on disk. A weak password that stood behind an old marker in
+text others could read should be changed. Reveal, restore and `page_edit`
+accept a marker copied in the old form.
+
 ### Kept originals (the secret store)
 
 When a page write (`page_put`, `page_append`, `page_edit`, the CLI) replaces
@@ -274,8 +295,8 @@ a credential with its marker, the value it removed is kept in the
 (see above) and bound to its source and fingerprint. Without that key nothing
 is kept and the write goes ahead. Transcript ingest keeps them too. Values
 redacted before the store existed, and anything the whole-brain `memrain
-secrets audit --apply` redacts, were not kept and cannot be recovered; the
-transcript audit (`--transcripts --apply`) keeps what it redacts. Only a
+secrets audit --apply` redacted before v0.52, were not kept and cannot be
+recovered. Only a
 page's body, title and compiled truth are kept: a value redacted in a version's
 change reason, a timeline entry, a fact, a take, raw data or a link's context
 is gone for good. No log, receipt, response or ingest-log row

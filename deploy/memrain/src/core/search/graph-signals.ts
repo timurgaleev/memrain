@@ -36,7 +36,9 @@
  * calibration wave) are intentionally omitted here.
  */
 import type { Engine } from "../engine/interface.ts";
+import { PAGE_MIRROR_PATH_SQL } from "../page-index.ts";
 import { andSourceScope } from "../source-scope.ts";
+import { resolveDateBoundary } from "./filters.ts";
 
 /** Multiplier when in-set inbound links >= ADJACENCY_MIN_HITS. */
 export const ADJACENCY_BOOST = 1.05;
@@ -159,6 +161,8 @@ export interface GraphSignalsOpts {
    * link graph is considered, matching today's whole-brain behaviour.
    */
   sourceIds?: readonly string[];
+  /** The search's own `until`: a page dated after it lends no link. */
+  until?: string;
   /** Test seam: replaces the inline links query. */
   adjacencyFn?: (slugs: string[]) => Promise<Map<string, AdjacencyRow>>;
   /** Observability sink — called once with fire counts. */
@@ -210,6 +214,19 @@ export function sessionPrefix(slug: string): string | null {
 }
 
 /**
+ * Leave out links (alias l) from a page dated after `until`. The linking page's
+ * content date is asked, the axis `until` cuts hits on: a link row is written
+ * again on every save of its page, so its own time says nothing about its age.
+ */
+export function andLinkedBy(until: string | undefined, params: unknown[]): string {
+  if (!until) return "";
+  return ` AND NOT EXISTS (
+          SELECT 1 FROM pages p JOIN documents d ON d.source_path = (${PAGE_MIRROR_PATH_SQL})
+           WHERE p.slug = l.source_slug AND p.source_id = l.source_id
+             AND COALESCE(d.effective_date, d.updated_at) > $${params.push(resolveDateBoundary(until, "until"))}::text::timestamptz)`;
+}
+
+/**
  * Inline adjacency tally over the `links` table, restricted to the input
  * slug set's induced subgraph. `hits` = distinct in-set source_slugs linking
  * to each target (self-links excluded). Both endpoints must be live pages.
@@ -226,13 +243,14 @@ async function defaultAdjacency(
   engine: Engine,
   slugs: string[],
   sourceIds?: readonly string[],
+  until?: string,
 ): Promise<Map<string, AdjacencyRow>> {
   const result = new Map<string, AdjacencyRow>();
   if (slugs.length === 0) return result;
   // Tenant scope: count only in-source edges (`links.source_id`, mig047) so a
   // scoped caller never inherits another source's hub signal. No-op when unset.
   const params: unknown[] = [slugs];
-  const sourceFilter = andSourceScope("l.source_id", sourceIds, params);
+  const sourceFilter = andSourceScope("l.source_id", sourceIds, params) + andLinkedBy(until, params);
   const rows = await engine.query<{ to_slug: string; hits: number }>(
     `SELECT l.target_slug AS to_slug,
             COUNT(DISTINCT l.source_slug)::int AS hits
@@ -300,7 +318,7 @@ export async function applyGraphSignals(
   try {
     adjacency = opts.adjacencyFn
       ? await opts.adjacencyFn(uniqueSlugs)
-      : await defaultAdjacency(engine, uniqueSlugs, opts.sourceIds);
+      : await defaultAdjacency(engine, uniqueSlugs, opts.sourceIds, opts.until);
   } catch (err) {
     // Fail-open: leave results untouched. Session diversification also
     // skips (predictable all-or-nothing posture).

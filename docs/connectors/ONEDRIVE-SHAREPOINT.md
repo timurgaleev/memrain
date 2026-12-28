@@ -29,12 +29,15 @@ shares or deletes a file. Every request it sends to Microsoft Graph is a read.
 - **Left out without a trace:** folders, OneNote notebooks, images, audio,
   video and fonts.
 - **Skipped with a reason** (not a failure, not held, no notice): any other
-  file type (`unsupported_type`; `.zip` archives included), a
+  file type (`unsupported_type`; `.zip` archives included), minified or
+  generated code (`generated_code`; code a person wrote is read), a
   file over `MEMRAIN_FILE_EXTRACT_MAX_BYTES` (`oversize`), a file Microsoft
   flagged as malware (`malware`), and a password-protected or textless file
   (`extract_encrypted`, `extract_empty`; a scanned PDF has no text layer).
   Such a file cannot be read until it changes: it is not downloaded again
-  while it stays the same, and is read again as soon as it changes. A file
+  while it stays the same, and is read again as soon as it changes. Generated
+  code stored before 0.52.0 keeps its page; delete such a page by hand if you
+  do not want it. A file
   whose text starts past an extraction cap (`extract_cut_short`) is read again
   once the cap is raised and the listing names it, like an `oversize` one.
   When an

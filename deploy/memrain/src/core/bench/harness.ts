@@ -49,11 +49,8 @@ import {
   VOLUNTEER_MAX_PAGES_CAP,
   type VolunteeredPage,
 } from "../context/volunteer.ts";
-import {
-  extractCandidatesFromWindow,
-  type WindowTurn,
-} from "../context/entity-salience.ts";
-import { resolveEntitiesToPointers, type ResolveArm } from "../context/reflex.ts";
+import type { WindowTurn } from "../context/entity-salience.ts";
+import { resolveEntitiesToPointers, windowCandidates, type ResolveArm } from "../context/reflex.ts";
 import type { ScoredTurn } from "./push-metrics.ts";
 import type { PushFixture, FixtureTurn } from "./fixtures.ts";
 import { resetBrain } from "./reset.ts";
@@ -173,7 +170,7 @@ export async function runFixture(storage: Storage, fixture: PushFixture): Promis
     // Diagnosis only — mirrors volunteerContext's first two stages with its
     // own arguments so a silent turn can be told apart from a turn that never
     // reached the decision. Neither value feeds `scored` below.
-    const candidates = extractCandidatesFromWindow(window);
+    const candidates = await windowCandidates(storage, window, scope);
     const pointers = candidates.length
       ? await resolveEntitiesToPointers(storage, candidates, {
           maxPointers: VOLUNTEER_MAX_PAGES_CAP * 2,

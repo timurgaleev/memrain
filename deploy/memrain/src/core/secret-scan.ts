@@ -10,8 +10,8 @@
  * There is no bare "high entropy anywhere" rule: it would also catch hashes,
  * UUIDs and ids, which the brain is full of. The entropy gate only ever judges
  * the value of a `secret|token|password|api key` assignment. What is found is
- * reported by kind and a SHA-256 fingerprint — never by value — so an audit row
- * can say what was caught without re-storing it.
+ * reported by kind and a keyed fingerprint (secret-marker-key.ts) — never by
+ * value — so an audit row can say what was caught without re-storing it.
  *
  * Every pattern starts with a literal prefix or keyword and bounds its tail,
  * so a scan is linear in the text (tests/secret_scan*.test.ts measure it).
@@ -23,6 +23,7 @@ import { createHash } from "node:crypto";
 import { OperationError } from "./operation-error.ts";
 import type { Engine } from "./engine/interface.ts";
 import { logIngest } from "./ingest-log.ts";
+import { keyedFingerprint, keyMarkers, MARKER_FINGERPRINT, plainFingerprint } from "./secret-marker-key.ts";
 import { encodedCandidates, protectEncodedAllowlist } from "./secret-scan-encoded.ts";
 import { COOKIE_VALUE_MIN_CHARS, labeledEchoEligible, transcriptClaims, type DanglingForm, type TranscriptClaim } from "./secret-scan-transcript.ts";
 
@@ -46,7 +47,7 @@ export const TRANSCRIPT_ONLY_SCAN_VERSIONS: ReadonlySet<number> = new Set([7, 8,
 
 export interface SecretFinding {
   kind: string;
-  /** First 16 hex of the SHA-256 of the secret. */
+  /** As the marker shows it: `k:` and 16 hex, keyed (secret-marker-key.ts). */
   fingerprint: string;
 }
 
@@ -155,13 +156,32 @@ function assignmentHoldsValue(value: string): boolean {
 
 const ENTROPY_FLOOR = 3.5;
 
+const ASCII_COUNTS = new Uint32Array(128);
+
+/**
+ * How often each character occurs. One assignment can hold the next
+ * (`token%3Dtoken%3D…`), so a rejected value is judged again from every key in
+ * it, up to 4,095 characters each time. A map per character made 256 KB of that
+ * block the server for 2.6 s; ASCII counted in an array takes a tenth of it.
+ */
+function characterCounts(s: string): number[] {
+  ASCII_COUNTS.fill(0);
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code > 127) {
+      const counts = new Map<string, number>();
+      for (const ch of s) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+      return [...counts.values()];
+    }
+    ASCII_COUNTS[code]!++;
+  }
+  return [...ASCII_COUNTS].filter((n) => n > 0);
+}
+
 /** Shannon entropy in bits per character. */
-export function shannonEntropy(s: string): number {
-  if (s.length === 0) return 0;
-  const counts = new Map<string, number>();
-  for (const ch of s) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+export function shannonEntropy(s: string, counts: readonly number[] = characterCounts(s)): number {
   let bits = 0;
-  for (const n of counts.values()) {
+  for (const n of counts) {
     const p = n / s.length;
     bits -= p * Math.log2(p);
   }
@@ -175,7 +195,8 @@ export function shannonEntropy(s: string): number {
  */
 export function correctedEntropy(s: string): number {
   if (s.length === 0) return 0;
-  return shannonEntropy(s) + (new Set(s).size - 1) / (2 * s.length * Math.LN2);
+  const counts = characterCounts(s);
+  return shannonEntropy(s, counts) + (counts.length - 1) / (2 * s.length * Math.LN2);
 }
 
 /** Machine-minted secrets carry digits; counters and ids are all digits. */
@@ -379,7 +400,7 @@ const ECHO_MAX_VALUES = 64;
 const ECHO_MAX_TRANSCRIPT_VALUES = 32;
 const TRANSCRIPT_KINDS: ReadonlySet<string> = new Set<TranscriptClaim["kind"]>(["cookie-header", "netrc-password", "labeled-credential"]);
 /** A marker this scanner wrote; the echo pass never matches inside one. */
-const MARKER = /\[REDACTED:[a-z0-9-]{1,64}:[0-9a-f]{16}\]/g;
+const MARKER = new RegExp(String.raw`\[REDACTED:[a-z0-9-]{1,64}:${MARKER_FINGERPRINT}\]`, "g");
 
 const PEM_OPEN = "-----BEGIN ";
 /** A key block is never larger; past this, an unclosed header is not a key. */
@@ -391,8 +412,9 @@ function sha256Hex(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
 }
 
+/** The fingerprint a marker shows for this value. */
 export function fingerprintSecret(value: string): string {
-  return sha256Hex(value).slice(0, 16);
+  return keyedFingerprint(plainFingerprint(value));
 }
 
 /** Replace every PEM private-key block, header to footer, with `mark(block)`. */
@@ -494,7 +516,7 @@ export function sweepEchoes(text: string, echo: EchoDictionary, findings: Secret
   return parts.join("");
 }
 
-const MARKER_WHOLE = /^\[REDACTED:[a-z0-9-]{1,64}:[0-9a-f]{16}\]$/;
+const MARKER_WHOLE = new RegExp(String.raw`^\[REDACTED:[a-z0-9-]{1,64}:${MARKER_FINGERPRINT}\]$`);
 
 /**
  * A marker's own `…-token:<fingerprint>]` tail reads as an assignment, so a
@@ -508,9 +530,11 @@ function insideMarker(text: string, offset: number, length: number): boolean {
   return open !== -1 && MARKER_WHOLE.test(text.slice(from + open, end + 1));
 }
 
+/** `allow` holds SHA-256 prefixes and the keyed fingerprints markers show. */
 function isAllowed(hex: string, allow: ReadonlySet<string>): boolean {
+  if (allow.size === 0) return false;
   for (const prefix of allow) if (prefix.length >= 16 && hex.startsWith(prefix)) return true;
-  return false;
+  return allow.has(keyedFingerprint(hex.slice(0, 16)));
 }
 
 function redactEncoded(
@@ -555,8 +579,8 @@ function redactEncoded(
 /**
  * Find credentials in `text` and replace each with a marker naming its kind
  * and fingerprint, then replace bare echoes of the keyword-anchored values.
- * `allow` holds hex prefixes (16 to 64) of the SHA-256 of values to leave in
- * place.
+ * `allow` holds what names the values to leave in place: hex prefixes (16 to
+ * 64) of their SHA-256, or the fingerprint a marker shows.
  */
 export function scanSecrets(text: string, allow: ReadonlySet<string> = new Set(), opts: ScanOptions = {}): SecretScanResult {
   const findings: SecretFinding[] = [];
@@ -565,7 +589,7 @@ export function scanSecrets(text: string, allow: ReadonlySet<string> = new Set()
   const claim = (kind: string, value: string, echoRule?: Pattern["echo"]): string | null => {
     const hex = sha256Hex(value);
     if (isAllowed(hex, allow)) return null;
-    const fingerprint = hex.slice(0, 16);
+    const fingerprint = keyedFingerprint(hex.slice(0, 16));
     findings.push({ kind, fingerprint });
     recordOriginal(kind, fingerprint, value);
     if (echo && echoRule) addEcho(echo, echoRule.pick ? echoRule.pick(value) : value, kind, echoRule.min);
@@ -727,11 +751,11 @@ export function allowedFingerprints(): Set<string> {
   const allow = new Set<string>();
   for (const entry of (process.env.MEMRAIN_SECRET_SCAN_ALLOW ?? "").split(",")) {
     const s = entry.trim().toLowerCase();
-    if (/^[0-9a-f]{16,64}$/.test(s)) allow.add(s);
+    if (/^(?:k:[0-9a-f]{16}|[0-9a-f]{16,64})$/.test(s)) allow.add(s);
     else if (/^[0-9a-f]{12}$/.test(s) && !warnedShortAllow) {
       warnedShortAllow = true;
       console.warn(
-        "MEMRAIN_SECRET_SCAN_ALLOW: 12-hex fingerprints are ignored; allow the 16-hex fingerprint the redaction marker shows instead.",
+        "MEMRAIN_SECRET_SCAN_ALLOW: 12-hex fingerprints are ignored; allow the fingerprint the redaction marker shows (k: and 16 hex) instead.",
       );
     }
   }
@@ -753,6 +777,8 @@ export interface GuardOptions {
  *   redact (default) — store the marked text;
  *   flag             — store it unchanged, but still report what was found;
  *   reject           — refuse the write.
+ * A marker of the old, plain form in the text (a client's earlier copy, an
+ * import) is stored keyed under every disposition.
  */
 export function guardSecrets(text: string, where: string, opts: GuardOptions = {}): SecretScanResult {
   const allow = allowedFingerprints();
@@ -763,10 +789,10 @@ export function guardSecrets(text: string, where: string, opts: GuardOptions = {
     preserveLines: opts.preserveLines === true,
     ...(opts.transcriptRules === true ? { transcriptRules: true, leadingDangling: opts.leadingDangling ?? null } : {}),
   });
-  if (scanned.findings.length === 0) return { text, findings: [] };
+  if (scanned.findings.length === 0) return { text: keyMarkers(text), findings: [] };
   const disposition = secretDisposition();
   if (disposition === "reject") throw new SecretRejectedError(where, scanned.findings);
-  return disposition === "flag" ? { text, findings: scanned.findings } : scanned;
+  return { text: keyMarkers(disposition === "flag" ? text : scanned.text), findings: scanned.findings };
 }
 
 /**
@@ -829,7 +855,9 @@ function guardDeep(value: unknown, where: string, findings: SecretFinding[], ech
   if (value !== null && typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
-      out[guardDeep(k, where, findings, echo) as string] =
+      const key = guardDeep(k, where, findings, echo) as string;
+      // The same marker as a key in both forms: the old one stays, or one of the two values is lost.
+      out[key !== k && key === keyMarkers(k) && Object.hasOwn(value, key) ? k : key] =
         typeof v === "string" && AUTH_HEADER_KEY.test(k) ? guardHeaderValue(v, where, findings, echo) : guardDeep(v, where, findings, echo);
     }
     return out;
@@ -928,7 +956,7 @@ export async function auditSecrets(
   });
 }
 
-/** `aws-access-key:1a2b3c4d5e6f7a8b, private-key:…` — for audit rows and errors. */
+/** `aws-access-key:k:1a2b3c4d5e6f7a8b, private-key:…` — for audit rows and errors. */
 export function describeFindings(findings: SecretFinding[]): string {
   return findings.map((f) => `${f.kind}:${f.fingerprint}`).join(", ");
 }

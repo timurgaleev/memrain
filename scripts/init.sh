@@ -371,6 +371,7 @@ bucket  = \"${TFSTATE_BUCKET}\"
 key     = \"${TFSTATE_KEY}\"
 region  = \"${TFSTATE_REGION}\"
 encrypt = true
+use_lockfile = true
 profile = \"${AWS_PROFILE}\"
 "
 

@@ -147,11 +147,12 @@ describe("connectors facts --enable", () => {
     expect(await runConnectorFacts({ accountId: B, storage, env: SAFE_ENV, json: true })).toBe(0);
     const est = lastJson() as { eligible_pages: number; pages_per_day_last7: number; est_usd_worst: number; model: string };
     expect(est).toMatchObject({ eligible_pages: 1, pages_per_day_last7: 0.14 });
-    // One window: seven answers at the output cap, and two slot calls of ten facts each.
+    // One window: seven answers at the output cap, two retries that list the facts of a cut answer (one cap at most),
+    // and two slot calls of ten facts each.
     const answers = costUsd(est.model, { inputTokens: 0, outputTokens: 7 * 4000 });
     const slots = costUsd(est.model, { inputTokens: 2 * slotTagWorstCase().inputTokens, outputTokens: 2 * slotTagWorstCase().outputTokens });
     expect(est.est_usd_worst).toBeGreaterThan(answers + slots);
-    expect(est.est_usd_worst).toBeLessThan(answers + slots + costUsd(est.model, { inputTokens: 5 * 2_000, outputTokens: 0 }));
+    expect(est.est_usd_worst).toBeLessThan(answers + slots + costUsd(est.model, { inputTokens: 5 * 2_000 + 2 * 4_000, outputTokens: 0 }));
   });
 
   it("refuses a cap outside (0, 20] and an --apply with nothing to apply", async () => {

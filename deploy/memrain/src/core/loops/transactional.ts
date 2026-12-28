@@ -64,6 +64,9 @@ export interface TransactionalCleanup {
   byType: Array<{ loop_type: string; count: number; examples: TransactionalExample[] }>;
 }
 
+/** SQL: an open read-out mail loop of a type automated mail opens none of ($3), not brought back by the owner. */
+const OPEN_TRANSACTIONAL_SQL = `status = 'open' AND detector = 'llm_extract' AND kind = 'mail' AND loop_type = ANY($3::text[]) AND kept_at IS NULL`;
+
 /**
  * Close the open read-out commitment_owed_to_me and decision_pending loops of
  * automated mail threads, in one source or every source. A dry run writes
@@ -100,9 +103,6 @@ export async function cleanupTransactional(engine: Engine, opts: { sourceId?: st
   );
   return { closed: closed.rows.length, byType };
 }
-
-/** SQL: an open read-out mail loop of a type automated mail opens none of ($3), not brought back by the owner. */
-const OPEN_TRANSACTIONAL_SQL = `status = 'open' AND detector = 'llm_extract' AND kind = 'mail' AND loop_type = ANY($3::text[]) AND kept_at IS NULL`;
 
 /**
  * A thread seen as automated now (a label it gained, a newer message): close

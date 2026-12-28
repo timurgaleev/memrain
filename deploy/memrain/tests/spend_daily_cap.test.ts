@@ -4,8 +4,8 @@
  * Locks: with no cap configured nothing is held and nothing refused; the brain
  * cap counts every spender and refuses system calls too; the cycle cap counts
  * and binds only calls under a phase; racing calls never book past a cap; an
- * unpriced model is refused under a cap; and an accounting failure lets the
- * call through unheld. The race is run once more on real Postgres connections
+ * unpriced model is refused under a cap; and an accounting failure stops
+ * background work while a call a person waits for goes out unheld. The race is run once more on real Postgres connections
  * when MEMRAIN_TEST_POSTGRES_URL is set (PGLite serializes transactions).
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
@@ -26,12 +26,19 @@ import {
   isBudgetRefusal,
   isDailyCapRefusal,
   isRolloverDailyCapRefusal,
+  runInWallet,
+  runUnderHold,
   runWithSpendClient,
   runWithSpendTags,
   setSpendLedgerEngine,
   trackedInvoke,
   worstCaseUsd,
+  type WalletRefusal,
 } from "../src/core/budget.ts";
+import { registerHandler } from "../src/core/jobs/handlers.ts";
+import { Queue } from "../src/core/jobs/queue.ts";
+import { Worker } from "../src/core/jobs/worker.ts";
+import { checkSpendWallet } from "../src/core/spend-notice.ts";
 
 const HAIKU = "eu.anthropic.claude-haiku-4-5-20251001-v1:0";
 /** Worst case $0.02 at Haiku's $5/1M output rate. */
@@ -202,16 +209,65 @@ describe("the brain-wide cap", () => {
     expect(isDailyCapRefusal(err)).toBe(true);
   });
 
-  it("lets the call through unheld when the accounting query fails", async () => {
-    process.env.MEMRAIN_DAILY_BUDGET_USD = "0";
+  it("stops background work when the client's cap cannot be read, and notes a call a person waits for", async () => {
     const real = storage.engine();
-    const broken = new Proxy(real, {
+    setSpendLedgerEngine(new Proxy(real, {
       get(target, prop, receiver) {
-        if (prop === "transaction") return () => Promise.reject(new Error("db down"));
-        return Reflect.get(target, prop, receiver);
+        if (prop !== "query") return Reflect.get(target, prop, receiver);
+        return (sql: string, params?: unknown[]) =>
+          sql.includes("FROM oauth_clients WHERE client_id") ? Promise.reject(new Error("db hiccup")) : real.query(sql, params as never);
       },
-    }) as Engine;
-    setSpendLedgerEngine(broken);
+    }) as Engine);
+    let sent = 0;
+    const call = () => runWithSpendClient({ clientId: "lookup-fails" }, () => trackedInvoke(TWO_CENTS, async (m) => { sent++; ok(m); }));
+    const err = await runWithSpendTags({ jobId: "job-1" }, call).catch((x: unknown) => x);
+    expect(sent).toBe(0);
+    expect((err as WalletRefusal).scope).toBe("accounting");
+    await call();
+    expect(sent).toBe(1);
+    expect((await checkSpendWallet(real, {})).detail).toMatch(/\d+ call\(s\) a person waited for went out uncounted/);
+  });
+
+  /** Holds cannot be written; everything else works. */
+  const noHolds = (): Engine => new Proxy(storage.engine(), {
+    get(target, prop, receiver) {
+      if (prop === "transaction") return () => Promise.reject(new Error("db down"));
+      return Reflect.get(target, prop, receiver);
+    },
+  }) as Engine;
+
+  it("stops background work when the hold cannot be written, and lets the work be retried", async () => {
+    process.env.MEMRAIN_DAILY_BUDGET_USD = "10";
+    setSpendLedgerEngine(noHolds());
+    let sent = 0;
+    for (const tags of [{ phase: "concepts" }, { jobId: "job-1" }]) {
+      const err = await runWithSpendTags(tags, () => trackedInvoke(TWO_CENTS, async (m) => { sent++; ok(m); }))
+        .catch((x: unknown) => x);
+      expect(isDailyCapRefusal(err)).toBe(true);
+      expect((err as WalletRefusal).scope).toBe("accounting");
+    }
+    expect(sent).toBe(0);
+
+    registerHandler("unheld_probe", async () => { await trackedInvoke(TWO_CENTS, async (m) => { sent++; ok(m); }); return {}; });
+    const queue = new Queue(storage.engine());
+    const job = await queue.enqueue({ kind: "unheld_probe" });
+    await new Worker(queue).drainOnce();
+    expect(sent).toBe(0);
+    expect((await queue.get(job.id))?.status).toBe("pending");
+  });
+
+  it("answers a turn whose whole cost was counted when it began, on a job's channel too", async () => {
+    process.env.MEMRAIN_DAILY_BUDGET_USD = "10";
+    setSpendLedgerEngine(noHolds());
+    let sent = 0;
+    await runWithSpendTags({ jobId: "chat-turn" }, () => runInWallet({ role: "chat", requiresBrainCap: true, runCapUsd: 1 }, () =>
+      runUnderHold("turn-hold", () => trackedInvoke(TWO_CENTS, async (m) => { sent++; ok(m); }))));
+    expect(sent).toBe(1);
+  });
+
+  it("lets a call a person waits for through unheld, and doctor says so", async () => {
+    process.env.MEMRAIN_DAILY_BUDGET_USD = "0";
+    setSpendLedgerEngine(noHolds());
     const warn = console.warn;
     console.warn = () => {};
     let sent = false;
@@ -225,6 +281,9 @@ describe("the brain-wide cap", () => {
     }
     expect(sent).toBe(true);
     expect(await holds()).toEqual([]);
+    const doctor = await checkSpendWallet(storage.engine(), {});
+    expect(doctor.status).toBe("warn");
+    expect(doctor.detail).toMatch(/\d+ call\(s\) a person waited for went out uncounted/);
   });
 });
 

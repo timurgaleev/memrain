@@ -96,6 +96,36 @@ describe("worker shutdown drain", () => {
     expect(next?.claimGeneration).toBe(2);
   });
 
+  // Value: protects=two workers never run one job at once over a restart; fails_when=the lock is freed while an aborted handler still writes; why_new=the wedge above never ends; seam=none
+  it("frees the worker lock only once the aborted handler has ended", async () => {
+    const seen: number[] = [];
+    let entered!: () => void;
+    const running = new Promise<void>((r) => (entered = r));
+    registerHandler("slow-stop", async (_payload, ctx) => {
+      entered();
+      await new Promise<void>((r) => ctx.signal!.addEventListener("abort", () => r(), { once: true }));
+      await new Promise((r) => setTimeout(r, 200));
+      seen.push(await lockRows());
+      return {};
+    });
+    await queue.enqueue({ kind: "slow-stop", id: "s" });
+    const worker = newWorker(50);
+    worker.start();
+    await running;
+    await worker.stop();
+    expect(seen).toEqual([1]);
+    expect(await lockRows()).toBe(0);
+  });
+
+  // Value: protects=the reason a job failed before survives a restart; fails_when=the hand-back writes its own word over it; why_new=no test handed back a job with an earlier error; seam=none
+  it("keeps the error of an earlier attempt when it hands the job back", async () => {
+    await queue.enqueue({ kind: "retry", id: "r", maxRetries: 3 });
+    const claimed = (await queue.claim())!;
+    await storage.engine().query(`UPDATE jobs SET last_error = 'mail server refused' WHERE id = 'r'`);
+    expect(await queue.releaseForShutdown("r", claimed.claimGeneration)).toBe(true);
+    expect((await queue.get("r"))?.lastError).toBe("mail server refused");
+  });
+
   it("lets a job that finishes inside the drain window complete normally", async () => {
     const entered = handlerThatSignals(
       "quick",

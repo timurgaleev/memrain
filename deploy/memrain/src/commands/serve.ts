@@ -1,7 +1,8 @@
 /**
  * `memrain serve --http --host H --port N` — starts the HTTP daemon.
  *
- * Loads config (created by `init`), opens PGLite, starts the server,
+ * Loads config (created by `init`), answers 503 until the database is there
+ * and the start is through (waitForDatabase), starts the server,
  * registers SIGINT/SIGTERM for graceful shutdown.
  */
 import { assertNotWrapped } from "../core/startup-guard.ts";
@@ -60,7 +61,11 @@ import {
   startGoodBootWatch,
   type BootRecord,
 } from "../core/settings-boot.ts";
-import { probeLiveness } from "../http/health.ts";
+import { probeLiveness, startWaitingServer } from "../http/health.ts";
+import { restampMarkersInBackground } from "../core/marker-restamp.ts";
+import type { Engine } from "../core/engine/interface.ts";
+import { withDirectEngine } from "../core/engine/direct.ts";
+import { isDbAwayError } from "../core/retry.ts";
 
 const MAX_JOB_CONCURRENCY = 8;
 const DEFAULT_JOB_CONCURRENCY = 4;
@@ -187,6 +192,33 @@ export async function bootTokenSweep(
   }
 }
 
+/** Pauses between connection tries while the database is away; the last one repeats. */
+const DB_WAIT_MS = [1_000, 2_000, 4_000, 8_000, 15_000];
+
+/**
+ * Wait until the database answers, and the direct URL too behind a pooler.
+ * Only a database that is not there is waited for: a refused login, a missing
+ * database or a TLS refusal throws, and so does everything after this.
+ */
+export async function waitForDatabase(engine: Engine, sleep: (ms: number) => Promise<void> = Bun.sleep): Promise<void> {
+  for (let tries = 0; ; tries++) {
+    try {
+      await engine.ready();
+      await withDirectEngine(engine, (direct) => direct.ready());
+      if (tries > 0) console.error("[memrain] the database answers; starting");
+      return;
+    } catch (e) {
+      if (engine.kind !== "postgres" || !isDbAwayError(e)) throw e;
+      // About every five minutes once the pauses are at their longest.
+      if (tries % 20 === 0) {
+        const code = (e as { code?: unknown } | null)?.code;
+        console.error(`[memrain] no database answers (${typeof code === "string" ? code : "connection failed"}); /health says db_unavailable, trying again until it does`);
+      }
+      await sleep(DB_WAIT_MS[Math.min(tries, DB_WAIT_MS.length - 1)]!);
+    }
+  }
+}
+
 export async function runServe(opts: ServeOptions): Promise<void> {
   assertNotWrapped();
   const watchdogMs = eventLoopWatchdogMs();
@@ -214,6 +246,13 @@ export async function runServe(opts: ServeOptions): Promise<void> {
   // (pglite vs postgres) per database.type. The legacy { dbPath: ... }
   // shape forced PGLite even when config said postgres.
   const storage = new Storage(config);
+  const waiting = startWaitingServer(opts.host, opts.port);
+  // Until the start is through nothing is in flight that a stop could cut.
+  const stopEarly = () => process.exit(0);
+  process.on("SIGINT", stopEarly);
+  process.on("SIGTERM", stopEarly);
+  await waitForDatabase(storage.engine());
+  waiting.starting();
   // Count this boot before the stored settings apply; after two failed boots
   // the last known-good settings apply instead (core/settings-boot.ts).
   let boot: BootRecord = { safeMode: false, attempts: 0, rows: null, revision: null };
@@ -399,11 +438,14 @@ export async function runServe(opts: ServeOptions): Promise<void> {
         "for local use). The bootstrap token and magic links work regardless.",
     );
   }
+  waiting.stop();
   const server = startServer(serverOpts);
   const { worker, cycle } = startBackgroundWork(storage, config, quiescence);
   completePendingRestarts(storage.engine())
     .then((ids) => { if (ids.length > 0) console.log(`[memrain] restart completed (${ids.length} request${ids.length === 1 ? "" : "s"})`); })
     .catch((e: unknown) => console.error("[memrain] restart bookkeeping failed:", e instanceof Error ? e.message : e));
+  // Redaction markers from before they were keyed; nothing to do once a run finished.
+  if (!quiescence.maintenance) void restampMarkersInBackground(storage.engine());
   // Good once up, every background loop that runs here has ticked, and /health held ok for 60 s.
   const goodBoot = startGoodBootWatch(storage.engine(), boot, async () => ({
     healthy: (await probeLiveness(storage)).status === 200,
@@ -433,6 +475,8 @@ export async function runServe(opts: ServeOptions): Promise<void> {
       closeStorage: () => storage.close(),
     }, { restart }, (code) => process.exit(code));
   };
+  process.off("SIGINT", stopEarly);
+  process.off("SIGTERM", stopEarly);
   process.on("SIGINT", () => shutdown("SIGINT"));
   process.on("SIGTERM", () => shutdown("SIGTERM"));
 

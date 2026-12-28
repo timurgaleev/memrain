@@ -15,6 +15,7 @@
  * provided their number is `expect_matches` (default 1).
  */
 import { OperationError, type PublicErrorEnvelope } from "./operation-error.ts";
+import { keyMarkers } from "./secret-marker-key.ts";
 import { FENCE_BRANDS, fenceMarkers, type FenceKind } from "./fence-shared.ts";
 import { findSections } from "./page-window.ts";
 
@@ -165,10 +166,14 @@ function occurrences(haystack: string, needle: string): number[] {
   return found;
 }
 
-/** Apply the edits in order, all or nothing. Returns the new body. */
+/**
+ * Apply the edits in order, all or nothing. Returns the new body. A redaction
+ * marker matches in its old and its keyed form, whichever the caller was shown.
+ */
 export function applyPageEdits(body: string, edits: readonly PageEdit[]): string {
-  let segments = bodySegments(body);
-  edits.forEach((edit, index) => {
+  let segments = bodySegments(keyMarkers(body));
+  edits.forEach((given, index) => {
+    const edit: PageEdit = "heading" in given ? given : { ...given, old_text: keyMarkers(given.old_text) };
     const whole = segments.map((s) => s.text).join("");
     if ("heading" in edit) {
       const replaced = replaceSections(whole, edit, index);
@@ -305,7 +310,8 @@ function sameFences(before: string, after: string): boolean {
  * fence as the ledger's new truth. Refuse instead of changing a fence.
  */
 export function assertScanKeptFences(edited: string, scanned: string): void {
-  if (scanned === edited || sameFences(edited, scanned)) return;
+  // The scan also turns a marker of the old form into the keyed one: that is no credential in the fence.
+  if (scanned === edited || sameFences(keyMarkers(edited), scanned)) return;
   throw new PageEditError(
     "edit_protected_span",
     "page_edit: the page holds a credential inside a facts or takes fence, which an edit cannot rewrite",

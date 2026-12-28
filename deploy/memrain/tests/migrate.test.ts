@@ -10,6 +10,7 @@
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import {
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -193,6 +194,31 @@ describe("runMigrations (PGLite engine)", () => {
     );
     expect(rows.rows).toEqual([{ id: 1, name: "initial" }]);
     await engine.close();
+  });
+});
+
+describe("what a migration says", () => {
+  it("is logged on an upgrade, without the server's own already-exists lines", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "memrain-mig-notice-"));
+    const e = new PGliteEngine({ dbPath: join(dir, "db") });
+    const said: string[] = [];
+    const real = console.error;
+    try {
+      mkdirSync(join(dir, "m"));
+      writeFileSync(join(dir, "m", "001_first.sql"), "CREATE TABLE t (id INT); DO $$ BEGIN RAISE NOTICE 'first run'; END $$;");
+      await e.ready();
+      console.error = (line: string) => void said.push(line);
+      await runMigrations(e, join(dir, "m"));
+      expect(said).toEqual([]);
+      writeFileSync(join(dir, "m", "002_second.sql"),
+        "CREATE TABLE IF NOT EXISTS t (id INT); DO $$ BEGIN RAISE NOTICE 'repaired % row(s)', 3; RAISE WARNING 'role lacks a right'; END $$;");
+      await runMigrations(e, join(dir, "m"));
+      expect(said).toEqual(["[memrain] migration 2: repaired 3 row(s)", "[memrain] migration 2: role lacks a right"]);
+    } finally {
+      console.error = real;
+      await e.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

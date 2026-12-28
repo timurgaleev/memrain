@@ -35,6 +35,7 @@ import { reconcileUnownedMirrors } from "./page-mirror-adoption.ts";
 import { mirrorPageSlugSql } from "./model-read-opt-out.ts";
 import { lockPageSlugs } from "./pages.ts";
 import type { Engine } from "./engine/interface.ts";
+import { phaseFenceCheck } from "./cycle/phase-context.ts";
 
 const SYNTHESIZED_SLUG_PATTERN = "^(?:atoms|concepts|patterns|reflections|synthesis|drafts/think|drift-reports)/";
 const SYNTHESIZED_SLUG = new RegExp(SYNTHESIZED_SLUG_PATTERN);
@@ -419,6 +420,7 @@ export async function reconcilePageMirrors(
   );
   for (const p of stale.rows) {
     result.scanned++;
+    await phaseFenceCheck();
     try {
       const r = await indexPageIntoSearch(
         storage,
@@ -492,6 +494,7 @@ export async function reconcilePageMirrors(
     if (fresh) continue;
     truthBudget--;
     result.scanned++;
+    await phaseFenceCheck();
     try {
       const r = await indexPageTruthIntoSearch(
         storage,
@@ -539,6 +542,7 @@ export async function reconcilePageMirrors(
     [limit],
   );
   for (const o of [...orphans.rows, ...truthOrphans.rows]) {
+    await phaseFenceCheck();
     try {
       const r = await removeDocument(storage, o.source_path, async (tx) => {
         // The page may be back since the list was read (restored, or written again).

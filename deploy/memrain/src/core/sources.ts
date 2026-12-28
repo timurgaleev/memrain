@@ -207,24 +207,30 @@ export interface UpdateSourceOptions {
  * for files, never for both: a source that becomes a file source, or stops
  * being one, turns its accounts' switches off in the same transaction, so no
  * agreement to read one covers the other. The accounts are locked before the
- * source, the order setConnectorFacts and a reconnect take them in.
+ * source, the order setConnectorFacts and a reconnect take them in. An account
+ * connected between the two locks would be locked after the source, so the
+ * change starts over with it; none can be connected while the source is locked.
  */
 async function changingKind<T>(engine: Engine, id: string, kind: string, write: (tx: Engine) => Promise<T>): Promise<T> {
-  return engine.transaction(async (tx) => {
-    // scope: operator-only the accounts of the one source being changed
-    await tx.query(`SELECT id FROM connector_accounts WHERE source_id = $1 ORDER BY id FOR UPDATE`, [id]);
-    const before = (await tx.query<{ kind: string }>(`SELECT kind FROM sources WHERE id = $1`, [id])).rows[0];
-    const written = await write(tx);
-    if (before && (before.kind === "drive") !== (kind === "drive")) {
-      // After the write, so an account connected and turned on since the lock above is turned off too.
-      await tx.query(
-        // scope: operator-only the accounts of the one source being changed
-        `UPDATE connector_accounts SET facts_extraction = FALSE, updated_at = now() WHERE source_id = $1 AND facts_extraction`,
-        [id],
-      );
-    }
-    return written;
-  });
+  for (;;) {
+    const done = await engine.transaction(async (tx) => {
+      // scope: operator-only the accounts of the one source being changed
+      const accounts = (lock: string) => tx.query<{ id: string }>(`SELECT id::text AS id FROM connector_accounts WHERE source_id = $1 ORDER BY id ${lock}`, [id]);
+      const locked = (await accounts("FOR UPDATE")).rows.length;
+      const before = (await tx.query<{ kind: string }>(`SELECT kind FROM sources WHERE id = $1 FOR UPDATE`, [id])).rows[0];
+      if ((await accounts("")).rows.length > locked) return null;
+      const written = await write(tx);
+      if (before && (before.kind === "drive") !== (kind === "drive")) {
+        await tx.query(
+          // scope: operator-only the accounts of the one source being changed
+          `UPDATE connector_accounts SET facts_extraction = FALSE, updated_at = now() WHERE source_id = $1 AND facts_extraction`,
+          [id],
+        );
+      }
+      return { written };
+    });
+    if (done !== null) return done.written;
+  }
 }
 
 export async function updateSource(
@@ -380,12 +386,21 @@ export async function deleteSource(
   // locked for the check-and-delete so a token minted mid-way cannot slip past.
   try {
     return await engine.transaction(async (tx) => {
+      // The source before the grant tables, as a new key takes them (holdGrantSources).
+      await tx.query(`SELECT 1 FROM sources WHERE id = $1 FOR UPDATE`, [id]);
       await tx.query(
         `LOCK TABLE oauth_clients, oauth_tokens, oauth_codes, oauth_enrollments, access_tokens IN SHARE ROW EXCLUSIVE MODE`,
       );
       if (Object.keys(await sourceReferences(tx, id)).length > 0) return false;
       const r = await tx.query<{ id: string }>(`DELETE FROM sources WHERE id = $1 RETURNING id`, [id]);
-      return r.rows.length > 0;
+      if (r.rows.length === 0) return false;
+      // No foreign key covers these, so a new source with this id would inherit their rows.
+      await tx.query(`DELETE FROM fact_withdrawals WHERE source_id = $1`, [id]);
+      await tx.query(`DELETE FROM ingest_log WHERE source_id = $1`, [id]);
+      await tx.query(`DELETE FROM slug_aliases WHERE source_id = $1`, [id]);
+      await tx.query(`DELETE FROM synth_contradictions WHERE source_id = $1`, [id]);
+      await tx.query(`DELETE FROM take_nudge_log WHERE source_id = $1`, [id]);
+      return true;
     });
   } catch (err) {
     if ((err as { code?: string })?.code === FOREIGN_KEY_VIOLATION) return false;
@@ -498,7 +513,10 @@ export async function loadRereadGuard(
       return {
         ok: false,
         canonical: path,
-        reason: `document belongs to source ${rowOwner ?? "(none)"}, the file to ${owner ?? "(none)"}`,
+        // Same folder, two spellings: only the operator can say which one the source should carry.
+        reason: stored === null && rowOwner === null && owner !== null
+          ? `source ${owner} is registered under another spelling of this folder (a symlink); give it the spelling the sweep walks: memrain sources update --path-prefix <folder> ${owner}`
+          : `document belongs to source ${rowOwner ?? "(none)"}, the file to ${owner ?? "(none)"}`,
       };
     }
     if (stored && stored.sourceId === null && owner !== null && stored.lastIndexedMtime === null) {

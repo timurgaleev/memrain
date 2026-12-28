@@ -123,6 +123,14 @@ def test_gitleaks_push_ranges_are_never_superseded():
     assert 'RANGE="--all"' in runs
 
 
+def test_every_workflow_runs_the_bun_of_the_runtime_image():
+    image = (REPO_ROOT / "deploy" / "memrain" / "Dockerfile").read_text()
+    versions = set(re.findall(r"oven/bun:([0-9.]+)", image))
+    for path in WORKFLOW_PATHS:
+        versions.update(re.findall(r"bun-version: *\"?([^\"\s]+)", path.read_text()))
+    assert len(versions) == 1, versions
+
+
 @pytest.mark.parametrize("name", ("ci.yml", "bun-arm64.yml"))
 def test_bun_test_jobs_use_the_memrain_package(name):
     jobs = [

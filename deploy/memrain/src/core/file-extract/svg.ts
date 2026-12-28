@@ -101,21 +101,28 @@ export function xmlBodyStart(s: string): number {
 export function extractSvgText(s: string, budget: TextBudget): void {
   let i = 0;
   let textDepth = 0;
-  let skipDepth = 0;
+  /** The skipped elements open here; each ends only at its own end tag. */
+  const skipped: string[] = [];
   let line = "";
   let steps = 0;
-  const keep = () => textDepth > 0 && skipDepth === 0;
+  const keep = () => textDepth > 0 && skipped.length === 0;
+  const add = (raw: string) => {
+    const t = raw.replace(/\s+/g, " ");
+    line += line === "" || line.endsWith(" ") ? t.trimStart() : t;
+  };
   const flush = () => {
-    const t = line.replace(/\s+/g, " ").trim();
+    const t = line.trim();
     if (t) budget.push(`${t}\n`);
     line = "";
   };
   while (i < s.length) {
     if (++steps % TIME_CHECK_EVERY === 0) budget.checkTime();
+    // Past the cap nothing more is kept, so nothing more is read.
+    if (line.length > budget.remaining) break;
     const lt = s.indexOf("<", i);
     const textEnd = lt < 0 ? s.length : lt;
     if (textEnd > i) {
-      if (keep()) line += decodeEntities(s.slice(i, textEnd));
+      if (keep()) add(decodeEntities(s.slice(i, textEnd)));
       i = textEnd;
       continue;
     }
@@ -127,7 +134,7 @@ export function extractSvgText(s: string, budget: TextBudget): void {
     } else if (s.startsWith("<![CDATA[", i)) {
       end = s.indexOf("]]>", i + 9);
       if (end < 0) break;
-      if (keep()) line += s.slice(i + 9, end);
+      if (keep()) add(s.slice(i + 9, end));
       i = end + 3;
     } else if (s.startsWith("<?", i)) {
       end = s.indexOf("?>", i + 2);
@@ -141,8 +148,9 @@ export function extractSvgText(s: string, budget: TextBudget): void {
       end = tagEnd(s, i);
       if (end < 0) break;
       const name = localName(s.slice(i + 2, end - 1).trim());
-      if (SKIPPED_ELEMENTS.has(name) && skipDepth > 0) skipDepth--;
-      else if (TEXT_ELEMENTS.has(name) && textDepth > 0 && skipDepth === 0) {
+      if (skipped.length > 0) {
+        if (skipped.at(-1) === name) skipped.pop();
+      } else if (TEXT_ELEMENTS.has(name) && textDepth > 0) {
         textDepth--;
         if (textDepth === 0) flush();
       }
@@ -154,8 +162,8 @@ export function extractSvgText(s: string, budget: TextBudget): void {
       const selfClosing = inner.endsWith("/");
       const name = localName(/^[^\s/>]+/.exec(inner)?.[0] ?? "");
       if (!selfClosing) {
-        if (SKIPPED_ELEMENTS.has(name)) skipDepth++;
-        else if (TEXT_ELEMENTS.has(name) && skipDepth === 0) {
+        if (SKIPPED_ELEMENTS.has(name)) skipped.push(name);
+        else if (TEXT_ELEMENTS.has(name) && skipped.length === 0) {
           if (textDepth === 0) flush();
           textDepth++;
         }
@@ -163,7 +171,7 @@ export function extractSvgText(s: string, budget: TextBudget): void {
       i = end;
     } else {
       // A lone `<` is text.
-      if (keep()) line += "<";
+      if (keep()) add("<");
       i++;
     }
   }

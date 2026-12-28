@@ -115,6 +115,7 @@ export function vaultCredentialStore(engine: Engine, kek: Kek, issuedBy?: string
         accessToken: c.tokens.access_token,
         refreshToken: c.tokens.refresh_token ?? null,
         expiresAt: c.expiresAt === null ? null : new Date(c.expiresAt),
+        grant: c.grant,
       };
     },
     async write(accountId, credential) {
@@ -122,7 +123,10 @@ export function vaultCredentialStore(engine: Engine, kek: Kek, issuedBy?: string
       const stored = account !== null && await renewCredential(engine, kek, account, {
         access_token: credential.accessToken,
         ...(credential.refreshToken ? { refresh_token: credential.refreshToken } : {}),
-      }, { expiresAt: credential.expiresAt, ...(issuedBy === undefined ? {} : { issuedBy }) });
+      }, {
+        expiresAt: credential.expiresAt, ...(issuedBy === undefined ? {} : { issuedBy }),
+        ...(credential.grant === undefined ? {} : { grant: credential.grant }),
+      });
       // Not a reconnect case: the owner or operator stopped the account while
       // the token was being renewed, and the run ends without storing it.
       if (!stored) {
@@ -132,7 +136,7 @@ export function vaultCredentialStore(engine: Engine, kek: Kek, issuedBy?: string
         if (issuedBy !== undefined && await queueRenewedUnderOldApp(engine, kek, accountId, tokens, issuedBy)) {
           throw new Error("the account was reconnected through another OAuth app while its token was renewed; the renewed token was queued to be revoked");
         }
-        throw new Error("the account was disconnected or paused while its token was renewed; the new token was not stored");
+        throw new Error("the account was disconnected, paused or reconnected while its token was renewed; the new token was not stored");
       }
     },
   };
@@ -299,11 +303,27 @@ export function connectorRuntime(storage: Storage, opts: ConnectorRuntimeOptions
       // The provider meters the key: one key pasted into two sources shares one budget. The limiter is named by a
       // digest of the key, read when the run opens the credential, which comes before its client.
       let keyRef = `account:${account.id}`;
+      let storedEnd: number | null = null;
       const budget = keyed.sync.keyBudget;
+      const keyFetch: FetchFn = async (url, init) => {
+        const res = await fetchFn(url, init);
+        const ends = keyed.sync.keyEndsAt?.(res.headers) ?? null;
+        if (ends !== null && ends.getTime() !== storedEnd) {
+          // Only over the date this run read: a key pasted meanwhile brought its own. A failed write is tried on the next answer.
+          await engine.query(
+            // scope: operator-only the sync worker dates the credential of the account it is running
+            `UPDATE connector_credentials SET expires_at = $2::text::timestamptz
+              WHERE account_id = $1 AND expires_at IS NOT DISTINCT FROM $3::text::timestamptz`,
+            [account.id, ends.toISOString(), storedEnd === null ? null : new Date(storedEnd).toISOString()],
+          ).then(() => { storedEnd = ends.getTime(); }, () => {});
+        }
+        return res;
+      };
       return {
         adapter: keyed.sync.adapter(account, { engine, now, env }),
         tokenSource: async (_account, secret) => {
           const credential = await readCredential(engine, opts.kek, account.id);
+          storedEnd = credential?.expiresAt ? Date.parse(credential.expiresAt) : null;
           if (credential !== null) keyRef = createHash("sha256").update(`memrain:limiter\0${credential.tokens.access_token}`).digest("hex").slice(0, 32);
           return apiKeySource(credential, secret);
         },
@@ -312,7 +332,7 @@ export function connectorRuntime(storage: Storage, opts: ConnectorRuntimeOptions
             ...keyed.sync.limits, ...(budget ? { maxHoldWaitMs: KEY_HOLD_WAIT_MS } : {}), now, ...(opts.sleep ? { sleep: opts.sleep } : {}),
           });
           return new ConnectorClient({
-            origin: keyed.sync.apiOrigin, tokenSource, fetch: fetchFn, now, timeoutMs, ...(opts.sleep ? { sleep: opts.sleep } : {}),
+            origin: keyed.sync.apiOrigin, tokenSource, fetch: keyFetch, now, timeoutMs, ...(opts.sleep ? { sleep: opts.sleep } : {}),
             ...(keyed.sync.headers ? { headers: { ...keyed.sync.headers } } : {}),
             // A key the provider meters itself: a wait it asks of one run holds every run of the key, which the
             // limiter's own spacing already paces, and each run gets its share of the key's hour.

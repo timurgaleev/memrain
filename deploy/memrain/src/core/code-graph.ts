@@ -14,7 +14,7 @@
  * Unify if a third caller appears.
  */
 import type { Engine } from "./engine/interface.ts";
-import { entityId, type EntityType } from "./entities.ts";
+import { storedEntityIds, type EntityType } from "./entities.ts";
 import { andSourceScope, isNoGrant, normalizeScope, type SourceScope } from "./source-scope.ts";
 import { codeSweepCovers, codeSweepInProgress } from "./sweep-code.ts";
 import { visibilityClause } from "./visibility.ts";
@@ -205,7 +205,7 @@ async function mentionsFor(
   sourceIds?: string[],
   filter: MentionFilter = {},
 ): Promise<CodeGraphResult> {
-  const eid = entityId(type, name);
+  const [eid] = await storedEntityIds(engine, [{ type, name }]);
   const params: unknown[] = [eid, limit];
   // Scope on the joined documents.source_id. NULL (unclassified) rows are
   // excluded fail-closed: a tenant never sees an unclassified legacy mention.

@@ -53,3 +53,7 @@ deploy/memrain/src/core/loops/signals.ts
 # The meeting-credential redactor reads Russian invitations as well as English
 # and German ones: its label table holds Cyrillic by design.
 deploy/memrain/src/core/connectors/meeting-redact.ts
+# The change cues for fact slots are read in English, German and Russian, and
+# the accent folding names the two Cyrillic letters it keeps apart.
+deploy/memrain/src/core/fact-slots.ts
+deploy/memrain/src/core/search/accent-fold.ts

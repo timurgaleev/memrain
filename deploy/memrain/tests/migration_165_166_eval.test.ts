@@ -39,10 +39,14 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
-  it("166 keeps one shadow rollup row per day and flag", async () => {
+  // Value: protects=an unused table is gone, and the way back works; fails_when=266 does not drop it, or its down
+  // file leaves it out or lets a query text in as a flag.
+  it("266 drops the shadow rollup, its down makes the table of 166 again", async () => {
     const db = await open();
     const e = db.storage.engine();
     try {
+      expect(await table(e, "search_telemetry_shadow")).toBeNull();
+      await revertLaterThan(e, 265);
       expect(await table(e, "search_telemetry_shadow")).toBe("search_telemetry_shadow");
       await e.query(SHADOW, ["2026-11-15", "EXACT_LOOKUP"]);
       await expect(e.query(SHADOW, ["2026-11-15", "EXACT_LOOKUP"])).rejects.toThrow();
@@ -50,6 +54,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       // A flag name is an identifier, never query text.
       await expect(e.query(SHADOW, ["2026-11-15", "who owns the ledger"])).rejects.toThrow();
       await expect(e.query(`UPDATE search_telemetry_shadow SET rank1_changed = count + 1`)).rejects.toThrow();
+      expect((await runMigrations(e)).applied.map(m => m.id)).toContain(266);
+      expect(await table(e, "search_telemetry_shadow")).toBeNull();
     } finally { await db.close(); }
   });
 
@@ -69,7 +75,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const again = await runMigrations(e);
       expect(again.applied.map(m => m.id)).toEqual(expect.arrayContaining([165, 166]));
       expect(await column(e, "eval_queries", "tags")).toBe(true);
-      expect(await table(e, "search_telemetry_shadow")).toBe("search_telemetry_shadow");
+      expect(await table(e, "search_telemetry_shadow")).toBeNull();
     } finally { await db.close(); }
   });
 });

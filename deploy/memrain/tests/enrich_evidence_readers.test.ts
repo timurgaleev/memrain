@@ -9,6 +9,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import type { Storage } from "../src/core/storage.ts";
+import { waitForLockWaiter } from "./helpers/pg-test-engine.ts";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { getPage, putPage } from "../src/core/pages.ts";
 import { enrichThinPhase } from "../src/core/synthesis/enrich-thin.ts";
@@ -98,6 +99,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       let release!: () => void;
       const held = new Promise<void>((r) => { release = r; });
       let quarantining: Promise<unknown> | null = null;
+      let waited: Promise<void> | null = null;
+      const database = (await e.query<{ d: string }>(`SELECT current_database() AS d`)).rows[0]!.d;
       const racing: SonnetFn = async (input) => {
         let updated!: () => void;
         const ready = new Promise<void>((r) => { updated = r; });
@@ -107,11 +110,11 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
           await held;
         });
         await ready;
-        setTimeout(release, 400);
+        waited = waitForLockWaiter(database, "the enriched write waits for the quarantine").finally(release);
         return answer("Gina runs onboarding [[team/gina-notes]] and spoke at a meetup [[open/gina-talk]].")(input);
       };
       const r = await enrichThinPhase(storage, { types: ["person"], sonnetFn: racing });
-      await quarantining;
+      await Promise.all([quarantining, waited]);
       expect(r.pagesSkippedEvidenceNarrowed).toBe(1);
       expect((await getPage(storage, "team/gina"))?.markdown_body).toBe("stub");
     });

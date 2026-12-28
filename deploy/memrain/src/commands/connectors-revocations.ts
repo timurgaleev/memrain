@@ -33,7 +33,7 @@ export async function runRevocationsCmd(opts: RevocationsCmdOptions): Promise<nu
     console.error("memrain connectors revocations: [run | clear <id>]");
     return 2;
   }
-  if (opts.action === "clear" && (opts.target === undefined || !/^[0-9]{1,18}$/.test(opts.target))) {
+  if (opts.action === "clear" && (opts.target === undefined || !/^\d{1,18}$/.test(opts.target))) {
     console.error("memrain connectors revocations clear: give the id the list shows");
     return 2;
   }
@@ -68,7 +68,6 @@ export async function runRevocationsCmd(opts: RevocationsCmdOptions): Promise<nu
     if (open.length === 0) console.log("nothing left to end at a provider");
     for (const r of open) console.log(`${r.id}\t${r.provider}\t${r.oauth_client_id ?? "-"}\t${r.state}\t${r.step}`);
     if (counts.overdue > 0) console.log(`${counts.overdue} revoke(s) pending past their time: is the job worker running? (memrain connectors revocations run)`);
-    if (counts.stuck > 0) console.log(`${counts.stuck} revoke(s) still pending a day after they were queued (memrain connectors revocations run shows why)`);
     return 0;
   }, { owned: opts.storage === undefined });
 }

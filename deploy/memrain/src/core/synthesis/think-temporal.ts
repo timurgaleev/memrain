@@ -111,15 +111,28 @@ export function pageContentDate(
   return dayInZone(instant, timeZone);
 }
 
-/** A single ISO day is an exact-day question only when it is not a range bound. */
+const MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+
+/** A full date, a month as `2026-05`, or a month as `May 2026`. */
+const QUESTION_DATE_RE = new RegExp(
+  String.raw`\b(\d{4})-(\d{2})(?:-(\d{2}))?(?![\w-])|\b(${MONTHS.map((m) => (m.length > 3 ? `${m}|${m.slice(0, 3)}` : m)).join("|")}),?\s+(\d{4})\b`,
+  "gi",
+);
+
+/** The one day a question names, or the one month it asks about ("in May 2026"), unless it is a range bound. */
 export function questionDateWindow(question: string): { since: string; until: string } | undefined {
-  const dates = [...question.matchAll(/\b\d{4}-\d{2}-\d{2}\b/g)];
+  const dates = [...question.matchAll(QUESTION_DATE_RE)];
   if (dates.length !== 1) return undefined;
   const match = dates[0]!;
   const before = question.slice(0, match.index);
   if (/\b(?:since|after|before|until|from|by|between)\b[^.!?\n]*$/i.test(before)) return undefined;
-  const day = match[0];
-  const parsed = new Date(`${day}T00:00:00.000Z`);
-  if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== day) return undefined;
-  return { since: day, until: day };
+  // A month narrows only after "in" or "during": "plans for May 2026" may be older, "April and May 2026" is a range.
+  if (match[3] === undefined && !/\b(?:in|during)\s+$/i.test(before)) return undefined;
+  const year = Number(match[1] ?? match[5]);
+  const month = match[4] !== undefined ? MONTHS.findIndex((m) => m.startsWith(match[4]!.toLowerCase().slice(0, 3))) : Number(match[2]) - 1;
+  if (year < 1900 || month < 0 || month > 11) return undefined;
+  const iso = (day: number) => new Date(Date.UTC(year, month, day)).toISOString().slice(0, 10);
+  if (match[3] === undefined) return { since: iso(1), until: new Date(Date.UTC(year, month + 1, 0)).toISOString().slice(0, 10) };
+  const day = iso(Number(match[3]));
+  return day === match[0] ? { since: day, until: day } : undefined;
 }

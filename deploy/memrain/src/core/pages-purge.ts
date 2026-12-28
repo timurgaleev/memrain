@@ -33,7 +33,9 @@ import { deadlockSafeTransaction } from "./retry.ts";
 import { hashBody, tombstoneLockKey } from "./pages.ts";
 import { andMemberLineage, assertMemberWritable, currentWriteFence } from "./member-isolation.ts";
 import { purgeSecretOriginals } from "./secret-store.ts";
-import { applyDerivedCleanup, pageMirrorDocIds, planDerivedCleanup, type DerivedCleanupPlan, type DerivedCleanupResult } from "./synthesis/derived-cleanup.ts";
+import { dropRetiredPageFacts } from "./page-facts.ts";
+import { HELD_ORIGIN_SQL } from "./write-gate-row-holds.ts";
+import { applyDerivedCleanup, dropHeldTakes, pageMirrorDocIds, planDerivedCleanup, type DerivedCleanupPlan, type DerivedCleanupResult } from "./synthesis/derived-cleanup.ts";
 
 export interface PurgeDeletedPagesResult {
   /** Number of pages hard-deleted. */
@@ -163,7 +165,7 @@ const FOREIGN_KEY_VIOLATION = "23503";
 type Leftovers = Pick<PurgeDeletedPagesResult,
   "raw_data_rows" | "tags_rows" | "slug_aliases_rows" | "volunteer_event_rows" | "hot_memory_rows" | "synthesis_evidence_rows" | "held_rows" | "merge_record_rows">;
 
-/** Tables that name a page by slug with no foreign key to pages: [result key, table, slug column]. */
+/** Tables that name a page by slug with no foreign key to pages: [result key, table, slug column or expression]. */
 export const LEFTOVER_TABLES: ReadonlyArray<[keyof Leftovers, string, string]> = [
   ["raw_data_rows", "raw_data", "slug"],
   ["tags_rows", "tags", "slug"],
@@ -174,6 +176,8 @@ export const LEFTOVER_TABLES: ReadonlyArray<[keyof Leftovers, string, string]> =
   ["synthesis_evidence_rows", "synthesis_evidence", "synthesis_slug"],
   // A fact, take or timeline entry the write gate holds on the page.
   ["held_rows", "write_gate_row_holds", "slug"],
+  // One it holds about another page, drawn from this one.
+  ["held_rows", "write_gate_row_holds", HELD_ORIGIN_SQL],
   // A merge record of a purged page: its folded or kept page, with copies of that page's facts and timeline rows.
   ["merge_record_rows", "entity_merges", "from_slug"],
   ["merge_record_rows", "entity_merges", "to_slug"],
@@ -264,7 +268,8 @@ type PurgedPage = { slug: string; source_id: string };
  * and a later page on the slug would inherit them. Another page stating the
  * same claim holds its own fact row, so nothing it supports is lost. Each
  * page's retired ids go into one receipt row, so the retirement can be undone
- * by id. Without a purge id (the dry run) it changes nothing and returns the
+ * by id. The facts the page's own table listed are deleted instead
+ * (core/page-facts.ts). Without a purge id (the dry run) it changes nothing and returns the
  * ids it would retire.
  */
 async function retireFacts(engine: Engine, pages: ReadonlyArray<PurgedPage>, purgeId: string | null): Promise<string[]> {
@@ -289,9 +294,14 @@ async function retireFacts(engine: Engine, pages: ReadonlyArray<PurgedPage>, pur
       SELECT DISTINCT ON (id) id, slug, source_id FROM matched ORDER BY id, slug)`;
   const params: unknown[] = [pages.map((p) => p.slug), pages.map((p) => p.source_id)];
   if (purgeId === null) {
-    const r = await engine.query<{ id: string }>(`${doomed} SELECT id::text AS id FROM doomed ORDER BY id`, params);
+    const r = await engine.query<{ id: string }>(
+      // scope: upstream the slugs of the pages being purged; a slug is unique in the brain
+      `${doomed} SELECT id::text AS id FROM (SELECT id FROM doomed
+         UNION SELECT id FROM entity_facts WHERE source_markdown_slug = ANY($1::text[]) AND forgotten_cause = 'page_delete') x ORDER BY x.id`, params);
     return r.rows.map((row) => row.id);
   }
+  // What the page itself listed was marked when it was deleted, for a restore; there is none after this.
+  const listed = await dropRetiredPageFacts(engine, pages.map((p) => p.slug));
   params.push(purgeId);
   const r = await engine.query<{ id: string }>(
     `${doomed}, retired AS (
@@ -308,7 +318,7 @@ async function retireFacts(engine: Engine, pages: ReadonlyArray<PurgedPage>, pur
      SELECT id::text AS id FROM retired`,
     params,
   );
-  return r.rows.map((row) => row.id);
+  return [...listed, ...r.rows.map((row) => row.id)];
 }
 
 /**
@@ -320,6 +330,7 @@ async function retireDerived(tx: Engine, pages: ReadonlyArray<PurgedPage>, purge
   const factIds = await retireFacts(tx, pages, purgeId);
   const synthesis = pages.length === 0 ? { ...NO_SYNTHESIS }
     : await applyDerivedCleanup(tx, await planDerivedCleanup(tx, synthesisScope(pages, factIds)), purgeId);
+  await dropHeldTakes(tx, pages.flatMap((p) => pageMirrorDocIds(p.slug, p.source_id)));
   const tombstoned = tombstone ? await tombstonePages(tx, pages, purgeId) : 0;
   const secretOriginals = await purgeSecretOriginals(tx, pages.map((p) => p.slug));
   return { facts_retired: factIds.length, synthesis, tombstoned, secret_originals: secretOriginals };

@@ -734,6 +734,55 @@ def _compose(tmp_path: Path, overlay: Path, *args: str) -> subprocess.CompletedP
     return out
 
 
+def _install_units(tmp_path: Path, project: str) -> tuple[Path, Path]:
+    """Run bootstrap's unit step for a checkout of `project`; its units and log."""
+    text = read_bootstrap()
+    start = text.index("# The scheduled units, with this install's checkout path")
+    step = text[start:text.index("mkdir -p /home/ec2-user/.aws", start)]
+    bin_dir, units = tmp_path / "bin", tmp_path / "units"
+    bin_dir.mkdir(exist_ok=True)
+    units.mkdir(exist_ok=True)
+    systemctl = bin_dir / "systemctl"
+    systemctl.write_text('#!/bin/sh\necho "$@" >> "$UNIT_DIR/../systemctl.log"\n')
+    systemctl.chmod(0o755)
+    repo = Path(f"/opt/{project}")
+    # The checkout itself is this tree; only the path written into the units differs.
+    step = step.replace('"${REPO_DIR}"/deploy/systemd', f'"{REPO_ROOT}"/deploy/systemd')
+    subprocess.run(
+        ["bash", "-c", "set -euo pipefail\n" + step], check=True, timeout=30,
+        env={"PATH": f"{bin_dir}:/usr/bin:/bin", "REPO_DIR": str(repo), "UNIT_DIR": str(units)},
+    )
+    return units, tmp_path / "systemctl.log"
+
+
+SHIPPED_UNITS = sorted((REPO_ROOT / "deploy" / "systemd").iterdir())
+
+
+def test_units_of_the_default_project_are_byte_identical(tmp_path):
+    units, log = _install_units(tmp_path, "memrain")
+    assert sorted(p.name for p in units.iterdir()) == [p.name for p in SHIPPED_UNITS]
+    for shipped in SHIPPED_UNITS:
+        assert (units / shipped.name).read_bytes() == shipped.read_bytes(), shipped.name
+    assert log.read_text() == "daemon-reload\n", "the step must not enable anything"
+
+
+def test_units_follow_the_checkout_path_of_another_project(tmp_path):
+    units, _ = _install_units(tmp_path, "brain-two")
+    text = "".join(p.read_text() for p in units.iterdir())
+    assert "/opt/memrain" not in text
+    assert "ExecStart=/opt/brain-two/scripts/rotate-memrain-public-bearer.sh\n" in text
+    assert text.count("EnvironmentFile=-/opt/brain-two/.env\n") == 2
+
+
+def test_a_unit_that_is_already_installed_is_left_alone(tmp_path):
+    kept = tmp_path / "units" / "memrain-eval-probe.timer"
+    kept.parent.mkdir()
+    kept.write_text("edited by the operator\n")
+    units, _ = _install_units(tmp_path, "memrain")
+    assert kept.read_text() == "edited by the operator\n"
+    assert (units / "memrain-eval-probe.service").exists()
+
+
 def test_overlay_points_at_the_memrain_service():
     block = _section("# 7b. Caddy ingress", "# 8. Compose up")
     assert "reverse_proxy memrain:18790" in block

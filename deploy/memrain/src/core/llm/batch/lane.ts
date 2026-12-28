@@ -64,7 +64,7 @@ const OVERHEAD_TOKENS = 64;
 
 const ROLE_RE = /^arn:aws[a-z-]*:iam::\d{12}:role\/[\w+=,.@/-]{1,512}$/;
 const BUCKET_RE = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
-const PREFIX_RE = /^[A-Za-z0-9!_.*'()/-]{0,200}$/;
+const PREFIX_RE = /^[\w!.*'()/-]{0,200}$/;
 const ENDED = new Set(["Completed", "PartiallyCompleted", "Failed", "Stopped", "Expired"]);
 
 /** The answer of a request that went to a batch is not back yet: leave the work open. */
@@ -404,7 +404,7 @@ export class BatchLane {
   private jobRequest(job: SentJob): CreateJobRequest {
     return {
       clientRequestToken: job.client_token,
-      jobName: `memrain-${this.phase.replace(/[^a-zA-Z0-9-]/g, "-")}-${job.id}`.slice(0, 63),
+      jobName: `memrain-${this.phase.replace(/[^a-z0-9-]/gi, "-")}-${job.id}`.slice(0, 63),
       modelId: job.model,
       roleArn: this.cfg.roleArn,
       inputS3Uri: `s3://${job.bucket}/${job.input_key}`,

@@ -21,9 +21,10 @@ import {
   isAttendanceOrigin,
   parseAttendee,
   previewAttendanceBackfill,
+  planAttendance,
   syncAttendanceForPage,
 } from "../src/core/attendance.ts";
-import { putPage } from "../src/core/pages.ts";
+import { getPage, putPage } from "../src/core/pages.ts";
 import { Storage } from "../src/core/storage.ts";
 import { dispatchTool } from "../src/mcp/dispatch.ts";
 
@@ -188,9 +189,38 @@ describe("attendance links (PGLite)", () => {
     await e.query(`INSERT INTO connector_accounts (id, source_id, provider, services, principal_ref, account_label)
                    VALUES ('aaaaaaaa-0000-4000-8000-00000000c001', 'default', 'google', '{calendar}', 'p1', 'x@example.net')`);
     await e.query(`INSERT INTO connector_items (account_id, external_id, page_slug) VALUES ('aaaaaaaa-0000-4000-8000-00000000c001', 'evt', 'meetings/a')`);
-    await syncAttendanceForPage(e, { slug: "meetings/a", type: "meeting", body: "Attendees: Bob Stone", compiledTruth: {}, sourceId: "default" });
+    await syncAttendanceForPage(e, { slug: "meetings/a", type: "meeting", body: "Attendees: Ana Lee", compiledTruth: {}, sourceId: "default", contentHash: (await getPage(storage, "meetings/a"))!.content_hash });
     expect(await attended("meetings/a")).toEqual([]);
     expect((await previewAttendanceBackfill(e)).pages_scanned).toBe(0);
+  });
+
+  // Value: protects=the links are those of the newest text; fails_when=a slower earlier write puts its own names back
+  // over a later one's.
+  it("leaves a page written again meanwhile to that write", async () => {
+    const e = storage.engine();
+    const write = async (name: string) => {
+      const body = `Attendees: ${name}`;
+      const { content_hash: contentHash } = await putPage(storage, { slug: "meetings/a", type: "meeting", markdown_body: body });
+      return () => syncAttendanceForPage(e, { slug: "meetings/a", type: "meeting", body, compiledTruth: {}, sourceId: "default", contentHash });
+    };
+    const first = await write("Bob Stone");
+    const second = await write("Ana Lee");
+    await second();
+    expect(await first()).toEqual({ added: 0, removed: 0 });
+    expect(await attended("meetings/a")).toEqual(["people/ana-lee"]);
+  });
+
+  // Value: protects=a page write on a brain with many people; fails_when=each name on the page scans the person pages again.
+  it("looks all attendees of a page up in one read", async () => {
+    const reads: string[] = [];
+    const e = storage.engine();
+    const counted = new Proxy(e, { get: (t, k) => k !== "query" ? Reflect.get(t, k) : async (sql: string, params?: unknown[]) => { reads.push(sql); return t.query(sql, params); } });
+    const plan = await planAttendance(counted, {
+      slug: "meetings/a", type: "meeting", compiledTruth: {}, sourceId: "default",
+      body: "Attendees: Ana Lee, ana@example.net, Bob Stone, Chris Park, Dana, Fay Wong, Alex Kim (Jr.), Nobody Here, none@example.net",
+    });
+    expect(plan).toEqual({ targets: ["people/alex-kim-jr", "people/ana-lee", "people/bob-stone", "people/fay-wong"], ambiguous: 1, unmatched: 2, skipped: 1 });
+    expect(reads).toHaveLength(1);
   });
 
   it("re-derives on every write through page_put, dropping a removed name", async () => {
@@ -209,8 +239,8 @@ describe("attendance links (PGLite)", () => {
     expect(await attended("calls/2026-12-02-intro")).toEqual(["people/ana-lee", "people/bob-stone"]);
 
     // A page retyped away from a meeting (outside meetings/ and calls/) keeps no attendance links.
-    const sync = (type: string) => syncAttendanceForPage(storage.engine(), { slug: "notes/standup", type, body: "Attendees: Bob Stone", compiledTruth: {}, sourceId: "default" });
-    await putPage(storage, { slug: "notes/standup", type: "meeting", markdown_body: "Attendees: Bob Stone" });
+    const { content_hash: contentHash } = await putPage(storage, { slug: "notes/standup", type: "meeting", markdown_body: "Attendees: Bob Stone" });
+    const sync = (type: string) => syncAttendanceForPage(storage.engine(), { slug: "notes/standup", type, body: "Attendees: Bob Stone", compiledTruth: {}, sourceId: "default", contentHash });
     await sync("meeting");
     expect(await attended("notes/standup")).toEqual(["people/bob-stone"]);
     await sync("note");

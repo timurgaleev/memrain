@@ -37,6 +37,11 @@
  *     so without it a series' listed occurrences and last activity would go
  *     stale and retention would sweep a meeting that still happens.
  *     (developers.google.com/workspace/calendar/api/guides/sync)
+ *   - A first pass or a relist can take several runs. Beside its place the
+ *     cursor keeps where the changes are read from (the sync token from before
+ *     a relist; with none, `updatedMin`), and every run reads them before it
+ *     lists on (loadsOld), so a new event does not wait for the listing to end.
+ *     They are only read early: the token at the listing's end has them all.
  *   - `status: cancelled` reports an event deleted upstream; the engine routes
  *     it through the upstream deletion path (a recoverable soft delete) and its
  *     mass-delete guard.
@@ -272,7 +277,10 @@ export async function newestOccurrences(
  * window is never widened past what the owner asked for, and retention only
  * narrows it. `listedAt` is when
  * the last full pass finished, so the weekly relist knows when it is due.
- * Both are unknown for a bare token.
+ * Both are unknown for a bare token. `changes` is where the changes are read
+ * from in every run a full pass takes: the delta a relist was begun from, or
+ * one without a token, which asks for what was modified since `updatedMin`
+ * and keeps in `since` when it asked, the next one's `updatedMin`.
  */
 interface PassState extends ListedWindow {
   v: 1;
@@ -282,6 +290,8 @@ interface PassState extends ListedWindow {
   pageToken: string | null;
   since: string | null;
   listedAt: string | null;
+  updatedMin?: string;
+  changes?: PassState;
 }
 
 const MAX_CURSOR_FIELD = 4096;
@@ -310,11 +320,15 @@ export function parsePassCursor(cursor: string | null): PassState | null {
   const since = cursorField(raw.since);
   const listedAt = raw.listedAt === undefined ? null : cursorField(raw.listedAt);
   if (timeMin === undefined || token === undefined || pageToken === undefined || since === undefined || listedAt === undefined) return null;
-  if (raw.mode === "full" ? timeMin === null : token === null) return null;
+  const updatedMin = typeof raw.updatedMin === "string" && !Number.isNaN(Date.parse(raw.updatedMin)) ? raw.updatedMin : undefined;
+  if (raw.mode === "full" ? timeMin === null : token === null && updatedMin === undefined) return null;
   if (timeMin !== null && Number.isNaN(Date.parse(timeMin))) return null;
   if ((since !== null && Number.isNaN(Date.parse(since))) || (listedAt !== null && Number.isNaN(Date.parse(listedAt)))) return null;
   const listed = listedWindow(raw);
-  return listed === null ? null : { v: 1, mode: raw.mode, timeMin, token, pageToken, since, listedAt, ...listed };
+  // One this version cannot read is only left out: the relist goes on, and its end reads everything.
+  const changes = raw.mode === "full" && isRecord(raw.changes) ? parsePassCursor(JSON.stringify(raw.changes)) : null;
+  const kept = changes?.mode === "delta" ? { changes } : {};
+  return listed === null ? null : { v: 1, mode: raw.mode, timeMin, token, pageToken, since, listedAt, ...listed, ...(updatedMin === undefined ? {} : { updatedMin }), ...kept };
 }
 
 const UNTIL_RE = /(?:^|;)UNTIL=(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})Z?)?(?:;|$)/;
@@ -433,6 +447,8 @@ class Adapter implements SyncAdapter {
   private readonly reach: CalendarReach;
   /** The calendars proveContainer found to be the account's own. */
   private readonly owned = new Set<string>();
+  /** Streams whose changes this run has read. */
+  private readonly changesRead = new Set<string>();
 
   /** Widened by a relist in the stream's own cursor, so there is nothing for the older loader to read. */
   readonly older: OlderItems = {
@@ -468,7 +484,15 @@ class Adapter implements SyncAdapter {
 
   /** A full pass from its first page. */
   private fullPass(timeMin: string, since: string | null): PassState {
-    return { v: 1, mode: "full", timeMin, token: null, pageToken: null, since, listedAt: null, passFrom: iso(this.reach.within(Date.parse(timeMin))) };
+    return {
+      v: 1, mode: "full", timeMin, token: null, pageToken: null, since, listedAt: null, passFrom: iso(this.reach.within(Date.parse(timeMin))),
+      changes: this.modifiedSince(timeMin, this.now() - RECONCILE_CLOCK_MARGIN_MS),
+    };
+  }
+
+  /** The changes since `at` (ms), for a pass that has no sync token to read them with. */
+  private modifiedSince(timeMin: string | null, at: number): PassState {
+    return { v: 1, mode: "delta", timeMin, token: null, pageToken: null, since: null, listedAt: null, updatedMin: iso(at) };
   }
 
   /**
@@ -494,6 +518,12 @@ class Adapter implements SyncAdapter {
     return this.reach.widens(st, st.mode === "delta");
   }
 
+  /** Before a run lists on, or begins a relist, it reads what changed. */
+  loadsOld(stream: string, cursor: string | null): boolean | undefined {
+    const st = parsePassCursor(cursor);
+    return st !== null && (st.mode === "full" || this.relistDue(st)) ? this.changesRead.has(stream) : undefined;
+  }
+
   /**
    * Events per listed page: never more than one run may store, or a run cap
    * below Google's default would stop every run inside the same first page.
@@ -505,7 +535,8 @@ class Adapter implements SyncAdapter {
   private listPath(calendarId: string, st: PassState, budget: ItemBudget | undefined): string {
     const size = Math.min(Number(PAGE_SIZE), budget?.perRun ?? Number(PAGE_SIZE));
     const q = new URLSearchParams({ maxResults: String(size), showDeleted: "true", singleEvents: "false" });
-    if (st.mode === "delta") q.set("syncToken", st.token!);
+    if (st.token !== null) q.set("syncToken", st.token);
+    else if (st.mode === "delta") q.set("updatedMin", st.updatedMin!);
     if (st.pageToken !== null) q.set("pageToken", st.pageToken);
     return `/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?${q.toString()}`;
   }
@@ -523,18 +554,46 @@ class Adapter implements SyncAdapter {
   async page({ client, stream, cursor, budget }: Parameters<SyncAdapter["page"]>[0]): Promise<PageResult> {
     const calendarId = this.calendars.get(stream);
     if (calendarId === undefined) throw new Error(`google calendar adapter has no stream ${stream}`);
-    let st = parsePassCursor(cursor) ?? this.firstPass();
-    if (this.relistDue(st)) st = this.relist(st);
+    let st = parsePassCursor(cursor);
+    if (st === null) {
+      st = this.firstPass();
+      this.changesRead.add(stream);
+    } else if (this.relistDue(st)) {
+      st = { ...this.relist(st), changes: st };
+    }
+    if (st.mode === "full" && !this.changesRead.has(stream)) return this.changesPage(client, stream, calendarId, st, budget);
+    const res = await this.passPage(client, calendarId, st, budget);
+    if (res !== "lost") return res;
+    this.changesRead.add(stream);
+    return await this.passPage(client, calendarId, this.relist(st), budget) as PageResult;
+  }
+
+  /** One page of what changed since the full pass `st` began, or since the last run read it. */
+  private async changesPage(client: ConnectorClient, stream: string, calendarId: string, st: PassState, budget: ItemBudget | undefined): Promise<PageResult> {
+    // A pass begun before the changes were kept: what it began with is a day back, or when the relist says.
+    const { changes = this.modifiedSince(st.timeMin, st.since === null ? this.now() - DAY_MS : Date.parse(st.since)), ...listing } = st;
+    const first = changes.token === null && changes.pageToken === null;
+    const res = await this.passPage(client, calendarId, first ? { ...changes, since: iso(this.now() - RECONCILE_CLOCK_MARGIN_MS) } : changes, budget);
+    if (res === "lost") {
+      // The listing reads everything anyway, so it goes on.
+      this.changesRead.add(stream);
+      const fresh = this.modifiedSince(st.timeMin, this.now() - DAY_MS);
+      return { ok: true, items: [], deletions: [], checkpoint: JSON.stringify({ ...listing, changes: fresh }), done: false };
+    }
+    if (!res.ok || res.checkpoint === null) return res;
+    if (res.done) this.changesRead.add(stream);
+    return { ...res, checkpoint: JSON.stringify({ ...listing, changes: parsePassCursor(res.checkpoint) }), done: false };
+  }
+
+  /** One page of the pass `st` stands in; "lost" when Google no longer reads changes from where it stands. */
+  private async passPage(client: ConnectorClient, calendarId: string, st: PassState, budget: ItemBudget | undefined): Promise<PageResult | "lost"> {
     let res = await client.get(this.listPath(calendarId, st, budget));
     if (st.pageToken !== null && (res.status === 400 || res.status === 410)) {
       // A page token Google no longer takes: that pass starts over.
       st = { ...st, pageToken: null, ...(st.mode === "full" ? { passFrom: iso(this.windowLo(st)) } : {}) };
       res = await client.get(this.listPath(calendarId, st, budget));
     }
-    if (st.mode === "delta" && res.status === 410) {
-      st = this.relist(st);
-      res = await client.get(this.listPath(calendarId, st, budget));
-    }
+    if (st.mode === "delta" && (res.status === 410 || (st.token === null && (res.status === 400 || res.class === "forbidden")))) return "lost";
     if (res.status === 404 && calendarId !== "primary") return this.calendarGone(calendarId);
     if (res.class !== "ok") return { ok: false, response: res };
     if (!isRecord(res.body) || (res.body.items !== undefined && !Array.isArray(res.body.items))) return invalid(res, "events");
@@ -601,6 +660,10 @@ class Adapter implements SyncAdapter {
     if (nextPage !== null) {
       if (nextPage.length > MAX_CURSOR_FIELD) return invalid(res, "events (page token too long)");
       return { ok: true, items: written, ...gone, seen, checkpoint: JSON.stringify({ ...st, pageToken: nextPage }), done: false };
+    }
+    if (st.mode === "delta" && st.token === null) {
+      const next: PassState = { ...st, pageToken: null, since: null, updatedMin: st.since! };
+      return { ok: true, items: written, ...gone, seen, checkpoint: JSON.stringify(next), done: true };
     }
     const syncToken = str(res.body.nextSyncToken);
     // Without it the next run could only read this last page again.

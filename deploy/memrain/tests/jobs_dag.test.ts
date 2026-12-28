@@ -22,6 +22,8 @@ import {
   writeChildDoneInbox,
 } from "../src/core/jobs/dag.ts";
 
+import { Queue } from "../src/core/jobs/queue.ts";
+
 let tmp: string;
 let storage: Storage;
 
@@ -261,6 +263,27 @@ describe("cancelJob", () => {
     expect(fresh?.status).toBe("cancelled");
   });
 
+  it("cancels a running job: its attempt loses the claim, its running child carries on", async () => {
+    const root = await submitJob(storage.engine(), { kind: "k" });
+    const child = await submitJob(storage.engine(), { kind: "c", parent_job_id: root.id });
+    await storage.engine().query(
+      "UPDATE jobs SET status = 'running', claim_generation = 1, lock_until = NOW() + INTERVAL '1 minute' WHERE id = ANY($1::text[])",
+      [[root.id, child.id]],
+    );
+    const r = await cancelJob(storage.engine(), root.id);
+    expect(r).toEqual({ cancelled_ids: [root.id] });
+    const queue = new Queue(storage.engine());
+    expect(await queue.extendLock(root.id, 1, new Date(Date.now() + 60_000))).toBe(false);
+    expect((await getJob(storage.engine(), child.id))?.status).toBe("running");
+  });
+
+  it("says what state the job is in when nothing was cancelled", async () => {
+    const j = await submitJob(storage.engine(), { kind: "k" });
+    await storage.engine().query("UPDATE jobs SET status = 'succeeded' WHERE id = $1", [j.id]);
+    expect(await cancelJob(storage.engine(), j.id)).toEqual({ cancelled_ids: [], status: "succeeded" });
+    expect(await cancelJob(storage.engine(), "no-such-job")).toEqual({ cancelled_ids: [], status: null });
+  });
+
   it("cascade cancels pending descendants", async () => {
     const root = await submitJob(storage.engine(), { kind: "root" });
     const c1 = await submitJob(storage.engine(), {
@@ -279,6 +302,21 @@ describe("cancelJob", () => {
     expect(r.cancelled_ids.sort()).toEqual(
       [root.id, c1.id, c2.id, gc.id].sort(),
     );
+  });
+
+  it("cascade reaches pending jobs below a running and a finished child", async () => {
+    const root = await submitJob(storage.engine(), { kind: "root" });
+    const under = async (status: string) => {
+      const child = await submitJob(storage.engine(), { kind: "c", parent_job_id: root.id });
+      const grandchild = await submitJob(storage.engine(), { kind: "gc", parent_job_id: child.id });
+      await storage.engine().query("UPDATE jobs SET status = $2 WHERE id = $1", [child.id, status]);
+      return { child, grandchild };
+    };
+    const running = await under("running");
+    const finished = await under("succeeded");
+    const r = await cancelJob(storage.engine(), root.id);
+    expect(r.cancelled_ids.sort()).toEqual([root.id, running.grandchild.id, finished.grandchild.id].sort());
+    expect((await getJob(storage.engine(), running.child.id))?.status).toBe("running");
   });
 
   it("does not touch already-terminal jobs", async () => {

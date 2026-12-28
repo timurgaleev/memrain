@@ -12,6 +12,7 @@ import { Storage } from "../src/core/storage.ts";
 import { putPage } from "../src/core/pages.ts";
 import { indexPageIntoSearch } from "../src/core/page-index.ts";
 import { writeDocumentTransaction } from "../src/core/indexer-tx.ts";
+import { dispatchTool } from "../src/mcp/dispatch.ts";
 import { aliasFanoutMax, aliasFanoutPlan, DEFAULT_ALIAS_FANOUT_MAX } from "../src/core/search/alias-fanout.ts";
 import type { SearchMeta } from "../src/core/search/search-meta.ts";
 import { hybridSearch } from "../src/core/search/hybrid.ts";
@@ -187,6 +188,17 @@ describe("alias fan-out in hybridSearch", () => {
       aliases_skipped: [],
       truncated: false,
     });
+  });
+
+  // Value: protects=the names on a page the public ingress may not see; fails_when=a public search returns a note
+  // because a hidden page says the two names are one person.
+  it("reads no page's names for the public ingress", async () => {
+    const paths = async (isPublic: boolean): Promise<string[]> => {
+      const r = await dispatchTool(storage, { name: "search", arguments: { q: "Robert Smith" } }, { isPublic, embedQuery: failingEmbed });
+      return (JSON.parse(r.content[0]!.text).hits as Array<{ sourcePath: string }>).map((h) => h.sourcePath);
+    };
+    expect(await paths(false)).toContain("notes/bobby-hiring.md");
+    expect(await paths(true)).toEqual(["notes/budget-meeting.md"]);
   });
 
   it("adds no list when MEMRAIN_ALIAS_FANOUT=0", async () => {

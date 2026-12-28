@@ -44,7 +44,15 @@
  *     those messages lie in, for a later choice of folders.
  *   - A delta token Graph no longer holds (410, syncStateNotFound) starts a
  *     new first round over the window; unchanged conversations rewrite
- *     nothing. A deletion Graph stopped reporting during that gap is not seen.
+ *     nothing. A deletion during that gap is never reported, so the stored
+ *     conversations of the folder that round did not name are asked about by
+ *     their ids (`relist`, proveGone).
+ *   - A round can take several runs: the first one, one that starts over, or
+ *     one with many changes. Each run then first lists the messages received
+ *     since the last one, newest first (`live`, livePage), and reads their
+ *     conversations, so new mail does not wait for the round to end. It is
+ *     only read early: the round reports it too, with what was moved, changed
+ *     or deleted meanwhile.
  *   - After a folder was left out or taken back, or a chosen one deleted in
  *     Outlook, a first stream (outlook_mail_check) reads the stored
  *     conversations this can change again before any folder is read.
@@ -134,6 +142,8 @@ const API = "/v1.0/me";
 const DELTA_SELECT = "conversationId,receivedDateTime,parentFolderId";
 /** Messages per backfill listing page: conversation ids only, so Graph's largest page. */
 const BACKFILL_PAGE = 1000;
+/** How far before a read of the new mail the next one starts, for mail Graph lists late. */
+const LIVE_MARGIN_MS = 5 * 60_000;
 /** Messages per page of the listing that fills in links. */
 const LINKS_PAGE = 200;
 const MESSAGE_SELECT = [
@@ -181,12 +191,18 @@ export interface OutlookMailCursor {
   firstRound?: true;
   /** The next page of the backfill listing that follows a first round. */
   backfill?: string;
+  /** The round starts over because Graph lost its state: since when, and from how far back it lists. Ends with the round, in a reconcile. */
+  relist?: { sinceMs: number; lowMs: number };
   /** The latest start the first listing was read from (ms), once that moved past `floorMs`: a shorter history chosen meanwhile, or a listing over several runs. */
   readFrom?: number;
+  /** Inside a round: the mail received before this (ms) was read already. */
+  live?: number;
 }
 
 /** Whether the folder's window is still being listed. */
 const listing = (st: OutlookMailCursor): boolean => st.link === null || st.firstRound === true || st.backfill !== undefined;
+/** Whether a round is part-way through. */
+const midRound = (st: OutlookMailCursor): boolean => listing(st) || st.linkKind !== "delta" || st.pending !== null;
 
 function linkField(v: unknown): string | null | undefined {
   if (v === null) return null;
@@ -231,7 +247,9 @@ export function parseOutlookMailCursor(cursor: string | null): OutlookMailCursor
     if (conversations === null || removed === null || typeof plink !== "string" || (p.linkKind !== "next" && p.linkKind !== "delta")) return null;
     pending = { conversations, removed, link: plink, linkKind: p.linkKind };
   }
-  return { v: 1, floorMs, link, linkKind, pending, ...(raw.firstRound === true ? { firstRound: true as const } : {}), ...(backfill !== undefined ? { backfill } : {}), ...(readFrom === undefined ? {} : { readFrom }) };
+  const relist = isRecord(raw.relist) && Number.isSafeInteger(raw.relist.sinceMs) && Number.isSafeInteger(raw.relist.lowMs)
+    ? { sinceMs: raw.relist.sinceMs as number, lowMs: raw.relist.lowMs as number } : undefined;
+  return { v: 1, floorMs, link, linkKind, pending, ...(relist === undefined ? {} : { relist }), ...(raw.firstRound === true ? { firstRound: true as const } : {}), ...(backfill !== undefined ? { backfill } : {}), ...(readFrom === undefined ? {} : { readFrom }), ...(Number.isSafeInteger(raw.live) ? { live: raw.live as number } : {}) };
 }
 
 function person(v: unknown): Person | null {
@@ -412,6 +430,10 @@ class Adapter implements SyncAdapter {
   private perRun: number | null = null;
   /** Conversations an older load has read this run: one it could not store as listed is not read again. */
   private readonly olderRead = new Set<string>();
+  /** The streams whose new mail this run has read. */
+  private readonly liveRead = new Set<string>();
+  /** Where that read stands: when it began, the conversations still to read, the listing's next page. Only its end is stored. */
+  private livePass: { stream: string; asked: number; queue: string[]; next: string | null } | null = null;
   /** olderFloor as this run found it; a range opened since starts at the chosen history. */
   private loadedFrom: number | null = null;
   /** storedFloor as this run found it; infinite before any first sync. */
@@ -455,6 +477,14 @@ class Adapter implements SyncAdapter {
   firstListing(cursor: string): boolean {
     const st = parseOutlookMailCursor(cursor);
     return st !== null && listing(st);
+  }
+
+  /** Before a run goes on with a round, it reads the new mail. */
+  loadsOld(stream: string, cursor: string | null): boolean | undefined {
+    const st = stream === OUTLOOK_CHECK_STREAM ? null : parseOutlookMailCursor(cursor);
+    if (st === null || !midRound(st)) return undefined;
+    if (!this.liveRead.has(stream)) return false;
+    return listing(st) ? true : undefined;
   }
 
   private historyDays(): number {
@@ -645,10 +675,8 @@ class Adapter implements SyncAdapter {
     return `${API}/mailFolders/${encodeURIComponent(folder)}/messages?$select=id,conversationId&$filter=${filter}&$top=${BACKFILL_PAGE}`;
   }
 
-  /** One page of the backfill listing: queue the conversations it names that are not stored with every message listed. */
-  private async backfillPage(client: ConnectorClient, st: OutlookMailCursor & { backfill: string }, resolved: ResolvedFolders, floorMs: number): Promise<PageResult> {
-    const res = await graphGet(client, st.backfill, { prefer: preferHeader({ immutableIds: true }) });
-    if (res.class !== "ok") return { ok: false, response: res };
+  /** The conversations a listing of messages names, each with the messages listed, and its next page. */
+  private listedConversations(res: ConnectorResponse): { listed: Map<string, { ids: string[] }>; next: string | null } | PageResult {
     if (!isRecord(res.body) || !Array.isArray(res.body.value) || res.body.value.length > BACKFILL_PAGE) return invalid(res, "messages list");
     const rawNext = res.body["@odata.nextLink"];
     const next = rawNext === undefined ? null : graphLinkPath(rawNext);
@@ -660,14 +688,42 @@ class Adapter implements SyncAdapter {
       if (!listed.has(conv)) listed.set(conv, { ids: [] });
       if (id !== null) listed.get(conv)!.ids.push(id);
     }
+    return { listed, next };
+  }
+
+  /** One page of the backfill listing: queue the conversations it names that are not stored with every message listed. */
+  private async backfillPage(client: ConnectorClient, st: OutlookMailCursor & { backfill: string }, resolved: ResolvedFolders, floorMs: number): Promise<PageResult> {
+    const res = await graphGet(client, st.backfill, { prefer: preferHeader({ immutableIds: true }) });
+    if (res.class !== "ok") return { ok: false, response: res };
+    const page = this.listedConversations(res);
+    if ("ok" in page) return page;
+    const { listed, next } = page;
     const done = await this.allStored(listed);
     const { backfill: _done, ...rest } = st;
     const after: OutlookMailCursor = next === null ? rest : { ...rest, backfill: next };
     const pending: OutlookMailPending = { conversations: [...listed.keys()].filter(conv => !done.has(conv)), removed: [], link: st.link!, linkKind: st.linkKind! };
-    return this.drain(client, after, pending, resolved, floorMs);
+    const drained = await this.drain(client, after, pending, resolved, floorMs);
+    // Listed and not read again: there all the same, which only a round that starts over asks.
+    return drained.ok && st.relist !== undefined ? { ...drained, seen: [...done] } : drained;
   }
 
-  async page({ client, stream, cursor, page, budget }: Parameters<SyncAdapter["page"]>[0]): Promise<PageResult> {
+  async page(ctx: Parameters<SyncAdapter["page"]>[0]): Promise<PageResult> {
+    const res = await this.nextPage(ctx);
+    const st = res.ok && res.done ? parseOutlookMailCursor(res.checkpoint) : null;
+    const id = this.resolved?.ids.get(folderOfStream(ctx.stream) ?? "");
+    if (!res.ok || st === null || id === undefined) return res;
+    const { relist, live: _live, ...rest } = st;
+    if (relist === undefined) return { ...res, checkpoint: JSON.stringify(rest) };
+    return {
+      ...res, checkpoint: JSON.stringify(rest),
+      reconcile: {
+        prefix: "", within: { connector: OUTLOOK_MAIL_SERVICE, versionPart: outlookFolderRef(id) },
+        unseenSince: new Date(relist.sinceMs).toISOString(), activeSince: new Date(relist.lowMs).toISOString(),
+      },
+    };
+  }
+
+  private async nextPage({ client, stream, cursor, page, budget }: Parameters<SyncAdapter["page"]>[0]): Promise<PageResult> {
     this.perRun = budget?.perRun ?? null;
     if (stream === OUTLOOK_CHECK_STREAM) return this.checkPage(client, cursor);
     const folder = folderOfStream(stream);
@@ -680,13 +736,16 @@ class Adapter implements SyncAdapter {
     }
     if (!resolved.ids.has(folder)) return { ok: true, items: [], checkpoint: null, done: true };
 
-    const kept: OutlookMailCursor = parseOutlookMailCursor(cursor) ?? { v: 1, floorMs: firstFloor(this.account, "mail", this.historyDays(), this.env, this.now()), link: null, linkKind: null, pending: null };
+    const stored = parseOutlookMailCursor(cursor);
+    const kept: OutlookMailCursor = stored ?? { v: 1, floorMs: firstFloor(this.account, "mail", this.historyDays(), this.env, this.now()), link: null, linkKind: null, pending: null, live: this.now() - LIVE_MARGIN_MS };
     // The window also moves on with the clock: a listing over several runs leaves out what it passed.
     const low = this.windowLow();
     const st = listing(kept) && low > (kept.readFrom ?? kept.floorMs) ? { ...kept, readFrom: low } : kept;
     // A folder added later starts later than the others: a conversation they share keeps its older messages.
     this.earliest ??= await this.storedFloor() ?? Number.POSITIVE_INFINITY;
     const floorMs = await this.renderFloor(Math.min(st.floorMs, this.earliest));
+    if (stored !== null && midRound(st) && !this.liveRead.has(stream)) return this.livePage(client, stream, st, resolved, floorMs);
+    this.liveRead.add(stream);
     if (st.pending !== null) return this.drain(client, st, st.pending, resolved, floorMs);
     if (st.backfill !== undefined && st.link !== null) return this.backfillPage(client, { ...st, backfill: st.backfill }, resolved, floorMs);
     // One delta round per run: the round that just ended is not asked again.
@@ -696,7 +755,8 @@ class Adapter implements SyncAdapter {
     if (isSyncStateLost(res)) {
       // Graph dropped the round's state: a new first round over the window.
       if (st.link === null) return { ok: false, response: res };
-      return { ok: true, items: [], checkpoint: JSON.stringify({ ...st, link: null, linkKind: null, pending: null }), done: false };
+      this.liveRead.delete(stream);
+      return { ok: true, items: [], checkpoint: JSON.stringify({ ...st, link: null, linkKind: null, pending: null, relist: { sinceMs: this.now(), lowMs: this.roundFloor(st) } }), done: false };
     }
     if (res.class !== "ok") return { ok: false, response: res };
     if (!isRecord(res.body) || !Array.isArray(res.body.value) || res.body.value.length > MAX_DELTA_ENTRIES) return invalid(res, "messages delta");
@@ -722,6 +782,41 @@ class Adapter implements SyncAdapter {
     const first = st.link === null || st.firstRound === true;
     const round: OutlookMailCursor = !first ? base : next !== null ? { ...base, firstRound: true } : { ...base, backfill: this.backfillPath(folder, this.roundFloor(st)) };
     return this.drain(client, round, pending, resolved, floorMs);
+  }
+
+  /** The conversations of the mail received since the last run, newest first, a batch at a time. */
+  private async livePage(client: ConnectorClient, stream: string, st: OutlookMailCursor, resolved: ResolvedFolders, floorMs: number): Promise<PageResult> {
+    // A round whose start did not note it: a day back.
+    const from = Math.max(st.live ?? this.now() - DAY_MS, this.roundFloor(st));
+    if (this.livePass?.stream !== stream) {
+      const filter = encodeURIComponent(`receivedDateTime ge ${graphDate(from)}`);
+      const folder = encodeURIComponent(folderOfStream(stream)!);
+      this.livePass = {
+        stream, asked: this.now() - LIVE_MARGIN_MS, queue: [],
+        next: `${API}/mailFolders/${folder}/messages?$select=id,conversationId&$filter=${filter}&$orderby=${encodeURIComponent("receivedDateTime desc")}&$top=${BACKFILL_PAGE}`,
+      };
+    }
+    const pass = this.livePass;
+    if (pass.queue.length === 0 && pass.next !== null) {
+      const res = await graphGet(client, pass.next, { prefer: preferHeader({ immutableIds: true }) });
+      if (res.status === 400 || res.status === 410 || res.class === "forbidden") {
+        // The round reports the new mail anyway, so it goes on.
+        this.liveRead.add(stream);
+        return { ok: true, items: [], checkpoint: null, done: false };
+      }
+      if (res.class !== "ok") return { ok: false, response: res };
+      const page = this.listedConversations(res);
+      if ("ok" in page) return page;
+      const known = await this.allStored(page.listed);
+      pass.queue = [...page.listed.keys()].filter(conv => !known.has(conv));
+      pass.next = page.next;
+    }
+    const read = await this.readAll(client, pass.queue.splice(0, this.batch()), resolved, floorMs);
+    if ("stop" in read) return { ok: false, response: read.stop };
+    // A conversation gone meanwhile is the round's to report.
+    if (pass.queue.length > 0 || pass.next !== null) return { ok: true, items: read.items, checkpoint: null, done: false };
+    this.liveRead.add(stream);
+    return { ok: true, items: read.items, checkpoint: JSON.stringify({ ...st, live: pass.asked }), done: false };
   }
 
   /** Look the removed messages up, then read up to one batch of conversations. */

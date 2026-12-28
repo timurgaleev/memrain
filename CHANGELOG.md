@@ -48,6 +48,87 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.52.0] — 2026-12-28
+
+### Added
+
+- **Your rows stay yours.** An assistant's page write no longer changes or drops a fact or take row that you, or a more trusted writer, put on the page. The rest of the write is saved, your row stays, and what the assistant wanted waits for your decision on the Approvals page (or `memrain trust proposals`). The answer lists the rows that stayed in `kept_rows`.
+- Memrain warns 15 days before Microsoft ends a sign-in that nothing used for 90 days, and 14 days before a GitHub token ends: as a notice, in `memrain doctor` and on the account.
+- **Private senders** have a card of their own under Sources, Accounts.
+- A running job can be cancelled. Cancelling a job also cancels every waiting job below it.
+- Names with accents are found with and without them: "Jose" finds "José", "Muller" finds "Müller". No page is embedded again.
+- A promise nobody asked for ("I will send it on Tuesday") is looked for in mail and chats.
+- Statements in German and Russian such as "moved to" or "left the company" now replace the older value, as they did in English.
+- `find_orphans` can list the unlinked pages (`strict`) and the dead links (`dead_links`) the advisor counts.
+- `memrain doctor` lists the files a folder sweep could not take, with the reason, and names that older versions merged by mistake.
+
+### Changed
+
+- The mark left where a password or key was removed no longer lets a reader test guesses against it. Marks already stored are rewritten once, in the background, after the first start. If a weak password stood behind an old mark in text that others could read, change it. Exports and backups made earlier keep the old marks.
+- An app with no source of its own can no longer add facts, links, timeline entries or page edits. An assistant is shown only the tools it may use. The public key can add documents but not replace one.
+- The write gate holds a row it cannot judge, and stores nothing when it cannot run. Decided holds and old gate records are removed after 180 days.
+- When a spending cap is set and the cost of a call cannot be checked or recorded against it, background work stops instead of running uncounted. A question someone is waiting for is still answered, and `memrain doctor` reports it.
+- The server waits for a database that is not there yet and comes up by itself. `/health` says `db_unavailable` or `starting` meanwhile. Apps are told to try again instead of being asked to sign in again.
+- Writing to the name of a deleted page starts a new page: a write that sends only a title gives an empty one. To bring the deleted page back use `page_restore` instead; after such a write the old text is still in the page's versions (`page_revert`).
+- "Keep this quiet" applies to every copy of the statement in that source, whoever wrote it.
+- Nightly reflections and answers are built for each source separately.
+- `/health` no longer shows `schema_ahead`; `memrain doctor` does. `memrain auth test` fails when the server answers with an error, and `memrain <command> -h` shows help.
+- New installs lock the terraform state. For an existing one add `use_lockfile = true` to your `backend.hcl`.
+
+### Fixed
+
+Search and answers
+
+- Search with a key that some folders are closed to answers in about a second on a brain with 50,000 pages. Before, it could run into the time limit.
+- `entity_recall` and `context_pack` with the owner's key leave out pages a folder rule closes to the owner. A closed page no longer hides an open one of the same name.
+- Graph and link lists no longer name a page made from an owner-only source, no longer count links to it, and stay full when such pages rank first.
+- People and companies written in Cyrillic, Greek or Asian letters no longer share one entry.
+- Context suggestions also recognise names typed in lower case. "What happened in March" reads the whole month. A search with an end date no longer counts links from later pages.
+- A search text with a long run of spaces no longer stops the server, and a very long pasted text no longer takes an embedded database down.
+- Search marks in the admin sit on the right letters. The Request log no longer shows the answer to an earlier filter.
+
+Accounts
+
+- New items no longer wait for a long listing, in every source. While a first sync, a weekly full read or a long catch-up takes several runs, each run first reads what arrived since the last one: in Outlook mail, both calendars, both contact lists, Slack, Teams chats and transcripts, Fireflies and GitHub. Gmail and the drives do so since 0.51.1.
+- Mail deleted while Memrain was off for more than a week is noticed, in Gmail and in Outlook. An issue deleted on GitHub, or moved to another repository, leaves Memrain within about a week and can be brought back for 30 days.
+- An edit or deletion in a Teams chat that has been quiet for days is seen within a week, and a new reply in a Slack thread up to about a month old by the next day.
+- Starring a mail thread that Memrain left out brings it in at the next sync.
+- Minified and generated code files in Google Drive, OneDrive and SharePoint are no longer read as documents. Those stored before keep their pages.
+- Reconnecting an account while Memrain renews its sign-in no longer loses the new sign-in, and disconnecting one account no longer ends the access of another one connected with the same app. When Memrain cannot end an old access at a provider by itself, it says so.
+- A file below a folder that could not be read for a while is read once the folder answers again. An image that could not be read is tried again after an hour, then less and less often.
+- Contacts from an address book no longer take a name away from a person's page, and who attended a meeting is no longer written over a newer version of the page.
+
+Pages, facts and deletions
+
+- Deleting a page and retiring its facts is one step, so a crash cannot leave one without the other. Restoring the page brings the same facts back.
+- When something is purged, its older versions, what the write gate held from it and what was written from it go too. The purge export keeps them.
+- Facts from a page or document that keeps models away no longer reach background checks.
+- When you state a value that was waiting from an assistant, your statement takes effect at once and the waiting proposal closes. Finishing a correction twice at the same moment no longer leaves two copies.
+- Lists of facts are no longer cut short by values that have ended, and a trajectory no longer lists facts that were forgotten or deleted with their page.
+- Event pages Memrain writes itself no longer count as your own words.
+- Renaming a page keeps the verdicts on its competing links.
+- A page with more than 256 removed values keeps all of them for reveal and restore, and `memrain secrets audit --apply` keeps what it removes.
+- Facts from long documents are no longer lost when the model's answer is cut off, and `check_claims` is much faster on long drafts and says when it compared only part of the text.
+- Deleting a source also removes its records of forgotten claims, its import log, renamed addresses, found contradictions and reminder log.
+
+Access and operation
+
+- A queued agent job stops when the key that started it is taken away.
+- Apps no longer see database error texts; they get a short message with an incident number.
+- Signing out of the admin panel also ends its live activity feed. Expired sign-ins are removed every night. Apps that chose the same name can be told apart in "Who uses the brain".
+- When the model service asks to slow down, Memrain waits as long as it was asked to, up to 20 seconds; background work is tried again later.
+- Creating a key for a source while that source is being deleted no longer ends in a database error.
+- `memrain export` never writes outside its folder and always quotes titles.
+- Bootstrap installs the scheduled units with the path of the install.
+
+### Removed
+
+- `scripts/import-chat-history.ts`, which nothing used, and an unused table (migration 266).
+
+### Upgrading
+
+- Migrations 261 to 266. See UPGRADING.md, "From 0.51 to 0.52".
+
 ## [0.51.1] — 2026-12-28
 
 ### Fixed

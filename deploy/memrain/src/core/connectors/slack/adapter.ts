@@ -4,12 +4,15 @@
  * day through the shared chat renderer.
  *
  *   - A stream's cursor is the last day whose read finished
- *     (`{"v":1,"through":"YYYY-MM-DD"}`). A run starts SLACK_LOOKBACK_DAYS
+ *     (`{"v":1,"through":"YYYY-MM-DD","threads":"YYYY-MM-DD"}`). A run starts SLACK_LOOKBACK_DAYS
  *     before it, so edits, deletions and new replies to recent threads
  *     converge, and reads each day up to today with one
  *     `conversations.history` window per day. The first sync starts
  *     `config.history_days` (default 14) days back, or later when a shorter
  *     history was chosen, never past the days chat is kept for.
+ *   - While that walk is days behind today (a long first sync), each run
+ *     first reads the newest days, from `live` in the cursor less the
+ *     lookback, and then goes on with the walk, which reads them once more.
  *   - A longer history (older.ts) is loaded behind that, newest days first,
  *     right after the live read of the same run. Whole days only, rendered as
  *     the live read renders them; a day that has a page is left alone. One
@@ -24,6 +27,12 @@
  *     lookback, reads `conversations.replies` for its threads and is rendered
  *     again whole, so an edited or deleted thread reply (which leaves the
  *     top-level messages as they were) converges within a day.
+ *   - Once a day (`threads` in the cursor), after its live days, a
+ *     conversation's stored days in the THREAD_LOOKBACK_DAYS before the
+ *     lookback are listed once more in one history window. A thread's first
+ *     message carries its reply count and the newest reply's time, so a day
+ *     whose fingerprint changed is read again whole and the others cost
+ *     nothing more. Slack's rate limit puts the check off to the next day.
  *   - A stored day with no messages left upstream, on two reads in a row, is
  *     reported deleted; the engine soft-deletes its page past the mass-delete
  *     guard. A deletion the guard held is asked about again (proveGone): the
@@ -65,10 +74,11 @@
  * DM after the others in it; each message says whether the person wrote it,
  * so her turns carry the speaker-owner marker with her member id.
  *
- * Coverage limits: an edit or deletion of a message older than the lookback is
- * not seen, nor is a reply to a thread that started before it unless it was
- * also sent to the channel (a day an older load reads carries every reply its
- * threads have by then); a channel day longer than 25
+ * Coverage limits: nothing that happens to a message or thread older than the
+ * two lookbacks together is seen, unless a reply was also sent to the channel
+ * (a day an older load reads carries every reply its threads have by then); in
+ * a thread older than the first lookback a new or deleted reply is seen, an
+ * edited one is not, as its first message does not show it; a channel day longer than 25
  * listing pages (5,000 messages) is stored with its newest 5,000, and a
  * thread that long with its first 5,000 replies.
  */
@@ -81,10 +91,9 @@ import { accountKeepDays, retentionDays } from "../retention.ts";
 import { containerOpen, proofRefusal, type ContainerVerdict, type ProofContext, type ProofVerdict } from "../settle-held.ts";
 import { refetchOutcome, syncItemFromPage } from "../sync-item.ts";
 import { settledItemVersions, settledWithPage } from "../sync-store.ts";
-import type { ItemBudget, PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem } from "../sync-engine.ts";
+import type { ItemBudget, PageResult, RefetchContext, RefetchResult, SyncAccount, SyncAdapter, SyncItem, StreamDiscovery } from "../sync-engine.ts";
 import { PROVIDER_USER_ID, refScope } from "../model.ts";
 import { ownerOnlySource } from "../../owner-only.ts";
-import type { StreamDiscovery } from "../sync-engine.ts";
 import {
   channelHistory, conversationInfo, lastMessageBefore, threadReplies, userConversations, userInfo, workspaceUrl,
   type SlackApiMessage, type SlackChannelInfo, type SlackConversation, type SlackResult, type SlackUser,
@@ -101,6 +110,8 @@ export const SLACK_USER_SERVICE = "slack_user";
 export const MAX_SLACK_CONVERSATIONS = 1000;
 /** Days before the last finished one that every run reads again. */
 export const SLACK_LOOKBACK_DAYS = 3;
+/** Days before those whose stored threads are checked for new replies once a day. */
+const THREAD_LOOKBACK_DAYS = 30;
 export const DEFAULT_SLACK_HISTORY_DAYS = 14;
 export const MAX_SLACK_HISTORY_DAYS = 365;
 export const MAX_SLACK_CHANNELS = 100;
@@ -178,11 +189,14 @@ export function slackHistoryDays(account: Pick<SyncAccount, "config">): number {
   return typeof v === "number" && Number.isInteger(v) && v >= 1 && v <= MAX_SLACK_HISTORY_DAYS ? v : DEFAULT_SLACK_HISTORY_DAYS;
 }
 
-export function parseSlackCursor(raw: string | null): { through: string } | null {
+/** `live`: while the days up to today are still being walked, the day the newest ones were last read. */
+export function parseSlackCursor(raw: string | null): { through: string; live?: string; threads?: string; threadsAt?: string } | null {
   if (raw === null) return null;
   try {
-    const v = JSON.parse(raw) as { v?: unknown; through?: unknown };
-    return v?.v === 1 && isDay(v.through) ? { through: v.through } : null;
+    const v = JSON.parse(raw) as { v?: unknown; through?: unknown; threads?: unknown; threadsAt?: unknown; live?: unknown };
+    return v?.v === 1 && isDay(v.through)
+      ? { through: v.through, ...(isDay(v.live) ? { live: v.live } : {}), ...(isDay(v.threads) ? { threads: v.threads } : {}), ...(isDay(v.threadsAt) ? { threadsAt: v.threadsAt } : {}) }
+      : null;
   } catch {
     return null;
   }
@@ -240,6 +254,8 @@ class Adapter implements SyncAdapter {
   private listedAt = Number.POSITIVE_INFINITY;
   /** Per conversation, the last day this run read; behind the cursor while a run is inside the lookback. */
   private readonly readThrough = new Map<string, string>();
+  /** Conversations whose newest days this run read, while the walk is still behind them. */
+  private readonly liveRead = new Set<string>();
   /** Conversations whose page in progress was read from a shared window. */
   private readonly sharedTaken = new Set<string>();
   /** The oldest day with a page, per conversation; read once a run. */
@@ -289,17 +305,33 @@ class Adapter implements SyncAdapter {
     return { ok: true, streams: [...kept.slice(from), ...kept.slice(0, from)].map((c) => slackStream(c.id)) };
   }
 
+  /** A walk that is days behind today: every run reads the newest days first, then goes on with it. */
+  loadsOld(stream: string, cursor: string | null): boolean | undefined {
+    return this.behind(parseSlackCursor(cursor)) ? this.liveRead.has(stream.slice("slack:".length)) : undefined;
+  }
+
+  private behind(cursor: ReturnType<typeof parseSlackCursor>): boolean {
+    const today = utcDay(this.now());
+    return cursor !== null && cursor.through < (cursor.live === undefined ? addDays(today, -1) : today);
+  }
+
   /**
    * A page read from a shared window is read again with the person's own
    * token when another reader closed the channel while the page was read
    * (after the window was taken), before anything of it is returned.
    */
   async page(ctx: PageContext): Promise<PageResult> {
-    const result = await this.pageOnce(ctx, true);
     const channelId = ctx.stream.slice("slack:".length);
+    const from = this.readThrough.get(channelId);
+    const live = this.liveRead.has(channelId);
+    const result = await this.pageOnce(ctx, true);
     if (!this.sharedTaken.delete(channelId)) return result;
     const team = slackTeamOf(this.account);
     if (this.engine === null || team === null || !sharedWindowsOf(this.engine, this.env).isClosed(`${team}:${channelId}`, this.now())) return result;
+    // The same days again, not the ones after them.
+    if (from === undefined) this.readThrough.delete(channelId);
+    else this.readThrough.set(channelId, from);
+    if (!live) this.liveRead.delete(channelId);
     return this.pageOnce(ctx, false);
   }
 
@@ -322,15 +354,34 @@ class Adapter implements SyncAdapter {
     const today = utcDay(this.now());
     const parsed = parseSlackCursor(ctx.cursor);
     const through = parsed === null ? null : parsed.through > today ? today : parsed.through;
+    // The run that starts the walk leaves the newest days to the next one.
+    if (parsed === null) this.liveRead.add(channelId);
+    const live = this.behind(parsed) && !this.liveRead.has(channelId);
+    const readTo = this.readThrough.get(channelId);
+    const perPage = this.user ? USER_DAYS_PER_PAGE : DAYS_PER_PAGE;
     const first = through === null
       ? this.firstDay(today)
-      : ctx.page === 0 ? addDays(through, -SLACK_LOOKBACK_DAYS) : addDays(this.readThrough.get(channelId) ?? through, 1);
+      : live ? [addDays(through, 1), addDays(parsed?.live ?? today, -SLACK_LOOKBACK_DAYS), addDays(today, 1 - perPage)].reduce(laterDay)
+      : readTo === undefined ? addDays(through, -SLACK_LOOKBACK_DAYS) : addDays(readTo, 1);
     // A day past the chat keep time would only be stored for the sweep to delete.
     const start = this.keptFrom(first, today);
     const days: string[] = [];
-    const perPage = this.user ? USER_DAYS_PER_PAGE : DAYS_PER_PAGE;
     for (let d = start; d <= today && days.length < perPage; d = addDays(d, 1)) days.push(d);
-    if (days.length === 0) return { ok: true, items: restamped, checkpoint: null, done: true };
+    // The live days are read; what is left of the run is the daily look at older threads.
+    const threadsRead = JSON.stringify({ v: 1, through: today, threads: today });
+    const threadsDue = parsed !== null && parsed.threads !== today;
+    const olderThreads = days.length === 0;
+    if (olderThreads) {
+      if (!threadsDue) return { ok: true, items: restamped, checkpoint: null, done: true };
+      const live = addDays(today, -SLACK_LOOKBACK_DAYS);
+      const older: string[] = [];
+      for (let d = this.keptFrom(addDays(live, -THREAD_LOOKBACK_DAYS), today); d < live; d = addDays(d, 1)) older.push(d);
+      const stored = await this.storedDays(channelId, older);
+      // A look that Slack's limit cut short goes on after the day it reached, and comes round to the first ones last.
+      const from = parsed?.threadsAt ?? "";
+      days.push(...[...older.filter(d => d > from), ...older.filter(d => d <= from)].filter(d => stored.has(dayItemId(channelId, d))));
+      if (days.length === 0) return { ok: true, items: restamped, checkpoint: threadsRead, done: true };
+    }
 
     const settled = this.engine === null ? new Map<string, string>()
       : await settledItemVersions(this.engine, this.account.id, days.map(d => dayItemId(channelId, d)));
@@ -341,16 +392,33 @@ class Adapter implements SyncAdapter {
     // A page that stops inside the lookback leaves the cursor where it was, never on an earlier day.
     const checkpoint = (at: string): string => {
       this.readThrough.set(channelId, at);
-      return JSON.stringify({ v: 1, through: through !== null && through > at ? through : at });
+      // A first sync reads every thread of its days, so older ones are due the day after.
+      const threads = parsed === null ? today : parsed.threads;
+      const threadsAt = parsed?.threadsAt;
+      const walked = through !== null && through > at ? through : at;
+      return JSON.stringify({
+        v: 1, through: walked, ...(walked < today ? { live: parsed?.live ?? today } : {}), ...(threads === undefined ? {} : { threads }), ...(threadsAt === undefined ? {} : { threadsAt }),
+      });
     };
     // Stops at the last whole day when the run's request allowance runs out, so the next run goes on from there.
-    const cut = (failure: PageResult): PageResult =>
-      !failure.ok && failure.response.allowanceSpent === true && last !== null
-        ? { ok: true, items, deletions, checkpoint: checkpoint(last), done: false, spent: true }
-        : failure;
-    const window = this.user ? await this.windowMessages(ctx.client, channelId, days, share) : null;
-    if (window !== null && "failure" in window) return window.failure;
-    for (const day of days) {
+    const cut = (failure: PageResult): PageResult => {
+      if (failure.ok) return failure;
+      const spent = failure.response.allowanceSpent === true;
+      // Older threads wait: for the next run when the allowance is spent, for tomorrow when Slack gives no more.
+      // The newest days read so far are stored, and the next run reads them again.
+      if ((olderThreads || (live && last !== null)) && spent) return { ok: true, items, deletions, checkpoint: null, done: false, spent };
+      if (olderThreads && failure.response.class === "rate_limited") {
+        const reached = last ?? parsed?.threadsAt;
+        const cutShort = JSON.stringify({ v: 1, through: today, threads: today, ...(reached === undefined ? {} : { threadsAt: reached }) });
+        return { ok: true, items, deletions, checkpoint: cutShort, done: true };
+      }
+      return spent && last !== null ? { ok: true, items, deletions, checkpoint: checkpoint(last), done: false, spent } : failure;
+    };
+    const window = this.user || olderThreads ? await this.windowMessages(ctx.client, channelId, days, share) : null;
+    if (window !== null && "failure" in window) return olderThreads ? cut(window.failure) : window.failure;
+    const lastDay = live ? days[0] : days.at(-1);
+    // The newest day first: a small budget still takes what arrived today.
+    for (const day of live ? [...days].reverse() : days) {
       if (items.length >= remaining) break;
       const id = dayItemId(channelId, day);
       const read = window?.get(day) ?? await this.dayMessages(ctx.client, channelId, day);
@@ -374,19 +442,29 @@ class Adapter implements SyncAdapter {
       }
       // A capped read keeps a page that says so; the same messages read whole drop the notice.
       const version = `${dayFingerprint(info, messages)}${capped ? ":capped" : ""}@${today}`;
-      if (settled.get(id) !== version) {
+      const had = settled.get(id);
+      if (olderThreads ? had?.split("@")[0] !== version.split("@")[0] : had !== version) {
         const item = await this.renderDay(ctx.client, info, day, messages, version, capped);
         if ("response" in item) return cut(item);
         items.push(item);
       }
       last = day;
     }
+    const whole = last === lastDay;
+    if (live) {
+      if (whole) this.liveRead.add(channelId);
+      return {
+        ok: true, items, deletions, done: false,
+        checkpoint: whole ? JSON.stringify({ v: 1, ...parsed, live: today }) : null,
+        cleared: [channelAccessItemId(channelId)],
+      };
+    }
     return {
       ok: true,
       items,
       deletions,
-      checkpoint: last === null ? null : checkpoint(last),
-      done: last === today,
+      checkpoint: olderThreads ? (whole ? threadsRead : null) : last === null ? null : checkpoint(last),
+      done: olderThreads ? whole : last === today && !threadsDue,
       // A channel that reads again lets go of the hold its earlier failure left.
       cleared: [channelAccessItemId(channelId)],
     };

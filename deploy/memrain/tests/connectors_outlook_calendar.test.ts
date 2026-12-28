@@ -462,7 +462,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       world.calls.length = 0;
       const results = [];
       for (let i = 0; i < 3; i++) results.push(await run(db.storage, world, account.id, env));
-      expect(results.map(r => r.status)).toEqual(["partial", "partial", "success"]);
+      expect(results.map(r => r.status)).toEqual(["partial", "success", "success"]);
       expect(await cursor(e, account.id)).toMatchObject({ mode: "delta", link: "/v1.0/me/calendarView/delta?$deltatoken=cap-delta", atRest: true });
       expect(await count(e, `SELECT count(*)::int AS n FROM pages WHERE source_id = $1 AND deleted_at IS NULL`, [SOURCE])).toBe(50);
       // Every page asked for no more than one run may store, and none was read twice.
@@ -618,9 +618,9 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const later = T0 + 8 * DAY;
       expect((await run(db.storage, world, account.id, ENV, later)).status).toBe("success");
       const calls = deltaCalls(world);
-      expect(calls).toHaveLength(1);
-      expect(calls[0]!.url.searchParams.get("$deltatoken")).toBeNull();
-      expect(Date.parse(calls[0]!.url.searchParams.get("endDateTime")!)).toBe(later + 90 * DAY);
+      // What changed since the last round, then the fresh window.
+      expect(calls.map(c => c.url.searchParams.get("$deltatoken"))).toEqual(["delta-one", null]);
+      expect(Date.parse(calls[1]!.url.searchParams.get("endDateTime")!)).toBe(later + 90 * DAY);
       expect(await cursor(e, account.id)).toMatchObject({ link: "/v1.0/me/calendarView/delta?$deltatoken=delta-empty", listedAt: new Date(later).toISOString() });
     } finally { await db.close(); }
   });
@@ -763,7 +763,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
   const past = (days: number) => graphEvent(`AAMkP${days}=`, `040000008200E00074C5B7101A82E008000000P${days}`, "ck-1", T0 - days * DAY, `P${days}`);
   const back = (days: number) => ({ history_from: new Date(T0 - days * DAY).toISOString(), retention_days: days + 30 });
   const stored = async (e: Engine) =>
-    (await e.query<{ title: string }>(`SELECT title FROM pages WHERE slug LIKE 'calendar/%' AND deleted_at IS NULL ORDER BY title`)).rows.map(r => r.title);
+    (await e.query<{ title: string }>(`SELECT title FROM pages WHERE slug LIKE 'calendar/%' AND deleted_at IS NULL`)).rows.map(r => r.title).sort();
   const listedBack = async (e: Engine, id: string) =>
     outlookCalendarAdapter(syncAccount((await getAccount(e, id))!.config), { now: () => T0, env: ENV }).older!.floor(outlookCalendarStream("primary"), (await readCursor(e, id, outlookCalendarStream("primary")))!);
 
@@ -784,7 +784,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       world.calls.length = 0;
       // Within the hour, when a listed calendar is otherwise left alone.
       const result = await run(db.storage, world, account.id, ENV, T0 + 60_000);
-      expect(deltaCalls(world).map(c => c.url.searchParams.get("startDateTime"))).toEqual([new Date(T0 - 365 * DAY).toISOString()]);
+      expect(deltaCalls(world).map(c => c.url.searchParams.get("startDateTime"))).toEqual([null, new Date(T0 - 365 * DAY).toISOString()]);
       expect(result.counts.deletions_applied + result.counts.deletions_held).toBe(0);
       expect(await stored(e)).toEqual(["P1", "P100", "P250", "P300"]);
       expect(await listedBack(e, account.id)).toBe(T0 - 365 * DAY);
@@ -846,7 +846,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await setAccountConfig(e, account.id, back(3000));
       const env = { ...ENV, MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "2" };
       world.calls.length = 0;
-      expect((await run(db.storage, world, account.id, env, T1)).stop_reason).toBe("item_cap_reached");
+      // Everything new was read; only the older events wait.
+      expect(await run(db.storage, world, account.id, env, T1)).toMatchObject({ status: "success", stop_reason: "backfill_deferred" });
       expect(await stored(e)).toEqual(["P1", "P2000", "P2900"]);
       expect(await cursor(e, account.id)).toMatchObject({ mode: "full", link: null, part: new Date(T1 + (90 - 1825) * DAY).toISOString() });
       expect(await listedBack(e, account.id)).toBe(T0 - 90 * DAY);
@@ -860,6 +861,91 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const weekly = await run(db.storage, world, account.id, ENV, T0 + 9 * DAY);
       expect(weekly.counts.deletions_applied).toBe(1);
       expect(await stored(e)).toEqual(["P1", "P1500", "P2900"]);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a meeting booked while years of history load is there by the next run, also once the day's
+  // history allowance is used up; fails_when=the changes wait for the relisting to end. why_new=no test changed the
+  // calendar between two runs of one relisting.
+  it("reads new changes first in every run of a relisting that takes several", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const world = viewOf(() => [past(2900), past(2000), past(1500), past(1)]);
+      const listing = world.delta;
+      let changed: unknown[] = [];
+      world.delta = (c, q, prefer) => (q.has("$deltatoken") ? deltaOf(changed) : listing(c, q, prefer));
+      const account = await connect(db.storage, world);
+      await run(db.storage, world, account.id);
+      await setAccountConfig(e, account.id, back(3000));
+      const env = { ...ENV, MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "2", MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_DAY: "2" };
+      await run(db.storage, world, account.id, env, T1);
+      expect(await stored(e)).toEqual(["P1", "P2000", "P2900"]);
+      changed = [past(3)];
+      await run(db.storage, world, account.id, env, T1 + 3_600_000);
+      expect(await stored(e)).toEqual(["P1", "P2000", "P2900", "P3"]);
+      changed = [];
+      await run(db.storage, world, account.id, ENV, T1 + 2 * 3_600_000);
+      expect(await stored(e)).toEqual(["P1", "P1500", "P2000", "P2900", "P3"]);
+      expect(await cursor(e, account.id)).toMatchObject({ mode: "delta", atRest: true });
+      expect(await listedBack(e, account.id)).toBe(T0 - 3000 * DAY);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a meeting booked while the first listing of either kind of calendar takes several runs is stored by
+  // the next run, with the day's history allowance used up, and both listings still end whole; fails_when=the new event
+  // waits for the listing's end, or a refused filter or a cursor without a place for the changes stops the listing.
+  // why_new=the test above has a delta link to follow.
+  it("reads new events first in every run of a first listing that takes several, on every calendar", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const world = viewOf(() => []);
+      // Each calendar lists two events, one a page.
+      const listing = (id: string, days: number[]) => (q: URLSearchParams) => {
+        const at = Number(q.get("$skiptoken") ?? 0);
+        const value = days.slice(at, at + 1).map(past);
+        const path = id === "primary" ? "/v1.0/me/calendarView/delta" : `/v1.0/me/calendars/${encodeURIComponent(id)}/calendarView`;
+        if (at + 1 < days.length) return { status: 200, body: { value, "@odata.nextLink": `https://graph.microsoft.com${path}?$skiptoken=${at + 1}` } };
+        return id === "primary" ? deltaOf(value) : { status: 200, body: { value } };
+      };
+      const own = listing("primary", [10, 11, 12]);
+      const team = listing(TEAM, [20, 21, 22]);
+      world.delta = (_c, q) => own(q);
+      world.view = (_c, q) => team(q);
+      let changed: Record<string, unknown[]> = {};
+      let refused = false;
+      const asked: string[] = [];
+      world.modified = (c, q) => {
+        if (c === "primary") asked.push(q.get("$filter")!);
+        return refused ? { status: 400, body: { error: { code: "ErrorInvalidUrlQueryFilter" } } } : { status: 200, body: { value: changed[c] ?? [] } };
+      };
+      const account = await connect(db.storage, world);
+      await setAccountConfig(e, account.id, { calendars: [TEAM] });
+      const env = { ...ENV, MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "2", MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_DAY: "2" };
+      await run(db.storage, world, account.id, env);
+      expect(await stored(e)).toEqual(["P10", "P20"]);
+      changed = { primary: [past(-1), past(-200)], [TEAM]: [past(-2)] };
+      await run(db.storage, world, account.id, env, T0 + 3_600_000);
+      // One further ahead than a calendar is read stays out, as it does in a listing.
+      expect(await stored(e)).toEqual(["P-1", "P-2", "P10", "P20"]);
+      expect(Date.parse(asked[0]!.replace("lastModifiedDateTime ge ", ""))).toBeLessThanOrEqual(T0);
+      // A round begun before the changes were kept.
+      for (const calendar of ["primary", TEAM]) {
+        const st = JSON.parse((await readCursor(e, account.id, outlookCalendarStream(calendar)))!);
+        delete st.changes;
+        await writeCursor(e, account.id, outlookCalendarStream(calendar), JSON.stringify(st));
+      }
+      changed = { primary: [past(-3)], [TEAM]: [past(-4)] };
+      await run(db.storage, world, account.id, env, T0 + 2 * 3_600_000);
+      expect(await stored(e)).toEqual(["P-1", "P-2", "P-3", "P-4", "P10", "P20"]);
+      refused = true;
+      for (let i = 1; i < 3; i++) await run(db.storage, world, account.id, env, T0 + i * DAY);
+      expect(await stored(e)).toEqual(["P-1", "P-2", "P-3", "P-4", "P10", "P11", "P12", "P20", "P21", "P22"]);
+      expect(await cursor(e, account.id)).toMatchObject({ mode: "delta", atRest: true });
+      const rest = (await cursor(e, account.id, TEAM))!;
+      expect(rest).toMatchObject({ link: null, atRest: false });
+      expect([await cursor(e, account.id), rest].every(st => st!.listedAt !== null && !("changes" in st!))).toBe(true);
     } finally { await db.close(); }
   });
 

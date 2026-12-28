@@ -44,6 +44,7 @@ const ENV: NodeJS.ProcessEnv = {
   MEMRAIN_MICROSOFT_OAUTH_CLIENT_SECRET: "env-ms-client-secret-value",
 };
 const CHAT = "19:chat-e2e@thread.v2";
+const TRANSCRIPT_SCOPES = ["Calendars.Read", "OnlineMeetings.Read", "OnlineMeetingTranscript.Read.All"];
 const JOIN = "https://teams.microsoft.com/l/meetup-join/19%3ameeting_e2e%40thread.v2/0?context=%7b%7d";
 
 const message = (id: string, created: string, text: string) => ({
@@ -192,7 +193,6 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
-  const TRANSCRIPT_SCOPES = ["Calendars.Read", "OnlineMeetings.Read", "OnlineMeetingTranscript.Read.All"];
   const PLAIN = calendarEventSlug(OWNER, "ical-e2e");
   const OWN = `calendar/${accountRef(OWNER, "microsoft", "work-calendar")}/${shortHash("ical:ical-e2e")}`;
   // Alice's calendar account holds the address's plain ref; `mine` adds the owner's, with a ref of its own;
@@ -235,6 +235,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
 });
 
 const DAY = 86_400_000;
+/** Between runs of one test: the stored credential is good for fifty minutes. */
+const STEP = 180_000;
 const at = (days: number, minutes = 0): string => new Date(T0 - days * DAY + minutes * 60_000).toISOString();
 const dayOf = (days: number): string => at(days).slice(0, 10);
 
@@ -334,6 +336,59 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
+  // Value: protects=a message sent while a round over the chats takes several runs is stored by the next run, whichever
+  // chat it is in, with a cursor from before too, and the round still stores every day once; fails_when=it waits for its
+  // chat's turn, or the look moves the round's queue or watermarks; why_new=no test adds messages while a round is open.
+  it("chats: reads new messages first in every run of a first sync that takes several", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      await registerSource(e, { id: "work-teams", kind: "chat", pathPrefix: "chat/" });
+      const box: Record<string, Message[]> = {
+        [BUSY]: [1, 2, 3, 4, 5].map(d => message(`b${d}`, at(d), `busy minus ${d}`)),
+        [QUIET]: [3, 6].map(d => message(`q${d}`, at(d), `quiet minus ${d}`)),
+      };
+      const calls: URL[] = [];
+      const { run, connect } = teamsWorld(db.storage, [], chatGraph(box, calls));
+      const id = await connect("work-teams", "teams_chat", ["Chat.Read"], { retention_days: 0 });
+      const one = { MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "1" };
+      const state = async () => parseTeamsChatCursor(await readCursor(e, id, TEAMS_CHAT_STREAM))!;
+      const today = async () => (await pages(e, "work-teams")).filter(p => p.title.endsWith(dayOf(0))).map(p => p.body).join("\n");
+
+      await run(id, T0, one);
+      expect(await pages(e, "work-teams")).toHaveLength(1);
+      const open1 = await state();
+      expect(open1.queue).toHaveLength(2);
+      for (const chat of [BUSY, QUIET]) box[chat]!.push(message(`${chat}-new`, at(0, 2), `sent meanwhile in ${chat.slice(3, 8)}`));
+      await run(id, T0 + STEP, one);
+      expect(await today()).toContain("sent meanwhile in busy0");
+      expect(await today()).toContain("sent meanwhile in quiet");
+      const open2 = await state();
+      expect(open2.queue.map(q => [q.id, q.mark])).toEqual(open1.queue.map(q => [q.id, q.mark]));
+      expect(open2.marks).toEqual(open1.marks);
+
+      // A cursor from before the new messages were read apart.
+      await writeCursor(e, id, TEAMS_CHAT_STREAM, JSON.stringify({ ...open2, live: undefined }), new Date(T0));
+      box[QUIET]!.push(message("q-more", at(0, 5), "and one more"));
+      calls.length = 0;
+      await run(id, T0 + 2 * STEP, one);
+      expect(await today()).toContain("and one more");
+      // One list, and one look and one walk for each chat with something new since then.
+      expect(calls.filter(c => c.pathname === "/v1.0/me/chats")).toHaveLength(1);
+      expect(calls.filter(c => c.pathname.includes(encodeURIComponent(QUIET)))).toHaveLength(2);
+
+      for (let i = 3; i < 12; i++) await run(id, T0 + i * STEP, one);
+      const after = await state();
+      expect(after).toMatchObject({ queue: [], listing: null });
+      expect(after.live).toBeUndefined();
+      const bodies = (await pages(e, "work-teams")).map(p => p.body).join("\n");
+      for (const m of Object.values(box).flat()) expect(bodies).toContain(m.body.content);
+      expect(await pages(e, "work-teams")).toHaveLength(9);
+      const versions = (await e.query<{ n: number }>(`SELECT count(*)::int AS n FROM page_versions WHERE slug IN (SELECT slug FROM pages WHERE source_id = 'work-teams' AND title NOT LIKE $1)`, [`%${dayOf(0)}`])).rows[0]!.n;
+      expect(versions).toBe(7);
+    } finally { await db.close(); }
+  });
+
   it("chats: a day age deleted is loaded again once it is kept longer", async () => {
     const db = await open();
     try {
@@ -422,6 +477,44 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect((await pages(e, "work-transcripts")).map(p => p.title)).toContain("first");
       // Only that one: what still has its page is not fetched again.
       expect(paths.filter(p => p.endsWith("/content"))).toEqual(["/v1.0/me/onlineMeetings/first/transcripts/tr-first/content"]);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a meeting held while the first pass still walks its days is stored by the next run, with a cursor from
+  // before too; fails_when=it waits until the pass reaches today; why_new=no test adds a meeting while a pass is open.
+  it("transcripts: reads the newest days first in every run of a first pass that takes several", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      await registerSource(e, { id: "work-transcripts", kind: "meeting", pathPrefix: "meeting/" });
+      const meetings = Array.from({ length: 12 }, (_, i): Meeting => ({ id: `past${String(i + 3).padStart(2, "0")}`, start: at(i + 3) }));
+      const paths: string[] = [];
+      const { run, connect } = teamsWorld(db.storage, paths, meetingGraph(meetings, paths));
+      const id = await connect("work-transcripts", "teams_transcripts", TRANSCRIPT_SCOPES, { retention_days: 0 });
+      const two = { MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "2" };
+      const titles = async () => (await pages(e, "work-transcripts")).map(p => p.title).sort();
+      const state = async () => JSON.parse((await readCursor(e, id, TEAMS_TRANSCRIPTS_STREAM))!) as Record<string, unknown>;
+
+      await run(id, T0, two);
+      expect(await titles()).toEqual(["past13", "past14"]);
+      meetings.push({ id: "new1", start: at(0, 2) });
+      await run(id, T0 + STEP, two);
+      expect(await titles()).toEqual(["new1", "past11", "past12", "past13", "past14"]);
+      const { live, ...old } = await state();
+      expect(live).toBe(at(0, 3));
+
+      // A cursor from before the newest days were read apart.
+      await writeCursor(e, id, TEAMS_TRANSCRIPTS_STREAM, JSON.stringify(old), new Date(T0));
+      meetings.push({ id: "new2", start: at(0, 4) });
+      paths.length = 0;
+      await run(id, T0 + 2 * STEP, two);
+      expect(await titles()).toEqual(["new1", "new2", "past09", "past10", "past11", "past12", "past13", "past14"]);
+      expect(contents(paths)).toBe(3);
+
+      for (let i = 3; i < 9; i++) await run(id, T0 + i * STEP, two);
+      expect(await titles()).toEqual(meetings.map(m => m.id).sort());
+      expect(await state()).toEqual({ v: 1, scannedTo: expect.any(String), pos: null, floor: at(30) });
+      expect((await e.query<{ n: number }>(`SELECT max(n)::int AS n FROM (SELECT count(*) AS n FROM page_versions GROUP BY slug) v`)).rows[0]!.n).toBe(1);
     } finally { await db.close(); }
   });
 

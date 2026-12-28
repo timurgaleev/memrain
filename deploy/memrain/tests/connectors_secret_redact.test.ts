@@ -20,7 +20,6 @@ const ORIGIN = ["https://api", "provider", "test"].join(".");
 const ACCOUNT_ID = "7e3a1d2b-4c5f-4a6b-9c7d-8e9f0a1b2c3d";
 const SOURCE = "mail-test";
 const SLUG = "mail/acct/thread-1";
-const MARKER = `[REDACTED:github-token:${fingerprintSecret(LEAKED_TOKEN)}]`;
 
 const adapter: SyncAdapter = {
   streams: () => ["mail"],
@@ -81,7 +80,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         const row = (await db.storage.engine().query<{ markdown_body: string }>(
           `SELECT markdown_body FROM pages WHERE slug = $1 AND source_id = $2`, [SLUG, SOURCE])).rows[0]!;
         expect(row.markdown_body).not.toContain(LEAKED_TOKEN);
-        expect(row.markdown_body).toContain(MARKER);
+        expect(row.markdown_body).toContain(`[REDACTED:github-token:${fingerprintSecret(LEAKED_TOKEN)}]`);
         expect(row.markdown_body).toContain("expires soon");
         // The override is the run's alone.
         expect(secretDisposition()).toBe(disposition);

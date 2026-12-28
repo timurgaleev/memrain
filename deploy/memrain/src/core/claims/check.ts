@@ -67,6 +67,13 @@ export function extractClaims(text: string): string[] {
     .filter(s => s.length > 0 && numbers(s).length > 0);
 }
 
+/** The first claims of a draft that together hold at most `max` numbers: each number is compared with every allowed line. */
+export function claimsWithin(claims: readonly string[], max: number): string[] {
+  let used = 0;
+  const end = claims.findIndex(c => (used += numbers(c).length) > max);
+  return end === -1 ? [...claims] : claims.slice(0, end);
+}
+
 /** The dated lines of an allowed-claims page body. */
 export function allowedLines(page: { slug: string; source_id: string; body: string }): AllowedLine[] {
   const out: AllowedLine[] = [];
@@ -75,6 +82,18 @@ export function allowedLines(page: { slug: string; source_id: string; body: stri
     if (m) out.push({ slug: page.slug, source_id: page.source_id, line: i + 1, date: m[1]!, text: line.trim() });
   });
   return out;
+}
+
+/** What a line states, read once however many claims it is compared with. */
+const LINE_FACTS = new WeakMap<AllowedLine, { words: Set<string>; nums: Num[] }>();
+function lineFacts(line: AllowedLine): { words: Set<string>; nums: Num[] } {
+  let facts = LINE_FACTS.get(line);
+  if (!facts) {
+    const body = line.text.replace(/\bsource:.*$/i, "");
+    facts = { words: words(body), nums: numbers(body) };
+    LINE_FACTS.set(line, facts);
+  }
+  return facts;
 }
 
 export function checkClaim(claim: string, lines: readonly AllowedLine[]): ClaimCheck {
@@ -109,10 +128,9 @@ function checkPart(claim: string, part: string, claimNums: readonly Num[], lines
   const claimWords = words(part);
   const need = Math.min(2, claimWords.size);
   const scored = lines.map(l => {
-    const body = l.text.replace(/\bsource:.*$/i, "");
-    const lineWords = words(body);
-    const overlap = [...claimWords].filter(w => lineWords.has(w)).length;
-    const lineNums = numbers(body);
+    const { words: lineWords, nums: lineNums } = lineFacts(l);
+    let overlap = 0;
+    for (const w of claimWords) if (lineWords.has(w)) overlap++;
     return { l, overlap, shares: claimNums.some(c => lineNums.some(n => sameNumber(c, n))), numbered: lineNums.length > 0 };
   });
   const newestFirst = (a: typeof scored[number], b: typeof scored[number]) => b.l.date.localeCompare(a.l.date) || b.overlap - a.overlap;

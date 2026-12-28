@@ -189,7 +189,7 @@ export function parseFeed(xml: string): ParsedFeed {
 // -------------------------------------------------------------- the pages
 
 function kebab(text: string): string {
-  return text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60).replace(/-+$/, "");
+  return text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60).replace(/-$/, "");
 }
 
 function workHash(feedUrl: string, work: Work): string {

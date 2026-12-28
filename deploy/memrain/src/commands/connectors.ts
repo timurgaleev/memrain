@@ -54,7 +54,7 @@ import {
 } from "../core/connectors/github.ts";
 import type { ConnectorRunStatus } from "../core/connectors/types.ts";
 import { listConnectorStates } from "../core/connectors/watermark.ts";
-import { grantExpiryText, listAccountStatus, runCountsText, type AccountStatus } from "../core/connectors/account-status.ts";
+import { grantExpiryText, idleEndText, keyEndText, listAccountStatus, runCountsText, type AccountStatus } from "../core/connectors/account-status.ts";
 import { connectorsStatus, loadKek, type Kek } from "../core/connectors/vault.ts";
 import { getAccount } from "../core/connectors/accounts.ts";
 import { builtinProviders, type ProviderRegistry } from "../core/connectors/providers.ts";
@@ -270,6 +270,8 @@ export function accountStatusLine(a: AccountStatus, privateInSharedSource = 0): 
     lines.push(`  needs a reconnect since ${a.reconnect_since}${a.status_reason ? ` (${a.status_reason})` : ""}: reconnect it on the admin Sources page; its data and cursors are kept`);
   }
   if (a.grant_expiry) lines.push(`  ${grantExpiryText(a.grant_expiry)}`);
+  if (a.key_ends_at) lines.push(`  ${keyEndText(a.key_ends_at, Date.now())}`);
+  if (a.idle_ends_at) lines.push(`  ${idleEndText(a.idle_ends_at, Date.now())}`);
   if (privateInSharedSource > 0) {
     lines.push(`  ${privateInSharedSource} private chat page(s) in source ${a.source_id}, which is not owner-only: page privacy is a label; restrict the source (memrain sources owner-only ${a.source_id} on)`);
   }

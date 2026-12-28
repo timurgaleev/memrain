@@ -14,10 +14,12 @@ import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { storageEngines } from "./helpers/storage-engines.ts";
-import { deletePage, PurgedContentError, putPage, renamePage } from "../src/core/pages.ts";
+import { deletePage, getPage, PurgedContentError, putPage, renamePage, restorePage } from "../src/core/pages.ts";
 import { purgeDeletedPages } from "../src/core/pages-purge.ts";
 import { checkPageVersionStorage } from "../src/core/doctor-storage.ts";
 import { applyVersionPrune, planVersionPrune, PRUNE_LIMITS, restoreVersionPrune } from "../src/core/page-version-prune.ts";
+import { parseFactsFence, renderFactsFence } from "../src/core/facts-fence.ts";
+import { dispatchTool } from "../src/mcp/dispatch.ts";
 import { runPageVersions } from "../src/commands/page-versions.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
 
@@ -195,6 +197,83 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const r = await restoreVersionPrune(e, file);
       expect(r.skipped).toContainEqual({ slug: "safe/reason", version_n: 2, reason: "secret" });
       expect((await e.query(`SELECT 1 FROM page_versions WHERE slug = 'safe/reason' AND version_n = 2`)).rows).toHaveLength(0);
+    });
+
+    // Value: protects=who wrote a facts row (core/fence-guard.ts) outlives a prune; fails_when=an assistant's own row on
+    // a page it wrote anew is held as the owner's, or an owner's row can be changed because the version that proves it went.
+    describe("row authors", () => {
+      const [BOT, OTHER] = ["client:bot", "client:other"];
+      const table = (claim: string, prose = "") => `# Page\n${prose}\n## Facts\n\n${renderFactsFence([{ rowNum: 1, claim, confidence: 1, kind: "fact", active: true }])}\n`;
+      const put = (slug: string, body: string, by?: string, more: { outsideText?: true; written_by?: string } = {}) =>
+        putPage(db.storage, { slug, markdown_body: body, ...(by ? { written_by_principal: by } : {}), ...more });
+      const remove = (slug: string, by: string) => deletePage(db.storage, slug, undefined, undefined, { writtenByPrincipal: by });
+      const claims = async (slug: string) => parseFactsFence((await getPage(db.storage, slug))!.markdown_body).map((f) => f.claim);
+      const versions = async (slug: string) => (await e.query<{ n: number }>(`SELECT version_n AS n FROM page_versions WHERE slug = $1 ORDER BY 1`, [slug])).rows.map((r) => Number(r.n));
+
+      it("a page an assistant wrote on a deleted name stays its own, for one more small page history", async () => {
+        const slug = "rows/anew";
+        await put(slug, table("Owner's fact"));
+        await remove(slug, BOT);
+        await put(slug, table("Bot's fact"), BOT);
+        for (const i of [1, 2, 3]) await put(slug, table("Bot's fact", `Edit ${i}.\n`), BOT);
+        await prune(1);
+        // The owner's last, the deletion with the version after it, the newest.
+        expect(await versions(slug)).toEqual([1, 2, 3, 6]);
+        expect((await planVersionPrune(e, { keep: 1 })).rows.filter((x) => x.slug === slug)).toEqual([]);
+        expect((await put(slug, table("Bot's new fact"), BOT)).kept_rows).toBeUndefined();
+        expect(await claims(slug)).toEqual(["Bot's new fact"]);
+      });
+
+      it("a restored page, and an importer's page whose item came back, keep the owner's row", async () => {
+        const slug = "rows/back";
+        await put(slug, table("Owner's fact"));
+        await remove(slug, BOT);
+        await restorePage(db.storage, slug, undefined, undefined, { writtenByPrincipal: BOT });
+        const item = "rows/item";
+        const write = (text: string) => put(item, `${text}\n`, undefined, { outsideText: true, written_by: "connector-test" });
+        await write("From outside.");
+        await put(item, `From outside.\n\n${table("Owner's fact").split("# Page\n\n")[1]}`);
+        await deletePage(db.storage, item, "connector-test");
+        await write("From outside, again.");
+        for (const i of [1, 2, 3]) {
+          await put(slug, table("Owner's fact", `Edit ${i}.\n`), BOT);
+          await write(`Outside ${i}.`);
+        }
+        await prune(1);
+        for (const s of [slug, item]) {
+          const body = (await getPage(db.storage, s))!.markdown_body;
+          expect((await put(s, body.replace("Owner's fact", "Bot's wish"), BOT)).kept_rows).toHaveLength(1);
+          expect(await claims(s)).toEqual(["Owner's fact"]);
+        }
+      });
+
+      it("a row the owner took out and wrote again is the owner's, though an assistant wrote the same words first", async () => {
+        const slug = "rows/twice";
+        await put(slug, table("Ships in May"), OTHER);
+        await put(slug, table("Ships in June"));
+        await put(slug, table("Ships in May"));
+        await put(slug, table("Ships in May", "The owner's text.\n"));
+        await put(slug, table("Ships in May", "The bot's text.\n"), BOT);
+        await prune(1);
+        expect(await versions(slug)).toEqual([1, 4, 5]);
+        expect((await put(slug, table("Bot's wish"), BOT)).kept_rows).toHaveLength(1);
+        expect(await claims(slug)).toEqual(["Ships in May"]);
+      });
+
+      it("an owner's live row whose table left the page is not written over", async () => {
+        const slug = "rows/prose";
+        const bot = { token: "t", clientId: "bot", scopes: ["read", "write"], isPublic: false, sourceId: "default", takesHolders: ["*"] };
+        const call = async (tool: string, args: Record<string, unknown>, as?: typeof bot) =>
+          expect((await dispatchTool(db.storage, { name: tool, arguments: { slug, ...args } }, as ? { authInfo: as as never } : {})).isError).not.toBe(true);
+        await put(slug, table("Other's fact"), OTHER);
+        await call("page_put", { markdown_body: table("Owner's fact") });
+        await call("page_put", { markdown_body: "# Page as prose\n" });
+        await call("page_append", { content: "More.\n" }, bot);
+        await prune(1);
+        await call("page_append", { content: `\n${table("Bot's fact").split("# Page\n\n")[1]}` }, bot);
+        const live = await e.query<{ fact: string }>(`SELECT fact FROM entity_facts WHERE source_markdown_slug = $1 AND forgotten_at IS NULL ORDER BY row_num`, [slug]);
+        expect(live.rows.map((x) => x.fact)).toEqual(["Owner's fact", "Bot's fact"]);
+      });
     });
   });
 });

@@ -967,6 +967,36 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
+  // Value: protects=a file below a folder that could not be read is read again by itself whenever the folder answers;
+  // fails_when=the folder's silence uses up the file's tries, and it waits for the owner's click for good.
+  it("goes on asking for an item whose folder could not be read, after the other held ones", async () => {
+    const db = await open();
+    try {
+      await setup(db.storage);
+      await holdTwo(db.storage);
+      const e = db.storage.engine();
+      const asked: string[] = [];
+      const unread = (id: string): RefetchResult => ({ kind: "item", item: { externalId: id, version: "2", failure: { code: "folder_unread", message: "folder", holdNow: true } } });
+      let answer = (id: string): RefetchResult => (id === "stale" ? unread(id) : { kind: "item", item: { externalId: id, version: "2", failure: { code: "parse_error", message: "cannot read" } } });
+      const run = async () => {
+        await e.query(`UPDATE connector_items SET held_until = NOW() - interval '1 minute' WHERE account_id = $1 AND held_reason IS NOT NULL`, [ACCOUNT_ID]);
+        asked.length = 0;
+        await runConnectorSync(db.storage, account(), refetching(harness([wirePage([], "c2")]), asked, async ({ externalId }) => answer(externalId)));
+      };
+      await run();
+      await e.query(`UPDATE connector_items SET held_until = NOW() - interval '2 hours' WHERE external_id = 'stale'`);
+      for (let i = 0; i < 4; i++) await run();
+      expect(asked).toEqual(["missing", "stale"]);
+      for (let i = 0; i < 10; i++) await run();
+      expect(asked).toEqual(["stale"]);
+      answer = (id) => ({ kind: "item", item: { externalId: id, version: "2", failure: { code: "parse_error", message: "cannot read" } } });
+      // The folder answers: the file has tries of its own left.
+      await run();
+      await run();
+      expect(asked).toEqual(["stale"]);
+    } finally { await db.close(); }
+  });
+
   // Value: protects=the same revision is not tried again through the listing either once its tries are spent, and a new
   // revision or the owner's click opens it; fails_when=a listing after the back-off reads it and counts on;
   // why_new=the test above reaches the limit through the refetch alone.

@@ -137,4 +137,5 @@ async function main(argv: string[]): Promise<number> {
   return incomplete ? 1 : 0;
 }
 
+// eslint-disable-next-line antfu/no-top-level-await -- runs only as a script, never when imported
 if (import.meta.main) process.exit(await main(process.argv.slice(2)));

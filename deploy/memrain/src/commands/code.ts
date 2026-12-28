@@ -17,7 +17,7 @@
 import { Storage } from "../core/storage.ts";
 import { withStorage } from "./with-storage.ts";
 import { loadConfig } from "../core/config.ts";
-import { entityId } from "../core/entities.ts";
+import { storedEntityIds } from "../core/entities.ts";
 import { codeIndexReadiness, type CodeReadinessGraph } from "../core/code-graph.ts";
 import type { Engine } from "../core/engine/interface.ts";
 import { visibilityClause } from "../core/visibility.ts";
@@ -127,7 +127,7 @@ export async function runCode(opts: CodeCommandOptions): Promise<void> {
       throw new Error(`memrain ${opts.sub}: <name> is required`);
     }
 
-    const eid = entityId(entityType, lookupName);
+    const [eid] = await storedEntityIds(engine, [{ type: entityType, name: lookupName }]);
     const r = await engine.query<MentionRow>(
       `SELECT em.surface_form, em.chunk_id, c.document_id, d.source_path
        FROM entity_mentions em

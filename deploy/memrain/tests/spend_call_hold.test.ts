@@ -14,6 +14,7 @@ import { join } from "node:path";
 import type { BedrockRuntimeClient } from "@aws-sdk/client-bedrock-runtime";
 import { Storage } from "../src/core/storage.ts";
 import {
+  __setRetryBudgetForTest,
   BudgetTracker,
   costUsd,
   daySpendUsd,
@@ -219,6 +220,39 @@ describe("retries inside the wallet", () => {
     ).rejects.toThrow("timed out");
     expect(sends).toBe(4);
     expect(await daySpendUsd(storage.engine(), "retry-spent")).toBeCloseTo(0.08, 4);
+  });
+
+  it("waits as long as the service asked before it retries, and does not wait minutes", async () => {
+    const throttled = (retryAfter: string) =>
+      Object.assign(failure("ThrottlingException", "Rate exceeded"), { $response: { headers: { "Retry-After": retryAfter } } });
+    const at: number[] = [];
+    const run = (retryAfter: string) => trackedInvoke({ operation: "think", model: HAIKU, worstCase: TWO_CENTS }, async (m) => {
+      at.push(performance.now());
+      if (at.length === 1) throw throttled(retryAfter);
+      m.report({ inputTokens: 1, outputTokens: 1 });
+    });
+    await run("1");
+    expect(at[1]! - at[0]!).toBeGreaterThanOrEqual(950);
+    at.length = 0;
+    await expect(run("600")).rejects.toThrow("Rate exceeded");
+    expect(at).toHaveLength(1);
+  });
+
+  it("stops retrying everywhere once the shared retry budget is spent", async () => {
+    __setRetryBudgetForTest(5);
+    let sends = 0;
+    const call = () => trackedInvoke({ operation: "think", model: HAIKU, worstCase: TWO_CENTS }, async () => {
+      sends++;
+      throw failure("ServiceUnavailableException", "down");
+    });
+    try {
+      await expect(call()).rejects.toThrow("down");
+      expect(sends).toBe(2);
+      await expect(call()).rejects.toThrow("down");
+      expect(sends).toBe(3);
+    } finally {
+      __setRetryBudgetForTest();
+    }
   });
 
   it("does not send a retry the cap cannot hold", async () => {

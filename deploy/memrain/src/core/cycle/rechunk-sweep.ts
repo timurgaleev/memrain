@@ -18,10 +18,10 @@
  *     default 1,000,000) as a spend proxy — always drains at least one doc, then
  *     stops before crossing the budget so a huge doc can never starve the tick.
  *
- * RESUMABLE across ticks WITHOUT any cursor: re-indexing a doc re-stamps its
- * `chunker_version` to the current markdown version (see indexer.ts), so it
- * leaves the stale set and the next tick's bounded query naturally advances to
- * the next batch. IDEMPOTENT: a doc already at the current version never matches
+ * RESUMABLE across ticks: re-indexing a doc re-stamps its `chunker_version` to
+ * the current markdown version (see indexer.ts), so it leaves the stale set, and
+ * the last path a tick looked at is kept so rows it could not re-index do not
+ * hold the next tick. IDEMPOTENT: a doc already at the current version never matches
  * the staleness predicate, so a fresh doc is never re-done.
  *
  * MARKDOWN-ONLY. `indexDocument` is the
@@ -44,6 +44,7 @@ import { AUTO_MARKDOWN_RECHUNK_VERSION } from "../chunkers/recursive.ts";
 import { loadAllowedRootSpellings } from "../path_guard.ts";
 import { loadRereadGuard, readGuardedFile, REREAD_SCAN_FACTOR, rereadCandidateWhere } from "../sources.ts";
 import { OperationError } from "../operation-error.ts";
+import { getRecipeState, setRecipeState } from "../recipe-state.ts";
 import { logOwnerConflicts } from "./embed-stale.ts";
 import { phaseCheckpoint, phaseFenceCheck } from "./phase-context.ts";
 
@@ -167,15 +168,27 @@ export async function rechunkSweepPhase(
   const scanBudget = maxDocs * REREAD_SCAN_FACTOR;
   let attempted = 0;
   const conflicts: string[] = [];
-  let after: string | null = null;
+  // The walk goes on where the last tick stopped, and once round at the end, so
+  // rows refused every tick cannot keep the ones behind them from their turn.
+  const start = (await getRecipeState<{ path: string | null }>(engine, "cycle", "rechunk-sweep.after"))?.path ?? null;
+  let after: string | null = start;
+  let wrapped = start === null;
+  const seen = new Set<string>();
   while (!result.budgetExhausted && attempted < maxDocs && result.scanned < scanBudget) {
     const limit = Math.min(maxDocs - attempted, scanBudget - result.scanned);
     const page = await findChunkerStaleDocs(engine, limit, roots, after);
-    if (page.length === 0) break;
+    if (page.length === 0) {
+      after = null;
+      if (wrapped) break;
+      wrapped = true;
+      continue;
+    }
     result.scanned += page.length;
-    after = page[page.length - 1]!.source_path;
     for (const row of page) {
       phaseCheckpoint();
+      after = row.source_path;
+      if (seen.has(row.source_path)) continue;
+      seen.add(row.source_path);
       if (!existsSync(row.source_path)) {
         result.skippedMissing++;
         continue; // orphans-purge handles a doc whose file is gone
@@ -224,6 +237,7 @@ export async function rechunkSweepPhase(
       }
     }
   }
+  if (after !== start) await setRecipeState(engine, "cycle", "rechunk-sweep.after", { path: after });
   logOwnerConflicts("rechunk-sweep", conflicts);
   return result;
 }

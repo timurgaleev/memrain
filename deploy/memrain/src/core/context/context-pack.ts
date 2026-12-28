@@ -27,11 +27,12 @@ import { contextFactText, factProvenance } from "./fact-provenance.ts";
 import { gatherDiagnostics, type GatherFailure, type OnGatherFailure } from "../gather-degraded.ts";
 import type { Storage } from "../storage.ts";
 import { entityRecall, listFacts, type FactRow } from "../facts.ts";
-import { getPageExact, validateSlug, type PageRow } from "../pages.ts";
+import { getPage, getPageExact, validateSlug, type PageRow } from "../pages.ts";
 import { readQuarantineVerdicts } from "../quarantine.ts";
 import { estTokens } from "../search/token-budget.ts";
-import { extractCandidatesFromWindow } from "./entity-salience.ts";
-import { resolveEntitiesToPointers } from "./reflex.ts";
+import { closedPageSlugs } from "../owner-only.ts";
+import { writerRestricted } from "../member-isolation.ts";
+import { resolveEntitiesToPointers, windowCandidates } from "./reflex.ts";
 import { parseWindow, VOLUNTEER_DEFAULT_MIN_CONFIDENCE } from "./volunteer.ts";
 import { newerMentionsEnabled, readNewerMentions } from "./newer-mentions.ts";
 import { frameExternal, readExternalTrust, readTrustTiers, type ExternalTrust } from "../trust-frame.ts";
@@ -178,24 +179,31 @@ function isDiarySlug(slug: string): boolean {
 }
 
 /**
- * One fence predicate for every section of the pack, memoised per slug. A
- * remote caller without an explicit `fenced` still gets the slug-prefix check.
+ * One fence predicate for every section of the pack, memoised per slug. Without
+ * an explicit `fenced`, a remote caller gets the slug-prefix check and every
+ * caller the page test page_get applies: the owner's key is not remote, yet
+ * folder rules and other members' private sources close pages to it too.
  */
-function fenceOf(opts: Pick<ContextPackOpts, "remote" | "fenced">): ((slug: string) => Promise<boolean>) | null {
-  if (opts.fenced) {
-    const fenced = opts.fenced;
-    const seen = new Map<string, Promise<boolean>>();
-    return (slug) => {
-      let v = seen.get(slug);
-      if (!v) {
-        v = fenced(slug);
-        seen.set(slug, v);
-      }
-      return v;
-    };
-  }
-  if (opts.remote) return async (slug) => isDiarySlug(slug);
-  return null;
+function fenceOf(
+  storage: Storage,
+  opts: Pick<ContextPackOpts, "remote" | "fenced" | "sourceIds">,
+): ((slug: string) => Promise<boolean>) | null {
+  const remote = opts.remote === true;
+  if (!opts.fenced && !remote && !writerRestricted()) return null;
+  const fenced = opts.fenced ?? (async (slug: string) => {
+    if (remote && isDiarySlug(slug)) return true;
+    const page = await getPage(storage, slug, opts.sourceIds);
+    return page !== null && (await closedPageSlugs(storage.engine(), [page.slug], remote)).has(page.slug);
+  });
+  const seen = new Map<string, Promise<boolean>>();
+  return (slug) => {
+    let v = seen.get(slug);
+    if (!v) {
+      v = fenced(slug);
+      seen.set(slug, v);
+    }
+    return v;
+  };
 }
 
 function toDate(v: unknown): string {
@@ -219,13 +227,15 @@ async function windowEntities(
   room: number,
   sourceIds: string[] | undefined,
   onDegraded?: OnGatherFailure,
+  remote?: boolean,
 ): Promise<string[]> {
   if (room <= 0 || typeof window !== "string" || !window.trim()) return [];
-  const candidates = extractCandidatesFromWindow(parseWindow(window));
+  const candidates = await windowCandidates(storage, parseWindow(window), { sourceIds, onDegraded, remote });
   if (!candidates.length) return [];
   const pointers = await resolveEntitiesToPointers(storage, candidates, {
     maxPointers: CONTEXT_PACK_MAX_ENTITIES * 2,
     onDegraded,
+    remote,
     ...(sourceIds !== undefined ? { sourceIds } : {}),
   });
   return pointers
@@ -236,7 +246,7 @@ async function windowEntities(
 /** Explicit slugs first, then window-resolved ones, deduped and capped. */
 export async function selectPackEntities(
   storage: Storage,
-  opts: Pick<ContextPackOpts, "slugs" | "window" | "maxEntities" | "sourceIds" | "onDegraded" | "minTrust">,
+  opts: Pick<ContextPackOpts, "slugs" | "window" | "maxEntities" | "sourceIds" | "onDegraded" | "minTrust" | "remote">,
   isFenced: ((slug: string) => Promise<boolean>) | null = null,
 ): Promise<string[]> {
   const max = clampInt(opts.maxEntities, CONTEXT_PACK_DEFAULT_ENTITIES, 1, CONTEXT_PACK_MAX_ENTITIES);
@@ -252,7 +262,7 @@ export async function selectPackEntities(
   // A missing explicit slug takes a slot too, so fencing it later reveals
   // nothing. A window name that matches nothing never resolves, though, so a
   // fenced window match must not take a slot either.
-  const fromWindow = await windowEntities(storage, opts.window, max - out.length, opts.sourceIds, opts.onDegraded);
+  const fromWindow = await windowEntities(storage, opts.window, max - out.length, opts.sourceIds, opts.onDegraded, opts.remote);
   // Like a fenced match, a window match below min_trust never gets a card, so
   // it must not take a slot either. An explicit slug keeps its slot (above).
   const windowTiers = opts.minTrust === undefined || fromWindow.length === 0 ? undefined
@@ -502,7 +512,7 @@ export async function buildContextPack(
   );
   const factsLimit = clampInt(opts.factsLimit, CONTEXT_PACK_DEFAULT_FACTS, 1, CONTEXT_PACK_MAX_FACTS);
 
-  const isFenced = fenceOf(opts);
+  const isFenced = fenceOf(storage, opts);
   const diagnostics = gatherDiagnostics();
   const slugs = await selectPackEntities(storage, { ...opts, onDegraded: (reason) => {
     diagnostics.note(reason);

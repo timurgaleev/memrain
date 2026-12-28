@@ -9,7 +9,7 @@
 import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import type { Storage } from "../src/core/storage.ts";
 import { storageEngines } from "./helpers/storage-engines.ts";
-import { putPage } from "../src/core/pages.ts";
+import { putPage, renamePage } from "../src/core/pages.ts";
 import { logSpend } from "../src/core/budget.ts";
 import type { LlmFn } from "../src/core/llm/haiku.ts";
 import {
@@ -95,9 +95,58 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await runEdgeContradictionsPhase(storage.engine(), { llmFn: judge(JSON.stringify({ pairs: [{ a: 1, b: 2, conflict: false, confidence: 0.8 }] })), env: {} });
       expect(calls).toBe(2);
 
-      expect(await dismissEdgeContradiction(storage.engine(), open[0]!.id)).toBe(true);
+      // ... and its answer replaces the older one, which is no longer open.
       expect(await listEdgeContradictions(storage.engine())).toEqual([]);
       expect(await dismissEdgeContradiction(storage.engine(), open[0]!.id)).toBe(false);
+    });
+
+    it("follows a renamed page: the open conflict stays, a dismissed one stays dismissed, nothing is judged again", async () => {
+      const e = storage.engine();
+      const run = () => runEdgeContradictionsPhase(e, { llmFn: judge(CONFLICT), env: {} });
+      await run();
+      for (const [from, to] of [["people/ann", "people/ann-lee"], ["companies/acme", "companies/zeta"], ["companies/zeta", "companies/zeta-corp"]]) {
+        expect((await renamePage(storage, from!, to!)).renamed).toBe(true);
+      }
+      const open = await listEdgeContradictions(e);
+      expect(open.map((o) => [o.subject_slug, o.a_slug, o.b_slug])).toEqual([["people/ann-lee", "companies/beta", "companies/zeta-corp"]]);
+      expect(await run()).toMatchObject({ judged: 0, skippedKnown: 1 });
+      expect(await dismissEdgeContradiction(e, open[0]!.id)).toBe(true);
+      expect((await renamePage(storage, "people/ann-lee", "people/ann")).renamed).toBe(true);
+      expect(await run()).toMatchObject({ judged: 0, skippedKnown: 1 });
+      expect(await listEdgeContradictions(e)).toEqual([]);
+      expect(calls).toBe(1);
+    });
+
+    // U+1D7D8 sorts before U+FF10 by UTF-16 units and after it in the scan's byte order.
+    it("goes on from its cursor in the scan's own order, and never moves back the place another run saved", async () => {
+      const e = storage.engine();
+      const wide = "companies/\uFF10x";
+      const astral = "companies/\u{1D7D8}x";
+      for (const slug of ["people/\uFF10", "people/\u{1D7D8}", wide, astral]) {
+        await e.query(`INSERT INTO pages (slug, type, title, markdown_body, content_hash, source_id) VALUES ($1, 'note', $1, 'x', 'h', 'default')`, [slug]);
+      }
+      for (const who of ["people/\uFF10", "people/\u{1D7D8}"]) {
+        await link(who, wide, "works_at");
+        await link(who, astral, "works_at");
+      }
+      expect(await runEdgeContradictionsPhase(e, { llmFn: judge(CONFLICT), env: {} })).toMatchObject({ judged: 3, conflicts: 3 });
+      const cursor = async () => JSON.parse((await e.query<{ value: string }>(`SELECT value FROM config WHERE key = 'edge_contradictions.cursor'`)).rows[0]!.value)[1];
+      const place = (slug: string) => e.query(`UPDATE config SET value = $1 WHERE key = 'edge_contradictions.cursor'`, [JSON.stringify(["default", slug, "works_at"])]);
+      expect(await cursor()).toBe("people/\u{1D7D8}");
+      // Wrapped around, the run ends once it is back past the subject it started after.
+      await place("people/\uFF10");
+      expect((await runEdgeContradictionsPhase(e, { llmFn: judge(CONFLICT), env: {} })).skippedKnown).toBe(3);
+      expect(await cursor()).toBe("people/\uFF10");
+
+      await e.query(`DELETE FROM edge_contradiction_proposals`);
+      const engine = new Proxy(e, { get: (t, k) => k !== "query" ? Reflect.get(t, k) : async (sql: string, params?: unknown[]) => {
+        const r = await t.query(sql, params);
+        // Another run saves its place right after this one read it.
+        if (sql.startsWith("SELECT value FROM config") && params?.[0] === "edge_contradictions.cursor") await place("people/ann");
+        return r;
+      } });
+      await runEdgeContradictionsPhase(engine, { llmFn: judge(CONFLICT), env: {} });
+      expect(await cursor()).toBe("people/ann");
     });
 
     it("fences the relationships and their contexts as data", async () => {

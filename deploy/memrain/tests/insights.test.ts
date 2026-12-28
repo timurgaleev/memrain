@@ -13,6 +13,8 @@ import { addLink } from "../src/core/links.ts";
 import { addFact } from "../src/core/facts.ts";
 import { addTimelineEvent } from "../src/core/timeline.ts";
 import { indexPageIntoSearch } from "../src/core/page-index.ts";
+import { collectUsageShape } from "../src/core/advisor/collectors.ts";
+import { dispatchTool } from "../src/mcp/dispatch.ts";
 import { deterministicEmbed } from "./det-embed.ts";
 import {
   findOrphans,
@@ -208,6 +210,29 @@ describe("findExperts — topic mode", () => {
   });
 });
 
+describe("the sets the advisor counts", () => {
+  it("lists the pages with no live link either way, and the links to a page that is gone", async () => {
+    for (const slug of ["people/a", "people/b", "people/alone", "people/left"]) await putPage(storage, { slug, type: "person" });
+    await addLink(storage, { source_slug: "people/a", target_slug: "people/b", type: "knows" });
+    await addLink(storage, { source_slug: "people/b", target_slug: "people/never", type: "knows" });
+    await putPage(storage, { slug: "people/gone", type: "person" });
+    await addLink(storage, { source_slug: "people/gone", target_slug: "people/left", type: "knows" });
+    await addLink(storage, { source_slug: "people/a", target_slug: "people/gone", type: "knows" });
+    await deletePage(storage, "people/gone");
+    const ask = async (args: Record<string, unknown>) =>
+      JSON.parse((await dispatchTool(storage, { name: "find_orphans", arguments: args }, { isPublic: false })).content[0]!.text as string);
+    // `left` has an inbound row from a deleted page; `a` links out, so it is no island.
+    expect((await ask({ strict: true })).pages.map((p: { slug: string }) => p.slug).sort()).toEqual(["people/alone", "people/left"]);
+    expect((await ask({ dead_links: true })).dead_links).toEqual([
+      { source_slug: "people/a", target_slug: "people/gone", type: "knows" },
+      { source_slug: "people/b", target_slug: "people/never", type: "knows" },
+    ]);
+    const findings = await collectUsageShape.collect({ engine: storage.raw(), now: new Date(), version: "0" } as never);
+    expect(findings.map((f) => f.title)).toEqual(["2 pages have no links in or out.", "2 links point to a page that no longer exists."]);
+    for (const f of findings) expect(f.detail).toContain("`find_orphans`");
+  });
+});
+
 describe("findContradictions", () => {
   it("returns pairs joined by a `contradicts` edge with titles", async () => {
     await putPage(storage, { slug: "claims/a", type: "note", title: "Claim A" });
@@ -293,6 +318,36 @@ describe("findTrajectory", () => {
     const points = await findTrajectory(storage, "people/eve");
     expect(points.map((p) => p.text)).toEqual(["joined Acme", "promoted to VP"]);
     expect(points[0]!.kind).toBe("event");
+  });
+
+  it("lists a replaced fact as history, never one forgotten, folded away or gone with its page", async () => {
+    await putPage(storage, { slug: "people/hal", type: "person" });
+    const add = async (fact: string, cause: string | null) => Number((await storage.engine().query<{ id: number }>(
+      `INSERT INTO entity_facts (entity_slug, fact, source_id, claim_metric, claim_value, forgotten_at, forgotten_cause)
+       VALUES ('people/hal', $1, 'default', 'mrr', 1, CASE WHEN $2::text IS NULL THEN NULL ELSE NOW() END, $2) RETURNING id`, [fact, cause])).rows[0]!.id);
+    await add("replaced", "supersede");
+    await add("current", null);
+    for (const cause of ["forget", "purge", "consolidate", "page_delete"]) await add(`gone by ${cause}`, cause);
+    // A replaced claim withdrawn later is erased like any other.
+    await add("replaced and withdrawn", "supersede");
+    await storage.engine().query(
+      `INSERT INTO fact_withdrawals (source_id, visibility, entity_slug, claim_key)
+       SELECT source_id, visibility, entity_slug, memrain_fact_claim_key(fact) FROM entity_facts WHERE fact = 'replaced and withdrawn'`);
+    for (const opts of [{}, { metric: "mrr" }, { knownAsOf: "2100-01-01T00:00:00Z" }]) {
+      expect((await findTrajectory(storage, "people/hal", opts)).map((p) => p.text).sort()).toEqual(["current", "replaced"]);
+    }
+  });
+
+  it("leaves out facts whose page or document keeps models away, for a model nobody asked", async () => {
+    await putPage(storage, { slug: "people/ivy", type: "person" });
+    await putPage(storage, { slug: "notes/shut", compiled_truth: { facts_extraction: false } });
+    await storage.engine().query(`INSERT INTO documents (id, source_path, source_id, frontmatter) VALUES ('d1', '/vault/shut.md', 'default', '{"facts_extraction":"no"}'::jsonb)`);
+    await storage.engine().query(`INSERT INTO chunks (id, document_id, chunk_index, content) VALUES ('c1', 'd1', 0, 'x')`);
+    await storage.engine().query(`INSERT INTO entity_facts (entity_slug, fact, source_slug, source_chunk_id) VALUES
+      ('people/ivy', 'open', NULL, NULL), ('people/ivy', 'from a shut page', 'notes/shut', NULL), ('people/ivy', 'from a shut file', NULL, 'c1')`);
+    const read = async (fenceModelOptOut: boolean) => (await findTrajectory(storage, "people/ivy", { fenceModelOptOut })).map((p) => p.text).sort();
+    expect(await read(true)).toEqual(["open"]);
+    expect(await read(false)).toEqual(["from a shut file", "from a shut page", "open"]);
   });
 
   it("applies since / until bounds on the anchor date", async () => {

@@ -179,7 +179,7 @@ const liveSide = (k: "a" | "b") => `(c.${k}_kind <> 'fact' OR EXISTS (
 
 const ITEM_COLUMNS = `li.id::int AS id, li.kind, li.source_id, li.target_key, li.subject_slug, li.detail, li.happened_at::text AS happened_at, li.state`;
 
-/** The pending items of the window whose target is still live, newest first. */
+/** The pending items of the window whose target is still live: questions first (they ask the owner something), then changes, newest first within each. */
 export async function readLearned(
   engine: Engine,
   opts: { since: Date; sourceIds: string[] | undefined; limit: number; kinds?: readonly LearnedKind[] },
@@ -206,15 +206,13 @@ export async function readLearned(
             END AS target
        FROM learned_items li
       WHERE li.state = 'pending' AND li.happened_at >= $1 AND li.kind = ANY($2::text[])${andSourceScope("li.source_id", opts.sourceIds, params)}
-      ORDER BY li.happened_at DESC, li.id DESC
+      ORDER BY (li.kind IN ('${CHANGE_KINDS.join("', '")}')), li.happened_at DESC, li.id DESC
       LIMIT ${LEARNED_MAX_LIMIT * 5}`,
     params,
   )).rows.filter((r) => r.summary !== null);
   const counts: Record<string, number> = {};
   for (const r of rows) counts[r.kind] = (counts[r.kind] ?? 0) + 1;
-  // Questions first (they ask the owner something), then changes; newest first within each.
-  const ordered = [...rows].sort((a, b) => Number(CHANGE_KINDS.includes(a.kind)) - Number(CHANGE_KINDS.includes(b.kind)));
-  const items = ordered.slice(0, opts.limit).map((r): LearnedItem => ({
+  const items = rows.slice(0, opts.limit).map((r): LearnedItem => ({
     id: r.id,
     kind: r.kind,
     source_id: r.source_id,
@@ -248,6 +246,27 @@ export type LearnedAction = "keep" | "undo";
 
 export interface DecisionResult { id: number; kind?: LearnedKind; outcome: string; detail?: string }
 
+/**
+ * True when `row` is marked decided but what the decision does never happened:
+ * the process stopped between the mark and the owning path. The same decision
+ * made again then finishes it.
+ */
+async function decisionUnfinished(engine: Engine, row: ItemRow, action: LearnedAction): Promise<boolean> {
+  if (row.state !== (action === "keep" ? "kept" : "undone")) return false;
+  const queued = `SELECT EXISTS (SELECT 1 FROM synth_takes t WHERE t.take_key = $1 AND t.status = 'queued' AND ${takeOwnerSourceSql("t")} = $2) AS open`;
+  const sql = action === "keep" ? (row.kind === "take_proposed" ? queued : null)
+    : row.kind === "take_proposed" ? queued
+    : row.kind === "fact_added" ? `SELECT EXISTS (SELECT 1 FROM entity_facts WHERE id::text = $1 AND source_id = $2 AND forgotten_at IS NULL) AS open`
+    : row.kind === "page_filled" ? `SELECT (SELECT max(v.version_n) FROM page_versions v WHERE v.slug || '#' || $3::text = $1 AND v.source_id = $2)::text = $3::text AS open`
+    : row.kind === "conflict_found" ? `SELECT count(*) = 2 AS open FROM synth_contradictions c JOIN entity_facts f ON f.id::text IN (c.a_ref, c.b_ref)
+        WHERE c.id::text = $1 AND c.a_kind = 'fact' AND c.b_kind = 'fact' AND f.source_id = $2 AND f.forgotten_at IS NULL`
+    : null;
+  if (sql === null) return false;
+  const params = [row.target_key, row.source_id, ...(row.kind === "page_filled" ? [String(row.detail?.["version"])] : [])];
+  // scope: one item already resolved in the reader's sources, its target in the item's own source
+  return (await engine.query<{ open: boolean | null }>(sql, params)).rows[0]?.open === true;
+}
+
 /** Keep or undo items by id. Each result says what happened; nothing is decided twice. */
 export async function decideLearned(
   engine: Engine,
@@ -265,7 +284,8 @@ export async function decideLearned(
   for (const id of opts.ids) {
     const row = byId.get(id);
     if (!row) { out.push({ id, outcome: "not_found" }); continue; }
-    if (row.state !== "pending") { out.push({ id, kind: row.kind, outcome: `already_${row.state}` }); continue; }
+    const resumed = row.state !== "pending" && await decisionUnfinished(engine, row, opts.action);
+    if (row.state !== "pending" && !resumed) { out.push({ id, kind: row.kind, outcome: `already_${row.state}` }); continue; }
     const reason = (opts.reason ?? `undone from the learned note`).slice(0, 200);
     let error: string | null = null;
     let state: "kept" | "undone" | "answered" = opts.action === "keep" ? (CHANGE_KINDS.includes(row.kind) ? "kept" : "answered") : "undone";
@@ -276,8 +296,8 @@ export async function decideLearned(
       const finalState = opts.action === "undo" && row.kind === "duplicate_to_confirm" ? "answered" : state;
       const c = await engine.query(
         // scope: the item row by primary key, already resolved in the reader's sources
-        `UPDATE learned_items SET state = $2, decided_at = now(), decided_by = $3, note = $4 WHERE id = $1 AND state = 'pending' RETURNING id`,
-        [id, finalState, opts.decidedBy, opts.reason ? opts.reason.slice(0, 500) : null],
+        `UPDATE learned_items SET state = $2, decided_at = now(), decided_by = $3, note = $4 WHERE id = $1 AND state = $5 RETURNING id`,
+        [id, finalState, opts.decidedBy, opts.reason ? opts.reason.slice(0, 500) : null, row.state],
       );
       if (c.rows.length === 0) { out.push({ id, kind: row.kind, outcome: "already_decided" }); continue; }
       claimed = finalState;

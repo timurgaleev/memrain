@@ -22,7 +22,7 @@ import { checkSecretStore } from "../src/core/doctor-secrets.ts";
 
 const AWS = ["AK", "IA", "Q3EXAMPLE7WXYZ12"].join("");
 const AWS2 = ["AK", "IA", "Q3EXAMPLE7WXYZ34"].join("");
-const MARKER = /\[REDACTED:[a-z0-9-]+:([0-9a-f]{16})\]/;
+const MARKER = /\[REDACTED:[a-z0-9-]+:(k:[0-9a-f]{16})\]/;
 const ENV_KEYS = ["MEMRAIN_CONNECTOR_KEK", "MEMRAIN_CONNECTOR_KEK_FILE", "MEMRAIN_CONFIG_PATH"] as const;
 const KEY = randomBytes(32);
 

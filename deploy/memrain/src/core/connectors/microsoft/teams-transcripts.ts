@@ -49,8 +49,15 @@
  * fails and is read again. A page cut by the item budget lists the same day
  * again.
  *
+ * While a pass takes several runs, each run first reads the days up to now
+ * from the last such read (`live` in the cursor) less the lookback, newest day
+ * first, with at most half of the run's requests, and then goes on at `pos`; the
+ * pass lists those days once more when it comes to them. A pass with no more
+ * than the lookback left before it reads that rest as it is.
+ *
  * A longer history chosen later (older.ts) reads the same day slices between
- * two times, newest day first, against the same per-run transcript limit; a
+ * two times, newest day first, against the same per-run transcript limit, of
+ * which half stays for new transcripts when the older turn comes first; a
  * member may choose more than MEMBER_HISTORY_DAYS that way. Graph's reference
  * names no limit on how far back calendarView reads, but it lists a meeting's
  * transcripts only until the meeting expires (a one-time meeting 60 days after
@@ -256,6 +263,8 @@ interface TranscriptState {
   pos: string | null;
   /** In the slice at `pos`: the last meeting a run read through before its request allowance ran out. */
   after?: string;
+  /** While a pass is under way: up to when the newest days were read apart from it. */
+  live?: string;
   /** Where the first pass began; absent in a cursor written before this was kept. */
   floor?: string;
 }
@@ -282,7 +291,8 @@ function parseCursor(cursor: string | null): TranscriptState | null {
     if (pos !== null && !Number.isFinite(timeMs(pos))) return null;
     const after = typeof raw.after === "string" && raw.after.length <= 200 && pos !== null ? raw.after : null;
     const floor = Number.isFinite(timeMs(raw.floor)) ? raw.floor as string : null;
-    return { v: 1, scannedTo: scannedTo as string | null, pos: pos as string | null, ...(after === null ? {} : { after }), ...(floor === null ? {} : { floor }) };
+    const live = pos !== null && Number.isFinite(timeMs(raw.live)) ? raw.live as string : null;
+    return { v: 1, scannedTo: scannedTo as string | null, pos: pos as string | null, ...(live === null ? {} : { live }), ...(after === null ? {} : { after }), ...(floor === null ? {} : { floor }) };
   } catch {
     return null;
   }
@@ -345,6 +355,13 @@ class TranscriptsAdapter implements SyncAdapter {
   private readonly calendars: string[];
   /** Transcript contents fetched this run, against MAX_TRANSCRIPTS_PER_RUN. */
   private fetched = 0;
+  /** Whether new transcripts were read this run: an older turn before that leaves them half the limit. */
+  private liveRead = false;
+  /** Whether this run read the newest days a pass under way has not come to, or began the pass itself; and the end of the next of those days. */
+  private newestRead = false;
+  private newestEnd: number | null = null;
+  /** The requests those days leave to the pass. */
+  private newestLeave: number | null = null;
 
   constructor(
     private readonly account: SyncAccount,
@@ -375,8 +392,40 @@ class TranscriptsAdapter implements SyncAdapter {
     return firstFloor({ config: { ...this.account.config, [HISTORY_FROM]: undefined } }, "meeting", this.historyDays(), this.env, this.runAt);
   }
 
+  loadsOld(_stream: string, cursor: string | null): boolean | undefined {
+    return !this.newestRead && this.behind(parseCursor(cursor)) ? false : undefined;
+  }
+
+  /** Whether a pass under way has more left than the days read apart from it. */
+  private behind(st: TranscriptState | null): st is TranscriptState & { pos: string } {
+    return st !== null && st.pos !== null && Date.parse(st.pos) < this.runAt - LOOKBACK_MS;
+  }
+
+  /** One of the newest days a pass under way has not come to, the latest first. */
+  private async newestPage(client: ConnectorClient, st: TranscriptState & { pos: string }, room: number): Promise<PageResult> {
+    this.newestLeave ??= Math.floor((client.allowanceLeft?.() ?? 0) / 2);
+    const from = Math.max(this.floorMs(), Date.parse(st.pos), (st.live === undefined ? this.runAt : Date.parse(st.live)) - LOOKBACK_MS);
+    const end = this.newestEnd ?? this.runAt;
+    const start = Math.max(from, end - SLICE_MS);
+    const listed = await this.onlineEvents(client, start - DAY_MS, end);
+    const read = "response" in listed ? listed : await this.readSlice(client, listed, { start, end, after: null, room, limit: MAX_TRANSCRIPTS_PER_RUN, older: false, leave: this.newestLeave });
+    if ("response" in read) return read.response.allowanceSpent ? { ok: true, items: [], checkpoint: null, done: false, spent: true } : { ok: false, response: read.response };
+    if (read.end !== "through") {
+      // The next run starts with the newest again; what is stored costs no fetch.
+      this.newestRead = true;
+      return { ok: true, items: read.items, checkpoint: null, done: false, ...(client.allowanceSpent?.() || this.fetched >= MAX_TRANSCRIPTS_PER_RUN ? { spent: true } : {}) };
+    }
+    this.newestEnd = start;
+    this.newestRead = start <= from;
+    return { ok: true, items: read.items, checkpoint: this.newestRead ? JSON.stringify({ ...st, live: new Date(this.runAt).toISOString() }) : null, done: false };
+  }
+
   async page({ client, cursor, budget }: Parameters<SyncAdapter["page"]>[0]): Promise<PageResult> {
+    this.liveRead = true;
     const st = parseCursor(cursor);
+    if (!this.newestRead && this.behind(st)) return this.newestPage(client, st, budget?.remaining ?? Number.POSITIVE_INFINITY);
+    this.newestRead = true;
+    const live = st?.live ?? new Date(this.runAt).toISOString();
     const floor = this.floorMs();
     const start = st?.pos != null
       ? Math.max(floor, Date.parse(st.pos))
@@ -394,19 +443,19 @@ class TranscriptsAdapter implements SyncAdapter {
     const listed = await this.onlineEvents(client, start - DAY_MS, end);
     if ("response" in listed) return listed.response.allowanceSpent ? { ok: true, items: [], checkpoint: null, done: false, spent: true } : { ok: false, response: listed.response };
 
-    const read = await this.readSlice(client, listed, { start, end, after: st?.after ?? null, room: budget?.remaining ?? Number.POSITIVE_INFINITY, older: false });
+    const read = await this.readSlice(client, listed, { start, end, after: st?.after ?? null, room: budget?.remaining ?? Number.POSITIVE_INFINITY, limit: MAX_TRANSCRIPTS_PER_RUN, older: false });
     if ("response" in read) return { ok: false, response: read.response };
     const { items } = read;
     if (read.end === "spent") {
       return {
         ok: true, items, done: false, spent: true,
-        checkpoint: JSON.stringify({ v: 1, scannedTo: st?.scannedTo ?? null, pos: new Date(start).toISOString(), ...(read.after === null ? {} : { after: read.after }), ...kept }),
+        checkpoint: JSON.stringify({ v: 1, scannedTo: st?.scannedTo ?? null, pos: new Date(start).toISOString(), live, ...(read.after === null ? {} : { after: read.after }), ...kept }),
       };
     }
     // Cut by the budget: the same slice is listed again, and what was stored is skipped.
     if (read.end === "cut") return { ok: true, items, checkpoint: null, done: false, ...(this.fetched >= MAX_TRANSCRIPTS_PER_RUN ? { spent: true } : {}) };
     if (end >= this.runAt) return { ...passDone, items };
-    return { ok: true, items, checkpoint: JSON.stringify({ v: 1, scannedTo: st?.scannedTo ?? null, pos: new Date(end).toISOString(), ...kept }), done: false };
+    return { ok: true, items, checkpoint: JSON.stringify({ v: 1, scannedTo: st?.scannedTo ?? null, pos: new Date(end).toISOString(), live, ...kept }), done: false };
   }
 
   /** One day of an older range, the newest first. */
@@ -418,12 +467,13 @@ class TranscriptsAdapter implements SyncAdapter {
     const place = (time: number, meeting: string | null = null): string => `${new Date(time).toISOString()}${meeting === null ? "" : `|${meeting}`}`;
     const listed = await this.onlineEvents(client, start - DAY_MS, end);
     if ("response" in listed) return { ok: false, response: listed.response };
-    const read = await this.readSlice(client, listed, { start, end, after: known ? after ?? null : null, room: budget.remaining, older: true });
+    const limit = this.liveRead ? MAX_TRANSCRIPTS_PER_RUN : Math.floor(MAX_TRANSCRIPTS_PER_RUN / 2);
+    const read = await this.readSlice(client, listed, { start, end, after: known ? after ?? null : null, room: budget.remaining, limit, older: true });
     if ("response" in read) return { ok: false, response: read.response };
     const { items } = read;
     // Past the meetings read through: a transcript found gone leaves no trace, and would be asked for again each run.
     if (read.end !== "through") {
-      return { ok: true, items, pos: place(end, read.after), ...(read.end === "spent" || this.fetched >= MAX_TRANSCRIPTS_PER_RUN ? { spent: true } : {}) };
+      return { ok: true, items, pos: place(end, read.after), ...(read.end === "spent" || this.fetched >= limit ? { spent: true } : {}) };
     }
     return { ok: true, items, pos: start > from ? place(start) : null };
   }
@@ -431,7 +481,7 @@ class TranscriptsAdapter implements SyncAdapter {
   /** The transcripts started in [start, end) of the meetings in `listed`, going on after the meeting `after`. */
   private async readSlice(
     client: ConnectorClient, listed: readonly OnlineEvent[],
-    { start, end, after, room, older }: { start: number; end: number; after: string | null; room: number; older: boolean },
+    { start, end, after, room, limit, older, leave }: { start: number; end: number; after: string | null; room: number; limit: number; older: boolean; leave?: number },
   ): Promise<SliceRead | { response: ConnectorResponse }> {
     const byLink = new Map<string, OnlineEvent[]>();
     for (const ev of listed) byLink.set(ev.joinUrl, [...(byLink.get(ev.joinUrl) ?? []), ev]);
@@ -439,7 +489,7 @@ class TranscriptsAdapter implements SyncAdapter {
     let cut = false;
     /** Room for one more item; false once the page is full. */
     const fits = (): boolean => {
-      cut ||= items.length >= room || this.fetched >= MAX_TRANSCRIPTS_PER_RUN;
+      cut ||= items.length >= room || this.fetched >= limit;
       return !cut;
     };
     // A run that spent its request allowance in this slice goes on after the last meeting it read through.
@@ -448,8 +498,10 @@ class TranscriptsAdapter implements SyncAdapter {
     let lastRead = after;
     let current: string | null = null;
     const spentHere = (): SliceRead => ({ items, end: "spent", after: lastRead });
-    for (const [joinUrl, occurrences] of byLink) {
+    // `leave`: the newest meetings first, as long as more than that many requests are left.
+    for (const [joinUrl, occurrences] of leave === undefined ? byLink : [...byLink].reverse()) {
       if (cut) break;
+      if (leave !== undefined && (client.allowanceLeft?.() ?? Number.POSITIVE_INFINITY) <= leave) return spentHere();
       const meetingKey = keyOf(joinUrl);
       if (skipping) {
         skipping = meetingKey !== after;

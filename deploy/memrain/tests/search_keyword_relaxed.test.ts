@@ -50,6 +50,17 @@ afterAll(async () => {
   await fx.close();
 });
 
+describe("keywordSearchScored", () => {
+  // Value: protects=a pasted text cannot take the embedded database down for everyone; fails_when=the whole text
+  // becomes one word query, which overruns the database's stack.
+  it("survives a query of tens of thousands of words", async () => {
+    const engine = fx.storage.engine();
+    expect(await keywordSearchScored(engine, "b x ".repeat(20_000), 20)).toEqual([]);
+    // The words that are read still have to match, and a word cut in half is not one of them.
+    expect((await keywordSearchScored(engine, `${"wombat burrows ".repeat(533)}wombatish`, 20)).map((r) => r.id)).toEqual(["wombat_only_c0"]);
+  });
+});
+
 describe("keywordSearchRelaxed", () => {
   it("matches chunks holding any of the query's words", async () => {
     const engine = fx.storage.engine();

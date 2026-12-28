@@ -455,7 +455,11 @@ quarantined), and a trust proposal waits for you: `memrain trust proposals`,
 then `memrain trust accept <id>` (apply the change) or `reject <id>` (keep
 yours; the other is retired). The same goes for an agent asking to forget a
 fact you wrote: nothing is forgotten until you accept its proposal. The admin
-Approvals page lists them too. A later slot value ("moved to Lisbon") only
+Approvals page lists them too. Rows of a page's `## Facts` and `## Takes` tables
+are kept the same way: when a less trusted writer changes or drops a row you
+wrote, the page keeps your row, the rest of the write is saved, and a proposal
+waits. The answer names the rows in `kept_rows`. Your own edit always wins at
+once. A later slot value ("moved to Lisbon") only
 ends a value written at the same tier or lower, and a value it could not end
 still ends at your own next change.
 
@@ -613,7 +617,8 @@ A few that are easy to miss:
   version and is the undo: `memrain pages versions restore --from <file>`.
   Restore skips versions whose page is gone, whose text a purge blocked, or
   that hold a credential, and reports a version number taken by another row
-  as a conflict. Only an export this database's prune recorded restores. One
+  as a conflict. A prune always leaves a page's newest version, the last one
+  of each writer, and the few that show who wrote its fact and take rows. Only an export this database's prune recorded restores. One
   prune removes at most 50,000 versions and 256 MB; narrow a larger rule with
   `--keep` or `--before`. `page_get {known_as_of}` refuses a time whose
   version was pruned rather than answering with an older one.

@@ -17,7 +17,10 @@
  *               written by other people, the main way instructions get in
  *   off         no check
  *
- * Recording is best effort: a failure is logged and never fails the write.
+ * Recording a flag is best effort: a failure is logged and never fails the
+ * write. Quarantine fails closed: a matching row whose tier cannot be read is
+ * held as outside text, and when the check or the hold itself fails the writer
+ * gets RowGateError and stores nothing.
  * Some writers call this inside their own transaction, where a failed
  * statement would abort it, so every statement here is a read or an insert
  * that cannot violate a constraint (a missing source writes nothing).
@@ -213,7 +216,9 @@ function originQuery(origin: RowOrigin): { sql: string; params: unknown[] } {
 }
 
 /** The rank of an optional tier ceiling in parameter `n`; the owner's rank when none is given. */
-const FLOOR_RANK_SQL = (n: number): string => `COALESCE(${tierRankSql(`$${n}::text`)}, 3)`;
+function FLOOR_RANK_SQL(n: number): string {
+  return `COALESCE(${tierRankSql(`$${n}::text`)}, 3)`;
+}
 
 /** A row's effective tier and source, read the way trust-frame.ts reads it; null when the row is not found. */
 export async function effectiveRowTier(engine: Engine, origin: RowOrigin): Promise<{ tier: TrustTier; sourceId: string } | null> {
@@ -272,9 +277,9 @@ export interface RowHeld {
  * tier is not the owner's is held instead: the writer must then skip its
  * insert. Null means "insert as usual" (any flag receipt is recorded after the
  * insert, as in flag mode); content the owner released before is inserted.
- * Never throws: a failure is logged and the row is stored as before — unless
- * the writer passes `onError: "throw"`: then a failed assessment, or a row
- * whose tier cannot be read, throws RowGateError and nothing is stored.
+ * A row whose tier cannot be read is held if text from outside or from an agent
+ * would be, or refused when the writer passes `onError: "throw"`. Throws RowGateError when the row cannot be
+ * assessed or held: nothing is stored that the gate did not judge.
  */
 export async function holdIfQuarantined(
   engine: Engine,
@@ -289,11 +294,16 @@ export async function holdIfQuarantined(
   try {
     const at = await effectiveRowTier(engine, origin);
     if (at === null && opts.onError === "throw") throw new RowGateError(`the trust tier of a ${row.table} row could not be read`);
-    if (at === null || at.tier === "owner") return null;
-    const { tier, sourceId } = at;
-    const gateOrigin = writeGateOrigin(tier);
-    if (gateOrigin === null || resolveRowGateMode(gateOrigin, sourceId, env) !== "quarantine") return null;
-    if (result !== null && holdingFamilies(gateOrigin, result.families).length === 0) return null;
+    const judged = at === null
+      ? [{ tier: "external" as const, sourceId: "default" }, { tier: "agent" as const, sourceId: "default" }]
+      : [at];
+    const holding = judged.flatMap(({ tier, sourceId }) => {
+      const gateOrigin = writeGateOrigin(tier);
+      if (tier === "owner" || gateOrigin === null || resolveRowGateMode(gateOrigin, sourceId, env) !== "quarantine") return [];
+      return result !== null && holdingFamilies(gateOrigin, result.families).length === 0 ? [] : [{ tier, sourceId, gateOrigin }];
+    })[0];
+    if (holding === undefined) return null;
+    const { tier, sourceId, gateOrigin } = holding;
     const kind = holdKindOf(row.table);
     const detectorVersion = result?.detector_version ?? WRITE_GATE_DETECTOR_VERSION;
     const keyFields = row.identity === undefined ? row.fields : [...row.fields, { field: "identity", text: row.identity }];
@@ -302,18 +312,19 @@ export async function holdIfQuarantined(
     const families = result?.families ?? [];
     // The owner dropped this content under an earlier detector: it stays dropped.
     if (prior?.status === "dropped" && prior.detectorVersion !== detectorVersion) {
+      // Content that still arrives keeps its decision from ageing out.
+      await engine.query(`UPDATE write_gate_row_holds SET seen_count = seen_count + 1, last_seen_at = NOW() WHERE id = $1`, [prior.id]);
       return { hold_id: prior.id, ref: `h${prior.id}`, status: "dropped", families: [...families] };
     }
     const hold = await recordRowHold(engine, {
       kind, sourceId, slug: row.slug, fields: keyFields, payload: row.payload,
       origin: gateOrigin, tier, families, detectorVersion, detectorError: result === null,
     });
-    if (hold === null || hold.status === "released") return null;
+    if (hold === null) throw new RowGateError(`a ${row.table} row could not be held: its source is not registered`);
+    if (hold.status === "released") return null;
     return { hold_id: hold.id, ref: `h${hold.id}`, status: hold.status, families: [...families] };
   } catch (e) {
-    if (opts.onError === "throw") throw e instanceof RowGateError ? e : new RowGateError(`could not assess a ${row.table} row for quarantine`, { cause: e });
-    console.warn(`[write-gate] could not assess a ${row.table} row for quarantine: ${e instanceof Error ? e.message : String(e)}`);
-    return null;
+    throw e instanceof RowGateError ? e : new RowGateError(`could not assess a ${row.table} row for quarantine`, { cause: e });
   }
 }
 
@@ -351,13 +362,14 @@ export async function rowHoldVerdict(
 
 export interface RowGateOptions {
   /**
-   * `throw`: a writer that must fail closed (the paid connector facts path)
-   * gets RowGateError instead of an insert when the row cannot be assessed.
+   * `throw`: a writer that stores a whole batch or none of it (the paid
+   * connector facts path) gets RowGateError for a row whose tier cannot be
+   * read, instead of a hold.
    */
   onError?: "throw";
 }
 
-/** The row gate could not assess a row its writer asked to fail closed on. */
+/** The row gate could not assess or hold a row, so its writer must not store it. */
 export class RowGateError extends Error {
   override readonly name = "RowGateError";
 }

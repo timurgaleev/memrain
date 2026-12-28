@@ -94,6 +94,9 @@ describe("document purge retires what synthesis derived from it", () => {
     expect(page?.deleted_at).toBeNull();
     expect(page?.markdown_body).not.toContain("Secret purged insight");
     expect(page?.markdown_body).toContain("Kept insight two");
+    // Whoever may read the page may read its versions: only the rebuilt one is left.
+    const versions = (await engine.query<{ body: string }>(`SELECT body_snapshot AS body FROM page_versions WHERE slug = 'concepts/alpha'`)).rows;
+    expect(versions.map((v) => v.body)).toEqual([page!.markdown_body]);
   });
 
   it("rebuilds a concept left with a single member instead of deleting it", async () => {
@@ -133,6 +136,7 @@ describe("document purge retires what synthesis derived from it", () => {
     await purgeExpiredDocuments(engine, 0);
     expect(await ids(`SELECT concept_slug AS id FROM synth_concepts`)).toEqual([]);
     expect((await pageRow("concepts/empty"))?.deleted_at).not.toBeNull();
+    expect((await engine.query(`SELECT 1 FROM page_versions WHERE slug = 'concepts/empty' AND body_snapshot LIKE '%Only purged%'`)).rows).toEqual([]);
     const mirrors = await engine.query(`SELECT 1 FROM documents WHERE source_path LIKE 'page%://concepts/empty'`);
     expect(mirrors.rows.length).toBe(0);
   });

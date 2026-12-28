@@ -570,6 +570,31 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
+  // Value: protects=a message sent while a first sync still walks a conversation's days is stored by the next run;
+  // fails_when=only the bot's day by day read looks at the newest days first; why_new=a person's page reads one window.
+  it("reads the newest days first while a person's first sync takes several runs", async () => {
+    const db = await open();
+    const e = db.storage.engine();
+    try {
+      await team(e);
+      const w = world();
+      w.people![ALICE]!.conversations = [GENERAL];
+      const at = (daysAgo: number, seq: number) => slackTs(new Date(T0 - daysAgo * 86_400_000).toISOString(), seq);
+      w.messages[GENERAL] = [10, 9, 8, 7, 6, 5].map((d) => ({ ts: at(d, d), user: BOB, text: `minus ${d}` }));
+      const alice = await memberConnect(e, w, "alice", ALICE);
+      const env = { ...ENV, MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "2" };
+      const days = async () => (await pages(e, "m-alice-chat")).map((p) => p.title.slice(-10));
+      const dayOf = (daysAgo: number) => new Date(T0 - daysAgo * 86_400_000).toISOString().slice(0, 10);
+      await sync(db.storage, w, alice.id, env);
+      expect(await days()).toEqual([dayOf(10), dayOf(9)]);
+      w.messages[GENERAL]!.push({ ts: at(0, 20), user: BOB, text: "sent meanwhile" });
+      await sync(db.storage, w, alice.id, env, T0 + 3_600_000);
+      expect(await days()).toEqual([10, 9, 8, 7, 0].map(dayOf));
+      for (let i = 2; i < 5; i++) await sync(db.storage, w, alice.id, env, T0 + i * 3_600_000);
+      expect(await days()).toEqual([10, 9, 8, 7, 6, 5, 0].map(dayOf));
+    } finally { await db.close(); }
+  });
+
   // Value: protects=an older load follows the same rules as the live read: private pages for DMs, the member's own words
   // marked, nothing of an excluded conversation, nothing left for or taken from other people's windows; fails_when=older
   // days take another code path; why_new=older items (older.ts); seam=none

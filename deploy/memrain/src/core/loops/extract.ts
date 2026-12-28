@@ -122,6 +122,7 @@ Who is who:
 A commitment is a concrete promise to do something. Direction matters:
 - "owed_by_me": the ACCOUNT OWNER promised something, in the first person, in a message the owner sent ("I'll send the offer by Friday").
 - "owed_to_me": someone else promised something to the owner, in a message they sent. A shop's "we will ship your order on Monday" is owed_to_me, never owed_by_me.
+- A promise counts also when nobody asked for it and when the owner never wrote in the thread. Someone else writes "I will send you the signed contract on Tuesday": owed_to_me. The owner writes "I'll call the landlord on Tuesday": owed_by_me. What the sender only says about their own time ("I will be away on Tuesday") is no promise.
 A pending decision waits on the OWNER only:
 - someone else's message asks the owner to choose, decide or approve ("do you want a refund or to wait for the restock?", "please approve the quote"); or
 - the owner's own message says the owner still has to decide ("I still need to decide which offer to take").

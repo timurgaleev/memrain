@@ -371,6 +371,10 @@ with you, or a group calendar, is not: reading another user's calendar needs
 changes for the default calendar only, so another calendar is read whole at
 most once an hour: its changes can be up to an hour late.
 
+While a first sync or the weekly full read of a calendar takes several runs,
+each run first reads the events added or changed since the run before. An
+event deleted meanwhile leaves when that read ends.
+
 When you untick a calendar, choose whether its pages stay or are removed
 ([how that works](./ENABLE.md#leave-something-out-of-an-account)).
 
@@ -382,7 +386,9 @@ tick Archive and your own folders, at most 30. Junk, Deleted Items, Drafts,
 Outbox and the folders in them are never read and are not offered.
 
 - A folder inside a chosen folder is not read until you tick it too.
-- The first sync of a new folder goes back as far as the account does.
+- The first sync of a new folder goes back as far as the account does. While it
+  takes several runs, each run first reads the mail that arrived since the run
+  before. Mail you move or delete meanwhile is followed when that sync ends.
 - Mail you file from a chosen folder into another one stays in Memrain. Mail
   that was never stored is not read from a folder you did not choose.
 - When you leave a folder out, choose whether its mail stays or is removed.
@@ -546,11 +552,14 @@ whether its pages stay or are removed
 - Each chat keeps its own place: a sync reads only the chats with a message
   newer than the last one stored, and renders again only the days a new or
   changed message falls on. A day left with no message is deleted.
+- When one round over the chats takes several runs (a first sync, or many busy
+  chats), each run first reads the new messages of every chat. An edit or a
+  deletion waits for the next round. Transcripts work the same way: while the
+  first sync goes through its days, each run first reads the last two days.
 - An edit or a deletion in a chat whose last message is at most three days old
   is seen within an hour: once an hour a sync also checks those chats, one
-  request each. In a chat quiet for longer it is seen when the chat next gets
-  a message, since Microsoft shows only each chat's latest message in the chat
-  list.
+  request each. A chat quiet for longer is checked once a week, each in its
+  own hour, or as soon as it gets a new message.
 - A chat day is stored whole up to 10,000 messages; past that, only its
   newest 10,000.
 - A transcript needs a calendar event with a Teams join link, on your default
@@ -646,9 +655,10 @@ connect is Microsoft's answer to your own connect.
   container per brain.
 - **Transcripts.** The first transcript sync reads at most the last 14
   days, and each run fetches at most 25 transcripts per account; the rest
-  follow on the next runs. Transcripts are found through your own calendar,
-  with your delegated access only: no organization-wide transcript listing and
-  no Graph subscriptions.
+  follow on the next runs. While older meetings are still being read in, they
+  take at most half of that, so new meetings are never kept waiting. Transcripts
+  are found through your own calendar, with your delegated access only: no
+  organization-wide transcript listing and no Graph subscriptions.
 - **SharePoint sites** are listed only in the picker, and the list is kept
   for 10 minutes per account. A sync never lists sites; it reads the ones
   picked.
@@ -885,7 +895,8 @@ Memrain renews it whenever a sync runs, about once an hour. So:
 - While an account syncs, its access renews itself.
 - While sync is off, nothing renews it. The account row shows **Access ends**
   90 days after it was last used, and from 15 days before that it turns into
-  a warning with **Reconnect now**.
+  a warning with **Reconnect now**. From that day a notification and doctor
+  say so too.
 - If the access ends anyway, or an administrator revokes your sessions, or
   your company's sign-in rules now ask for a fresh sign-in, the account turns
   `needs_reconnect` and syncing pauses with nothing lost. Choose

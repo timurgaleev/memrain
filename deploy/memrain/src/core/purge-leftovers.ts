@@ -23,6 +23,7 @@ import type { EmbedFn } from "./indexer.ts";
 import { mirrorPage } from "./page-index.ts";
 import type { OpsCheckResult } from "./doctor-ops.ts";
 import { lockPageSlugs } from "./pages.ts";
+import { restorePageFacts } from "./page-facts.ts";
 import { bumpClock, bumpPageGeneration } from "./generation.ts";
 import { OperationError } from "./operation-error.ts";
 import { applyDerivedCleanup, planDerivedCleanup, type DerivedCleanupPlan, type DerivedCleanupResult } from "./synthesis/derived-cleanup.ts";
@@ -53,7 +54,8 @@ async function exportRows(tx: Engine, plan: DerivedCleanupPlan): Promise<Record<
   const concepts = plan.concepts.map((c) => c.concept_slug);
   const takes = plan.takes.map((t) => t.id);
   const pairs = plan.contradictions.map((c) => c.pair_key);
-  const pages = [...plan.atom_pages, ...plan.concepts.flatMap((c) => c.page ? [c.page] : [])].filter((p) => p.action !== "keep").map((p) => p.slug);
+  const conceptPages = plan.concepts.flatMap((c) => c.page && c.page.action !== "keep" ? [c.page.slug] : []);
+  const pages = [...plan.atom_pages.filter((p) => p.action !== "keep").map((p) => p.slug), ...conceptPages];
   return {
     synth_atoms: await rows(`SELECT to_jsonb(t) AS r FROM synth_atoms t WHERE id = ANY($1::bigint[]) ORDER BY id`, plan.atoms.map((a) => a.id)),
     synth_concepts: await rows(`SELECT to_jsonb(t) AS r FROM synth_concepts t WHERE concept_slug = ANY($1::text[]) ORDER BY concept_slug`, concepts),
@@ -65,6 +67,8 @@ async function exportRows(tx: Engine, plan: DerivedCleanupPlan): Promise<Record<
     synth_contradiction_verdicts: await rows(`SELECT to_jsonb(t) AS r FROM synth_contradiction_verdicts t WHERE pair_key = ANY($1::text[])`, pairs),
     // scope: operator-only the pages and facts the reviewed plan changes
     pages: await rows(`SELECT to_jsonb(t) AS r FROM pages t WHERE slug = ANY($1::text[]) ORDER BY slug`, pages),
+    // scope: operator-only the concept pages' versions, which the apply deletes with the text they quote
+    page_versions: await rows(`SELECT to_jsonb(t) AS r FROM page_versions t WHERE slug = ANY($1::text[]) ORDER BY slug, version_n`, conceptPages),
     entity_facts: await rows(`SELECT to_jsonb(t) AS r FROM entity_facts t WHERE id = ANY($1::bigint[]) ORDER BY id`,
       plan.facts.filter((f) => f.action === "retire").map((f) => f.id)),
   };
@@ -195,6 +199,8 @@ export async function restorePurgeLeftovers(engine: Engine, exportPath: string, 
       throw new OperationError("conflict", `changed since the apply, so nothing was restored: ${changed.join(", ")}`,
         "Restore those rows by hand from the export, or re-run the cleanup.");
     }
+    // An export from before versions were deleted has none to put back.
+    await insert("page_versions");
     for (const page of pages) {
       const cur = (await tx.query<{ content_hash: string; version_n: number }>(
         // scope: upstream a page named in the operator's export, locked above
@@ -211,6 +217,7 @@ export async function restorePurgeLeftovers(engine: Engine, exportPath: string, 
          VALUES ($1, $2, $3, $4, $5, $6::text::jsonb, $7, $8, NULL, $9)`,
         [page.slug, Number(cur.version_n) + 1, cur.content_hash, page.content_hash, page.markdown_body,
           JSON.stringify(page.compiled_truth ?? {}), RESTORE_WRITER, page.source_id, "restored from a purge-leftovers export"]);
+      if (page.deleted_at == null) await restorePageFacts(tx, String(page.slug));
       await bumpPageGeneration(tx, String(page.slug));
     }
     const out: Omit<PurgeLeftoversRestore, "mirrors"> = {

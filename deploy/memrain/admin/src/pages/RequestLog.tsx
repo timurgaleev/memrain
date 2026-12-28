@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { api } from "../api";
 import { useDebounced } from "../hooks.ts";
 import { PageIntro } from "../components/PageIntro.tsx";
@@ -6,6 +6,7 @@ import { InfoTip } from "../components/InfoTip.tsx";
 import { errorSentence } from "../lib/error-text.ts";
 import { fmtInt, fmtTime } from "../lib/format.ts";
 import { advancedHref } from "../lib/features.ts";
+import { latestOnly } from "../lib/labels.ts";
 import { workName } from "../lib/work-names.ts";
 
 interface Row {
@@ -27,12 +28,16 @@ export function RequestLogPage() {
   const [agent, setAgent] = useState("");
   const agentFilter = useDebounced(agent.trim(), 300);
 
+  const requests = useRef(latestOnly());
+
   const load = (page: number) => {
+    // A slow answer for an earlier filter or page must not replace the newer one.
+    const latest = requests.current.start();
     setLoading(true);
     return api.requests(page, agentFilter || undefined)
-      .then((d: Data) => { setData(d); setError(""); })
-      .catch((e) => setError(errorSentence(e)))
-      .finally(() => setLoading(false));
+      .then((d: Data) => { if (latest()) { setData(d); setError(""); } })
+      .catch((e) => { if (latest()) setError(errorSentence(e)); })
+      .finally(() => { if (latest()) setLoading(false); });
   };
 
   useEffect(() => { load(1); }, [agentFilter]);

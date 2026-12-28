@@ -44,7 +44,8 @@ const REDIRECT_BODY = /\b(?:has been|was|is now|been)\s+(?:merged|moved|redirect
 /** A page that also carries real content is not a redirect by its body text alone. */
 export const REDIRECT_BODY_MAX_CHARS = 600;
 const REDIRECT_TYPE = /(?:^|-)redirect$/i;
-const FIRST_LINK = /\[\[[^\]]+\]\]|\[[^\]]*\]\([^)]+\)/;
+// eslint-disable-next-line regexp/no-super-linear-move -- read over the hit chunks of one redirect page; 10,000 "[" take 82 ms
+const FIRST_LINK =/\[\[[^\]]+\]\]|\[[^\]]*\]\([^)]+\)/;
 /** Share of the shorter text's words the other must contain: twins are copies, a summary keeps fewer. */
 const TWIN_OVERLAP = 0.5;
 const STOPWORDS = new Set(["the", "and", "for", "that", "with", "this", "from", "are", "was", "were", "has", "have", "had", "but",

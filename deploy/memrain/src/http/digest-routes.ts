@@ -33,7 +33,7 @@ import { CHAT_TYPES, listChannels } from "../core/notifications/channels.ts";
 import { readBodyWithCap } from "./body_limit.ts";
 
 const MAX_BODY = 4 * 1024;
-const ITEM_RE = /^\/digest\/item\/([A-Za-z0-9_-]{16})$/;
+const ITEM_RE = /^\/digest\/item\/([\w-]{16})$/;
 const ACTIONS: ReadonlySet<string> = new Set(["done", "not_needed", "reopen"]);
 /** Closes an Undo on the item page reopens: the ones its buttons (and Telegram's) make. */
 const UNDOABLE = new Set(["owner_done", "owner_not_needed"]);

@@ -70,7 +70,7 @@ const LOCAL_RULES: Rule[] = [
 /** Two mentions joined by "and/or/to/through/-" with nothing else between them are one span. */
 function joined(text: string, a: TimeMention, b: TimeMention): boolean {
   const between = text.slice(a.index + a.cue.length, b.index).trim().toLowerCase();
-  return /^(?:and|or|to|through|until|till|-|\u2013|\u2014|und|oder|bis|\u0438|\u0438\u043B\u0438|\u0434\u043E)$/u.test(between);
+  return /^(?:and|or|to|through|until|till|[\-\u2013\u2014\u0438]|und|oder|bis|\u0438\u043B\u0438|\u0434\u043E)$/u.test(between);
 }
 
 /**

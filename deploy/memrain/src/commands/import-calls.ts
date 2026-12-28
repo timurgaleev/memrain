@@ -352,7 +352,7 @@ export async function runCallImport(opts: CallImportOptions): Promise<number> {
       if (put.held) throw new Error(`import --calls: ${p.entry.slug} was held (${put.held}); nothing more was written`);
       imported.push(p.entry.slug);
       await auditSecrets(e, p.page.findings, p.entry.slug, opts.source);
-      await syncAttendanceForPage(e, { slug: p.entry.slug, type: CALL_PAGE_TYPE, body: put.outside_body ?? p.page.body, compiledTruth: truth, sourceId: opts.source });
+      await syncAttendanceForPage(e, { slug: p.entry.slug, type: CALL_PAGE_TYPE, body: put.outside_body ?? p.page.body, compiledTruth: truth, sourceId: opts.source, contentHash: put.content_hash });
       const ok = await mirrorPage(storage,
         { slug: p.entry.slug, title: p.page.title, markdown_body: put.outside_body ?? p.page.body, content_hash: put.content_hash, source_id: opts.source },
         { remote: false, timingLabel: "import_calls", ...(opts.embedFn ? { embedFn: opts.embedFn } : {}) });

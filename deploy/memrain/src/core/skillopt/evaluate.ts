@@ -19,6 +19,7 @@ import {
   chargeableUsage,
   costUsd,
   isBudgetRefusal,
+  isDailyCapRefusal,
   priceFor,
 } from "../budget.ts";
 import { converseTurn, type ConverseFn } from "../llm/converse.ts";
@@ -78,7 +79,7 @@ export interface Rollout {
   picked: string | null;
 }
 
-export type EvalStopReason = "end" | "budget_exhausted" | "preflight_refused";
+export type EvalStopReason = "end" | "budget_exhausted" | "daily_cap" | "preflight_refused";
 
 export interface EvalResult {
   modelId: string;
@@ -178,6 +179,8 @@ export async function runRoutingEval(opts: RunRoutingEvalOptions): Promise<EvalR
           }));
         } catch (err) {
           budget.release(hold);
+          // The brain's cap for the day, not this run's own --max-usd: a bigger budget would not help.
+          if (isDailyCapRefusal(err)) return done("daily_cap");
           if (isBudgetRefusal(err)) return done("budget_exhausted");
           throw err;
         }

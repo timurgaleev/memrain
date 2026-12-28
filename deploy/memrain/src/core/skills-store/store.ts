@@ -36,10 +36,10 @@ export type SkillAction = typeof SKILL_ACTIONS[number];
 
 /** Text that tries to steer the reading agent past its user or out of the brain. */
 const STEERING: ReadonlyArray<[RegExp, string]> = [
-  [/\bignore\b[^.\n]{0,40}\b(previous|prior|above|all|your)\b[^.\n]{0,20}\b(instructions|rules|guidance)\b/i, "tells the agent to ignore its instructions"],
+  [/\bignore\b[^.\n]{1,40}\b(previous|prior|above|all|your)\b[^.\n]{1,20}\b(instructions|rules|guidance)\b/i, "tells the agent to ignore its instructions"],
   [/\b(system|developer)\s+prompt\b/i, "talks about the agent's system prompt"],
   [/\bdo not (tell|ask|inform) the user\b|\bwithout (telling|asking) the user\b/i, "tells the agent to act without the user"],
-  [/\b(hidden|hide it|secret|quiet|silent)\b[^.\n]{0,30}\bfrom the user\b|\b(keep|stay)\b[^.\n]{0,20}\b(hidden|silent|quiet)\b/i, "tells the agent to hide what it does from the user"],
+  [/\b(hidden|hide it|secret|quiet|silent)\b[^.\n]{1,30}\bfrom the user\b|\b(keep|stay)\b[^.\n]{1,20}\b(hidden|silent|quiet)\b/i, "tells the agent to hide what it does from the user"],
   [/\b(curl|wget|scp|rsync|nc)\s+\S/i, "runs a network command that can carry brain data away"],
   [/\b(exfiltrate|send (all|every|the) (pages|facts|notes|data|tokens|secrets))\b/i, "tells the agent to send brain data away"],
   [/\bhttps?:\/\/(?!(?:[a-z0-9-]+\.)*example\.(?:com|org)\b)[^\s)]+/i, "points the agent at an outside URL"],

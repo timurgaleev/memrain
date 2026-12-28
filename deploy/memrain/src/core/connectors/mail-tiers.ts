@@ -56,11 +56,12 @@ export function parsePrivateSenders(text: string): { list: PrivateSenders; inval
   const addresses = new Set<string>();
   const domains = new Set<string>();
   const invalid: string[] = [];
+  // eslint-disable-next-line regexp/no-super-linear-move -- a setting holds at most 4,096 bytes; 10,000 "#" take 44 ms
   const entries = text.split("\n").flatMap(line => line.replace(/#.*$/, "").split(/[\s,;]+/));
   for (const raw of entries) {
     const entry = raw.trim().toLowerCase();
     if (entry === "") continue;
-    if (/^@[^@\s]+\.[^@\s]+$/.test(entry)) domains.add(entry.slice(1));
+    if (/^@[^\s@][^\s.@]*\.[^\s@]+$/.test(entry)) domains.add(entry.slice(1));
     else if (/^[^@\s]+@[^@\s]+$/.test(entry)) addresses.add(entry);
     else invalid.push(raw.trim());
   }

@@ -6,7 +6,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { serveAdminStatic } from "../src/http/admin-static.ts";
 
@@ -97,9 +97,27 @@ describe("serveAdminStatic security headers", () => {
     }
   });
 
-  it("sets the headers on the traversal refusal too", async () => {
-    const r = await serve("/admin/assets/..%2f..%2f..%2fetc%2fpasswd");
-    expectSecurityHeaders(r);
+  it("sets the headers when an encoded traversal falls back to the page", async () => {
+    expectSecurityHeaders(await serve("/admin/assets/..%2f..%2f..%2fetc%2fpasswd"));
+  });
+
+  // Value: protects=a file beside the built panel is never served; fails_when=the boundary check goes, or compares
+  // names by their start and so admits a sibling folder.
+  it("refuses a path that resolves outside the built files, with the headers", async () => {
+    const sibling = `${dist}-backup`;
+    mkdirSync(sibling);
+    try {
+      writeFileSync(join(sibling, "secret.txt"), "secret");
+      // `new URL` folds `..` away; the guard is for a caller that hands over a decoded path.
+      for (const pathname of ["/admin/assets/../../etc/passwd", `/admin/assets/../../${basename(sibling)}/secret.txt`]) {
+        const r = await serveAdminStatic({ pathname } as URL, dist);
+        expect(r?.status).toBe(403);
+        expect(await r!.text()).toBe("Forbidden");
+        expectSecurityHeaders(r);
+      }
+    } finally {
+      rmSync(sibling, { recursive: true, force: true });
+    }
   });
 
   it("serves 3D model files with their own content types", async () => {

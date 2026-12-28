@@ -5,7 +5,7 @@
  * a 410 resync that no longer has it, a probe that answers "not found") takes
  * its page with it whatever anyone wrote on it, but recoverably: the page and
  * its parts are soft-deleted the way page_delete leaves a page — a tombstone
- * version, `deleted_at` set, history kept, out of search, its fence facts gone
+ * version, `deleted_at` set, history kept, out of search, its fence facts retired
  * — and what was derived from its documents goes with them: facts and
  * chronicle rows drawn from its chunks, its chronicle rows, and what synthesis
  * distilled, the atom and concept pages it published soft-deleted alongside
@@ -64,7 +64,7 @@ import { OperationError } from "../operation-error.ts";
 import { deadlockSafeTransaction } from "../retry.ts";
 import { slugifyTitle } from "../synthesis/atoms.ts";
 import { UPSTREAM_DELETE_WRITER } from "../synthesis/concepts.ts";
-import { deleteSynthesisDerived } from "../synthesis/derived-cleanup.ts";
+import { ATOM_PAGE_SOURCE, deleteSynthesisDerived, dropHeldTakes } from "../synthesis/derived-cleanup.ts";
 import { purgeSecretOriginals } from "../secret-store.ts";
 import { shortHash, SOURCE_KIND_FOR, type ConnectorDataKind } from "./model.ts";
 import {
@@ -195,6 +195,7 @@ async function deletePageDerived(tx: Engine, slug: string, sourceId: string, cou
      SELECT count(*)::int AS n FROM d`,
     [slug]);
   const concepts = await deleteSynthesisDerived(tx, docIds, [slug], factIds, counts);
+  await dropHeldTakes(tx, docIds);
   counts.documents += await count(tx,
     // scope: upstream document ids come from the source-scoped read above
     `WITH d AS (DELETE FROM documents WHERE id = ANY($1::text[]) RETURNING 1) SELECT count(*)::int AS n FROM d`,
@@ -303,7 +304,9 @@ async function publishedSynthesisPages(
   const out: { atoms: Array<{ slug: string; source_id: string }>; concepts: Array<{ slug: string; source_id: string }> } = { atoms: [], concepts: [] };
   if (docIds.length > 0) {
     const atoms = await automaticPages(tx,
-      `p.source_id = $1 AND p.compiled_truth->'atom_origin'->>'source_ref' = ANY($2::text[])`,
+      // The body is read only under atoms/: a connector source holds many long pages.
+      `p.source_id = $1 AND (p.compiled_truth->'atom_origin'->>'source_ref' = ANY($2::text[])
+         OR (p.slug LIKE 'atoms/%' AND ${ATOM_PAGE_SOURCE} = ANY($2::text[])))`,
       [sourceId, [...docIds]], "atom", "atoms/", "extract-atoms");
     counts.atom_pages_kept += atoms.kept;
     out.atoms = atoms.pages;
@@ -562,7 +565,7 @@ const UPSTREAM_DELETE_REASON = "the item was deleted at the provider";
 /**
  * Soft-delete `slugs` inside `tx` (the caller locked them), as page_delete
  * leaves a page: `deleted_at` set and a tombstone version, history kept, out of
- * search, its fence facts gone. What synthesis distilled from their documents
+ * search, its fence facts retired. What synthesis distilled from their documents
  * goes as the documents do (deleteSynthesisDerived), and the atom and concept
  * pages it published in `sourceId` nobody edited are soft-deleted with them
  * (unless `published` is false, for those pages themselves). Adds to
@@ -593,15 +596,14 @@ async function softDeletePages(tx: Engine, slugs: readonly string[], sourceId: s
       // scope: upstream document ids come from the source-scoped read above
       `SELECT id FROM chunks WHERE document_id = ANY($1::text[])`, [ids],
     )).rows.map(r => r.id);
-    // Its fence facts go, as page_delete drops them, and so does anything drawn
-    // from its chunks under another page's name, which nothing would hide or
-    // retire once the chunks are gone.
+    // Its fence facts are marked with the page below, as page_delete marks them.
+    // Anything drawn from its chunks under another page's name goes: nothing
+    // would hide or retire it once the chunks are gone.
     const dropped = (await tx.query<{ id: string }>(
       `DELETE FROM entity_facts f
-        WHERE f.source_markdown_slug = $1
-           OR (f.source_chunk_id = ANY($2::text[]) AND f.id::text <> ALL($3::text[]))
+        WHERE f.source_chunk_id = ANY($1::text[]) AND f.id::text <> ALL($2::text[])
        RETURNING f.id::text AS id`,
-      [slug, chunkIds, factIds])).rows.map(r => r.id);
+      [chunkIds, factIds])).rows.map(r => r.id);
     counts.facts += dropped.length;
     // The chronicle is derived: its rows for the page, and those drawn from its
     // chunks, go with the documents; a later write of the item writes them again.
@@ -611,11 +613,12 @@ async function softDeletePages(tx: Engine, slugs: readonly string[], sourceId: s
        SELECT count(*)::int AS n FROM d`,
       [slug, chunkIds]);
     concepts.push(...await deleteSynthesisDerived(tx, ids, [slug], [...new Set([...factIds, ...dropped])], counts));
+    await dropHeldTakes(tx, ids);
     counts.documents += await count(tx,
       // scope: upstream document ids come from the source-scoped read above
       `WITH d AS (DELETE FROM documents WHERE id = ANY($1::text[]) RETURNING 1) SELECT count(*)::int AS n FROM d`,
       [ids]);
-    await softDeleteLockedPage(tx, { slug, ...page }, { writtenBy: UPSTREAM_DELETE_WRITER, writtenByPrincipal: null, changeReason: UPSTREAM_DELETE_REASON });
+    counts.facts += (await softDeleteLockedPage(tx, { slug, ...page }, { writtenBy: UPSTREAM_DELETE_WRITER, writtenByPrincipal: null, changeReason: UPSTREAM_DELETE_REASON })).length;
     docIds.push(...ids);
     pages++;
   }

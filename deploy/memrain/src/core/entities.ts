@@ -12,6 +12,9 @@
  * LLM-classifier can ride on top if the recall ceiling becomes a problem.
  */
 
+import { createHash } from "node:crypto";
+import type { Engine } from "./engine/interface.ts";
+
 export type EntityType =
   | "wikilink"
   | "tag"
@@ -169,6 +172,13 @@ export function extractEntities(
   return uniqByKey(all, (e) => `${e.type}::${e.name}`);
 }
 
+/** A letter, digit or mark outside ASCII: the readable part of an id drops it, so the id needs a hash. */
+const OTHER_LETTER_RE = /(?![\0-\x7F])[\p{L}\p{N}\p{M}]/u;
+
+export function hasOtherLetters(name: string): boolean {
+  return OTHER_LETTER_RE.test(name);
+}
+
 export function entityId(type: EntityType, name: string): string {
   // Stable, short, easy to grep. Keep names in the id for readability — it's a
   // local single-user db so we don't need cryptographic guarantees.
@@ -178,11 +188,57 @@ export function entityId(type: EntityType, name: string): string {
   // run of non-alphanumerics into a single `-`, so the trim never sees two
   // adjacent dashes to back over. Same shape as slugifyTitle in
   // core/synthesis/atoms.ts.
-  const safe = name
-    .toLowerCase()
+  const norm = name.normalize("NFC").toLowerCase();
+  const safe = norm
     .replace(/[^a-z0-9]+/g, "-")
     // eslint-disable-next-line regexp/no-super-linear-move
     .replace(/(^-+|-+$)/g, "")
     .slice(0, 60);
-  return `ent_${type}_${safe || "x"}`;
+  const id = `ent_${type}_${safe || "x"}`;
+  if (!hasOtherLetters(norm)) return id;
+  const key = norm.replace(/[^\p{L}\p{N}\p{M}]+/gu, "-");
+  return `${id}_${createHash("sha256").update(key).digest("hex").slice(0, 12)}`;
+}
+
+/**
+ * The id each entity is stored under. A name with letters outside a-z that was
+ * stored before ids carried a hash keeps its old id, so no second row appears
+ * for it; every other name has the id entityId() gives.
+ */
+export async function storedEntityIds(
+  engine: Engine,
+  entities: ReadonlyArray<{ type: EntityType; name: string }>,
+): Promise<string[]> {
+  const names = [...new Set(entities.filter((e) => hasOtherLetters(e.name)).map((e) => e.name))];
+  const stored = new Map<string, string>();
+  if (names.length > 0) {
+    const r = await engine.query<{ id: string; type: string; name: string }>(
+      "SELECT id, type, name FROM entities WHERE name = ANY($1::text[]) ORDER BY id",
+      [names],
+    );
+    for (const row of r.rows) stored.set(`${row.type}\0${row.name}`, row.id);
+  }
+  return entities.map((e) => stored.get(`${e.type}\0${e.name}`) ?? entityId(e.type, e.name));
+}
+
+/** The name a mention spells (`[[Name|label]]`, `#name`), over its `surface_form` column. */
+export function mentionNameSql(column: string): string {
+  return `btrim(regexp_replace(${column}, '^(\\[\\[|#)|(\\|[^\\]]*)?\\]\\]$', '', 'g'))`;
+}
+
+/**
+ * Rows that several names with letters outside a-z were stored under before
+ * ids carried a hash. A page leaves such a row when it is indexed again.
+ */
+export async function countSharedEntityRows(engine: Engine): Promise<number> {
+  const r = await engine.query<{ n: number }>(
+    `SELECT count(*)::int AS n FROM (
+       SELECT m.entity_id FROM entity_mentions m JOIN entities e ON e.id = m.entity_id
+        WHERE e.type = ANY($1::text[]) AND e.id !~ '_[0-9a-f]{12}$'
+        GROUP BY m.entity_id
+       HAVING count(DISTINCT ${mentionNameSql("m.surface_form")}) > 1
+          AND bool_or(${mentionNameSql("m.surface_form")} ~ '[^\\x01-\\x7F]')) shared`,
+    [TEXT_ENTITY_TYPES],
+  );
+  return r.rows[0]?.n ?? 0;
 }

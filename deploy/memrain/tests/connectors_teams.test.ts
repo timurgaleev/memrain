@@ -288,6 +288,33 @@ describe("teams chat adapter", () => {
     expect(parseTeamsChatCursor(out.cursor)!.marks[shortHash(`tchat:${CHAT_A}`)]).toBe("2026-11-16T10:05:00.000Z");
   });
 
+  // Value: protects=an edit or a deletion in a chat nobody writes in any more reaches the stored day; fails_when=only chats with a recent message are asked for edits.
+  it("picks up an edit in a chat quiet for weeks within a week, asking it once", async () => {
+    const listed = [chat(CHAT_A, "oneOnOne", null, "2026-11-16T09:00:00.000Z")];
+    const first = world(listed, { [CHAT_A]: chatAMessages });
+    let cursor = (await drain(teamsChatAdapter(account("teams_chat"), { now: () => T0, env: {} }), first.client, TEAMS_CHAT_STREAM, null)).cursor;
+    // Ten days on the chat is no longer a recent one.
+    const quietAt = T0 + 10 * 86_400_000;
+    cursor = (await drain(teamsChatAdapter(account("teams_chat"), { now: () => quietAt, env: {} }), first.client, TEAMS_CHAT_STREAM, cursor)).cursor;
+    const edited = msg("a1", "2026-11-15T16:00:00.000Z", { modified: "2026-11-26T11:00:00.000Z", text: "Can you share the final deck?" });
+    const g = world(listed, { [CHAT_A]: [...chatAMessages.slice(0, 3), edited] });
+    const items: RenderedSyncItem[] = [];
+    let asked = 0;
+    for (let h = 1; h <= 7 * 24; h++) {
+      const out = await drain(teamsChatAdapter(account("teams_chat"), { now: () => quietAt + h * 3_600_000, env: {} }), g.client, TEAMS_CHAT_STREAM, cursor);
+      cursor = out.cursor;
+      items.push(...rendered(out.items));
+      asked = g.calls.filter(c => c.url.searchParams.get("$orderby") === "lastModifiedDateTime desc").length;
+    }
+    expect(items.map(i => i.externalId)).toEqual([`${CHAT_A}:2026-11-15`]);
+    expect(items[0]!.body).toContain("final deck");
+    expect(asked).toBe(1);
+    // A week without a run is made up in the next one.
+    const late = world(listed, { [CHAT_A]: [...chatAMessages.slice(0, 3), edited] });
+    await drain(teamsChatAdapter(account("teams_chat"), { now: () => quietAt + 15 * 86_400_000, env: {} }), late.client, TEAMS_CHAT_STREAM, cursor);
+    expect(late.calls.filter(c => c.url.searchParams.get("$orderby") === "lastModifiedDateTime desc")).toHaveLength(1);
+  });
+
   it("an edit round over more recent chats than one queue holds checks every one of them", async () => {
     const ids = Array.from({ length: 520 }, (_, i) => `19:chat-${String(i).padStart(3, "0")}@thread.v2`);
     const last = "2026-11-16T09:00:00.000Z";
@@ -762,6 +789,13 @@ describe("teams transcripts adapter", () => {
     const next = teamsTranscriptsAdapter(account("teams_transcripts"), { now: () => T0, env: {} });
     const res = await next.page({ client: g.client, account: account("teams_transcripts"), stream: TEAMS_TRANSCRIPTS_STREAM, cursor: first.cursor, page: 0, budget: { remaining: 500, perRun: 500 } });
     expect(res.ok && rendered(res.items).length).toBe(25);
+
+    // A run whose older turn comes first keeps half the limit for the new ones.
+    const turn = teamsTranscriptsAdapter(account("teams_transcripts"), { now: () => T0, env: {} });
+    const older = await turn.older!.page!({ client: g.client, account: account("teams_transcripts"), stream: TEAMS_TRANSCRIPTS_STREAM, from: Date.parse("2026-11-15T00:00:00Z"), to: Date.parse("2026-11-16T00:00:00Z"), pos: null, budget: { remaining: 500, perRun: 500 } });
+    expect(older.ok && [rendered(older.items).length, older.spent]).toEqual([12, true]);
+    const live = await turn.page({ client: g.client, account: account("teams_transcripts"), stream: TEAMS_TRANSCRIPTS_STREAM, cursor: first.cursor, page: 0, budget: { remaining: 500, perRun: 500 } });
+    expect(live.ok && rendered(live.items).length).toBe(13);
   });
 
   // Value: protects=a member's first transcript pass reads at most the last 14 days, the owner's keeps its window;

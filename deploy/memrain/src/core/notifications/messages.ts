@@ -22,6 +22,7 @@ export const KIND_LABELS: Record<NotificationKind, string> = {
   oauth_client_rejected: "A provider refused an OAuth app",
   provider_access_open: "Access at a provider still needs to be ended",
   email_bouncing: "A digest email address keeps refusing mail and was paused",
+  access_ending: "A connector's access ends soon",
   webhook_failing: "VoiceNotes stopped saving notes",
   connector_stalled: "A connector stopped syncing",
   telegram_webhook_lost: "Telegram is not delivering messages to Memrain",
@@ -41,6 +42,7 @@ const RECOVERY_LABELS: Record<NotificationKind, string> = {
   oauth_client_rejected: "The provider accepts the OAuth app again",
   provider_access_open: "The access at the provider was marked done",
   email_bouncing: "The paused digest email address was dealt with",
+  access_ending: "The connector's access was renewed or ended by you",
   webhook_failing: "VoiceNotes saves notes again",
   connector_stalled: "The connector syncs again",
   telegram_webhook_lost: "Telegram delivers messages to Memrain again",
@@ -124,6 +126,7 @@ const MEMBER_ACCOUNT_SENTENCES: Partial<Record<NotificationKind, { alert: (name:
   needs_reconnect: { alert: (n) => `${n} needs to be reconnected`, recovery: (n) => `${n} is connected again` },
   deletions_held: { alert: (n) => `${n} has pages that wait to be kept or removed`, recovery: (n) => `No pages of ${n} wait for an answer any more` },
   items_held: { alert: (n) => `Some of ${n} items are held`, recovery: (n) => `The held ${n} items were dealt with` },
+  access_ending: { alert: (n) => `${n} access ends soon`, recovery: (n) => `${n} access was renewed or ended` },
 };
 
 /** The alert or recovery sentence for one notification, without the trailing period. */
@@ -154,7 +157,8 @@ export async function notificationSentence(
     }
     case "needs_reconnect":
     case "deletions_held":
-    case "items_held": {
+    case "items_held":
+    case "access_ending": {
       const c = await connectorParts(engine, n.ref);
       if (c !== null && c.member !== null) return MEMBER_ACCOUNT_SENTENCES[n.kind]![event](whose(c));
       return recovery ? RECOVERY_LABELS[n.kind] : KIND_LABELS[n.kind];

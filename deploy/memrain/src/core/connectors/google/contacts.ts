@@ -22,11 +22,15 @@
  *     itself answers, is a deletion.
  *     A page token Google no longer takes (400 on a listing) restarts that
  *     listing. No other error resets anything.
+ *   - A listing can take several runs. Each of them first reads the contacts
+ *     changed since the last one, newest change first (`live`, livePage), so a
+ *     new contact does not wait for the listing to end. A deletion does: only
+ *     a sync token or the listing's end reports it.
  *   - Values a card only inherits from a linked Google account (READ_SOURCE_TYPE
  *     PROFILE, ACCOUNT, DOMAIN_PROFILE) are not the contact's own and are left
  *     out, so a reused address cannot claim someone else.
  */
-import type { ConnectorResponse } from "../client.ts";
+import type { ConnectorClient, ConnectorResponse } from "../client.ts";
 import { renderContact } from "../render.ts";
 import { syncItemFromPage } from "../sync-item.ts";
 import { refScope, type Contact, type ConnectorContext } from "../model.ts";
@@ -64,6 +68,7 @@ const str = (v: unknown): string | null => (typeof v === "string" && v !== "" ? 
  * `incomplete` is set once a listing met an entry it could not name; its end
  * then counts nothing as missing, and the sync token it leaves carries `relistAfter`, a
  * day later, when a listing that replaces the stored state runs again.
+ * `live`, on a listing: what changed before it was read already.
  */
 export interface ContactsCursor {
   v: 1;
@@ -74,6 +79,7 @@ export interface ContactsCursor {
   size: number;
   incomplete: boolean;
   relistAfter: string | null;
+  live?: string;
 }
 
 export function parseContactsCursor(cursor: string | null): ContactsCursor | null {
@@ -95,6 +101,7 @@ export function parseContactsCursor(cursor: string | null): ContactsCursor | nul
   return {
     v: 1, mode: raw.mode, token: raw.token as string | null, pageToken: raw.pageToken as string | null, since: raw.since as string | null,
     size: raw.size, incomplete: raw.incomplete, relistAfter,
+    ...(typeof raw.live === "string" && !Number.isNaN(Date.parse(raw.live)) ? { live: raw.live } : {}),
   };
 }
 
@@ -157,6 +164,10 @@ function isGone(p: Json, name: string): boolean {
 
 class GoogleContactsAdapter implements SyncAdapter {
   private readonly ctx: ConnectorContext;
+  /** Whether this run has read what changed. */
+  private changesRead = false;
+  /** Where that read stands; only its end is stored, so a run cut short starts it over. */
+  private livePass: { asked: string; pageToken: string | null } | null = null;
 
   constructor(private readonly account: SyncAccount, private readonly now: () => number) {
     this.ctx = { service: "google_contacts", accountLabel: account.accountLabel ?? "", refScope: refScope(account.config) };
@@ -171,11 +182,52 @@ class GoogleContactsAdapter implements SyncAdapter {
     return st !== null && st.mode === "list" && st.since === null;
   }
 
+  /** Before a run lists on, or begins a listing that replaces its state, it reads what changed. */
+  loadsOld(_stream: string, cursor: string | null): boolean | undefined {
+    const st = parseContactsCursor(cursor);
+    return st !== null && (st.mode === "list" || this.relistDue(st)) ? this.changesRead : undefined;
+  }
+
+  /** Whether the last listing could not say what is gone, and its retry is due. */
+  private relistDue(st: ContactsCursor): boolean {
+    return st.mode === "sync" && st.pageToken === null && st.relistAfter !== null && this.now() >= Date.parse(st.relistAfter);
+  }
+
+  /** A moment ago, by a clock that may have stepped back. */
+  private justBefore(): string {
+    return new Date(this.now() - RECONCILE_CLOCK_MARGIN_MS).toISOString();
+  }
+
   /** A new listing; `replace` when it stands in for earlier state, so what it did not see is missing. */
   private listing(replace: boolean, budget: ItemBudget | undefined): ContactsCursor {
     const size = Math.max(1, Math.min(PAGE_SIZE, budget?.perRun ?? PAGE_SIZE));
-    const since = replace ? new Date(this.now() - RECONCILE_CLOCK_MARGIN_MS).toISOString() : null;
-    return { v: 1, mode: "list", token: null, pageToken: null, since, size, incomplete: false, relistAfter: null };
+    const since = replace ? this.justBefore() : null;
+    this.changesRead = true;
+    return { v: 1, mode: "list", token: null, pageToken: null, since, size, incomplete: false, relistAfter: null, live: this.justBefore() };
+  }
+
+  /** One page of the contacts changed since the listing `st` began, or since the last run read them. */
+  private async livePage(client: ConnectorClient, st: ContactsCursor): Promise<PageResult> {
+    // A listing begun before the changes were kept: a day back, or when it says it began.
+    const live = Date.parse(st.live ?? st.since ?? new Date(this.now() - RELIST_RETRY_MS).toISOString());
+    const pass = this.livePass ??= { asked: this.justBefore(), pageToken: null };
+    const q = new URLSearchParams({ personFields: PERSON_FIELDS, pageSize: String(st.size), sortOrder: "LAST_MODIFIED_DESCENDING" });
+    if (pass.pageToken !== null) q.set("pageToken", pass.pageToken);
+    const res = await client.get(`/v1/people/me/connections?${q.toString()}`);
+    if (res.status === 400 || res.status === 410 || res.class === "forbidden") {
+      // The listing reads everything anyway, so it goes on.
+      this.changesRead = true;
+      return { ok: true, items: [], deletions: [], checkpoint: null, done: false };
+    }
+    if (res.class !== "ok") return { ok: false, response: res };
+    const body = res.body;
+    if (!isRecord(body) || (body.connections !== undefined && !Array.isArray(body.connections))) return invalid(res, "connections");
+    const changed = ((body.connections ?? []) as unknown[]).filter(isRecord).filter((p) => Date.parse(contactFromPerson(p)?.updatedAt ?? "") >= live);
+    const { items, deletions } = this.read(changed);
+    pass.pageToken = str(body.nextPageToken);
+    if (changed.length > 0 && pass.pageToken !== null) return { ok: true, items, deletions, checkpoint: null, done: false };
+    this.changesRead = true;
+    return { ok: true, items, deletions, checkpoint: JSON.stringify({ ...st, live: pass.asked }), done: false };
   }
 
   private path(st: ContactsCursor): string {
@@ -224,10 +276,9 @@ class GoogleContactsAdapter implements SyncAdapter {
   async page({ client, cursor, budget }: Parameters<SyncAdapter["page"]>[0]): Promise<PageResult> {
     const stored = parseContactsCursor(cursor);
     let st = stored ?? this.listing(false, budget);
-    if (stored?.mode === "sync" && stored.pageToken === null && stored.relistAfter !== null && this.now() >= Date.parse(stored.relistAfter)) {
-      // The last listing could not say what is gone: list everything again, replacing the stored state.
-      st = this.listing(true, budget);
-    }
+    if (st.mode === "list" && !this.changesRead) return this.livePage(client, st);
+    // The last listing could not say what is gone: list everything again, replacing the stored state.
+    if (this.relistDue(st) && this.changesRead) st = this.listing(true, budget);
     let res = await client.get(this.path(st));
     if (st.mode === "sync" && isSyncTokenExpired(res)) {
       st = this.listing(true, budget);
@@ -241,29 +292,8 @@ class GoogleContactsAdapter implements SyncAdapter {
     const body = res.body;
     if (!isRecord(body) || (body.connections !== undefined && !Array.isArray(body.connections))) return invalid(res, "connections");
 
-    const items: SyncItem[] = [];
-    const deletions: string[] = [];
-    const nowIso = new Date(this.now()).toISOString();
-    let incomplete = st.incomplete;
-    for (const raw of (body.connections ?? []) as unknown[]) {
-      const p = isRecord(raw) ? raw : null;
-      const resourceName = p === null ? null : str(p.resourceName);
-      if (p === null || resourceName === null || !RESOURCE_RE.test(resourceName)) {
-        // An entry the adapter cannot name: this listing must not take anything for missing.
-        incomplete = true;
-        continue;
-      }
-      const externalId = `${GOOGLE_CONTACT_PREFIX}${resourceName}`;
-      // Google can rename a contact's resource; the old name's page goes, the new one is written.
-      for (const old of previousNames(p)) deletions.push(`${GOOGLE_CONTACT_PREFIX}${old}`);
-      if (isRecord(p.metadata) && p.metadata.deleted === true) {
-        deletions.push(externalId);
-        continue;
-      }
-      const contact = contactFromPerson(p);
-      if (contact === null) continue;
-      items.push(this.contactItem(p, contact, externalId, nowIso));
-    }
+    const { items, deletions, unnamed } = this.read((body.connections ?? []) as unknown[]);
+    const incomplete = st.incomplete || unnamed;
 
     const next = str(body.nextPageToken);
     if (next !== null) {
@@ -279,7 +309,37 @@ class GoogleContactsAdapter implements SyncAdapter {
     const relistAfter = st.mode === "list" ? (incomplete ? new Date(this.now() + RELIST_RETRY_MS).toISOString() : null) : st.relistAfter;
     const rest: ContactsCursor = { v: 1, mode: "sync", token, pageToken: null, since: null, size: st.size, incomplete: listedIncomplete, relistAfter };
     const reconcile = st.mode === "list" && st.since !== null && !incomplete ? { prefix: GOOGLE_CONTACT_PREFIX, unseenSince: st.since } : null;
-    return { ok: true, items, deletions, checkpoint: JSON.stringify(rest), done: true, ...(reconcile ? { reconcile } : {}) };
+    this.changesRead = true;
+    // The changes are read: a listing that is due begins in this run.
+    return { ok: true, items, deletions, checkpoint: JSON.stringify(rest), done: !this.relistDue(rest), ...(reconcile ? { reconcile } : {}) };
+  }
+
+  /** The items and deletions in a page of cards; `unnamed` when it holds an entry the adapter cannot name. */
+  private read(connections: readonly unknown[]): { items: SyncItem[]; deletions: string[]; unnamed: boolean } {
+    const items: SyncItem[] = [];
+    const deletions: string[] = [];
+    const nowIso = new Date(this.now()).toISOString();
+    let unnamed = false;
+    for (const raw of connections) {
+      const p = isRecord(raw) ? raw : null;
+      const resourceName = p === null ? null : str(p.resourceName);
+      if (p === null || resourceName === null || !RESOURCE_RE.test(resourceName)) {
+        // An entry the adapter cannot name: this listing must not take anything for missing.
+        unnamed = true;
+        continue;
+      }
+      const externalId = `${GOOGLE_CONTACT_PREFIX}${resourceName}`;
+      // Google can rename a contact's resource; the old name's page goes, the new one is written.
+      for (const old of previousNames(p)) deletions.push(`${GOOGLE_CONTACT_PREFIX}${old}`);
+      if (isRecord(p.metadata) && p.metadata.deleted === true) {
+        deletions.push(externalId);
+        continue;
+      }
+      const contact = contactFromPerson(p);
+      if (contact === null) continue;
+      items.push(this.contactItem(p, contact, externalId, nowIso));
+    }
+    return { items, deletions, unnamed };
   }
 }
 
