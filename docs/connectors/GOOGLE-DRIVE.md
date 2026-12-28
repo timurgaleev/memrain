@@ -47,8 +47,9 @@ shares or deletes a file. Every request it sends to Drive is a read.
 - **Deletions.** A file you move to the bin is soft-deleted from the brain
   (recoverable with `page_restore` until the purge); many at once are
   [checked one by one](./ENABLE.md#when-items-disappear-at-the-service)
-  first. Once a week the whole drive is listed again; files that did not
-  change are not downloaded again. Memrain asks about each file Google no
+  first. Every sync reads the changes first, also while a large drive is
+  still being listed. Once a week the whole drive is listed again; files that
+  did not change are not downloaded again. Memrain asks about each file Google no
   longer lists. Google gives the same "not found" for a file deleted for good
   and for one no longer shared with the account, so such a page stays until
   you choose **Keep them** or **Remove** on the account.

@@ -141,7 +141,9 @@ function driveFetch(world: DriveWorld): FetchFn {
       return Response.json({ kind: "drive#fileList", incompleteSearch: world.incompleteSearch === true, files, ...next });
     }
     if (p === "/drive/v3/changes") {
-      const page = world.changes[url.searchParams.get("pageToken") ?? ""];
+      const token = url.searchParams.get("pageToken") ?? "";
+      // Nothing changed since the start token, unless the test says otherwise.
+      const page = world.changes[token] ?? (token === world.start ? { newStartPageToken: token, changes: [] } : undefined);
       if (page === undefined) return Response.json(INVALID_PAGE_TOKEN, { status: 400 });
       return "status" in page && typeof page.status === "number" ? Response.json(page.body, { status: page.status }) : Response.json(page);
     }
@@ -151,7 +153,8 @@ function driveFetch(world: DriveWorld): FetchFn {
       if (!m[2] && url.searchParams.get("alt") !== "media") {
         // files.get: the file's metadata.
         const id = decodeURIComponent(m[1]!);
-        const meta = world.trashed?.has(id) ? { id, trashed: true } : world.files.find(f => f.id === id);
+        const known = world.files.find(f => f.id === id);
+        const meta = world.trashed?.has(id) ? { ...known, id, trashed: true } : known;
         return meta === undefined ? Response.json({ error: { code: 404, errors: [{ reason: "notFound" }] } }, { status: 404 }) : Response.json(meta);
       }
       const c = world.content[key];
@@ -471,6 +474,125 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
+  // Value: protects=new and changed files arrive while the drive is still being listed, and the listing takes nothing
+  // back; fails_when=the change feed waits for the end of the listing, its token does not move, or a listed copy older
+  // than the change is stored; why_new=the feed was read only after the listing, for about ten days on a large drive.
+  it("reads the change feed at the start of every run while the drive is still being listed", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const doc = (id: string, extra: Json = {}) => file(id, `Doc ${id}`, "application/vnd.google-apps.document", extra);
+      const ids = Array.from({ length: 10 }, (_, i) => `f${i}`);
+      const world: DriveWorld = {
+        start: START, calls: [], changes: {}, files: ids.map(id => doc(id)), trashed: new Set(),
+        content: Object.fromEntries([...ids, "new1"].map(id => [`${id}@text/plain`, { bytes: `Body of ${id}`, type: "text/plain" }])),
+      };
+      const { account } = await connect(db.storage, world);
+      const env = { ...ENV, MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "2", MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_DAY: "2" };
+      await run(db.storage, world, account.id, T0, env);
+      expect(await cursorOf(e, account.id)).toMatchObject({ mode: "full", token: START, pageToken: "p2" });
+
+      // Later that day the listing's part is spent. A file is added, one not listed yet changes, a stored one is trashed.
+      const listedLate = doc("f8");
+      const changed = doc("f8", { modifiedTime: "2026-11-16T11:00:00.000Z" });
+      world.content["f8@text/plain"] = { bytes: "Body of f8, edited", type: "text/plain" };
+      world.files = [...world.files.map(f => (f.id === "f8" ? changed : f)), doc("new1", { modifiedTime: "2026-11-16T11:00:00.000Z" })];
+      world.trashed!.add("f1");
+      world.changes[START] = {
+        newStartPageToken: "start-token-200",
+        changes: [
+          { changeType: "file", fileId: "new1", removed: false, file: world.files.at(-1)! },
+          { changeType: "file", fileId: "f8", removed: false, file: changed },
+          { changeType: "file", fileId: "f1", removed: false, file: { ...doc("f1"), trashed: true } },
+        ],
+      };
+      world.changes["start-token-200"] = { newStartPageToken: "start-token-200", changes: [] };
+      world.calls.length = 0;
+      const second = await run(db.storage, world, account.id, T0 + 3_600_000, env);
+      expect(second).toMatchObject({ status: "success", stop_reason: "backfill_deferred" });
+      expect(await live(e, "new1")).toBe(1);
+      expect(await bodyOf(e, "f8")).toContain("edited");
+      expect(await softDeleted(e, "f1")).toBe(1);
+      // The token moved with what was read, and the listing kept its place.
+      expect(await cursorOf(e, account.id)).toMatchObject({ mode: "full", token: "start-token-200", pageToken: "p2", since: null });
+      expect((await listAccountStatus(e, T0 + 3_600_000))[0]!.last_success_at).not.toBeNull();
+
+      // The listing goes on and names f8 and f1 as they were before those changes: neither is taken back.
+      const current = world.files;
+      const byId = driveFetch(world);
+      const stale: FetchFn = async (raw, init) => {
+        world.files = new URL(raw).pathname === "/drive/v3/files" ? [...ids.map(id => (id === "f8" ? listedLate : doc(id))), current.at(-1)!] : current;
+        if (new URL(raw).searchParams.get("pageToken") === "p2") world.files = [world.files[0]!, world.files[1]!, doc("f1"), ...world.files.slice(3)];
+        return byId(raw, init);
+      };
+      const rt = connectorRuntime(db.storage, { kek, providers: providers(), fetch: stale, env: ENV, now: () => T0 + DAY, sleep: async () => {}, embedFn: async (t: string) => deterministicEmbed(t) });
+      const row = (await rt.loadAccount(account.id))!;
+      expect(await runConnectorSync(db.storage, row, rt.depsFor(row))).toMatchObject({ status: "success", stop_reason: null });
+      expect(await cursorOf(e, account.id)).toMatchObject({ mode: "delta", token: "start-token-200" });
+      const f8 = (await e.query<{ compiled_truth: Json }>(`SELECT compiled_truth FROM pages WHERE slug = $1`, [pageSlug("f8")])).rows[0]!;
+      expect(f8.compiled_truth.modified_time).toBe("2026-11-16T11:00:00.000Z");
+      expect(await live(e, "f1")).toBe(0);
+      for (const id of ids.filter(i => i !== "f1" && i !== "f2")) expect(await live(e, id)).toBe(1);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a relisting spread over runs reads the feed too, and its reconcile still retires what only the listing
+  // shows gone and nothing the feed brought; fails_when=`since` is lost or a file only the feed named counts as unseen.
+  it("follows changes through a weekly relist over several runs, and reconciles at its end", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const doc = (id: string) => file(id, `Doc ${id}`, "application/vnd.google-apps.document");
+      const world: DriveWorld = {
+        start: START, calls: [], files: ["a", "b", "c", "gone"].map(doc), trashed: new Set(),
+        changes: { [START]: { newStartPageToken: START, changes: [] } },
+        content: Object.fromEntries(["a", "b", "c", "gone", "x", "y", "late"].map(id => [`${id}@text/plain`, { bytes: `Body of ${id}`, type: "text/plain" }])),
+      };
+      const { account } = await connect(db.storage, world);
+      await run(db.storage, world, account.id);
+      // A week on: `gone` went without a change saying so, and two files nothing named are new to the listing.
+      world.files = ["x", "y", "a", "b", "c"].map(doc);
+      world.trashed!.add("gone");
+      const env = { ...ENV, MEMRAIN_CONNECTOR_MAX_ITEMS_PER_RUN: "2" };
+      const at = T0 + 8 * DAY;
+      const first = await run(db.storage, world, account.id, at, env);
+      expect(first).toMatchObject({ status: "success", stop_reason: "backfill_deferred" });
+      expect((await cursorOf(e, account.id))!.since).not.toBeNull();
+      world.files = [...world.files, doc("late")];
+      world.changes[START] = { newStartPageToken: "start-token-300", changes: [{ changeType: "file", fileId: "late", removed: false, file: doc("late") }] };
+      world.changes["start-token-300"] = { newStartPageToken: "start-token-300", changes: [] };
+      expect((await run(db.storage, world, account.id, at + 900_000)).status).toBe("success");
+      expect(await cursorOf(e, account.id)).toMatchObject({ mode: "delta", token: "start-token-300" });
+      expect(await softDeleted(e, "gone")).toBe(1);
+      for (const id of ["a", "b", "c", "x", "y", "late"]) expect(await live(e, id)).toBe(1);
+    } finally { await db.close(); }
+  });
+
+  it("goes on listing with a new change token when Google refuses the old one, and lists again a day later", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const doc = (id: string) => file(id, `Doc ${id}`, "application/vnd.google-apps.document");
+      const ids = ["a", "b", "c", "d"];
+      const world: DriveWorld = {
+        start: START, calls: [], files: ids.map(doc), changes: {},
+        content: Object.fromEntries(ids.map(id => [`${id}@text/plain`, { bytes: `Body of ${id}`, type: "text/plain" }])),
+      };
+      const { account } = await connect(db.storage, world);
+      await run(db.storage, world, account.id, T0, { ...ENV, MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "2" });
+      world.changes[START] = { status: 400, body: INVALID_PAGE_TOKEN };
+      world.start = "start-token-500";
+      world.changes["start-token-500"] = { newStartPageToken: "start-token-500", changes: [] };
+      world.calls.length = 0;
+      expect((await run(db.storage, world, account.id, T0 + 900_000)).status).toBe("success");
+      expect(world.calls.filter(c => c.url.pathname === "/drive/v3/files").map(c => c.url.searchParams.get("pageToken"))).toEqual(["p2"]);
+      // What changed between the two tokens is unknown, so the drive is listed again soon instead of in a week.
+      const rest = (await cursorOf(e, account.id))!;
+      expect(rest).toMatchObject({ mode: "delta", token: "start-token-500" });
+      expect(Date.parse(rest.listedAt!)).toBeLessThan(T0 - 5 * DAY);
+    } finally { await db.close(); }
+  });
+
   // Value: protects=a first listing larger than a day's cap finishes even when Google refuses each night's page token and
   // the listing starts over; fails_when=files stored on earlier days use up the caps again, so no day gets past them;
   // why_new=the restart test below has no daily cap.
@@ -532,7 +654,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const reasons: Array<string | null> = [];
       for (let n = 0; n < 4; n++) reasons.push((await day(n, edited(n))).stop_reason);
       // One listing and two that got no further may still be chance; the third in a row is not.
-      expect(reasons).toEqual(["item_cap_reached", "item_cap_reached", "item_cap_reached", "listing_stalled"]);
+      expect(reasons).toEqual(["item_cap_reached", "backfill_deferred", "backfill_deferred", "listing_stalled"]);
 
       const [row] = await listAccountStatus(e, T0 + 3 * DAY);
       expect(row!.last_run).toMatchObject({ status: "partial", stop_reason: "listing_stalled" });
@@ -542,13 +664,13 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(doctor.detail).toContain("no further than about 2 files");
 
       // The files rest for a day: they are free of the cap, and the listing gets further.
-      expect((await day(4, world.files)).stop_reason).toBe("item_cap_reached");
+      expect((await day(4, world.files)).stop_reason).toBe("backfill_deferred");
 
       // A run that goes on from a token that works is not stalled, although an earlier listing had come further.
       await e.query(`UPDATE connector_cursors SET cursor = (cursor::jsonb || '{"reached":11,"restarts":3}'::jsonb)::text WHERE account_id = $1`, [account.id]);
       const { listed } = (await cursorOf(e, account.id)) as { listed: number };
       world.listFailure = undefined;
-      expect((await run(db.storage, world, account.id, T0 + 4 * DAY + 900_000, env)).stop_reason).toBe("item_cap_reached");
+      expect((await run(db.storage, world, account.id, T0 + 4 * DAY + 900_000, env)).stop_reason).toBe("backfill_deferred");
       expect(((await cursorOf(e, account.id)) as { listed: number }).listed).toBeGreaterThan(listed);
     } finally { await db.close(); }
   });
@@ -704,7 +826,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(calls("/drive/v3/changes/startPageToken")).toBe(1);
       expect(await cursorOf(e, account.id)).toMatchObject({ mode: "delta", token: "start-token-901" });
 
-      // The relist's first page fails too: one try each, the error surfaced, the change token kept.
+      // The relist's first page fails too: one try each, the error surfaced, and the relist stays due.
       world.changes["start-token-901"] = { status: 400, body: BARE_BAD_REQUEST };
       world.listFailure = { "": { status: 400, body: BARE_BAD_REQUEST } };
       world.start = "start-token-902";
@@ -713,7 +835,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(failed.status).not.toBe("success");
       expect(failed.http_status).toBe(400);
       expect([calls("/drive/v3/changes"), calls("/drive/v3/changes/startPageToken"), calls("/drive/v3/files")]).toEqual([1, 1, 1]);
-      expect(await cursorOf(e, account.id)).toMatchObject({ mode: "delta", token: "start-token-901" });
+      expect(await cursorOf(e, account.id)).toMatchObject({ mode: "full", token: "start-token-902", pageToken: null });
       expect(await live(e, "a")).toBe(1);
     } finally { await db.close(); }
   });

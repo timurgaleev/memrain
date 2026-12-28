@@ -144,9 +144,11 @@ stopped, so a large mailbox backfills over several days on its own:
 Requests to Gmail go out at most one every 1.25 seconds, which keeps a run
 under Gmail's per-user quota (about 50 full thread reads a minute), so 500
 threads take a run at least ten minutes and runs start every 15 minutes. In
-practice the daily thread cap is what a backfill meets first: about 5,000
-threads a day, reached within a few hours, after which runs stop with
-`item_cap_reached` until the next UTC day. A mailbox with 12,000 threads in
+practice the daily thread cap is what a backfill meets first: about 4,500
+threads a day, reached within a few hours, after which the backfill waits for
+the next UTC day. The other tenth of the cap is kept for new mail, which every
+run reads first, so it keeps arriving while the backfill waits; such runs end
+well, with the reason `backfill_deferred`. A mailbox with 12,000 threads in
 the window therefore takes about three days. Embedding is cheap (90 days of 35
 threads a day costs well under a quarter of the $1.00 account cap), but a
 brain-wide cap set low, or spent by other work first, stops the sync sooner:

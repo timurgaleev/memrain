@@ -519,7 +519,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       transcript: (id) => transcript(id, [{ speaker_name: "Ana Lee", text: `Notes for ${id}.` }], { date: recent.find(t => t.id === id)!.date }),
     });
     const account = await connect(fake.fetch);
-    await e.query(`UPDATE connector_accounts SET item_cap_daily = 3 WHERE id = $1`, [account.id]);
+    // A first listing takes three of the four; the fourth is kept for new items.
+    await e.query(`UPDATE connector_accounts SET item_cap_daily = 4 WHERE id = $1`, [account.id]);
     const stored = async () => count(e, `SELECT count(*)::int AS n FROM connector_items WHERE account_id = $1 AND page_slug IS NOT NULL`, [account.id]);
 
     expect((await sync(db.storage, account.id, fake.fetch, T0)).stop_reason).toBe("item_cap_reached");
@@ -1005,7 +1006,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await choose(account.id, { history_from: iso(365) });
       fake.requests.length = 0;
       const cap = { MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "25" };
-      expect((await run(fake, account.id, T0 + HOUR, cap)).stop_reason).toBe("item_cap_reached");
+      expect((await run(fake, account.id, T0 + HOUR, cap)).stop_reason).toBe("backfill_deferred");
       expect((await older(account.id))!.range).toEqual({ from: T0 - 365 * DAY, pos: "0:0:1" });
       expect(await pages()).toHaveLength(26);
       await e.query(`UPDATE connector_cursors SET cursor = replace(cursor, '0:0:1', 'nonsense') WHERE account_id = $1`, [account.id]);

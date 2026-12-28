@@ -48,6 +48,12 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.51.1] — 2026-12-28
+
+### Fixed
+
+- New mail and new or changed files keep arriving while a long history or a large drive is still loading. Every sync of Gmail, Google Drive, OneDrive and SharePoint reads what is new first, and for every connected account the loading of old items leaves a tenth of the day's limits to new ones. "Last synced" stays current while only old items wait.
+
 ## [0.51.0] — 2026-12-28
 
 ### Added

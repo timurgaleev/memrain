@@ -14,6 +14,7 @@ import * as pageIndex from "../src/core/page-index.ts";
 import { pageSourcePath } from "../src/core/page-index.ts";
 import { accountRef } from "../src/core/connectors/model.ts";
 import { registerSource } from "../src/core/sources.ts";
+import { BACKFILL_DONE_KEY } from "../src/core/connectors/backfill.ts";
 import { ConnectorClient, type TokenSource } from "../src/core/connectors/client.ts";
 import { checkConnectorHealth } from "../src/core/connectors/health.ts";
 import {
@@ -1259,7 +1260,9 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const spent = harness([]);
       expect((await runConnectorSync(db.storage, account({ spendCapUsdDaily: 1 }), spent.deps)).stop_reason).toBe("cap_reached");
 
-      await runConnectorSync(db.storage, account({ spendCapUsdDaily: 100 }), harness([wirePage([{ id: "a" }, { id: "b" }], "c1")]).deps);
+      // Past its first listing: the two items are new ones, which may take the whole cap.
+      const synced = { [BACKFILL_DONE_KEY]: { [STREAM]: "2026-11-01T00:00:00.000Z" } };
+      await runConnectorSync(db.storage, account({ spendCapUsdDaily: 100, config: synced }), harness([wirePage([{ id: "a" }, { id: "b" }], "c1")]).deps);
       const items = harness([]);
       const capped = await runConnectorSync(db.storage, account({ spendCapUsdDaily: 100, itemCapDaily: 2 }), items.deps);
       expect(capped.stop_reason).toBe("item_cap_reached");

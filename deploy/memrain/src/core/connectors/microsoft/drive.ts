@@ -9,6 +9,14 @@
  *     enumerates the whole drive; every `@odata.nextLink` is a resume point,
  *     and the last page's `@odata.deltaLink` is where the next run starts. The
  *     engine moves a cursor only once every item of a page is settled.
+ *   - A large drive is enumerated over many runs, for days. Every run reads
+ *     what changed first even so, from a delta link of its own kept beside the
+ *     enumeration's (`live`): the one a new enumeration replaces, or, on a
+ *     first one, the link of `token=latest`. What is new never waits for the
+ *     enumeration. Its own last delta link still covers every change since it
+ *     began, so a lost `live` link costs time and no change. An enumerated file
+ *     that differs from what is stored may be older than what a change
+ *     brought, so it is asked for by its id.
  *   - An item with the `deleted` facet goes through the engine's upstream
  *     deletion path, a recoverable soft delete, behind the mass-delete guard.
  *     Nothing else deletes a file (a failed download never does), except
@@ -264,6 +272,8 @@ export interface GraphDriveCursor {
   out?: string[];
   /** `out` is full: a folder missing from it says nothing. */
   outFull?: boolean;
+  /** On a full round: the delta link every run reads first, so that what changed does not wait for the round's end. */
+  live?: string;
   /** A SharePoint library's site, by every name the account lists it under (siteName) and its Graph id. */
   sites?: string[];
 }
@@ -284,6 +294,7 @@ export function parseGraphDriveCursor(cursor: string | null): GraphDriveCursor |
   }
   if (!isRecord(raw) || raw.v !== 1 || typeof raw.full !== "boolean") return null;
   if (!isGraphPath(raw.link) || !raw.link.toLowerCase().includes("delta")) return null;
+  if (raw.live !== undefined && !(isGraphPath(raw.live) && raw.live.toLowerCase().includes("delta"))) return null;
   const since = isoOrNull(raw.since);
   const listedAt = isoOrNull(raw.listedAt);
   if (since === undefined || listedAt === undefined) return null;
@@ -301,6 +312,7 @@ export function parseGraphDriveCursor(cursor: string | null): GraphDriveCursor |
     ...(raw.begun === true ? { begun: true } : {}),
     ...(raw.out !== undefined ? { out: raw.out as string[] } : {}),
     ...(raw.outFull === true ? { outFull: true } : {}),
+    ...(raw.live !== undefined ? { live: raw.live as string } : {}),
     ...(raw.sites !== undefined ? { sites: raw.sites as string[] } : {}),
   };
 }
@@ -697,6 +709,18 @@ export function graphDrivePlan(mimeType: string, name: string): ReadPlan {
   return { how: "refuse" };
 }
 
+const fileSize = (item: Json): number => (typeof item.size === "number" ? item.size : Number(str(item.size) ?? "0"));
+
+/** A file's version: its content and what the page shows of it. */
+function fileVersion(item: Json): string {
+  const file = isRecord(item.file) ? item.file : {};
+  const hashes = isRecord(file.hashes) ? file.hashes : {};
+  return shortHash([
+    str(item.lastModifiedDateTime) ?? "", String(fileSize(item)), str(hashes.quickXorHash) ?? "", str(hashes.sha256Hash) ?? "", str(hashes.sha1Hash) ?? "",
+    str(item.name) ?? "", str(file.mimeType) ?? "application/octet-stream", str(item.webUrl) ?? "",
+  ].join("|"));
+}
+
 function invalid(res: ConnectorResponse, what: string): ConnectorResponse {
   return { ...res, class: "challenge", body: null, error: `unexpected ${what} response` };
 }
@@ -749,6 +773,8 @@ class Adapter implements SyncAdapter {
   /** Where each folder lies against the excluded ones, as worked out this run. */
   private readonly folderScopes = new Map<string, FolderScope>();
   private folderLookups = 0;
+  /** Streams whose changes this run has read to their end; a full round goes on after them. */
+  private readonly changesRead = new Set<string>();
   /** The id of the account's own OneDrive now, as the proof's container read it. */
   private ownDriveId: string | null = null;
 
@@ -859,6 +885,12 @@ class Adapter implements SyncAdapter {
     return `${t.root}?$select=${ITEM_FIELDS}&$top=${top}`;
   }
 
+  /** A full round reads old files; the changes, read first in every run, what is new. */
+  loadsOld(stream: string, cursor: string | null): boolean | undefined {
+    const st = parseGraphDriveCursor(cursor);
+    return st === null ? undefined : (this.changesRead.has(stream) || (st.full && st.live === undefined)) && this.listingDue(st);
+  }
+
   /** The first round of the drive: a full round that replaces nothing. */
   firstListing(cursor: string): boolean {
     const st = parseGraphDriveCursor(cursor);
@@ -871,11 +903,11 @@ class Adapter implements SyncAdapter {
     return st !== null && (st.reread === true || formatsStale(st));
   }
 
-  /** A full round from no token; with `replace`, what it does not touch is missing at its end. */
-  private fullRound(t: DriveTarget, budget: ItemBudget | undefined, replace: boolean): GraphDriveCursor {
+  /** A full round from no token, asked for by startPath; with `replace`, what it does not touch is missing at its end. */
+  private fullRound(t: DriveTarget, replace: boolean): GraphDriveCursor {
     // Set early, so a touch stamped after a small clock step back still reads as seen.
     const since = replace ? new Date(this.now() - RECONCILE_CLOCK_MARGIN_MS).toISOString() : null;
-    return { v: 1, link: this.startPath(t, budget), full: true, since, listedAt: null, incomplete: false };
+    return { v: 1, link: t.root, full: true, since, listedAt: null, incomplete: false };
   }
 
   /**
@@ -883,24 +915,40 @@ class Adapter implements SyncAdapter {
    * (`retire`) it is that change's: it vouches for what it lists itself, from
    * the moment its first page is asked for.
    */
-  private relist(t: DriveTarget, budget: ItemBudget | undefined, from: GraphDriveCursor, retire: boolean): GraphDriveCursor {
+  private relist(t: DriveTarget, from: GraphDriveCursor, retire: boolean): GraphDriveCursor {
     const rev = this.scopeRevision;
+    const live = from.full ? from.live : from.link;
     return {
-      ...this.fullRound(t, budget, true),
+      ...this.fullRound(t, true),
       listedAt: from.listedAt,
+      ...(live !== undefined ? { live } : {}),
       ...(from.reread === true || formatsStale(from) ? { reread: true } : {}),
       ...(rev > 0 ? { scope: rev } : {}),
       ...(rev > 0 && (retire || from.retire !== undefined) ? { since: new Date(this.now()).toISOString(), retire: rev, begun: true } : {}),
     };
   }
 
+  /** Whether the round's scope is not the account's any more, or its listing has not begun. */
+  private scopeStale(st: GraphDriveCursor): boolean {
+    return (st.scope ?? 0) !== this.scopeRevision || (st.retire !== undefined && st.begun !== true);
+  }
+
+  /** Whether a week passed since the drive was listed whole. */
+  private relistDue(st: GraphDriveCursor): boolean {
+    return !st.full && st.listedAt !== null && this.now() - Date.parse(st.listedAt) >= RELIST_EVERY_MS;
+  }
+
+  /** Whether the drive is being listed, or is to be listed again. */
+  private listingDue(st: GraphDriveCursor): boolean {
+    return st.full || this.scopeStale(st) || formatsStale(st) || this.relistDue(st);
+  }
+
   /** The page's round: the stored one, a first one, or a full one because the scope changed, the extractor reads more, or a week passed. */
-  private round(t: DriveTarget, budget: ItemBudget | undefined, stored: GraphDriveCursor | null): GraphDriveCursor {
-    if (stored === null) return { ...this.fullRound(t, budget, false), ...(this.scopeRevision > 0 ? { scope: this.scopeRevision } : {}) };
-    if ((stored.scope ?? 0) !== this.scopeRevision || (stored.retire !== undefined && stored.begun !== true)) return this.relist(t, budget, stored, true);
+  private round(t: DriveTarget, stored: GraphDriveCursor | null): GraphDriveCursor {
+    if (stored === null) return { ...this.fullRound(t, false), ...(this.scopeRevision > 0 ? { scope: this.scopeRevision } : {}) };
+    if (this.scopeStale(stored)) return this.relist(t, stored, true);
     // Files skipped as unreadable may read now: the drive is listed again, paced like a backfill.
-    const due = !stored.full && stored.listedAt !== null && this.now() - Date.parse(stored.listedAt) >= RELIST_EVERY_MS;
-    return formatsStale(stored) || due ? this.relist(t, budget, stored, false) : stored;
+    return formatsStale(stored) || this.relistDue(stored) ? this.relist(t, stored, false) : stored;
   }
 
   /**
@@ -933,13 +981,25 @@ class Adapter implements SyncAdapter {
   async page({ client, stream, cursor, budget }: Parameters<SyncAdapter["page"]>[0]): Promise<PageResult> {
     const t = this.target(stream);
     const stored = parseGraphDriveCursor(cursor);
-    let st = this.round(t, budget, stored);
-    let res = await client.get(st.link);
+    // What changed is read first in every run: the delta link itself, or the one kept beside a full round.
+    const changes = stored !== null && !this.changesRead.has(stream) && (!stored.full || stored.live !== undefined);
+    if (!changes) this.changesRead.add(stream);
+    let st = changes ? stored! : this.round(t, stored);
+    /** Reading changes in the middle of a full round, which keeps its own place. */
+    const beside = changes && st.full;
+    // A round's first page is asked for with the page size of its own budget, not of the changes read before it.
+    const link = (): string => (st.link === t.root ? this.startPath(t, budget) : st.link);
+    let res = await client.get(beside ? st.live! : link());
     if (stored !== null && isDriveResync(res)) {
-      // Graph no longer holds the delta state: changes since it are lost, so
-      // the drive is enumerated again and what that lacks is deleted.
-      st = { ...this.relist(t, budget, st, false), listedAt: null };
-      res = await client.get(st.link);
+      if (changes) {
+        this.changesRead.add(stream);
+        // Graph no longer holds the delta state: changes since it are lost, so the drive is enumerated again and what
+        // that lacks is deleted. A full round under way goes on: its own delta link will bring those changes.
+        const { live: _live, ...next } = beside ? st : { ...this.relist(t, st, false), listedAt: null };
+        return { ok: true, items: [], checkpoint: JSON.stringify(next), done: false };
+      }
+      st = { ...this.relist(t, st, false), listedAt: null };
+      res = await client.get(link());
     }
     if (res.class !== "ok") return { ok: false, response: res };
     if (!isRecord(res.body) || !Array.isArray(res.body.value)) return { ok: false, response: invalid(res, "delta") };
@@ -964,7 +1024,10 @@ class Adapter implements SyncAdapter {
         continue;
       }
       const key = `${t.itemPrefix}${id}`;
-      const out = await this.fileItem(client, t, key, id, item) as FileOutcome;
+      const file = changes ? item : await this.asItIsNow(client, t, key, id, item);
+      if (file === null) continue;
+      if ("response" in file) return { ok: false, response: file.response as ConnectorResponse };
+      const out = await this.fileItem(client, t, key, id, file) as FileOutcome;
       if (out !== null && "failure" in out && out.failure?.code === UNKNOWN_ENTRY) incomplete = true;
       outcomes.delete(key);
       outcomes.set(key, out);
@@ -986,7 +1049,15 @@ class Adapter implements SyncAdapter {
     const sites = this.libraries.get(stream)?.sites;
     const keep = { ...moves.known, ...(sites ? { sites } : {}) };
     const { out: _out, outFull: _outFull, ...round } = st;
+    if (beside) {
+      const link = graphLinkPath(res.body["@odata.nextLink"] ?? res.body["@odata.deltaLink"]);
+      if (link === null) return { ok: false, response: invalid(res, "delta (no usable link)") };
+      if (res.body["@odata.nextLink"] === undefined) this.changesRead.add(stream);
+      // The folders seen here are left out of `out`: the round's own delta link names a moved one again, once every file is listed.
+      return { ...page, checkpoint: JSON.stringify({ ...st, live: link }), done: false };
+    }
     if (moves.moved) {
+      this.changesRead.add(stream);
       // The next page starts the drive's listing: it finds the files the folder took with it.
       return { ...page, checkpoint: JSON.stringify({ ...round, ...keep, retire: this.scopeRevision, begun: undefined }), done: false };
     }
@@ -995,7 +1066,8 @@ class Adapter implements SyncAdapter {
     if (next !== undefined) {
       const link = graphLinkPath(next);
       if (link === null) return { ok: false, response: invalid(res, "delta (nextLink)") };
-      return { ...page, checkpoint: JSON.stringify({ ...round, ...keep, link, incomplete }), done: false };
+      const live = st.full && st.live === undefined ? await this.latestLink(client, t) : null;
+      return { ...page, checkpoint: JSON.stringify({ ...round, ...keep, link, incomplete, ...(live !== null ? { live } : {}) }), done: false };
     }
     const delta = graphLinkPath(res.body["@odata.deltaLink"]);
     // Without either the next run could only read this page again.
@@ -1011,13 +1083,36 @@ class Adapter implements SyncAdapter {
       v: 1, link: delta, full: false, since: null, listedAt, incomplete: false, ...(formats !== undefined ? { formats } : {}),
       ...(st.scope !== undefined ? { scope: st.scope } : {}),
       // A scope change whose listing came back doubtful is settled by the next one.
-      ...(st.retire !== undefined && (doubtful || !st.full) ? { retire: st.retire, begun: true } : {}),
+      ...(st.retire !== undefined && (doubtful || !st.full) ? { retire: st.retire, ...(st.begun === true ? { begun: true } : {}) } : {}),
       ...keep,
     };
+    this.changesRead.add(stream);
     // Only a listing that described every entry may say what is gone. A scope change's began without the clock margin.
     const unseenSince = st.begun === true && st.since !== null ? new Date(Date.parse(st.since) - RECONCILE_CLOCK_MARGIN_MS).toISOString() : st.since;
     const reconcile = st.full && unseenSince !== null && !doubtful ? { prefix: t.itemPrefix, unseenSince } : null;
-    return { ...page, checkpoint: JSON.stringify(rest), done: true, ...(reconcile ? { reconcile } : {}) };
+    return { ...page, checkpoint: JSON.stringify(rest), done: !changes || !this.listingDue(rest), ...(reconcile ? { reconcile } : {}) };
+  }
+
+  /** The drive's delta link from now on; null when Graph gives none, and the next page of the listing asks again. */
+  private async latestLink(client: ConnectorClient, t: DriveTarget): Promise<string | null> {
+    const res = await client.get(`${t.root}?token=latest&$select=${ITEM_FIELDS}`);
+    return res.class === "ok" && isRecord(res.body) ? graphLinkPath(res.body["@odata.deltaLink"]) : null;
+  }
+
+  /**
+   * A listed item, or the file by its id when what is stored differs: the
+   * listing may name it as it was before a change this stream already read,
+   * and must not put the older copy, or a file deleted since, back. Null for a
+   * file reported deleted that Graph does not return.
+   */
+  private async asItIsNow(client: ConnectorClient, t: DriveTarget, key: string, id: string, listed: Json): Promise<Json | { response: ConnectorResponse } | null> {
+    if (this.engine === null || !isRecord(listed.file)) return listed;
+    const row = await getItem(this.engine, this.account.id, key);
+    if (row === null || (row.deleted_upstream_at === null && (row.external_version === null || row.external_version === fileVersion(listed)))) return listed;
+    const res = await client.get(`${t.itemPath(id)}?$select=${ITEM_FIELDS}`);
+    if (res.class === "ok" && isRecord(res.body) && str(res.body.id) === id) return res.body;
+    if (res.class !== "ok" && res.class !== "forbidden" && res.status !== 404) return { response: res };
+    return row.deleted_upstream_at === null ? listed : null;
   }
 
   /** A folder Graph just described: its parent is known for the run without a lookup. */
@@ -1119,16 +1214,11 @@ class Adapter implements SyncAdapter {
     const media = item.image !== undefined || item.video !== undefined || item.audio !== undefined;
     if (plan.how === "skip" || media) return this.noLongerRead(externalId, shortHash([str(item.lastModifiedDateTime) ?? "", name, mimeType].join("|")));
     const modifiedTime = str(item.lastModifiedDateTime);
-    const hashes = isRecord(item.file.hashes) ? item.file.hashes : {};
-    const size = typeof item.size === "number" ? item.size : Number(str(item.size) ?? "0");
+    const size = fileSize(item);
     const parent = isRecord(item.parentReference) ? item.parentReference : {};
     const driveId = str(parent.driveId);
     const webUrl = str(item.webUrl);
-    // Content and what the page shows of it.
-    const version = shortHash([
-      modifiedTime ?? "", String(size), str(hashes.quickXorHash) ?? "", str(hashes.sha256Hash) ?? "", str(hashes.sha1Hash) ?? "",
-      name, mimeType, webUrl ?? "",
-    ].join("|"));
+    const version = fileVersion(item);
     const fail = (code: string, message: string, holdNow = true): SyncItem => ({ externalId, version, failure: { code, message, holdNow } });
     // What cannot be read until the file itself changes is skipped with its reason, never held or retried; one that
     // had a page is held by the engine instead, which keeps the page (SkippedSyncItem).

@@ -886,7 +886,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         await syncWith(db.storage, w, account.id, T0);
         await setAccountConfig(e, account.id, { history_from: "2026-10-01T00:00:00.000Z" });
         const env = { MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "5" };
-        expect((await syncWith(db.storage, w, account.id, T0 + HOUR, { env })).stop_reason).toBe("item_cap_reached");
+        expect((await syncWith(db.storage, w, account.id, T0 + HOUR, { env })).stop_reason).toBe("backfill_deferred");
         expect((await daysOf(e, GENERAL)).slice(0, -2)).toEqual(old.slice(-5));
         expect((await olderOf(e, account.id, GENERAL))!.range!.pos).toBe("2026-10-17:7");
         await e.query(`UPDATE connector_cursors SET cursor = replace(cursor, '2026-10-17:7', '2026-13-99:x') WHERE account_id = $1`, [account.id]);

@@ -23,6 +23,11 @@
  *   - cursors: a stream's cursor moves to a page's checkpoint only when every
  *     item up to it is written, unchanged, a duplicate or held, so an
  *     interrupted run resumes without skipping anything;
+ *   - what is new goes first: a run reads the new part of every stream before
+ *     any old one (a first listing, a relisting, a longer history; the adapter
+ *     says which a page is, SyncAdapter.loadsOld), and old items leave a part
+ *     of the day's caps to the new ones (backfill.ts LIVE_ITEM_SHARE), so
+ *     loading them holds up nothing new;
  *   - a stream still in its first listing takes the smaller backfill caps,
  *     shared in equal turns with the account's other first listings, and is
  *     deferred while the job queue is long (backfill.ts), so a new source
@@ -101,8 +106,8 @@ import { mapLoopSignalsText, type LoopSignals } from "../loops/signals.ts";
 import { connectorsSwitchOn } from "./vault.ts";
 import {
   addItemsTaken, BACKFILL_DONE_KEY, BACKFILL_LAST_KEY, BACKFILL_STARTED_KEY, BACKFILL_TODAY_KEY, backfillLimits, backfillStreams, backfillTurns,
-  ITEMS_TODAY_KEY, itemsTakenOn,
-  markBackfill, markBackfillLast, waitingJobs,
+  ITEMS_TODAY_KEY, itemsTakenOn, LIVE_ITEM_SHARE, liveItemsKept,
+  markBackfill, markBackfillLast, OLD_TODAY_KEY, waitingJobs,
 } from "./backfill.ts";
 import { forgetStreams, restoreTakenBack } from "./containers.ts";
 import { accountCursors, currentCursor, historyFrom, historyLow, keepEdge, nextRange, olderCursorOf, olderFirst, olderStream, type OlderItems } from "./older.ts";
@@ -180,7 +185,7 @@ export interface SyncAccount {
 
 /** Config a run writes itself; everything else in it is a setting, and an unknown key counts as one. */
 const RUN_CONFIG_KEYS: ReadonlySet<string> = new Set([
-  BACKFILL_DONE_KEY, BACKFILL_LAST_KEY, BACKFILL_STARTED_KEY, BACKFILL_TODAY_KEY, ITEMS_TODAY_KEY,
+  BACKFILL_DONE_KEY, BACKFILL_LAST_KEY, BACKFILL_STARTED_KEY, BACKFILL_TODAY_KEY, ITEMS_TODAY_KEY, OLD_TODAY_KEY,
   SENDAS_ALIASES, SENDAS_CHECKED_AT, PROVIDER_USER_ID, PROVIDER_TENANT_ID, OAUTH_CLIENT_ID,
 ]);
 
@@ -398,6 +403,15 @@ export interface SyncAdapter {
   discoverStreams?(ctx: { client: ConnectorClient; account: SyncAccount }): Promise<StreamDiscovery>;
   page(ctx: { client: ConnectorClient; account: SyncAccount; stream: string; cursor: string | null; page: number; budget?: ItemBudget }): Promise<PageResult>;
   /**
+   * Optional: whether the next page from `cursor` (the run's page `page` of the
+   * stream) reads old items: a listing of what was there before, not news.
+   * Asked before every page, because the budget and the turn of the page
+   * depend on it. Undefined, or without the method: old while the stream is in
+   * its first listing, new after it. An adapter whose cursor mixes the two
+   * reads what is new first in every run.
+   */
+  loadsOld?(stream: string, cursor: string | null, page: number): boolean | undefined;
+  /**
    * Optional: whether a stored cursor is still in the stream's first full
    * listing. Only asked for a stream with no backfill record (synced before
    * the records existed), so such a listing keeps the backfill caps; without
@@ -582,7 +596,7 @@ export interface SyncRunResult {
   account_id: string;
   source_id: string;
   status: ConnectorRunStatus | "skipped";
-  /** Why the run stopped short; null for a full run. */
+  /** Why the run stopped short; null for a full run. `backfill_deferred` with a good status: everything new was read, old items wait. */
   stop_reason: SyncStopReason | null;
   counts: SyncCounts;
   streams: SyncStreamResult[];
@@ -663,6 +677,15 @@ function isInfrastructureError(e: unknown): boolean {
   return name === "TimeoutError" || (typeof code === "string" && AWAY_CODE.test(code));
 }
 
+/**
+ * New items the day still takes: what is left of the cap, old items counted up
+ * to their own part of it only, since a page of them that went over it must
+ * not take from the new ones.
+ */
+function liveItemsLeft(cap: number, taken: number, old: number): number {
+  return cap - (taken - old) - Math.min(old, cap - liveItemsKept(cap));
+}
+
 /** The single error code shared by most of a page's failures, when the source itself is failing. */
 function sourceOutage(failures: readonly PageFailure[], pageItems: number): string | null {
   if (failures.length < SOURCE_OUTAGE_MIN) return null;
@@ -740,8 +763,10 @@ export async function runConnectorSync(storage: Storage, account: SyncAccount, d
     throw new OperationError("invalid_params", `connector account ${account.id} points at unknown source '${account.sourceId}'`);
   }
 
-  const takenToday = await itemsTakenOn(engine, account.id, ITEMS_TODAY_KEY, new Date(now()).toISOString().slice(0, 10));
-  if (takenToday >= account.itemCapDaily) return stopped("item_cap_reached");
+  const today = new Date(now()).toISOString().slice(0, 10);
+  const takenToday = await itemsTakenOn(engine, account.id, ITEMS_TODAY_KEY, today);
+  const oldToday = await itemsTakenOn(engine, account.id, OLD_TODAY_KEY, today);
+  if (liveItemsLeft(account.itemCapDaily, takenToday, oldToday) <= 0) return stopped("item_cap_reached");
   const spendClient = connectorSpendClient(account.id);
   const spentUsd = async (): Promise<number> => daySpendUsd(engine, spendClient, new Date(now()));
   if (account.spendCapUsdDaily <= 0 || (await spentUsd()) >= account.spendCapUsdDaily) return stopped("cap_reached");
@@ -772,7 +797,7 @@ export async function runConnectorSync(storage: Storage, account: SyncAccount, d
       return await stopped("credentials_unavailable");
     }
     const client = deps.client(account, recordingSource(source, secret));
-    const run = new Run(storage, account, deps, env, now, result, tokens, takenToday, spentUsd, lost);
+    const run = new Run(storage, account, deps, env, now, result, tokens, takenToday, oldToday, spentUsd, lost);
     // Provider text is redacted, never refused or kept, whatever the operator's disposition.
     await withSecretDisposition("redact", () =>
       runWithSpendClient({ clientId: spendClient, capUsd: account.spendCapUsdDaily }, () => run.execute(client)));
@@ -855,8 +880,21 @@ class Run {
   private fetchStopped = false;
   /** Why the fence ended the run (holds); null while the run may write. */
   private ended: SyncStopReason | null = null;
-  /** Whether the stream being synced is still in its first listing (backfill.ts). */
+  /** Whether the page being read holds old items (SyncAdapter.loadsOld), and whether they count toward the backfill caps (backfill.ts). */
+  private old = false;
   private backfilling = false;
+  /** Old items this run took, whatever their stream. */
+  private oldThisRun = 0;
+  /** The limit that ended the loading of old items; no failure once every stream's new part was read (finishStatus). */
+  private oldLimit: SyncStopReason | null = null;
+  private oldCostReached = false;
+  /** Streams whose new part this run read to its end, and those with old items to read after it. */
+  private readonly liveDone = new Set<string>();
+  private readonly oldDue = new Set<string>();
+  /** Requests of the run's allowance the new items leave to the old ones. */
+  private leave = 0;
+  /** Whether the new part of every stream was read to its end. */
+  private liveRead = false;
   private doneStreams: Record<string, string> | null = null;
   private startedStreams: Record<string, string> | null = null;
   /** Items backfilling streams took in this run, and on this UTC day before it (read once). */
@@ -888,6 +926,7 @@ class Run {
     private readonly result: SyncRunResult,
     private readonly tokens: Map<string, string>,
     private readonly takenToday: number,
+    private readonly oldToday: number,
     private readonly spentUsd: () => Promise<number>,
     private readonly lost: (db: Engine, lock?: boolean) => Promise<SyncStopReason | null>,
   ) {}
@@ -899,6 +938,12 @@ class Run {
   private stop(reason: SyncStopReason): void {
     // The first reason wins: it is the one that cut the run short.
     this.result.stop_reason ??= reason;
+  }
+
+  /** A limit ended what is being read: old items wait for a later run, new ones cut the run short. */
+  private limit(reason: SyncStopReason): void {
+    if (this.old) this.oldLimit ??= reason;
+    else this.stop(reason);
   }
 
   /**
@@ -961,27 +1006,39 @@ class Run {
       }
       if (this.backfillingStreams.size > 0 && !(await this.backfillPressured())) {
         const caps = backfillLimits(this.env);
-        this.backfillReserve = Math.max(0, Math.min(caps.perRun, caps.perDay - (this.backfillBefore ?? 0)));
+        const { perRun } = this.runBudget();
+        this.backfillReserve = Math.max(0, Math.min(caps.perRun, caps.perDay - (this.backfillBefore ?? 0), this.oldLeft(), perRun - liveItemsKept(perRun)));
       }
+      const older = this.deps.adapter.older?.page === undefined ? null : this.deps.adapter.older as Required<Pick<OlderItems, "page">> & OlderItems;
+      // New items go first. Where requests are limited they could take them all in every run (hundreds of chats), so
+      // while a first listing waits, and in one run of a few, half stay for the old ones.
+      const allowance = client.allowanceLeft?.() ?? null;
+      this.leave = allowance !== null && (this.backfillingStreams.size > 0 || olderFirst(this.now())) ? Math.floor(allowance / 2) : 0;
+      await this.syncLive(client, streams);
+      const cut = this.leave > 0 && streams.some((st) => !this.liveDone.has(st) && !this.oldDue.has(st));
       // The backfill caps are shared: each backfilling stream gets an equal share of what is left, in turn, and
       // the streams that spent their share go round again for what the others left, until nothing is left. The
       // turns start after the stream served last in the run before, in the backfilling streams' own places.
-      const older = this.deps.adapter.older?.page === undefined ? null : this.deps.adapter.older as Required<OlderItems>;
-      const left = client.allowanceLeft?.() ?? null;
-      const first = older !== null && left !== null && this.backfillingStreams.size === 0 && olderFirst(this.now());
-      const loaded = first && !this.fetchStopped && await this.loadOlder(client, streams, older, Math.floor(left / 2));
-      const turns = backfillTurns(streams.filter((st) => this.backfillingStreams.has(st)), this.account.config?.[BACKFILL_LAST_KEY]);
-      let pass = streams.map((st) => (this.backfillingStreams.has(st) ? turns.shift()! : st));
+      const due = streams.filter((st) => this.oldDue.has(st));
+      const turns = backfillTurns(due.filter((st) => this.backfillingStreams.has(st)), this.account.config?.[BACKFILL_LAST_KEY]);
+      let pass = due.map((st) => (this.backfillingStreams.has(st) ? turns.shift()! : st));
       while (pass.length > 0 && !this.fetchStopped) {
         this.backfillQueued = pass.filter((st) => this.backfillingStreams.has(st)).length;
         this.shareSpent = [];
         for (const stream of pass) {
           if (this.fetchStopped) break;
-          await this.syncStream(client, stream);
+          await this.syncStream(client, stream, true);
         }
         pass = this.shareSpent;
       }
-      if (!this.fetchStopped && older !== null && !loaded) await this.loadOlder(client, streams, older);
+      if (!this.fetchStopped && older !== null) await this.loadOlder(client, streams, older);
+      if (cut) {
+        this.leave = 0;
+        await this.syncLive(client, streams);
+      }
+      this.liveRead = streams.every((st) => this.liveDone.has(st));
+      // What follows (a shared page written again) is news.
+      this.old = this.backfilling = false;
     } finally {
       await addItemsTaken(this.engine, this.account.id, BACKFILL_TODAY_KEY, this.day(), this.backfillThisRun);
       if (this.lastServed !== null) await markBackfillLast(this.engine, this.account.id, this.lastServed);
@@ -1108,16 +1165,36 @@ class Run {
     return got.kind;
   }
 
-  private async syncStream(client: ConnectorClient, stream: string): Promise<void> {
+  /** Whether the next page of a stream reads old items. */
+  private loadsOld(stream: string, cursor: string | null, page: number): boolean {
+    return this.deps.adapter.loadsOld?.(stream, cursor, page) ?? this.backfillingStreams.has(stream);
+  }
+
+  /** The new part of every stream not read yet in this run. */
+  private async syncLive(client: ConnectorClient, streams: readonly string[]): Promise<void> {
+    for (const stream of streams) {
+      if (this.fetchStopped) return;
+      if (!this.liveDone.has(stream) && !this.oldDue.has(stream)) await this.syncStream(client, stream, false);
+    }
+  }
+
+  /** The new part of a stream, up to its first page of old items; or, with `old`, the stream from there on. */
+  private async syncStream(client: ConnectorClient, stream: string, old: boolean): Promise<void> {
     const before = await readCursor(this.engine, this.account.id, stream);
+    const pagesBefore = this.result.streams.find((r) => r.stream === stream)?.pages ?? 0;
+    if (!old && this.loadsOld(stream, before, pagesBefore)) {
+      this.oldDue.add(stream);
+      return;
+    }
     // A stream that goes round again for a backfill share keeps its one record.
     let s = this.result.streams.find((r) => r.stream === stream);
     if (s === undefined) {
       s = { stream, cursor_before: before, cursor_after: before, pages: 0, clean: false };
       this.result.streams.push(s);
     }
-    this.backfilling = this.backfillingStreams.has(stream);
     this.current = stream;
+    this.old = old;
+    this.backfilling = old && this.backfillingStreams.has(stream);
     if (this.backfilling && await this.backfillDeferred()) return;
     if (this.backfilling) {
       const left = this.backfillLeft();
@@ -1127,10 +1204,18 @@ class Run {
     let cursor = before;
     // A second pass goes on counting the stream's pages: page 0 is still its run's first, and the page limit is per run.
     for (let page = s.pages; ; page++) {
-      if (page >= MAX_PAGES_PER_STREAM) {
-        this.stop("page_limit");
+      this.old = this.loadsOld(stream, cursor, page);
+      this.backfilling = this.old && this.backfillingStreams.has(stream);
+      if (this.old && !old) {
+        this.liveDone.add(stream);
+        this.oldDue.add(stream);
         return;
       }
+      if (page >= MAX_PAGES_PER_STREAM) {
+        this.limit("page_limit");
+        return;
+      }
+      if (!old && this.leave > 0 && client.allowanceLeft()! <= this.leave) return;
       // The account sent its share of a budget it shares with its organization: the run ends, nothing failed.
       if (client.allowanceSpent()) {
         this.fetchStopped = true;
@@ -1138,7 +1223,7 @@ class Run {
       }
       if (!(await this.holds())) return;
       if (this.replayedThisRun >= MAX_REPLAYS_PER_RUN) {
-        this.stop("page_limit");
+        this.limit("page_limit");
         this.fetchStopped = true;
         return;
       }
@@ -1193,7 +1278,8 @@ class Run {
       }
       if (res.done) {
         s.clean = true;
-        if (this.backfilling) {
+        this.liveDone.add(stream);
+        if (this.backfillingStreams.has(stream)) {
           await markBackfill(this.engine, this.account.id, BACKFILL_DONE_KEY, stream, this.date());
           this.doneStreams = { ...this.backfillDone(), [stream]: this.date().toISOString() };
         }
@@ -1206,24 +1292,22 @@ class Run {
   /**
    * Load what lies before the live streams' first sync, as far back as the
    * account's chosen history asks (older.ts), with what this run and this day
-   * have left of the backfill caps. `leave`: the requests of the run's
-   * allowance the live streams after it keep. Whether it asked for anything:
-   * a turn before the live streams' own first listing finds nothing to do yet.
+   * have left of the backfill caps.
    */
-  private async loadOlder(client: ConnectorClient, streams: readonly string[], older: Required<OlderItems>, leave = 0): Promise<boolean> {
+  private async loadOlder(client: ConnectorClient, streams: readonly string[], older: Pick<Required<OlderItems>, "page"> & OlderItems): Promise<void> {
+    this.old = true;
     this.backfilling = true;
-    this.loadingOlder = true;
-    const before = this.result.streams.length;
     try {
-      await this.olderPages(client, streams, older, leave);
-      return this.result.streams.length > before;
+      this.loadingOlder = true;
+      await this.olderPages(client, streams, older);
     } finally {
+      this.old = false;
       this.backfilling = false;
       this.loadingOlder = false;
     }
   }
 
-  private async olderPages(client: ConnectorClient, streams: readonly string[], older: Required<OlderItems>, leave: number): Promise<void> {
+  private async olderPages(client: ConnectorClient, streams: readonly string[], older: Pick<Required<OlderItems>, "page"> & OlderItems): Promise<void> {
     const low = historyLow(this.account, older.kind, this.env, this.now());
     const edge = keepEdge(this.account, older.kind, this.env, this.now());
     const cursors = await accountCursors(this.engine, this.account.id);
@@ -1246,15 +1330,14 @@ class Run {
       this.result.streams.push(s);
       this.current = stream;
       while (cursor.range !== null) {
-        if (pages++ >= MAX_PAGES_PER_STREAM || this.replayedThisRun >= MAX_REPLAYS_PER_RUN) return this.stop("page_limit");
-        if (leave > 0 && client.allowanceLeft()! <= leave) return;
+        if (pages++ >= MAX_PAGES_PER_STREAM || this.replayedThisRun >= MAX_REPLAYS_PER_RUN) return this.limit("page_limit");
         if (client.allowanceSpent()) {
           this.fetchStopped = true;
           return;
         }
         if (!(await this.holds())) return;
         const budget = this.budget();
-        if (budget.remaining <= 0) return this.stop("item_cap_reached");
+        if (budget.remaining <= 0) return this.limit("item_cap_reached");
         const { from, pos } = cursor.range;
         const res = await older.page({ client, account: this.account, stream, from, to: cursor.covered, pos, budget });
         if (!(await this.holds())) return;
@@ -1277,10 +1360,19 @@ class Run {
     }
   }
 
-  private runBudget(): ItemBudget {
+  /** What the run may still store of new items, or of old ones (`old`): the smaller of the run's cap and the day's part for them. */
+  private runBudget(old = false): ItemBudget {
     const perRun = positiveInt(this.env, "MEMRAIN_CONNECTOR_MAX_ITEMS_PER_RUN", DEFAULT_MAX_ITEMS_PER_RUN);
-    const remaining = Math.min(perRun - this.itemsThisRun, this.account.itemCapDaily - this.takenToday - this.itemsThisRun);
-    return { remaining: Math.max(0, remaining), perRun: Math.max(1, Math.min(perRun, this.account.itemCapDaily)) };
+    const cap = this.account.itemCapDaily;
+    const left = old ? this.oldLeft() : liveItemsLeft(cap, this.takenToday + this.itemsThisRun, this.oldToday + this.oldThisRun);
+    return { remaining: Math.max(0, Math.min(perRun - this.itemsThisRun, left)), perRun: Math.max(1, Math.min(perRun, cap)) };
+  }
+
+  /** Old items the day still takes: the account's cap without the part kept for new items (LIVE_ITEM_SHARE). */
+  private oldLeft(): number {
+    if (this.oldCostReached) return 0;
+    const cap = this.account.itemCapDaily;
+    return Math.min(cap - this.takenToday - this.itemsThisRun, cap - liveItemsKept(cap) - this.oldToday - this.oldThisRun);
   }
 
   /**
@@ -1288,19 +1380,19 @@ class Run {
    * backfill caps, which count only items backfilling streams took.
    */
   private budget(): ItemBudget {
-    const run = this.runBudget();
-    // A stream past its first listing leaves the backfilling streams the part of the run cap kept for them.
-    if (!this.backfilling) return { ...run, remaining: Math.max(0, run.remaining - Math.max(0, this.backfillReserve - this.backfillThisRun)) };
+    const run = this.runBudget(this.old);
+    // A stream past its first listing leaves the backfilling streams the part of the run's cap kept for them, never a part of the day's.
+    if (!this.backfilling) return { ...run, remaining: Math.max(0, Math.min(run.remaining, run.perRun - this.itemsThisRun - Math.max(0, this.backfillReserve - this.backfillThisRun))) };
     const caps = backfillLimits(this.env);
     const remaining = Math.min(run.remaining, this.backfillLeft(), this.shareEnd - this.backfillThisRun);
     // A constant page size: a provider's continuation token or link keeps the size its listing started with.
     return { remaining: Math.max(0, remaining), perRun: Math.max(1, Math.min(run.perRun, caps.perRun, caps.perDay)) };
   }
 
-  /** First-listing items this run may still take under the backfill caps, per run and per day. */
+  /** First-listing items this run may still take under the backfill caps, per run and per day, and the day's part for old items. */
   private backfillLeft(): number {
     const caps = backfillLimits(this.env);
-    return Math.min(caps.perRun - this.backfillThisRun, caps.perDay - (this.backfillBefore ?? 0) - this.backfillThisRun);
+    return Math.min(caps.perRun - this.backfillThisRun, caps.perDay - (this.backfillBefore ?? 0) - this.backfillThisRun, this.oldLeft());
   }
 
   /**
@@ -1309,12 +1401,22 @@ class Run {
    * end its fetching.
    */
   private capReached(stream: string): void {
-    if (this.backfilling && this.backfillLeft() > 0 && this.runBudget().remaining > 0) {
+    if (this.backfilling && this.backfillLeft() > 0 && this.runBudget(true).remaining > 0) {
       this.shareSpent.push(stream);
       return;
     }
-    this.stop("item_cap_reached");
+    this.limit("item_cap_reached");
     if (this.runBudget().remaining <= 0) this.fetchStopped = true;
+  }
+
+  /** Whether the day's dollar cap ends what is being read; old items leave new ones the same share of it as of the item cap. */
+  private async costReached(): Promise<boolean> {
+    const cap = this.account.spendCapUsdDaily;
+    if (await this.spentUsd() < (this.old ? cap * (1 - LIVE_ITEM_SHARE) : cap)) return false;
+    this.limit("cap_reached");
+    if (this.old) this.oldCostReached = true;
+    else this.fetchStopped = true;
+    return true;
   }
 
   private backfillDone(): Record<string, string> {
@@ -1360,7 +1462,7 @@ class Run {
   /** Whether this run defers its backfill because the job queue is long. */
   private async backfillDeferred(): Promise<boolean> {
     if (!(await this.backfillPressured())) return false;
-    this.stop("backfill_deferred");
+    this.limit("backfill_deferred");
     return true;
   }
 
@@ -1405,6 +1507,7 @@ class Run {
       return await this.processItems(items, refetched);
     } finally {
       await addItemsTaken(this.engine, this.account.id, ITEMS_TODAY_KEY, this.day(), this.itemsThisRun - taken);
+      if (this.old) await addItemsTaken(this.engine, this.account.id, OLD_TODAY_KEY, this.day(), this.itemsThisRun - taken);
     }
   }
 
@@ -1416,11 +1519,7 @@ class Run {
       // at most one page, since a stored continuation (a Graph nextLink keeps its
       // listing's page size) may hold more than they leave, and a page cut short
       // never moves its cursor.
-      if (await this.spentUsd() >= this.account.spendCapUsdDaily) {
-        this.stop("cap_reached");
-        this.fetchStopped = true;
-        return false;
-      }
+      if (await this.costReached()) return false;
       // A page can take longer than the lock lives; a run that lost it stops
       // before writing anything else another run may now be writing too.
       if (!(await this.holds())) return false;
@@ -1438,6 +1537,7 @@ class Run {
         continue;
       }
       this.itemsThisRun++;
+      if (this.old) this.oldThisRun++;
       if (this.backfilling) {
         this.backfillThisRun++;
         this.lastServed = this.current;
@@ -1859,6 +1959,15 @@ class Run {
 
   private finishStatus(): void {
     const r = this.result;
+    if (r.stop_reason === null && this.oldLimit !== null) {
+      // Everything new is read: the account is up to date, and its old items go on in later runs.
+      if (!this.liveRead) r.stop_reason = this.oldLimit;
+      else {
+        r.stop_reason = "backfill_deferred";
+        r.status = r.counts.items === 0 && r.counts.deletions_seen === 0 ? "nothing_new" : "success";
+        return;
+      }
+    }
     if (r.stop_reason === "needs_reconnect") return;
     if (r.stop_reason === "forbidden") {
       r.status = "forbidden";

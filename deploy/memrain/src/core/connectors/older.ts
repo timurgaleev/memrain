@@ -19,8 +19,8 @@
  *   - It runs after the live streams, inside the backfill caps (backfill.ts),
  *     so it holds up neither new items nor another stream's first listing.
  *     A run with a request allowance may spend all of it on the live streams
- *     (hundreds of chats), so one in OLDER_FIRST_EVERY takes the older items
- *     first, with half of the allowance at most.
+ *     (hundreds of chats), so in one of OLDER_FIRST_EVERY they stop at half of
+ *     it, the older items follow, and the live streams take what is left.
  */
 import type { Engine } from "../engine/interface.ts";
 import type { ConnectorClient, ConnectorResponse } from "./client.ts";
@@ -39,7 +39,7 @@ export const HISTORY_FROM = "history_from";
 const OLDER_FIRST_EVERY = 5;
 const OLDER_TURN_MS = 15 * 60_000;
 
-/** Whether the older items go first in a run that starts `now` (ms). */
+/** Whether the older items have their turn in a run that starts `now` (ms). */
 export const olderFirst = (now: number): boolean => Math.floor(now / OLDER_TURN_MS) % OLDER_FIRST_EVERY === 0;
 
 export interface OlderPageContext {

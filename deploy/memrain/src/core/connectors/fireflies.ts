@@ -855,7 +855,13 @@ export function firefliesAdapter(account: SyncAccount, ctx: { engine: Engine; no
       addedThisPass = 0;
       return { ok: true, items, checkpoint: keep, done: false };
     }
-    if (windowCut) return { ok: true, items, checkpoint: keep, done: false };
+    if (windowCut) {
+      // The stream may get another turn in this run (its share of the first listings' cap): it lists from the top for what was left.
+      windowCut = false;
+      passPage = 0;
+      addedThisPass = 0;
+      return { ok: true, items, checkpoint: keep, done: false };
+    }
     if (!stable) {
       console.warn(`[connectors] fireflies account ${account.id}: the transcript listing kept changing across ${MAX_LISTING_PASSES} passes; the window stays open for the next run`);
       return { ok: true, items, checkpoint: keep, done: true };

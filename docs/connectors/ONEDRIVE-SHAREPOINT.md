@@ -52,7 +52,9 @@ shares or deletes a file. Every request it sends to Microsoft Graph is a read.
   `MEMRAIN_FILE_EXTRACT_MAX_CHARS` is cut there and its page says so.
 - **Changes.** Each drive and each library is read with Graph's delta query
   and keeps its own cursor. The first run lists the whole drive; later runs
-  read only what changed. A file that did not change is not downloaded again.
+  read only what changed. A large drive is listed over several runs, and each
+  of them reads what changed first. A file that did not change is not
+  downloaded again.
 - **Deletions.** A file Graph reports deleted (or moved out of the drive) is
   soft-deleted from the brain (recoverable with `page_restore` until the
   purge). Many at once are [checked one by one](./ENABLE.md#when-items-disappear-at-the-service)

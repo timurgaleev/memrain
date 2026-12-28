@@ -443,6 +443,14 @@ class Adapter implements SyncAdapter {
     return { ok: true, items: [], checkpoint: JSON.stringify(st), done: true };
   }
 
+  /** Old mail: a widened window's backfill, and the walk of a first listing. The history, read first in every run, is new mail; so is the walk that replaces an expired one. */
+  loadsOld(_stream: string, cursor: string | null, page: number): boolean | undefined {
+    const st = parseGmailCursor(cursor);
+    if (st === null || st.historyId === null) return undefined;
+    if (st.pending !== null || page === 0 || st.historyPage !== null) return false;
+    return st.walk !== null ? undefined : st.backfill !== null || this.widened(st);
+  }
+
   /** Whether the cursor has listing work left after its history: a walk, a backfill, or a widened window. */
   private more(st: GmailCursor): boolean {
     return st.walk !== null || st.backfill !== null || this.widened(st);

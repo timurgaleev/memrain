@@ -29,6 +29,11 @@
  * A stream past its first listing keeps the normal caps
  * (MEMRAIN_CONNECTOR_MAX_ITEMS_PER_RUN and the account's daily item cap).
  *
+ * Old items, whatever the lane that loads them (a first listing, a relisting,
+ * a longer history), never take the whole of the account's daily item cap: a
+ * part stays for new ones (LIVE_ITEM_SHARE). The old items of the day are
+ * counted in `config.old_today`.
+ *
  * Backpressure: the first time a run is about to take backfill items it
  * counts the jobs waiting to run (connector runs left out). Above
  * MEMRAIN_CONNECTOR_BACKPRESSURE_QUEUE (300) the run takes no backfill item
@@ -45,6 +50,14 @@ export const BACKFILL_TODAY_KEY = "backfill_today";
 export const BACKFILL_LAST_KEY = "backfill_last";
 /** The day's count of items that were work, whatever the stream: what the account's daily item cap is checked against. */
 export const ITEMS_TODAY_KEY = "items_today";
+/** The day's count of old items among ITEMS_TODAY_KEY's. */
+export const OLD_TODAY_KEY = "old_today";
+/**
+ * The share of an account's daily caps (items and dollars) that old items leave
+ * for new ones. A day's new items are few beside years of old ones, so a tenth
+ * is enough, and it costs the loading of old items little.
+ */
+export const LIVE_ITEM_SHARE = 0.1;
 export const DEFAULT_BACKFILL_ITEMS_PER_RUN = 100;
 export const DEFAULT_BACKFILL_ITEMS_PER_DAY = 2000;
 export const DEFAULT_BACKPRESSURE_QUEUE = 300;
@@ -54,6 +67,11 @@ export interface BackfillLimits {
   perDay: number;
   /** Waiting jobs above which a run defers its backfill. */
   queue: number;
+}
+
+/** Of a cap of items, the ones only new items may take; at least 1, unless the cap is 1 and old items would never load. */
+export function liveItemsKept(cap: number): number {
+  return cap > 1 ? Math.max(1, Math.round(cap * LIVE_ITEM_SHARE)) : 0;
 }
 
 function positiveInt(env: Record<string, string | undefined>, name: string, fallback: number): number {
@@ -118,7 +136,7 @@ export async function markBackfillLast(engine: Engine, accountId: string, stream
   );
 }
 
-/** Items counted under `key` (BACKFILL_TODAY_KEY or ITEMS_TODAY_KEY) on the UTC day `day` (YYYY-MM-DD), read from the account's current row. */
+/** Items counted under `key` (BACKFILL_TODAY_KEY, ITEMS_TODAY_KEY or OLD_TODAY_KEY) on the UTC day `day` (YYYY-MM-DD), read from the account's current row. */
 export async function itemsTakenOn(engine: Engine, accountId: string, key: string, day: string): Promise<number> {
   const r = await engine.query<{ n: number | string | null }>(
     // scope: operator-only the one account this run syncs, by its id

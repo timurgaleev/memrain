@@ -150,7 +150,10 @@ class TemplateAdapter implements SyncAdapter {
     return [TEMPLATE_STREAM];
   }
 
-  /** The first listing (no earlier state to replace) takes the gentle backfill caps (backfill.ts). */
+  /**
+   * The first listing (no earlier state to replace) takes the gentle backfill caps (backfill.ts). An adapter whose
+   * listing can span runs should read what is new first in each and say which page is which (SyncAdapter.loadsOld).
+   */
   firstListing(cursor: string): boolean {
     const st = parseTemplateCursor(cursor);
     return st !== null && st.mode === "list" && st.since === null;

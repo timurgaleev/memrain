@@ -11,6 +11,13 @@
  *     `nextPageToken` is a resume point and the last page's
  *     `newStartPageToken` is the next run's start; the engine moves the
  *     cursor only once every item of a page is settled.
+ *   - A large drive is listed over many runs, for days. Every run reads
+ *     `changes.list` first even so, and moves the token kept in the listing's
+ *     cursor: what is new never waits for the listing. A listed file that
+ *     differs from what is stored may be an older copy than a change brought,
+ *     so it is asked for by its id. When Google refuses the token in the
+ *     middle of a listing, the listing goes on with a new one and counts as
+ *     incomplete (below), as a change between the two tokens may be missed.
  *   - A change that says the file is trashed goes through the engine's
  *     upstream deletion path, a recoverable soft delete, behind the
  *     mass-delete guard. One that says it was removed does not say why:
@@ -495,6 +502,13 @@ export function drivePlan(mimeType: string): ReadPlan {
   return { how: "refuse" };
 }
 
+/** A file's version: its content and what the page shows of it; a sharing change alone does not re-read the file. */
+function fileVersion(file: Json): string {
+  return shortHash([
+    str(file.modifiedTime) ?? "", str(file.md5Checksum) ?? "", str(file.size) ?? "", str(file.name) ?? "", str(file.mimeType) ?? "", str(file.driveId) ?? "", str(file.webViewLink) ?? "",
+  ].join("|"));
+}
+
 function invalid(res: ConnectorResponse, what: string): PageResult {
   return { ok: false, response: { ...res, class: "challenge", body: null, error: `unexpected ${what} response` } };
 }
@@ -550,6 +564,8 @@ class Adapter implements SyncAdapter {
   /** Where each folder lies against the excluded ones, as worked out this run. */
   private readonly folderScopes = new Map<string, FolderScope>();
   private listingRestarted = false;
+  /** Whether this run has read the change feed to its end; the listing waits for it. */
+  private changesRead = false;
   private folderLookups = 0;
 
   constructor(
@@ -583,6 +599,17 @@ class Adapter implements SyncAdapter {
   rereadListing(cursor: string): boolean {
     const st = parseDriveCursor(cursor);
     return st !== null && (st.reread === true || formatsStale(st));
+  }
+
+  /** The listing reads old files; the change feed, read first in every run, what is new. */
+  loadsOld(_stream: string, cursor: string | null): boolean | undefined {
+    const st = parseDriveCursor(cursor);
+    return st === null ? undefined : this.changesRead && this.listingDue(st);
+  }
+
+  /** Whether the drive is being listed, or is to be listed again. */
+  private listingDue(st: DriveCursor): boolean {
+    return st.mode === "full" || (st.scope ?? 0) !== this.scopeRevision || formatsStale(st) || this.relistDue(st);
   }
 
   /** A listing whose page token Google refused run after run, this one included, before it ever got past the same place. */
@@ -620,7 +647,10 @@ class Adapter implements SyncAdapter {
     if (st === null) {
       const token = await this.startToken(client);
       if (typeof token !== "string") return { ok: false, response: token };
+      this.changesRead = true;
       st = { ...this.listing(token, false), ...(this.scopeRevision > 0 ? { scope: this.scopeRevision } : {}) };
+    } else if (!this.changesRead) {
+      return this.changesPage(client, st, budget);
     } else if ((st.scope ?? 0) !== this.scopeRevision) {
       st = parseDriveCursor(scopeRelistCursor(JSON.stringify(st), this.scopeRevision, this.now()))!;
     } else if (formatsStale(st)) {
@@ -674,10 +704,13 @@ class Adapter implements SyncAdapter {
     const outDrives: string[] = [];
     const outFolders: string[] = [];
     let undescribed = false;
-    for (const file of res.body.files as unknown[]) {
+    for (const listed of res.body.files as unknown[]) {
       // An entry without its id or type cannot be told apart from a file: the listing retires nothing.
-      if (!isRecord(file) || str(file.id) === null || str(file.mimeType) === null) undescribed = true;
-      if (!isRecord(file)) continue;
+      if (!isRecord(listed) || str(listed.id) === null || str(listed.mimeType) === null) undescribed = true;
+      if (!isRecord(listed)) continue;
+      const file = await this.asItIsNow(client, listed);
+      if (file === null) continue;
+      if ("response" in file) return { ok: false, response: file.response as ConnectorResponse };
       this.noteFolder(file);
       const key = `${DRIVE_ITEM_PREFIX}${str(file.id) ?? ""}`;
       if (!this.driveAllowed(file)) {
@@ -721,6 +754,23 @@ class Adapter implements SyncAdapter {
     return { ok: true, items, ...out, checkpoint: JSON.stringify(rest), done: true, ...(reconcile ? { reconcile } : {}) };
   }
 
+  /**
+   * A listed file, or its metadata from files.get when what is stored differs:
+   * the listing may name a file as it was before a change this stream already
+   * read, and must not put the older copy, or a file deleted since, back. Null
+   * for a file reported gone that Google does not return.
+   */
+  private async asItIsNow(client: ConnectorClient, listed: Json): Promise<Json | { response: ConnectorResponse } | null> {
+    const id = str(listed.id);
+    if (this.engine === null || id === null || str(listed.mimeType) === null || drivePlan(str(listed.mimeType)!).how === "skip") return listed;
+    const key = `${DRIVE_ITEM_PREFIX}${id}`;
+    const row = await getItem(this.engine, this.account.id, key);
+    if (row === null || (row.deleted_upstream_at === null && (row.external_version === null || row.external_version === fileVersion(listed)))) return listed;
+    const now = await this.fileById(client, id, key);
+    if ("item" in now) return row.deleted_upstream_at === null ? listed : null;
+    return "file" in now ? now.file : now;
+  }
+
   private changesPath(token: string, budget: ItemBudget | undefined): string {
     const q = new URLSearchParams({
       pageToken: token,
@@ -737,10 +787,13 @@ class Adapter implements SyncAdapter {
     const res = await client.get(this.changesPath(st.token, budget));
     if (invalidPageToken(res)) {
       // Google no longer takes the stored token: changes since it are lost, so
-      // the whole drive is listed again and what it lacks is missing.
+      // the whole drive is listed again and what it lacks is missing. A listing
+      // under way goes on, and is followed by another one a day later.
       const token = await this.startToken(client);
       if (typeof token !== "string") return { ok: false, response: token };
-      return this.listPage(client, { ...this.listing(token, true), ...scopeOf(st) }, budget);
+      this.changesRead = true;
+      const next: DriveCursor = st.mode === "delta" ? { ...this.listing(token, true), ...scopeOf(st) } : { ...st, token, incomplete: st.incomplete || st.pageToken !== null };
+      return { ok: true, items: [], checkpoint: JSON.stringify(next), done: false };
     }
     if (res.class !== "ok") return { ok: false, response: res };
     if (!isRecord(res.body) || !Array.isArray(res.body.changes) || !pageTokenField(res.body.nextPageToken) || !pageTokenField(res.body.newStartPageToken)) {
@@ -796,9 +849,11 @@ class Adapter implements SyncAdapter {
     const token = next ?? fresh;
     // Without either the next run could only read this page again.
     if (token === null || token.length > MAX_CURSOR_FIELD) return invalid(res, "changes (no usable page token)");
-    const rest: DriveCursor = { ...st, token, pageToken: null, since: null };
+    // A listing under way keeps its place; only the token moves.
+    const rest: DriveCursor = { ...st, token };
+    this.changesRead = next === null;
     return {
-      ok: true, items, deletions: [...deletions], missing: [...missing], checkpoint: JSON.stringify(rest), done: next === null,
+      ok: true, items, deletions: [...deletions], missing: [...missing], checkpoint: JSON.stringify(rest), done: next === null && !this.listingDue(rest),
       ...await this.outOfScope([...outDrives], [...outFolders]),
     };
   }
@@ -978,8 +1033,7 @@ class Adapter implements SyncAdapter {
     const plan = drivePlan(mimeType);
     if (plan.how === "skip") return this.noLongerRead(externalId, shortHash([modifiedTime ?? "", str(file.name) ?? "", mimeType].join("|")));
     const name = str(file.name) ?? "";
-    // Content and what the page shows of it; a sharing change alone does not re-read the file.
-    const version = shortHash([modifiedTime ?? "", str(file.md5Checksum) ?? "", str(file.size) ?? "", name, mimeType, str(file.driveId) ?? "", str(file.webViewLink) ?? ""].join("|"));
+    const version = fileVersion(file);
     const fail = (code: string, message: string, holdNow = true): SyncItem => ({ externalId, version, failure: { code, message, holdNow } });
     // What cannot be read until the file itself changes is skipped with its reason, never held or retried; one that
     // had a page is held by the engine instead, which keeps the page (SkippedSyncItem).

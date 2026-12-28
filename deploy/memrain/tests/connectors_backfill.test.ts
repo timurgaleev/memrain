@@ -476,7 +476,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       p.requests.length = 0;
       const resumed = await runConnectorSync(db.storage, await stored(db.storage), deps(p, env));
       expect(resumed.counts.items).toBe(4);
-      expect(p.requests[0]).toBe("files@2");
+      // What is new first, then the listing.
+      expect(p.requests.slice(0, 2)).toEqual(["mail@2", "files@2"]);
       expect(await readCursor(db.storage.engine(), ACCOUNT_ID, FILES)).toBe("6");
     } finally {
       warn.mockRestore();

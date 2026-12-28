@@ -65,14 +65,18 @@ function account(config: Json): SyncAccount {
   };
 }
 
-async function page(w: World, config: Json, opts: { cursor?: string | null; at?: number; allowance?: number } = {}): Promise<PageResult> {
+/** The run's first page; with `relist` its second one, as a listing follows the change feed. */
+async function page(w: World, config: Json, opts: { cursor?: string | null; at?: number; allowance?: number; relist?: true } = {}): Promise<PageResult> {
   const client = new ConnectorClient({
     origin: "https://www.googleapis.com", token: "tok", fetch: fetchFor(w), sleep: async () => {}, maxRetries: 0,
     ...(opts.allowance !== undefined ? { requestAllowance: opts.allowance } : {}),
   });
   const acct = account(config);
-  return googleDriveAdapter(acct, { now: () => opts.at ?? T0, env: {} })
-    .page({ client, account: acct, stream: DRIVE_STREAM, cursor: opts.cursor ?? null, page: 0 });
+  const adapter = googleDriveAdapter(acct, { now: () => opts.at ?? T0, env: {} });
+  const first = await adapter.page({ client, account: acct, stream: DRIVE_STREAM, cursor: opts.cursor ?? null, page: 0 });
+  if (opts.relist !== true || !first.ok) return first;
+  expect(first.done).toBe(false);
+  return adapter.page({ client, account: acct, stream: DRIVE_STREAM, cursor: first.checkpoint, page: 1 });
 }
 
 const listed = (r: PageResult) => (r.ok ? r.items.map(i => i.externalId).sort() : []);
@@ -212,12 +216,12 @@ describe("google drive folder exclusion", () => {
   it("relists on a scope revision the cursor does not carry, and tags the reconcile with it", async () => {
     const delta = JSON.stringify({ v: 1, mode: "delta", token: "tok-9", pageToken: null, since: null, listedAt: new Date(T0).toISOString(), incomplete: false, formats: EXTRACT_FORMATS_REVISION });
     const w: World = { lookups: [], folders: { docs: [] }, files: [doc("a", ["docs"]), doc("b", ["code"])] };
-    const r = ok(await page(w, { drive_excluded_folders: ["code"], drive_scope_revision: 2 }, { cursor: delta, at: T0 + 3_600_000 }));
+    const r = ok(await page(w, { drive_excluded_folders: ["code"], drive_scope_revision: 2 }, { cursor: delta, at: T0 + 3_600_000, relist: true }));
     expect(listed(r)).toEqual(["gdrive:a"]);
     expect(r.done).toBe(true);
     expect(r.reconcile).toEqual({ prefix: "gdrive:", unseenSince: new Date(T0 + 3_600_000).toISOString(), scopeRevision: 2 });
     const rest = parseDriveCursor(r.checkpoint)!;
-    expect(rest).toMatchObject({ mode: "delta", token: "tok-9", scope: 2 });
+    expect(rest).toMatchObject({ mode: "delta", token: "tok-2", scope: 2 });
     expect(rest.retire).toBeUndefined();
     // The same revision again reads changes, no relist.
     const next = ok(await page(w, { drive_excluded_folders: ["code"], drive_scope_revision: 2 }, { cursor: r.checkpoint, at: T0 + 7_200_000 }));
@@ -229,7 +233,7 @@ describe("google drive folder exclusion", () => {
   it("starts strictly when an open scope change's change token is refused", async () => {
     const st = { v: 1, mode: "delta", token: "gone", pageToken: null, since: null, listedAt: new Date(T0).toISOString(), incomplete: false, formats: EXTRACT_FORMATS_REVISION, scope: 2, retire: 2 };
     const w: World = { lookups: [], folders: { docs: [] }, files: [doc("a", ["docs"])], tokenRefused: true };
-    const r = ok(await page(w, { drive_excluded_folders: ["code"], drive_scope_revision: 2 }, { cursor: JSON.stringify(st), at: T0 + 1000 }));
+    const r = ok(await page(w, { drive_excluded_folders: ["code"], drive_scope_revision: 2 }, { cursor: JSON.stringify(st), at: T0 + 1000, relist: true }));
     expect(r.reconcile).toEqual({ prefix: "gdrive:", unseenSince: new Date(T0 + 1000).toISOString(), scopeRevision: 2 });
   });
 
@@ -241,7 +245,7 @@ describe("google drive folder exclusion", () => {
     expect(parseDriveCursor(JSON.stringify(st))).toMatchObject({ pageToken: null, incomplete: false });
     expect(parseDriveCursor(JSON.stringify(st))!.listed).toBeUndefined();
     const w: World = { lookups: [], folders: { docs: [] }, files: [doc("a", ["docs"])] };
-    const r = ok(await page(w, config, { cursor: JSON.stringify(st), at: T0 }));
+    const r = ok(await page(w, config, { cursor: JSON.stringify(st), at: T0, relist: true }));
     expect(r.reconcile).toEqual({ prefix: "gdrive:", unseenSince: new Date(T0).toISOString(), scopeRevision: 2 });
     expect(parseDriveCursor(JSON.stringify({ ...st, exact: true }))).toMatchObject({ pageToken: "p7", since: st.since, exact: true, listed: 140 });
   });
@@ -255,12 +259,12 @@ describe("google drive folder exclusion", () => {
     expect(parseDriveCursor(relist)).toMatchObject({ mode: "full", scope: 1, retire: 1, token: "tok-9" });
     const config = { drive_excluded_folders: ["code"], drive_scope_revision: 1 };
     const w: World = { lookups: [], folders: { docs: [] }, files: [doc("a", ["docs"])], incomplete: true };
-    const first = ok(await page(w, config, { cursor: relist }));
+    const first = ok(await page(w, config, { cursor: relist, relist: true }));
     expect(first.reconcile).toBeUndefined();
     expect(parseDriveCursor(first.checkpoint)).toMatchObject({ mode: "delta", scope: 1, retire: 1 });
 
     w.incomplete = false;
-    const again = ok(await page(w, config, { cursor: first.checkpoint, at: T0 + DAY }));
+    const again = ok(await page(w, config, { cursor: first.checkpoint, at: T0 + DAY, relist: true }));
     expect(again.reconcile).toMatchObject({ prefix: "gdrive:", scopeRevision: 1 });
     expect(parseDriveCursor(again.checkpoint)!.retire).toBeUndefined();
   });

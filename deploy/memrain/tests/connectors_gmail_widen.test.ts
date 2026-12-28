@@ -22,6 +22,7 @@ import { createAccount, getAccount, setAccountConfig, setAccountEnabled, storeCr
 import { ProviderRegistry } from "../src/core/connectors/providers.ts";
 import { readCursor, writeCursor } from "../src/core/connectors/sync-store.ts";
 import { runConnectorSync } from "../src/core/connectors/sync-engine.ts";
+import { listAccountStatus } from "../src/core/connectors/account-status.ts";
 import { connectorRuntime } from "../src/core/connectors/runtime.ts";
 import { GOOGLE_GMAIL_READONLY, googleProvider } from "../src/core/connectors/google/provider.ts";
 import { GMAIL_STREAM, parseGmailCursor, type GmailCursor } from "../src/core/connectors/google/gmail.ts";
@@ -134,6 +135,41 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally { await db.close(); }
   });
 
+  // Value: protects=new mail arrives all day while years of history load; fails_when=the backfill is taken for new mail and
+  // spends the daily cap, so every later run ends before it asks Gmail; why_new=seen on a live account.
+  it("new mail still arrives on a day a long backfill spent its part of", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const id = await connected(db.storage);
+      const CAP5 = { ...ENV, MEMRAIN_CONNECTOR_MAX_ITEMS_PER_RUN: "5" };
+      await e.query(`UPDATE connector_accounts SET item_cap_daily = 20 WHERE id = $1`, [id]);
+      const w = world([...RECENT, ...OLD]);
+      await run(db.storage, w, id);
+      await setAccountConfig(e, id, { gmail_history_days: 120 });
+      const next = T0 + 24 * HOUR;
+      for (let h = 0; h < 6; h++) await run(db.storage, w, id, CAP5, next + h * HOUR);
+      const loaded = (await items(e, id)).filter(t => t.startsWith("o")).length;
+      expect(loaded).toBeLessThan(OLD.length);
+
+      const fresh = one("fresh", next + 6 * HOUR);
+      w.messages.push(fresh);
+      w.history = start => (start === "120020"
+        ? { status: 200, body: { history: [{ id: "120025", messagesAdded: [{ message: { id: fresh.id, threadId: fresh.threadId, labelIds: ["INBOX"] } }] }], historyId: "120030" } }
+        : { status: 200, body: { historyId: start } });
+      for (let h = 7; h < 12; h++) await run(db.storage, w, id, CAP5, next + h * HOUR);
+      expect(await items(e, id)).toContain("fresh");
+      await e.query(`UPDATE connector_accounts SET last_success_at = '2026-01-01T00:00:00Z' WHERE id = $1`, [id]);
+      const last = await run(db.storage, w, id, CAP5, next + 12 * HOUR);
+      expect(last).toMatchObject({ status: "nothing_new", stop_reason: "backfill_deferred" });
+      const row = (await listAccountStatus(e, next + 12 * HOUR)).find(a => a.id === id)!;
+      expect(Date.parse(row.last_success_at!)).toBeGreaterThan(Date.parse("2026-01-01T00:00:00Z"));
+      // The next day the history goes on.
+      await run(db.storage, w, id, CAP5, next + 24 * HOUR);
+      expect((await items(e, id)).filter(t => t.startsWith("o")).length).toBeGreaterThan(loaded);
+    } finally { await db.close(); }
+  });
+
   // Value: protects=saving the calendar picker never starts a Gmail backfill; fails_when=the shared history_days key the picker writes (admin-connectors.ts calendarsAction) widens the Gmail window and skips the dry run, page cap and plan hash; why_new=review finding (HIGH); seam=the exact config patch the picker saves. Regression proof: red while Gmail widened on history_days.
   it("a calendar-picker save of history_days starts no Gmail backfill", async () => {
     const db = await open();
@@ -196,7 +232,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
 
       await setAccountConfig(e, id, { gmail_history_days: 120 });
       const partial = await run(db.storage, w, id, CAP2);
-      expect(partial.stop_reason).toBe("item_cap_reached");
+      expect(partial.stop_reason).toBe("backfill_deferred");
       expect(await items(e, id)).toEqual(["d0", "d1"]);
       expect((await cursorOf(e, id))!.backfill!.resumeFloorMs).toBe(T0 - 50 * DAY);
 
@@ -238,7 +274,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await run(db.storage, w, id);
       await setAccountConfig(e, id, { gmail_history_days: 120 });
       // The backfill reads the two newest archive threads, then stops at the run cap.
-      expect((await run(db.storage, w, id, CAP2)).stop_reason).toBe("item_cap_reached");
+      expect((await run(db.storage, w, id, CAP2)).stop_reason).toBe("backfill_deferred");
       expect((await cursorOf(e, id))!.backfill).not.toBeNull();
 
       // A reply to the oldest archive thread, which the backfill has not reached.

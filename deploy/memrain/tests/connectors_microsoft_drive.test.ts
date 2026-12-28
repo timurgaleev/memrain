@@ -168,7 +168,9 @@ function graphFetch(world: GraphWorld): FetchFn {
     const state = world.drives[drive]!;
     const token = url.searchParams.get("token");
     if (token !== null) {
-      const round = state.changes[token];
+      // `token=latest` hands out a delta link from now on; nothing changed since, unless the test says otherwise.
+      if (token === "latest") return Response.json({ value: [], "@odata.deltaLink": `${GRAPH}${deltaRoot(drive)}?token=now` });
+      const round = state.changes[token] ?? (token === "now" ? { value: [], next: "now" } : undefined);
       if (round === undefined) return Response.json(RESYNC, { status: 410 });
       if ("status" in round) return Response.json(round.body, { status: round.status });
       return Response.json({ value: round.value, "@odata.deltaLink": `${GRAPH}${deltaRoot(drive)}?token=${round.next}` });
@@ -535,11 +537,106 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       world.drives[ME_DRIVE]!.failAt = undefined;
       world.calls.length = 0;
       expect((await run(db.storage, world, account.id, T0 + 120_000, env)).status).toBe("success");
-      const rounds = world.calls.filter((c) => c.url.pathname === "/v1.0/me/drive/root/delta");
+      const rounds = world.calls.filter((c) => c.url.pathname === "/v1.0/me/drive/root/delta" && !c.url.searchParams.has("token"));
       expect(rounds.map((c) => c.url.searchParams.get("$skiptoken"))).toEqual(["2"]);
       expect(contentIds(world.calls)).toEqual(["c"]);
       expect(await cursorOf(e, account.id)).toMatchObject({ link: "/v1.0/me/drive/root/delta?token=t1", full: false });
       for (const id of ["a", "b", "c"]) expect(await live(e, `onedrive:${id}`)).toBe(true);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=new and changed files arrive while the drive is still being listed, and the listing takes nothing
+  // back; fails_when=changes wait for the end of the listing, or a listed copy older than the change is stored;
+  // why_new=the first delta link came only with the last page of the listing, days later on a large drive.
+  it("reads what changed at the start of every run while the drive is still being listed", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const world = oneDriveWorld();
+      const text = (id: string, extra: Json = {}) => fileItem(id, `${id}.txt`, "text/plain", extra);
+      const ids = Array.from({ length: 10 }, (_, i) => `f${i}`);
+      const drive = world.drives[ME_DRIVE]!;
+      drive.items = ids.map((id) => text(id));
+      world.content = Object.fromEntries([...ids, "new1"].map((id) => [id, `Body of ${id}`]));
+      const { account } = await connect(db.storage, world, ["onedrive"]);
+      const env = { ...ENV, MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "2", MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_DAY: "2" };
+      await run(db.storage, world, account.id, T0, env);
+      const mid = (await cursorOf(e, account.id))!;
+      expect(mid).toMatchObject({ full: true, live: "/v1.0/me/drive/root/delta?token=now" });
+
+      // Later that day the listing's part is spent. A file is added, one not listed yet changes, a stored one is deleted.
+      const edited = text("f8", { lastModifiedDateTime: "2026-11-16T10:30:00Z", file: { mimeType: "text/plain", hashes: { quickXorHash: "qx-f8-v2" } } });
+      world.content.f8 = "Body of f8, edited";
+      drive.changes.now = { next: "now2", value: [text("new1"), edited, { id: "f1", deleted: { state: "deleted" } }] };
+      drive.changes.now2 = { next: "now2", value: [] };
+      const second = await run(db.storage, world, account.id, T0 + 3_600_000, env);
+      expect(second).toMatchObject({ status: "success", stop_reason: "backfill_deferred" });
+      expect(await live(e, "onedrive:new1")).toBe(true);
+      expect((await pageOf(e, "onedrive:f8"))!.markdown_body).toContain("edited");
+      expect(await softDeleted(e, "onedrive:f1")).toBe(true);
+      // The delta link moved with what was read, and the listing kept its place.
+      expect(await cursorOf(e, account.id)).toMatchObject({ full: true, link: mid.link, live: "/v1.0/me/drive/root/delta?token=now2" });
+
+      // The listing goes on and names f8 and f1 as they were before those changes: neither is taken back.
+      const current = [...ids.filter((id) => id !== "f1").map((id) => (id === "f8" ? edited : text(id))), text("new1")];
+      const listed = [text("f0"), text("f2"), text("f1"), ...ids.slice(3).map((id) => text(id))];
+      const rt = connectorRuntime(db.storage, {
+        kek, providers: providers(), env: ENV, now: () => T0 + DAY, sleep: async () => {}, embedFn: async (t: string) => deterministicEmbed(t),
+        fetch: async (raw, init) => {
+          drive.items = new URL(raw).pathname.endsWith("/root/delta") ? listed : current;
+          return graphFetch(world)(raw, init);
+        },
+      });
+      drive.changes.t1 = { next: "t1", value: [] };
+      const row = (await rt.loadAccount(account.id))!;
+      expect(await runConnectorSync(db.storage, row, rt.depsFor(row))).toMatchObject({ status: "success", stop_reason: null });
+      const done = (await cursorOf(e, account.id))!;
+      expect(done).toMatchObject({ full: false, link: "/v1.0/me/drive/root/delta?token=t1" });
+      expect(done.live).toBeUndefined();
+      expect((await pageOf(e, "onedrive:f8"))!.markdown_body).toContain("edited");
+      expect(await live(e, "onedrive:f1")).toBe(false);
+      for (const id of ids.filter((i) => i !== "f1" && i !== "f2")) expect(await live(e, `onedrive:${id}`)).toBe(true);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=a relisting spread over runs reads changes first too, whatever became of its delta link, and its
+  // reconcile retires only what the listing shows gone; fails_when=the relisting drops the delta link it replaces, a
+  // refused link stops or restarts the listing, or a file only the changes named counts as missing.
+  it("follows changes through a weekly relisting over several runs, and past a delta link Graph gave up", async () => {
+    const db = await open();
+    try {
+      const e = db.storage.engine();
+      const world = oneDriveWorld();
+      const text = (id: string) => fileItem(id, `${id}.txt`, "text/plain");
+      const drive = world.drives[ME_DRIVE]!;
+      drive.items = ["a", "b", "c", "gone"].map(text);
+      world.content = Object.fromEntries(["a", "b", "c", "gone", "u", "v", "w", "x", "early", "late"].map((id) => [id, `Body of ${id}`]));
+      const { account } = await connect(db.storage, world, ["onedrive"]);
+      await run(db.storage, world, account.id);
+      // A week on: `gone` went without an entry saying so, and four files nothing named are new to the listing.
+      drive.items = ["u", "v", "w", "x", "a", "b", "c"].map(text);
+      drive.changes.t1 = { next: "t2", value: [text("early")] };
+      drive.latest = "t9";
+      const env = { ...ENV, MEMRAIN_CONNECTOR_MAX_ITEMS_PER_RUN: "2" };
+      const at = T0 + 8 * DAY;
+      expect(await run(db.storage, world, account.id, at, env)).toMatchObject({ status: "success", stop_reason: "backfill_deferred" });
+      expect(await live(e, "onedrive:early")).toBe(true);
+      const first = (await cursorOf(e, account.id))!;
+      expect(first).toMatchObject({ full: true, live: "/v1.0/me/drive/root/delta?token=t2" });
+      expect(first.since).not.toBeNull();
+
+      // Graph gave that link up (410): the listing goes on where it was, with a new one.
+      expect((await run(db.storage, world, account.id, at + 900_000, env)).status).toBe("success");
+      const second = (await cursorOf(e, account.id))!;
+      expect(second).toMatchObject({ full: true, since: first.since, live: "/v1.0/me/drive/root/delta?token=now" });
+      expect(second.link).not.toBe(first.link);
+
+      drive.changes.now = { next: "now2", value: [text("late")] };
+      drive.items = [...drive.items, text("early")];
+      expect((await run(db.storage, world, account.id, at + 1_800_000)).status).toBe("success");
+      expect(await cursorOf(e, account.id)).toMatchObject({ full: false, link: "/v1.0/me/drive/root/delta?token=t9" });
+      expect(await softDeleted(e, "onedrive:gone")).toBe(true);
+      for (const id of ["a", "b", "c", "u", "v", "w", "x", "early", "late"]) expect(await live(e, `onedrive:${id}`)).toBe(true);
     } finally { await db.close(); }
   });
 
@@ -744,7 +841,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         const acct = (await rt.loadAccount(account.id))!;
         expect((await runConnectorSync(db.storage, acct, rt.depsFor(acct))).status).not.toBe("success");
         for (const id of ["a", "b", "c"]) expect(await live(e, `onedrive:${id}`)).toBe(true);
-        expect((await cursorOf(e, account.id))!.link).toEndWith("token=t1");
+        // The lost delta link is given up, and the listing that replaces it has not begun.
+        expect((await cursorOf(e, account.id))!.link).toBe("/v1.0/me/drive/root/delta");
       }
     } finally { await db.close(); }
   });

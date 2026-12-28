@@ -127,7 +127,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const env = { MEMRAIN_CONNECTOR_BACKFILL_ITEMS_PER_RUN: "2" };
       await runConnectorSync(db.storage, account(), deps(w, env));
       const first = await runConnectorSync(db.storage, account({ history_from: iso(100) }), deps(w, env));
-      expect(first.stop_reason).toBe("item_cap_reached");
+      // The live stream is up to date: a good run, whose older items wait.
+      expect(first).toMatchObject({ status: "success", stop_reason: "backfill_deferred" });
       expect(await stored(db.storage)).toEqual(["m1", "m2"]);
       expect(await older(db.storage)).toEqual({ v: 1, covered: ago(14), range: { from: ago(100), pos: "2" }, low: ago(100) });
 
@@ -267,7 +268,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       while (!olderFirst(w.now)) w.now += 15 * 60_000;
       asked.length = 0;
       await runConnectorSync(db.storage, year, d(8));
-      expect(asked).toEqual([...Array(4).fill("older"), ...Array(4).fill("live")]);
+      expect(asked).toEqual([...Array(4).fill("live"), ...Array(4).fill("older")]);
       expect(await stored(db.storage)).toEqual(["m1", "m2", "m3", "m4"]);
     } finally { await db.close(); }
   });

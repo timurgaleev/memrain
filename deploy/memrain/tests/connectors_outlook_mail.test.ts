@@ -511,7 +511,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       w.calls.length = 0;
       const env = { ...ENV, MEMRAIN_CONNECTOR_MAX_ITEMS_PER_RUN: "3" };
       const first = await run(db.storage, w, id, env);
-      expect(first.stop_reason).toBe("item_cap_reached");
+      expect(first.stop_reason).toBe("backfill_deferred");
       expect(await olderCursor(e, id)).toMatchObject({ range: { from: T0 - 365 * DAY, pos: expect.stringMatching(/^\d+$/) } });
       for (let i = 0; i < 5; i++) await run(db.storage, w, id, env);
       expect(await olderCursor(e, id)).toMatchObject({ covered: T0 - 365 * DAY, range: null });
