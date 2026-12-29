@@ -11,11 +11,12 @@ import {
   decisionMessage, memberShareOf, rowDecisionMessage, rowHoldText, trustDecisionMessage,
   type TrustProposal, type WriteGateHold, type WriteGateRowHold,
 } from "../lib/automation.ts";
+import { FEATURE_TEXT } from "../lib/feature-text.ts";
 import { ItemHead, LinksQueue, PeopleQueue, plainName } from "./ApprovalsReview.tsx";
 
 const VIEWS = ["open", "all"] as const;
 
-const TABS = ["Waiting for you", "Pages about people", "Links that disagree"] as const;
+const TABS = ["Waiting for you", FEATURE_TEXT["people-pages"].name, FEATURE_TEXT.contradictions.name] as const;
 // Features links to the tab that holds what it found: #approvals/people, #approvals/links.
 const TAB_PARAMS = [null, "people", "links"];
 const tabFromHash = () => Math.max(0, TAB_PARAMS.indexOf(parseHash(window.location.hash).param));

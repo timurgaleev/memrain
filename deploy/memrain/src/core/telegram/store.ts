@@ -15,6 +15,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
 import { loadKek, seal, telegramBotTokenAad, unseal, VaultError, type Kek } from "../connectors/vault.ts";
+import { OWNER_DIGEST_KEY, OWNER_DIGEST_SQL } from "../digest/daemon.ts";
 import { sendFailure } from "./api.ts";
 
 const PATH_PREFIX = "mtg_";
@@ -91,14 +92,16 @@ export async function saveBotToken(engine: Engine, token: string, username: stri
     const prev = await tx.query<{ bot_id: string }>(`SELECT bot_id::text AS bot_id FROM telegram_bot WHERE id = 1 FOR UPDATE`);
     if (prev.rows[0] && prev.rows[0].bot_id !== botId) await tx.query(`DELETE FROM telegram_chats`);
     await tx.query(
-      `INSERT INTO telegram_bot (id, token_kek_id, token_nonce, token_ciphertext, bot_id, bot_username)
-       VALUES (1, $1, $2, $3, $4::bigint, $5)
+      `INSERT INTO telegram_bot (id, token_kek_id, token_nonce, token_ciphertext, bot_id, bot_username, owner_digest)
+       VALUES (1, $1, $2, $3, $4::bigint, $5, ${OWNER_DIGEST_SQL})
        ON CONFLICT (id) DO UPDATE
          SET token_kek_id = EXCLUDED.token_kek_id, token_nonce = EXCLUDED.token_nonce,
              token_ciphertext = EXCLUDED.token_ciphertext, bot_id = EXCLUDED.bot_id, bot_username = EXCLUDED.bot_username,
              path_hash = NULL, secret_hash = NULL, connected_at = NULL, last_error = NULL, updated_at = now()`,
       [sealed.kek_id, sealed.nonce, sealed.ciphertext, botId, username],
     );
+    // The row holds the owner's digest switch from now on.
+    await tx.query(`DELETE FROM config WHERE key = $1`, [OWNER_DIGEST_KEY]);
   });
   forgetHookCredentials(engine);
 }
@@ -123,6 +126,10 @@ export async function loadBotToken(engine: Engine, env: NodeJS.ProcessEnv = proc
 export async function forgetBot(engine: Engine): Promise<void> {
   await engine.transaction(async (tx) => {
     await tx.query(`DELETE FROM telegram_chats`);
+    // The owner's digest switch outlives the bot: the digest may go by email or to a channel.
+    await tx.query(
+      `INSERT INTO config (key, value, updated_at) SELECT $1, owner_digest::text, now() FROM telegram_bot WHERE id = 1
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, [OWNER_DIGEST_KEY]);
     await tx.query(`DELETE FROM telegram_bot WHERE id = 1`);
   });
   forgetHookCredentials(engine);

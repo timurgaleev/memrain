@@ -378,6 +378,7 @@ export async function runAdviceJob(engine: Engine, payload: Record<string, unkno
       // The model took a while: its reader may have lost a source since.
       const still = await actorFor(tx, memberId);
       if (still === null) throw new NotStored("person_not_live");
+      if (!(await advicePrefs(tx, recipient)).wanted) throw new NotStored("not_wanted");
       const kept: AdviceItem[] = [];
       for (const item of advice.items) if (await reopenForAdvice(tx, still.writeScope, item.ids[0]!) !== null) kept.push(item);
       const r = await tx.query(

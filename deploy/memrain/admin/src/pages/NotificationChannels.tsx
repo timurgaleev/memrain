@@ -30,7 +30,7 @@ function statusLine(c: NotificationChannel): string {
 
 /**
  * Channels (on Notifications; Sources → Channels links here): where each notification,
- * and the owner's morning digest when ticked under Features, is sent. Slack,
+ * and the owner's morning digest when ticked under My settings, is sent. Slack,
  * Teams and Google Chat channels are added with their incoming-webhook URL, which the server seals
  * and never shows again; adding one confirms with a passkey when the session
  * needs a step-up.
@@ -93,7 +93,7 @@ export function ChannelsCard() {
         Where else notifications go.{" "}
         <InfoTip label="channels">
           Each channel gets every notification, or only the health alerts (an account stopped syncing, Telegram stopped working, tasks failing, disk almost full), and a short message when the problem is fixed. That Telegram stopped working is never sent through Telegram.
-          {" "}A Slack, Teams or Google Chat channel can also get your morning digest: tick it under Features → Morning digest → Send to.
+          {" "}A Slack, Teams or Google Chat channel can also get your morning digest: tick it in My settings, under Send to.
           Everyone who can read that channel then sees your whole digest (names, subjects, reasons), so pick a channel only you read.
         </InfoTip>
       </p>

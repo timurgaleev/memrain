@@ -103,10 +103,7 @@ export async function digestState(
 export async function digestBlocker(engine: Engine, memberId: string | null, env: NodeJS.ProcessEnv = process.env): Promise<DigestBlocker | null> {
   if (!digestFeatureOn(env)) return "feature_off";
   const recipient = recipientKey(memberId);
-  const wanted = await digestWanted(engine, memberId)
-    // With no bot set up the owner has no switch, only destinations to add (OWNER_DIGEST_SQL).
-    || (memberId === null && (await engine.query(`SELECT 1 FROM telegram_bot WHERE id = 1`)).rows.length === 0);
-  return firstBlocker({ recipient, wanted, to: await reach(engine, memberId, env) }, await readControlsFor(engine, DIGEST_DAEMON.name, recipient), env);
+  return firstBlocker({ recipient, wanted: await digestWanted(engine, memberId), to: await reach(engine, memberId, env) }, await readControlsFor(engine, DIGEST_DAEMON.name, recipient), env);
 }
 
 /** The brain writes the morning advice for this person when they want it: the feature, its task and a daily limit are on. */

@@ -71,7 +71,7 @@ export function SetAsideList({ load, bringBack }: {
         <h2 className="panel-title" id={titleId}>
           What Memrain set aside{" "}
           <InfoTip label="What Memrain set aside">
-            Memrain leaves out of your morning digest the emails and messages it finds need no answer from you, promises and to-dos
+            Memrain leaves out of your morning digest the emails and messages it finds need no answer from you, promises
             older than you keep them with nothing new about them, promises read out of automated mail, and the items you
             marked No need or Done. It asks you once about a recent promise before it sets it aside. Items you put off with Later
             come back by themselves on their day, or when a newer message arrives. Bring back puts one on your list again: it shows in your next digest, and Memrain does not set it aside again until a newer message arrives in that conversation.
@@ -100,14 +100,14 @@ export function SetAsideList({ load, bringBack }: {
                 <tr key={i.id}>
                   <th scope="row">
                     {i.name !== null && <strong>{i.name}</strong>}
-                    {i.name !== null && " — "}
+                    {i.name !== null && ": "}
                     {i.subject}
                   </th>
                   <td data-label={i.back_on !== null ? "Back on" : "Closed"}>
                     {i.back_on !== null ? fmtDate(i.back_on, new Date(), "UTC") : fmtAgo(i.closed_at, now)}
                     {i.back_on === null && <div className="muted small">{i.closed_by === "memrain" ? "by Memrain" : "by you"}</div>}
                   </td>
-                  <td data-label="Why">{i.reason ?? (i.kind === "done" ? "You marked it done." : i.kind === "not_needed" ? "You marked it not needed." : i.kind === "later" ? "You put it off." : "—")}</td>
+                  <td data-label="Why">{i.reason ?? (i.kind === "done" ? "You marked it done." : i.kind === "not_needed" ? "You marked it not needed." : i.kind === "later" ? "You put it off." : "No reason kept")}</td>
                   <td className="row-actions">
                     <button className="btn btn-secondary btn-sm" disabled={busy} onClick={() => void back(i)}>Bring back</button>
                   </td>

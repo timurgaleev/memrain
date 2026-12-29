@@ -32,8 +32,8 @@ The values below live as CSS custom properties at the top of
 
 ## Navigation
 
-Ten sidebar items (`src/lib/nav.ts`): Home, Ask, Library, Sources, Features,
-Spend, Activity, Sharing, Connect an app, Settings. An item with several pages
+Eleven sidebar items (`src/lib/nav.ts`): Home, My settings, Ask, Library, Sources,
+Features, Spend, Activity, Sharing, Connect an app, Settings. An item with several pages
 shows them as a row of tab links above the page title; each tab is its own
 hash route, so old links keep working. The row wraps on a phone. Pages few people
 open (Jobs, Request log, Calibration, Labelling, Office) wait behind More.

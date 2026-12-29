@@ -1,4 +1,4 @@
-// The admin sidebar (admin/src/lib/nav.ts): ten items, and every page route
+// The admin sidebar (admin/src/lib/nav.ts): eleven items, and every page route
 // opens under exactly one of them, so no old link lands on a page with no
 // current item.
 import { describe, expect, test } from "bun:test";
@@ -8,9 +8,9 @@ import { parseHash, ROUTE_NAMES } from "../admin/src/lib/route.ts";
 const PAGES = [...ROUTE_NAMES].filter((n) => n !== "login" && n !== "enroll");
 
 describe("admin sidebar", () => {
-  test("has ten items", () => {
+  test("has eleven items", () => {
     expect(NAV.map((i) => i.label)).toEqual([
-      "Home", "Ask", "Library", "Sources", "Features", "Spend", "Activity", "Sharing", "Connect an app", "Settings",
+      "Home", "My settings", "Ask", "Library", "Sources", "Features", "Spend", "Activity", "Sharing", "Connect an app", "Settings",
     ]);
   });
 

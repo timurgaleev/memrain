@@ -5,7 +5,8 @@
  *   GET  /admin/api/digest/destinations                 the destinations, channels to tick and email
  *   POST /admin/api/digest/destinations                 {id, on} switch one destination on or off
  *   POST /admin/api/digest/destinations/channel         {channel_id, on} the digest to a Slack, Teams or Google Chat channel
- *   GET/POST /admin/api/digest/advice                   {on?, language?}: "What to do first" in the digest
+ *   GET/POST /admin/api/digest/wanted                   {on}: whether the owner wants their digest; works without a Telegram bot
+ *   GET/POST /admin/api/digest/advice                   {on?, language?}: "Today's priorities" in the digest
  *   POST /admin/api/digest/destinations/email           {address | null} the digest by email (null: none)
  *   GET  /admin/api/digest/item/<ref>                   one digest item
  *   POST /admin/api/digest/item/<ref>                   {action: done | not_needed | later | reopen, days?: how long later puts it off}
@@ -32,7 +33,7 @@ import {
 import { emailTransportConfigured } from "../core/digest/email-transport.ts";
 import { advicePrefs, isAdviceLanguage, setAdvicePrefs } from "../core/digest/advice-store.ts";
 import { adviceRuns } from "../core/digest/state.ts";
-import { OPERATOR_RECIPIENT } from "../core/digest/daemon.ts";
+import { digestFeatureOn, digestWanted, OPERATOR_RECIPIENT, setDigestWanted } from "../core/digest/daemon.ts";
 import { CHAT_TYPES, listChannels } from "../core/notifications/channels.ts";
 import { readBodyWithCap } from "./body_limit.ts";
 
@@ -126,6 +127,15 @@ export async function handleAdminDigest(req: Request, p: string, engine: Engine,
   const sub = p.slice("/admin/api".length);
   const item = await handleDigestItem(req, sub, engine);
   if (item !== null) return item;
+  if (sub === "/digest/wanted") {
+    if (req.method !== "GET" && req.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+    if (req.method === "POST") {
+      const body = await readBody(req);
+      if (typeof body?.on !== "boolean") return json({ error: "send {\"on\": true | false}" }, 400);
+      await setDigestWanted(engine, null, body.on);
+    }
+    return json({ available: digestFeatureOn(env), on: await digestWanted(engine, null) });
+  }
   if (sub === "/digest/advice") {
     if (req.method !== "GET" && req.method !== "POST") return json({ error: "method_not_allowed" }, 405);
     if (req.method === "POST") {
@@ -164,7 +174,7 @@ export async function handleAdminDigest(req: Request, p: string, engine: Engine,
   return json({ ok: true, ...(await ownerReport(engine, env)) });
 }
 
-/** One person's "What to do first": whether the brain writes it, whether they want it, and its language (null: the one they speak). */
+/** One person's "Today's priorities": whether the brain writes it, whether they want it, and its language (null: the one they speak). */
 export async function adviceReport(engine: Engine, recipient: string, env: NodeJS.ProcessEnv = process.env) {
   const { wanted, language } = await advicePrefs(engine, recipient);
   return { available: await adviceRuns(engine, recipient, env), on: wanted, language };

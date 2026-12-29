@@ -28,6 +28,7 @@ import { AccessPage } from "./pages/Access.tsx";
 import { CollectionsPage } from "./pages/Collections.tsx";
 import { SettingsPage } from "./pages/Settings.tsx";
 import { FeaturesPage } from "./pages/Features.tsx";
+import { MySettingsPage } from "./pages/MySettings.tsx";
 import { CommandPalette } from "./components/CommandPalette.tsx";
 import { AppShell } from "./components/AppShell.tsx";
 import { useConfirm } from "./components/Confirm.tsx";
@@ -313,7 +314,8 @@ export function App() {
         {page === "approvals" && <ApprovalsPage />}
         {page === "access" && <AccessPage />}
         {page === "collections" && <CollectionsPage />}
-        {page === "features" && <FeaturesPage />}
+        {page === "me" && <MySettingsPage />}
+        {page === "features" && <FeaturesPage param={route.param} />}
         {page === "digest" && <DigestItemPage param={route.param} />}
         {page === "settings" && <SettingsPage key={route.param ?? ""} param={route.param} />}
     </AppShell>

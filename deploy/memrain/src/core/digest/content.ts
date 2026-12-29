@@ -122,7 +122,7 @@ export interface DigestLoop {
 }
 
 export interface DigestData {
-  /** What to do first today, chosen by the morning advice; in none of the lists and totals below. */
+  /** Today's priorities, chosen by the morning advice; in none of the lists and totals below. */
   first?: DigestLoop[];
   events: DigestEvent[];
   eventsTotal: number;
@@ -447,7 +447,7 @@ export interface DigestView {
   empty: boolean;
   /** "3 things wait for you · 2 meetings" (after "Good morning."). */
   headline: string;
-  /** Do first today, Your promises, Waiting on you, Still open?: the ones with something in them, in this order, before the calendar. */
+  /** Today's priorities, Your promises, Waiting on you, Still open?: the ones with something in them, in this order, before the calendar. */
   lists: DigestList[];
   events: { lines: Array<{ time: string; title: string; organizer: string | null; prep: string | null }>; more: number } | null;
   /** Italic lines at the end: items not checked yet, what may be missing. */
@@ -525,7 +525,7 @@ export function digestView(data: DigestData, date: string, tz: string): DigestVi
     weekday, dateLine, empty,
     headline: empty ? EMPTY_HEADLINE : counts.join(" · "),
     lists: [
-      ...list("🎯", "Do first today", shown.first, shown.first.length),
+      ...list("🎯", "Today's priorities", shown.first, shown.first.length),
       ...list("🤝", "Your promises", shown.promises, data.promisesTotal),
       ...list("✉️", "Waiting on you", shown.waiting, data.waitingTotal),
       ...list("❓", "Still open?", shown.ask, shown.ask.length, `No answer: ${shown.ask.length === 1 ? "this leaves" : "these leave"} the list in ${ASK_WAIT_DAYS} days.`),

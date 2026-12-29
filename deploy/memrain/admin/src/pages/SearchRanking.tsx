@@ -4,7 +4,8 @@ import { useAsync } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
 import { saveSettings } from "../components/TurnOnSetting.tsx";
-import { RERANK_NAMES, rerankPrice } from "../lib/features.ts";
+import { FEATURE_TEXT } from "../lib/feature-text.ts";
+import { RERANK_NAMES, featureHref, rerankPrice } from "../lib/features.ts";
 import { lockText, stateText, type SettingView } from "../lib/settings.ts";
 
 type Choice = "off" | RerankChoice;
@@ -40,7 +41,7 @@ export function SearchRankingCard() {
           Search result ranking{" "}
           <InfoTip label="Search result ranking">
             When an app searches your brain, a second look can put the most useful results first. Searches on this page skip it.
-            It is the same switch as <a className="info-link" href="#features">Better search order on Features</a>.
+            It is the same switch as <a className="info-link" href={featureHref("rerank")}>{FEATURE_TEXT.rerank.name} on Features</a>.
           </InfoTip>
         </h2>
       </div>

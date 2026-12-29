@@ -8,7 +8,7 @@ import { collections, collectionsRoute, legacyScenario, switchedScenario } from 
 import { cards, cardsRoute } from "./cards-server.ts";
 import { overviewRoute, tourAutomation, tourCollections, tourTeam } from "./tour-data.ts";
 import { cronText } from "../src/pages/Autonomy.tsx";
-import { FEATURE_GROUPS, advancedHref } from "../src/lib/features.ts";
+import { FEATURE_GROUPS, advancedHref, featureHref } from "../src/lib/features.ts";
 import { accountPickerChecks } from "./ui-account-pickers.ts";
 
 // Vite's `?url` imports become plain file imports, so model files come out as hashed assets.
@@ -68,9 +68,9 @@ const settingRow = (over: Record<string, unknown>) => ({
   doc: "A setting.", value: null, origin: "default", locked: false, dbValue: null, dbUpdatedAt: null, dbRevision: null, pendingRestart: false, ...over,
 });
 // What the checks change in it: whether the daily budget is set, the switches saved since (they wait for a restart), and every POST.
-const settingsState = { budget: true, features: false, batch: false, failKey: "", stored: new Map<string, string | null>(), pending: new Set<string>(), posts: [] as Array<{ changes: Array<{ key: string; value: string | null; expected_revision: number | null }> }> };
+const settingsState = { budget: true, features: false, batch: false, failKey: "", over: {} as Record<string, object>, stored: new Map<string, string | null>(), pending: new Set<string>(), posts: [] as Array<{ changes: Array<{ key: string; value: string | null; expected_revision: number | null }> }> };
 const resetSettings = (budget = true, features = false) => {
-  settingsState.budget = budget; settingsState.features = features; settingsState.batch = false; settingsState.failKey = "";
+  settingsState.budget = budget; settingsState.features = features; settingsState.batch = false; settingsState.failKey = ""; settingsState.over = {};
   settingsState.stored.clear(); settingsState.pending.clear(); settingsState.posts = [];
 };
 // The rest of the Features page's keys: free and paid switches, the server-locked cycle and digest, and the sign-in guard at its strictest.
@@ -89,11 +89,11 @@ const featureRows = () => [
   settingRow({ key: "MEMRAIN_DIGEST_TIMEZONE", label: "Digest time zone", type: "string", default: "Europe/Berlin", domain: "cycle", apply: "live" }),
   settingRow({ key: "MEMRAIN_TIMEZONE", label: "Memrain's time zone", type: "string", default: "unset", domain: "cycle", apply: "live" }),
   settingRow({ key: "MEMRAIN_QUIET_HOURS", label: "Quiet hours", type: "string", default: "06:00-08:00", domain: "cycle", apply: "live" }),
-  settingRow({ key: "MEMRAIN_LOOPS_EXTRACT", label: "Promises and to-dos from conversations", default: "off (=1 on)", domain: "facts", risk: "step_up", paid: true }),
-  settingRow({ key: "MEMRAIN_LOOPS_EXTRACT_MAIL", label: "Promises and to-dos: mail", default: "on (=0 off)", domain: "facts" }),
-  ...["MEETINGS", "VOICE", "CHATS", "NOTES", "FILES"].map((k) => settingRow({ key: `MEMRAIN_LOOPS_EXTRACT_${k}`, label: `Promises and to-dos: ${k}`, default: "off (=1 on)", domain: "facts" })),
+  settingRow({ key: "MEMRAIN_LOOPS_EXTRACT", label: "Promises and follow-ups", default: "off (=1 on)", domain: "facts", risk: "step_up", paid: true }),
+  settingRow({ key: "MEMRAIN_LOOPS_EXTRACT_MAIL", label: "Promises and follow-ups: mail", default: "on (=0 off)", domain: "facts" }),
+  ...["MEETINGS", "VOICE", "CHATS", "NOTES", "FILES"].map((k) => settingRow({ key: `MEMRAIN_LOOPS_EXTRACT_${k}`, label: `Promises and follow-ups: ${k}`, default: "off (=1 on)", domain: "facts" })),
   settingRow({ key: "MEMRAIN_LOOPS_EXTRACT_DAYS", label: "How far back to look for promises (days)", type: "int", default: "30", domain: "facts" }),
-  settingRow({ key: "MEMRAIN_LOOPS_FRESH_DAYS", label: "Keep promises for (days)", type: "int", default: "7", domain: "facts" }),
+  settingRow({ key: "MEMRAIN_LOOPS_FRESH_DAYS", label: "Keep promises on the list for (days)", type: "int", default: "7", domain: "facts" }),
   settingRow({ key: "MEMRAIN_CONNECTOR_PRIVATE_SENDERS", label: "Private senders", type: "string", default: "unset", domain: "connectors", value: "doctor@example.test @bank.example.test", origin: "db", dbValue: "doctor@example.test @bank.example.test" }),
   ...["MAIL", "CHAT", "CALENDAR", "MEETING", "FILE"].map((k) => settingRow({ key: `MEMRAIN_CONNECTOR_RETENTION_DAYS_${k}`, label: `Keep ${k}`, type: "int", default: "0", domain: "connectors", risk: "step_up" })),
   settingRow({ key: "MEMRAIN_CHAT_RETENTION_DAYS", label: "Keep chats", type: "int", default: "365", domain: "chat", risk: "step_up" }),
@@ -130,7 +130,7 @@ const settingsReported = (supervised: boolean) => {
   const r = settingsReport(supervised);
   // The Features checks also see what a save stored, as the server reports it (dbValue), so a switch reads its new state.
   const stored = (row: Record<string, unknown>) => (settingsState.features && settingsState.stored.has(row.key as string) ? { dbValue: settingsState.stored.get(row.key as string) } : {});
-  return { ...r, settings: r.settings.map((row) => (settingsState.pending.has(row.key as string) ? { ...row, ...stored(row), pendingRestart: row.apply !== "live" } : row)) };
+  return { ...r, settings: r.settings.map((row) => ({ ...row, ...settingsState.over[row.key as string] })).map((row) => (settingsState.pending.has(row.key as string) ? { ...row, ...stored(row), pendingRestart: row.apply !== "live" } : row)) };
 };
 let settingsSupervised = true;
 // UI_SHOTS=<dir> saves a screenshot of the views a check names.
@@ -158,7 +158,7 @@ const digestItem = {
   can_change: true, can_undo: false, postponed_until: null, source_url: "https://mail.google.com/mail/?authuser=owner%40example.com#all/18c2f0a1",
 };
 const MAIL_URL = "https://mail.google.com/mail/?authuser=owner%40example.com#all/18c2f0a1b2c3d4e5";
-// Features -> Morning digest -> Send to (http/digest-routes.ts): a Telegram chat, one channel on, one off, one failing, and email.
+// My settings -> Morning digest -> Send to (http/digest-routes.ts): a Telegram chat, one channel on, one off, one failing, and email.
 const digestTo = () => ({
   destinations: [{ id: 1, type: "telegram", label: "Owner chat", state: "active", last_error: null }],
   channels: [
@@ -169,7 +169,12 @@ const digestTo = () => ({
   email: null as { id: number; address: string; state: string; last_error: string | null } | null, email_configured: true,
 });
 let digestState = digestTo();
-// Your own part of Features -> What to do first, and what the page sent.
+// Whether you want your digest (My settings), and what the page sent.
+const ownDigest = {
+  state: { available: true, on: true }, posts: [] as object[],
+  reset() { this.state = { available: true, on: true }; this.posts = []; },
+};
+// Your own part of Today's priorities, on My settings, and what the page sent.
 const ownAdvice = { state: { available: true, on: true, language: null as string | null }, posts: [] as object[] };
 const server = Bun.serve({
   hostname: "127.0.0.1",
@@ -179,6 +184,14 @@ const server = Bun.serve({
     const file = built.get(path);
     if (file) return new Response(file, { headers: { "Content-Type": file.type } });
     if (path.startsWith("/admin/api/digest/item/")) return Response.json({ item: digestItem });
+    if (path === "/admin/api/digest/wanted") {
+      if (request.method === "POST") {
+        const change = await request.json() as { on: boolean };
+        ownDigest.posts.push(change);
+        Object.assign(ownDigest.state, change);
+      }
+      return Response.json(ownDigest.state);
+    }
     if (path === "/admin/api/digest/advice") {
       if (request.method === "POST") {
         const change = await request.json() as object;
@@ -334,7 +347,7 @@ const server = Bun.serve({
     if (path === "/index.css") return new Response(stylesheet, { headers: { "Content-Type": "text/css" } });
     // Office, Ask, Connections and the rest below render with the admin stylesheet and CSP, so layout and blocked styles show.
     const query = new URL(request.url).searchParams;
-    const styled = query.has("tour") || ["app", "office", "ask", "palette", "settings", "settingsfind", "features", "notifications", "autonomy", "connections", "collections", "reads", "publications", "ranking", "batchlane", "credentials", "jobs", "status", "access", "security"].includes(query.get("view") ?? "");
+    const styled = query.has("tour") || ["app", "office", "ask", "palette", "settings", "settingsfind", "features", "me", "notifications", "autonomy", "connections", "collections", "reads", "publications", "ranking", "batchlane", "credentials", "jobs", "status", "access", "security"].includes(query.get("view") ?? "");
     const csp: Record<string, string> = styled ? { "Content-Security-Policy": ADMIN_CSP } : {};
     const css = styled ? '<link rel="stylesheet" href="/index.css">' : "";
     return new Response(`<!doctype html>${css}<div id="root"></div><script type="module" src="/ui-fixture.js"></script>`, { headers: { "Content-Type": "text/html", ...csp } });
@@ -1956,7 +1969,7 @@ try {
     assert.deepEqual(automation.peopleAsks, [], "the people list costs the server a long count: asked only on its tab");
     await openTab(page, "Pages about people");
     await page.getByRole("link", { name: "Turn it on under Features" }).waitFor();
-    await openTab(page, "Links that disagree");
+    await openTab(page, "Contradictions to check");
     await page.getByText("such as two employers at once. This is off.", { exact: false }).waitFor();
   });
   await check("Pages about people: the server searches and pages, a no is asked about, and an old list changes nothing", "approvals&tour=1#approvals/people", async (page) => {
@@ -2010,12 +2023,12 @@ try {
     await page.getByRole("button", { name: "Write a page about Guest 55" }).click();
     await page.getByText("Approved for upkeep.", { exact: true }).waitFor();
   }, { viewport: PHONE });
-  await check("Links that disagree says it only shows them, and an old list changes nothing", "approvals#approvals/links", async (page) => {
+  await check("Contradictions to check says it only shows them, and an old list changes nothing", "approvals#approvals/links", async (page) => {
     const link = { id: 7, subject_slug: "people/ann", link_type: "works_at", a_slug: "companies/acme", b_slug: "companies/beta", confidence: 0.9, created_at: "2026-11-09T08:00:00Z" };
     automation.reset({ ...scenario(), links: { enabled: true, links: [link] } });
     await page.reload();
     await page.getByText("“works at” points to both", { exact: false }).waitFor();
-    await page.getByRole("button", { name: "About Links that disagree" }).click();
+    await page.getByRole("button", { name: "About Contradictions to check" }).click();
     await page.getByText("This list only shows them", { exact: false }).waitFor();
     await page.keyboard.press("Escape");
     await page.getByRole("button", { name: "Both are right for Ann" }).click();
@@ -2582,26 +2595,62 @@ try {
     assert.equal(settingsState.posts.length, n, "a settings save was posted");
   };
   const settled = async (page: Page) => {
-    for (let i = 0; i < 100 && await page.locator('.feature-card [aria-disabled="true"]').count() > 0; i++) await Bun.sleep(20);
-    assert.equal(await page.locator('.feature-card [aria-disabled="true"]').count(), 0, "the page took the save in");
+    for (let i = 0; i < 100 && await page.locator('[aria-disabled="true"]').count() > 0; i++) await Bun.sleep(20);
+    assert.equal(await page.locator('[aria-disabled="true"]').count(), 0, "the page took the save in");
   };
-  await check("Features: every card's switch saves the same key its Advanced link opens in Settings", "features&tour=1", async (page) => {
-    await page.getByRole("heading", { name: "Basics" }).waitFor();
-    assert.equal(await page.locator(".feature-card").count(), FEATURE_GROUPS.flatMap((g) => g.features).length);
-    await shoot(page, "features");
-    await page.setViewportSize({ width: 375, height: 900 });
-    if (shots !== "") await page.screenshot({ path: join(shots, "features-375.png"), fullPage: true });
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= 375), true, "no sideways scroll on a 375 px phone");
+  const featureCard = (page: Page, name: string) => page.locator(".feature-card").filter({ has: page.getByRole("heading", { name, exact: true }) });
+  const part = (page: Page, name: string) => page.getByRole("region", { name, exact: true });
+  // No sideways scroll on a 390 px phone; with UI_SHOTS the page is also saved at 1280 and 390.
+  const fits390 = async (page: Page, name?: string) => {
+    if (shots !== "" && name) { await page.setViewportSize({ width: 1280, height: 900 }); await page.screenshot({ path: join(shots, `${name}-1280.png`), fullPage: true }); }
+    await page.setViewportSize(PHONE);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= 390), true, `${name ?? "the page"}: no sideways scroll at 390 px`);
+    if (shots !== "" && name) await page.screenshot({ path: join(shots, `${name}-390.png`), fullPage: true });
     await page.setViewportSize({ width: 1280, height: 900 });
+  };
+  const ON = { value: "1", dbValue: "1", origin: "db", locked: false, lockReason: null };
+  const ALL_FEATURES = FEATURE_GROUPS.flatMap((g) => g.features);
+  await check("Features: every card opens its feature and holds one switch and nothing personal or detailed", "features&tour=1", async (page) => {
+    await page.getByRole("heading", { name: "Your day" }).waitFor();
+    assert.equal(await page.locator(".feature-card").count(), ALL_FEATURES.length);
+    for (const f of ALL_FEATURES) {
+      const card = featureCard(page, f.name);
+      assert.equal(await card.getByRole("link", { name: f.name, exact: true }).getAttribute("href"), featureHref(f.id));
+      assert.ok(await card.locator(".switch-btn").count() <= (f.items[0]?.kind === "choice" ? 3 : 1), `${f.name}: one switch or choice`);
+    }
+    // Times, zones, days, names, Send to and your own ticks are fields: a card has none.
+    assert.equal(await page.locator(".feature-card").locator("input, select, textarea").count(), 0, "no field on a card");
+    for (const own of ["Send to", "Start my digest with them", "In the last 30 days", "Next:"]) {
+      assert.equal(await page.getByText(own, { exact: false }).count(), 0, `${own} is not on a card`);
+    }
+    await featureCard(page, "Health alerts").getByText("7 of 7 on", { exact: false }).waitFor();
+    assert.equal(await part(page, "Your day").getByRole("link", { name: "My settings", exact: true }).getAttribute("href"), "#me");
+    await fits390(page, "features");
+    await featureCard(page, "Best match first").getByRole("button", { name: "Best match first", exact: true }).click();
+    await posted(1);
+    assert.deepEqual(settingsState.posts[0]!.changes.map((c) => [c.key, c.value]), [["MEMRAIN_RERANK", "1"]]);
+    await featureCard(page, "Health alerts").getByRole("link", { name: "Settings of Health alerts" }).click();
+    await page.getByRole("heading", { level: 1, name: "Health alerts" }).waitFor();
+    await page.evaluate(() => { window.location.hash = "#features/no-such-feature"; });
+    await page.getByRole("heading", { level: 1, name: /^Features/ }).waitFor();
+  }, { before: () => { resetSettings(true, true); settingsState.over = { MEMRAIN_DIGEST_ADVICE: ON }; automation.reset(scenario()); } });
+  await check("Feature pages: every setting is there, saves its own key, links to its row in Settings, and fits a phone", "features&tour=1", async (page) => {
+    await page.getByRole("heading", { name: "Your day" }).waitFor();
     let clicked = 0;
-    for (const f of FEATURE_GROUPS.flatMap((g) => g.features)) {
-      const card = page.locator(".feature-card").filter({ has: page.getByRole("heading", { name: f.name, exact: true }) });
+    for (const f of ALL_FEATURES) {
+      await page.evaluate((hash) => { window.location.hash = hash; }, featureHref(f.id));
+      await page.getByRole("heading", { level: 1, name: f.name, exact: true }).waitFor();
+      await page.getByRole("heading", { name: "What it costs" }).waitFor();
+      const shot = { digest: "digest", priorities: "priorities", promises: "promises", overnight: "overnight" }[f.id as string];
+      await fits390(page, shot && `feature-${shot}`);
+      const body = page.locator(".feature-page");
       for (const item of f.items) {
-        assert.ok(await card.locator(`a[href="${advancedHref(item.key)}"]`).count() >= 1, `${item.key} links to its Settings row`);
+        assert.equal(await body.locator(`a[href="${advancedHref(item.key)}"]`).count(), 1, `${item.key} links to its Settings row`);
+        if (item.help) await body.getByText(item.help, { exact: true }).waitFor();
         if (["amount", "time", "timezone", "hours", "days", "text"].includes(item.kind ?? "") || ["MEMRAIN_CYCLE", "MEMRAIN_DIGEST", "MEMRAIN_OAUTH_REQUIRE_LOGIN", "MEMRAIN_OUTPUT_REDACTION"].includes(item.key)) continue;
         const control = item.kind === "choice"
-          ? card.getByRole("button", { name: "Balanced", exact: true })
-          : card.getByRole("button", { name: item.name ?? f.name, exact: true });
+          ? body.getByRole("button", { name: "Balanced", exact: true })
+          : body.getByRole("button", { name: item.name ?? f.name, exact: true });
         const wasOn = await control.getAttribute("aria-pressed") === "true";
         await control.click();
         await posted(++clicked);
@@ -2614,45 +2663,70 @@ try {
       }
     }
     assert.equal(clicked, 35, "every switch the fixture can flip was tried");
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= 1280), true);
   }, { before: () => { resetSettings(true, true); automation.reset(scenario()); } });
-  await check("Morning digest: Send to lists chat, channels and email, ticks one, saves an address and fits a phone", "features&tour=1", async (page) => {
-    const card = page.locator(".feature-card").filter({ has: page.getByRole("heading", { name: "Morning digest", exact: true }) });
-    assert.equal(await card.getByLabel("Telegram: Owner chat").isChecked(), true);
-    assert.equal(await card.getByLabel("Slack: my-digest").isChecked(), true);
-    await card.getByText("stopped after repeated errors (the other side answered with error 404)", { exact: false }).waitFor();
-    const space = card.getByLabel("Google Chat: Morning space with a long name");
+  await check("Features: switching the digest off first says Today's priorities stop too, and a no changes nothing", "features&tour=1", async (page) => {
+    const button = featureCard(page, "Morning digest").getByRole("button", { name: "Morning digest", exact: true });
+    await button.click();
+    const dialog = page.getByRole("dialog", { name: "Turn Morning digest off?" });
+    await dialog.getByText("Today's priorities stop with it").waitFor();
+    if (shots !== "") await page.screenshot({ path: join(shots, "digest-off-question.png") });
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    assert.deepEqual(settingsState.posts, []);
+    assert.equal(await button.getAttribute("aria-pressed"), "true");
+    await button.click();
+    await dialog.getByRole("button", { name: "Turn off", exact: true }).click();
+    await posted(1);
+    assert.deepEqual(settingsState.posts[0]!.changes.map((c) => [c.key, c.value]), [["MEMRAIN_DIGEST", "0"]]);
+  }, { before: () => { resetSettings(true, true); settingsState.over = { MEMRAIN_DIGEST: ON, MEMRAIN_DIGEST_ADVICE: ON }; automation.reset(scenario()); } });
+  await check("My settings: the digest is switched off and on without a second set of feature switches, and names are saved", "me&tour=1", async (page) => {
+    await page.getByLabel("Telegram: Owner chat").waitFor();
+    for (const name of ["Promises and follow-ups", "Reply check"]) assert.equal(await part(page, name).count(), 0, `${name} is switched under Features only`);
+    assert.equal(await part(page, "What Memrain set aside").getByRole("link").getAttribute("href"), "#notifications");
+    await fits390(page, "me");
+    const digest = part(page, "Morning digest").getByRole("button", { name: "Morning digest", exact: true });
+    await digest.click();
+    await page.getByText("Your morning digest is off.", { exact: true }).waitFor();
+    assert.equal(await page.getByLabel("Telegram: Owner chat").count(), 0, "nowhere to send what is off");
+    await digest.click();
+    await page.getByLabel("Telegram: Owner chat").waitFor();
+    assert.deepEqual(ownDigest.posts, [{ on: false }, { on: true }]);
+    const names = page.getByRole("textbox", { name: "Names people call me" });
+    await names.fill("Al, Alex");
+    await names.press("Enter");
+    await posted(1);
+    assert.deepEqual(settingsState.posts[0]!.changes.map((c) => [c.key, c.value]), [["MEMRAIN_OWNER_NAMES", "Al, Alex"]]);
+  }, { before: () => { digestState = digestTo(); resetSettings(true, true); automation.reset(scenario()); } });
+  await check("My settings: while a feature is off its part is one sentence with the way to its page, and no dead control", "me&tour=1", async (page) => {
+    for (const [name, href] of [["Morning digest", "#features/digest"], ["Today's priorities", "#features/priorities"]] as const) {
+      const section = part(page, name);
+      await section.locator(`a[href="${href}"]`).waitFor();
+      assert.equal(await section.locator("button, input, select").count(), 0, `${name}: no dead control`);
+    }
+    await fits390(page, "me-off");
+  }, { before: () => { ownDigest.state = { available: false, on: true }; ownAdvice.state = { available: false, on: true, language: null }; resetSettings(true, true); automation.reset(scenario()); } });
+  await check("Morning digest: Send to lists chat, channels and email, ticks one, saves an address and fits a phone", "me&tour=1", async (page) => {
+    const mine = part(page, "Morning digest");
+    assert.equal(await mine.getByLabel("Telegram: Owner chat").isChecked(), true);
+    assert.equal(await mine.getByLabel("Slack: my-digest").isChecked(), true);
+    await mine.getByText("stopped after repeated errors: the other side answered with error 404", { exact: false }).waitFor();
+    const space = mine.getByLabel("Google Chat: Morning space with a long name");
     assert.equal(await space.isChecked(), false);
     await space.click();
-    await page.waitForFunction(() => [...document.querySelectorAll<HTMLInputElement>(".feature-card input[type=checkbox]")].filter((i) => i.checked).length === 3);
-    await card.getByRole("textbox", { name: /Email to/ }).fill("owner@example.test");
-    await card.getByRole("button", { name: "Save", exact: true }).click();
+    await page.waitForFunction(() => [...document.querySelectorAll<HTMLInputElement>(".feature-items input[type=checkbox]")].filter((i) => i.checked).length === 3);
+    await mine.getByRole("textbox", { name: /Email to/ }).fill("owner@example.test");
+    await mine.getByRole("button", { name: "Save", exact: true }).click();
     for (let i = 0; i < 50 && digestState.email === null; i++) await Bun.sleep(20);
     assert.equal(digestState.email?.address, "owner@example.test");
-    if (shots !== "") await card.screenshot({ path: join(shots, "digest-send-to-desktop.png") });
-    await page.setViewportSize({ width: 375, height: 900 });
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= 375), true, "no sideways scroll on a 375 px phone");
-    if (shots !== "") await card.screenshot({ path: join(shots, "digest-send-to-mobile.png") });
-  }, { before: () => { digestState = digestTo(); resetSettings(true, true); automation.reset(scenario()); } });
-  await check("What to do first: switched on, given a language, and left out of the digest without switching it off", "features&tour=1", async (page) => {
-    const card = page.locator(".feature-card").filter({ has: page.getByRole("heading", { name: "What to do first", exact: true }) });
-    assert.equal(await card.getByLabel("In my digest").count(), 0, "no choice of your own while it is off");
-    await card.getByRole("button", { name: "What to do first", exact: true }).click();
-    await posted(1);
-    await settled(page);
-    assert.equal(await card.getByLabel("In my digest").isChecked(), true);
-    await card.getByLabel("Language of what to do first").selectOption({ label: "In Russian" });
-    await page.waitForFunction(() => ![...document.querySelectorAll<HTMLSelectElement>(".feature-card select")].some((x) => x.disabled));
+    await fits390(page);
+  }, { before: () => { ownDigest.reset(); digestState = digestTo(); resetSettings(true, true); automation.reset(scenario()); } });
+  await check("Today's priorities: given a language, and left out of the digest without switching them off", "me&tour=1", async (page) => {
+    const mine = part(page, "Today's priorities");
+    assert.equal(await mine.getByLabel("Start my digest with them").isChecked(), true);
+    await mine.getByLabel("Language of today's priorities").selectOption({ label: "In Russian" });
+    await page.waitForFunction(() => ![...document.querySelectorAll<HTMLSelectElement>("select")].some((x) => x.disabled));
     assert.deepEqual(ownAdvice.posts, [{ language: "ru" }]);
-    if (shots !== "") await card.screenshot({ path: join(shots, "advice-owner-desktop.png") });
-    const promises = page.locator(".feature-card").filter({ has: page.getByRole("heading", { name: "Promises and to-dos from conversations", exact: true }) });
-    if (shots !== "") await promises.screenshot({ path: join(shots, "advice-promises-desktop.png") });
-    await page.setViewportSize({ width: 375, height: 900 });
-    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= 375), true, "no sideways scroll on a 375 px phone");
-    if (shots !== "") await card.screenshot({ path: join(shots, "advice-owner-mobile.png") });
-    if (shots !== "") await promises.screenshot({ path: join(shots, "advice-promises-mobile.png") });
-    await card.getByLabel("In my digest").click();
-    await page.waitForFunction(() => document.querySelector('[aria-label="Language of what to do first"]') === null);
+    await mine.getByLabel("Start my digest with them").click();
+    await page.waitForFunction(() => document.querySelector('[aria-label="Language of today\'s priorities"]') === null);
     assert.deepEqual(ownAdvice.posts.at(-1), { on: false });
   }, { before: () => { ownAdvice.state = { available: true, on: true, language: null }; ownAdvice.posts = []; digestState = digestTo(); resetSettings(true, true); automation.reset(scenario()); } });
   const digestOff = () => {
@@ -2661,8 +2735,8 @@ try {
     d.digest = { ...d.digest, on: false, blocker: "task_off", next_at: null };
     return st;
   };
-  await check("Morning digest: the card says why it is not sent, turns it on in one click, then says when it comes", "features&tour=1", async (page) => {
-    const card = page.locator(".feature-card").filter({ has: page.getByRole("heading", { name: "Morning digest", exact: true }) });
+  await check("Morning digest: My settings says why it is not sent, turns it on in one click, then says when it comes", "me&tour=1", async (page) => {
+    const card = part(page, "Morning digest");
     await card.getByText("Not sent: its background task is off. Last sent: today 07:00.", { exact: true }).waitFor();
     await page.setViewportSize({ width: 375, height: 900 });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= 375), true, "no sideways scroll on a 375 px phone");
@@ -2671,7 +2745,7 @@ try {
     await card.getByText("Yours goes to Telegram. Next: tomorrow 07:00. Last sent: today 07:00.", { exact: true }).waitFor();
     assert.deepEqual(automation.posts.map((p) => p.body), [{ action: "enable", daemon: "digest" }]);
     if (shots !== "") await card.screenshot({ path: join(shots, "digest-on-mobile.png") });
-  }, { timezoneId: "Europe/Berlin", before: () => { resetSettings(true, true); automation.reset(digestOff()); } });
+  }, { timezoneId: "Europe/Berlin", before: () => { ownDigest.reset(); digestState = digestTo(); resetSettings(true, true); automation.reset(digestOff()); } });
   await check("Morning digest: Background tasks does not call it off while it is sent", "autonomy", async (page) => {
     const row = page.getByRole("row").filter({ hasText: "Morning digest" });
     await row.getByText("On", { exact: true }).waitFor();
@@ -2688,7 +2762,7 @@ try {
     });
     automation.reset(st);
   } });
-  await check("Promises left out: the card says how many and why, and it fits a phone", "features&tour=1", async (page) => {
+  await check("Promises left out: the feature's page says how many and why, and it fits a phone", "features&tour=1#features/promises", async (page) => {
     const line = page.getByText("In the last 30 days: read 1,240 conversations and mail threads, left out 7 promises", { exact: false });
     await line.scrollIntoViewIfNeeded();
     await line.getByRole("button").click();
@@ -2698,8 +2772,8 @@ try {
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= 375), true, "no sideways scroll on a 375 px phone");
     if (shots !== "") await page.screenshot({ path: join(shots, "promise-counts-phone.png") });
   }, { before: () => { resetSettings(true, true); automation.reset(scenario()); } });
-  await check("Time and quiet hours: finds a zone by its city, takes the browser's, saves hours as one value and off, and fits a phone", "features&tour=1", async (page) => {
-    const card = page.locator(".feature-card").filter({ has: page.getByRole("heading", { name: "Time and quiet hours", exact: true }) });
+  await check("Time and quiet hours: finds a zone by its city, takes the browser's, saves hours as one value and off, and fits a phone", "features&tour=1#features/local-time", async (page) => {
+    const card = page.locator(".feature-page");
     const last = () => settingsState.posts.at(-1)!.changes.map((c) => [c.key, c.value]);
     // The page's clock stands at 12:00 UTC.
     await card.getByText(`It is 13:00 in ${"Berlin"} (no time zone chosen). Quiet hours start tomorrow at 06:00.`, { exact: true }).waitFor();
@@ -2750,7 +2824,7 @@ try {
     assert.deepEqual(last(), [["MEMRAIN_TIMEZONE", await page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone)]]);
   }, { before: () => { resetSettings(true, true); automation.reset(scenario()); } });
   await check("Features: a paid card cannot be switched on without a daily limit; it says why and sets one", "features&tour=1", async (page) => {
-    const ask = page.locator(".feature-card").filter({ has: page.getByRole("heading", { name: "Ask", exact: true }) });
+    const ask = featureCard(page, "Ask");
     await ask.getByText("Needs first:", { exact: true }).waitFor();
     await ask.getByText("a daily spending limit", { exact: false }).waitFor();
     assert.equal(await ask.getByRole("button", { name: "Ask", exact: true }).isDisabled(), true);
@@ -2768,21 +2842,21 @@ try {
     resetSettings();
   }, { before: () => { resetSettings(false, true); automation.reset(scenario()); } });
   await check("Features: a value the server environment sets is read-only and names where it comes from", "features", async (page) => {
-    const card = (name: string) => page.locator(".feature-card").filter({ has: page.getByRole("heading", { name, exact: true }) });
+    const card = (name: string) => featureCard(page, name);
     await card("Morning digest").getByText("Set on the server", { exact: true }).waitFor();
-    assert.equal(await card("Morning digest").getByRole("button", { name: "Send it", exact: true }).isDisabled(), true);
+    assert.equal(await card("Morning digest").getByRole("button", { name: "Morning digest", exact: true }).isDisabled(), true);
     // Upkeep has no switch here: the card says it always runs instead of showing a dead button.
     await card("Regular upkeep").getByText("Always on", { exact: true }).waitFor();
     assert.equal(await card("Regular upkeep").getByRole("button", { name: "Regular upkeep", exact: true }).count(), 0);
     // The sign-in guard is on at its strictest: on here, off only on the server.
-    assert.equal(await card("Approve new app sign-ins").getByRole("button", { name: "Approve new app sign-ins", exact: true }).isDisabled(), true);
-    await card("Approve new app sign-ins").getByRole("button", { name: "Turning Approve new app sign-ins off" }).waitFor();
+    assert.equal(await card("Approve new app connections").getByRole("button", { name: "Approve new app connections", exact: true }).isDisabled(), true);
+    await card("Approve new app connections").getByRole("button", { name: "Turning Approve new app connections off" }).waitFor();
     assert.deepEqual(settingsState.posts, []);
     resetSettings();
   }, { before: () => { resetSettings(true, true); automation.reset(scenario()); } });
   await check("Features: a refused save says why on its card and reloads, and shows no saved message", "features", async (page) => {
-    const card = page.locator(".feature-card").filter({ has: page.getByRole("heading", { name: "Better search order", exact: true }) });
-    await card.getByRole("button", { name: "Better search order", exact: true }).click();
+    const card = featureCard(page, "Best match first");
+    await card.getByRole("button", { name: "Best match first", exact: true }).click();
     await posted(1);
     await card.getByRole("alert").getByText("Someone changed this since the page loaded. It is now 1.", { exact: true }).waitFor();
     assert.equal(await page.getByText("It applies after Memrain restarts.", { exact: false }).count(), 0);
@@ -2909,11 +2983,11 @@ try {
     await page.waitForTimeout(100);
     assert.equal(await page.getByRole("rowheader", { name: "first-app" }).count(), 0);
   }, { realClock: true });
-  await check("The sidebar has ten items, and every old address opens its page under the right item and tab", "app#overview", async (page) => {
+  await check("The sidebar has eleven items, and every old address opens its page under the right item and tab", "app#overview", async (page) => {
     const nav = page.getByRole("navigation", { name: "Main" });
     await nav.getByRole("link", { name: "Home", exact: true }).waitFor();
     assert.deepEqual(await nav.locator(".nav-item .nav-label").allTextContents(), [
-      "Home", "Ask", "Library", "Sources", "Features", "Spend", "Activity", "Sharing", "Connect an app", "Settings",
+      "Home", "My settings", "Ask", "Library", "Sources", "Features", "Spend", "Activity", "Sharing", "Connect an app", "Settings",
     ]);
     // The unread count is read out as words, not as a bare number after the label.
     await nav.getByRole("link", { name: "Activity 2 unread", exact: true }).waitFor();
@@ -2928,7 +3002,7 @@ try {
       ["people", "Sharing", "Access", null], ["collections", "Sharing", "Collections", null],
       ["security", "Settings", "Security", null], ["setup", "Settings", "Setup guide", "Setup guide"], ["glossary", "Settings", "Glossary", "Glossary"],
       ["settings", "Settings", "All settings", null], ["connections/hooks", "Sources", null, "Sources"], ["agents", "Connect an app", null, "Connect an app"],
-      ["dashboard", "Home", null, "Home"], ["no-such-page", "Home", null, "Home"],
+      ["me", "My settings", null, "My settings"], ["features/digest", "Features", null, "Morning digest"], ["dashboard", "Home", null, "Home"], ["no-such-page", "Home", null, "Home"],
     ] as const) {
       await page.evaluate((h) => { window.location.hash = h; }, hash);
       await page.waitForFunction((want) => document.querySelector('nav[aria-label="Main"] [aria-current] .nav-label')?.textContent === want, item);

@@ -37,7 +37,7 @@ const ACTION_PAGES: Record<string, RouteName> = {
   write_gate_hold: "approvals",
   oauth_client_rejected: "connections",
   provider_access_open: "connections",
-  email_bouncing: "features",
+  email_bouncing: "me",
   access_ending: "connections",
   webhook_failing: "connections",
   connector_stalled: "connections",

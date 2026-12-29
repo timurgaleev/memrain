@@ -1,7 +1,7 @@
 /**
  * Lite ships the same schema as the Pro release it was cut from: every
  * migration and down file is byte for byte the one Pro v0.61.0 shipped (224
- * to 235 and 257 to 270, taken over later, are byte for byte Pro's too, team
+ * to 235 and 257 to 271, taken over later, are byte for byte Pro's too, team
  * tables included, so a brain moves between editions without a schema gap), and no
  * file is added or missing. The migrator records ids only and never compares
  * SQL (migrate.ts), so an edited file would give a Lite brain a schema a Pro

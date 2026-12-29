@@ -2,6 +2,7 @@
 // No DOM or React, so the root test runner can load it.
 import { providerLabel } from "./accounts.ts";
 import { fmtDate, fmtInt, fmtUsd } from "./format.ts";
+import { FEATURE_TEXT } from "./feature-text.ts";
 import type { HistorySetting } from "./history.ts";
 
 export { confirmMatches, deleteOutcome, providerLabel } from "./accounts.ts";
@@ -933,10 +934,10 @@ export function digestPlaces(to: readonly string[]): string {
 }
 
 /** Each reason in words that hold for anyone, what the owner does about their own, and the page that has it. */
-export const DIGEST_BLOCKED: Record<DigestBlocker, { why: string; todo?: string; href?: "#features" | "#autonomy" }> = {
-  feature_off: { why: "the digest is switched off", todo: "turn on Send it", href: "#features" },
-  not_wanted: { why: "you stopped yours", todo: "send /digest on in your Telegram chat" },
-  no_destination: { why: "nowhere to send it", todo: "check Send to", href: "#features" },
+export const DIGEST_BLOCKED: Record<DigestBlocker, { why: string; todo?: string; href?: "#features/digest" | "#me" | "#autonomy" }> = {
+  feature_off: { why: "the digest is switched off", todo: "turn on Morning digest", href: "#features/digest" },
+  not_wanted: { why: "you stopped yours", todo: "turn it on in My settings", href: "#me" },
+  no_destination: { why: "nowhere to send it", todo: "check Send to", href: "#me" },
   scheduler_off: { why: "its background task is off on the server", href: "#autonomy" },
   task_off: { why: "its background task is off", href: "#autonomy" },
   task_paused: { why: "its background task is paused", href: "#autonomy" },
@@ -971,11 +972,11 @@ const DAEMON_LABELS: Record<string, string> = {
   cycle: "Regular upkeep",
   connector_sync: "Sync connected accounts",
   loops_sweep: "Find mail waiting for your reply",
-  loops_reply_judge: "Close what needs no answer",
-  loops_extract: "Find promises and to-dos in mail and conversations",
+  loops_reply_judge: FEATURE_TEXT.replies.name,
+  loops_extract: FEATURE_TEXT.promises.name,
   notifications: "Send alerts",
-  digest: "Morning digest",
-  digest_advice: "Choose what to do first",
+  digest: FEATURE_TEXT.digest.name,
+  digest_advice: FEATURE_TEXT.priorities.name,
   dedupe_auto: "Merge duplicate people",
   folder_sync: "Sync watched folders",
   published_works: "Fetch your published works",

@@ -9,10 +9,10 @@ The message is short on purpose: the first line says how many things wait for
 you, then come at most seven items, things to do before the calendar. The rest
 is counted as "and N more" and stays in the list in Memrain.
 
-**What to do first.** With **Features → What to do first** on, an AI model
+**Today's priorities.** With **Features → Today's priorities** on, an AI model
 picks at most three things that matter most that day, an hour before the
-digest, and they come first in it under "Do first today": one first step each,
-why today and about how long it takes. A meeting of the day can get a line of
+digest, and they come first in it under "Today's priorities": one first step
+each, why today and about how long it takes. A meeting of the day can get a line of
 its own: what you promised the people there, what they promised you, or what to
 have ready.
 
@@ -27,8 +27,8 @@ A thing comes back the next mornings until you answer. After five days without
 an answer it rests for a month. The digest never waits for the model: when a
 call fails or the daily limit is reached, it goes out without this part.
 
-On the same card you can leave it out of your digest and choose the language it
-is written in. It reads only your own sources and never a page kept away from
+Under **My settings** you can leave it out of your digest and choose the
+language it is written in. It reads only your own sources and never a page kept away from
 AI. It costs about $0.10 a day, at most the daily limit of $1
 (`MEMRAIN_DAEMON_DIGEST_ADVICE_MAX_USD_PER_DAY`).
 
@@ -43,18 +43,19 @@ from **What Memrain set aside**.
 account of yours that has not synced for a day, or a conversation the model
 could not read after three tries.
 
-With the reply judge on (see [connectors/LOOPS.md](./connectors/LOOPS.md)), an
+With the **Reply check** on (see [connectors/LOOPS.md](./connectors/LOOPS.md)), an
 item it could not check today is listed as "not checked", and the first line
 says how many things wait for you and how many more may.
 
 Turn it on under **Features → Morning digest** (the switch, the time and the
-time zone), with background tasks and the **Morning digest** task on. The page
-says whether the digest is on, where it goes, when the last one was sent and
-when the next one goes out, and when it cannot go out, what stops it.
+time zone), with background tasks and the **Morning digest** task on. **My
+settings** holds your own part: a switch that stops your digest and starts it
+again, with or without a Telegram bot, and where it goes. It also says when the
+last one was sent and when the next one goes out, or what stops it.
 
 ## Where it goes
 
-Under **Features → Morning digest → Send to** you choose where your digest
+Under **My settings → Morning digest → Send to** you choose where your digest
 goes:
 
 - **Telegram**: every chat you linked and approved (see

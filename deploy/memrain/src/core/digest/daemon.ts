@@ -83,9 +83,11 @@ export function recipientKey(memberId: string | null): string {
   return memberId === null ? OPERATOR_RECIPIENT : `${MEMBER_PREFIX}${memberId}`;
 }
 
-/** The owner's digest switch: telegram_bot.owner_digest, or with no bot row, whether they have an active non-Telegram destination. */
+/** Config key that holds the owner's digest switch while there is no telegram_bot row to hold it; saving a bot token moves it there. */
+export const OWNER_DIGEST_KEY = "digest.owner_wanted";
+/** The owner's digest switch: telegram_bot.owner_digest, or OWNER_DIGEST_KEY with no bot row; on until they switch it off. */
 export const OWNER_DIGEST_SQL = `COALESCE((SELECT b.owner_digest FROM telegram_bot b WHERE b.id = 1),
-  EXISTS (SELECT 1 FROM digest_destinations d WHERE d.recipient = 'operator' AND d.type <> 'telegram' AND d.state = 'active'))`;
+  (SELECT c.value = 'true' FROM config c WHERE c.key = '${OWNER_DIGEST_KEY}'), true)`;
 
 /**
  * Everyone who gets a digest, each with the schedule of their own morning, in
@@ -114,9 +116,7 @@ export async function digestTargets(engine: Pick<Engine, "query">, env: NodeJS.P
 
 /**
  * Whether the person wants the digest: a member only after `/digest on`, the
- * owner until `/digest off`. With no bot set up, the owner wants it while
- * they have an active Slack, Teams, Google Chat or email destination (those
- * are switched one by one).
+ * owner until `/digest off`.
  */
 export async function digestWanted(engine: Pick<Engine, "query">, memberId: string | null): Promise<boolean> {
   const r = memberId === null
@@ -125,12 +125,16 @@ export async function digestWanted(engine: Pick<Engine, "query">, memberId: stri
   return r.rows[0]?.on === true;
 }
 
-/** Record the person's choice. False when there is nothing to record it on (no bot row, no such member). */
+/** Record the person's choice. False when there is no such member. */
 export async function setDigestWanted(engine: Pick<Engine, "query">, memberId: string | null, on: boolean): Promise<boolean> {
-  const r = memberId === null
-    ? await engine.query(`UPDATE telegram_bot SET owner_digest = $1, updated_at = now() WHERE id = 1 RETURNING id`, [on])
-    : await engine.query(`UPDATE members SET digest_opt_in = $2 WHERE id = $1 RETURNING id`, [memberId, on]);
-  return r.rows.length > 0;
+  if (memberId !== null) return (await engine.query(`UPDATE members SET digest_opt_in = $2 WHERE id = $1 RETURNING id`, [memberId, on])).rows.length > 0;
+  const bot = await engine.query(`UPDATE telegram_bot SET owner_digest = $1, updated_at = now() WHERE id = 1 RETURNING id`, [on]);
+  if (bot.rows.length === 0) {
+    await engine.query(
+      `INSERT INTO config (key, value, updated_at) VALUES ($1, $2, now()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+      [OWNER_DIGEST_KEY, String(on)]);
+  }
+  return true;
 }
 
 export const DIGEST_DAEMON: DaemonSpec = {

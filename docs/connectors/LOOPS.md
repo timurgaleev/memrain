@@ -124,8 +124,8 @@ docker exec deploy-memrain-1 bun run src/cli.ts config set MEMRAIN_LOOPS_EXTRACT
 docker exec deploy-memrain-1 bun run src/cli.ts daemons enable loops_extract
 ```
 
-The same switches are on **Admin → Features → Promises and to-dos from
-conversations**, and apply without a restart.
+The same switches are on **Admin → Features → Promises and follow-ups**, and
+apply without a restart.
 
 Automated and transactional mail (a shop's delivery notice, a bank's or a
 utility's confirmation, a support ticket system) opens no promise to you and
@@ -162,7 +162,7 @@ A promise of yours is asked about first. When it names a person or a due date
 and was said at most 14 days ago, it stays until your morning digest has asked
 "Still open?", and closes three days after that without an answer. When you get
 no digest there is nobody to ask, and it closes at once. Set the days on **Admin → Features
-→ Promises and to-dos from conversations → Keep promises for (days)**. Preview
+→ Promises and follow-ups → Keep on the list for (days)**. Preview
 before anything closes:
 
 ```sh
@@ -184,7 +184,7 @@ What is found in a page older than `MEMRAIN_LOOPS_FRESH_DAYS`, with no due date
 ahead or at most two days past, is stored already set aside: it never shows in
 the waiting list or the morning digest, and is listed under What Memrain set
 aside with the reason "older than 7 days with no follow-up". One you ended
-stays ended when its page is read again. **What to do first**
+stays ended when its page is read again. **Today's priorities**
 ([DIGEST.md](../DIGEST.md)) can bring one back on the day it matters.
 
 ```sh
@@ -197,7 +197,7 @@ unknown) is read once more when it is older than `MEMRAIN_LOOPS_FRESH_DAYS`.
 #### Conversations: meetings, voice notes, chats
 
 Mail is read by default; each other kind of conversation has its own switch,
-off until turned on (on the same Features card, or `config set`):
+off until turned on (on the same page, or `config set`):
 
 | Switch | Reads |
 |---|---|
@@ -219,13 +219,13 @@ counted from the day of the conversation. Each item must quote a sentence of
 the page word for word, in its own language, and must agree with who said it:
 
 - your turns are found by your name (your display name, your person
-  page's title and its `aliases`, the names in **Names people call you** on
-  the Features card (`MEMRAIN_OWNER_NAMES`), say your name
+  page's title and its `aliases`, the names in **Names people call me** under
+  **My settings** (`MEMRAIN_OWNER_NAMES`), say your name
   in another script, and the meeting's Participants addresses that are yours)
   or, in a chat, by the provider's own mark on your messages;
 - a speaker label that is one of those names counts as you too, so an
   account handle that older recordings use as a speaker label goes into the
-  same **Names people call you** field;
+  same **Names people call me** field;
 - a recording labelled "Speaker 1", "Speaker 2" names no one, so code reads
   which label is you from the words, in a talk of two: a speaker who calls you
   by name ("Mark, ...", "thanks, Mark"; not reported speech such as "she told
@@ -282,7 +282,7 @@ Nobody says these to anyone, so who spoke cannot decide whose a to-do is:
 
 A note holds dozens of lines, so only an item with a date ahead goes on the
 list. The others are set aside at once (reason "written in a note or a document
-without a date ahead"), where **What to do first** can bring one up. An item
+without a date ahead"), where **Today's priorities** can bring one up. An item
 counts from the day its line was first written. A line you tick off (`[x]`),
 strike out or delete closes its item. At most six items are kept from one page,
 and a changed page is read again after 20 hours at the earliest. A note costs
@@ -310,7 +310,7 @@ It prints per page its slug, kind, each item (type, counterparty, quote, due
 date, and why one would be dropped or set aside at once), who the stronger
 model says you are where it was asked, and the cost.
 
-### Close what needs no answer (optional)
+### Reply check (optional)
 
 With `MEMRAIN_LOOPS_REPLY_JUDGE=1` and the `loops_reply_judge` daemon enabled,
 a cheap model (Haiku) looks at each open reply owed, RSVP owed, promise and

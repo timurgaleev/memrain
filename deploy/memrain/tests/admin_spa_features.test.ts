@@ -10,6 +10,9 @@ import { parseHash } from "../admin/src/lib/route.ts";
 import {
   FEATURE_GROUPS,
   advancedHref,
+  featureById,
+  featureHref,
+  stopsWith,
   capReader,
   chosen,
   dailyLimit,
@@ -56,12 +59,12 @@ describe("features registry", () => {
     for (const key of FEATURE_KEYS) expect(key).not.toMatch(/MEMBER|GROUP|TEAM|INVITE|COLLECTION|TENANT|HOSTING/);
   });
 
-  it("gives a cost line exactly to the keys the docs mark as paid, built from caps that exist", () => {
+  it("gives a price line exactly to the keys the docs mark as paid, built from caps that exist", () => {
     for (const { i } of items) {
       if (i.kind === "amount") continue;
-      expect({ key: i.key, priced: Boolean(i.cost) }).toEqual({ key: i.key, priced: settingDef(i.key)!.paid });
+      expect({ key: i.key, priced: Boolean(i.price) }).toEqual({ key: i.key, priced: settingDef(i.key)!.paid });
       const read: string[] = [];
-      i.cost?.((key, fallback) => { read.push(key); return usd(fallback); });
+      i.price?.((key, fallback) => { read.push(key); return usd(fallback); });
       for (const key of read) expect(settingDef(key)).not.toBeNull();
     }
   });
@@ -69,10 +72,11 @@ describe("features registry", () => {
   it("shows a free-text row's stored value, never the docs' word for an empty default", () => {
     const names = (over: Partial<SettingView>) => textValue(s({ key: "MEMRAIN_OWNER_NAMES", type: "string", default: "empty", ...over }));
     expect([names({ value: null }), names({ value: "Mark" }), names({ dbValue: "Marky", value: "Mark" })]).toEqual(["", "Mark", "Marky"]);
-    expect(items.find(({ i }) => i.key === "MEMRAIN_OWNER_NAMES")?.i).toMatchObject({ kind: "text", name: "Names people call you", help: expect.any(String) });
+    // Your names are on My settings, in one place.
+    expect(FEATURE_KEYS).not.toContain("MEMRAIN_OWNER_NAMES");
   });
 
-  // Value: protects=the "Keep promises for (days)" row; fails_when=it shows the docs' wording instead of a number, or
+  // Value: protects=the "Keep on the list for (days)" row; fails_when=it shows the docs' wording instead of a number, or
   // a draft that is no day count from 1 to 365 can be saved.
   it("shows a day-count row's number and saves only a day count from 1 to 365", () => {
     const days = (over: Partial<SettingView>) => daysValue(s({ key: "MEMRAIN_LOOPS_FRESH_DAYS", type: "int", default: "`7`", ...over }));
@@ -80,7 +84,30 @@ describe("features registry", () => {
     expect(["1", "7", "365"].every((v) => validDays(v))).toBe(true);
     expect(["0", "366", "-1", "1.5", "", "7d"].some((v) => validDays(v))).toBe(false);
     expect([validDays("3650", 3650), validDays("3651", 3650)]).toEqual([true, false]);
-    expect(items.find(({ i }) => i.key === "MEMRAIN_LOOPS_FRESH_DAYS")?.i).toMatchObject({ kind: "days", name: "Keep promises for (days)", help: expect.any(String) });
+    expect(items.find(({ i }) => i.key === "MEMRAIN_LOOPS_FRESH_DAYS")?.i).toMatchObject({ kind: "days", name: "Keep on the list for (days)", help: expect.any(String) });
+  });
+
+  // Value: protects=a page one person reads about their own Memrain; fails_when=a text on it speaks of members, groups or
+  // an organisation, or shows a setting's or a model's inner name; why_new=the texts are new; seam=none
+  it("speaks to one reader, in whole texts without inner names", () => {
+    for (const f of FEATURE_GROUPS.flatMap((g) => g.features)) {
+      const texts = [f.name, f.purpose, ...f.what, f.example ?? "", f.reads, f.sees, f.cost, f.off, ...f.items.flatMap((i) => [i.name ?? "", i.help ?? ""])];
+      for (const t of [f.name, f.purpose, ...f.what, f.reads, f.sees, f.cost, f.off]) expect(t.trim()).not.toBe("");
+      expect({ id: f.id, hit: texts.join(" ").match(/\b(members?|groups?|organi[sz]ation|administrators?|colleagues?|the owner|everybody|Haiku|Sonnet|loops?|daemon|cron|MEMRAIN_\w+)\b/i)?.[0] ?? null })
+        .toEqual({ id: f.id, hit: null });
+    }
+  });
+
+  it("gives every feature its own address and names what stops with it", () => {
+    for (const f of FEATURE_GROUPS.flatMap((g) => g.features)) {
+      expect(parseHash(featureHref(f.id))).toEqual({ name: "features", param: f.id });
+      expect(featureById(f.id)).toBe(f);
+    }
+    expect([featureById("advice"), featureById(null)]).toEqual([null, null]);
+    const on = (key: string, value: string) => s({ key, value });
+    const digest = featureById("digest")!;
+    expect(stopsWith(digest, [on("MEMRAIN_DIGEST_ADVICE", "1")])).toEqual(["Today's priorities"]);
+    expect(stopsWith(digest, [on("MEMRAIN_DIGEST_ADVICE", "0")])).toEqual([]);
   });
 
   it("links each row to the Settings page searched for its key", () => {
@@ -208,37 +235,36 @@ describe("needs first", () => {
   const daemons = (enabled: boolean) => ({ daemons: [{ name: "loops_reply_judge", enabled }] }) as unknown as DaemonsReport;
   const ctx = (over: Partial<NeedsContext>): NeedsContext => ({
     settings: [s({ key: "MEMRAIN_DAEMONS", value: "1" }), s({ key: "MEMRAIN_CONNECTORS_ENABLED", value: "1" })],
-    connectors: null, telegram: null, daemons: null, ...over,
+    connectors: null, daemons: null, ...over,
   });
 
   it("names nothing a report that did not load cannot tell", () => {
-    expect(missingNeeds(card("reply-judge"), ctx({}))).toEqual([]);
+    expect(missingNeeds(card("replies"), ctx({}))).toEqual([]);
   });
 
-  it("asks for a mailbox, not any account, before the reply judge", () => {
-    expect(missingNeeds(card("reply-judge"), ctx({ connectors: connectors([{ services: ["calendar"] }]), daemons: daemons(true) })).map((m) => m.text))
+  it("asks for a mailbox, not any account, before the Reply check", () => {
+    expect(missingNeeds(card("replies"), ctx({ connectors: connectors([{ services: ["calendar"] }]), daemons: daemons(true) })).map((m) => m.text))
       .toEqual(["a mailbox connected"]);
-    expect(missingNeeds(card("reply-judge"), ctx({ connectors: connectors([{ services: ["gmail"], status: "revoked" }]) })).map((m) => m.text))
+    expect(missingNeeds(card("replies"), ctx({ connectors: connectors([{ services: ["gmail"], status: "revoked" }]) })).map((m) => m.text))
       .toEqual(["a mailbox connected"]);
-    expect(missingNeeds(card("reply-judge"), ctx({ connectors: connectors([{ services: ["gmail"] }]), daemons: daemons(true) }))).toEqual([]);
+    expect(missingNeeds(card("replies"), ctx({ connectors: connectors([{ services: ["gmail"] }]), daemons: daemons(true) }))).toEqual([]);
   });
 
   it("asks for background tasks and the feature's own task", () => {
     const off = ctx({ settings: [s({ key: "MEMRAIN_DAEMONS", value: "0" })], daemons: daemons(false) });
-    expect(missingNeeds(card("reply-judge"), off).map((m) => m.text)).toEqual(["background tasks on", "the “Close what needs no answer” task on"]);
-    expect(missingNeeds(card("reply-judge"), ctx({ daemons: daemons(true) }))).toEqual([]);
-    // The digest's task row does not say whether anyone's digest goes out: the card shows the owner's state instead.
-    expect(missingNeeds(card("digest"), off)).toEqual([]);
+    expect(missingNeeds(card("replies"), off).map((m) => m.text)).toEqual(["background tasks on", "the “Reply check” task on"]);
+    expect(missingNeeds(card("replies"), ctx({ daemons: daemons(true) }))).toEqual([]);
+    expect(missingNeeds(card("digest"), off).map((m) => m.text)).toEqual(["background tasks on"]);
   });
 
   it("counts only the owner's own mailbox, and asks to resume paused background tasks", () => {
     const member = { ...connectors([{ services: ["gmail"] }]) };
     (member.accounts[0] as { member_id: string | null }).member_id = "m1";
-    expect(missingNeeds(card("reply-judge"), ctx({ connectors: member })).map((m) => m.text)).toEqual(["a mailbox connected"]);
+    expect(missingNeeds(card("replies"), ctx({ connectors: member })).map((m) => m.text)).toEqual(["a mailbox connected"]);
     const paused = { ...daemons(true), paused_all: { by: "owner", reason: null, at: null } } as unknown as DaemonsReport;
-    expect(missingNeeds(card("reply-judge"), ctx({ daemons: paused })).map((m) => m.text)).toEqual(["background tasks resumed"]);
+    expect(missingNeeds(card("replies"), ctx({ daemons: paused })).map((m) => m.text)).toEqual(["background tasks resumed"]);
     const one = { daemons: [{ name: "loops_reply_judge", enabled: true, paused: { by: "owner", reason: null, at: null } }] } as unknown as DaemonsReport;
-    expect(missingNeeds(card("reply-judge"), ctx({ daemons: one })).map((m) => m.text)).toEqual(["the “Close what needs no answer” task resumed"]);
+    expect(missingNeeds(card("replies"), ctx({ daemons: one })).map((m) => m.text)).toEqual(["the “Reply check” task resumed"]);
   });
 
   it("asks for conversation facts and the quarantine write gate before an account's facts", () => {
@@ -246,7 +272,7 @@ describe("needs first", () => {
       s({ key: "MEMRAIN_WRITE_GATE_ROWS", type: "string", risk: "guard", default: "flag" }),
       s({ key: "MEMRAIN_WRITE_GATE_EXTERNAL", type: "string", risk: "guard", default: "flag" })];
     expect(missingNeeds(card("account-facts"), ctx({ settings })).map((m) => m.text)).toEqual([
-      "facts from conversations on", "new facts held for your review", "text from outside held for your review",
+      "Facts from conversations on", "new facts held for your review", "text from outside held for your review",
     ]);
     settings[1] = s({ key: "MEMRAIN_FACTS_EXTRACTION", value: "1" });
     settings[2] = s({ key: "MEMRAIN_WRITE_GATE_ROWS", type: "string", risk: "guard", value: "quarantine" });
@@ -276,8 +302,8 @@ describe("the morning digest in words", () => {
   it("gives the owner one reason and what to do about it", () => {
     expect(digestLine(state({ to: ["email", "slack", "telegram"] }), NOW)).toStartWith("Yours goes to email, Slack and Telegram. Next: ");
     expect((["feature_off", "not_wanted", "no_destination", "scheduler_off", "task_off", "task_paused"] as const).map(blocked)).toEqual([
-      "Not sent: the digest is switched off; turn on Send it.",
-      "Not sent: you stopped yours; send /digest on in your Telegram chat.",
+      "Not sent: the digest is switched off; turn on Morning digest.",
+      "Not sent: you stopped yours; turn it on in My settings.",
       "Not sent: nowhere to send it; check Send to.",
       "Not sent: its background task is off on the server.",
       "Not sent: its background task is off.",

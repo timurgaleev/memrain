@@ -124,7 +124,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(data.promisesTotal).toBe(1);
     const out = await text();
     expect(out).toContain("1 thing to do first · 1 more on your list");
-    expect(out).toContain("<b>🎯 Do first today</b>\n1. Did the contract go to Erik? If not, send the draft\n<i>He starts in January · since 16 Mar · about 15 min</i>");
+    expect(out).toContain("<b>🎯 Today's priorities</b>\n1. Did the contract go to Erik? If not, send the draft\n<i>He starts in January · since 16 Mar · about 15 min</i>");
     // Nobody answered: some days later it is set aside again, unless the advice names it again.
     await e.query(`UPDATE open_loops SET asked_at = $2 WHERE id = $1`, [old.id, ago(3.1)]);
     await closeStaleExtracted(e, "person-ora", NOW, { env: ENV });
@@ -209,6 +209,18 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       sonnetFn: async (i) => { asked++; return m.sonnetFn(i); }, embedQuery: deterministicEmbedQuery });
     expect(slow).toMatchObject({ skipped: "digest_due" });
     expect(await runAdviceJob(e, { sourceId: "operator", window: WINDOW }, { env: ENV, now: () => at("06:00"), sonnetFn: model().sonnetFn })).toMatchObject({ skipped: "digest_due" });
+    expect(await stored()).toBe(0);
+    expect((await row(old.id)).status).toBe("stale");
+  });
+
+  // Value: protects=the switch being final; fails_when=advice is stored, or a promise put back on the list, for somebody
+  // who switched it off while the model thought; why_new=the recheck is new; seam=sonnetFn
+  it("stores nothing when it is switched off while the model thinks", async () => {
+    const old = await loop({ days: 90, status: "stale", closed_by: "staleness" });
+    const m = model(pick([old.id]), say({}));
+    const off = await runAdviceJob(e, { sourceId: "operator", window: WINDOW }, { env: ENV, now: () => NOW, embedQuery: deterministicEmbedQuery,
+      sonnetFn: async (i) => { if (m.asked.length === 1) await setAdvicePrefs(e, "operator", { wanted: false, language: null }); return m.sonnetFn(i); } });
+    expect(off).toMatchObject({ skipped: "not_wanted" });
     expect(await stored()).toBe(0);
     expect((await row(old.id)).status).toBe("stale");
   });

@@ -14,6 +14,7 @@ import { ClientGrantEditor } from "../src/components/ClientGrant.tsx";
 import { CredentialsSection } from "../src/pages/Credentials.tsx";
 import { SettingsPage } from "../src/pages/Settings.tsx";
 import { FeaturesPage } from "../src/pages/Features.tsx";
+import { MySettingsPage } from "../src/pages/MySettings.tsx";
 import { NotificationsPage } from "../src/pages/Notifications.tsx";
 import { CollectionsPage } from "../src/pages/Collections.tsx";
 import { ChangeDialog, CredentialReads } from "../src/components/CollectionChange.tsx";
@@ -49,6 +50,17 @@ function ChangeFixture() {
   );
 }
 
+// Features follows the hash too: `#features/<id>` is the feature's own page.
+function FeaturesFixture() {
+  const [param, setParam] = useState(() => parseHash(location.hash).param);
+  useEffect(() => {
+    const onHash = () => setParam(parseHash(location.hash).param);
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+  return <FeaturesPage param={param} />;
+}
+
 function PaletteFixture() {
   const [open, setOpen] = useState(true);
   return (
@@ -72,7 +84,8 @@ const VIEWS: Record<string, () => React.ReactElement> = {
   credentials: () => <CredentialsSection />,
   settings: () => <SettingsPage />,
   settingsfind: () => <SettingsPage param="q=MEMRAIN_RERANK" />,
-  features: () => <FeaturesPage />,
+  features: () => <FeaturesFixture />,
+  me: () => <MySettingsPage />,
   notifications: () => <NotificationsPage param={null} onChange={() => {}} />,
   collections: () => <CollectionsPage />,
   overview: () => <OverviewPage />,

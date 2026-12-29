@@ -1,4 +1,4 @@
-// The languages "What to do first" can be written in, by their English names. No DOM here.
+// The languages Today's priorities can be written in, by their English names. No DOM here.
 
 const CODES = ["ar", "bg", "cs", "da", "de", "el", "en", "es", "et", "fi", "fr", "he", "hi", "hr", "hu", "id", "it", "ja", "ko", "lt", "lv", "nb", "nl", "pl", "pt", "ro", "ru", "sk", "sl", "sr", "sv", "tr", "uk", "vi", "zh"];
 

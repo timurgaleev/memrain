@@ -1044,3 +1044,26 @@ Rollback: stop the app, run `apply-migrations --down 270 --yes`, then `--down 26
 and `--down 268 --yes`, from a one-off container of the 0.54.0 image, then deploy
 `v0.53.0`. Stored advice, its switch and the items read from notes and documents are gone;
 other promises stay as they are.
+
+## From 0.54 to 0.55
+
+0.55.0 is a normal deploy: `git pull --ff-only`, then `bash deploy/deploy.sh`.
+The first start applies migration 271, which adds three tables and changes no row.
+Nothing uses them yet.
+
+**My settings** is a new menu entry. It holds where your morning digest goes and whether
+you want it, whether it starts with Today's priorities and in which language, and the
+names people call you. Nothing you switched on changes.
+
+**Without a Telegram bot** your digest is on until you switch it off there. It still goes
+out only when Slack, Teams, Google Chat or email is chosen under **Send to**, as before.
+
+**New names**, same settings behind them: What to do first is Today's priorities, Promises
+and to-dos from conversations is Promises and follow-ups, Close what needs no answer is
+Reply check, Links that disagree is Contradictions to check, Repair missed text is Search
+catch-up, Better search order is Best match first. Search mode is Search depth, and its
+Conservative is Basic.
+
+Rollback: stop the app, run `apply-migrations --down 271 --yes` from a one-off container
+of the 0.55.0 image, then deploy `v0.54.0`. If you switched your digest off without a
+Telegram bot, 0.54 sends it again; untick the places under **Send to** first.

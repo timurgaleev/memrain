@@ -4,6 +4,7 @@
 // Kept free of DOM and React so the root test runner can load it.
 
 import { daemonLabel } from "./automation.ts";
+import { FEATURE_TEXT } from "./feature-text.ts";
 
 const NAMES: Record<string, string> = {
   // Jobs
@@ -30,8 +31,6 @@ const NAMES: Record<string, string> = {
   friction_propose: "Suggest fixes",
   image_ocr: "Read text in pictures",
   intent_classify: "Understand a search",
-  loops_extract: "Find promises and to-dos",
-  loops_reply_judge: "Close what needs no answer",
   models_probe: "Check that a model answers",
   query_expansion: "Search with more words",
   reasoning_llm: "Longer thinking",
@@ -47,7 +46,7 @@ const NAMES: Record<string, string> = {
   chronicle: "Build the timeline",
   connector_facts: "Find facts in connected accounts",
   deep_synth: "Think through top topics",
-  edge_contradictions: "Find links that disagree",
+  edge_contradictions: FEATURE_TEXT.contradictions.name,
   enrich_thin: "Expand short pages",
   patterns: "Find recurring themes",
   people_synthesis: "Write pages about people",

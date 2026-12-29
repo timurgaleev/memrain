@@ -22,6 +22,8 @@ const WEBHOOK_COPY: Record<NotificationList["webhook"]["state"], string> = {
   on: "Each new notification is also sent to the webhook set on the server.",
 };
 
+/** The page that can fix what stops the digest. */
+const BLOCKED_PAGE = { "#features/digest": "Open Features", "#me": "Open My settings", "#autonomy": "Open Background tasks" };
 // The page as the sidebar names it: "Sources", "Background tasks".
 const pageTitle = (name: RouteName) => navPlace(name)?.tab.label ?? name;
 
@@ -73,13 +75,13 @@ export function NotificationsPage({ param, onChange }: { param: string | null; o
             <p className="muted small mb-3">
               Morning digest: {digestLine(r.digest, now)}{" "}
               {r.digest.blocker !== null && DIGEST_BLOCKED[r.digest.blocker].href !== undefined && (
-                <><a href={DIGEST_BLOCKED[r.digest.blocker].href}>{DIGEST_BLOCKED[r.digest.blocker].href === "#features" ? "Open Features" : "Open Background tasks"}</a>{" "}</>
+                <><a href={DIGEST_BLOCKED[r.digest.blocker].href}>{BLOCKED_PAGE[DIGEST_BLOCKED[r.digest.blocker].href!]}</a>{" "}</>
               )}
               <InfoTip label="Morning digest">
                 Every morning you get one message with today's calendar, the promises you have not kept yet and what
                 waits on you; a day with nothing in it gets a short "Nothing waits for you". /digest off in your
-                Telegram chat stops it. Turn it on, and choose the time and where it goes, under{" "}
-                <a href="#features">Features → Morning digest</a>.
+                Telegram chat stops it. Turn it on and choose where it goes in <a href="#me">My settings</a>. The
+                time is on <a href="#features/digest">Features</a>.
               </InfoTip>
             </p>
             {!r.external_delivery && r.notifications.some((n) => n.kind === "telegram_webhook_lost" && n.resolved_at === null) && (

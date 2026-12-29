@@ -1,4 +1,4 @@
-// The sidebar: ten items, one per job a person names in their own words. An
+// The sidebar: eleven items, one per job a person names in their own words. An
 // item with more than one page shows them as tabs; its link opens the first.
 // Every page keeps its own hash route, so old links and bookmarks (#jobs,
 // #log, #notifications/<id>, #connections/hooks) land on the right tab
@@ -25,6 +25,7 @@ const one = (name: RouteName, label: string): NavItem => ({ label, tabs: [{ name
 
 export const NAV: readonly NavItem[] = [
   one("overview", "Home"),
+  one("me", "My settings"),
   one("ask", "Ask"),
   {
     label: "Library",

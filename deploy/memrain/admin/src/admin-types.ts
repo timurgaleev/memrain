@@ -237,7 +237,14 @@ export interface DigestDestinations {
   email_configured: boolean;
 }
 
-/** GET/POST /admin/api/digest/advice: "What to do first" in the morning digest. */
+/** GET/POST /admin/api/digest/wanted: whether you want your morning digest. */
+export interface DigestWanted {
+  /** The digest is switched on under Features. */
+  available: boolean;
+  on: boolean;
+}
+
+/** GET/POST /admin/api/digest/advice: Today's priorities in the morning digest. */
 export interface DigestAdvice {
   /** The brain writes it when it is wanted. */
   available: boolean;

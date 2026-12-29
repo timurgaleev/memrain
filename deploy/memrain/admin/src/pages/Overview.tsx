@@ -171,7 +171,7 @@ interface ValueCardData { window_days: number; state: "complete" | "degraded"; r
 
 const VALUE_LABEL: Record<string, string> = {
   lookups_served: "Searches answered",
-  loops_closed: "Promises and to-dos closed",
+  loops_closed: "Promises and follow-ups closed",
   learned_items: "Learned on its own",
   agent_actions: "Actions your apps reported",
   model_spend: "Spent on AI",

@@ -20,7 +20,8 @@ import { addChannel, type PinnedRequest } from "../src/core/notifications/channe
 import {
   addChannelDestination, cleanEmail, FAILURES_TO_FAIL, pauseEmailDestinationRow, setDestinationActive, setOwnerEmail, syncTelegramDestinations,
 } from "../src/core/digest/destinations.ts";
-import { digestTargets, digestWanted } from "../src/core/digest/daemon.ts";
+import { digestTargets, digestWanted, OWNER_DIGEST_KEY, setDigestWanted } from "../src/core/digest/daemon.ts";
+import { forgetBot, saveBotToken } from "../src/core/telegram/store.ts";
 import { formatDigest, readDigest } from "../src/core/digest/content.ts";
 import { chatOwnerAccess } from "../src/core/chat/chat-access.ts";
 import { runDigestJob, SendPacer, type DigestJobDeps } from "../src/core/digest/job.ts";
@@ -349,12 +350,28 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     await e.query(`DELETE FROM connector_accounts WHERE id = $1`, [id]);
   });
 
-  it("without a Telegram bot the owner's digest counts as on only with another active destination", async () => {
+  it("without a Telegram bot the owner's digest is on until they switch it off, and goes out only with another active destination", async () => {
     expect((await e.query(`SELECT 1 FROM telegram_bot`)).rows).toHaveLength(0);
     await e.query(`UPDATE digest_destinations SET state = 'paused' WHERE recipient = 'operator' AND type <> 'telegram'`);
-    expect(await digestWanted(e, null)).toBe(false);
-    expect((await digestTargets(e, ENV)).map(t => t.sourceId)).not.toContain("operator");
+    const owner = async () => [await digestWanted(e, null), (await digestTargets(e, ENV)).some(t => t.sourceId === "operator")];
+    expect(await owner()).toEqual([true, false]);
     await addChannelDestination(e, slack);
-    expect(await digestWanted(e, null)).toBe(true);
+    expect(await owner()).toEqual([true, true]);
+    // The switch on My settings.
+    const mine = async (body?: unknown) => (await admin("/admin/api/digest/wanted", body)).json();
+    expect(await mine()).toMatchObject({ on: true });
+    expect((await admin("/admin/api/digest/wanted", { on: "no" })).status).toBe(400);
+    expect(await mine({ on: false })).toMatchObject({ on: false });
+    expect(await owner()).toEqual([false, false]);
+    // The bot row takes the choice over, and is the only place that holds it from then on.
+    await saveBotToken(e, "123456789:AAH-telegram-test-token_abcdefghijklmnop", null, ENV);
+    expect(await owner()).toEqual([false, false]);
+    expect((await e.query(`SELECT 1 FROM config WHERE key = $1`, [OWNER_DIGEST_KEY])).rows).toEqual([]);
+    await setDigestWanted(e, null, true);
+    expect(await owner()).toEqual([true, true]);
+    // Forgetting the bot gives the choice back.
+    await setDigestWanted(e, null, false);
+    await forgetBot(e);
+    expect(await owner()).toEqual([false, false]);
   });
 });

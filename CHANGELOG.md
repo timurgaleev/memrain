@@ -48,6 +48,22 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.55.0] — 2026-12-29
+
+### Added
+
+- **My settings.** Your own choices have a page: whether you want the morning digest and where it goes, whether it starts with Today's priorities and in which language, and the names people call you.
+- **A page for each feature** says what it does, with an example, what it reads, who sees the result, what it costs and what happens when you turn it off. Its detailed settings are there too, so a card on Features shows only its main switch. Switching off something others depend on names what stops with it.
+
+### Changed
+
+- Clearer names: What to do first is now Today's priorities, Promises and to-dos from conversations is Promises and follow-ups, Close what needs no answer is Reply check, Links that disagree is Contradictions to check, Repair missed text is Search catch-up, Better search order is Best match first, and Search mode is Search depth. The settings behind them are the same.
+- Without a Telegram bot your digest has a switch of its own. Before, you had to untick every place it goes to. The choice stays when you add a bot or forget it.
+
+### Fixed
+
+- Switching Today's priorities off while the model is choosing them stops them that morning too. Before, the finished advice was still stored and could put an old promise back on your list.
+
 ## [0.54.0] — 2026-12-29
 
 ### Added

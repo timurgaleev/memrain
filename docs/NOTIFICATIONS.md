@@ -124,7 +124,7 @@ Add it as for Slack, picking Google Chat.
 ### The morning digest in a channel
 
 A Slack, Teams or Google Chat channel can also carry your morning digest:
-tick it under **Features → Morning digest → Send to** (see
+tick it under **My settings → Morning digest → Send to** (see
 [DIGEST.md](./DIGEST.md)). Everyone who can read the channel sees your whole
 digest (names, subjects, reasons), so use a channel only you read.
 

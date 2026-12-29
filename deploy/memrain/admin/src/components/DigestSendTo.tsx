@@ -4,15 +4,15 @@ import type { DigestDestinations, DigestDestinationState } from "../admin-types.
 import { sendError } from "../lib/error-text.ts";
 import { InfoTip } from "./InfoTip.tsx";
 
-// Features → Morning digest → Send to: where the owner's own digest goes.
+// My settings, Morning digest, Send to: where the owner's own digest goes.
 // Telegram chats, the Slack, Teams and Google Chat channels set up on
 // Notifications, and email to an address of the owner's choosing.
 
 const TYPE: Record<string, string> = { telegram: "Telegram", slack: "Slack", teams: "Teams", google_chat: "Google Chat", email: "Email" };
 
 function stateNote(state: DigestDestinationState, error: string | null): string | null {
-  if (state === "failing") return `stopped after repeated errors${error ? ` (${sendError(error)})` : ""}; tick it again to retry`;
-  if (state === "paused" && error) return `paused (${sendError(error)})`;
+  if (state === "failing") return `stopped after repeated errors${error ? `: ${sendError(error)}` : ""}; tick it again to retry`;
+  if (state === "paused" && error) return `paused: ${sendError(error)}`;
   return null;
 }
 
@@ -60,7 +60,7 @@ export function DigestSendTo() {
           <input type="checkbox" checked={d.state === "active"} disabled={busy} onChange={(e) => void run(() => api.setDigestDestination(d.id, e.target.checked))} />
           <span>
             Telegram: {d.label}
-            {stateNote(d.state, d.last_error) && <span className="muted small"> — {stateNote(d.state, d.last_error)}</span>}
+            {stateNote(d.state, d.last_error) && <span className="muted small"> ({stateNote(d.state, d.last_error)})</span>}
           </span>
         </label>
       ))}
@@ -69,7 +69,7 @@ export function DigestSendTo() {
           <input type="checkbox" checked={c.destination?.state === "active"} disabled={busy} onChange={(e) => void run(() => api.setDigestChannel(c.id, e.target.checked))} />
           <span>
             {TYPE[c.type]}: {c.label}
-            {c.destination && stateNote(c.destination.state, c.destination.last_error) && <span className="muted small"> — {stateNote(c.destination.state, c.destination.last_error)}</span>}
+            {c.destination && stateNote(c.destination.state, c.destination.last_error) && <span className="muted small"> ({stateNote(c.destination.state, c.destination.last_error)})</span>}
           </span>
         </label>
       ))}

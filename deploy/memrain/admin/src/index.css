@@ -2311,7 +2311,7 @@ details.how > * + * { margin-top: 6px; }
 .feature-grid { list-style: none; margin: 0; padding: 0; columns: 2 340px; column-gap: var(--space-3); }
 .feature-card { display: flex; flex-direction: column; gap: var(--space-2); break-inside: avoid; margin-bottom: var(--space-3); }
 .panel.feature-card + .panel.feature-card { margin-top: 0; }
-.feature-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-3); }
+.feature-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); }
 .feature-name { margin: 0; font-size: var(--fs-sm); font-weight: 600; line-height: 1.4; color: var(--text-primary); text-wrap: balance; }
 .feature-purpose { margin: 0; font-size: var(--fs-sm); line-height: 1.5; color: var(--text-secondary); }
 .feature-control { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px var(--space-2); flex: none; }
@@ -2320,7 +2320,7 @@ details.how > * + * { margin-top: 6px; }
 fieldset.feature-items { border-width: 0; padding-inline: 0; }
 .feature-item { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); font-size: var(--fs-sm); }
 .feature-item-name { min-width: 0; }
-/* A free-text row (Names people call you): the field takes the row's full width under its name. */
+/* A free-text row (Save them in): the field takes the row's full width under its name. */
 .feature-item:has(input[type="text"], .feature-choice input) { flex-wrap: wrap; }
 .feature-item:has(input[type="text"], .feature-choice input) .feature-control { flex: 1 1 100%; justify-content: flex-start; }
 .feature-item:has(input[type="text"], .feature-choice input) .setting-error { flex: 1 0 100%; }
@@ -2328,27 +2328,59 @@ fieldset.feature-items { border-width: 0; padding-inline: 0; }
 /* Quiet hours: from and to share one line, beside their switch. */
 .feature-choice:has(input) { flex: 1; flex-wrap: nowrap; align-items: center; min-width: 0; }
 .feature-choice input { flex: 1; min-width: 0; }
-.feature-item-cost { display: block; font-size: var(--fs-xs); color: var(--text-muted); font-variant-numeric: tabular-nums; }
 .feature-meta { padding-top: var(--space-1); display: grid; gap: var(--space-1); font-size: var(--fs-xs); color: var(--text-muted); }
 .feature-cost { font-variant-numeric: tabular-nums; }
 .feature-cost.is-paid { color: var(--text-primary); }
 .feature-needs { color: var(--warning-text); }
 .feature-needs-label { color: var(--text-muted); }
 .feature-needs .btn-link { font-size: var(--fs-xs); }
-.feature-link, .feature-change { justify-self: start; font-size: var(--fs-xs); }
+.feature-change { justify-self: start; font-size: var(--fs-xs); }
 .feature-locked { display: inline-flex; align-items: center; gap: var(--space-1); }
 .feature-guard { font-size: var(--fs-xs); color: var(--text-muted); }
 .feature-card .setting-error { margin: 0; }
 @media (max-width: 640px) {
-  .feature-head { flex-direction: column; }
   .feature-control { justify-content: flex-start; }
-  .feature-item { align-items: flex-start; }
   .feature-needs .btn-link { min-height: 44px; display: inline-flex; align-items: center; }
 }
 /* A save in flight: the pressed control keeps focus, so it is marked, not disabled. */
-.feature-card [aria-disabled="true"] { opacity: 0.6; cursor: progress; }
-.feature-title { display: flex; align-items: center; gap: var(--space-1); min-width: 0; }
-.feature-title .info-link { display: block; margin-top: 6px; }
+.feature-card [aria-disabled="true"], .feature-panel [aria-disabled="true"] { opacity: 0.6; cursor: progress; }
+
+/* A feature's own page (pages/FeatureDetail.tsx): what to read on the left, what to change on the right; on a phone the switch, the text, the settings. */
+.feature-intro { max-width: 70ch; margin: calc(-1 * var(--space-2)) 0 var(--space-3); font-size: var(--fs-sm); color: var(--text-secondary); }
+.feature-page {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 420px); grid-template-rows: auto 1fr; column-gap: var(--space-6);
+  grid-template-areas: "text switch" "text side"; align-items: start;
+}
+.feature-switch { grid-area: switch; }
+.feature-text { grid-area: text; max-width: 68ch; font-size: var(--fs-sm); line-height: 1.6; color: var(--text-secondary); }
+.feature-text p + p { margin-top: var(--space-2); }
+.feature-text .section-title { margin-bottom: var(--space-1); }
+.feature-text .section-title:first-child { margin-top: 0; }
+.feature-price { color: var(--text-primary); font-weight: 500; }
+.feature-side { grid-area: side; min-width: 0; }
+.feature-switch:not(:empty) + .feature-text + .feature-side { margin-top: var(--space-4); }
+.feature-panel .feature-needs { margin-top: var(--space-2); font-size: var(--fs-sm); }
+.feature-links { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); font-size: var(--fs-sm); }
+.feature-links:not(:first-child):not(:empty) { margin-top: var(--space-3); }
+.feature-panel .feature-items { gap: 0; border-top: 0; margin: 0; padding: 0; }
+.feature-panel .feature-items > li { padding: var(--space-3) 0; border-top: 1px solid var(--border); }
+.feature-panel .feature-items > li:last-child { padding-bottom: 0; }
+.feature-panel .feature-item-name { font-weight: 500; }
+.feature-item-foot { margin-top: 6px; font-size: var(--fs-xs); }
+@media (max-width: 1100px) {
+  .feature-page { grid-template-columns: minmax(0, 1fr); grid-template-areas: "switch" "text" "side"; grid-template-rows: none; row-gap: var(--space-5); }
+  .feature-switch:empty, .feature-side:empty { display: none; }
+  .feature-switch:not(:empty) + .feature-text + .feature-side { margin-top: 0; }
+}
+
+/* My settings: one panel for each thing (pages/MySettings.tsx). */
+.personal-page > .panel { max-width: 760px; }
+.personal { display: grid; gap: var(--space-3); justify-items: start; font-size: var(--fs-sm); line-height: 1.55; }
+.personal > * { max-width: min(70ch, 100%); }
+.personal > :not(button) { min-width: 0; }
+.panel.personal > .account-actions { margin: 0; }
+.personal .panel-title, .personal .setting-error, .personal .status-line { margin: 0; }
+.personal .feature-items, .personal .tile-error, .personal .skeleton, .personal .measure-sm { width: 100%; }
 
 /* Layout helpers, on the spacing scale. A page uses these instead of inline styles (DESIGN.md). */
 .mt-0 { margin-top: 0; }

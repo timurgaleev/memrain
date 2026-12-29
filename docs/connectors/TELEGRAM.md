@@ -50,11 +50,12 @@ saved as a note.
   time and in the time zone set there (07:00 unless changed): open
   promises, what waits on you and today's calendar; a day with nothing in it
   gets a short "Nothing waits for you". `/digest off` in your chat stops it,
-  `/digest on` starts it again. A digest goes to a chat at most once per
+  `/digest on` starts it again, and so does the switch under **My
+  settings**. A digest goes to a chat at most once per
   local day, even when the time or zone changes after it went out. The same
   digest can also go to Slack, Teams, Google Chat or email
-  ([DIGEST.md](../DIGEST.md), which also describes **What to do
-  first**); each linked chat is one of its destinations
+  ([DIGEST.md](../DIGEST.md), which also describes **Today's
+  priorities**); each linked chat is one of its destinations
   and can be unticked there.
 - **Acting on the digest.** The digest numbers promises and items waiting
   on you, and each item has **Done**, **No need** and **Later** buttons. A press
