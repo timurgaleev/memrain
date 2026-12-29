@@ -50,9 +50,9 @@ describe("features registry", () => {
     expect(new Set(FEATURE_KEYS).size).toBe(FEATURE_KEYS.length);
   });
 
-  it("has twenty-three cards and no team feature", () => {
+  it("has twenty-four cards and no team feature", () => {
     const cards = FEATURE_GROUPS.flatMap((g) => g.features);
-    expect(cards.length).toBe(23);
+    expect(cards.length).toBe(24);
     for (const key of FEATURE_KEYS) expect(key).not.toMatch(/MEMBER|GROUP|TEAM|INVITE|COLLECTION|TENANT|HOSTING/);
   });
 
@@ -77,8 +77,9 @@ describe("features registry", () => {
   it("shows a day-count row's number and saves only a day count from 1 to 365", () => {
     const days = (over: Partial<SettingView>) => daysValue(s({ key: "MEMRAIN_LOOPS_FRESH_DAYS", type: "int", default: "`7`", ...over }));
     expect([days({ value: null }), days({ value: "14" }), days({ dbValue: "30", value: "14" }), days({ value: "abc" })]).toEqual(["7", "14", "30", "7"]);
-    expect(["1", "7", "365"].every(validDays)).toBe(true);
-    expect(["0", "366", "-1", "1.5", "", "7d"].some(validDays)).toBe(false);
+    expect(["1", "7", "365"].every((v) => validDays(v))).toBe(true);
+    expect(["0", "366", "-1", "1.5", "", "7d"].some((v) => validDays(v))).toBe(false);
+    expect([validDays("3650", 3650), validDays("3651", 3650)]).toEqual([true, false]);
     expect(items.find(({ i }) => i.key === "MEMRAIN_LOOPS_FRESH_DAYS")?.i).toMatchObject({ kind: "days", name: "Keep promises for (days)", help: expect.any(String) });
   });
 

@@ -113,8 +113,10 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     const { addLink } = await import("../src/core/links.ts");
     // Before any link leads to it the concept is an orphan, and its own dangling link a wanted page.
     await db.storage.engine().query("INSERT INTO wanted_links (source_id, from_slug, target_slug, surface) SELECT source_id, slug, 'places/lisbon-flat', 'Lisbon flat' FROM pages WHERE slug = 'concepts/relocation'");
+    await db.storage.engine().query(`INSERT INTO open_loops (source_id, dedup_key, loop_type, detector, kind, page_slug, summary, opened_at, last_activity_at)
+      SELECT source_id, 'k', 'commitment_owed_by_me', 'llm_extract', 'note', slug, 'Plan the relocation', now(), now() FROM pages WHERE slug = 'concepts/relocation'`);
     const listed = async (memberId?: string) => (await Promise.all(
-      [["find_orphans", {}], ["find_orphans", { strict: true }], ["get_recent_salience", {}], ["wanted_pages", {}]].map(async ([name, args]) =>
+      [["find_orphans", {}], ["find_orphans", { strict: true }], ["get_recent_salience", {}], ["wanted_pages", {}], ["loops_list", {}]].map(async ([name, args]) =>
         JSON.stringify((await call(name as string, args as Record<string, unknown>, { authInfo: auth(memberId) })).body))));
     for (const a of await listed()) expect(a).not.toMatch(/relocation|lisbon-flat/i);
     for (const a of await listed("ora")) expect(a).toMatch(/relocation|lisbon-flat/i);

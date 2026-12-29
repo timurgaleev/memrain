@@ -31,6 +31,7 @@
  */
 import type { Engine } from "../engine/interface.ts";
 import type { DaemonSpec, DaemonTarget } from "../daemons/registry.ts";
+import { addDays } from "../daemons/cron.ts";
 import { brainZone, validTimeZone } from "../local-time.ts";
 
 export { validTimeZone };
@@ -148,4 +149,74 @@ export const DIGEST_DAEMON: DaemonSpec = {
   spreadMs: 10 * 60_000,
   // A retry sends only to the chats whose delivery is not recorded as sent (job.ts).
   maxRetries: 2,
+};
+
+export const ADVICE_JOB_KIND = "digest_advice";
+/** The advice is written this long before the person's digest, so a slow or failed model never holds the digest up. */
+export const ADVICE_LEAD_MINUTES = 60;
+
+/** MEMRAIN_DIGEST_ADVICE=1: a model may choose what the digest tells its reader to do first. */
+export function adviceFeatureOn(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.MEMRAIN_DIGEST_ADVICE?.trim() === "1";
+}
+
+const leadStart = (env: NodeJS.ProcessEnv): number => {
+  const t = parseDigestTime(digestTime(env))!;
+  return t.hour * 60 + t.minute - ADVICE_LEAD_MINUTES;
+};
+
+/** The daily cron of the advice run; for a digest in the first hour of the day it is late the evening before. */
+export function adviceCron(env: NodeJS.ProcessEnv = process.env): string {
+  const at = (leadStart(env) + 1440) % 1440;
+  return `${at % 60} ${Math.floor(at / 60)} * * *`;
+}
+
+/** The day of the digest a run that fired on local day `date` is for. */
+export const adviceDay = (date: string, env: NodeJS.ProcessEnv = process.env): string => (leadStart(env) < 0 ? addDays(date, 1) : date);
+
+/** SQL: the person `recipient` wants the advice: the owner until they switch it off, anybody else only once they ask. */
+export const adviceWantedSql = (recipient: string): string =>
+  `COALESCE((SELECT a.wanted FROM digest_advice_prefs a WHERE a.recipient = ${recipient}), ${recipient} = '${OPERATOR_RECIPIENT}')`;
+
+/** The advice and the switch of a member who is disabled or removed. */
+export async function forgetAdvice(tx: Pick<Engine, "query">, memberId: string): Promise<void> {
+  await tx.query(`DELETE FROM digest_advice WHERE recipient = $1`, [recipientKey(memberId)]);
+  await tx.query(`DELETE FROM digest_advice_prefs WHERE recipient = $1`, [recipientKey(memberId)]);
+}
+
+/** Whoever gets a digest and wants the advice, before their morning. */
+export async function adviceTargets(engine: Pick<Engine, "query">, env: NodeJS.ProcessEnv = process.env): Promise<DaemonTarget[]> {
+  if (!adviceFeatureOn(env)) return [];
+  const people = await digestTargets(engine, env);
+  if (people.length === 0) return [];
+  // scope: operator-only the scheduler queues one run per person; each run reads only that person's own sources
+  const r = await engine.query<{ recipient: string }>(
+    `SELECT x.r AS recipient FROM unnest($1::text[]) AS x(r) WHERE ${adviceWantedSql("x.r")}`, [people.map(p => p.sourceId)]);
+  const wanted = new Set(r.rows.map(x => x.recipient));
+  const cron = adviceCron(env);
+  return people.filter(p => wanted.has(p.sourceId)).map(p => ({ sourceId: p.sourceId, schedule: { cron, timezone: p.schedule!.timezone } }));
+}
+
+/**
+ * `digest_advice`: an hour before the digest a model chooses what its reader
+ * should do first that day (core/digest/advice.ts). Paid: it waits for the
+ * brain-wide daily cap and spends at most its own day cap. Off by default, and
+ * needs MEMRAIN_DIGEST_ADVICE=1 as well.
+ */
+export const DIGEST_ADVICE_DAEMON: DaemonSpec = {
+  name: "digest_advice",
+  kind: ADVICE_JOB_KIND,
+  get schedule() {
+    return { cron: adviceCron(), timezone: digestTimeZone() };
+  },
+  settingsSchedule: true,
+  lane: "long",
+  paid: true,
+  defaultCapUsdPerDay: 1,
+  defaultEnabled: false,
+  targets: (engine) => adviceTargets(engine),
+  timeoutMs: 5 * 60_000,
+  spreadMs: 20 * 60_000,
+  // Once more after a failed model call; when that fails too the digest goes out without the advice.
+  maxRetries: 1,
 };

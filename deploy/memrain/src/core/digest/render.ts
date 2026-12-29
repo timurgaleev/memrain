@@ -85,7 +85,7 @@ function slackBlocks(v: DigestView, links: RenderLinks): Array<Record<string, un
     if (l.foot) blocks.push(slackSection(`_${escapeSlack(l.foot)}_`));
   }
   if (v.events) {
-    const lines = v.events.lines.map(e => `${escapeSlack(e.time)}  ${escapeSlack(e.title)}${e.organizer ? ` · ${escapeSlack(e.organizer)}` : ""}`);
+    const lines = v.events.lines.map(e => `${escapeSlack(e.time)}  ${escapeSlack(e.title)}${e.organizer ? ` · ${escapeSlack(e.organizer)}` : ""}${e.prep ? `\n_→ ${escapeSlack(e.prep)}_` : ""}`);
     blocks.push(slackSection(["*📅 Today*", ...lines, ...(v.events.more > 0 ? [`and ${v.events.more} more`] : [])].join("\n")));
   }
   for (const n of v.notes) blocks.push(slackSection(`_${escapeSlack(n)}_`));
@@ -134,7 +134,10 @@ function teamsCard(v: DigestView, links: RenderLinks): Record<string, unknown> {
     }
     if (v.events) {
       body.push(runs({ text: "📅 Today", bold: true }));
-      for (const e of v.events.lines) body.push(runs({ text: `${e.time}  ${e.title}${e.organizer ? ` · ${e.organizer}` : ""}` }));
+      for (const e of v.events.lines) {
+        body.push(runs({ text: `${e.time}  ${e.title}${e.organizer ? ` · ${e.organizer}` : ""}` }));
+        if (e.prep) body.push(runs({ text: `→ ${e.prep}`, italic: true, subtle: true }));
+      }
       if (v.events.more > 0) body.push(runs({ text: `and ${v.events.more} more` }));
     }
     for (const n of v.notes) body.push(runs({ text: n, italic: true }));
@@ -181,7 +184,7 @@ function chatCard(v: DigestView, links: RenderLinks): Record<string, unknown> {
       sections.push({ header: `${l.icon} ${l.title}`, widgets: [...widgets, ...more(l.more), ...(l.foot ? [paragraph(`<i>${escapeHtml(l.foot)}</i>`)] : [])] });
     }
     if (v.events) {
-      const lines = v.events.lines.map(e => `${escapeHtml(e.time)}  ${escapeHtml(e.title)}${e.organizer ? ` · ${escapeHtml(e.organizer)}` : ""}`);
+      const lines = v.events.lines.map(e => `${escapeHtml(e.time)}  ${escapeHtml(e.title)}${e.organizer ? ` · ${escapeHtml(e.organizer)}` : ""}${e.prep ? `<br><i>→ ${escapeHtml(e.prep)}</i>` : ""}`);
       if (v.events.more > 0) lines.push(`and ${v.events.more} more`);
       sections.push({ header: "📅 Today", widgets: [paragraph(lines.join("<br>"))] });
     }
@@ -242,8 +245,8 @@ export function emailDigest(v: DigestView, links: RenderLinks): { subject: strin
       text.push("", "Today");
       for (const e of v.events.lines) {
         const line = `${e.time}  ${e.title}${e.organizer ? ` · ${e.organizer}` : ""}`;
-        html.push(`<div>${escapeHtml(line)}</div>`);
-        text.push(line);
+        html.push(`<div>${escapeHtml(line)}${e.prep ? `<br><i style="color:#6b7280">→ ${escapeHtml(e.prep)}</i>` : ""}</div>`);
+        text.push(line, ...(e.prep ? [`   ${e.prep}`] : []));
       }
       if (v.events.more > 0) {
         html.push(`<div>and ${v.events.more} more</div>`);

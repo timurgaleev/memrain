@@ -47,6 +47,7 @@ import { registerConnectorRevoke } from "../core/connectors/revocations.ts";
 import { registerNotificationsDaemon } from "../core/notifications/job.ts";
 import { registerLoopsExtractDaemon, registerLoopsReplyJudgeDaemon, registerLoopsSweepDaemon } from "../core/loops/job.ts";
 import { registerDigestDaemon } from "../core/digest/job.ts";
+import { registerDigestAdviceDaemon } from "../core/digest/advice.ts";
 import { pauseEmailDestinationRow } from "../core/digest/destinations.ts";
 import { provideEmailDestinationPause } from "../core/email/destinations.ts";
 import { registerDedupeAutoDaemon } from "../core/dedupe-job.ts";
@@ -727,6 +728,8 @@ export function startBackgroundWork(
   registerLoopsExtractDaemon(storage.engine());
   // The morning digest: free, sends nothing without MEMRAIN_DIGEST=1, and off until the operator enables it.
   registerDigestDaemon(storage.engine());
+  // What the digest tells the owner to do first: paid, off until MEMRAIN_DIGEST_ADVICE=1 and the operator enables it.
+  registerDigestAdviceDaemon(storage.engine());
   // Digest emails: the unsubscribe link and repeated bounces pause an email destination through its store.
   provideEmailDestinationPause(pauseEmailDestinationRow);
   // Automatic duplicate-person merges: free, recorded and undoable, and off until the operator enables it.

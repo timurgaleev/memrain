@@ -66,7 +66,7 @@ export async function buildValueCard(engine: Engine, now = new Date()): Promise<
     ["loops_closed", async () => {
       // scope: operator-only whole-brain counts for the owner's value card (host CLI, admin)
       const r = await one<{ n: number; open: number }>(
-        `SELECT count(*) FILTER (WHERE closed_at >= $1::timestamptz)::int AS n, count(*) FILTER (WHERE status = 'open')::int AS open FROM open_loops`, [sinceIso]);
+        `SELECT count(*) FILTER (WHERE closed_at >= $1::timestamptz AND closed_by IS DISTINCT FROM 'staleness')::int AS n, count(*) FILTER (WHERE status = 'open')::int AS open FROM open_loops`, [sinceIso]);
       return { closed_in_window: r.n, open_now: r.open };
     }],
     ["learned_items", async () => {

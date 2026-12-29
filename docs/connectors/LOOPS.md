@@ -95,7 +95,8 @@ change upstream.
 
 The rules above read headers only. With `MEMRAIN_LOOPS_EXTRACT=1` and the
 `loops_extract` daemon enabled, a cheap model (Haiku) also reads each mail
-thread active in the last 30 days, once per change of its page, and opens what
+thread active in the last 30 days (`MEMRAIN_LOOPS_EXTRACT_DAYS`, see
+[How far back it reads](#how-far-back-it-reads)), once per change of its page, and opens what
 it states in words: promises you made (`commitment_owed_by_me`), promises made
 to you (`commitment_owed_to_me`) and questions or choices nobody has settled
 (`decision_pending`). Each such loop (`detector: llm_extract`) carries the
@@ -154,7 +155,8 @@ at most two days past. The `loops_sweep` and `loops_extract` daemons close the
 rest as `stale` (`closed_by: staleness`, reason "older than 7 days with no
 follow-up"); they are listed under What Memrain set aside, and Bring back keeps
 one open until a newer version of its page. A newer version of the page that
-names the item again counts from that day.
+names the item again counts from that day, when the page itself was active
+within those days.
 
 A promise of yours is asked about first. When it names a person or a due date
 and was said at most 14 days ago, it stays until your morning digest has asked
@@ -171,6 +173,27 @@ It prints how many would close per type and page kind (mail, meeting, chat),
 with a few examples, and writes nothing; without `--dry-run` it closes them now
 instead of at the next sweep.
 
+#### How far back it reads
+
+`MEMRAIN_LOOPS_EXTRACT_DAYS` (default 30, up to 3650) is how far back to look
+for promises. Newest pages come first, at most 25 a run, inside the same daily
+cap, so a year of history is read over some days. A mail thread quiet for more
+than 30 days is read only when you wrote in it.
+
+What is found in a page older than `MEMRAIN_LOOPS_FRESH_DAYS`, with no due date
+ahead or at most two days past, is stored already set aside: it never shows in
+the waiting list or the morning digest, and is listed under What Memrain set
+aside with the reason "older than 7 days with no follow-up". One you ended
+stays ended when its page is read again. **What to do first**
+([DIGEST.md](../DIGEST.md)) can bring one back on the day it matters.
+
+```sh
+docker exec deploy-memrain-1 bun run src/cli.ts config set MEMRAIN_LOOPS_EXTRACT_DAYS 365
+```
+
+A conversation an earlier version read (cut in the middle, its speakers
+unknown) is read once more when it is older than `MEMRAIN_LOOPS_FRESH_DAYS`.
+
 #### Conversations: meetings, voice notes, chats
 
 Mail is read by default; each other kind of conversation has its own switch,
@@ -182,10 +205,12 @@ off until turned on (on the same Features card, or `config set`):
 | `MEMRAIN_LOOPS_EXTRACT_MEETINGS` | meeting transcripts a connector wrote (Fireflies, Teams transcripts) |
 | `MEMRAIN_LOOPS_EXTRACT_VOICE` | VoiceNotes recordings (`voicenotes/`) and notes sent to the Telegram bot (`telegram/`) |
 | `MEMRAIN_LOOPS_EXTRACT_CHATS` | chat days a connector wrote (Teams, Slack) |
+| `MEMRAIN_LOOPS_EXTRACT_NOTES` | your own notes, and your imported chats with an AI assistant ([below](#notes-ai-chats-and-documents)) |
+| `MEMRAIN_LOOPS_EXTRACT_FILES` | documents of a connected drive that name you ([below](#notes-ai-chats-and-documents)) |
 
-Nothing else is read: no agent or Claude Code transcript (a work log, not a
-promise to a person), no page the brain wrote itself (`synthesis/`,
-`reflections/`, `patterns/`, `atoms/`), no other note.
+Nothing else is read: no transcript of a session an agent ran by itself, no
+page the brain wrote itself (`synthesis/`, `reflections/`, `patterns/`,
+`atoms/`), no diary (`life/`), no page copied in from another brain.
 
 From a meeting or a voice note the model names the action items you took on
 ("I'll send the offer by Friday", or a task given to you by name), promises
@@ -206,10 +231,13 @@ the page word for word, in its own language, and must agree with who said it:
   by name ("Mark, ...", "thanks, Mark"; not reported speech such as "she told
   me: Mark, ...") speaks to someone else, and the label that address goes to
   (the one who answers) is you, when it never says or calls your name itself.
-  With three speakers or more no label is inferred. The model's
-  word never makes a label yours, and when it names another label the
-  recording has no label of yours. Without one, no promise of yours or to you
-  and no open decision is kept from the recording;
+  When the reading model names another label, the recording has no label of yours;
+- where that shows nothing (three speakers or more, or nobody says your name),
+  a stronger model (Sonnet) is asked once per change of the page which label
+  is you, for recordings and meetings, when a name of yours is known. Its
+  answer counts only when it is certain or likely, names one or two labels of
+  the page, and none of them calls you by name. Without a label of yours, no
+  promise of yours or to you and no open decision is kept from the recording;
 - a Telegram note, and a recording without speaker labels, is your own words
   only when your own bot or VoiceNotes webhook wrote it (also the same
   account's earlier n8n import, `written_by` `n8n-voicenotes`, from one of
@@ -230,13 +258,39 @@ the page word for word, in its own language, and must agree with who said it:
   ("we", "our team needs to decide", a client team's technical decisions) is
   dropped.
 
-A page is read whole up to 24,000 characters; a longer one as its first 8,000
-(a meeting's summary and action items) and its last 16,000 (how it ended).
-One call per page revision, at most 1,800 tokens back: about $0.003 for a long
-transcript, less for a short one; mail stays about $0.0003 a thread. Only pages
-active in the last 30 days are read; there is no backfill of older ones.
+A page is read whole up to 120,000 characters; a longer one as its first 8,000
+(a meeting's summary and action items) and its last 112,000 (how it ended).
+One call per page revision, at most 4,000 tokens back: about $0.003 for a long
+transcript, less for a short one, and about $0.025 more where the stronger model
+is asked who you are; mail stays about $0.0003 a thread.
 
-**Whose items they are.** A conversation is read only in a source that is
+#### Notes, AI chats and documents
+
+Nobody says these to anyone, so who spoke cannot decide whose a to-do is:
+
+- **a note** is read only when every version of it was written by you, by one
+  of your own keys, or by the brain. One somebody else wrote into the same
+  source is not, nor is an answer saved from the chat (`chats/`);
+- **a chat with an AI assistant** is read only when its importer recorded which
+  turns are yours. What the assistant says it will do is no promise of yours.
+  Chats imported before that was recorded are skipped, at no cost;
+- **a document** (PDF, Word, PowerPoint, a spreadsheet, a saved mail; not plain
+  text or code) is read only when it names you. The name is looked for in the
+  database, at no cost. An item stands only when its line is next to your
+  name, names your part in a contract ("the Tenant"), or speaks to the reader
+  of a letter addressed to you.
+
+A note holds dozens of lines, so only an item with a date ahead goes on the
+list. The others are set aside at once (reason "written in a note or a document
+without a date ahead"), where **What to do first** can bring one up. An item
+counts from the day its line was first written. A line you tick off (`[x]`),
+strike out or delete closes its item. At most six items are kept from one page,
+and a changed page is read again after 20 hours at the earliest. A note costs
+about $0.002, a document about $0.001.
+
+#### Whose items they are
+
+A conversation, note or document is read only in a source that is
 yours: `default`, or a connector source. A source your own VoiceNotes URL
 writes to, that no connector writes, is yours too, but only for the recordings
 that URL wrote there (under its own principal) or the same account's earlier
@@ -253,7 +307,8 @@ docker exec deploy-memrain-1 bun run src/cli.ts waiting extract --dry-run --kind
 ```
 
 It prints per page its slug, kind, each item (type, counterparty, quote, due
-date, and why one would be dropped) and the cost.
+date, and why one would be dropped or set aside at once), who the stronger
+model says you are where it was asked, and the cost.
 
 ### Close what needs no answer (optional)
 

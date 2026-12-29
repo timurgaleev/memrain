@@ -9,7 +9,9 @@
  *   meeting   type connector-meeting, mapped by a connector item;
  *   chat      type connector-chat, mapped by a connector item;
  *   voice     type note under voicenotes/ (the VoiceNotes webhook) or
- *             telegram/ (a note sent to the Telegram bot).
+ *             telegram/ (a note sent to the Telegram bot);
+ *   note      the person's own notes and their chats with an AI assistant, and
+ *   file      documents of a connected drive: both in written.ts.
  * Each kind has its own switch (loopsExtractKinds); mail stays on by default,
  * the conversation kinds start off.
  *
@@ -29,7 +31,9 @@
  * the trusted speaker_owner marker. When no label is the owner's by those
  * (a voice note labels its speakers "Speaker 1", "Speaker 2"), the page's own
  * words may show it: the one label every call of the owner by name goes to,
- * which never names the owner itself (addressedOwnerLabel). The model's word
+ * which never names the owner itself (addressedOwnerLabel). Where that fails
+ * too, a recording or meeting is put once to a stronger model
+ * (owner-speaker.ts), and code checks its answer. The extracting model's own word
  * never makes a label the owner's; when it names another label than the one
  * inferred, the page has no owner label (ownerLabels). Every promise is then
  * checked in code against the turn its quote sits in: a promise of the owner's
@@ -45,13 +49,18 @@ import { createHash } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
 import { ownerMemberId } from "../brain-owner.ts";
 import { normalizeEmail, ownerIdentity } from "../owner-identity.ts";
-import { readSpeakerOwner, sourceHolder } from "../speaker-owner.ts";
+import { handedToMemberSql, readSpeakerOwner, sourceHolder } from "../speaker-owner.ts";
+import { readServesPolicy } from "../caller-access.ts";
 import { asks, LANGUAGE_PROMPT } from "./language.ts";
+import { LEFT_OUT_KEPT } from "../connectors/sync-store.ts";
+import { notSynthesizedPageSql } from "../page-index.ts";
 
-export type ExtractKind = "mail" | "meeting" | "voice" | "chat";
-export const EXTRACT_KINDS: readonly ExtractKind[] = ["mail", "meeting", "voice", "chat"];
+export type ExtractKind = "mail" | "meeting" | "voice" | "chat" | "note" | "file";
+export const EXTRACT_KINDS: readonly ExtractKind[] = ["mail", "meeting", "voice", "chat", "note", "file"];
 /** The page kinds a conversation row carries: a voice switch covers voice notes and Telegram notes. */
-export type ConversationPageKind = "meeting" | "chat" | "voicenote" | "telegram";
+export type ConversationPageKind = "meeting" | "chat" | "voicenote" | "telegram" | WrittenPageKind;
+/** The page kinds written.ts reads: a note, a chat with an AI assistant, a document. */
+export type WrittenPageKind = "note" | "assistant" | "file";
 
 /** The switch of each kind. Mail is on unless switched off; the conversation kinds are off unless switched on. */
 export const LOOPS_EXTRACT_KIND_KEYS: Readonly<Record<ExtractKind, string>> = {
@@ -59,6 +68,8 @@ export const LOOPS_EXTRACT_KIND_KEYS: Readonly<Record<ExtractKind, string>> = {
   meeting: "MEMRAIN_LOOPS_EXTRACT_MEETINGS",
   voice: "MEMRAIN_LOOPS_EXTRACT_VOICE",
   chat: "MEMRAIN_LOOPS_EXTRACT_CHATS",
+  note: "MEMRAIN_LOOPS_EXTRACT_NOTES",
+  file: "MEMRAIN_LOOPS_EXTRACT_FILES",
 };
 
 function flag(raw: string | undefined, fallback: boolean): boolean {
@@ -84,25 +95,53 @@ const connectorItem = (p: string) => `EXISTS (SELECT 1 FROM connector_items ci J
                        WHERE ci.page_slug = ${p}.slug AND ca.source_id = ${p}.source_id)`;
 const isNote = (p: string) => `lower(btrim(COALESCE(${p}.type, ''))) = 'note'`;
 
+/** Page types a person keeps their own work in. A diary is left alone, and so is every page the brain writes itself. */
+const NOTE_TYPES = ["note", "task", "project", "decision", "meeting"] as const;
+/** SQL: `p` is a note somebody keeps here: not a recording or bot note, not an answer saved from the chat (a model's words), not generated, not copied in from another brain (`origin`). */
+const ownNoteSql = (p: string): string =>
+  `(lower(btrim(COALESCE(${p}.type, ''))) IN (${NOTE_TYPES.map((t) => `'${t}'`).join(", ")}) AND ${p}.slug NOT LIKE 'voicenotes/%' AND ${p}.slug NOT LIKE 'telegram/%'
+      AND ${p}.slug NOT LIKE 'life/%' AND ${p}.slug NOT LIKE 'chats/%' AND ${notSynthesizedPageSql(p)} AND jsonb_typeof(${p}.compiled_truth->'origin') IS DISTINCT FROM 'object')`;
+/** SQL: `p` is an imported chat with an AI assistant a person typed. */
+const assistantChatSql = (p: string): string =>
+  `(${p}.type = 'conversation' AND ${p}.slug LIKE 'transcripts/%' AND ${p}.compiled_truth->>'transcript_origin' IS DISTINCT FROM 'agent')`;
+/**
+ * The documents read, by the page's `format`: what people write, their saved
+ * mails, and the sheets they track work in. Plain text is out: in a real drive
+ * most of it is source code and logs.
+ */
+const DOCUMENT_FORMATS = ["pdf", "docx", "doc", "odt", "rtf", "pptx", "ppt", "odp", "export", "msg", "xlsx", "xls", "ods", "csv"] as const;
+/** SQL: `p` is such a document, still in its drive and in what the account reads. */
+const documentSql = (p: string): string =>
+  `(${p}.type = 'connector-file' AND ${p}.compiled_truth->>'format' IN (${DOCUMENT_FORMATS.map((f) => `'${f}'`).join(", ")})
+      AND EXISTS (SELECT 1 FROM connector_items ci JOIN connector_accounts ca ON ca.id = ci.account_id
+                   WHERE ci.page_slug = ${p}.slug AND ca.source_id = ${p}.source_id AND ci.deleted_upstream_at IS NULL
+                     AND ci.fail_count = 0 AND ci.held_reason IS NULL AND ci.last_error IS DISTINCT FROM '${LEFT_OUT_KEPT}'))`;
+
 /** SQL: page `p` is a conversation page of kind `k`. */
 export function conversationKindSql(p: string, k: Exclude<ExtractKind, "mail">): string {
   if (k === "meeting") return `(${p}.type = 'connector-meeting' AND ${connectorItem(p)})`;
   if (k === "chat") return `(${p}.type = 'connector-chat' AND ${connectorItem(p)})`;
+  if (k === "note") return `(${ownNoteSql(p)} OR ${assistantChatSql(p)})`;
+  if (k === "file") return documentSql(p);
   return `(${isNote(p)} AND (${p}.slug LIKE 'voicenotes/%' OR ${p}.slug LIKE 'telegram/%'))`;
 }
 
 /** SQL: the page kind of conversation page `p`. */
 export const pageKindSql = (p: string): string =>
   `CASE WHEN ${p}.type = 'connector-meeting' THEN 'meeting' WHEN ${p}.type = 'connector-chat' THEN 'chat'
-        WHEN ${p}.slug LIKE 'voicenotes/%' THEN 'voicenote' ELSE 'telegram' END`;
+        WHEN ${p}.type = 'connector-file' THEN 'file' WHEN ${p}.slug LIKE 'transcripts/%' THEN 'assistant'
+        WHEN ${p}.slug LIKE 'voicenotes/%' THEN 'voicenote' WHEN ${p}.slug LIKE 'telegram/%' THEN 'telegram' ELSE 'note' END`;
 
-/** SQL: when the conversation last moved (a chat's last message, a meeting's end, a recording's event), else when the page was made. */
+/** SQL: when note `p` was last written to; null for every other page. */
+const noteWrittenSql = (p: string): string => `CASE WHEN ${ownNoteSql(p)} THEN ${p}.updated_at END`;
+
+/** SQL: when the conversation last moved (a chat's last message, a meeting's end, a recording's event, a note's or document's last change), else when the page was made. */
 export const conversationActivitySql = (p: string): string =>
-  `COALESCE(${truthTs(p, "last_activity_at")}, ${truthTs(p, "voicenotes_event_at")}, ${p}.created_at)`;
+  `COALESCE(${truthTs(p, "last_activity_at")}, ${truthTs(p, "voicenotes_event_at")}, ${noteWrittenSql(p)}, ${p}.created_at)`;
 
 /** SQL: the day the conversation happened, which "by Friday" counts from. */
 export const conversationDateSql = (p: string): string =>
-  `to_char(COALESCE(${truthTs(p, "occurred_at")}, ${truthTs(p, "voicenotes_event_at")}, ${p}.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD')`;
+  `to_char(COALESCE(${truthTs(p, "occurred_at")}, ${truthTs(p, "voicenotes_event_at")}, ${noteWrittenSql(p)}, ${p}.created_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD')`;
 
 /** A conversation page's loop reference: the page itself (a chat channel spans many day pages, each read on its own). */
 export function pageThreadRef(sourceId: string, slug: string): string {
@@ -116,6 +155,8 @@ export const pageThreadRefSql = (p: string): string =>
 export interface ConversationOwner {
   /** The owner's member id; null on a brain without one. */
   member: string | null;
+  /** Whether nobody else uses this brain: then a key no member is named on is the owner's too. */
+  alone: boolean;
   /** Only the recordings the owner's VoiceNotes importer wrote are the owner's here (a source only that URL names). */
   voiceImportOnly: boolean;
   names: string[];
@@ -165,6 +206,8 @@ export async function conversationOwner(engine: Engine, sourceId: string, env: N
   if (holder !== null && holder !== owner) return null;
   let voiceImportOnly = false;
   if (holder === null && sourceId !== "default") {
+    // A source handed to somebody else is not the owner's.
+    if ((await engine.query<{ gone: boolean }>(`SELECT ${handedToMemberSql("$1::text", "$2")} AS gone`, [sourceId, owner])).rows[0]?.gone === true) return null;
     // scope: operator-only how one source's connector accounts were connected, by its id
     const r = await engine.query<{ n: number; held: number }>(
       `SELECT count(*)::int AS n, count(member_id)::int AS held FROM connector_accounts WHERE source_id = $1`,
@@ -201,7 +244,7 @@ export async function conversationOwner(engine: Engine, sourceId: string, env: N
       if (n && !/[@/]/.test(n)) names.add(n);
     }
   }
-  return { member, voiceImportOnly, names: [...names], emails: [...new Set(identity.identifiers.map((i) => i.value))] };
+  return { member, alone: !(await readServesPolicy(engine)).several, voiceImportOnly, names: [...names], emails: [...new Set(identity.identifiers.map((i) => i.value))] };
 }
 
 /** Whether `sourceId` is the brain owner's, or nobody's in particular: MEMRAIN_OWNER_NAMES names the person writing there only then. */
@@ -358,10 +401,12 @@ export function labelIsOwner(label: string, owner: { names: readonly string[]; e
 }
 
 export interface PageOwner {
+  /** Set on a page written.ts reads: its own rules on whose a to-do is apply. */
+  written?: WrittenPageKind;
   /** The owner's names for this page (the source's names plus its Participants line). */
   names: string[];
   emails: string[];
-  /** Labels on the page that are the owner's. */
+  /** Labels on the page that are the owner's (extract.ts adds what owner-speaker.ts found). */
   labels: Set<string>;
   /**
    * Every word is the owner's: a Telegram note, or a VoiceNotes memo without
@@ -656,21 +701,21 @@ export function decisionHolds(quote: string, po: PageOwner, owners: ReadonlySet<
   return turns.some((t) => addressesOwner(t.text, po.names)) || new Set(po.turns.map((t) => t.label)).size === 2;
 }
 
-/** The text a conversation's prompt carries: the whole page up to three windows, else the first window and the last two. */
-export const CONVERSATION_WINDOW_CHARS = 8_000;
-export const CONVERSATION_WINDOWS = 3;
-export const CONVERSATION_TEXT_CHARS = CONVERSATION_WINDOW_CHARS * CONVERSATION_WINDOWS;
+/** The text a conversation's prompt carries: the whole page up to this many characters, else its head and the rest from its end. */
+export const CONVERSATION_TEXT_CHARS = 120_000;
+/** The head of a longer one: a meeting's summary and action items. */
+export const CONVERSATION_HEAD_CHARS = 8_000;
 const MIDDLE_CUT = "\n[… middle of the conversation cut …]\n";
 
 export function conversationText(body: string): string {
   const text = body.trim();
   if (text.length <= CONVERSATION_TEXT_CHARS) return text;
-  const head = cutAtSpace(text.slice(0, CONVERSATION_WINDOW_CHARS), "end");
-  const tail = cutAtSpace(text.slice(text.length - (CONVERSATION_TEXT_CHARS - CONVERSATION_WINDOW_CHARS)), "start");
+  const head = cutAtSpace(text.slice(0, CONVERSATION_HEAD_CHARS), "end");
+  const tail = cutAtSpace(text.slice(text.length - (CONVERSATION_TEXT_CHARS - CONVERSATION_HEAD_CHARS)), "start");
   return `${head}${MIDDLE_CUT}${tail}`;
 }
 
-/** Drop a word cut in half at the edge of a window. */
+/** Drop a word cut in half at the edge of the cut. */
 function cutAtSpace(s: string, edge: "start" | "end"): string {
   if (edge === "end") {
     const i = s.search(/\s\S*$/);
@@ -685,6 +730,9 @@ const KIND_WORDS: Readonly<Record<ConversationPageKind, string>> = {
   chat: "one day of a chat",
   voicenote: "a voice note (a recorded conversation or memo)",
   telegram: "a note the account owner wrote to themselves",
+  note: "a note the account owner keeps",
+  assistant: "a chat the account owner had with an AI assistant",
+  file: "a document from the account owner's files",
 };
 
 export const CONVERSATION_EXTRACT_SYSTEM_PROMPT = `You extract OPEN LOOPS from one conversation: a meeting transcript, a chat, a voice note, or a note the account owner wrote.
@@ -725,6 +773,8 @@ export function conversationHeader(kind: ConversationPageKind, date: string | nu
 }
 
 /** The loop row kind a conversation page writes (the open_loops kinds). */
-export function loopRowKind(kind: ConversationPageKind): "meeting" | "chat" {
+export function loopRowKind(kind: ConversationPageKind): "meeting" | "chat" | "note" | "file" {
+  if (kind === "file") return "file";
+  if (kind === "note" || kind === "assistant") return "note";
   return kind === "chat" || kind === "telegram" ? "chat" : "meeting";
 }

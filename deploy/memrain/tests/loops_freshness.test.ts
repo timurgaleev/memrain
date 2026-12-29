@@ -144,7 +144,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await sweepLoops(e, "mail");
       expect((await e.query(`SELECT status, closed_by FROM open_loops WHERE detector = 'llm_extract'`)).rows).toEqual([{ status: "stale", closed_by: "staleness" }]);
 
-      await store([message(20, quote), message(19, "Any news on the deck?", "ana@example.net", me)]);
+      await store([message(20, quote), message(1, "Any news on the deck?", "ana@example.net", me)]);
       await extractLoops(e, "mail", { llmFn: llm, kinds: ["mail"] });
       const row = (await e.query<{ status: string; closed_by: string | null; reply_check_reason: string | null; fresh: boolean }>(
         `SELECT status, closed_by, reply_check_reason, last_activity_at > now() - interval '1 hour' AS fresh FROM open_loops WHERE detector = 'llm_extract'`)).rows;

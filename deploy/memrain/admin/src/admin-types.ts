@@ -237,6 +237,15 @@ export interface DigestDestinations {
   email_configured: boolean;
 }
 
+/** GET/POST /admin/api/digest/advice: "What to do first" in the morning digest. */
+export interface DigestAdvice {
+  /** The brain writes it when it is wanted. */
+  available: boolean;
+  on: boolean;
+  /** A two-letter code; null: the language you speak. */
+  language: string | null;
+}
+
 // GET/POST /admin/api/digest/item/<ref>.
 export interface DigestItem {
   n: number;

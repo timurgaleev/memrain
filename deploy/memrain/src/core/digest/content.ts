@@ -22,6 +22,11 @@
  * the brain's; core/digest/daemon.ts), so it is 23 or 25 hours long on a DST
  * change. A promise is a reminder on the day it turns 3 and 7 days old.
  *
+ * On top, when a model advises this person (core/digest/advice.ts writes it an
+ * hour before, advice-store.ts reads it back): up to three things to do first
+ * today, each resting on loops the other lists then leave out, and a line of
+ * preparation under a meeting. Without it the digest is as it was.
+ *
  * Short on purpose: at most DIGEST_ITEMS numbered items in all, what waits
  * first, then today's calendar. A promise that names nobody and has no due date
  * is not in it, nor is what the reader postponed. Where room is left it asks
@@ -29,7 +34,7 @@
  * aside (loops/freshness.ts), at most DIGEST_ASKS a day. What it could not
  * read, or an account that stopped syncing, it says in one line.
  *
- * Deterministic and free: bounded queries, no model, no network.
+ * Free: bounded queries, no model call and no network here.
  */
 import type { Engine } from "../engine/interface.ts";
 import type { ChatOwnerAccess } from "../chat/chat-access.ts";
@@ -38,6 +43,7 @@ import { closedPageSlugs } from "../owner-only.ts";
 import { ownerMemberId } from "../brain-owner.ts";
 import { andFolderPage, andFolderSlug } from "../folder-access.ts";
 import { andSourceScope, type SourceScope } from "../source-scope.ts";
+import { modelReadablePageSql } from "../model-read-opt-out.ts";
 import { addDays, localDateTime, localDayStart } from "../daemons/cron.ts";
 import { allDayEventSql, digestLoops, LOOPS_MAX_SYNC_AGE_HOURS, notDiaryPageSql, REOPENED_REASON, syncFreshness, type DigestLoopRow } from "../loops/store.ts";
 import { providerName } from "../connectors/revocations.ts";
@@ -47,6 +53,7 @@ import { holderSql } from "../speaker-owner.ts";
 import { replyJudgeActive, replyJudgeEnabled } from "../loops/daemon.ts";
 import { shownReason } from "../loops/reply-judge.ts";
 import { isLoopSignals, type CalendarLoopSignals } from "../loops/signals.ts";
+import { adviceToShow, type AdviceItem } from "./advice-store.ts";
 import { cutText, TELEGRAM_MESSAGE_MAX } from "../telegram/reply.ts";
 
 /** Calendar events listed; the rest is counted. */
@@ -82,6 +89,8 @@ export interface DigestEvent {
   allDay: boolean;
   title: string;
   organizer: string | null;
+  /** What to have ready for it, in the advice's words. */
+  prep?: string;
 }
 
 export interface DigestLoop {
@@ -108,9 +117,13 @@ export interface DigestLoop {
   reason?: string | null;
   /** The reply judge has not checked it and cannot now. */
   unchecked?: boolean;
+  /** The advice's words for it, when it is one of the things to do first. */
+  advice?: Pick<AdviceItem, "do" | "why" | "minutes">;
 }
 
 export interface DigestData {
+  /** What to do first today, chosen by the morning advice; in none of the lists and totals below. */
+  first?: DigestLoop[];
   events: DigestEvent[];
   eventsTotal: number;
   promises: DigestLoop[];
@@ -147,7 +160,7 @@ export function ownerAttends(s: CalendarLoopSignals): boolean {
  * reader's day, an all-day one by its date, whatever the time zone.
  */
 async function todaysEvents(
-  engine: Engine, scope: SourceScope, date: string, from: string, to: string, excludeDiary: boolean, offset: number,
+  engine: Engine, scope: SourceScope, date: string, from: string, to: string, excludeDiary: boolean, offset: number, forModel: boolean,
 ): Promise<{ events: Array<DigestEvent & { slug: string; thread: string }>; full: boolean }> {
   const midnight = `${date}T00:00:00.000Z`;
   const params: unknown[] = [from < midnight ? from : midnight, from, to, midnight];
@@ -161,7 +174,7 @@ async function todaysEvents(
         AND (${today("t.signals->>'start'")}
              OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(
                           CASE WHEN jsonb_typeof(t.signals->'occurrences') = 'array' THEN t.signals->'occurrences' ELSE '[]'::jsonb END) AS o(at)
-                         WHERE ${today("o.at")}))${excludeDiary ? ` AND ${notDiaryPageSql("p")}` : ""}${andSourceScope("t.source_id", scope, params)}${andFolderSlug("t.source_id", "t.page_slug")}${andFolderPage("t.page_slug")}
+                         WHERE ${today("o.at")}))${excludeDiary ? ` AND ${notDiaryPageSql("p")}` : ""}${forModel ? ` AND ${modelReadablePageSql("p")}` : ""}${andSourceScope("t.source_id", scope, params)}${andFolderSlug("t.source_id", "t.page_slug")}${andFolderPage("t.page_slug")}
       ORDER BY t.thread_ref, t.page_slug
       LIMIT ${PAGE_ROWS} OFFSET ${Math.max(0, Math.trunc(offset))}`,
     params,
@@ -176,6 +189,27 @@ async function todaysEvents(
     events.push({ at, allDay, title: s.title, organizer: s.organizerMine ? null : s.organizer, slug: row.page_slug, thread: row.thread_ref });
   }
   return { events, full: r.rows.length === PAGE_ROWS };
+}
+
+/** A day's event with its thread's reference, which every account's copy of it shares. */
+export type DayEvent = DigestEvent & { thread: string };
+
+/**
+ * The events of local day `date` in `tz` that the holder of `access` may see,
+ * all-day ones first, then by start; `forModel` leaves out pages no model may
+ * read. Runs under the isolation its caller entered.
+ */
+export async function dayEvents(engine: Engine, access: ChatOwnerAccess, scope: SourceScope, date: string, tz: string, forModel = false): Promise<DayEvent[]> {
+  const [from, to] = dayWindow(date, tz);
+  // One event per thread (an event two accounts see is one), from the first page of it this reader may see.
+  const byThread = new Map<string, DayEvent>();
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const { events, full } = await todaysEvents(engine, scope, date, from, to, access.remote, page * PAGE_ROWS, forModel);
+    const closed = await closedPageSlugs(engine, events.map(e => e.slug), access.remote);
+    for (const { slug, ...ev } of events) if (!closed.has(slug) && !byThread.has(ev.thread)) byThread.set(ev.thread, ev);
+    if (!full) break;
+  }
+  return [...byThread.values()].sort((a, b) => Number(b.allDay) - Number(a.allDay) || a.at.localeCompare(b.at) || a.title.localeCompare(b.title));
 }
 
 /**
@@ -222,19 +256,15 @@ export async function readDigest(
   const now = opts.now ?? new Date();
   // A promise read out of a conversation is its source's person's own: the reader's digest lists only theirs.
   const reader = opts.reader === undefined ? undefined : { member: opts.reader, ownerMember: opts.reader === null ? await ownerMemberId(engine) : null };
+  const advice = opts.reader === undefined ? null : await adviceToShow(engine, opts.reader, date).catch((e: unknown) => {
+    // The day's lists matter more than the advice on top of them.
+    console.error(`[digest] advice: ${e instanceof Error ? e.name : "error"}`);
+    return null;
+  });
   return runWithIsolation(access.isolation, access.folder, async () => {
     const scope = access.readSources;
     const [from, to] = dayWindow(date, tz);
-    // One event per thread (an event two accounts see is one), from the first page of it this reader may see.
-    const byThread = new Map<string, DigestEvent & { slug: string }>();
-    for (let page = 0; page < MAX_PAGES; page++) {
-      const { events, full } = await todaysEvents(engine, scope, date, from, to, access.remote, page * PAGE_ROWS);
-      const closed = await closedPageSlugs(engine, events.map(e => e.slug), access.remote);
-      for (const { thread, ...ev } of events) if (!closed.has(ev.slug) && !byThread.has(thread)) byThread.set(thread, ev);
-      if (!full) break;
-    }
-    const shownEvents = [...byThread.values()]
-      .sort((a, b) => Number(b.allDay) - Number(a.allDay) || a.at.localeCompare(b.at) || a.title.localeCompare(b.title));
+    const shownEvents = await dayEvents(engine, access, scope, date, tz);
 
     const loops = new Map<number, DigestLoopRow>();
     const remindWindows = REMIND_AFTER_DAYS.map(d => dayWindow(addDays(date, -d), tz));
@@ -242,7 +272,7 @@ export async function readDigest(
       const offset = page * PAGE_ROWS;
       const rows = await digestLoops(engine, scope, { cap: PAGE_ROWS, offset, remindWindows, excludeDiary: access.remote, judged, ...(reader ? { reader, ask: { now, since: from } } : {}) });
       const closed = await closedPageSlugs(engine, rows.map(l => l.page_slug).filter((s): s is string => s !== null), access.remote);
-      for (const l of rows) if (l.page_slug === null || !closed.has(l.page_slug)) loops.set(l.id, l);
+      for (const l of rows) if ((l.page_slug === null || !closed.has(l.page_slug)) && !advice?.covered.has(l.id)) loops.set(l.id, l);
       if (!rows.some(l => l.rank === offset + PAGE_ROWS)) break;
     }
     // An unchecked loop waits for the judge only where the judge can still ask; elsewhere, and where its last call
@@ -276,7 +306,11 @@ export async function readDigest(
       ...(returned(l) ? { postponed: true } : {}),
     });
     return {
-      events: shownEvents.map(({ slug: _slug, ...e }) => e),
+      ...(advice === null || advice.items.length === 0 ? {} : { first: advice.items.map(({ loop: l, do: what, why, minutes }): DigestLoop => ({
+        id: l.id, sourceId: l.source_id, summary: l.summary, counterparty: l.counterparty, loopType: l.loop_type, openedAt: l.opened_at, saidAt: l.last_activity_at,
+        dueAt: l.due_at, dueIsDate: l.kind !== "calendar", remind: false, advice: { do: what, why, minutes },
+      })) }),
+      events: shownEvents.map(({ thread, ...e }) => (advice?.prep.has(thread) ? { ...e, prep: advice.prep.get(thread)! } : e)),
       eventsTotal: shownEvents.length,
       promises: promises.kept.map(toLoop),
       promisesTotal: promises.total,
@@ -315,23 +349,25 @@ function daysUntil(day: string, date: string): number {
 const REASON_SHOWN = 80;
 
 /**
- * The items a digest lists, in its order: promises (due by today or put off
+ * The items a digest lists, in its order: what to do first, then promises (due by today or put off
  * till today first, then reminders), what waits on you, then the promises it asks about. At most
  * DIGEST_ITEMS in all. One place is kept for a question, so a full list never
  * lets a promise go unasked; more take only the room the others leave. Their place in this list, from 1, is the number the text gives them.
  */
-export function shownLoops(data: DigestData): { promises: DigestLoop[]; waiting: DigestLoop[]; ask: DigestLoop[] } {
-  const first = (p: DigestLoop) => (p.dueNow || p.postponed ? 0 : p.remind ? 1 : 2);
-  const room = DIGEST_ITEMS - ((data.ask ?? []).length > 0 ? 1 : 0);
-  const waiting = data.waiting.slice(0, Math.max(WAITING_MIN, room - data.promises.length));
-  const promises = [...data.promises].sort((a, b) => first(a) - first(b)).slice(0, room - waiting.length);
-  return { promises, waiting, ask: (data.ask ?? []).slice(0, Math.min(DIGEST_ASKS, DIGEST_ITEMS - waiting.length - promises.length)) };
+export function shownLoops(data: DigestData): { first: DigestLoop[]; promises: DigestLoop[]; waiting: DigestLoop[]; ask: DigestLoop[] } {
+  const first = (data.first ?? []).slice(0, DIGEST_ITEMS);
+  const places = DIGEST_ITEMS - first.length;
+  const order = (p: DigestLoop) => (p.dueNow || p.postponed ? 0 : p.remind ? 1 : 2);
+  const room = Math.max(0, places - ((data.ask ?? []).length > 0 ? 1 : 0));
+  const waiting = data.waiting.slice(0, Math.min(room, Math.max(WAITING_MIN, room - data.promises.length)));
+  const promises = [...data.promises].sort((a, b) => order(a) - order(b)).slice(0, room - waiting.length);
+  return { first, promises, waiting, ask: (data.ask ?? []).slice(0, Math.min(DIGEST_ASKS, places - waiting.length - promises.length)) };
 }
 
 /** The numbered items of a digest, item 1 first; the ids the delivery record keeps. */
 export function digestItemLoops(data: DigestData): DigestLoop[] {
   const shown = shownLoops(data);
-  return [...shown.promises, ...shown.waiting, ...shown.ask];
+  return [...shown.first, ...shown.promises, ...shown.waiting, ...shown.ask];
 }
 
 /**
@@ -411,9 +447,9 @@ export interface DigestView {
   empty: boolean;
   /** "3 things wait for you · 2 meetings" (after "Good morning."). */
   headline: string;
-  /** Your promises, Waiting on you, Still open?: the ones with something in them, in this order, before the calendar. */
+  /** Do first today, Your promises, Waiting on you, Still open?: the ones with something in them, in this order, before the calendar. */
   lists: DigestList[];
-  events: { lines: Array<{ time: string; title: string; organizer: string | null }>; more: number } | null;
+  events: { lines: Array<{ time: string; title: string; organizer: string | null; prep: string | null }>; more: number } | null;
   /** Italic lines at the end: items not checked yet, what may be missing. */
   notes: string[];
 }
@@ -424,13 +460,21 @@ export const closingLine = (v: Pick<DigestView, "weekday">) => `That's everythin
 
 /** One numbered item's view: its title (bold name and subject, or the summary) and its italic line. */
 function itemView(n: number, l: DigestLoop, date: string, tz: string, asks = false): DigestItemView {
-  const parts = itemParts(l);
-  const said = dayMonth(localDateTime(new Date(l.saidAt ?? l.openedAt), tz).date);
+  const parts = l.advice ? null : itemParts(l);
+  const saidDay = localDateTime(new Date(l.saidAt ?? l.openedAt), tz).date;
+  // "since 14 Mar" of last year would read as a few weeks ago.
+  const said = `${dayMonth(saidDay)}${saidDay.slice(0, 4) === date.slice(0, 4) || daysUntil(date, saidDay) < 180 ? "" : ` ${saidDay.slice(0, 4)}`}`;
   let when = asks ? `you said it on ${said}` : `since ${said}`;
   if (l.dueAt !== null) {
     const dueDay = l.dueIsDate ? l.dueAt.slice(0, 10) : localDateTime(new Date(l.dueAt), tz).date;
     const d = daysUntil(dueDay, date);
     when = `${d < 0 ? "was due" : "due"} ${d === 0 ? "today" : d === 1 ? "tomorrow" : d > 1 && d < 7 ? weekdayOf(dueDay) : dayMonth(dueDay)}`;
+  }
+  if (l.advice) {
+    return {
+      n, loop: l, name: null, text: oneLine(l.advice.do),
+      meta: [oneLine(l.advice.why), when, l.advice.minutes === null ? null : `about ${l.advice.minutes} min`].filter((s) => s !== null).join(" · "),
+    };
   }
   const reason = l.postponed ? "you asked to see it again" : shownReasonText(l.reason) ?? (l.loopType === "rsvp_owed" ? "asks for your answer" : null);
   return {
@@ -459,12 +503,15 @@ export function digestView(data: DigestData, date: string, tz: string): DigestVi
   const things = data.promisesTotal + data.waitingTotal;
   const shown = shownLoops(data);
   const gapLines = gapNotes(data, tz);
-  const empty = data.events.length === 0 && shown.promises.length + shown.waiting.length + shown.ask.length === 0 && unchecked === 0 && gapLines.length === 0;
+  const empty = data.events.length === 0 && shown.first.length + shown.promises.length + shown.waiting.length + shown.ask.length === 0 && unchecked === 0 && gapLines.length === 0;
   const counts: string[] = [];
   // Only what the judge (or the owner) stands behind "waits"; an unchecked item "may".
   const sure = things - (data.notChecked ?? 0);
   const may = (data.notChecked ?? 0) + (sure > 0 ? 0 : unchecked);
-  counts.push(sure > 0 ? `${sure} thing${sure === 1 ? " waits" : "s wait"} for you${may > 0 ? `, ${may} more may` : ""}`
+  const first = shown.first.length;
+  if (first > 0) counts.push(`${first} thing${first === 1 ? "" : "s"} to do first`);
+  if (first > 0 && things > 0) counts.push(`${things} more on your list`);
+  if (first === 0) counts.push(sure > 0 ? `${sure} thing${sure === 1 ? " waits" : "s wait"} for you${may > 0 ? `, ${may} more may` : ""}`
     : may > 0 ? `${may} thing${may === 1 ? "" : "s"} may wait for you` : "Nothing waits for you");
   if (shown.ask.length > 0) counts.push(`${shown.ask.length} to confirm`);
   if (data.eventsTotal > 0) counts.push(`${data.eventsTotal} meeting${data.eventsTotal === 1 ? "" : "s"}`);
@@ -478,16 +525,17 @@ export function digestView(data: DigestData, date: string, tz: string): DigestVi
     weekday, dateLine, empty,
     headline: empty ? EMPTY_HEADLINE : counts.join(" · "),
     lists: [
+      ...list("🎯", "Do first today", shown.first, shown.first.length),
       ...list("🤝", "Your promises", shown.promises, data.promisesTotal),
       ...list("✉️", "Waiting on you", shown.waiting, data.waitingTotal),
       ...list("❓", "Still open?", shown.ask, shown.ask.length, `No answer: ${shown.ask.length === 1 ? "this leaves" : "these leave"} the list in ${ASK_WAIT_DAYS} days.`),
     ],
     events: shownEvents.length === 0 ? null : {
-      lines: shownEvents.map(e => ({ time: e.allDay ? "All day" : localDateTime(new Date(e.at), tz).clock, title: oneLine(e.title), organizer: e.organizer ? oneLine(e.organizer) : null })),
+      lines: shownEvents.map(e => ({ time: e.allDay ? "All day" : localDateTime(new Date(e.at), tz).clock, title: oneLine(e.title), organizer: e.organizer ? oneLine(e.organizer) : null, prep: e.prep ? oneLine(e.prep) : null })),
       more: Math.max(0, data.eventsTotal - shownEvents.length),
     },
     notes: [
-      ...(unchecked === 0 ? [] : [things > 0
+      ...(unchecked === 0 ? [] : [things + shown.first.length > 0
         ? `Plus ${unchecked} more I haven't checked yet.`
         : `${unchecked} thing${unchecked === 1 ? "" : "s"} I haven't checked yet.`]),
       ...gapLines,
@@ -525,7 +573,7 @@ export function formatDigest(data: DigestData, date: string, tz: string): string
   }
   if (v.events) {
     blocks.push("", "<b>📅 Today</b>");
-    for (const e of v.events.lines) blocks.push(`${e.time}  ${escapeHtml(e.title)}${e.organizer ? ` · ${escapeHtml(e.organizer)}` : ""}`);
+    for (const e of v.events.lines) blocks.push(`${e.time}  ${escapeHtml(e.title)}${e.organizer ? ` · ${escapeHtml(e.organizer)}` : ""}${e.prep ? `\n<i>→ ${escapeHtml(e.prep)}</i>` : ""}`);
     more(v.events.more);
   }
   if (v.notes.length > 0) blocks.push("", ...v.notes.map(n => `<i>${escapeHtml(n)}</i>`));
@@ -544,5 +592,5 @@ export function formatDigest(data: DigestData, date: string, tz: string): string
 
 /** Items a digest names, for the delivery record. */
 export function digestItems(data: DigestData): number {
-  return data.eventsTotal + data.promisesTotal + data.waitingTotal + shownLoops(data).ask.length;
+  return (data.first ?? []).length + data.eventsTotal + data.promisesTotal + data.waitingTotal + shownLoops(data).ask.length;
 }

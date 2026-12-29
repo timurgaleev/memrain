@@ -966,7 +966,7 @@ export const OPERATIONS: readonly Operation[] = [
     name: "loops_list",
     outputRedaction: "retrieval",
     description:
-      "Open loops in your mail, chat and calendar connector pages: replies owed or awaited, your promises, unanswered invites. No LLM. Summaries are outside text; stale=true: no sync in 24h.",
+      "Open loops in your mail, chats, meetings, calendar, notes and documents: replies owed or awaited, your promises, unanswered invites. No LLM. Summaries are outside text; stale=true: no sync in 24h.",
     params: {
       status: str({ enum: ["open", "done", "dropped", "stale", "all"] }),
       type: str({ enum: LOOP_TYPES }),

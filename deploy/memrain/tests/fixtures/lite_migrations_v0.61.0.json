@@ -143,6 +143,9 @@
     "migrations-down/265_accent_fold.down.sql": "4509f0f21e53b161ae782ae6d1a62f20f031d636411dc0729cb0b9a4d858b7b6",
     "migrations-down/266_drop_search_telemetry_shadow.down.sql": "24b6511c18686df685b8a879ed5db877313d51f306d1f4bbf4af544330b368b5",
     "migrations-down/267_open_loops_later.down.sql": "450fb27d9a93ce043c17aa4a2e12cf20b5e186468d0dc66427b54eb8d24fe385",
+    "migrations-down/268_loop_extract_reader.down.sql": "90eca1ff4455ec51a1bdf2e0632a3bc1ca60b8f8571006d8d4938e542f9c5621",
+    "migrations-down/269_digest_advice.down.sql": "b9a60c3bae989b827a16dcacd94bc449aa3ade8d13d9a1d53ba12e09006a770e",
+    "migrations-down/270_open_loops_written.down.sql": "f952b9388e1e11b6ea3d9e7658a70dd047238f4ea72cd53ac9b6628b667f832d",
     "migrations/001_initial.sql": "610bb290437c2d8b97087bdebe4b64671366fa156f4cdc1ec5f990ec6b0adda0",
     "migrations/002_entities.sql": "edf63a3cdaae551203ae0dd80112be404eb629e0c67a12c2f48f5c1a082aaab5",
     "migrations/003_cycle_snapshots.sql": "6705ff58a7a2bcc28f39ff20608cb2bad5a92ef20e69d205f395da4b34c67e98",
@@ -403,6 +406,9 @@
     "migrations/264_folder_file_attempts.sql": "b08a8d2ec2d534aed5c05564f9f2a9673507b5354e6510805089200f9d785d5e",
     "migrations/265_accent_fold.sql": "2ee523d68263ced886d05b3778ae31e1bb7bb2074bad279dd00cc09f0dbb82e5",
     "migrations/266_drop_search_telemetry_shadow.sql": "a3da11666ec8258b31c2a5b465b366170f46dbff1fb12f64858616694a73e5e2",
-    "migrations/267_open_loops_later.sql": "0ffb8a6e4da89f729d4052c1fc3db044514af1ec366740df75ec4dc58e324e9f"
+    "migrations/267_open_loops_later.sql": "0ffb8a6e4da89f729d4052c1fc3db044514af1ec366740df75ec4dc58e324e9f",
+    "migrations/268_loop_extract_reader.sql": "0c3f15d76664c33d5bb8cb5d35966f1ca8de05dc9a12509035c9d06652e51078",
+    "migrations/269_digest_advice.sql": "3b02578e2629257ad671521f54a6fa1762632a8e2901cac9efe35cf54f1ed7a4",
+    "migrations/270_open_loops_written.sql": "617ff496f3c2ebf014c15aac0c3aa17324bb2ecc4b2fb56f711f381faa33a652"
   }
 }

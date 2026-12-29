@@ -254,6 +254,19 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect((await e.query(`SELECT status FROM open_loops WHERE id = $1`, [ownerLoop])).rows).toEqual([{ status: "open" }]);
   });
 
+  it("switches what to do first and its language, and says whether the brain writes it", async () => {
+    // Value: protects=model-written advice being the reader's own choice; fails_when=one change moves the other, or a
+    // malformed body is saved; why_new=the switch is new; seam=none
+    const mine = async () => (await admin("/admin/api/digest/advice")).json();
+    expect(await mine()).toEqual({ available: false, on: true, language: null });
+    for (const bad of [{}, { on: "yes" }, { language: "deutsch" }, { language: "../" }]) {
+      expect((await admin("/admin/api/digest/advice", bad)).status).toBe(400);
+    }
+    expect(await (await admin("/admin/api/digest/advice", { language: "ru" })).json()).toEqual({ available: false, on: true, language: "ru" });
+    expect(await (await admin("/admin/api/digest/advice", { on: false })).json()).toEqual({ available: false, on: false, language: "ru" });
+    expect(await mine()).toEqual({ available: false, on: false, language: "ru" });
+  });
+
   it("email: the unsubscribe link pauses through this store, refusals are counted by the email transport only", async () => {
     const saved = process.env.MEMRAIN_CONNECTOR_KEK;
     process.env.MEMRAIN_CONNECTOR_KEK = ENV.MEMRAIN_CONNECTOR_KEK;

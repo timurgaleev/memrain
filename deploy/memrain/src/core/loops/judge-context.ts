@@ -155,7 +155,7 @@ export function snippetAround(body: string, terms: readonly string[], max: numbe
 }
 
 /** When what a page tells happened, as far as its importer says; a page typed or noted here is as old as its creation. */
-const EVENT_AT_SQL = `COALESCE(${truthTs("p", "last_activity_at")}, ${truthTs("p", "voicenotes_event_at")},
+export const EVENT_AT_SQL = `COALESCE(${truthTs("p", "last_activity_at")}, ${truthTs("p", "voicenotes_event_at")},
   CASE WHEN p.compiled_truth->>'origin' = 'connector' THEN NULL ELSE p.created_at END)`;
 
 interface MentionRow {

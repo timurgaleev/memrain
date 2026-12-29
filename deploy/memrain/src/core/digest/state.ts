@@ -8,7 +8,8 @@
 import type { Engine } from "../engine/interface.ts";
 import { envSwitches, readControlsFor, resolveControl, type DaemonControlRow } from "../daemons/controls.ts";
 import { nextFire, parseCron } from "../daemons/cron.ts";
-import { DIGEST_DAEMON, digestCron, digestFeatureOn, digestTimeZone, digestWanted, recipientKey } from "./daemon.ts";
+import { brainDailyCapUsd } from "../budget.ts";
+import { adviceFeatureOn, DIGEST_ADVICE_DAEMON, DIGEST_DAEMON, digestCron, digestFeatureOn, digestTimeZone, digestWanted, recipientKey } from "./daemon.ts";
 import { emailTransportConfigured } from "./email-transport.ts";
 import { httpsOrigin } from "../email/unsubscribe.ts";
 
@@ -106,6 +107,14 @@ export async function digestBlocker(engine: Engine, memberId: string | null, env
     // With no bot set up the owner has no switch, only destinations to add (OWNER_DIGEST_SQL).
     || (memberId === null && (await engine.query(`SELECT 1 FROM telegram_bot WHERE id = 1`)).rows.length === 0);
   return firstBlocker({ recipient, wanted, to: await reach(engine, memberId, env) }, await readControlsFor(engine, DIGEST_DAEMON.name, recipient), env);
+}
+
+/** The brain writes the morning advice for this person when they want it: the feature, its task and a daily limit are on. */
+export async function adviceRuns(engine: Engine, recipient: string, env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+  const sw = envSwitches(env);
+  if (!adviceFeatureOn(env) || !sw.on || sw.disabled.has(DIGEST_ADVICE_DAEMON.name) || brainDailyCapUsd(env) === null) return false;
+  const ctl = resolveControl(await readControlsFor(engine, DIGEST_ADVICE_DAEMON.name, recipient), DIGEST_ADVICE_DAEMON.name, recipient);
+  return (ctl.enabled ?? DIGEST_ADVICE_DAEMON.defaultEnabled) && ctl.pausedBy === null;
 }
 
 /** The first thing that stops one person's digest, from what a page already read about them and the digest's control rows. */

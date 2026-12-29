@@ -82,7 +82,7 @@ const featureRows = () => [
   settingRow({ key: "MEMRAIN_CHAT_SHARE", label: "Chat share", default: "off (=1 on)", domain: "chat" }),
   settingRow({ key: "MEMRAIN_SEARCH_MODE", label: "Search mode", type: "string", default: "conservative", domain: "search", risk: "step_up", paid: true }),
   settingRow({ key: "MEMRAIN_DIGEST", label: "Digest", default: "off (=1 on)", domain: "cycle", origin: "env", value: "1", locked: true, lockReason: "environment" }),
-  ...["LOOPS_REPLY_JUDGE", "CONTEXTUAL_LLM", "FACTS_EXTRACTION", "DEEP_SYNTH", "REFLECTIONS", "PATTERNS", "DRIFT", "ENRICH_THIN", "AUTO_THINK", "AUTO_CHRONICLE", "AGENT_ENABLED"]
+  ...["DIGEST_ADVICE", "LOOPS_REPLY_JUDGE", "CONTEXTUAL_LLM", "FACTS_EXTRACTION", "DEEP_SYNTH", "REFLECTIONS", "PATTERNS", "DRIFT", "ENRICH_THIN", "AUTO_THINK", "AUTO_CHRONICLE", "AGENT_ENABLED"]
     .map((k) => settingRow({ key: `MEMRAIN_${k}`, label: k, default: "off (=1 on)", domain: "facts", risk: "step_up", paid: true })),
   settingRow({ key: "MEMRAIN_CHAT_ANSWER_MAX_USD", label: "Chat answer max", type: "string", default: "0.02", domain: "chat", risk: "step_up" }),
   settingRow({ key: "MEMRAIN_DIGEST_TIME", label: "Digest time", type: "string", default: "07:00", domain: "cycle", apply: "live" }),
@@ -91,7 +91,8 @@ const featureRows = () => [
   settingRow({ key: "MEMRAIN_QUIET_HOURS", label: "Quiet hours", type: "string", default: "06:00-08:00", domain: "cycle", apply: "live" }),
   settingRow({ key: "MEMRAIN_LOOPS_EXTRACT", label: "Promises and to-dos from conversations", default: "off (=1 on)", domain: "facts", risk: "step_up", paid: true }),
   settingRow({ key: "MEMRAIN_LOOPS_EXTRACT_MAIL", label: "Promises and to-dos: mail", default: "on (=0 off)", domain: "facts" }),
-  ...["MEETINGS", "VOICE", "CHATS"].map((k) => settingRow({ key: `MEMRAIN_LOOPS_EXTRACT_${k}`, label: `Promises and to-dos: ${k}`, default: "off (=1 on)", domain: "facts" })),
+  ...["MEETINGS", "VOICE", "CHATS", "NOTES", "FILES"].map((k) => settingRow({ key: `MEMRAIN_LOOPS_EXTRACT_${k}`, label: `Promises and to-dos: ${k}`, default: "off (=1 on)", domain: "facts" })),
+  settingRow({ key: "MEMRAIN_LOOPS_EXTRACT_DAYS", label: "How far back to look for promises (days)", type: "int", default: "30", domain: "facts" }),
   settingRow({ key: "MEMRAIN_LOOPS_FRESH_DAYS", label: "Keep promises for (days)", type: "int", default: "7", domain: "facts" }),
   settingRow({ key: "MEMRAIN_CONNECTOR_PRIVATE_SENDERS", label: "Private senders", type: "string", default: "unset", domain: "connectors", value: "doctor@example.test @bank.example.test", origin: "db", dbValue: "doctor@example.test @bank.example.test" }),
   ...["MAIL", "CHAT", "CALENDAR", "MEETING", "FILE"].map((k) => settingRow({ key: `MEMRAIN_CONNECTOR_RETENTION_DAYS_${k}`, label: `Keep ${k}`, type: "int", default: "0", domain: "connectors", risk: "step_up" })),
@@ -168,6 +169,8 @@ const digestTo = () => ({
   email: null as { id: number; address: string; state: string; last_error: string | null } | null, email_configured: true,
 });
 let digestState = digestTo();
+// Your own part of Features -> What to do first, and what the page sent.
+const ownAdvice = { state: { available: true, on: true, language: null as string | null }, posts: [] as object[] };
 const server = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
@@ -176,6 +179,14 @@ const server = Bun.serve({
     const file = built.get(path);
     if (file) return new Response(file, { headers: { "Content-Type": file.type } });
     if (path.startsWith("/admin/api/digest/item/")) return Response.json({ item: digestItem });
+    if (path === "/admin/api/digest/advice") {
+      if (request.method === "POST") {
+        const change = await request.json() as object;
+        ownAdvice.posts.push(change);
+        Object.assign(ownAdvice.state, change);
+      }
+      return Response.json(ownAdvice.state);
+    }
     if (path.startsWith("/admin/api/digest/destinations")) {
       if (request.method === "POST") {
         const b = await request.json() as { channel_id?: number; on?: boolean; address?: string | null };
@@ -2602,7 +2613,7 @@ try {
         if (item.kind !== "choice") assert.equal(await control.getAttribute("aria-pressed"), wasOn ? "false" : "true");
       }
     }
-    assert.equal(clicked, 32, "every switch the fixture can flip was tried");
+    assert.equal(clicked, 35, "every switch the fixture can flip was tried");
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= 1280), true);
   }, { before: () => { resetSettings(true, true); automation.reset(scenario()); } });
   await check("Morning digest: Send to lists chat, channels and email, ticks one, saves an address and fits a phone", "features&tour=1", async (page) => {
@@ -2623,6 +2634,27 @@ try {
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= 375), true, "no sideways scroll on a 375 px phone");
     if (shots !== "") await card.screenshot({ path: join(shots, "digest-send-to-mobile.png") });
   }, { before: () => { digestState = digestTo(); resetSettings(true, true); automation.reset(scenario()); } });
+  await check("What to do first: switched on, given a language, and left out of the digest without switching it off", "features&tour=1", async (page) => {
+    const card = page.locator(".feature-card").filter({ has: page.getByRole("heading", { name: "What to do first", exact: true }) });
+    assert.equal(await card.getByLabel("In my digest").count(), 0, "no choice of your own while it is off");
+    await card.getByRole("button", { name: "What to do first", exact: true }).click();
+    await posted(1);
+    await settled(page);
+    assert.equal(await card.getByLabel("In my digest").isChecked(), true);
+    await card.getByLabel("Language of what to do first").selectOption({ label: "In Russian" });
+    await page.waitForFunction(() => ![...document.querySelectorAll<HTMLSelectElement>(".feature-card select")].some((x) => x.disabled));
+    assert.deepEqual(ownAdvice.posts, [{ language: "ru" }]);
+    if (shots !== "") await card.screenshot({ path: join(shots, "advice-owner-desktop.png") });
+    const promises = page.locator(".feature-card").filter({ has: page.getByRole("heading", { name: "Promises and to-dos from conversations", exact: true }) });
+    if (shots !== "") await promises.screenshot({ path: join(shots, "advice-promises-desktop.png") });
+    await page.setViewportSize({ width: 375, height: 900 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= 375), true, "no sideways scroll on a 375 px phone");
+    if (shots !== "") await card.screenshot({ path: join(shots, "advice-owner-mobile.png") });
+    if (shots !== "") await promises.screenshot({ path: join(shots, "advice-promises-mobile.png") });
+    await card.getByLabel("In my digest").click();
+    await page.waitForFunction(() => document.querySelector('[aria-label="Language of what to do first"]') === null);
+    assert.deepEqual(ownAdvice.posts.at(-1), { on: false });
+  }, { before: () => { ownAdvice.state = { available: true, on: true, language: null }; ownAdvice.posts = []; digestState = digestTo(); resetSettings(true, true); automation.reset(scenario()); } });
   const digestOff = () => {
     const st = scenario();
     const d = st.daemons as { digest: object };

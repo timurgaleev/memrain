@@ -975,6 +975,7 @@ const DAEMON_LABELS: Record<string, string> = {
   loops_extract: "Find promises and to-dos in mail and conversations",
   notifications: "Send alerts",
   digest: "Morning digest",
+  digest_advice: "Choose what to do first",
   dedupe_auto: "Merge duplicate people",
   folder_sync: "Sync watched folders",
   published_works: "Fetch your published works",

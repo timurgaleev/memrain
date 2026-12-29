@@ -118,6 +118,8 @@ Do not open these again without a new reason.
 - **Search:** `jit = off` on search statements (no such case measured); a date boost on top of the date filter, and demoting thin contact pages (each needs a paired eval first); a query-embedding cache; paging through every keyword match; page-level exclusions.
 - **Overview charts:** an index on `written_at` for `page_versions` and `entity_facts`. With 200,000 rows each it saved 6 to 77 ms of 101 to 524 ms.
 - **Secrets that came through a connector** stay in older versions of a page and are not scrubbed; one split across two messages stays too.
+- **What to do first:** the advice rechecks its promises before a digest shows it, not the later pages its words rest on. A page deleted or closed in the hour between the two can still be quoted once (`core/digest/advice-store.ts`).
+- **Items read from documents and mail:** only the advice lines strip links. The digest shows an item's own summary as written, links included, and does not name the document it came from (`core/digest/render.ts`).
 - **Write gate:** look-alike letters outside the folding maps, double-encoded text, and a habit described in one's own mail. The gate flags, the owner decides.
 - **Profile import and export; the learned note for an owner under folder rules.** Not asked for.
 - **Sign-in:** reuse of a refresh token inside the 60-second grace window does not revoke; a derived issuer only warns at start; open self-registration stays unlimited behind its warning name.

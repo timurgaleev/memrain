@@ -65,6 +65,8 @@ const PAGE_PHASES: readonly PagePhase[] = [
     where: `(p.type IN ${lit(CHRONICLE_TYPES)} OR ${CHRONICLE_PREFIXES.map(pre => `p.slug LIKE '${pre}%'`).join(" OR ")}) AND p.type <> '${CONNECTOR_PAGE_TYPES.calendar}'` },
   { phase: "reply_judge", switch: "MEMRAIN_LOOPS_REPLY_JUDGE",
     where: `EXISTS (SELECT 1 FROM open_loops l WHERE l.page_slug = p.slug AND l.source_id = p.source_id AND l.status = 'open' AND l.loop_type IN ('unanswered_inbound', 'rsvp_owed', 'commitment_owed_by_me', 'decision_pending') AND l.detector <> 'manual')` },
+  { phase: "digest_advice", switch: "MEMRAIN_DIGEST_ADVICE",
+    where: `EXISTS (SELECT 1 FROM open_loops l WHERE l.page_slug = p.slug AND l.source_id = p.source_id AND l.loop_type IN ('unanswered_inbound', 'rsvp_owed', 'commitment_owed_by_me', 'commitment_owed_to_me', 'decision_pending'))` },
 ];
 
 /** Phases that read documents (page mirrors and files) rather than pages: one count serves them all. */

@@ -15,7 +15,9 @@
  * set aside and can bring it back (set-aside.ts). A loop the owner brought back
  * (kept_at, migration 250) is left alone. One they postponed (snoozed_until,
  * migration 267) counts from the day it came back: listed for the window, then
- * asked about like any other. One set aside here comes back as of today when a newer revision of its page names it again.
+ * asked about like any other. One set aside here comes back as of today when a newer revision of its page, itself
+ * active within the window, names it again. One first read out of a page already past the window never opens: the
+ * extractor stores it set aside, with the same reason (extract.ts).
  *
  * A promise is not dropped without a word: one that names a person or a due
  * date and was made at most ASK_WITHIN_DAYS ago stays open until a delivered
@@ -34,6 +36,10 @@ import { handedToMemberSql, sourceHolder } from "../speaker-owner.ts";
 export const LOOPS_FRESH_DAYS_KEY = "MEMRAIN_LOOPS_FRESH_DAYS";
 export const DEFAULT_FRESH_DAYS = 7;
 export const MAX_FRESH_DAYS = 365;
+export const LOOPS_EXTRACT_DAYS_KEY = "MEMRAIN_LOOPS_EXTRACT_DAYS";
+/** How far back the extractor reads by default; an older mail thread is read only when the owner wrote in it. */
+export const LOOPS_EXTRACT_WINDOW_DAYS = 30;
+export const MAX_EXTRACT_DAYS = 3650;
 /** A due date this many days past still keeps a loop current. */
 export const DUE_GRACE_DAYS = 2;
 /** A promise older than this is set aside without asking: nobody wants last month's list back, one line a day. */
@@ -44,13 +50,20 @@ export const ASK_WAIT_DAYS = 3;
 export const FRESHNESS_LOOP_TYPES = ["commitment_owed_by_me", "commitment_owed_to_me", "decision_pending"] as const;
 const EXAMPLES_PER_GROUP = 3;
 
-/** The window in whole days: MEMRAIN_LOOPS_FRESH_DAYS when it is a day count from 1 to 365, else 7. */
-export function loopsFreshDays(env: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env): number {
-  const raw = (env[LOOPS_FRESH_DAYS_KEY] ?? "").trim();
-  if (!/^\d{1,3}$/.test(raw)) return DEFAULT_FRESH_DAYS;
+type Env = NodeJS.ProcessEnv | Record<string, string | undefined>;
+
+function dayCount(value: string | undefined, max: number, fallback: number): number {
+  const raw = (value ?? "").trim();
+  if (!/^\d{1,4}$/.test(raw)) return fallback;
   const n = Number(raw);
-  return n >= 1 && n <= MAX_FRESH_DAYS ? n : DEFAULT_FRESH_DAYS;
+  return n >= 1 && n <= max ? n : fallback;
 }
+
+/** The window in whole days: MEMRAIN_LOOPS_FRESH_DAYS when it is a day count from 1 to 365, else 7. */
+export const loopsFreshDays = (env: Env = process.env): number => dayCount(env[LOOPS_FRESH_DAYS_KEY], MAX_FRESH_DAYS, DEFAULT_FRESH_DAYS);
+
+/** How far back the extractor reads, in days: MEMRAIN_LOOPS_EXTRACT_DAYS when it is a day count from 1 to 3650, else 30. */
+export const loopsExtractDays = (env: Env = process.env): number => dayCount(env[LOOPS_EXTRACT_DAYS_KEY], MAX_EXTRACT_DAYS, LOOPS_EXTRACT_WINDOW_DAYS);
 
 /** The reason a freshness close stores, as the owner reads it. */
 export const staleReason = (days: number): string => `older than ${days} day${days === 1 ? "" : "s"} with no follow-up`;

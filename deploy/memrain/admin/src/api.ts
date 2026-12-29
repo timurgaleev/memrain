@@ -2,7 +2,7 @@ import { normalizeToolResponse, ToolError } from "./lib/tool-result.ts";
 import { expectOk, passkeyFetch, ApiError } from "./lib/passkey-fetch.ts";
 import type { ClientGrant, GrantSource } from "./components/ClientGrant.tsx";
 import type { SetAsideKind, SetAsidePage } from "./lib/set-aside.ts";
-import type { DigestDestinations, DigestItem } from "./admin-types.ts";
+import type { DigestAdvice, DigestDestinations, DigestItem } from "./admin-types.ts";
 import { rememberReturn } from "./lib/return-to.ts";
 
 const BASE = "";
@@ -132,6 +132,9 @@ export const api = {
     apiFetch("/admin/api/digest/destinations/channel", { method: "POST", body: JSON.stringify({ channel_id: channelId, on }) }),
   setDigestEmail: (address: string | null): Promise<DigestDestinations> =>
     apiFetch("/admin/api/digest/destinations/email", { method: "POST", body: JSON.stringify({ address }) }),
+  digestAdvice: (): Promise<DigestAdvice> => apiFetch("/admin/api/digest/advice"),
+  setDigestAdvice: (change: { on?: boolean; language?: string | null }): Promise<DigestAdvice> =>
+    apiFetch("/admin/api/digest/advice", { method: "POST", body: JSON.stringify(change) }),
   digestItem: (ref: string): Promise<{ item: DigestItem }> => apiFetch(`/admin/api/digest/item/${encodeURIComponent(ref)}`),
   actOnDigestItem: (ref: string, action: "done" | "not_needed" | "later" | "reopen", days?: number): Promise<{ item: DigestItem; result: string }> =>
     apiFetch(`/admin/api/digest/item/${encodeURIComponent(ref)}`, { method: "POST", body: JSON.stringify({ action, days }) }),

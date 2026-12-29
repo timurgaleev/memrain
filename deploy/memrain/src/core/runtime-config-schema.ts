@@ -8,7 +8,7 @@ import { parseJobQuota } from "./jobs/admission.ts";
 import { parsePublishedFeeds, PUBLISHED_FEEDS_ENV } from "./published-works-config.ts";
 import { parseDigestTime, validTimeZone } from "./digest/daemon.ts";
 import { parseQuietHours } from "./jobs/quiet-hours.ts";
-import { LOOPS_FRESH_DAYS_KEY, MAX_FRESH_DAYS } from "./loops/freshness.ts";
+import { LOOPS_EXTRACT_DAYS_KEY, LOOPS_FRESH_DAYS_KEY, MAX_EXTRACT_DAYS, MAX_FRESH_DAYS } from "./loops/freshness.ts";
 import { checkSmtpHost, checkSmtpUser, parseSmtpSecurity, smtpFromProblem } from "./email/config.ts";
 
 export type ConfigValueType = "flag" | "int" | "string";
@@ -125,6 +125,7 @@ export const CONFIG_KEY_TYPES: Readonly<Record<string, ConfigValueType>> = {
   MEMRAIN_DEEP_SYNTH_MAX_QUESTIONS: "int",
   MEMRAIN_DEPLOYMENT_IDENTITY: "string",
   MEMRAIN_DIGEST: "flag",
+  MEMRAIN_DIGEST_ADVICE: "flag",
   MEMRAIN_DIGEST_TIME: "string",
   MEMRAIN_DIGEST_TIMEZONE: "string",
   MEMRAIN_DOCTOR_JOB_WEDGE_SEC: "int",
@@ -231,8 +232,11 @@ export const CONFIG_KEY_TYPES: Readonly<Record<string, ConfigValueType>> = {
   MEMRAIN_LOG_REQUESTS: "flag",
   MEMRAIN_LOOPS_EXTRACT: "flag",
   MEMRAIN_LOOPS_EXTRACT_CHATS: "flag",
+  MEMRAIN_LOOPS_EXTRACT_DAYS: "int",
+  MEMRAIN_LOOPS_EXTRACT_FILES: "flag",
   MEMRAIN_LOOPS_EXTRACT_MAIL: "flag",
   MEMRAIN_LOOPS_EXTRACT_MEETINGS: "flag",
+  MEMRAIN_LOOPS_EXTRACT_NOTES: "flag",
   MEMRAIN_LOOPS_EXTRACT_VOICE: "flag",
   MEMRAIN_LOOPS_FRESH_DAYS: "int",
   MEMRAIN_LOOPS_REPLY_JUDGE: "flag",
@@ -440,8 +444,9 @@ export function validateConfigValue(key: string, value: string, force = false): 
     if (!/^[+-]?\d+$/.test(value.trim()) || !Number.isSafeInteger(n)) {
       return { ok: false, error: `${canon} requires a safe integer` };
     }
-    if (canon === LOOPS_FRESH_DAYS_KEY && (n < 1 || n > MAX_FRESH_DAYS)) {
-      return { ok: false, error: `${canon} takes a number of days from 1 to ${MAX_FRESH_DAYS}` };
+    const maxDays = canon === LOOPS_FRESH_DAYS_KEY ? MAX_FRESH_DAYS : canon === LOOPS_EXTRACT_DAYS_KEY ? MAX_EXTRACT_DAYS : null;
+    if (maxDays !== null && (n < 1 || n > maxDays)) {
+      return { ok: false, error: `${canon} takes a number of days from 1 to ${maxDays}` };
     }
     return { ok: true, value: String(n) };
   }

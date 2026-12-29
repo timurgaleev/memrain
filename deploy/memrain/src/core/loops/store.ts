@@ -471,13 +471,7 @@ export async function digestLoops(
     : "true";
   // The judge reads as the member holding the loop's source, else as the owner (judge-context.ts judgeReaderFor). Any
   // other reader gets no reason at all: it can rest on a page that reader can no longer see.
-  const mine = (() => {
-    if (!opts.reader) return "true";
-    params.push(opts.reader.member ?? opts.reader.ownerMember);
-    const holder = holderSql("l.source_id");
-    const unheld = opts.reader.member === null ? `(${holder} IS NULL AND NOT ${handedToMemberSql("l.source_id", `$${params.length}`)}) OR ` : "";
-    return `COALESCE(${unheld}${holder} = $${params.length}::text, false)`;
-  })();
+  const mine = opts.reader ? ownSourceSql("l.source_id", opts.reader, params) : "true";
   const judgedForReader = opts.reader?.member === null ? mine : "false";
   const { stale, askHere } = (() => {
     if (!opts.ask || !opts.reader) return { stale: "false", askHere: "false" };
@@ -522,7 +516,7 @@ export async function digestLoops(
 }
 
 /** A loop on a page, or drawn from a fact, follows that page's and fact's folder rules (core/folder-access.ts). */
-function loopFolderSql(alias: string): string {
+export function loopFolderSql(alias: string): string {
   return `${andFolderSlug(`${alias}.source_id`, `${alias}.page_slug`)}${andFolderPage(`${alias}.page_slug`)}${andFolderRow("fact", `${alias}.fact_id`)}`;
 }
 
@@ -659,6 +653,46 @@ export async function snoozeLoop(engine: Engine, scope: SourceScope, id: number,
     params,
   );
   return r.rows[0] ? withoutJudgeReason(toLoopRow(r.rows[0]), scope) : null;
+}
+
+/** The stored reason of a promise the morning advice put back on the list. */
+export const ADVISED_REASON = "brought up again by the morning advice";
+
+/** SQL: closed loop `l` (alias with its dot, or empty) is one the morning advice may bring back: Memrain set it aside, not its person. */
+export const adviceReopensSql = (l: string): string =>
+  `(${l}status IN ('stale', 'dropped') AND ${l}detector = 'llm_extract' AND ${l}closed_by IN ('staleness', 'not_reply_needed'))`;
+
+/**
+ * The morning advice tells its person to do this one today (core/digest/advice.ts).
+ * A promise or decision set aside as old or by the reply judge is open again,
+ * with the verdict `needed` for its current state, so the judge leaves it alone.
+ * asked_at counts the days until the freshness close takes it away, unless the
+ * advice names it again; kept_at stays, since its person said nothing. Null when
+ * it is neither open (and not postponed) nor closed that way, or out of scope.
+ */
+export async function reopenForAdvice(engine: Engine, scope: SourceScope, id: number): Promise<OpenLoopRow | null> {
+  const params: unknown[] = [id];
+  const shut = (value: string, column: string) => `${column} = CASE WHEN status <> 'open' THEN ${value} ELSE ${column} END`;
+  const r = await engine.query<Record<string, unknown>>(
+    `UPDATE open_loops SET status = 'open', closed_at = NULL, closed_by = NULL, asked_at = NOW(), updated_at = NOW(),
+            ${shut("'needed'", "reply_check")}, ${shut(replyCheckKeySql(""), "reply_check_key")},
+            ${shut(`'${ADVISED_REASON}'`, "reply_check_reason")}, ${shut("NOW()", "reply_checked_at")}
+      WHERE id = $1 AND ((status = 'open' AND NOT ${postponedSql("")}) OR ${adviceReopensSql("")})${andSourceScope("source_id", scope, params)}${loopFolderSql("open_loops")}
+      RETURNING ${LOOP_COLUMNS}`,
+    params,
+  );
+  return r.rows[0] ? toLoopRow(r.rows[0]) : null;
+}
+
+/**
+ * SQL: `source` is the reader's own: for the owner one nobody else holds or was
+ * handed. Adds one parameter to `params`.
+ */
+export function ownSourceSql(source: string, reader: { member: string | null; ownerMember: string | null }, params: unknown[]): string {
+  params.push(reader.member ?? reader.ownerMember);
+  const holder = holderSql(source);
+  const unheld = reader.member === null ? `(${holder} IS NULL AND NOT ${handedToMemberSql(source, `$${params.length}`)}) OR ` : "";
+  return `COALESCE(${unheld}${holder} = $${params.length}::text, false)`;
 }
 
 /**

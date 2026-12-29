@@ -23,6 +23,7 @@ import { purgeRequestLog } from "../request-log-retention.ts";
 import { purgeOldChat } from "../chat/store.ts";
 import { chatConfig } from "../chat/config.ts";
 import { purgeTelegram } from "../telegram/store.ts";
+import { purgeAdvice } from "../digest/advice-store.ts";
 import { purgeSettingsAudit } from "../settings-write.ts";
 import { purgeWriteGateRecords } from "../write-gate-row-holds.ts";
 import { OAuthProvider } from "../oauth-provider.ts";
@@ -49,6 +50,8 @@ export interface PurgeResult {
   purged_telegram_codes: number;
   purged_telegram_leases: number;
   purged_telegram_updates: number;
+  /** Morning advice (digest_advice) past its 60 days. */
+  purged_advice: number;
   /** settings_audit rows older than 180 days, beyond the newest 200. */
   purged_settings_audit: number;
   /** Decided write-gate holds and receipts older than 180 days that nothing open needs. */
@@ -105,6 +108,14 @@ export async function purgePhase(
   } catch (e) {
     errors.push(`telegram: ${e instanceof Error ? e.message : String(e)}`);
   }
+  // Old morning advice is a model's words about personal mail: it goes even when nobody gets advice any more.
+  let purged_advice = 0;
+  await phaseFenceCheck();
+  try {
+    purged_advice = await purgeAdvice(engine);
+  } catch (e) {
+    errors.push(`digest_advice: ${e instanceof Error ? e.message : String(e)}`);
+  }
   let purged_settings_audit = 0;
   await phaseFenceCheck();
   try {
@@ -142,6 +153,7 @@ export async function purgePhase(
     purged_telegram_codes: telegram.codes,
     purged_telegram_leases: telegram.leases,
     purged_telegram_updates: telegram.updates,
+    purged_advice,
     purged_settings_audit,
     purged_write_gate,
     purged_oauth_tokens,

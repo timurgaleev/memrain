@@ -146,10 +146,10 @@ export function guardFallback(key: string): string | null {
  * projectLiveSetting) instead of waiting for a restart.
  */
 const LIVE_KEYS = new Set([
-  PUBLISHED_FEEDS_ENV, "MEMRAIN_RERANK", "MEMRAIN_RERANK_PROVIDER", "MEMRAIN_DIGEST", "MEMRAIN_DIGEST_TIME", "MEMRAIN_DIGEST_TIMEZONE",
+  PUBLISHED_FEEDS_ENV, "MEMRAIN_RERANK", "MEMRAIN_RERANK_PROVIDER", "MEMRAIN_DIGEST", "MEMRAIN_DIGEST_ADVICE", "MEMRAIN_DIGEST_TIME", "MEMRAIN_DIGEST_TIMEZONE",
   "MEMRAIN_TIMEZONE", "MEMRAIN_QUIET_HOURS",
   "MEMRAIN_LOOPS_EXTRACT", "MEMRAIN_LOOPS_EXTRACT_MAIL", "MEMRAIN_LOOPS_EXTRACT_MEETINGS", "MEMRAIN_LOOPS_EXTRACT_VOICE", "MEMRAIN_LOOPS_EXTRACT_CHATS",
-  "MEMRAIN_LOOPS_FRESH_DAYS", "MEMRAIN_OWNER_NAMES",
+  "MEMRAIN_LOOPS_EXTRACT_NOTES", "MEMRAIN_LOOPS_EXTRACT_FILES", "MEMRAIN_LOOPS_EXTRACT_DAYS", "MEMRAIN_LOOPS_FRESH_DAYS", "MEMRAIN_OWNER_NAMES",
   "MEMRAIN_SMTP_HOST", "MEMRAIN_SMTP_PORT", "MEMRAIN_SMTP_SECURITY", "MEMRAIN_SMTP_USER", "MEMRAIN_SMTP_FROM",
 ]);
 
@@ -178,6 +178,7 @@ const LABELS: Readonly<Record<string, string>> = {
   MEMRAIN_CONNECTOR_KEK: "Connector key",
   MEMRAIN_POSTGRES_URL: "Database URL",
   MEMRAIN_DAILY_BUDGET_USD: "Daily budget (USD)",
+  MEMRAIN_DIGEST_ADVICE: "What to do first in the morning digest",
   MEMRAIN_DIGEST_TIME: "Morning digest time",
   MEMRAIN_DIGEST_TIMEZONE: "Morning digest time zone",
   MEMRAIN_TIMEZONE: "Memrain's time zone",
@@ -193,6 +194,9 @@ const LABELS: Readonly<Record<string, string>> = {
   MEMRAIN_LOOPS_EXTRACT_MEETINGS: "Promises and to-dos: meetings",
   MEMRAIN_LOOPS_EXTRACT_VOICE: "Promises and to-dos: voice and Telegram notes",
   MEMRAIN_LOOPS_EXTRACT_CHATS: "Promises and to-dos: chats",
+  MEMRAIN_LOOPS_EXTRACT_NOTES: "Promises and to-dos: notes and AI chats",
+  MEMRAIN_LOOPS_EXTRACT_FILES: "Promises and to-dos: documents",
+  MEMRAIN_LOOPS_EXTRACT_DAYS: "How far back to look for promises (days)",
   MEMRAIN_LOOPS_FRESH_DAYS: "Keep promises for (days)",
   MEMRAIN_OWNER_NAMES: "Names people call you",
 };

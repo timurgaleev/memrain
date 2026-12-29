@@ -1021,3 +1021,26 @@ line about what was learned overnight (the `learned` tool still lists it).
 Rollback: stop the app, run `apply-migrations --down 267 --yes` from a one-off container
 of the 0.53.0 image, then deploy `v0.52.0`. Items put off for later are then simply on
 the list again.
+
+## From 0.53 to 0.54
+
+0.54.0 is a normal deploy: `git pull --ff-only`, then `bash deploy/deploy.sh`.
+The first start applies migrations 268 to 270, which add three columns and two tables,
+widen one check and change no row.
+
+**What to do first** is off after the upgrade. Turn it on under **Features → What to do
+first**; it needs the morning digest, background tasks and its own task, and costs about
+$0.10 a day, at most $1 a day (`MEMRAIN_DAEMON_DIGEST_ADVICE_MAX_USD_PER_DAY`).
+
+**Conversations are read once more.** With promises from conversations on, a meeting,
+voice note or chat of the last 30 days that is older than 7 days is read again, whole, and
+a recording with unnamed voices costs a question to the stronger model (about $4 for 100
+recordings). It stays inside the daily limit of that task. To read further back, set
+**How far back (days)** on the Features card.
+
+**Notes and documents** are two new switches on the same card, both off after the upgrade.
+
+Rollback: stop the app, run `apply-migrations --down 270 --yes`, then `--down 269 --yes`
+and `--down 268 --yes`, from a one-off container of the 0.54.0 image, then deploy
+`v0.53.0`. Stored advice, its switch and the items read from notes and documents are gone;
+other promises stay as they are.

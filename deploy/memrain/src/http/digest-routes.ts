@@ -5,6 +5,7 @@
  *   GET  /admin/api/digest/destinations                 the destinations, channels to tick and email
  *   POST /admin/api/digest/destinations                 {id, on} switch one destination on or off
  *   POST /admin/api/digest/destinations/channel         {channel_id, on} the digest to a Slack, Teams or Google Chat channel
+ *   GET/POST /admin/api/digest/advice                   {on?, language?}: "What to do first" in the digest
  *   POST /admin/api/digest/destinations/email           {address | null} the digest by email (null: none)
  *   GET  /admin/api/digest/item/<ref>                   one digest item
  *   POST /admin/api/digest/item/<ref>                   {action: done | not_needed | later | reopen, days?: how long later puts it off}
@@ -29,6 +30,8 @@ import {
   addChannelDestination, DestinationError, findItemRef, listDestinations, setDestinationActive, setOwnerEmail,
 } from "../core/digest/destinations.ts";
 import { emailTransportConfigured } from "../core/digest/email-transport.ts";
+import { advicePrefs, isAdviceLanguage, setAdvicePrefs } from "../core/digest/advice-store.ts";
+import { adviceRuns } from "../core/digest/state.ts";
 import { OPERATOR_RECIPIENT } from "../core/digest/daemon.ts";
 import { CHAT_TYPES, listChannels } from "../core/notifications/channels.ts";
 import { readBodyWithCap } from "./body_limit.ts";
@@ -123,6 +126,15 @@ export async function handleAdminDigest(req: Request, p: string, engine: Engine,
   const sub = p.slice("/admin/api".length);
   const item = await handleDigestItem(req, sub, engine);
   if (item !== null) return item;
+  if (sub === "/digest/advice") {
+    if (req.method !== "GET" && req.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+    if (req.method === "POST") {
+      const change = adviceChange(await readBody(req));
+      if (change === null) return json({ error: "send {\"on\": true | false, \"language\": \"de\" | null}" }, 400);
+      await saveAdviceChange(engine, OPERATOR_RECIPIENT, change);
+    }
+    return json(await adviceReport(engine, OPERATOR_RECIPIENT, env));
+  }
   if (sub === "/digest/destinations" && req.method === "GET") return json(await ownerReport(engine, env));
   if (req.method !== "POST" || !sub.startsWith("/digest/destinations")) return null;
   const body = await readBody(req);
@@ -150,6 +162,25 @@ export async function handleAdminDigest(req: Request, p: string, engine: Engine,
     throw e;
   }
   return json({ ok: true, ...(await ownerReport(engine, env)) });
+}
+
+/** One person's "What to do first": whether the brain writes it, whether they want it, and its language (null: the one they speak). */
+export async function adviceReport(engine: Engine, recipient: string, env: NodeJS.ProcessEnv = process.env) {
+  const { wanted, language } = await advicePrefs(engine, recipient);
+  return { available: await adviceRuns(engine, recipient, env), on: wanted, language };
+}
+
+/** `{on?: boolean, language?: string | null}` with at least one of them; null for anything else. */
+export function adviceChange(body: Record<string, unknown> | null): { on?: boolean; language?: string | null } | null {
+  if (body === null || (body.on === undefined && body.language === undefined)) return null;
+  if (body.on !== undefined && typeof body.on !== "boolean") return null;
+  if (body.language !== undefined && body.language !== null && !isAdviceLanguage(body.language)) return null;
+  return { ...(body.on !== undefined ? { on: body.on } : {}), ...(body.language !== undefined ? { language: body.language as string | null } : {}) };
+}
+
+export async function saveAdviceChange(engine: Engine, recipient: string, change: { on?: boolean; language?: string | null }): Promise<void> {
+  const now = await advicePrefs(engine, recipient);
+  await setAdvicePrefs(engine, recipient, { wanted: change.on ?? now.wanted, language: change.language === undefined ? now.language : change.language });
 }
 
 /** The owner's Send to list: every destination, the channels not ticked yet, and email. */

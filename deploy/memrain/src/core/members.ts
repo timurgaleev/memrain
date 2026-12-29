@@ -31,6 +31,7 @@ import { assertProvenanceForTeam, ProvenanceRequiredError } from "./member-isola
 import { forgetRepoLists } from "./connectors/repo-list-cache.ts";
 import type { Engine } from "./engine/interface.ts";
 import { settleHeldSource } from "./collection-holders.ts";
+import { forgetAdvice } from "./digest/daemon.ts";
 import { heldSources } from "./member-sources.ts";
 import { forgetWebhookHashes } from "./webhooks/tokens.ts";
 
@@ -400,6 +401,7 @@ async function endLiveAccess(
   // Her Telegram chats and unused link codes go: after an enable she links and confirms a chat again herself.
   await tx.query(`DELETE FROM telegram_chats WHERE member_id = $1`, [member.id]);
   await tx.query(`DELETE FROM telegram_link_codes WHERE member_id = $1`, [member.id]);
+  await forgetAdvice(tx, member.id);
   // The owner's source, or one another enabled member also names, is not this member's alone to pause.
   const paused = !pause ? [] : (await tx.query<{ id: string }>(
     // scope: operator-only pauses the connector accounts of the one member being disabled

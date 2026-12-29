@@ -1190,7 +1190,7 @@ async function dispatchToolInner(
       case "daemons_status":
         return jsonResult(await daemonsStatus(storage.engine()));
       case "loops_list":
-        return await callLoopsList(storage, args, readSources);
+        return await callLoopsList(storage, args, readSources, remote);
       case "loops_update":
         return await callLoopsUpdate(storage, args, opts);
       case "submit_agent": {
@@ -6041,15 +6041,16 @@ async function callGetJobProgress(
 async function callLoopsList(
   storage: Storage,
   args: Record<string, unknown>,
-  readSources?: string[],
+  readSources: string[] | undefined,
+  remote: boolean,
 ): Promise<ToolCallResult> {
   const engine = storage.engine();
   const status = typeof args["status"] === "string" ? args["status"] as LoopStatus | "all" : "open";
-  const loops = await listLoops(engine, readSources, {
-    status,
-    ...(isLoopType(args["type"]) ? { loopType: args["type"] } : {}),
-    ...(typeof args["limit"] === "number" ? { limit: Math.min(args["limit"], 200) } : {}),
-  });
+  const limit = typeof args["limit"] === "number" ? Math.max(1, Math.trunc(Math.min(args["limit"], 200))) : 50;
+  // An item is no more open than the page it was read out of. More rows than asked for, so that closed ones do not empty the answer.
+  const listed = await listLoops(engine, readSources, { status, ...(isLoopType(args["type"]) ? { loopType: args["type"] } : {}), limit: 500 });
+  const closed = await closedPageSlugs(engine, listed.flatMap((l) => (l.page_slug === null ? [] : [l.page_slug])), remote);
+  const loops = listed.filter((l) => l.page_slug === null || !closed.has(l.page_slug)).slice(0, limit);
   const now = new Date();
   const fresh = await syncFreshness(engine, readSources, now, WAITING_MAX_SYNC_AGE_HOURS);
   const stale = fresh.newest === null || now.getTime() - Date.parse(fresh.newest) >= WAITING_MAX_SYNC_AGE_HOURS * 3_600_000;

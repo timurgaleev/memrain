@@ -29,6 +29,7 @@ import { digestLoops } from "../src/core/loops/store.ts";
 import { addMember, type MemberActor } from "../src/core/members.ts";
 import { setOwner } from "../src/core/brain-owner.ts";
 import type { LlmFn } from "../src/core/llm/haiku.ts";
+import type { SonnetFn } from "../src/core/llm/sonnet.ts";
 import type { Storage } from "../src/core/storage.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
 
@@ -78,7 +79,7 @@ const UNRESOLVED = vn(
   ["Speaker 2", "Good. Anna told me yesterday: Mark, no start without a signed contract. Which notary do we take?"],
 );
 
-function stub(answer: (user: string) => string): { fn: LlmFn; calls: string[] } {
+function stub(answer: (user: string) => string): { fn: LlmFn & SonnetFn; calls: string[] } {
   const calls: string[] = [];
   return {
     calls,
@@ -88,6 +89,9 @@ function stub(answer: (user: string) => string): { fn: LlmFn; calls: string[] } 
     },
   };
 }
+
+/** The stronger model asked which speaker the owner is: it cannot tell. */
+const NOBODY = stub(() => '{"owner":null,"sure":"guess","proof":""}').fn;
 
 const answer = (o: { owner?: string | null; commitments?: unknown[]; decisions?: unknown[] }) =>
   JSON.stringify({ owner_speaker: o.owner ?? null, commitments: o.commitments ?? [], decisions_pending: o.decisions ?? [] });
@@ -262,9 +266,9 @@ describe("conversation turns and attribution", () => {
     expect(attributionHolds("commitment_owed_by_me", "Mark asked Alex to send the proposal tomorrow.", spo, spo.labels)).toBe(false);
   });
 
-  it("reads a long conversation as its first window and its last two, and the judge reads around the quote", () => {
+  it("reads a conversation past the length limit as its head and its end, and the judge reads around the quote", () => {
     const middle = "The pivotal promise sits right here in the middle.";
-    const body = `${"intro words ".repeat(1500)}\n${"early talk ".repeat(2000)}${middle} ${"late talk ".repeat(2000)}\n${"closing words ".repeat(1500)}`;
+    const body = `${"intro words ".repeat(1500)}\n${"early talk ".repeat(6000)}${middle} ${"late talk ".repeat(12_000)}\n${"closing words ".repeat(1500)}`;
     const text = conversationText(body);
     expect(text.length).toBeLessThanOrEqual(CONVERSATION_TEXT_CHARS + 60);
     expect(text.startsWith("intro words")).toBe(true);
@@ -502,7 +506,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const day = new Date(Date.now() - DAY).toISOString().slice(0, 10);
       await putPage(db.storage, { slug: `voicenotes/${day}-n1`, type: "note", title: "Call", source_id: "default", markdown_body: recording(day, RU_MARK), ...VOICE_WRITER });
       const s = stub(() => answer({ owner: "Speaker 1", commitments: [byMe(RU_PROMISE, RU_TODO)] }));
-      expect(await extractLoops(e, "default", { llmFn: s.fn, kinds: ["voice"], env: {}, dryRun: true })).toMatchObject({ read: 1, misattributed: 1 });
+      expect(await extractLoops(e, "default", { llmFn: s.fn, sonnetFn: NOBODY, kinds: ["voice"], env: {}, dryRun: true })).toMatchObject({ read: 1, misattributed: 1 });
       const named = await extractLoops(e, "default", { llmFn: s.fn, kinds: ["voice"], env: { MEMRAIN_OWNER_NAMES: `Mark, ${RU_MARK}` } });
       expect(named).toMatchObject({ read: 1, opened: 1, misattributed: 0 });
       expect(s.calls[1]).toContain(`"${RU_MARK}"`);
@@ -539,7 +543,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         commitments: [byMe("I'll send you the updated price within an hour.", "Send the updated price")],
         decisions: [{ text: "Notary", quote: "Which notary do we take?" }],
       }));
-      const preview = await extractLoops(e, "default", { llmFn: s.fn, kinds: ["voice"], env: NAMES_ENV, dryRun: true });
+      const preview = await extractLoops(e, "default", { llmFn: s.fn, sonnetFn: NOBODY, kinds: ["voice"], env: NAMES_ENV, dryRun: true });
       const kept = (id: string) => preview.pages!.find((p) => p.slug.endsWith(id))!.items.map((i) => [i.type, i.quote, i.dropped ?? "kept"]);
       expect(kept("partner")).toEqual([
         ["commitment_owed_by_me", RU_PRES, "misattributed"],
@@ -556,7 +560,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(s.calls.find((c) => c.includes("# partner"))).toContain('The owner speaks as: "Speaker 2"');
       expect(s.calls.find((c) => c.includes("# unresolved"))).not.toContain("The owner speaks as");
 
-      expect(await extractLoops(e, "default", { llmFn: s.fn, kinds: ["voice"], env: NAMES_ENV })).toMatchObject({ read: 3, opened: 3, misattributed: 8 });
+      expect(await extractLoops(e, "default", { llmFn: s.fn, sonnetFn: NOBODY, kinds: ["voice"], env: NAMES_ENV })).toMatchObject({ read: 3, opened: 3, misattributed: 8 });
       expect((await e.query<{ loop_type: string; summary: string }>(
         `SELECT loop_type, summary FROM open_loops WHERE detector = 'llm_extract' ORDER BY loop_type, summary`,
       )).rows).toEqual([
@@ -580,7 +584,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         markdown_body: vn(["markw77", "I will check the HRB number today."], ["Speaker 1", "I'll send you the updated price within an hour."]),
       });
       const s = stub(() => answer({ commitments: [byMe("I will check the HRB number today.", "Check the HRB number"), toMe("I'll send you the updated price within an hour.", "Send the price")] }));
-      expect(await extractLoops(e, "default", { llmFn: s.fn, kinds: ["voice"], env: {}, dryRun: true })).toMatchObject({ read: 1, misattributed: 2 });
+      expect(await extractLoops(e, "default", { llmFn: s.fn, sonnetFn: NOBODY, kinds: ["voice"], env: {}, dryRun: true })).toMatchObject({ read: 1, misattributed: 2 });
       expect(await extractLoops(e, "default", { llmFn: s.fn, kinds: ["voice"], env: { MEMRAIN_OWNER_NAMES: "markw77" } })).toMatchObject({ read: 1, opened: 2, misattributed: 0 });
     } finally {
       await db.close();

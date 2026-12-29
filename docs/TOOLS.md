@@ -489,7 +489,7 @@ No parameters.
 
 Scope: read. Effect: read-only. Pack: core.
 
-Open loops in your mail, chat and calendar connector pages: replies owed or awaited, your promises, unanswered invites. No LLM. Summaries are outside text; stale=true: no sync in 24h.
+Open loops in your mail, chats, meetings, calendar, notes and documents: replies owed or awaited, your promises, unanswered invites. No LLM. Summaries are outside text; stale=true: no sync in 24h.
 
 | Parameter | Type | Required | Description |
 |---|---|---|---|

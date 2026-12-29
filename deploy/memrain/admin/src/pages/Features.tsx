@@ -8,6 +8,7 @@ import { Section } from "../components/Tile.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
 import { DigestSendTo } from "../components/DigestSendTo.tsx";
+import { OwnAdvice } from "../components/OwnAdvice.tsx";
 import { PromiseCounts } from "../components/PromiseCounts.tsx";
 import { RestartBanner } from "../components/RestartBanner.tsx";
 import { Toast, type ToastSpec } from "../components/Toast.tsx";
@@ -239,6 +240,7 @@ function FeatureCard({ f, st }: { f: Feature; st: CardState }) {
       )}
       {f.id === "digest" && st.ctx.daemons?.digest && <DigestStatus digest={st.ctx.daemons.digest} st={st} />}
       {f.id === "digest" && <DigestSendTo />}
+      {f.id === "advice" && single && isOn(single.s) && <OwnAdvice />}
       {f.id === "local-time" && <LocalTimeLine settings={settings} />}
       {f.id === "conversation-loops" && <PromiseCounts path="/admin/api/promise-counts" />}
       <div className="feature-meta">
@@ -401,12 +403,12 @@ function Control({ row, name, st }: { row: Row; name: string; st: CardState }) {
   }
 
   if (item.kind === "days") {
-    const now = daysValue(s);
+    const now = daysValue(s, item.maxDays);
     return (
       <div className="feature-control">
         {pending}
         {s.locked ? <><span className="setting-state state-value">{now}</span><Locked s={s} /></>
-          : <DaysControl key={now} now={now} name={name} busy={busy} disabled={st.busy !== null}
+          : <DaysControl key={now} now={now} max={item.maxDays} name={name} busy={busy} disabled={st.busy !== null}
               onSave={(v) => void st.save(s, v, `${name} set to ${v}`)} />}
       </div>
     );
@@ -458,13 +460,13 @@ function TextControl({ now, name, placeholder, busy, disabled, onSave }: {
 }
 
 // A number of days, saved when the field is left or Enter is pressed, only when it changed and is 1 to 365.
-function DaysControl({ now, name, busy, disabled, onSave }: { now: string; name: string; busy: boolean; disabled: boolean; onSave: (v: string) => void }) {
+function DaysControl({ now, max = 365, name, busy, disabled, onSave }: { now: string; max?: number; name: string; busy: boolean; disabled: boolean; onSave: (v: string) => void }) {
   const [draft, setDraft] = useState(now);
-  const commit = () => { const v = draft.trim(); if (!disabled && v !== now && validDays(v)) onSave(String(Number(v))); };
+  const commit = () => { const v = draft.trim(); if (!disabled && v !== now && validDays(v, max)) onSave(String(Number(v))); };
   return (
     <>
-      <input type="number" aria-label={name} value={draft} disabled={disabled} min={1} max={365} step={1} inputMode="numeric"
-        aria-invalid={!validDays(draft) || undefined}
+      <input type="number" aria-label={name} value={draft} disabled={disabled} min={1} max={max} step={1} inputMode="numeric"
+        aria-invalid={!validDays(draft, max) || undefined}
         onChange={(e) => setDraft(e.target.value)} onBlur={commit}
         onKeyDown={(e) => { if (e.key === "Enter") commit(); }} />
       {busy && <span className="muted small">Saving…</span>}

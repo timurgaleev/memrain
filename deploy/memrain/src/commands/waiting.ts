@@ -256,9 +256,9 @@ async function previewJudge(engine: ReturnType<Storage["engine"]>, opts: Waiting
 
 function extractLines(p: ExtractPreview): string {
   const cost = p.costUsd === null ? "" : ` $${p.costUsd.toFixed(5)}`;
-  const head = `${p.slug} [${p.kind}] ${p.skipped ? `skipped: ${p.skipped}` : p.error ? p.error : `${p.items.length} item(s)`}${cost}`;
+  const head = `${p.slug} [${p.kind}] ${p.skipped ? `skipped: ${p.skipped}` : p.error ? p.error : `${p.items.length} item(s)`}${p.owner ? `, owner asked: ${p.owner.join(", ") || "nobody"}` : ""}${cost}`;
   return [head, ...p.items.map((i) => [
-    `  ${i.type}${i.dropped ? ` (dropped: ${i.dropped})` : ""}: ${i.text.replace(/\s+/g, " ").slice(0, 160)}`,
+    `  ${i.type}${i.dropped ? ` (dropped: ${i.dropped})` : i.history ? " (set aside at once: too old)" : ""}: ${i.text.replace(/\s+/g, " ").slice(0, 160)}`,
     `    counterparty: ${i.counterparty || "-"}; due: ${i.due ?? "-"}`,
     `    quote: "${i.quote.replace(/\s+/g, " ")}"`,
   ].join("\n"))].join("\n");

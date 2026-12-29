@@ -10,6 +10,7 @@
  * back.
  */
 import { describe, expect, it, setDefaultTimeout } from "bun:test";
+import { readFileSync } from "node:fs";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { revertMigration, runMigrations } from "../src/core/migrate.ts";
 import { migrationIdsFrom, revertLaterThan } from "./helpers/migrations.ts";
@@ -229,6 +230,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     try {
       // The triggers as 218 left them, on a brain still in legacy mode (221 switches an empty brain).
       await revertLaterThan(e, 220);
+      // Removing a member is today's code: it also clears what 269 added.
+      await e.exec(readFileSync(new URL("../src/core/migrations/269_digest_advice.sql", import.meta.url), "utf8"));
       await registerSource(e, { id: "person-alice", kind: "other", pathPrefix: "/person-alice" });
       await seedMember(e, "alice", { personalSource: "person-alice" }, OPS);
       await seedMember(e, "bob", {}, OPS);

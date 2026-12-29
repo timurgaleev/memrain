@@ -84,6 +84,8 @@ configured region:
   | Contextual retrieval | `MEMRAIN_CONTEXTUAL_LLM` | Each document and its chunks |
   | Agent and skill jobs | `MEMRAIN_AGENT_ENABLED`, `MEMRAIN_SKILLOPT_ENABLED` | What the job reads |
   | Reply judge for mail loops | `MEMRAIN_LOOPS_REPLY_JUDGE` plus the `loops_reply_judge` daemon | The last 3,000 characters of a mail thread with an open reply-owed loop (never a thread with one of `MEMRAIN_CONNECTOR_PRIVATE_SENDERS`) |
+  | Promises and to-dos | `MEMRAIN_LOOPS_EXTRACT` and a switch for each kind (`_MAIL`, `_MEETINGS`, `_VOICE`, `_CHATS`, `_NOTES`, `_FILES`) | The mail threads, conversations, notes, AI chats and documents of those kinds from the last `MEMRAIN_LOOPS_EXTRACT_DAYS` days, once per revision; of the documents only those that name the person (never a thread with one of `MEMRAIN_CONNECTOR_PRIVATE_SENDERS`) |
+  | What to do first | `MEMRAIN_DIGEST_ADVICE` plus the `digest_advice` daemon | One person's own open and set-aside promises, the meetings of the day, and short passages from their later mail, notes and conversations that could show a promise is done |
   | Batch fact backfill | `MEMRAIN_BEDROCK_BATCH` plus a batch role and bucket | The same pages as fact extraction. They wait as a file in the operator's own S3 bucket, under the batch prefix, until the answers are read; the file is then deleted, and a bucket rule removes any leftover after 7 days |
 
   With `MEMRAIN_RERANK_PROVIDER=bedrock`, the rerank goes to **Amazon Rerank

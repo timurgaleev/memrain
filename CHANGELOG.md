@@ -48,6 +48,21 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.54.0] — 2026-12-29
+
+### Added
+
+- **What to do first.** An hour before the morning digest an AI model picks at most three things that matter most that day and puts them on top, each with a first step and why today. It looks through a year of your promises, checks in your later mail, notes and conversations whether they are already done, and asks when it cannot tell. Before a meeting it reminds you what you and the people there promised each other. Off until switched on under Features → What to do first.
+- **How far back.** Promises and to-dos from conversations can be read from more than the last 30 days: set the days on the Features card (`MEMRAIN_LOOPS_EXTRACT_DAYS`). Old ones do not flood the list: they are kept under What Memrain set aside.
+- **Notes, AI chats and documents.** Promises and to-dos are also read from your own notes, your chats with an AI assistant, and documents in Google Drive, OneDrive and SharePoint that name you. What has a date ahead goes on your list; the rest waits for What to do first. Two switches on the same card, off until you turn them on.
+- In a recording that names its voices only "Speaker 1", "Speaker 2", a stronger model is asked once which one is you, so your promises in it are no longer missed.
+
+### Changed
+
+- A long conversation is read whole, up to 120,000 characters, instead of its beginning and end.
+- The value card no longer counts promises set aside for their age as closed.
+- `loops_list` leaves out items read out of a page the caller may not see.
+
 ## [0.53.0] — 2026-12-29
 
 ### Added

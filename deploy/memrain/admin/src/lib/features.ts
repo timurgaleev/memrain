@@ -37,9 +37,10 @@ export interface FeatureItem {
   /**
    * "amount": the daily limit; "choice": one of `choices`; "time": a time of day (HH:MM); "timezone": an IANA zone;
    * "hours": a window of the day (HH:MM-HH:MM) or off;
-   * "text": free text; "days": a whole number of days from 1 to 365.
+   * "text": free text; "days": a whole number of days from 1 to `maxDays` (365).
    */
   kind?: "amount" | "choice" | "time" | "timezone" | "hours" | "text" | "days";
+  maxDays?: number;
   /** A short help behind the item's own (i) icon. */
   help?: string;
   /** The empty field's placeholder, for a "text" item. */
@@ -188,6 +189,17 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
         ],
       },
       {
+        id: "advice", name: "What to do first", purpose: "Memrain picks up to three things that matter most today and puts them on top of the morning digest, each with a first step.",
+        help: "An hour before the digest an AI model reads what you promised or have to decide, up to a year back and even when it was set aside, what waits on you, and your calendar for the next three weeks. "
+          + "It picks at most three things, looks in your later notes, mail and conversations whether they are already done, and says what to do and why today. "
+          + "When nothing shows whether an old promise was kept, it asks you. Before a meeting it reminds you what you promised those people, or they promised you. "
+          + "It names a thing again the next days until you answer: Done, No need or Later under the digest. After five days without an answer it rests for a month. "
+          + "It reads only your own space and never pages kept away from AI. It changes nothing but putting a promise back on your list. "
+          + "Once it is on you can leave it out of your digest and choose its language below.",
+        needs: [needSetting("MEMRAIN_DIGEST", "Morning digest"), daemons, { kind: "task", daemon: "digest", label: "Morning digest" }, { kind: "task", daemon: "digest_advice", label: "What to do first" }],
+        items: [{ key: "MEMRAIN_DIGEST_ADVICE", gated: true, cost: (c) => `Sonnet, about $0.10 a day, up to ${c("MEMRAIN_DAEMON_DIGEST_ADVICE_MAX_USD_PER_DAY", "1")} a day` }],
+      },
+      {
         id: "local-time", name: "Time and quiet hours", purpose: "The clock Memrain lives by, and the hours when it leaves your accounts alone.",
         help: "During quiet hours accounts do not sync and heavy background work waits. The nightly steps, such as Overnight thinking, run in the same hours, once a night. "
           + "Off ends only the waiting: the nightly steps still run between 06:00 and 08:00. "
@@ -208,8 +220,8 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
       },
       {
         id: "conversation-loops", name: "Promises and to-dos from conversations",
-        purpose: "Finds what you promised, what others promised you and decisions left to you, in mail, meetings, voice notes and chats.",
-        help: "A cheap model reads each new or changed conversation from the last 30 days once: mail threads, meeting transcripts, "
+        purpose: "Finds what you promised, what others promised you and decisions left to you, in mail, meetings, voice notes, chats, your own notes and documents.",
+        help: "A cheap model reads each new or changed conversation once, as far back as you set below: mail threads, meeting transcripts, "
           + "your voice notes and the notes you send to your Telegram bot, and chat days. Any language is read; the free check of new mail knows only English, German and Russian. It keeps an item only with the exact sentence it rests on, "
           + "and only when it was said by the right person: a promise of yours must be something you said or were given by name, "
           + "a promise to you something someone else said. Due dates such as 'by Friday' count from the day of the conversation. "
@@ -221,11 +233,29 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
         needs: [daemons, { kind: "task", daemon: "loops_extract", label: "Promises and to-dos from conversations" }],
         link: { href: "#notifications", label: "See what was set aside" },
         items: [
-          { key: "MEMRAIN_LOOPS_EXTRACT", name: "Find them", gated: true, cost: (c) => `Haiku, up to ${c("MEMRAIN_DAEMON_LOOPS_EXTRACT_MAX_USD_PER_DAY", "0.50")} a day` },
+          { key: "MEMRAIN_LOOPS_EXTRACT", name: "Find them", gated: true, cost: (c) => `Haiku, and Sonnet to find your voice in a recording, up to ${c("MEMRAIN_DAEMON_LOOPS_EXTRACT_MAX_USD_PER_DAY", "0.50")} a day` },
           { key: "MEMRAIN_LOOPS_EXTRACT_MAIL", name: "Mail" },
           { key: "MEMRAIN_LOOPS_EXTRACT_MEETINGS", name: "Meetings" },
           { key: "MEMRAIN_LOOPS_EXTRACT_VOICE", name: "Voice notes and Telegram notes" },
           { key: "MEMRAIN_LOOPS_EXTRACT_CHATS", name: "Chats" },
+          {
+            key: "MEMRAIN_LOOPS_EXTRACT_NOTES", name: "Your notes and AI chats",
+            help: "Notes you or your own assistants wrote, and the chats with an AI assistant that Memrain knows you typed. A note somebody else wrote is never read. "
+              + "Only what has a date ahead goes on your list; the rest is kept under What Memrain set aside, where What to do first can pick it up. "
+              + "A line you tick off or delete is closed. About $0.20 for 100 notes; a note is read again at most once a day after you change it.",
+          },
+          {
+            key: "MEMRAIN_LOOPS_EXTRACT_FILES", name: "Documents",
+            help: "Google Drive, OneDrive and SharePoint: letters, contracts, bills and sheets that name you. Finding them is free; reading one costs about $0.001. "
+              + "Kept is only what the document asks of you or promises you, such as a payment, a notice period or an answer. "
+              + "Only what has a date ahead goes on your list.",
+          },
+          {
+            key: "MEMRAIN_LOOPS_EXTRACT_DAYS", name: "How far back (days)", kind: "days", maxDays: 3650,
+            help: "30 days unless you set more; 365 reads the whole last year. The newest are read first, and the daily limit spreads a long history over several days. "
+              + "Reading costs about $4 for 100 recordings, once. Mail older than 30 days is read only when you wrote in the thread. "
+              + "Old promises do not flood your list: they are kept under What Memrain set aside, and What to do first can bring back one that still matters.",
+          },
           {
             key: "MEMRAIN_LOOPS_FRESH_DAYS", name: "Keep promises for (days)", kind: "days",
             help: "Work promised in a meeting or voice note is often followed up somewhere Memrain does not see, such as a client's chat or a call. "
@@ -365,16 +395,16 @@ export function textValue(s: SettingView): string {
 }
 
 /** A day-count row's value after the next restart, as digits; the documented default when it holds no day count. */
-export function daysValue(s: SettingView): string {
+export function daysValue(s: SettingView, max?: number): string {
   const v = (nextValue(s) ?? "").trim();
-  if (validDays(v)) return v;
+  if (validDays(v, max)) return v;
   const d = (s.default ?? "").replace(/`/g, "").trim();
   return validDays(d) ? d : "";
 }
 
-/** Whether a day-count draft can be saved: a whole number from 1 to 365. */
-export function validDays(v: string): boolean {
-  return /^\d{1,3}$/.test(v.trim()) && Number(v) >= 1 && Number(v) <= 365;
+/** Whether a day-count draft can be saved: a whole number from 1 to `max`. */
+export function validDays(v: string, max = 365): boolean {
+  return /^\d{1,4}$/.test(v.trim()) && Number(v) >= 1 && Number(v) <= max;
 }
 
 /** Whether a time-of-day draft can be saved. */

@@ -53,7 +53,8 @@ saved as a note.
   `/digest on` starts it again. A digest goes to a chat at most once per
   local day, even when the time or zone changes after it went out. The same
   digest can also go to Slack, Teams, Google Chat or email
-  ([DIGEST.md](../DIGEST.md)); each linked chat is one of its destinations
+  ([DIGEST.md](../DIGEST.md), which also describes **What to do
+  first**); each linked chat is one of its destinations
   and can be unticked there.
 - **Acting on the digest.** The digest numbers promises and items waiting
   on you, and each item has **Done**, **No need** and **Later** buttons. A press
