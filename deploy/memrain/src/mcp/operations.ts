@@ -978,10 +978,11 @@ export const OPERATIONS: readonly Operation[] = [
     scope: "write",
     outputRedaction: "retrieval",
     description:
-      "Change a loop from loops_list in your write source. done/dropped closes it. reopen puts back a loop the reply judge closed (closed_by not_reply_needed) or the owner closed from Telegram (owner_not_needed, owner_done) and keeps the judge off it until a newer message. mute_* stops new loops for that sender/thread and closes its open reply-owed loops (closed); unmute_* re-judges those from stored replies: reopened, answered, stayed_muted, unverifiable. dry_run previews. Unknown or closed id: not_found.",
+      "Change a loop from loops_list in your write source. done/dropped closes it. reopen puts back a loop the reply judge closed (closed_by not_reply_needed) or the owner closed from Telegram (owner_not_needed, owner_done), or postponed, and keeps the judge off it until a newer message. later hides an open loop from the digest until the start of day until; keep leaves it on the list. mute_* stops new loops for that sender/thread and closes its open reply-owed loops (closed); unmute_* re-judges those from stored replies: reopened, answered, stayed_muted, unverifiable. dry_run previews. Unknown or closed id: not_found.",
     params: {
       id: int({ ...req, minimum: 1 }),
-      action: str({ ...req, enum: ["done", "dropped", "reopen", "mute_sender", "mute_thread", "unmute_sender", "unmute_thread"] }),
+      action: str({ ...req, enum: ["done", "dropped", "later", "keep", "reopen", "mute_sender", "mute_thread", "unmute_sender", "unmute_thread"] }),
+      until: str({ description: "later: YYYY-MM-DD, at most a year ahead." }),
       dry_run: bool(),
     },
   },

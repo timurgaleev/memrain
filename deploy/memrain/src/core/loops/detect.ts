@@ -38,7 +38,7 @@
  */
 import { nextCalendarStart, type CalendarLoopSignals, type MessageSignal, type ThreadLoopSignals } from "./signals.ts";
 
-export const INBOUND_GRACE_HOURS = 24;
+export const INBOUND_GRACE_HOURS = 12;
 export const OUTBOUND_GRACE_HOURS = 72;
 export const PROMISE_GRACE_HOURS = 24;
 /** Loops never open from history older than this. */

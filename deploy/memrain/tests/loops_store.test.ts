@@ -168,8 +168,11 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         await next(msg);
         expect(await row()).toEqual(kept);
       }
-      await sweepLoops(e, SRC, new Date(NOW.getTime() + 120 * 24 * H));
-      expect(await row()).toEqual(kept);
+      // Also once the newest promise is old enough to count.
+      for (const hours of [30, 120 * 24]) {
+        await sweepLoops(e, SRC, new Date(NOW.getTime() + hours * H));
+        expect(await row()).toEqual(kept);
+      }
       expect(await ownerCloseLoop(e, undefined, id, "done")).toMatchObject({ status: "done" });
     } finally { await db.close(); }
   });

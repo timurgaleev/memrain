@@ -39,7 +39,7 @@ import {
   type ChatType,
 } from "../core/notifications/channels.ts";
 import { listAccountStatus } from "../core/connectors/account-status.ts";
-import { digestStatus } from "../core/digest/job.ts";
+import { digestState } from "../core/digest/state.ts";
 import { readBodyWithCap } from "./body_limit.ts";
 import { loadKek } from "../core/connectors/vault.ts";
 import { telegramNotifyOn } from "../core/telegram/store.ts";
@@ -200,7 +200,7 @@ export async function handleAdminNotifications(req: Request, url: URL, engine: E
         summary: await notificationSummary(engine),
         webhook: { state: webhook },
         external_delivery: external,
-        digest: await digestStatus(engine),
+        digest: await digestState(engine, null),
         notifications: await Promise.all(notifications.map(async n => ({ ...n, hint: (n.kind === "needs_reconnect" ? lapsed.get(n.ref) : undefined) ?? await hintOf(engine, n) }))),
       });
     }

@@ -24,7 +24,7 @@ import { seedGroup, seedGroupMember, seedMember } from "./helpers/member-seed.ts
 import { logSpend } from "../src/core/budget.ts";
 import { listLoops } from "../src/core/loops/store.ts";
 import { chatOwnerAccess } from "../src/core/chat/chat-access.ts";
-import { digestShownLoopIds, formatDigest, ownerAttends, readDigest } from "../src/core/digest/content.ts";
+import { digestItemLoops, formatDigest, ownerAttends, readDigest } from "../src/core/digest/content.ts";
 import { REPLY_JUDGE_VERSION, replyJudgeActive } from "../src/core/loops/daemon.ts";
 import { judgeReplyLoops } from "../src/core/loops/reply-judge.ts";
 import type { LlmFn } from "../src/core/llm/haiku.ts";
@@ -127,12 +127,8 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       // The busy day, whole: a verdict of an older judge for the current state stands; no evidence slug, the reopen as the reader's own act, the unchecked ones only counted,
       // no declined or foreign event.
       expect(text).toBe([
-        "☀️ <b>Good morning.</b> 2 meetings · 5 things wait for you",
+        "☀️ <b>Good morning.</b> 5 things wait for you · 2 meetings",
         "Friday, 18 December",
-        "",
-        "<b>📅 Today</b>",
-        "10:00  FOCUS_TIME",
-        "10:00  STANDUP · Anna",
         "",
         "<b>🤝 Your promises</b>",
         "1. <b>Dana</b> — Send the deck",
@@ -144,9 +140,13 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         "3. <b>Rita</b> — Opportunity",
         "<i>a person asks · since 16 Dec</i>",
         "4. <b>Sam</b> — Invoice",
-        "<i>reopened by you · since 16 Dec</i>",
+        "<i>kept by you · since 16 Dec</i>",
         "5. Call the notary back",
         "<i>since 17 Dec</i>",
+        "",
+        "<b>📅 Today</b>",
+        "10:00  FOCUS_TIME",
+        "10:00  STANDUP · Anna",
         "",
         "<i>Plus 2 more I haven't checked yet.</i>",
         "",
@@ -154,14 +154,14 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       ].join("\n"));
       expect(data).toMatchObject({ waitingTotal: 4, promisesTotal: 1, unchecked: 2, notChecked: 0, eventsTotal: 2 });
       const manual = Number((await e.query<{ id: number }>(`SELECT id FROM open_loops WHERE dedup_key = 'manual:1'`)).rows[0]!.id);
-      expect(digestShownLoopIds(data).sort((a, b) => a - b)).toEqual([needed, rita, reopened, promise, manual].sort((a, b) => a - b));
+      expect(digestItemLoops(data).map((l) => l.id!).sort((a, b) => a - b)).toEqual([needed, rita, reopened, promise, manual].sort((a, b) => a - b));
 
       // A day whose open loops all wait on the judge still gets one honest line, never an urgent list.
       const only = formatDigest({ ...NOTHING, unchecked: 1 }, DAY, BERLIN);
       expect(only).toContain("1 thing may wait for you\n");
       expect(only).toContain("<i>1 thing I haven't checked yet.</i>");
       expect(formatDigest({ ...NOTHING, unchecked: 2, eventsTotal: 1, events: [{ at: `${DAY}T09:00:00.000Z`, allDay: false, title: "x", organizer: null }] }, DAY, BERLIN))
-        .toContain("1 meeting · 2 things may wait for you\n");
+        .toContain("2 things may wait for you · 1 meeting\n");
       expect(formatDigest(NOTHING, DAY, BERLIN)).toContain("Nothing waits for you today.");
 
       // The down path: with the judge's switch off every open loop is listed, without reasons, marks or a count line.
@@ -254,7 +254,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(await read("operator", null)).toContain("<i>PRIVATE_NOTE about her offer · since 16 Dec</i>");
       const shared = await read("member:dana", "dana");
       expect(shared).toContain("1. <b>Cora</b> — Staging access\n<i>since 16 Dec</i>");
-      expect(shared).not.toContain("reopened by you");
+      expect(shared).not.toContain("kept by you");
 
       const reasons = async (scope: string[] | undefined) => (await listLoops(e, scope)).map((l) => [l.id === undone, l.reply_check, l.reply_check_reason]).sort();
       expect(await reasons(undefined)).toEqual([[false, "needed", "PRIVATE_NOTE about her offer"], [true, "needed", "reopened by the owner"]]);

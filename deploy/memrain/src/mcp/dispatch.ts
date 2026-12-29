@@ -141,7 +141,10 @@ import { recallFact, forgetFact } from "../core/facts-recall.ts";
 import { brainIdentity } from "../core/identity.ts";
 import { purgeDeletedPages } from "../core/pages-purge.ts";
 import { daemonsStatus } from "../core/daemons/status.ts";
-import { closeLoop, isLoopType, reopenJudgedLoop, type OpenLoopRow, listLoops, LOOPS_MAX_SYNC_AGE_HOURS as WAITING_MAX_SYNC_AGE_HOURS, muteLoop, syncFreshness, type LoopStatus } from "../core/loops/store.ts";
+import { digestTimeZone } from "../core/digest/daemon.ts";
+import { addDays, localDateTime, localDayStart } from "../core/daemons/cron.ts";
+import { isDay } from "../core/telegram/intent.ts";
+import { closeLoop, isLoopType, reopenJudgedLoop, type OpenLoopRow, listLoops, SNOOZE_MAX_DAYS, snoozeLoop, LOOPS_MAX_SYNC_AGE_HOURS as WAITING_MAX_SYNC_AGE_HOURS, muteLoop, syncFreshness, type LoopStatus } from "../core/loops/store.ts";
 import { queryRefine } from "../core/search/query-refine.ts";
 import { countOutcome } from "../core/search/telemetry.ts";
 import type { SupersededPass } from "../core/search/superseded.ts";
@@ -6096,12 +6099,27 @@ async function callLoopsUpdate(storage: Storage, args: Record<string, unknown>, 
   const id = Number(args["id"]);
   const action = String(args["action"]);
   const dryRun = args["dry_run"] === true;
-  const notFound = () => new OperationError("not_found", `loops_update: no ${action === "done" || action === "dropped" ? "open " : action === "reopen" ? "reopenable " : ""}loop ${id} in your write source`,
+  const notFound = () => new OperationError("not_found", `loops_update: no ${["done", "dropped", "later", "keep"].includes(action) ? "open " : action === "reopen" ? "reopenable " : ""}loop ${id} in your write source`,
     action === "reopen"
-      ? "reopen applies only to loops the reply judge closed (closed_by not_reply_needed) or the owner closed from Telegram (owner_not_needed, owner_done): loops_list with status dropped or done shows them."
+      ? "reopen applies only to loops the reply judge closed (closed_by not_reply_needed) or the owner closed from Telegram (owner_not_needed, owner_done), or postponed: loops_list shows them."
       : "List loops with loops_list and pass an id from it.");
   if (action === "reopen") {
     const loop = await reopenJudgedLoop(engine, scope, id, { dryRun });
+    if (!loop) throw notFound();
+    return jsonResult({ ok: true, ...(dryRun ? { dry_run: true } : {}), loop: loopOut(loop) });
+  }
+  if (action === "later" || action === "keep") {
+    let until: Date | null = null;
+    if (action === "later") {
+      const tz = digestTimeZone();
+      const today = localDateTime(new Date(), tz).date;
+      const day = String(args["until"] ?? "");
+      if (!isDay(day) || day <= today || day > addDays(today, SNOOZE_MAX_DAYS)) {
+        throw new OperationError("invalid_params", "loops_update: later needs `until`, a day after today and at most a year ahead", "Pass until as YYYY-MM-DD.");
+      }
+      until = localDayStart(day, tz);
+    }
+    const loop = await snoozeLoop(engine, scope, id, until, { dryRun });
     if (!loop) throw notFound();
     return jsonResult({ ok: true, ...(dryRun ? { dry_run: true } : {}), loop: loopOut(loop) });
   }

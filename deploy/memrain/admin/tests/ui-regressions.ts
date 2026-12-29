@@ -154,7 +154,7 @@ const promiseCounts = { days: 30, read: 1240, left_out: 7, reasons: [{ reason: "
 /** One morning digest item that came from a mail in the owner's mailbox. */
 const digestItem = {
   n: 1, name: "Cora Lind", title: "asked for the delivery date", loop_type: "unanswered_inbound", opened_at: "2026-11-07T09:00:00Z", due_at: null, status: "open",
-  can_change: true, can_undo: false, source_url: "https://mail.google.com/mail/?authuser=owner%40example.com#all/18c2f0a1",
+  can_change: true, can_undo: false, postponed_until: null, source_url: "https://mail.google.com/mail/?authuser=owner%40example.com#all/18c2f0a1",
 };
 const MAIL_URL = "https://mail.google.com/mail/?authuser=owner%40example.com#all/18c2f0a1b2c3d4e5";
 // Features -> Morning digest -> Send to (http/digest-routes.ts): a Telegram chat, one channel on, one off, one failing, and email.
@@ -770,6 +770,39 @@ try {
     await fits(page);
     await shoot(page, "original-digest");
   });
+  await check("Morning digest item: Later puts it off for two weeks and Undo brings it back", "app#digest/item/AAAAAAAAAAAAAAAA", async (page) => {
+    const sent: unknown[] = [];
+    await page.route("**/admin/api/digest/item/*", async (route) => {
+      if (route.request().method() !== "POST") return route.continue();
+      const body = route.request().postDataJSON() as { action: string };
+      sent.push(body);
+      const later = body.action === "later";
+      return route.fulfill({ json: { item: { ...digestItem, can_change: true, can_undo: later, postponed_until: later ? "2026-12-31" : null }, result: "done" } });
+    });
+    const twoWeeks = page.getByRole("button", { name: "In 2 weeks", exact: true });
+    await twoWeeks.waitFor();
+    await fits(page);
+    await shoot(page, "digest-item");
+    await twoWeeks.click();
+    await page.getByText("Put off. It comes back by itself, or when a newer message arrives.", { exact: true }).waitFor();
+    await page.getByText("Back on 31 Dec", { exact: false }).waitFor();
+    assert.equal(await twoWeeks.count(), 0);
+    await shoot(page, "digest-item-later");
+    await page.getByRole("button", { name: /Undo/ }).click();
+    await twoWeeks.waitFor();
+    assert.deepEqual(sent, [{ action: "later", days: 14 }, { action: "reopen" }]);
+  }, { timezoneId: "Europe/Berlin" });
+  await check("Set aside: the Later tab says when each item comes back", "notifications&tour=1", async (page) => {
+    await page.route("**/admin/api/loops/set-aside?*", (route) => route.fulfill({ json: { next_cursor: null, items: new URL(route.request().url()).searchParams.get("kind") !== "later" ? [] : [
+      { id: 42, kind: "later", name: "Cora Lind", subject: "Offer for the pilot", closed_at: null, back_on: "2026-12-31", reason: null, closed_by: "you" },
+    ] } }));
+    await page.getByRole("button", { name: "Later", exact: true }).or(page.getByRole("tab", { name: "Later", exact: true })).click();
+    const row = page.getByRole("row").filter({ hasText: "Offer for the pilot" });
+    await row.getByText("31 Dec", { exact: false }).waitFor();
+    await row.getByRole("button", { name: /Bring back/ }).waitFor();
+    await fits(page);
+    if (shots !== "") { await page.setViewportSize({ width: 375, height: 900 }); await row.screenshot({ path: join(shots, "set-aside-later-mobile.png") }); }
+  }, { timezoneId: "Europe/Berlin" });
   await check("Starter questions ask for the last 14 days of this browser's calendar", "ask", async (page) => {
     // 21:30 on 8 November in Los Angeles is already the 9th in UTC.
     await page.clock.setFixedTime(new Date("2026-11-09T05:30:00Z"));
@@ -2590,6 +2623,39 @@ try {
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= 375), true, "no sideways scroll on a 375 px phone");
     if (shots !== "") await card.screenshot({ path: join(shots, "digest-send-to-mobile.png") });
   }, { before: () => { digestState = digestTo(); resetSettings(true, true); automation.reset(scenario()); } });
+  const digestOff = () => {
+    const st = scenario();
+    const d = st.daemons as { digest: object };
+    d.digest = { ...d.digest, on: false, blocker: "task_off", next_at: null };
+    return st;
+  };
+  await check("Morning digest: the card says why it is not sent, turns it on in one click, then says when it comes", "features&tour=1", async (page) => {
+    const card = page.locator(".feature-card").filter({ has: page.getByRole("heading", { name: "Morning digest", exact: true }) });
+    await card.getByText("Not sent: its background task is off. Last sent: today 07:00.", { exact: true }).waitFor();
+    await page.setViewportSize({ width: 375, height: 900 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= 375), true, "no sideways scroll on a 375 px phone");
+    if (shots !== "") await card.screenshot({ path: join(shots, "digest-task-off-mobile.png") });
+    await card.getByRole("button", { name: "Turn on the morning digest", exact: true }).click();
+    await card.getByText("Yours goes to Telegram. Next: tomorrow 07:00. Last sent: today 07:00.", { exact: true }).waitFor();
+    assert.deepEqual(automation.posts.map((p) => p.body), [{ action: "enable", daemon: "digest" }]);
+    if (shots !== "") await card.screenshot({ path: join(shots, "digest-on-mobile.png") });
+  }, { timezoneId: "Europe/Berlin", before: () => { resetSettings(true, true); automation.reset(digestOff()); } });
+  await check("Morning digest: Background tasks does not call it off while it is sent", "autonomy", async (page) => {
+    const row = page.getByRole("row").filter({ hasText: "Morning digest" });
+    await row.getByText("On", { exact: true }).waitFor();
+    await row.getByText("Yours goes to Telegram. Next: tomorrow 07:00. Last sent: today 07:00.", { exact: true }).waitFor();
+    await page.setViewportSize({ width: 375, height: 900 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= 375), true, "no sideways scroll on a 375 px phone");
+    if (shots !== "") await row.screenshot({ path: join(shots, "digest-task-row-mobile.png") });
+  }, { timezoneId: "Europe/Berlin", before: () => {
+    const st = scenario();
+    (st.daemons as { daemons: object[] }).daemons.push({
+      name: "digest", kind: "digest", schedule: "0 7 * * * @ Europe/Berlin", lane: "short", paid: false, enabled: false, env_disabled: false, paused: null,
+      next_window: "2026-11-10T07:00@Europe/Berlin", last_window: null, last_run_at: null, last_outcome: null, consecutive_failures: 0,
+      sources: [{ source_id: "operator", enabled: true, paused: null }],
+    });
+    automation.reset(st);
+  } });
   await check("Promises left out: the card says how many and why, and it fits a phone", "features&tour=1", async (page) => {
     const line = page.getByText("In the last 30 days: read 1,240 conversations and mail threads, left out 7 promises", { exact: false });
     await line.scrollIntoViewIfNeeded();

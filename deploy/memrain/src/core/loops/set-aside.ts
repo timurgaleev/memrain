@@ -4,7 +4,8 @@
  * page, `staleness` when it was no longer current, `transactional` when it
  * came from automated mail and `llm_resolved` when a later message settled
  * it) or by a tap or reply in Telegram
- * (`owner_not_needed`, `owner_done`), listed for the owner and brought back.
+ * (`owner_not_needed`, `owner_done`), and the open ones they postponed
+ * (`later`), listed for the owner and brought back.
  *
  * The owner sees and changes only loops in their write scope (telegram/actions.ts
  * actorFor: the owner's read set without any source someone else holds), under
@@ -15,14 +16,17 @@
 import type { Engine } from "../engine/interface.ts";
 import { runWithIsolation } from "../member-isolation.ts";
 import { closedPageSlugs } from "../owner-only.ts";
-import { actorFor, applyLoopAction, type Actor } from "../telegram/actions.ts";
+import { localDateTime } from "../daemons/cron.ts";
+import { actorFor, applyLoopAction, isPostponed, type Actor } from "../telegram/actions.ts";
 import { itemParts } from "../digest/content.ts";
+import { digestTimeZone } from "../digest/daemon.ts";
 import { shownReason } from "./reply-judge.ts";
-import { closedLoops, loopsById, type ClosedLoopRow } from "./store.ts";
+import { closedLoops, loopsById, postponedLoops, type OpenLoopRow } from "./store.ts";
 
-export type SetAsideKind = "judge" | "not_needed" | "done";
-export const SET_ASIDE_KINDS: readonly SetAsideKind[] = ["judge", "not_needed", "done"];
-const CLOSED_BY: Record<SetAsideKind, readonly string[]> = {
+export type SetAsideKind = "judge" | "not_needed" | "done" | "later";
+export const SET_ASIDE_KINDS: readonly SetAsideKind[] = ["judge", "not_needed", "done", "later"];
+type ClosedKind = Exclude<SetAsideKind, "later">;
+const CLOSED_BY: Record<ClosedKind, readonly string[]> = {
   judge: ["not_reply_needed", "staleness", "transactional", "llm_resolved"], not_needed: ["owner_not_needed"], done: ["owner_done"],
 };
 export const SET_ASIDE_PAGE = 25;
@@ -36,10 +40,13 @@ export interface SetAsideItem {
   name: string | null;
   /** The subject, or the loop's summary without addresses when it has no subject. */
   subject: string;
-  closed_at: string;
+  /** Null for one postponed: it is still open. */
+  closed_at: string | null;
+  /** The day a postponed one comes back; null for a closed one. */
+  back_on: string | null;
   /** The judge's reason without its evidence slug, for the owner only; null for a close from Telegram. */
   reason: string | null;
-  /** Who closed it: Memrain's judge, or the person from Telegram. */
+  /** Who closed or postponed it: Memrain's judge, or the person. */
   closed_by: "memrain" | "you";
 }
 
@@ -54,15 +61,16 @@ export function isSetAsideKind(v: unknown): v is SetAsideKind {
 
 const ADDRESS = /(?<!\s)\s*<[^<>\s@]+@[^<>\s]+>|\b[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+/g;
 
-function toItem(l: ClosedLoopRow, operator: boolean): SetAsideItem {
-  const kind = (Object.keys(CLOSED_BY) as SetAsideKind[]).find((k) => CLOSED_BY[k].includes(l.closed_by ?? "")) ?? "judge";
+function toItem(l: OpenLoopRow, operator: boolean): SetAsideItem {
+  const kind: SetAsideKind = l.status === "open" ? "later" : (Object.keys(CLOSED_BY) as ClosedKind[]).find((k) => CLOSED_BY[k].includes(l.closed_by ?? "")) ?? "judge";
   const parts = itemParts(l);
   return {
     id: l.id,
     kind,
     name: parts?.name ?? null,
     subject: parts?.subject ?? l.summary.replace(ADDRESS, "").trim(),
-    closed_at: l.closed_at!,
+    closed_at: l.closed_at,
+    back_on: kind === "later" ? l.snoozed_until : null,
     reason: l.closed_by === "llm_resolved" ? SETTLED_REASON : kind === "judge" && (operator || l.closed_by !== "not_reply_needed") ? shownReason(l.reply_check_reason) : null,
     closed_by: kind === "judge" ? "memrain" : "you",
   };
@@ -78,17 +86,27 @@ export async function setAsideActor(engine: Engine): Promise<Actor | null> {
 }
 
 /** Rows the actor may see: the digest's diary, owner-only and lineage fences after the SQL scope. */
-async function visible(engine: Engine, actor: Actor, rows: ClosedLoopRow[]): Promise<ClosedLoopRow[]> {
+async function visible<T extends OpenLoopRow>(engine: Engine, actor: Actor, rows: T[]): Promise<T[]> {
   const closed = await closedPageSlugs(engine, rows.flatMap((l) => (l.page_slug === null ? [] : [l.page_slug])), actor.access.remote);
   return rows.filter((l) => l.page_slug === null || !closed.has(l.page_slug));
 }
 
-/** One page of the actor's loops closed as `kind`, most recently closed first. */
+/**
+ * One page of the actor's loops closed as `kind`, most recently closed first; the postponed ones, the next back first.
+ * shortcut: one page of at most 200 postponed loops; add a cursor when someone postpones more.
+ */
 export async function listSetAside(
   engine: Engine, actor: Actor, kind: SetAsideKind, opts: { cursor?: string | null; limit?: number } = {},
 ): Promise<SetAsidePage> {
   const limit = Math.min(Math.max(Math.trunc(opts.limit ?? SET_ASIDE_PAGE), 1), 100);
   return runWithIsolation(actor.access.isolation, actor.access.folder, async () => {
+    if (kind === "later") {
+      const rows = await postponedLoops(engine, actor.writeScope, { limit: 200, excludeDiary: actor.access.remote });
+      const items = (await visible(engine, actor, rows)).map((l) => toItem(l, actor.recipient === "operator"));
+      // Days in the reader's own zone: the browser may be in another.
+      const tz = digestTimeZone();
+      return { items: items.map((i) => ({ ...i, back_on: i.back_on === null ? null : localDateTime(new Date(i.back_on), tz).date })), next_cursor: null };
+    }
     const rows = await closedLoops(engine, actor.writeScope, {
       closedBy: CLOSED_BY[kind], limit: limit + 1, cursor: opts.cursor ?? null, excludeDiary: actor.access.remote,
     });
@@ -108,8 +126,11 @@ export async function bringBack(engine: Engine, actor: Actor, id: number): Promi
       closedBy: Object.values(CLOSED_BY).flat(), limit: 1, ids: [id], excludeDiary: actor.access.remote,
     });
     if ((await visible(engine, actor, rows)).length > 0) return "closed" as const;
+    // Under the Later list's own rules, so what it does not show cannot be brought back by its number.
+    const later = await postponedLoops(engine, actor.writeScope, { limit: 1, ids: [id], excludeDiary: actor.access.remote });
+    if ((await visible(engine, actor, later)).length > 0) return "postponed" as const;
     const [now] = await loopsById(engine, actor.writeScope, [id]);
-    return now?.status === "open" && (await visible(engine, actor, [{ ...now, cursor: "" }])).length > 0 ? "open" as const : null;
+    return now?.status === "open" && !isPostponed(now) && (await visible(engine, actor, [now])).length > 0 ? "open" as const : null;
   });
   if (seen === null) return "not_found";
   if (seen === "open") return "already_open";

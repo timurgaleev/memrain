@@ -148,8 +148,9 @@ export function TelegramCard({ onDone, onError }: { onDone: (message: string) =>
           keeps anything that is not a question as a note in their own space. Only your own chats get a short message when a
           notification opens.{" "}
           A short model call reads each plain message and decides whether it is a question, a note, or about the morning
-          digest; /ask and /note always do what they say. The digest has Not needed and Done buttons under each promise and
-          each item waiting on you. A reply to the digest such as "I don't need to answer these" closes the items it names,
+          digest; /ask and /note always do what they say. The digest has Done, No need and Later buttons for each
+          item. Later hides an item for a week. A reply to the digest such as "I don't need to answer these" closes the items it
+          names, "put 2 off for two weeks" brings one back on that day,
           and the bot lists what changed with an Undo button. Closed items show in the waiting list with their reason, and
           Undo opens them again. If the model is unavailable, a message ending in ? is a
           question and anything else a note.

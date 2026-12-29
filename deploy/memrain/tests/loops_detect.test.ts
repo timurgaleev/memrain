@@ -114,8 +114,8 @@ const MAIL_CORPUS: Row[] = [
   // Inbound: I owe the reply.
   { name: "inbound to me in To, 48h old", messages: () => [bob(48)], expect: inbound() },
   { name: "inbound 2h old is inside the grace window", messages: () => [bob(2)], expect: null },
-  { name: "inbound exactly at the 24h grace edge opens", messages: () => [bob(24)], expect: inbound() },
-  { name: "inbound 23h old is still inside grace", messages: () => [bob(23)], expect: null },
+  { name: "inbound exactly at the 12h grace edge opens", messages: () => [bob(12)], expect: inbound() },
+  { name: "inbound 11h old is still inside grace", messages: () => [bob(11)], expect: null },
   { name: "CC-only inbound owes no reply", messages: () => [msg({ from: "bob@example.com", to: ["carol@example.com"], cc: [ME], ageHours: 48 })], expect: null },
   { name: "inbound not addressed to me (bcc or list delivery)", messages: () => [msg({ from: "bob@example.com", to: ["carol@example.com"], ageHours: 48 })], expect: null },
   { name: "newsletter with List-Unsubscribe", messages: () => [bob(48, { listUnsubscribe: true })], expect: null },

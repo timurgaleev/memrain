@@ -176,10 +176,11 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
         id: "digest", name: "Morning digest", purpose: "Today's events, open promises and replies owed, every morning on Telegram, Slack, Teams, Google Chat or email.",
         help: "One message a morning, wherever you choose under Send to: today's calendar, open promises and what waits on you. "
           + "A day with nothing in it gets a short \"Nothing waits for you\" message. "
-          + "On Telegram each item has Done and Not needed buttons, with Undo after a press, and a reply to the digest (\"2 and 3 are done\") closes what it names. "
+          + "It lists at most 7 items. On Telegram each has Done, No need and Later (back in a week) buttons, with Undo after a press, "
+          + "and you can answer in plain words: \"2 and 3 are done\" or \"2 in two weeks\". "
+          + "A promise nobody followed up is asked about once (\"Still open?\") before it is set aside. "
           + "In Slack, Teams, Google Chat and email each item links to its page here, which asks you to sign in and has the same buttons. "
           + "It goes out at the time and in the time zone set here. Send /digest off in your Telegram chat to stop it, /digest on to start it again.",
-        needs: [daemons, { kind: "task", daemon: "digest", label: "Morning digest" }],
         items: [
           { key: "MEMRAIN_DIGEST", name: "Send it" },
           { key: "MEMRAIN_DIGEST_TIME", name: "Time", kind: "time" },

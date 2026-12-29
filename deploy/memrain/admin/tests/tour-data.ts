@@ -167,7 +167,7 @@ export function overviewRoute(path: string): Response | null {
     });
     return Response.json({
       summary: { open: 5, unread: 2, by_kind: { needs_reconnect: 1, client_secret_ending: 1, jobs_failing: 1, source_unread: 1, webhook_failing: 1 } },
-      webhook: { state: "on" }, external_delivery: true, digest: { on: true, last_sent_at: "2026-11-09T06:00:12Z" },
+      webhook: { state: "on" }, external_delivery: true, digest: { on: true, blocker: null, to: ["telegram", "slack"], last_sent_at: "2026-11-09T06:00:12Z", next_at: "2026-11-10T06:00:00Z" },
       notifications: [
         n(1, "needs_reconnect", "inbox", "#connections", "shared@example.test needs a reconnect"),
         n(2, "jobs_failing", "embed", "#jobs", "2 embed jobs failed"),
@@ -178,7 +178,7 @@ export function overviewRoute(path: string): Response | null {
     });
   }
   if (path === "/admin/api/loops/set-aside") return Response.json({ next_cursor: null, items: [
-    { id: 41, kind: "judge", name: "Cora Lind", subject: "Newsletter: December update", closed_at: "2026-11-09T05:40:00Z", reason: "a newsletter, no question to you", closed_by: "memrain" },
+    { id: 41, kind: "judge", name: "Cora Lind", subject: "Newsletter: December update", closed_at: "2026-11-09T05:40:00Z", reason: "a newsletter, no question to you", closed_by: "memrain", back_on: null },
   ] });
   if (path === "/admin/api/notifications/summary") return Response.json({ open: 3, unread: 2, by_kind: {} });
   if (path === "/admin/api/notifications/channels") return Response.json({ external: true, channels: [

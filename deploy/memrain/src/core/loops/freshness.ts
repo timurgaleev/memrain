@@ -13,19 +13,33 @@
  * Every other one is closed as `stale`, closed_by `staleness`, with the reason
  * "older than N days with no follow-up"; the owner sees it under What Memrain
  * set aside and can bring it back (set-aside.ts). A loop the owner brought back
- * (kept_at, migration 250) is left alone; one set aside here comes back as of
- * today when a newer revision of its page names it again.
+ * (kept_at, migration 250) is left alone. One they postponed (snoozed_until,
+ * migration 267) counts from the day it came back: listed for the window, then
+ * asked about like any other. One set aside here comes back as of today when a newer revision of its page names it again.
+ *
+ * A promise is not dropped without a word: one that names a person or a due
+ * date and was made at most ASK_WITHIN_DAYS ago stays open until a delivered
+ * morning digest asked "Still open?" (asked_at), and is set aside ASK_WAIT_DAYS
+ * after that without an answer. Where its person gets no digest nobody can ask,
+ * so it is set aside at once.
  *
  * Run by the loops_sweep and loops_extract daemons for each source they visit,
  * and by `memrain waiting freshness [--dry-run]`. Free: SQL only.
  */
 import type { Engine } from "../engine/interface.ts";
+import { ownerMemberId } from "../brain-owner.ts";
+import { digestBlocker } from "../digest/state.ts";
+import { handedToMemberSql, sourceHolder } from "../speaker-owner.ts";
 
 export const LOOPS_FRESH_DAYS_KEY = "MEMRAIN_LOOPS_FRESH_DAYS";
 export const DEFAULT_FRESH_DAYS = 7;
 export const MAX_FRESH_DAYS = 365;
 /** A due date this many days past still keeps a loop current. */
 export const DUE_GRACE_DAYS = 2;
+/** A promise older than this is set aside without asking: nobody wants last month's list back, one line a day. */
+export const ASK_WITHIN_DAYS = 14;
+/** Days a promise stays after the digest asked about it. */
+export const ASK_WAIT_DAYS = 3;
 /** Loop types the freshness close applies to: what the extractor opens. */
 export const FRESHNESS_LOOP_TYPES = ["commitment_owed_by_me", "commitment_owed_to_me", "decision_pending"] as const;
 const EXAMPLES_PER_GROUP = 3;
@@ -57,12 +71,43 @@ const iso = (v: unknown): string | null => {
   return Number.isFinite(t) ? new Date(t).toISOString() : String(v);
 };
 
-/** The open loops of `$1` the close applies to at `$2` (activity cutoff) and `$3` (due cutoff). */
-const STALE_WHERE = `source_id = $1 AND status = 'open' AND detector = 'llm_extract'
-   AND loop_type IN (${FRESHNESS_LOOP_TYPES.map((t) => `'${t}'`).join(", ")})
-   AND last_activity_at < $2::timestamptz
-   AND (due_at IS NULL OR due_at < $3::timestamptz)
-   AND (kept_at IS NULL OR kept_at < last_activity_at)`;
+/** The two cutoffs at `now`: activity before the first, and a due date before the second, are no longer current. */
+export function staleCutoffs(now: Date, days: number = loopsFreshDays()): { activity: string; due: string } {
+  // Whole days: activity on the day N days ago still counts, so the digest's 7-day reminder of a promise still shows it.
+  const activity = new Date(now.getTime() - days * 86_400_000);
+  activity.setUTCHours(0, 0, 0, 0);
+  return { activity: activity.toISOString(), due: new Date(now.getTime() - DUE_GRACE_DAYS * 86_400_000).toISOString() };
+}
+
+/** SQL: the last anyone said about loop `l`: its page's activity, or the day its person put it off to. */
+const lastWordSql = (l: string): string => `GREATEST(${l}last_activity_at, ${l}snoozed_until)`;
+
+/** SQL: open loop `l` (alias with its dot, or empty) is no longer current; `activity` and `due` are the placeholders of staleCutoffs. */
+export const staleLoopSql = (l: string, activity: string, due: string): string => `${l}status = 'open' AND ${l}detector = 'llm_extract'
+   AND ${l}loop_type IN (${FRESHNESS_LOOP_TYPES.map((t) => `'${t}'`).join(", ")})
+   AND ${lastWordSql(l)} < ${activity}::timestamptz
+   AND (${l}due_at IS NULL OR ${l}due_at < ${due}::timestamptz)
+   AND (${l}kept_at IS NULL OR ${l}kept_at < ${l}last_activity_at OR ${l}snoozed_until IS NOT NULL)`;
+
+/** SQL: promise `l` is one to ask about before it goes: it names a person or a due date, or its person put it off, and is not too old (`now`: a placeholder). */
+export const askablePromiseSql = (l: string, now: string): string => `(${l}loop_type = 'commitment_owed_by_me'
+   AND (${l}counterparty_label IS NOT NULL OR ${l}due_at IS NOT NULL OR ${l}snoozed_until IS NOT NULL)
+   AND ${lastWordSql(l)} >= ${now}::timestamptz - interval '${ASK_WITHIN_DAYS} days')`;
+
+/** The loops of `$1` to close at the cutoffs `$2`, `$3`; never a promise asked about in the last days before `$4`, and with `asks` not one still to be asked about. */
+const closeWhere = (asks: boolean): string => `source_id = $1 AND ${staleLoopSql("", "$2", "$3")}
+   AND NOT COALESCE(asked_at > $4::timestamptz - interval '${ASK_WAIT_DAYS} days', false)${asks ? `
+   AND NOT (asked_at IS NULL AND COALESCE(${askablePromiseSql("", "$4")}, false))` : ""}`;
+
+/** Whether the person whose source this is gets a morning digest, so there is someone to ask. */
+async function digestAsks(engine: Engine, sourceId: string, env: NodeJS.ProcessEnv): Promise<boolean> {
+  const holder = await sourceHolder(engine, sourceId);
+  const owner = await ownerMemberId(engine);
+  // A leaver's promises, handed over with the source, are nobody's to answer for.
+  if (holder === null && (await engine.query<{ gone: boolean }>(`SELECT ${handedToMemberSql("$1::text", "$2")} AS gone`, [sourceId, owner])).rows[0]?.gone === true) return false;
+  const member = holder !== null && holder === owner ? null : holder;
+  return (await digestBlocker(engine, member, env)) === null;
+}
 
 /**
  * Close (or, with `dryRun`, count) the loops of one source that are no longer
@@ -72,26 +117,22 @@ export async function closeStaleExtracted(
   engine: Engine, sourceId: string, now: Date = new Date(), opts: { dryRun?: boolean; days?: number; env?: NodeJS.ProcessEnv } = {},
 ): Promise<FreshnessResult> {
   const days = opts.days ?? loopsFreshDays(opts.env ?? process.env);
-  // Whole days: activity on the day N days ago still counts, so the digest's 7-day reminder of a promise still shows it.
-  const cutoff = new Date(now.getTime() - days * 86_400_000);
-  cutoff.setUTCHours(0, 0, 0, 0);
-  const params = [
-    sourceId,
-    cutoff.toISOString(),
-    new Date(now.getTime() - DUE_GRACE_DAYS * 86_400_000).toISOString(),
-  ];
+  const cutoffs = staleCutoffs(now, days);
+  const asks = await digestAsks(engine, sourceId, opts.env ?? process.env);
+  const where = closeWhere(asks);
+  const params = [sourceId, cutoffs.activity, cutoffs.due, now.toISOString()];
   if (!opts.dryRun) {
     const r = await engine.query<{ id: number }>(
-      `UPDATE open_loops SET status = 'stale', closed_at = NOW(), closed_by = 'staleness', reply_check_reason = $4, updated_at = NOW()
-        WHERE ${STALE_WHERE} RETURNING id`,
+      `UPDATE open_loops SET status = 'stale', closed_at = NOW(), closed_by = 'staleness', reply_check_reason = $${params.length + 1}, updated_at = NOW()
+        WHERE ${where} RETURNING id`,
       [...params, staleReason(days)],
     );
     return { days, closed: r.rows.length, groups: [] };
   }
   const rows = (await engine.query<{ id: number; loop_type: string; kind: string; summary: string; page_slug: string | null; last_activity_at: unknown; due_at: unknown }>(
-    // scope: upstream STALE_WHERE pins source_id = $1, the run's own source
+    // scope: upstream closeWhere pins source_id = $1, the run's own source
     `SELECT id, loop_type, kind, summary, page_slug, last_activity_at, due_at FROM open_loops
-      WHERE ${STALE_WHERE} ORDER BY loop_type, kind, last_activity_at DESC, id`,
+      WHERE ${where} ORDER BY loop_type, kind, last_activity_at DESC, id`,
     params,
   )).rows;
   const groups: FreshnessGroup[] = [];

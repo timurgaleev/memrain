@@ -10,7 +10,7 @@
  * why_new=new renderers and a new channel type; seam=none
  */
 import { describe, expect, it } from "bun:test";
-import { digestView, formatDigest, type DigestData, type DigestLoop } from "../src/core/digest/content.ts";
+import { digestView, formatDigest, shownLoops, type DigestData, type DigestLoop } from "../src/core/digest/content.ts";
 import {
   emailDigest, escapeSlack, GOOGLE_CHAT_MAX_BYTES, googleChatDigest, SLACK_MAX_BLOCKS, slackDigest, TEAMS_MAX_BYTES, teamsDigest, type RenderLinks,
 } from "../src/core/digest/render.ts";
@@ -42,7 +42,7 @@ describe("digest renderers", () => {
   // Value: protects=the Telegram text staying exactly what the shared view gives it; fails_when=the view changes the copy.
   it("shares one view with the Telegram text", () => {
     expect(formatDigest(data, DAY, BERLIN)).toContain(`1. <b>Mira</b> — ${EVIL.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;")}`);
-    expect(v.headline).toBe("1 meeting · 1 thing waits for you");
+    expect(v.headline).toBe("1 thing waits for you · 1 meeting");
     expect(v.dateLine).toBe("Friday, 11 December");
   });
 
@@ -55,7 +55,7 @@ describe("digest renderers", () => {
     expect(text).toContain(`<${HOST}/admin/#digest/item/ref0000000000001|Open>`);
     expect(text).toContain("*Mira*");
     expect(text).toContain("That's everything. Have a good Friday.");
-    expect(body.text).toBe("Good morning. 1 meeting · 1 thing waits for you");
+    expect(body.text).toBe("Good morning. 1 thing waits for you · 1 meeting");
     const many = slackDigest(digestView(big, DAY, BERLIN), links);
     expect((many.blocks as unknown[]).length).toBeLessThanOrEqual(SLACK_MAX_BLOCKS);
     expect(JSON.stringify(many)).toMatch(/and \d+ more  <https:\/\/brain\.example\.test\/admin\/\|See all>/);
@@ -101,16 +101,40 @@ describe("digest renderers", () => {
     expect(mail.text.endsWith("That's everything. Have a good Friday.\n")).toBe(true);
   });
 
-  // Value: protects=one line on what the brain learned in every channel, and none when it learned nothing; fails_when=a
-  // renderer leaves the note out, or a zero shows; why_new=new line; seam=none
-  it("says what was learned in one line, everywhere, and nothing at zero", () => {
-    const line = "Learned since yesterday: 12 facts, 1 page filled in, 3 to review.";
-    const learned = digestView({ ...empty, learned: { fact_added: 12, page_filled: 1, take_proposed: 2, conflict_found: 1 } }, DAY, BERLIN);
-    const told = [formatDigest({ ...empty, learned: { fact_added: 12, page_filled: 1, take_proposed: 2, conflict_found: 1 } }, DAY, BERLIN),
-      ...[slackDigest(learned, links), teamsDigest(learned, links), googleChatDigest(learned, links)].map((x) => JSON.stringify(x)),
-      emailDigest(learned, links).text, emailDigest(learned, links).html];
-    for (const out of told) expect(out.split(line)).toHaveLength(2);
-    expect(digestView({ ...empty, learned: { fact_added: 0 } }, DAY, BERLIN)).toMatchObject({ empty: true, notes: [] });
+  // Value: protects=the question about an old promise and what may be missing, in every channel; fails_when=a renderer
+  // leaves out the list, its foot line or a note, or a day with nothing but a sync gap reads as calm; why_new=new list and
+  // notes; seam=none
+  it("asks about an old promise and says what may be missing, everywhere", () => {
+    const asked = { ...empty, ask: [{ id: 5, summary: "Send Mira the deck", loopType: "commitment_owed_by_me", openedAt: "2026-12-10T08:00:00.000Z", saidAt: "2026-12-02T08:00:00.000Z", dueAt: null, remind: false }],
+      unread: 2, behind: [{ provider: "google", since: "2026-12-09T08:00:00.000Z" }] };
+    const x = digestView(asked, DAY, BERLIN);
+    const told = [formatDigest(asked, DAY, BERLIN), ...[slackDigest(x, links), teamsDigest(x, links), googleChatDigest(x, links)].map((o) => JSON.stringify(o)),
+      emailDigest(x, links).text, emailDigest(x, links).html];
+    for (const line of [
+      "Nothing waits for you · 1 to confirm", "Still open?", "Send Mira the deck", "you said it on 2 Dec", "No answer: this leaves the list in 3 days.",
+      "Google has not synced since 9 Dec, so something may be missing.", "I could not read 2 conversations, so a promise may be missing.",
+    ]) for (const out of told) expect(out).toContain(line);
+    expect(digestView({ ...empty, unread: 1 }, DAY, BERLIN)).toMatchObject({ empty: false, notes: ["I could not read 1 conversation, so a promise may be missing."] });
+    expect(digestView({ ...empty, ask: [], unread: 0, behind: [] }, DAY, BERLIN)).toMatchObject({ empty: true, notes: [] });
+  });
+
+  // Value: protects=a digest short enough to read, with the most urgent first; fails_when=more than seven numbered items show,
+  // a long list of promises pushes out what waits, a due or remindable promise is behind an older one, or a question waits
+  // for ever behind a full list; why_new=new limit; seam=none
+  it("numbers at most seven items, due first, and keeps one place for a question", () => {
+    const l = (id: number, extra: Record<string, unknown> = {}) => ({ id, summary: `s${id}`, loopType: "commitment_owed_by_me", openedAt: "2026-12-01T08:00:00.000Z", dueAt: null, remind: false, ...extra });
+    const of = (promises: number, waiting: number, ask: number) => {
+      const s = shownLoops({ ...empty, promises: Array.from({ length: promises }, (_, i) => l(i)), waiting: Array.from({ length: waiting }, (_, i) => l(100 + i)), ask: Array.from({ length: ask }, (_, i) => l(200 + i)) });
+      return [s.promises.length, s.waiting.length, s.ask.length];
+    };
+    expect(of(20, 20, 3)).toEqual([3, 3, 1]);
+    expect(of(20, 1, 3)).toEqual([5, 1, 1]);
+    expect(of(20, 20, 0)).toEqual([4, 3, 0]);
+    expect(of(2, 20, 3)).toEqual([2, 4, 1]);
+    expect(of(2, 3, 9)).toEqual([2, 3, 2]);
+    expect(of(0, 0, 9)).toEqual([0, 0, 3]);
+    const order = shownLoops({ ...empty, promises: [l(1), l(2, { remind: true }), l(3, { dueNow: true }), l(4)] }).promises.map((p) => p.id);
+    expect(order).toEqual([3, 2, 1, 4]);
   });
 
   it("an empty day is calm everywhere", () => {

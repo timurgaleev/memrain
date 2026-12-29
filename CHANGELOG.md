@@ -48,6 +48,27 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.53.0] — 2026-12-29
+
+### Added
+
+- **Put it off.** Each item of the morning digest has a **Later** button, and in Telegram you can answer in your own words: "put 2 off for two weeks", "back to this on Monday". The item leaves the digest and comes back that day, or earlier when the other side writes again. The same works on the item's page in Memrain and for assistants (`loops_update` with `later` or `keep`).
+- **Still open?** A promise from a meeting, a voice note or a chat no longer disappears after a week without a word. When it names a person or a date, the digest asks about it once, the oldest first, three a day at most.
+- The digest says when something may be missing: an account that has not synced for a day, or a conversation the model could not read.
+- Features and Notifications show the same state of the digest: on or not, where it goes, when the last one was sent, when the next one goes out, and what stops it. `daemons_status` has it for assistants.
+
+### Changed
+
+- The digest is shorter. The first line says how many things wait for you, things to do come before the calendar, and there are at most seven items. The line about what Memrain learned overnight is gone (the `learned` tool still lists it).
+- The reply judge no longer closes a promise from a conversation because it is three days old.
+- A mail someone waits for an answer to is listed after 12 hours, not 24, so yesterday afternoon's mail is in this morning's digest.
+- The button "Not needed" is now "No need".
+
+### Fixed
+
+- The morning digest could be shown as not active while it was being sent. **Send it** now switches its background task on as well, and every page reads the same state.
+- A conversation the model answered about in an unreadable way was never read again. It is now tried three times, six hours apart.
+
 ## [0.52.0] — 2026-12-28
 
 ### Added

@@ -50,7 +50,7 @@ const LOCK_TTL_SEC = 60;
 
 export type ManualReason = "no_revoke_api" | "shared_grant" | "unknown_identity" | "operator_connected";
 
-function providerName(id: string): string {
+export function providerName(id: string): string {
   return ({ google: "Google", microsoft: "Microsoft", slack: "Slack", github: "GitHub", fireflies: "Fireflies" } as Record<string, string>)[id] ?? id;
 }
 

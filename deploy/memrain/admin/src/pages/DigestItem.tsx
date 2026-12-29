@@ -9,7 +9,7 @@ export function DigestItemPage({ param }: { param: string | null }) {
       <div className="page-head">
         <div className="page-head-text">
           <h1 className="page-title">Morning digest</h1>
-          <PageIntro>An item from your morning digest. Mark it done or not needed here; Undo puts it back.</PageIntro>
+          <PageIntro>An item from your morning digest. Mark it done, say there is no need, or put it off; Undo puts it back.</PageIntro>
         </div>
       </div>
       <DigestItemCard refId={digestItemRef(param)} load={api.digestItem} act={api.actOnDigestItem} />

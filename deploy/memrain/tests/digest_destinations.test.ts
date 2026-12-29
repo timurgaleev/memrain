@@ -23,8 +23,6 @@ import {
 import { digestTargets, digestWanted } from "../src/core/digest/daemon.ts";
 import { formatDigest, readDigest } from "../src/core/digest/content.ts";
 import { chatOwnerAccess } from "../src/core/chat/chat-access.ts";
-import type { FolderAccess } from "../src/core/folder-access.ts";
-import { addFact } from "../src/core/facts.ts";
 import { runDigestJob, SendPacer, type DigestJobDeps } from "../src/core/digest/job.ts";
 import { DeferJobError, UnrecoverableJobError } from "../src/core/jobs/types.ts";
 import type { DigestEmail, EmailSendResult } from "../src/core/digest/email-transport.ts";
@@ -323,28 +321,19 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect((await chats()).map(c => c.state)).toEqual(["paused", "paused"]);
   });
 
-  it("tells the owner, and nobody else, how much the brain learned since yesterday, without other people's facts", async () => {
-    // Value: protects=the count of what the background runs learned reaches its owner only and never counts a member's
-    // own facts; fails_when=a member's digest carries the line, the owner's counts bob's fact, or it shows under folder
-    // rules, where the learned note is refused too; why_new=new line in the digest; seam=none
-    const fact = (source_id: string, fact: string, written_by: string) => addFact(db.storage, { entity_slug: "people/mira-example", fact, written_by, source_id });
-    const line = async (key: string, folder?: FolderAccess) => {
-      const access = await chatOwnerAccess(e, key);
-      return formatDigest(await readDigest(e, folder === undefined ? access : { ...access, folder }, "2026-12-20", BERLIN), "2026-12-20", BERLIN)
-        .split("\n").filter((l) => l.includes("Learned"));
-    };
-    await registerSource(e, { id: "team", kind: "vault", pathPrefix: "/team" });
-    for (const m of ["alice", "bob"]) await seedMember(e, m, { createPersonalSource: true });
-    expect(await line("operator")).toEqual([]);
-    await fact("person-bob", "Mira-example is on leave", "facts-extract");
-    await fact("team", "Mira-example likes tea", "operator");
-    expect(await line("operator")).toEqual([]);
-    await fact("team", "Mira-example moved to Lisbon-example", "facts-extract");
-    await fact("team", "Mira-example leads acme-example", "connector-facts:mail");
-    expect(await line("operator")).toEqual(["<i>Learned since yesterday: 2 facts.</i>"]);
-    expect(await line("member:bob")).toEqual([]);
-    expect(await line("member:alice")).toEqual([]);
-    expect(await line("operator", { identity: ["member:ora"], revision: 1 })).toEqual([]);
+  it("tells the owner which of their accounts stopped syncing", async () => {
+    // Value: protects=an honest digest: a silent mailbox is named instead of an empty list reading as "nothing waits";
+    // fails_when=an account that synced today is named, or a silent one is not; why_new=new line in the digest; seam=none
+    const id = "aaaaaaaa-0000-4000-8000-aaaaaaaaaaa1";
+    await registerSource(e, { id: "ora-mail", kind: "mailbox", pathPrefix: "/ora-mail" });
+    await e.query(`INSERT INTO connector_accounts (id, source_id, provider, principal_ref, account_label, enabled, last_success_at)
+      VALUES ($1::uuid, 'ora-mail', 'google', 'ora-mail', 'ora-mail', true, '2026-12-17T08:00:00Z')`, [id]);
+    const lines = async () => formatDigest(await readDigest(e, await chatOwnerAccess(e, "operator"), "2026-12-20", BERLIN, { reader: null, now: new Date("2026-12-20T06:00:00Z") }), "2026-12-20", BERLIN)
+      .split("\n").filter((l) => l.includes("synced"));
+    expect(await lines()).toEqual(["<i>Google has not synced since 17 Dec, so something may be missing.</i>"]);
+    await e.query(`UPDATE connector_accounts SET last_success_at = '2026-12-20T05:00:00Z'`);
+    expect(await lines()).toEqual([]);
+    await e.query(`DELETE FROM connector_accounts WHERE id = $1`, [id]);
   });
 
   it("without a Telegram bot the owner's digest counts as on only with another active destination", async () => {

@@ -30,7 +30,7 @@ import {
   type NeedsContext,
 } from "../admin/src/lib/features.ts";
 import type { SettingView } from "../admin/src/lib/settings.ts";
-import type { ConnectorsReport, DaemonsReport, TelegramReport } from "../admin/src/lib/automation.ts";
+import { daemonView, digestLine, digestWhen, type ConnectorsReport, type DaemonsReport, type DigestBlocker, type DigestState } from "../admin/src/lib/automation.ts";
 import { settingDef } from "../src/core/settings-registry.ts";
 
 function s(over: Partial<SettingView>): SettingView {
@@ -204,17 +204,13 @@ describe("needs first", () => {
     providers: [{ id: "google", services: ["gmail", "calendar"], service_kinds: { gmail: ["mailbox"], calendar: ["calendar"] } }],
     accounts: accounts.map((a) => ({ status: "active", member_id: null, ...a })),
   }) as unknown as ConnectorsReport;
-  const telegram = (connected: boolean, owner: boolean) => ({
-    bot: { connected }, chats: owner ? [{ state: "approved", member_id: null }] : [{ state: "approved", member_id: "m1" }],
-  }) as unknown as TelegramReport;
-  const daemons = (enabled: boolean) => ({ daemons: [{ name: "digest", enabled }, { name: "loops_reply_judge", enabled }] }) as unknown as DaemonsReport;
+  const daemons = (enabled: boolean) => ({ daemons: [{ name: "loops_reply_judge", enabled }] }) as unknown as DaemonsReport;
   const ctx = (over: Partial<NeedsContext>): NeedsContext => ({
     settings: [s({ key: "MEMRAIN_DAEMONS", value: "1" }), s({ key: "MEMRAIN_CONNECTORS_ENABLED", value: "1" })],
     connectors: null, telegram: null, daemons: null, ...over,
   });
 
   it("names nothing a report that did not load cannot tell", () => {
-    expect(missingNeeds(card("digest"), ctx({}))).toEqual([]);
     expect(missingNeeds(card("reply-judge"), ctx({}))).toEqual([]);
   });
 
@@ -226,11 +222,12 @@ describe("needs first", () => {
     expect(missingNeeds(card("reply-judge"), ctx({ connectors: connectors([{ services: ["gmail"] }]), daemons: daemons(true) }))).toEqual([]);
   });
 
-  // The digest also goes to Slack, Teams, Google Chat or email (its Send to list), so Telegram is no longer a need.
-  it("asks for background tasks and the digest task", () => {
-    const off = ctx({ settings: [s({ key: "MEMRAIN_DAEMONS", value: "0" })], telegram: telegram(true, false), daemons: daemons(false) });
-    expect(missingNeeds(card("digest"), off).map((m) => m.text)).toEqual(["background tasks on", "the “Morning digest” task on"]);
-    expect(missingNeeds(card("digest"), ctx({ telegram: telegram(true, true), daemons: daemons(true) }))).toEqual([]);
+  it("asks for background tasks and the feature's own task", () => {
+    const off = ctx({ settings: [s({ key: "MEMRAIN_DAEMONS", value: "0" })], daemons: daemons(false) });
+    expect(missingNeeds(card("reply-judge"), off).map((m) => m.text)).toEqual(["background tasks on", "the “Close what needs no answer” task on"]);
+    expect(missingNeeds(card("reply-judge"), ctx({ daemons: daemons(true) }))).toEqual([]);
+    // The digest's task row does not say whether anyone's digest goes out: the card shows the owner's state instead.
+    expect(missingNeeds(card("digest"), off)).toEqual([]);
   });
 
   it("counts only the owner's own mailbox, and asks to resume paused background tasks", () => {
@@ -238,9 +235,9 @@ describe("needs first", () => {
     (member.accounts[0] as { member_id: string | null }).member_id = "m1";
     expect(missingNeeds(card("reply-judge"), ctx({ connectors: member })).map((m) => m.text)).toEqual(["a mailbox connected"]);
     const paused = { ...daemons(true), paused_all: { by: "owner", reason: null, at: null } } as unknown as DaemonsReport;
-    expect(missingNeeds(card("digest"), ctx({ telegram: telegram(true, true), daemons: paused })).map((m) => m.text)).toEqual(["background tasks resumed"]);
-    const one = { daemons: [{ name: "digest", enabled: true, paused: { by: "owner", reason: null, at: null } }] } as unknown as DaemonsReport;
-    expect(missingNeeds(card("digest"), ctx({ telegram: telegram(true, true), daemons: one })).map((m) => m.text)).toEqual(["the “Morning digest” task resumed"]);
+    expect(missingNeeds(card("reply-judge"), ctx({ daemons: paused })).map((m) => m.text)).toEqual(["background tasks resumed"]);
+    const one = { daemons: [{ name: "loops_reply_judge", enabled: true, paused: { by: "owner", reason: null, at: null } }] } as unknown as DaemonsReport;
+    expect(missingNeeds(card("reply-judge"), ctx({ daemons: one })).map((m) => m.text)).toEqual(["the “Close what needs no answer” task resumed"]);
   });
 
   it("asks for conversation facts and the quarantine write gate before an account's facts", () => {
@@ -258,5 +255,45 @@ describe("needs first", () => {
 
   it("names a missing connector key", () => {
     expect(missingNeeds(card("connectors"), ctx({ connectors: connectors([], null) })).map((m) => m.text)).toEqual(["a key on the server that protects account sign-ins"]);
+  });
+});
+
+describe("the morning digest in words", () => {
+  const NOW = Date.parse("2026-12-11T12:00:00Z");
+  const state = (over: Partial<DigestState> = {}): DigestState =>
+    ({ on: true, blocker: null, to: ["telegram"], last_sent_at: null, next_at: "2026-12-12T06:00:00Z", ...over });
+  const blocked = (blocker: DigestBlocker) => digestLine(state({ on: false, blocker, next_at: null }), NOW);
+
+  it("says the time on the clock asked for", () => {
+    expect(digestWhen("2026-12-12T06:00:00Z", NOW, "Europe/Berlin")).toBe("tomorrow 07:00");
+    // Still the same evening in New York.
+    expect(digestWhen("2026-12-12T04:00:00Z", NOW, "America/New_York")).toBe("today 23:00");
+    expect(digestWhen("2026-12-04T06:00:00Z", NOW, "Europe/Berlin")).toBe("4 Dec 07:00");
+    expect(digestWhen("2026-12-12T06:00:00Z", NOW, "Not/AZone")).toContain(":00");
+  });
+
+  it("gives the owner one reason and what to do about it", () => {
+    expect(digestLine(state({ to: ["email", "slack", "telegram"] }), NOW)).toStartWith("Yours goes to email, Slack and Telegram. Next: ");
+    expect((["feature_off", "not_wanted", "no_destination", "scheduler_off", "task_off", "task_paused"] as const).map(blocked)).toEqual([
+      "Not sent: the digest is switched off; turn on Send it.",
+      "Not sent: you stopped yours; send /digest on in your Telegram chat.",
+      "Not sent: nowhere to send it; check Send to.",
+      "Not sent: its background task is off on the server.",
+      "Not sent: its background task is off.",
+      "Not sent: its background task is paused.",
+    ]);
+  });
+
+  it("Background tasks: the digest goes by the owner's own switch", () => {
+    const row = (enabled: boolean, own: { enabled: boolean | null; paused?: boolean } | null, name = "digest") => daemonView({
+      name, enabled, env_disabled: false, paused: null, last_outcome: null, consecutive_failures: 0,
+      sources: own === null ? [] : [{ source_id: "operator", enabled: own.enabled, paused: own.paused ? { by: "auto", reason: null, at: null } : null }],
+    }, null).label;
+    expect(row(false, { enabled: true })).toBe("On");
+    expect(row(false, { enabled: null })).toBe("Off");
+    expect(row(true, { enabled: false })).toBe("Off");
+    expect(row(true, { enabled: null, paused: true })).toBe("Paused");
+    expect(row(true, null)).toBe("On");
+    expect(row(false, { enabled: true }, "loops_extract")).toBe("Off");
   });
 });

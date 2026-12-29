@@ -129,6 +129,11 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(ids(judged)).not.toContain(heldJudged);
       expect((await admin("/admin/api/loops/set-aside/bring-back", { id: heldJudged })).status).toBe(404);
       expect((await row(heldJudged)).status).toBe("dropped");
+      // The same for one put off: neither listed nor brought back by its number.
+      await e.query(`UPDATE open_loops SET status = 'open', closed_by = NULL, closed_at = NULL, kept_at = now(), snoozed_until = now() + interval '5 days' WHERE id = $1`, [heldJudged]);
+      expect(ids(await (await admin("/admin/api/loops/set-aside?kind=later")).json() as Page)).toEqual([]);
+      expect((await admin("/admin/api/loops/set-aside/bring-back", { id: heldJudged })).status).toBe(404);
+      await e.query(`UPDATE open_loops SET status = 'dropped', closed_by = 'not_reply_needed', closed_at = now() - interval '5 minutes', kept_at = NULL, snoozed_until = NULL WHERE id = $1`, [heldJudged]);
     }
     await setOwnerReadsMembers(e, false);
   });

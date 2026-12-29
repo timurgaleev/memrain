@@ -59,12 +59,13 @@ import { digestFeatureOn, digestWanted, setDigestWanted } from "../digest/daemon
 import { sendFailure, telegramCall, TelegramError, telegramErrorCode } from "./api.ts";
 import { cutText, formatAnswer, replyForChatError, REPLIES } from "./reply.ts";
 import type { LlmFn } from "../llm/haiku.ts";
-import { classifyIntent, guessLang, itemsMeant, type IntentLang, type TelegramIntent } from "./intent.ts";
+import { classifyIntent, guessLang, itemsMeant, namesTime, withoutWhen, type IntentLang, type TelegramIntent } from "./intent.ts";
 import {
-  actionReply, actorFor, applyLoopAction, askedAbout, digestItems, digestLoopIds, keptText, isWhichText, noDigestText, parseCallbackData, recentDigest,
+  actionReply, actorFor, applyLoopAction, askedAbout, asksDay, backOn, badDayText, digestItems, digestLoopIds, isWhichText, localDay, noDigestText, parseCallbackData, recentDigest,
   recordUndo, redrawDigest, savedText, TOASTS, undoLoops, undoMarkup, whichText, type Actor, type InlineKeyboard,
   cleanEntities, clipEntities, type MessageEntity,
 } from "./actions.ts";
+import type { OpenLoopRow } from "../loops/store.ts";
 import {
   botStatus,
   chatHolderLive,
@@ -117,6 +118,8 @@ export interface TelegramJobDeps {
   sendRetryDelaysMs?: readonly number[];
   /** Test seam: the utility model that reads what a plain message means (intent.ts). */
   intentLlm?: LlmFn;
+  /** Test seam: the clock "in two weeks" counts from. */
+  now?: () => Date;
 }
 
 const DEFAULT_SEND_DELAYS_MS = [1_000, 3_000];
@@ -461,7 +464,7 @@ export async function runTelegramUpdateJob(
           ? await replayFeedback(engine, p.update_id, read.actor, before, lang)
           : read.actor === null || read.items.length === 0
             ? { text: noDigestText(lang), markup: null }
-            : await applyFeedback(engine, p.update_id, p.chat_id, read.actor, read.intent, read.items, lang, said);
+            : await applyFeedback(engine, p.update_id, p.chat_id, read.actor, read.intent, read.items, lang, said, p.reply_to?.text !== undefined && isWhichText(p.reply_to.text) ? p.reply_to.text : null, deps.now?.() ?? new Date());
       } else {
         message = { kind: read.intent.kind, body: said.trim() };
       }
@@ -551,41 +554,49 @@ async function readIntent(
     if (ids !== null) items = (await digestItems(engine, actor, ids)).filter((i) => i.loop.status === "open" && (question === null || askedAbout(question, { n: i.n, summary: i.loop.summary })));
   }
   const intent = await classifyIntent(
-    { text: p.text ?? "", items: items.map((i) => ({ n: i.n, summary: i.loop.summary, type: i.loop.loop_type })), replyTo: p.reply_to?.text ?? null },
+    { text: p.text ?? "", items: items.map((i) => ({ n: i.n, summary: i.loop.summary, type: i.loop.loop_type })), replyTo: p.reply_to?.text ?? null, ...(actor !== null ? { today: localDay(deps.now?.() ?? new Date()) } : {}) },
     deps.intentLlm,
   );
   return { intent, actor, items };
 }
 
 /**
- * Apply a reply about digest items: close the ones it names (or all, when it
+ * Apply a reply about digest items: close, keep or postpone the ones it names (or all, when it
  * says so), and answer with what changed and an Undo. A reply that does not
- * say which of several closes nothing and is asked.
+ * say which of several changes nothing and is asked.
  */
 async function applyFeedback(
   engine: Engine, updateId: number, chatId: string, actor: Actor, intent: Extract<TelegramIntent, { kind: "digest_feedback" }>, items: DigestItem[],
-  lang: IntentLang, said: string,
+  lang: IntentLang, said: string, question: string | null, now: Date,
 ): Promise<{ text: string; markup: InlineKeyboard | null }> {
-  if (intent.action === "keep") return { text: keptText(lang), markup: null };
-  const chosen = itemsMeant(intent.items, items, said);
-  if (chosen === null) return { text: whichText(lang, intent.action, items.map((i) => ({ n: i.n, summary: i.loop.summary }))), markup: null };
-  const r = await applyLoopAction(engine, actor, intent.action, chosen.map((i) => i.loop.id));
+  // The day is the model's reading: it counts when the person named a time, or the bot's own question had it.
+  const until = intent.until !== undefined && (namesTime(said, intent.when) || (question !== null && asksDay(question, intent.until))) ? intent.until : undefined;
+  const back = intent.action === "later" ? backOn(until, now) : null;
+  if (intent.action === "later" && back === null) return { text: badDayText(lang), markup: null };
+  const chosen = itemsMeant(intent.items, items, withoutWhen(said, intent.when));
+  if (chosen === null) return { text: whichText(lang, intent.action, items.map((i) => ({ n: i.n, summary: i.loop.summary })), back?.day), markup: null };
+  const r = await applyLoopAction(engine, actor, intent.action, chosen.map((i) => i.loop.id), back?.at ?? null);
   const number = new Map(chosen.map((i) => [i.loop.id, i.n]));
-  if (r.changed.length > 0) await recordUndo(engine, updateId, chatId, r.changed.map((l) => l.id));
+  // "Still open" changes nothing an Undo would put back.
+  const undo = r.changed.length > 0 && intent.action !== "keep";
+  if (undo) await recordUndo(engine, updateId, chatId, r.changed.map((l) => l.id));
   return {
-    text: actionReply(lang, intent.action, r.changed.map((l) => ({ n: number.get(l.id) ?? 0, summary: l.summary })), r.refused.length),
-    markup: r.changed.length > 0 ? undoMarkup(updateId, lang) : null,
+    text: actionReply(lang, intent.action, r.changed.map((l) => ({ n: number.get(l.id) ?? 0, summary: l.summary })), r.refused.length, back?.day),
+    markup: undo ? undoMarkup(updateId, lang) : null,
   };
 }
 
-/** The reply a first run of this update sent (or meant to): what it closed, still closed, with its Undo. */
+/** The reply a first run of this update sent (or meant to): what it closed or postponed, with its Undo. */
 async function replayFeedback(
   engine: Engine, updateId: number, actor: Actor, closed: number[], lang: IntentLang,
 ): Promise<{ text: string; markup: InlineKeyboard | null }> {
   // Numbered by their place in what was closed; the action read from the loops, not from a second model answer.
   const items = await digestItems(engine, actor, closed);
-  const action = items.length > 0 && items.every((i) => i.loop.status === "done") ? "done" : "not_needed";
-  return { text: actionReply(lang, action, items.map((i) => ({ n: i.n, summary: i.loop.summary })), 0), markup: undoMarkup(updateId, lang) };
+  const all = (is: (l: OpenLoopRow) => boolean) => items.length > 0 && items.every((i) => is(i.loop));
+  const later = all((l) => l.status === "open" && l.snoozed_until !== null);
+  const action = later ? "later" : all((l) => l.status === "done") ? "done" : "not_needed";
+  const day = later ? localDay(new Date(items[0]!.loop.snoozed_until!)) : undefined;
+  return { text: actionReply(lang, action, items.map((i) => ({ n: i.n, summary: i.loop.summary })), 0, day), markup: undoMarkup(updateId, lang) };
 }
 
 /**
@@ -625,9 +636,11 @@ async function runButton(
     } else {
       const ids = await digestLoopIds(engine, p.chat_id, cb.message_id, actor.recipient);
       if (ids !== null && ids.includes(action.loopId)) {
-        const r = await applyLoopAction(engine, actor, action.kind, [action.loopId]);
+        const back = action.kind === "later" ? backOn(undefined, deps.now?.() ?? new Date()) : null;
+        const r = await applyLoopAction(engine, actor, action.kind, [action.loopId], back?.at ?? null);
         toast = r.changed.length > 0
-          ? action.kind === "reopen" ? TOASTS.reopened : action.kind === "done" ? TOASTS.done : TOASTS.notNeeded
+          ? action.kind === "reopen" ? TOASTS.reopened : action.kind === "done" ? TOASTS.done
+            : back !== null ? TOASTS.later(ids.indexOf(action.loopId) + 1, back.day) : TOASTS.notNeeded
           : r.already.length > 0 ? TOASTS.already : TOASTS.refused;
         edit = await redrawDigest(engine, actor, cb.text ?? null, cb.entities ?? [], ids);
       }

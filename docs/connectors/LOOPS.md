@@ -37,7 +37,7 @@ and `bun run src/cli.ts` in a checkout.
 
 | Loop | When it opens | When it closes |
 |---|---|---|
-| Reply owed (`unanswered_inbound`) | Their last message is to you (in To), 24 h old or more | You reply |
+| Reply owed (`unanswered_inbound`) | Their last message is to you (in To), 12 h old or more | You reply |
 | Waiting on them (`unanswered_outbound`) | Your last message asks a question, 72 h old or more | They reply |
 | Your promise (`commitment_owed_by_me`) | Your message says "I'll send…", "Let me check…", "Will do", 24 h old or more | You write again in the thread; one you put back closes only as described under [Promises and decisions read by a model](#promises-and-decisions-read-by-a-model-optional) or by you |
 | RSVP owed (`rsvp_owed`) | You are invited, have not answered, and the meeting (or a listed occurrence of a series) is ahead | You answer, the last listed occurrence starts, or it is cancelled |
@@ -154,7 +154,12 @@ at most two days past. The `loops_sweep` and `loops_extract` daemons close the
 rest as `stale` (`closed_by: staleness`, reason "older than 7 days with no
 follow-up"); they are listed under What Memrain set aside, and Bring back keeps
 one open until a newer version of its page. A newer version of the page that
-names the item again counts from that day. Set the days on **Admin → Features
+names the item again counts from that day.
+
+A promise of yours is asked about first. When it names a person or a due date
+and was said at most 14 days ago, it stays until your morning digest has asked
+"Still open?", and closes three days after that without an answer. When you get
+no digest there is nobody to ask, and it closes at once. Set the days on **Admin → Features
 → Promises and to-dos from conversations → Keep promises for (days)**. Preview
 before anything closes:
 
@@ -262,12 +267,9 @@ you ended those; their person or company page and a few facts; and later notes,
 meetings or calls that name them. So a partner's forwarded FYI, a recruiter's
 cold mail, a pitch you never engaged with, a mail you answered from your other
 account and an all-staff invitation leave the list, while a concrete question
-to you that is still open stays. A promise of yours from a meeting, voice note
-or chat said more than three days ago stays only with a concrete sign it is
-still open (a later reminder, a later mention that it is pending, a due date
-ahead): "nothing shows it was delivered" is not enough there, since such work
-is usually followed up where the brain does not see it. Promises from mail are
-judged as before. The context is read as you, under your
+to you that is still open stays. The judge does not
+close a promise for its age: that is the rule under
+[How long a promise stays](#how-long-a-promise-stays). The context is read as you, under your
 folder rules, and pages that opt out of model reads are never sent. Each
 verdict keeps a short reason and the page it rests on, shown by `waiting` and
 `loops_list`.
@@ -292,7 +294,7 @@ The judge's reason can rest on a page outside a caller's sources, so a caller
 limited to some sources (`loops_list` with a scoped token, `waiting --source`)
 gets no reason. **What Memrain set aside** lists what it closed,
 with its reason, the promises set aside as too old or as automated mail, and
-what you marked Not needed or Done in Telegram, in the
+what you marked Not needed or Done or put off for later, in the
 admin under Activity → Notifications. Its **Bring back** button (or `waiting reopen <id>`,
 or `loops_update` with `reopen`) puts back a loop, and the judge leaves it until
 a newer message arrives; a promise of yours that you put back stays open
@@ -339,8 +341,15 @@ one still owed reopens, one another mute still covers stays closed, and one
 whose thread has no page left stays closed (`closed_by` `unmuted`). Loops you
 closed yourself are never touched.
 
-`loops_update` does the same for an MCP client (`done`, `dropped`,
-`mute_sender`, `mute_thread`, `unmute_sender`, `unmute_thread`, with
+To see a loop again on another day, put it off: **Later** in the digest or on
+the item's page, or `loops_update` with `later` and `until`. It stays open and
+leaves the digest until that day, or until the other side writes again in its
+mail thread (for a mail or chat you owe an answer, until a new message). From
+that day it counts as new: a promise nobody mentions for a week is asked about
+and then set aside. `keep` leaves it on the list and keeps the judge off it.
+
+`loops_update` does the same for an MCP client (`done`, `dropped`, `later`,
+`keep`, `reopen`, `mute_sender`, `mute_thread`, `unmute_sender`, `unmute_thread`, with
 `dry_run`), only inside the client's write source: a source the grant only reads
 is out of reach, a client with no write source is refused, and the public bearer
 never sees the tool.

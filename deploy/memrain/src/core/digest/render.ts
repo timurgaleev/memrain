@@ -32,24 +32,20 @@ export const GOOGLE_CHAT_MAX_BYTES = 32_000;
 
 const bytes = (v: unknown) => Buffer.byteLength(JSON.stringify(v), "utf8");
 
-/** The view keeping its first `keep` numbered items; the rest are added to "and N more" of their section. */
+/** The view keeping its first `keep` numbered items; the rest are added to "and N more" of their list. */
 export function keepItems(v: DigestView, keep: number): DigestView {
-  const cut = (s: DigestView["promises"], before: number): DigestView["promises"] => {
-    if (s === null) return null;
-    const room = Math.max(0, keep - before);
-    if (s.items.length <= room) return s;
-    return { items: s.items.slice(0, room), more: s.more + s.items.length - room };
-  };
-  const promises = cut(v.promises, 0);
-  const waiting = cut(v.waiting, v.promises?.items.length ?? 0);
+  let room = keep;
   return {
     ...v,
-    promises: promises && (promises.items.length > 0 || promises.more > 0) ? promises : null,
-    waiting: waiting && (waiting.items.length > 0 || waiting.more > 0) ? waiting : null,
+    lists: v.lists.map((l) => {
+      const items = l.items.slice(0, room);
+      room -= items.length;
+      return { ...l, items, more: l.more + l.items.length - items.length };
+    }),
   };
 }
 
-const itemCount = (v: DigestView) => (v.promises?.items.length ?? 0) + (v.waiting?.items.length ?? 0);
+const itemCount = (v: DigestView) => v.lists.reduce((n, l) => n + l.items.length, 0);
 
 /** The render with as many items as fit `fits`, dropping from the end. */
 function fitted<T>(v: DigestView, render: (v: DigestView) => T, fits: (out: T) => boolean): T {
@@ -84,13 +80,13 @@ function slackBlocks(v: DigestView, links: RenderLinks): Array<Record<string, un
   if (v.empty) return [...blocks, slackSection(QUIET_LINE)];
   const list = safeUrl(links.list);
   const more = (n: number) => (n > 0 ? [slackSection(`and ${n} more${list ? `  <${list}|See all>` : ""}`)] : []);
+  for (const l of v.lists) {
+    blocks.push(slackSection(`*${l.icon} ${l.title}*`), ...l.items.map(i => slackItem(i, links)), ...more(l.more));
+    if (l.foot) blocks.push(slackSection(`_${escapeSlack(l.foot)}_`));
+  }
   if (v.events) {
     const lines = v.events.lines.map(e => `${escapeSlack(e.time)}  ${escapeSlack(e.title)}${e.organizer ? ` · ${escapeSlack(e.organizer)}` : ""}`);
     blocks.push(slackSection(["*📅 Today*", ...lines, ...(v.events.more > 0 ? [`and ${v.events.more} more`] : [])].join("\n")));
-  }
-  for (const [title, s] of [["*🤝 Your promises*", v.promises], ["*✉️ Waiting on you*", v.waiting]] as const) {
-    if (s === null) continue;
-    blocks.push(slackSection(title), ...s.items.map(i => slackItem(i, links)), ...more(s.more));
   }
   for (const n of v.notes) blocks.push(slackSection(`_${escapeSlack(n)}_`));
   blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: escapeSlack(closingLine(v)) }] });
@@ -125,21 +121,21 @@ function teamsCard(v: DigestView, links: RenderLinks): Record<string, unknown> {
   else {
     const list = safeUrl(links.list);
     const more = (n: number) => (n > 0 ? [runs({ text: `and ${n} more` }), ...(list ? [openUrl("See all", list)] : [])] : []);
-    if (v.events) {
-      body.push(runs({ text: "📅 Today", bold: true }));
-      for (const e of v.events.lines) body.push(runs({ text: `${e.time}  ${e.title}${e.organizer ? ` · ${e.organizer}` : ""}` }));
-      if (v.events.more > 0) body.push(runs({ text: `and ${v.events.more} more` }));
-    }
-    for (const [title, s] of [["🤝 Your promises", v.promises], ["✉️ Waiting on you", v.waiting]] as const) {
-      if (s === null) continue;
-      body.push(runs({ text: title, bold: true }));
-      for (const i of s.items) {
+    for (const l of v.lists) {
+      body.push(runs({ text: `${l.icon} ${l.title}`, bold: true }));
+      for (const i of l.items) {
         body.push(i.name === null ? runs({ text: `${i.n}. ${i.text}` }) : runs({ text: `${i.n}. ` }, { text: i.name, bold: true }, { text: i.text === "" ? "" : ` — ${i.text}` }));
         body.push(runs({ text: i.meta, italic: true, subtle: true }));
         const url = safeUrl(links.item(i.n));
         if (url) body.push(openUrl(`Open ${i.n}`, url));
       }
-      body.push(...more(s.more));
+      body.push(...more(l.more));
+      if (l.foot) body.push(runs({ text: l.foot, italic: true }));
+    }
+    if (v.events) {
+      body.push(runs({ text: "📅 Today", bold: true }));
+      for (const e of v.events.lines) body.push(runs({ text: `${e.time}  ${e.title}${e.organizer ? ` · ${e.organizer}` : ""}` }));
+      if (v.events.more > 0) body.push(runs({ text: `and ${v.events.more} more` }));
     }
     for (const n of v.notes) body.push(runs({ text: n, italic: true }));
     body.push(runs({ text: closingLine(v) }));
@@ -171,14 +167,8 @@ function chatCard(v: DigestView, links: RenderLinks): Record<string, unknown> {
   }] : []);
   if (v.empty) sections.push({ widgets: [paragraph(QUIET_LINE)] });
   else {
-    if (v.events) {
-      const lines = v.events.lines.map(e => `${escapeHtml(e.time)}  ${escapeHtml(e.title)}${e.organizer ? ` · ${escapeHtml(e.organizer)}` : ""}`);
-      if (v.events.more > 0) lines.push(`and ${v.events.more} more`);
-      sections.push({ header: "📅 Today", widgets: [paragraph(lines.join("<br>"))] });
-    }
-    for (const [header, s] of [["🤝 Your promises", v.promises], ["✉️ Waiting on you", v.waiting]] as const) {
-      if (s === null) continue;
-      const widgets = s.items.map(i => {
+    for (const l of v.lists) {
+      const widgets = l.items.map(i => {
         const url = safeUrl(links.item(i.n));
         const title = i.name === null ? escapeHtml(i.text) : `<b>${escapeHtml(i.name)}</b>${i.text === "" ? "" : ` — ${escapeHtml(i.text)}`}`;
         return {
@@ -188,7 +178,12 @@ function chatCard(v: DigestView, links: RenderLinks): Record<string, unknown> {
           },
         };
       });
-      sections.push({ header, widgets: [...widgets, ...more(s.more)] });
+      sections.push({ header: `${l.icon} ${l.title}`, widgets: [...widgets, ...more(l.more), ...(l.foot ? [paragraph(`<i>${escapeHtml(l.foot)}</i>`)] : [])] });
+    }
+    if (v.events) {
+      const lines = v.events.lines.map(e => `${escapeHtml(e.time)}  ${escapeHtml(e.title)}${e.organizer ? ` · ${escapeHtml(e.organizer)}` : ""}`);
+      if (v.events.more > 0) lines.push(`and ${v.events.more} more`);
+      sections.push({ header: "📅 Today", widgets: [paragraph(lines.join("<br>"))] });
     }
     const tail = [...v.notes.map(n => `<i>${escapeHtml(n)}</i>`), escapeHtml(closingLine(v))];
     sections.push({ widgets: [paragraph(tail.join("<br>"))] });
@@ -224,6 +219,24 @@ export function emailDigest(v: DigestView, links: RenderLinks): { subject: strin
     html.push(`<p>${QUIET_LINE}</p>`);
     text.push("", QUIET_LINE);
   } else {
+    for (const l of v.lists) {
+      html.push(`<p style="margin:16px 0 4px"><b>${l.icon} ${l.title}</b></p>`);
+      text.push("", l.title);
+      for (const i of l.items) {
+        const url = safeUrl(links.item(i.n));
+        const title = i.name === null ? escapeHtml(i.text) : `<b>${escapeHtml(i.name)}</b>${i.text === "" ? "" : ` — ${escapeHtml(i.text)}`}`;
+        html.push(`<div style="margin:0 0 8px">${i.n}. ${title}<br><i style="color:#6b7280">${escapeHtml(i.meta)}</i>${link(url, "Open")}</div>`);
+        text.push(`${i.n}. ${i.name === null ? i.text : `${i.name}${i.text === "" ? "" : ` — ${i.text}`}`}`, `   ${i.meta}`, ...(url ? [`   ${url}`] : []));
+      }
+      if (l.more > 0) {
+        html.push(`<div>and ${l.more} more${link(list, "See all")}</div>`);
+        text.push(`and ${l.more} more${list ? `: ${list}` : ""}`);
+      }
+      if (l.foot) {
+        html.push(`<div><i>${escapeHtml(l.foot)}</i></div>`);
+        text.push(l.foot);
+      }
+    }
     if (v.events) {
       html.push(`<p style="margin:16px 0 4px"><b>📅 Today</b></p>`);
       text.push("", "Today");
@@ -235,21 +248,6 @@ export function emailDigest(v: DigestView, links: RenderLinks): { subject: strin
       if (v.events.more > 0) {
         html.push(`<div>and ${v.events.more} more</div>`);
         text.push(`and ${v.events.more} more`);
-      }
-    }
-    for (const [title, s] of [["🤝 Your promises", v.promises], ["✉️ Waiting on you", v.waiting]] as const) {
-      if (s === null) continue;
-      html.push(`<p style="margin:16px 0 4px"><b>${title}</b></p>`);
-      text.push("", title.replace(/^\S+ /, ""));
-      for (const i of s.items) {
-        const url = safeUrl(links.item(i.n));
-        const title = i.name === null ? escapeHtml(i.text) : `<b>${escapeHtml(i.name)}</b>${i.text === "" ? "" : ` — ${escapeHtml(i.text)}`}`;
-        html.push(`<div style="margin:0 0 8px">${i.n}. ${title}<br><i style="color:#6b7280">${escapeHtml(i.meta)}</i>${link(url, "Open")}</div>`);
-        text.push(`${i.n}. ${i.name === null ? i.text : `${i.name}${i.text === "" ? "" : ` — ${i.text}`}`}`, `   ${i.meta}`, ...(url ? [`   ${url}`] : []));
-      }
-      if (s.more > 0) {
-        html.push(`<div>and ${s.more} more${link(list, "See all")}</div>`);
-        text.push(`and ${s.more} more${list ? `: ${list}` : ""}`);
       }
     }
     for (const n of v.notes) {

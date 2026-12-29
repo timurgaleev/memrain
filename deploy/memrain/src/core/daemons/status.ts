@@ -14,11 +14,14 @@ import {
   resolveControl,
   resumeDaemon,
   setDaemonEnabled,
+  setDaemonEnabledForAll,
   type DaemonControlRow,
 } from "./controls.ts";
 import { CronError, assertTimeZone, nextFire, parseCron, windowKey } from "./cron.ts";
 import { getDaemon, listDaemons, type DaemonSpec } from "./registry.ts";
 import { DAEMON_LOCK_ID } from "./scheduler.ts";
+import { DIGEST_DAEMON } from "../digest/daemon.ts";
+import { digestState, type DigestState } from "../digest/state.ts";
 
 export interface PauseInfo {
   by: string | null;
@@ -62,6 +65,8 @@ export interface DaemonsReport {
   };
   paused_all: PauseInfo | null;
   daemons: DaemonStatus[];
+  /** Whether the owner's own morning digest goes out: its task runs per person, so its row alone does not say. */
+  digest: DigestState;
 }
 
 const pauseOf = (r: DaemonControlRow | undefined | null): PauseInfo | null =>
@@ -131,6 +136,7 @@ export async function daemonsStatus(engine: Engine, env: NodeJS.ProcessEnv = pro
     },
     paused_all: pauseOf(rows.find(r => r.daemon === ALL && r.source_id === ALL)),
     daemons,
+    digest: await digestState(engine, null, env, now),
   };
 }
 
@@ -182,6 +188,9 @@ export async function controlDaemon(engine: Engine, args: ControlArgs, by: strin
     await pauseDaemon(engine, { ...target, ...(typeof args.reason === "string" ? { reason: args.reason.slice(0, MAX_REASON) } : {}) });
   } else if (action === "resume") {
     await resumeDaemon(engine, target);
+  } else if (daemon === DIGEST_DAEMON.name && sourceId === undefined) {
+    // Its sources are people: "off" must stop every digest, one person's old switch included.
+    await setDaemonEnabledForAll(engine, { daemon, by, enabled: action === "enable" });
   } else {
     await setDaemonEnabled(engine, { ...target, enabled: action === "enable" });
   }

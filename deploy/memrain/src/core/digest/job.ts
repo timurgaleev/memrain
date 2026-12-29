@@ -9,7 +9,7 @@
  * item links to its page in the admin, which needs a session
  * (http/digest-routes.ts).
  *
- * Under the digest go Not needed and Done buttons for each numbered item its
+ * Under the digest go Done, No need and Later buttons for each numbered item its
  * reader may change (core/telegram/actions.ts), once Telegram delivers button
  * presses to this brain (webhook-health.ts ensureCallbackUpdates; until then
  * the digest goes out without them). A sent digest's message id and numbered
@@ -56,7 +56,6 @@ import type { Engine } from "../engine/interface.ts";
 import type { FetchFn } from "../connectors/client.ts";
 import { DeferJobError, UnrecoverableJobError } from "../jobs/types.ts";
 import { registerDaemonHandler } from "../daemons/scheduler.ts";
-import { ALL, envSwitches, readControlsFor, resolveControl } from "../daemons/controls.ts";
 import { addDays, assertTimeZone, CronError, localDateTime } from "../daemons/cron.ts";
 import { chatOwnerAccess } from "../chat/chat-access.ts";
 import { sendFailure, telegramCall, TelegramError, telegramErrorCode } from "../telegram/api.ts";
@@ -64,7 +63,7 @@ import {
   botStatus, chatHolderLive, chatState, dropSendLease, loadBotToken, recordBotError, takeSendLease, TELEGRAM_SEND_TIMEOUT_MS,
   TelegramStateError,
 } from "../telegram/store.ts";
-import { digestItemLoops, digestItems, digestView, formatDigest, readDigest, type DigestView } from "./content.ts";
+import { digestItemLoops, digestItems, digestView, formatDigest, readDigest, shownLoops, type DigestData, type DigestView } from "./content.ts";
 import { emailDigest, googleChatDigest, slackDigest, teamsDigest, type RenderLinks } from "./render.ts";
 import {
   destinationOf, destinationsOf, itemUrl, listUrl, newItemRefs, publicBase, recordDestinationOutcome, syncTelegramDestinations,
@@ -75,6 +74,7 @@ import {
 } from "./email-transport.ts";
 import { sealedChannels, sendPayloadToChannel, type ChatSendOptions } from "../notifications/channels.ts";
 import { actorFor, digestMarkup, visibleItems, type InlineKeyboard } from "../telegram/actions.ts";
+import { markAsked } from "../loops/store.ts";
 import { ensureCallbackUpdates } from "../telegram/webhook-health.ts";
 import { DIGEST_DAEMON, DIGEST_TIMEZONE, digestFeatureOn, digestTimeZone, digestWanted, recipientKey, recipientMember } from "./daemon.ts";
 
@@ -223,10 +223,17 @@ export async function settleDelivery(
   );
 }
 
+/** Record a digest as sent together with what it asked: one without the other would ask twice, or never close. */
+const settleSent = (engine: Engine, d: Delivery, asks: readonly number[], messageId: number | null = null): Promise<void> =>
+  engine.transaction(async (tx) => {
+    await settleDelivery(tx, d, "sent", null, messageId);
+    await markAsked(tx, asks);
+  });
+
 export type ChatOutcome = "sent" | "already" | "revoked" | "unsure" | "retry" | "failed" | "not_configured";
 
 /** The digest as the person may read it right now; null when the person may no longer read. An empty day is a short message. */
-type BuildDigest = () => Promise<{ text: string; items: number; loopIds: number[]; markup: InlineKeyboard | null } | null>;
+type BuildDigest = () => Promise<{ text: string; items: number; loopIds: number[]; asks: number[]; markup: InlineKeyboard | null } | null>;
 
 async function sendToChat(
   engine: Engine, d: Omit<Delivery, "items"> & { chatId: string }, token: string, build: BuildDigest, allowed: (tx: Engine) => Promise<boolean>, deps: DigestJobDeps,
@@ -268,7 +275,7 @@ async function sendToChat(
       failure = e;
     }
     if (failure === null) {
-      await settleDelivery(engine, delivery, "sent", null, messageId);
+      await settleSent(engine, delivery, built.asks, messageId);
       await dropSendLease(engine, lease);
       return "sent";
     }
@@ -348,7 +355,7 @@ async function telegramToken(engine: Engine, env: NodeJS.ProcessEnv): Promise<st
 }
 
 /** The view and item list one non-Telegram send renders, from the person's access now; null when they may no longer read. */
-type BuildView = () => Promise<{ view: DigestView; items: number; numbered: Array<{ n: number; id: number }> } | null>;
+type BuildView = () => Promise<{ view: DigestView; items: number; numbered: Array<{ n: number; id: number }>; asks: number[] } | null>;
 
 /** Codes of a Slack, Teams or Google Chat send that may have reached the service (a gateway's 5xx too): never sent again. */
 const uncertainChatCode = (code: string) => code === "timeout" || code === "network" || (/^http_5\d\d$/.test(code) && code !== "http_503");
@@ -409,7 +416,7 @@ async function sendToDestination(
   }
   // Email refusals are counted by the email transport alone (email_bounces); webhook failures here (failing).
   if (result.ok) {
-    await settleDelivery(engine, delivery, "sent", null);
+    await settleSent(engine, delivery, built.asks);
     await recordDestinationOutcome(engine, dest.id, { ok: true });
     if (dest.type === "email") await recordEmailOutcome(engine, dest.id, { ok: true });
     return "sent";
@@ -458,8 +465,10 @@ export async function runDigestJob(
   let buttons = false;
   const read = async () => {
     const access = await chatOwnerAccess(engine, recipient);
-    return access.live ? readDigest(engine, access, date, tz, { reader: memberId }) : null;
+    return access.live ? readDigest(engine, access, date, tz, { reader: memberId, now: deps.now?.() ?? new Date() }) : null;
   };
+  // The promises a delivered digest asked "Still open?" about: they leave the list some days after.
+  const asksOf = (data: DigestData) => shownLoops(data).ask.flatMap((l) => (l.id !== undefined ? [l.id] : []));
   const build: BuildDigest = async () => {
     const data = await read();
     if (data === null) return null;
@@ -470,6 +479,7 @@ export async function runDigestJob(
     return {
       text, items: digestItems(data),
       loopIds: shown.flatMap((l) => (l.id !== undefined ? [l.id] : [])),
+      asks: asksOf(data).filter((id) => shown.some((l) => l.id === id)),
       markup: actor !== null ? digestMarkup(shown, actor.writeScope) : null,
     };
   };
@@ -477,7 +487,7 @@ export async function runDigestJob(
     const data = await read();
     if (data === null) return null;
     const numbered = digestItemLoops(data).flatMap((l, i) => (l.id !== undefined ? [{ n: i + 1, id: l.id }] : []));
-    return { view: digestView(data, date, tz), items: digestItems(data), numbered };
+    return { view: digestView(data, date, tz), items: digestItems(data), numbered, asks: asksOf(data) };
   };
   const first = await build();
   if (first === null) return skip("person_not_live");
@@ -539,26 +549,6 @@ export async function runDigestJob(
   }
   if (later !== null) throw later;
   return { recipient, day: date, items: first.items, chats: outcomes, ...(others.length > 0 ? { destinations: elsewhere } : {}) };
-}
-
-/** When a digest was last delivered to anyone, or null. */
-export async function lastDigestSentAt(engine: Pick<Engine, "query">): Promise<string | null> {
-  const r = await engine.query<{ at: unknown }>(`SELECT max(sent_at) AS at FROM digest_deliveries WHERE state = 'sent'`);
-  const at = r.rows[0]?.at;
-  if (at === null || at === undefined) return null;
-  const t = at instanceof Date ? at.getTime() : Date.parse(String(at));
-  return Number.isFinite(t) ? new Date(t).toISOString() : null;
-}
-
-/**
- * The admin's one line: whether digests go out (MEMRAIN_DIGEST=1, the
- * scheduler on, the daemon enabled and not paused) and when one last did.
- */
-export async function digestStatus(engine: Engine, env: NodeJS.ProcessEnv = process.env): Promise<{ on: boolean; last_sent_at: string | null }> {
-  const ctl = resolveControl(await readControlsFor(engine, DIGEST_DAEMON.name), DIGEST_DAEMON.name, ALL);
-  const on = digestFeatureOn(env) && envSwitches(env).on && !envSwitches(env).disabled.has(DIGEST_DAEMON.name)
-    && ctl.pausedBy === null && (ctl.enabled ?? DIGEST_DAEMON.defaultEnabled);
-  return { on, last_sent_at: await lastDigestSentAt(engine) };
 }
 
 /** Accept the `digest` kind in this process; serve calls this at boot. */

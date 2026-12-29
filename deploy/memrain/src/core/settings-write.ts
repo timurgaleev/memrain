@@ -16,9 +16,13 @@
  *   3. the rows are written conditionally on the revision read in 2, and one
  *      settings_audit row per change records who, how, and the old and new
  *      value with credential-looking values redacted.
+ * Saving the digest's "Send it" as on from the admin also switches its
+ * background task on, in the same transaction: one switch.
+ *
  * Any refusal rolls the whole batch back and reports each change's verdict.
  */
 import type { Engine } from "./engine/interface.ts";
+import { setDaemonEnabledForAll } from "./daemons/controls.ts";
 import { validateConfigValue } from "./runtime-config-schema.ts";
 import {
   canonicalKey,
@@ -273,6 +277,9 @@ export async function writeSettings(
           [actor.who.slice(0, 200), actor.via, p.value === null ? "unset" : "set", p.change.exact ? p.change.key : p.canon,
             shown(p, before?.value ?? null), shown(p, p.value), result.applied, rev],
         );
+      }
+      if (actor.via === "admin" && ok.some((p) => p.canon === "MEMRAIN_DIGEST" && p.value === "1")) {
+        await setDaemonEnabledForAll(tx, { daemon: "digest", by: "admin", enabled: true });
       }
       revision = rev;
     });

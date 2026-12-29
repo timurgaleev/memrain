@@ -1,6 +1,7 @@
 // Response shapes of the plain admin JSON routes (http/admin-api.ts). These
 // are the panel's own routes, so they are typed rather than guarded field by
 // field; tool results go through lib/tool-result.ts instead.
+import type { DigestState } from "./lib/automation.ts";
 
 export interface FullStats {
   health: {
@@ -247,6 +248,8 @@ export interface DigestItem {
   status: "open" | "done" | "dropped" | string;
   can_change: boolean;
   can_undo: boolean;
+  /** Put off with Later until then; null when it is not. */
+  postponed_until: string | null;
   /** The mail, chat or meeting it came from, when it has a link. */
   source_url?: string;
 }
@@ -277,8 +280,8 @@ export interface NotificationList {
   webhook: { state: "off" | "refused" | "on" };
   // Whether a channel other than Telegram can send: a lost Telegram webhook reaches the owner only that way.
   external_delivery: boolean;
-  // The morning digest on Telegram: whether it goes out, and when one last went to anyone.
-  digest: { on: boolean; last_sent_at: string | null };
+  // The owner's own morning digest: whether it goes out, where, and when.
+  digest: DigestState;
   notifications: AdminNotification[];
 }
 

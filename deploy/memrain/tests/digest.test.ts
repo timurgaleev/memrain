@@ -28,7 +28,8 @@ import { setDaemonEnabled } from "../src/core/daemons/controls.ts";
 import { enqueueDueDaemons } from "../src/core/daemons/scheduler.ts";
 import { dayWindow, displayName, formatDigest, itemParts, readDigest, type DigestData, type DigestLoop } from "../src/core/digest/content.ts";
 import { digestTargets, digestWanted } from "../src/core/digest/daemon.ts";
-import { digestStatus, registerDigestDaemon, runDigestJob, SendPacer, settleDelivery } from "../src/core/digest/job.ts";
+import { digestState } from "../src/core/digest/state.ts";
+import { registerDigestDaemon, runDigestJob, SendPacer, settleDelivery } from "../src/core/digest/job.ts";
 import { seedGroup, seedGroupLeave, seedGroupMember, seedMember } from "./helpers/member-seed.ts";
 
 setDefaultTimeout(120_000);
@@ -128,7 +129,7 @@ describe("digest text", () => {
       loop("Reply owed to Carl: \"Contract\"", { loopType: "unanswered_inbound", counterparty: "Carl", openedAt: "2026-12-10T08:00:00.000Z" }),
     ];
     const text = formatDigest({ ...empty, events, eventsTotal: 7, waiting, waitingTotal: 6 }, DAY, BERLIN);
-    expect(text.split("\n")[0]).toBe("☀️ <b>Good morning.</b> 7 meetings · 6 things wait for you");
+    expect(text.split("\n")[0]).toBe("☀️ <b>Good morning.</b> 6 things wait for you · 7 meetings");
     expect(text).toContain("<b>📅 Today</b>\n02:30  Meeting 0 · Anna\n03:30  Meeting 1");
     expect(text).toContain("06:30  Meeting 4\nand 2 more");
     expect(text).not.toContain("Meeting 5");
@@ -146,7 +147,7 @@ describe("digest text", () => {
   it("meetings only, and one reply only", () => {
     const meetings = formatDigest({ ...empty, events: [{ at: "2026-12-11T00:00:00.000Z", allDay: true, title: "Offsite", organizer: null }], eventsTotal: 1 }, DAY, BERLIN);
     expect(meetings).toBe([
-      "☀️ <b>Good morning.</b> 1 meeting · nothing waits for you", "Friday, 11 December", "",
+      "☀️ <b>Good morning.</b> Nothing waits for you · 1 meeting", "Friday, 11 December", "",
       "<b>📅 Today</b>", "All day  Offsite", "", "That's everything. Have a good Friday.",
     ].join("\n"));
     const reply = loop(`Reply owed to Jonas Paul Klatt <jpk@example.com>: "Search Console"`, {
@@ -337,7 +338,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(await run("member:alice", again)).toMatchObject({ chats: { "21": "already" } });
     expect(again.sent()).toEqual([]);
     expect(await delivery("operator", 11)).toEqual({ state: "sent", attempts: 1, unsure: 0, error: null });
-    expect((await digestStatus(e, { ...ENV, MEMRAIN_DAEMONS: "1" })).last_sent_at).not.toBeNull();
+    expect((await digestState(e, null, { ...ENV, MEMRAIN_DAEMONS: "1" })).last_sent_at).not.toBeNull();
   });
 
   // Value: protects=a send cut off between the call and its record being repeated once at most; fails_when=a chat
@@ -404,7 +405,10 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(text).toContain("1. R7 promise\n<i>since 4 Dec</i>");
     expect(text).not.toContain("R4 promise");
     expect(text).not.toContain("R2 promise");
-    expect(text).toContain("and 5 more");
+    // Seven numbered items at most, the two reminders first.
+    expect(text).toContain("and 3 more");
+    expect(text).toContain("\n7. ");
+    expect(text).not.toContain("\n8. ");
     expect(text).toContain("3. OLD_0 promise");
   });
 
@@ -510,9 +514,10 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const alice = await digestOf("member:alice");
     expect(alice).not.toContain("HIDDEN");
     expect(alice).not.toContain("DIARY");
-    // Visible: five A_OLD shown, then ALICE_OWN and TEAM_SHARED.
-    expect(alice).toContain("A_OLD_4 promise");
-    expect(alice).toContain("and 2 more");
+    // Visible: five A_OLD, then ALICE_OWN and TEAM_SHARED: seven, and nothing counted beyond them.
+    expect(alice).toContain("7 things wait for you");
+    for (const own of ["A_OLD_4", "ALICE_OWN", "TEAM_SHARED"]) expect(alice).toContain(`${own} promise`);
+    expect(alice).not.toMatch(/and \d+ more/);
     const owner = await digestOf("operator");
     expect(owner).toContain("DIARY promise");
   });

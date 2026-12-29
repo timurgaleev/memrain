@@ -908,6 +908,63 @@ export interface DaemonsReport {
   };
   paused_all: PauseInfo | null;
   daemons: DaemonRow[];
+  /** The owner's own morning digest; a server from before it was reported sends none. */
+  digest?: DigestState;
+}
+
+/** What keeps a person's morning digest from going out (core/digest/state.ts). */
+export type DigestBlocker = "feature_off" | "not_wanted" | "no_destination" | "scheduler_off" | "task_off" | "task_paused";
+
+/** Whether one person's morning digest goes out, where, and when. */
+export interface DigestState {
+  on: boolean;
+  blocker: DigestBlocker | null;
+  to: string[];
+  last_sent_at: string | null;
+  next_at: string | null;
+}
+
+const DIGEST_PLACES: Record<string, string> = { telegram: "Telegram", email: "email", slack: "Slack", teams: "Teams", google_chat: "Google Chat" };
+
+/** Where a digest goes, in words: "Telegram, Slack and email". */
+export function digestPlaces(to: readonly string[]): string {
+  const names = to.map((t) => DIGEST_PLACES[t] ?? t);
+  return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+}
+
+/** Each reason in words that hold for anyone, what the owner does about their own, and the page that has it. */
+export const DIGEST_BLOCKED: Record<DigestBlocker, { why: string; todo?: string; href?: "#features" | "#autonomy" }> = {
+  feature_off: { why: "the digest is switched off", todo: "turn on Send it", href: "#features" },
+  not_wanted: { why: "you stopped yours", todo: "send /digest on in your Telegram chat" },
+  no_destination: { why: "nowhere to send it", todo: "check Send to", href: "#features" },
+  scheduler_off: { why: "its background task is off on the server", href: "#autonomy" },
+  task_off: { why: "its background task is off", href: "#autonomy" },
+  task_paused: { why: "its background task is paused", href: "#autonomy" },
+};
+
+/** "today 07:00", "tomorrow 07:00", "yesterday 07:00" or "4 Nov 07:00", on the clock of `timeZone` (default: this browser's). */
+export function digestWhen(iso: string, now: number, timeZone?: string): string {
+  const at = new Date(iso);
+  try {
+    const day = (d: Date) => Date.parse(d.toLocaleDateString("en-CA", { timeZone }));
+    const days = Math.round((day(at) - day(new Date(now))) / 86_400_000);
+    const word = ({ "-1": "yesterday", "0": "today", "1": "tomorrow" } as Record<string, string>)[String(days)]
+      ?? at.toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone });
+    return `${word} ${at.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone })}`;
+  } catch {
+    // A zone the server knows and this browser does not.
+    return digestWhen(iso, now);
+  }
+}
+
+/** The owner's own digest in one line: where it goes and when next, or the one reason it does not. */
+export function digestLine(d: DigestState, now: number): string {
+  const last = d.last_sent_at === null ? "" : ` Last sent: ${digestWhen(d.last_sent_at, now)}.`;
+  if (d.blocker !== null) {
+    const { why, todo } = DIGEST_BLOCKED[d.blocker];
+    return `Not sent: ${why}${todo ? `; ${todo}` : ""}.${last}`;
+  }
+  return `Yours goes to ${digestPlaces(d.to)}.${d.next_at === null ? "" : ` Next: ${digestWhen(d.next_at, now)}.`}${last}`;
 }
 
 const DAEMON_LABELS: Record<string, string> = {
@@ -931,12 +988,17 @@ export function daemonLabel(name: string): string {
 /** A failure streak this long reads as failing (the scheduler auto-pauses at five). */
 const FAILING_AFTER = 3;
 
-/** How one daemon reads at a glance; a brain-wide pause wins over its own state. */
-export function daemonView(d: DaemonView, pausedAll: PauseInfo | null): { tone: Tone; label: string } {
+/**
+ * How one daemon reads at a glance; a brain-wide pause wins over its own state.
+ * The digest goes by the owner's own switch, which wins over the task's.
+ */
+export function daemonView(d: DaemonView & Partial<Pick<DaemonRow, "sources">>, pausedAll: PauseInfo | null): { tone: Tone; label: string } {
   if (d.env_disabled) return { tone: "idle", label: "Off on the server" };
-  if (!d.enabled) return { tone: "idle", label: "Off" };
+  const own = d.name === "digest" ? d.sources?.find((s) => s.source_id === "operator") : undefined;
+  if (!(own?.enabled ?? d.enabled)) return { tone: "idle", label: "Off" };
   if (pausedAll) return { tone: "warn", label: "Paused (all background tasks)" };
   if (d.paused) return { tone: "warn", label: d.paused.by ? `Paused by ${d.paused.by === "operator" ? "you" : d.paused.by}` : "Paused" };
+  if (own?.paused) return { tone: "warn", label: "Paused" };
   if (d.consecutive_failures >= FAILING_AFTER) return { tone: "error", label: `Failing (${d.consecutive_failures} in a row)` };
   return { tone: "ok", label: "On" };
 }

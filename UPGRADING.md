@@ -1005,3 +1005,19 @@ read one as a fact proposal. Then stop the app, run `apply-migrations --down 266
 and the same for 265, 264, 263, 262 and 261, from a one-off container of the 0.52.0
 image, then deploy `v0.51.1`. 0.51 shows the rewritten marks as text and does not reveal
 or restore what stands behind them; the next upgrade does again.
+
+## From 0.52 to 0.53
+
+0.53.0 is a normal deploy: `git pull --ff-only`, then `bash deploy/deploy.sh`.
+The first start applies migration 267, which adds three columns and changes no row.
+
+**Check that your morning digest is on.** Open **Features → Morning digest** after the
+upgrade: it says whether the digest goes out and, if not, what stops it. Saving **Send
+it** as on now switches its background task on too.
+
+**The digest is shorter**: at most seven items, things to do before the calendar, and no
+line about what was learned overnight (the `learned` tool still lists it).
+
+Rollback: stop the app, run `apply-migrations --down 267 --yes` from a one-off container
+of the 0.53.0 image, then deploy `v0.52.0`. Items put off for later are then simply on
+the list again.

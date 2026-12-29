@@ -49,7 +49,7 @@ export function DigestSendTo() {
       <legend id={`${id}-title`} className="feature-item-name">
         Send to{" "}
         <InfoTip label="Send to">
-          Where your own digest goes. Telegram gets Done and Not needed buttons. Slack, Teams, Google Chat and email get a link per item
+          Where your own digest goes. Telegram gets Done, No need and Later buttons. Slack, Teams, Google Chat and email get a link per item
           that opens it here, after you sign in, with the same buttons. A Slack, Teams or Google Chat channel shows your whole digest to
           everyone in it. Add a Slack, Teams or Google Chat channel on Notifications.
         </InfoTip>

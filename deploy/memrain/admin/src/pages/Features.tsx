@@ -3,7 +3,7 @@ import { cardsApi } from "../api-cards.ts";
 import { settingsApi } from "../api-settings.ts";
 import { automationApi } from "../api-automation.ts";
 import { useAsync, useNow } from "../hooks.ts";
-import { factsLine, factsUnavailable } from "../lib/automation.ts";
+import { DIGEST_BLOCKED, digestLine, factsLine, factsUnavailable, type DigestState } from "../lib/automation.ts";
 import { Section } from "../components/Tile.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
@@ -63,6 +63,8 @@ interface CardState {
   save: Save;
   /** Store the suggested daily limit through the same save. */
   setLimit: () => void;
+  /** Switch the digest's background task on. */
+  turnOnDigest: () => void;
 }
 
 /** Every feature as a plain on/off card: the same keys and save path as Settings, with what each costs and needs first. */
@@ -70,7 +72,7 @@ export function FeaturesPage() {
   const report = useAsync<SettingsReport>((signal) => settingsApi.list(signal), []);
   const connectors = useAsync(() => automationApi.connectors({ limit: 50 }), []);
   const telegram = useAsync(() => automationApi.telegram(), []);
-  const daemons = useAsync(() => automationApi.daemons(), []);
+  const daemons = useAsync(() => automationApi.daemons(), [], { intervalMs: 30_000 });
   const rerank = useAsync((signal) => cardsApi.rerank(signal), []);
   const [busy, setBusy] = useState<string | null>(null);
   // The report a save left behind: until a newer one loads, rows still carry the old revision.
@@ -81,6 +83,7 @@ export function FeaturesPage() {
   const [toast, setToast] = useState<ToastSpec | null>(null);
   const closeToast = useCallback(() => setToast(null), []);
   const { reload } = report;
+  const reloadTasks = daemons.reload;
 
   const save = useCallback<Save>(async (s, value, what) => {
     setBusy(s.key);
@@ -90,12 +93,26 @@ export function FeaturesPage() {
     setBusy(null);
     // Reload after a refusal too: a conflict is fixed by the fresh revision.
     reload();
+    // "Send it" also switches the digest's task on.
+    reloadTasks();
     if (!out.ok) {
       setFailures((f) => ({ ...f, [s.key]: out.text }));
       return;
     }
     setToast({ id: ++toastSeq, message: `${what}. ${out.applied === "live" ? "It applies now." : "It applies after Memrain restarts."}` });
-  }, [reload]);
+  }, [reload, reloadTasks]);
+  const turnOnDigest = async () => {
+    setBusy("digest");
+    setFailures(({ digest: _, ...rest }) => rest);
+    try {
+      await automationApi.controlDaemon("enable", "digest");
+      setToast({ id: ++toastSeq, message: "The morning digest is on. It applies now." });
+    } catch {
+      setFailures((f) => ({ ...f, digest: "The change could not be saved. Try again in a moment." }));
+    }
+    setBusy(null);
+    reloadTasks();
+  };
   const settling = settleFrom !== null && report.data === settleFrom && report.status !== "error";
 
   return (
@@ -126,6 +143,7 @@ export function FeaturesPage() {
             busy: busy ?? (settling ? "settling" : null),
             failures,
             save,
+            turnOnDigest: () => void turnOnDigest(),
             setLimit: () => { if (limitRow) void save(limitRow, SUGGESTED_LIMIT, `Daily spending limit set to ${usd(SUGGESTED_LIMIT)} a day`); },
           };
           return (
@@ -219,6 +237,7 @@ function FeatureCard({ f, st }: { f: Feature; st: CardState }) {
           ))}
         </ul>
       )}
+      {f.id === "digest" && st.ctx.daemons?.digest && <DigestStatus digest={st.ctx.daemons.digest} st={st} />}
       {f.id === "digest" && <DigestSendTo />}
       {f.id === "local-time" && <LocalTimeLine settings={settings} />}
       {f.id === "conversation-loops" && <PromiseCounts path="/admin/api/promise-counts" />}
@@ -248,6 +267,31 @@ function FeatureCard({ f, st }: { f: Feature; st: CardState }) {
         <p key={s.key} className="setting-error" role="alert">{st.failures[s.key]}</p>
       ))}
     </li>
+  );
+}
+
+// Whether the owner's own digest goes out, or the one thing that stops it with its fix beside it.
+function DigestStatus({ digest, st }: { digest: DigestState; st: CardState }) {
+  const now = useNow(60_000);
+  const fix = digest.blocker === null ? undefined : DIGEST_BLOCKED[digest.blocker].href;
+  return (
+    <>
+      <p className="status-line" role="status">
+        <span className="status-cell">
+          <span className={`dot dot-${digest.on ? "ok" : digest.blocker === "feature_off" ? "idle" : "warn"}`} aria-hidden="true" />
+          <span>{digestLine(digest, now)}</span>
+        </span>
+        {digest.blocker === "task_off"
+          ? (
+            <button type="button" className="btn btn-primary btn-sm" aria-label="Turn on the morning digest" aria-disabled={st.busy !== null || undefined}
+              onClick={() => { if (st.busy === null) st.turnOnDigest(); }}>
+              {st.busy === "digest" ? "Saving…" : "Turn on"}
+            </button>
+          )
+          : fix === "#autonomy" && <a href={fix}>Open Background tasks</a>}
+      </p>
+      {st.failures["digest"] && <p className="setting-error" role="alert">{st.failures["digest"]}</p>}
+    </>
   );
 }
 

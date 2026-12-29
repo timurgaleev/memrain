@@ -62,13 +62,13 @@ describe("GET /admin/api/notifications", () => {
     const body = await res.json() as {
       summary: { open: number; unread: number };
       webhook: { state: string };
-      digest: { on: boolean; last_sent_at: string | null };
+      digest: Record<string, unknown>;
       notifications: Array<{ kind: string; ref: string; source_id: string; link: string; hint: string }>;
     };
     expect(body.summary).toMatchObject({ open: 1, unread: 1 });
     expect(body.webhook.state).toBe("off");
     // The morning digest line: off until MEMRAIN_DIGEST and the daemon are on, never sent yet.
-    expect(body.digest).toEqual({ on: false, last_sent_at: null });
+    expect(body.digest).toEqual({ on: false, blocker: "feature_off", to: [], last_sent_at: null, next_at: null });
     expect(body.notifications).toHaveLength(1);
     expect(body.notifications[0]).toMatchObject({ kind: "needs_reconnect", ref: ACCOUNT, source_id: "acme" });
     expect(body.notifications[0]!.hint).toContain("Sources page");

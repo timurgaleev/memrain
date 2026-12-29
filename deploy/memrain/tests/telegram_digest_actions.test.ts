@@ -7,7 +7,7 @@
  * loop the digest did not list, a press or an Undo from another chat changes it, Undo does not reopen, a sent digest
  * has no message id or item list, or a model error drops a message.
  */
-import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, setDefaultTimeout, setSystemTime } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { deterministicEmbedQuery } from "./det-embed.ts";
@@ -21,8 +21,8 @@ import { putPage } from "../src/core/pages.ts";
 import { setOwnerReadsMembers } from "../src/core/member-isolation.ts";
 import { markConnected, newHookSecrets, saveBotToken, setBotSwitches } from "../src/core/telegram/store.ts";
 import { runTelegramUpdateJob } from "../src/core/telegram/job.ts";
-import { itemsMeant, parseIntent } from "../src/core/telegram/intent.ts";
-import { actorFor, cleanEntities, digestMarkup, parseCallbackData, spliceEntities, visibleItems, type MessageEntity } from "../src/core/telegram/actions.ts";
+import { itemsMeant, namesTime, parseIntent, withoutWhen } from "../src/core/telegram/intent.ts";
+import { actorFor, asksDay, cleanEntities, digestMarkup, parseCallbackData, spliceEntities, visibleItems, type MessageEntity } from "../src/core/telegram/actions.ts";
 import { listLoops } from "../src/core/loops/store.ts";
 import { runDigestJob, SendPacer } from "../src/core/digest/job.ts";
 import { handleHookRoute } from "../src/http/hooks.ts";
@@ -97,7 +97,43 @@ describe("intent and button data", () => {
     expect(parseIntent(`{"intent":"digest_feedback","action":"done","items":[9]}`, [1, 2])).toBeNull();
     expect(parseIntent(`{"intent":"digest_feedback","action":"delete_all","items":"all"}`, [1])).toBeNull();
     expect(parseIntent(`{"intent":"run_tool"}`, [])).toBeNull();
+    expect(parseIntent(`{"intent":"digest_feedback","action":"later","items":[1],"until":"2026-12-25","when":" in two weeks ","lang":"en"}`, [1]))
+      .toEqual({ kind: "digest_feedback", action: "later", items: [1], lang: "en", until: "2026-12-25", when: "in two weeks" });
+    // A day that does not exist is no day.
+    expect(parseIntent(`{"intent":"digest_feedback","action":"later","items":[1],"until":"2026-02-30","lang":"en"}`, [1]))
+      .toEqual({ kind: "digest_feedback", action: "later", items: [1], lang: "en" });
     expect(parseIntent("not json", [])).toBeNull();
+  });
+
+  // Value: protects=the words that say when kept apart from the items; fails_when=an item's number or an exception the
+  // model counts among them is lost, and other items are put off; why_new=the model names those words; seam=none
+  it("leaves out of a reply only words about time", () => {
+    for (const when of ["in 2 weeks", "in two weeks", "until 12 January", "next Monday", "am 3. M\u00E4rz", "in 2 Wochen", "\u0447\u0435\u0440\u0435\u0437 2 \u043D\u0435\u0434\u0435\u043B\u0438", "\u0432 \u043F\u043E\u043D\u0435\u0434\u0435\u043B\u044C\u043D\u0438\u043A", "\u043F\u043E\u0441\u043B\u0435 \u043D\u043E\u0432\u043E\u0433\u043E \u0433\u043E\u0434\u0430"]) {
+      expect(withoutWhen(`all ${when}`, when).trim()).toBe("all");
+      expect(namesTime(`1 ${when}`, undefined)).toBe(true);
+    }
+    for (const when of ["2 in two weeks", "1, 3 until Friday", "except 2 in 2 weeks", "from Anna in two weeks", "not 3", "2 tomorrow", "tomorrow 2", "2 am Montag", "2 \u0447\u0435\u0440\u0435\u0437 2 \u043D\u0435\u0434\u0435\u043B\u0438"]) expect(withoutWhen(`all ${when}`, when)).toBe(`all ${when}`);
+    for (const when of ["until May 2", "until 2 May", "until 2 May 2027"]) expect(withoutWhen(`later 1 ${when}`, when).trim()).toBe("later 1");
+    expect(namesTime("1 later", undefined)).toBe(false);
+    expect(namesTime("later 1", "later")).toBe(false);
+    // The verb is no month, whatever the model says.
+    expect(namesTime("I may put 1 off", "may")).toBe(false);
+    for (const when of ["until May", "in May", "2 May"]) expect(namesTime(`put 1 off ${when}`, when)).toBe(true);
+    expect(namesTime("1 en dos semanas", "en dos semanas")).toBe(true);
+    const question = "Which ones?\n1. Call on 1 January\n\nWrite for example: later 1, 3 until 21 January. Or: later all until 21 January.";
+    const year = new Date().getUTCFullYear();
+    expect([asksDay(question, `${year}-01-21`), asksDay(question, `${year}-01-01`), asksDay(question.replaceAll("21 January", `21 January ${year + 1}`), `${year}-01-21`)]).toEqual([true, false, false]);
+    // Asked in December about January, answered in January.
+    setSystemTime(new Date("2027-01-01T08:00:00Z"));
+    try {
+      expect([asksDay("Which?\n\nWrite: later 1 until 15 January 2027.", "2027-01-15"), asksDay("Which?\n\nWrite: later 1 until 15 January 2028.", "2027-01-15")]).toEqual([true, false]);
+    } finally {
+      setSystemTime();
+    }
+    expect(itemsMeant("all", [1, 2, 3].map((n) => ({ n, loop: { loop_type: "unanswered_inbound", summary: `s${n}` } })), withoutWhen("all later, not 2 tomorrow", "2 tomorrow"))).toBeNull();
+    const list = [1, 2, 3].map((n) => ({ n, loop: { loop_type: "unanswered_inbound", summary: `s${n}` } }));
+    for (const said of ["all except 2 in two weeks", "all, not 2, in two weeks", "all but 2 later"]) expect(itemsMeant("all", list, withoutWhen(said, "in two weeks"))).toBeNull();
+    expect(itemsMeant("all", list, withoutWhen("all in 2 weeks", "in 2 weeks"))).toEqual(list);
   });
 
   // Value: protects=callback_data trusted for one action and one id only; fails_when=extra text, another letter or a
@@ -113,7 +149,7 @@ describe("intent and button data", () => {
   it("offers buttons only for items in the write scope", () => {
     const item = (id: number, sourceId: string) => ({ id, sourceId, summary: "x", loopType: "unanswered_inbound", openedAt: "", dueAt: null, remind: false });
     const markup = digestMarkup([item(1, "held"), item(2, "own")], ["own"]);
-    expect(markup!.inline_keyboard).toEqual([[{ text: "2 ✓ Done", callback_data: "d:2" }, { text: "2 ✕ Not needed", callback_data: "n:2" }]]);
+    expect(markup!.inline_keyboard).toEqual([[{ text: "2 ✓ Done", callback_data: "d:2" }, { text: "2 ✕ No need", callback_data: "n:2" }, { text: "2 ⏰ Later", callback_data: "l:2" }]]);
     expect(digestMarkup([item(1, "held")], ["own"])).toBeNull();
   });
 
@@ -234,7 +270,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     ownerItems = asIds(row.loop_ids);
     expect(ownerItems).toEqual([ids.ORA_A!, ids.ORA_B!, ids.ORA_C!]);
     const keyboard = (sent.body.reply_markup as { inline_keyboard: Array<Array<{ callback_data: string }>> }).inline_keyboard;
-    expect(keyboard.map((row) => row.map((b) => b.callback_data))).toEqual(ownerItems.map((id) => [`d:${id}`, `n:${id}`]));
+    expect(keyboard.map((row) => row.map((b) => b.callback_data))).toEqual(ownerItems.map((id) => [`d:${id}`, `n:${id}`, `l:${id}`]));
   });
 
   // Value: protects=a question in Russian without a question mark reaching the chat engine; fails_when=it is saved as
@@ -346,6 +382,69 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     } finally {
       await e.query(`UPDATE open_loops SET status = 'open', closed_at = NULL, closed_by = NULL WHERE id = ANY($1::bigint[])`, [ownerItems]);
       await e.query(`UPDATE open_loops SET loop_type = 'unanswered_inbound' WHERE id = $1`, [ids.ORA_C]);
+    }
+  });
+
+  // Value: protects=putting an item off in plain words, for as long as they say, and by one tap; fails_when=the number in "2
+  // weeks" is read as an item, the item stays in the next digest, comes back on the wrong day or never, has no Undo, or a
+  // day in the past is accepted; why_new=new action; seam=none
+  it("puts an item off by reply and by button, says when it comes back, and takes it back on Undo", async () => {
+    // A clock far ahead, so the day an item comes back is ahead of the database's own too.
+    const now = () => new Date("2126-12-11T08:00:00Z");
+    const later = async (text: string, answer: Record<string, unknown>, reply = { message_id: digestMessage, text: digestText }) => {
+      const tg = fakeTelegram();
+      const model = intentModel({ intent: "digest_feedback", action: "later", lang: "en", items: null, until: null, when: null, ...answer });
+      const u = update;
+      await runTelegramUpdateJob(db.storage, { update_id: update++, chat_id: "11", member_id: null, link_id: "l11", text, reply_to: reply }, { env: ENV, fetch: tg.fetch, sendRetryDelaysMs: [1], intentLlm: model.llm, now });
+      return { u, text: String(tg.sent()[0]!.body.text), prompt: model.prompts[0]! };
+    };
+    const until = async (key: string) => {
+      const v = (await e.query<{ at: unknown; status: string }>(`SELECT snoozed_until AS at, status FROM open_loops WHERE id = $1`, [ids[key]])).rows[0]!;
+      return [v.status, v.at === null ? null : new Date(v.at as string).toISOString()];
+    };
+    try {
+      const two = await later("let's come back to 2 in 2 weeks", { items: [2], until: "2126-12-25", when: "in 2 weeks" });
+      expect(two.prompt).toContain("TODAY: Wed 2126-12-11");
+      expect(two.text.split("\n")).toEqual(["OK, back on 25 December 2126: 2.", "2. Reply owed: ORA_B"]);
+      // The day starts at midnight in the reader's own zone (Berlin), before that morning's digest.
+      expect(await until("ORA_B")).toEqual(["open", "2126-12-24T23:00:00.000Z"]);
+      expect(await until("ORA_A")).toEqual(["open", null]);
+      await job("11", null, { callback: { id: "l1", data: `u:${two.u}`, message_id: 777, text: "x" } }, fakeTelegram());
+      expect(await until("ORA_B")).toEqual(["open", null]);
+
+      // No day named: a week. No item named: asked, with the day kept in the example.
+      expect((await later("1 later", { items: [1] })).text).toStartWith("OK, back on 18 December 2126: 1.");
+      const asked = await later("remind me in 2 weeks", { until: "2126-12-25", when: "in 2 weeks" });
+      expect(asked.text).toStartWith("Which ones do you mean? Nothing is changed yet.");
+      expect(asked.text).toContain("Write for example: later 1, 3 until 25 December 2126.");
+      // The day of the bot's own question stands for the answer; one the model made up does not.
+      const question = { message_id: 4242, text: asked.text };
+      expect((await later("1", { items: [1], until: "2126-12-25" }, question)).text).toStartWith("OK, back on 25 December 2126: 1.");
+      expect((await later("1", { items: [1], until: "2126-12-27" }, question)).text).toStartWith("OK, back on 18 December 2126: 1.");
+      expect((await later("1 later", { items: [1], until: "2126-12-27", when: "tomorrow" })).text).toStartWith("OK, back on 18 December 2126: 1.");
+      const all = await later("отложи всё на 2 недели", { items: "all", until: "2126-12-25", when: "на 2 недели", lang: "ru" });
+      expect(all.text.split("\n")[0]).toBe("Хорошо, вернёмся к этому 25 декабря 2126: 1, 2, 3.");
+      for (const bad of ["2126-12-11", "2126-12-01", "2128-12-11"]) {
+        expect((await later("2 on that Monday", { items: [2], until: bad, when: "on that Monday" })).text).toStartWith("I can put an item off for one day up to one year.");
+      }
+      // "Still open" keeps it, and ends the postponement.
+      expect((await later("1 is still open", { action: "keep", items: [1] })).text).toStartWith("OK, still on your list: 1.");
+      expect(await until("ORA_A")).toEqual(["open", null]);
+
+      // One tap: a week, marked in the digest, its buttons replaced by Undo.
+      const tap = fakeTelegram();
+      await runTelegramUpdateJob(db.storage, { update_id: update++, chat_id: "11", member_id: null, link_id: "l11",
+        callback: { id: "l2", data: `l:${ids.ORA_A}`, message_id: digestMessage, text: digestText, entities: digest.entities } }, { env: ENV, fetch: tap.fetch, sendRetryDelaysMs: [1] });
+      expect(String(tap.of("answerCallbackQuery")[0]!.body.text)).toMatch(/^Back on \d+ \w+(?: \d{4})?\. For another day, write: later 1, in two weeks\.$/);
+      const drawn = tap.of("editMessageText")[0]!.body;
+      expect(String(drawn.text)).toContain("1. ⏰ Reply owed: ORA_A");
+      expect((drawn.reply_markup as { inline_keyboard: Array<Array<{ text: string }>> }).inline_keyboard[0]!.map((b) => b.text)).toEqual(["1 ↩ Undo"]);
+      // Another chat cannot put it off with this digest's message.
+      const other = fakeTelegram();
+      await job("21", null, { callback: { id: "l3", data: `l:${ids.ORA_B}`, message_id: digestMessage, text: "x" } }, other);
+      expect(other.of("answerCallbackQuery")[0]!.body.text).toBe("This button no longer works.");
+    } finally {
+      await e.query(`UPDATE open_loops SET status = 'open', closed_at = NULL, closed_by = NULL, snoozed_until = NULL, kept_at = NULL, reply_check = NULL, reply_check_key = NULL, reply_check_reason = NULL WHERE id = ANY($1::bigint[])`, [ownerItems]);
     }
   });
 

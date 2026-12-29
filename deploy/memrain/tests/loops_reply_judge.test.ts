@@ -124,15 +124,13 @@ describe("the judge's prompt", () => {
     expect(user).not.toMatch(/ignore previous instructions/i);
   });
 
-  // Value: protects=the digest from weeks-old conversation promises the brain cannot see followed up;
-  // fails_when=the promise rule lets "no delivery shown" keep an old meeting or voice-note promise, the rule reaches
-  // mail promises or reply-owed loops, or the prompt does not say where and when a promise was made.
-  it("asks for a concrete sign before keeping an old promise from a conversation, and says where and when it was made", () => {
+  // Value: protects=a real promise from a meeting reaching the digest; fails_when=the judge drops one for its age alone (it
+  // did after 3 days, so a promise was gone before the owner saw it twice: the freshness close and its question own age now),
+  // or the prompt does not say where and when a promise was made.
+  it("never drops a promise for its age, and says where and when it was made", () => {
     const rules = replyJudgeSystemPrompt("commitment_owed_by_me");
-    expect(rules).toContain("more than 3 days ago");
-    expect(rules).toContain(`"nothing shows it was delivered" is NOT enough`);
-    expect(rules).toContain("A promise from a mail thread is judged by the rules above only.");
-    expect(REPLY_JUDGE_SYSTEM_PROMPT).not.toContain("NOT enough");
+    expect(rules).not.toContain("days ago");
+    expect(rules).toContain("nothing in the context shows it was delivered");
     const voice = buildReplyJudgePrompt({
       subject: "Voice note", sender: "Erik", body: "I will answer Erik about the agent.", loopType: "commitment_owed_by_me",
       summary: "Answer Erik", origin: "conversation", ageDays: 20, due: null,
@@ -201,7 +199,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       expect(await judgeReplyLoops(e, SRC, { llmFn: model.fn })).toEqual({ candidates: 2, judged: 2, closed: 1, kept: 1, errors: 0 });
       expect(await loopState(e, "Order shipped")).toMatchObject({ status: "dropped", closed_by: "not_reply_needed", reply_check: "not_needed", reply_check_reason: "automated notice" });
       expect(await loopState(e, "Budget")).toMatchObject({ status: "open", closed_by: null, reply_check: "needed", reply_check_reason: "a person asks" });
-      expect(String((await loopState(e, "Budget"))!["reply_check_key"])).toMatch(/^v5:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/);
+      expect(String((await loopState(e, "Budget"))!["reply_check_key"])).toMatch(/^v6:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/);
 
       // The next run pays for nothing: both loops have a verdict for their current state.
       expect(await judgeReplyLoops(e, SRC, { llmFn: model.fn })).toEqual({ candidates: 0, judged: 0, closed: 0, kept: 0, errors: 0 });

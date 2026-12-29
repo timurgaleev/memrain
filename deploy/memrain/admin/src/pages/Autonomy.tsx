@@ -6,7 +6,7 @@ import { PageIntro } from "../components/PageIntro.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
 import { fmtAgo, fmtUsd, fmtWindow } from "../lib/format.ts";
 import { runOutcome, workName } from "../lib/work-names.ts";
-import { daemonView, type DaemonRow, type DaemonsReport, type PausedSpendPath } from "../lib/automation.ts";
+import { daemonView, digestLine, type DaemonRow, type DaemonsReport, type PausedSpendPath } from "../lib/automation.ts";
 import { SettingsSection } from "../components/SettingsSection.tsx";
 import { capSettings } from "../lib/settings.ts";
 import { TurnOnSetting } from "../components/TurnOnSetting.tsx";
@@ -211,6 +211,10 @@ function DaemonLine({ d, report, now, busy, onControl }: {
   onControl: (action: Control, daemon: string) => void;
 }) {
   const view = daemonView(d, report.paused_all);
+  // The digest's own switch wins over the task's: the owner's state says what the task's row cannot.
+  const digest = d.name === "digest" ? report.digest : undefined;
+  const lastRun = digest?.last_sent_at ?? d.last_run_at;
+  const runs = digest === undefined || (view.tone === "ok" && digest.blocker !== "feature_off" && digest.blocker !== "scheduler_off");
   return (
     <tr>
       <th scope="row">
@@ -221,13 +225,14 @@ function DaemonLine({ d, report, now, busy, onControl }: {
       <td data-label="Status">
         <span className="status-cell"><span className={`dot dot-${view.tone}`} aria-hidden="true" />{view.label}</span>
         {d.paused?.reason && <div className="muted small">{d.paused.reason}</div>}
+        {digest && <div className="muted small">{digestLine(digest, now)}</div>}
       </td>
       <td data-label="Runs" title={d.schedule}>{cronText(d.schedule)}</td>
       <td data-label="Last run">
-        {d.last_run_at ? fmtAgo(d.last_run_at, now) : "never"}
+        {lastRun ? fmtAgo(lastRun, now) : "never"}
         {d.last_outcome && <div className="muted small">{runOutcome(d.last_outcome)}</div>}
       </td>
-      <td data-label="Next run">{d.next_window ? fmtWindow(d.next_window) : "—"}</td>
+      <td data-label="Next run">{runs && d.next_window ? fmtWindow(d.next_window) : "—"}</td>
       <td className="row-actions">
         {d.paused ? (
           <button className="btn btn-secondary btn-sm" disabled={busy} aria-label={`Resume ${workName(d.name)}`} onClick={() => onControl("resume", d.name)}>Resume</button>

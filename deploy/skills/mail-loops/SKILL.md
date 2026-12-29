@@ -98,6 +98,7 @@ Over MCP:
 loops_list {"status": "open", "limit": 50}
 loops_list {"type": "rsvp_owed"}
 loops_update {"id": 42, "action": "done"}
+loops_update {"id": 42, "action": "later", "until": "2027-01-15"}   # show it again that day
 loops_update {"id": 42, "action": "mute_sender", "dry_run": true}
 loops_update {"id": 42, "action": "mute_sender"}
 loops_update {"id": 42, "action": "unmute_sender"}
@@ -119,7 +120,7 @@ memrain waiting mute thread <id>   # the same for one thread
 memrain waiting unmute sender <id> # undo: re-judges the loops the mute closed
 ```
 
-Loop types: a reply owed (their last message is to the user, 24 hours or
+Loop types: a reply owed (their last message is to the user, 12 hours or
 older), waiting on them (the user's question, 72 hours or older), the user's
 promise ("I'll send…"), an RSVP owed. Newsletters, auto-replies, Cc-only mail,
 thanks-only messages and anything older than 14 days never open a loop.

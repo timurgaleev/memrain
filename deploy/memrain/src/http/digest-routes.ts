@@ -7,7 +7,7 @@
  *   POST /admin/api/digest/destinations/channel         {channel_id, on} the digest to a Slack, Teams or Google Chat channel
  *   POST /admin/api/digest/destinations/email           {address | null} the digest by email (null: none)
  *   GET  /admin/api/digest/item/<ref>                   one digest item
- *   POST /admin/api/digest/item/<ref>                   {action: done | not_needed | reopen}
+ *   POST /admin/api/digest/item/<ref>                   {action: done | not_needed | later | reopen, days?: how long later puts it off}
  *
  * The item page is how a digest outside Telegram acts: its links carry a
  * random reference (core/digest/destinations.ts) and nothing else. The page
@@ -19,8 +19,9 @@
  * login-free link.
  */
 import type { Engine } from "../core/engine/interface.ts";
-import { actorFor, applyLoopAction, digestItems, type LoopAction } from "../core/telegram/actions.ts";
-import { loopsById, type OpenLoopRow } from "../core/loops/store.ts";
+import { actorFor, applyLoopAction, backOn, digestItems, isPostponed, localDay, type BackOn, type LoopAction } from "../core/telegram/actions.ts";
+import { addDays } from "../core/daemons/cron.ts";
+import { loopsById, SNOOZE_MAX_DAYS, type OpenLoopRow } from "../core/loops/store.ts";
 import { runWithIsolation } from "../core/member-isolation.ts";
 import { itemParts } from "../core/digest/content.ts";
 import { linkReaderOf, sourceLinks } from "../core/connectors/source-link.ts";
@@ -34,7 +35,7 @@ import { readBodyWithCap } from "./body_limit.ts";
 
 const MAX_BODY = 4 * 1024;
 const ITEM_RE = /^\/digest\/item\/([\w-]{16})$/;
-const ACTIONS: ReadonlySet<string> = new Set(["done", "not_needed", "reopen"]);
+const ACTIONS: ReadonlySet<string> = new Set(["done", "not_needed", "later", "reopen"]);
 /** Closes an Undo on the item page reopens: the ones its buttons (and Telegram's) make. */
 const UNDOABLE = new Set(["owner_done", "owner_not_needed"]);
 
@@ -53,7 +54,7 @@ async function readBody(req: Request): Promise<Record<string, unknown> | null> {
 }
 
 /** One item as the page shows it: what it is and whether this person may change it now. */
-function itemJson(n: number, loop: OpenLoopRow, canChange: boolean, sourceUrl: string | undefined) {
+function itemJson(n: number, loop: OpenLoopRow, canChange: boolean, backOnDay: string | null, sourceUrl: string | undefined) {
   const parts = itemParts(loop);
   return {
     n,
@@ -64,7 +65,8 @@ function itemJson(n: number, loop: OpenLoopRow, canChange: boolean, sourceUrl: s
     due_at: loop.due_at,
     status: loop.status,
     can_change: canChange,
-    can_undo: canChange && loop.status !== "open" && UNDOABLE.has(loop.closed_by ?? ""),
+    postponed_until: backOnDay,
+    can_undo: canChange && (isPostponed(loop) || (loop.status !== "open" && UNDOABLE.has(loop.closed_by ?? ""))),
     ...(sourceUrl !== undefined ? { source_url: sourceUrl } : {}),
   };
 }
@@ -80,17 +82,24 @@ async function handleDigestItem(req: Request, sub: string, engine: Engine): Prom
   const actor = await actorFor(engine, null);
   if (actor === null) return json({ error: "not_allowed" }, 403);
   let action: LoopAction | null = null;
+  let back: BackOn | null = null;
   if (req.method === "POST") {
     const body = await readBody(req);
-    if (body === null || typeof body.action !== "string" || !ACTIONS.has(body.action)) return json({ error: "send {\"action\": \"done\" | \"not_needed\" | \"reopen\"}" }, 400);
+    if (body === null || typeof body.action !== "string" || !ACTIONS.has(body.action)) return json({ error: "send {\"action\": \"done\" | \"not_needed\" | \"later\" | \"reopen\"}" }, 400);
     action = body.action as LoopAction;
+    if (action === "later") {
+      const now = new Date();
+      back = Number.isSafeInteger(body.days) && Math.abs(body.days as number) <= SNOOZE_MAX_DAYS
+        ? backOn(addDays(localDay(now), body.days as number), now) : null;
+      if (back === null) return json({ error: `later needs "days", 1 to ${SNOOZE_MAX_DAYS}` }, 400);
+    }
   }
   const readable = async () => (await digestItems(engine, actor, [found.loopId]))[0]?.loop ?? null;
   const writable = async () => (await runWithIsolation(actor.access.isolation, actor.access.folder, () => loopsById(engine, actor.writeScope, [found.loopId]))).length > 0;
   if ((await readable()) === null) return notFound();
   let result: "changed" | "already" | "refused" | null = null;
   if (action !== null) {
-    const r = await applyLoopAction(engine, actor, action, [found.loopId]);
+    const r = await applyLoopAction(engine, actor, action, [found.loopId], back?.at ?? null);
     result = r.changed.length > 0 ? "changed" : r.already.length > 0 ? "already" : "refused";
   }
   const loop = await readable();
@@ -103,7 +112,9 @@ async function handleDigestItem(req: Request, sub: string, engine: Engine): Prom
     console.error("[digest] link to the original left out:", e instanceof Error ? e.message : e);
     return undefined;
   });
-  return json({ item: itemJson(found.n, loop, await writable(), link), ...(result !== null ? { result } : {}) }, result === "refused" ? 403 : 200);
+  // The day in the digest's zone: the browser may be in another.
+  const day = isPostponed(loop) ? localDay(new Date(loop.snoozed_until!)) : null;
+  return json({ item: itemJson(found.n, loop, await writable(), day, link), ...(result !== null ? { result } : {}) }, result === "refused" ? 403 : 200);
 }
 
 /** GET/POST /admin/api/digest/*: the owner's destinations and items. Null for any other path. */

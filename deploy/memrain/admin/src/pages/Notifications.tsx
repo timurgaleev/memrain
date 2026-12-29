@@ -5,6 +5,7 @@ import { Section } from "../components/Tile.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
 import { fmtAgo } from "../lib/format.ts";
+import { DIGEST_BLOCKED, digestLine } from "../lib/automation.ts";
 import { actionPage, actionParam, kindLabel, linkedNotificationId } from "../lib/notifications.ts";
 import { buildHash } from "../lib/route.ts";
 import type { RouteName } from "../lib/route.ts";
@@ -70,12 +71,14 @@ export function NotificationsPage({ param, onChange }: { param: string | null; o
           <>
             <p className={r.webhook.state === "refused" ? "warning-bar" : "muted small mb-1"} role={r.webhook.state === "refused" ? "status" : undefined}>{WEBHOOK_COPY[r.webhook.state]}</p>
             <p className="muted small mb-3">
-              Morning digest: {r.digest.on ? "on" : "off"}
-              {r.digest.last_sent_at !== null && `, last sent ${fmtAgo(r.digest.last_sent_at, now)}`}{" "}
+              Morning digest: {digestLine(r.digest, now)}{" "}
+              {r.digest.blocker !== null && DIGEST_BLOCKED[r.digest.blocker].href !== undefined && (
+                <><a href={DIGEST_BLOCKED[r.digest.blocker].href}>{DIGEST_BLOCKED[r.digest.blocker].href === "#features" ? "Open Features" : "Open Background tasks"}</a>{" "}</>
+              )}
               <InfoTip label="Morning digest">
-                Every morning you get one Telegram message with today's calendar, the promises you have not kept yet
-                and what waits on you; a day with nothing in it gets a short "Nothing waits for you". You get it while
-                it is on, and /digest off in your chat stops it. Turn it on and choose the time and time zone under{" "}
+                Every morning you get one message with today's calendar, the promises you have not kept yet and what
+                waits on you; a day with nothing in it gets a short "Nothing waits for you". /digest off in your
+                Telegram chat stops it. Turn it on, and choose the time and where it goes, under{" "}
                 <a href="#features">Features → Morning digest</a>.
               </InfoTip>
             </p>

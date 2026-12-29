@@ -21,7 +21,7 @@ import { putPage } from "../src/core/pages.ts";
 import { renderMailThread } from "../src/core/connectors/render.ts";
 import type { ConnectorContext, MailMessage } from "../src/core/connectors/model.ts";
 import { ownerCloseLoop, recordLoopThread, reopenJudgedLoop, sweepLoops } from "../src/core/loops/store.ts";
-import { extractLoops, loopsExtractEnabled, loopsExtractSources, parseLoopsExtraction, quoteIsVerbatim } from "../src/core/loops/extract.ts";
+import { EXTRACT_ATTEMPTS, extractLoops, loopsExtractEnabled, loopsExtractSources, parseLoopsExtraction, quoteIsVerbatim, unreadablePages } from "../src/core/loops/extract.ts";
 import { LOOPS_EXTRACT_DAEMON } from "../src/core/loops/daemon.ts";
 import { BudgetExhausted } from "../src/core/budget.ts";
 import type { LlmFn } from "../src/core/llm/haiku.ts";
@@ -570,6 +570,42 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await storeThread(storage, "t6", [...base, msg(ME, "fay@example.net", 6, "Let me think."), msg("fay@example.net", ME, 4, "Any news?"), msg("fay@example.net", ME, 2, "Still open.")]);
       expect(await extractLoops(e, SRC, { llmFn: stub(() => decision).fn })).toMatchObject({ opened: 1 });
       expect((await loops(e)).map((l) => [l.loop_type, l.status, l.closed_by])).toEqual([["decision_pending", "open", null]]);
+    } finally {
+      await db.close();
+    }
+  });
+
+  // Value: protects=a page whose first answer was unusable being read again later, a bounded number of times, then reported;
+  // fails_when=one bad answer hides a promise for good, a broken page is paid for on every run, or an edited page keeps
+  // the old count; why_new=the retry rule is new; seam=none.
+  it("reads a page again after an unusable answer, three times at most, then counts it as unreadable", async () => {
+    const db = await open();
+    const e = db.storage.engine();
+    try {
+      await registerSource(e, { id: SRC, kind: "mailbox", pathPrefix: "/mail" });
+      const base = [msg("fay@example.net", ME, 8, "Which vendor do you want us to pick for the pilot?")];
+      await storeThread(db.storage, "t7", base);
+      const bad = stub(() => "{oops");
+      const since = new Date(Date.now() - 24 * H).toISOString();
+      const later = () => e.query(`UPDATE loop_extract_scans SET scanned_at = scanned_at - interval '7 hours'`);
+      for (let n = 1; n <= EXTRACT_ATTEMPTS; n++) {
+        expect(await unreadablePages(e, [SRC], since)).toBe(0);
+        expect(await extractLoops(e, SRC, { llmFn: bad.fn })).toMatchObject({ errors: 1 });
+        expect(await extractLoops(e, SRC, { llmFn: bad.fn })).toMatchObject({ candidates: 0 });
+        expect(bad.calls).toHaveLength(n);
+        if (n < EXTRACT_ATTEMPTS) { await later(); expect(await loopsExtractSources(e, { MEMRAIN_LOOPS_EXTRACT: "1" })).toEqual([SRC]); }
+      }
+      expect(await unreadablePages(e, [SRC], since)).toBe(1);
+      expect(await unreadablePages(e, ["other"], since)).toBe(0);
+      await later();
+      expect(await extractLoops(e, SRC, { llmFn: bad.fn })).toMatchObject({ candidates: 0 });
+
+      await storeThread(db.storage, "t7", [...base, msg("fay@example.net", ME, 2, "Any news?")]);
+      expect(await unreadablePages(e, [SRC], since)).toBe(0);
+      expect(await extractLoops(e, SRC, { llmFn: bad.fn })).toMatchObject({ errors: 1 });
+      await later();
+      const decision = JSON.stringify({ commitments: [], decisions_pending: [{ text: "Pick the vendor", quote: "Which vendor do you want us to pick for the pilot?" }] });
+      expect(await extractLoops(e, SRC, { llmFn: stub(() => decision).fn })).toMatchObject({ opened: 1 });
     } finally {
       await db.close();
     }

@@ -94,6 +94,12 @@ export function holderSql(source: string): string {
                      (SELECT m.id FROM members m WHERE m.personal_source_id = ${source} AND m.status <> 'removed' ORDER BY m.id LIMIT 1))`;
 }
 
+/** Whether a handover gave a leaver's personal source to a member other than the owner (`owner`: a placeholder): it has no holder, yet it is not the owner's. */
+export function handedToMemberSql(source: string, owner: string): string {
+  return `EXISTS (SELECT 1 FROM member_handovers t WHERE t.personal_source_id = ${source} AND t.policy = 'transfer' AND t.state = 'applied'
+                     AND t.recipient_member_id IS DISTINCT FROM ${owner}::text)`;
+}
+
 /**
  * Whom a transcript import into `sourceId` stamps as the owner: the member the
  * source belongs to, else the brain's owner (`member: null`) on the `default`

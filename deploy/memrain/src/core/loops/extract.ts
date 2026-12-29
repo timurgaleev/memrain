@@ -83,6 +83,8 @@ import { resolveLlmFn, type LlmFn } from "../llm/haiku.ts";
 import { parseModelJson } from "../llm/json-output.ts";
 import { fenceAsData } from "../llm/sanitize.ts";
 import { modelReadablePageSql } from "../model-read-opt-out.ts";
+import { andFolderPage } from "../folder-access.ts";
+import { andSourceScope, type SourceScope } from "../source-scope.ts";
 import type { LoopType } from "./detect.ts";
 import { counterpartyKey } from "./signals.ts";
 import { detectInstructionLike } from "../write-gate.ts";
@@ -102,6 +104,27 @@ export const LOOPS_EXTRACT_SPEND_OP = "loops-extract";
 export const LOOPS_EXTRACT_RUN_CAP = 25;
 /** Only threads active within this window are read. */
 export const LOOPS_EXTRACT_WINDOW_DAYS = 30;
+/** Times a revision is read before an answer nobody could use is final, and the hours between two tries. */
+export const EXTRACT_ATTEMPTS = 3;
+const EXTRACT_RETRY_HOURS = 6;
+/** SQL: scan `x` got no usable answer (a page whose items all failed the checks has their counts in `dropped`). */
+const unusableScanSql = "x.outcome = 'rejected' AND x.dropped = '{}'::jsonb";
+/** SQL: page `p` of `source` has not been read at its current revision, or is due another try. */
+const unreadRevisionSql = (source: string): string =>
+  `NOT EXISTS (SELECT 1 FROM loop_extract_scans x WHERE x.source_id = ${source} AND x.page_slug = p.slug AND x.content_hash = p.content_hash
+         AND NOT (${unusableScanSql} AND x.attempts < ${EXTRACT_ATTEMPTS} AND x.scanned_at < now() - interval '${EXTRACT_RETRY_HOURS} hours'))`;
+
+/** Pages in scope whose last try since `since` gave up: read EXTRACT_ATTEMPTS times without a usable answer. */
+export async function unreadablePages(engine: Pick<Engine, "query">, scope: SourceScope, since: string): Promise<number> {
+  const params: unknown[] = [since];
+  const r = await engine.query<{ n: number | string }>(
+    `SELECT count(*) AS n FROM loop_extract_scans x JOIN pages p ON p.slug = x.page_slug AND p.source_id = x.source_id
+      WHERE ${unusableScanSql} AND x.attempts >= ${EXTRACT_ATTEMPTS} AND x.content_hash = p.content_hash AND p.deleted_at IS NULL
+        AND x.scanned_at >= $1::timestamptz${andSourceScope("x.source_id", scope, params)}${andFolderPage("x.page_slug")}`,
+    params,
+  );
+  return Number(r.rows[0]?.n ?? 0);
+}
 /** Thread text the model sees, from the end of the page. */
 const TEXT_CHARS = 8_000;
 const MAX_TOKENS = 1_500;
@@ -326,7 +349,7 @@ const candidateSql = (limit: number, one = false) => `
      AND NOT EXISTS (SELECT 1 FROM loop_suppressions s WHERE s.source_id = t.source_id AND s.kind = 'thread' AND s.value_hash = t.thread_ref)
      AND NOT EXISTS (SELECT 1 FROM loop_suppressions s, jsonb_array_elements(CASE WHEN jsonb_typeof(t.signals->'messages') = 'array' THEN t.signals->'messages' ELSE '[]'::jsonb END) m
                       WHERE s.source_id = t.source_id AND s.kind = 'sender' AND s.value_hash = m->>'fromKey')
-     AND NOT EXISTS (SELECT 1 FROM loop_extract_scans x WHERE x.source_id = t.source_id AND x.page_slug = p.slug AND x.content_hash = p.content_hash)
+     AND ${unreadRevisionSql("t.source_id")}
    ORDER BY t.last_activity_at DESC, p.slug
    LIMIT ${limit}`;
 
@@ -351,7 +374,7 @@ const conversationSql = (kinds: readonly Exclude<ExtractKind, "mail">[], limit: 
                         AND ((s.kind = 'thread' AND s.value_hash = t.thread_ref)
                           OR (s.kind = 'sender' AND EXISTS (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(t.signals->'messages') = 'array' THEN t.signals->'messages' ELSE '[]'::jsonb END) m
                                                              WHERE s.value_hash = m->>'fromKey'))))
-     AND NOT EXISTS (SELECT 1 FROM loop_extract_scans x WHERE x.source_id = p.source_id AND x.page_slug = p.slug AND x.content_hash = p.content_hash)
+     AND ${unreadRevisionSql("p.source_id")}
    ORDER BY ${conversationActivitySql("p")} DESC, p.slug
    LIMIT ${limit}`;
 
@@ -373,7 +396,7 @@ export async function extractCandidateSources(engine: Engine, kinds: readonly Ex
       `SELECT DISTINCT t.source_id FROM loop_threads t
          JOIN pages p ON p.slug = t.page_slug AND p.source_id = t.source_id AND p.deleted_at IS NULL
         WHERE t.kind = 'mail' AND t.last_activity_at >= now() - interval '${LOOPS_EXTRACT_WINDOW_DAYS} days'
-          AND NOT EXISTS (SELECT 1 FROM loop_extract_scans x WHERE x.source_id = t.source_id AND x.page_slug = p.slug AND x.content_hash = p.content_hash)
+          AND ${unreadRevisionSql("t.source_id")}
         ORDER BY t.source_id`,
     );
     for (const row of r.rows) out.add(row.source_id);
@@ -385,7 +408,7 @@ export async function extractCandidateSources(engine: Engine, kinds: readonly Ex
       `SELECT DISTINCT p.source_id FROM pages p
         WHERE p.deleted_at IS NULL AND (${conv.map((k) => conversationKindSql("p", k)).join(" OR ")})
           AND ${conversationActivitySql("p")} >= now() - interval '${LOOPS_EXTRACT_WINDOW_DAYS} days'
-          AND NOT EXISTS (SELECT 1 FROM loop_extract_scans x WHERE x.source_id = p.source_id AND x.page_slug = p.slug AND x.content_hash = p.content_hash)
+          AND ${unreadRevisionSql("p.source_id")}
         ORDER BY p.source_id`,
     );
     for (const row of r.rows) out.add(row.source_id);
@@ -501,7 +524,8 @@ async function extractLoopsLocked(engine: Engine, sourceId: string, opts: Extrac
       out.errors++;
       out.pages?.push({ slug: row.slug, kind, items: [], costUsd: cost, error: threw ? "the model call failed" : "the answer was not the expected JSON" });
       // A call that failed is asked again next run. An answer that came back unusable was paid for: the
-      // revision is recorded as rejected (nothing written), so one bad page cannot spend the day's cap.
+      // revision is recorded as rejected (nothing written) and asked again only twice more, hours apart
+      // (EXTRACT_ATTEMPTS), so one bad page cannot spend the day's cap.
       if (!threw && !opts.dryRun) await recordRejected(engine, sourceId, row);
       failedInRow = threw ? failedInRow + 1 : 0;
       if (failedInRow >= MAX_CONSECUTIVE_ERRORS) {
@@ -551,7 +575,8 @@ async function recordScan(engine: Engine, sourceId: string, row: Candidate, outc
   await engine.query(
     `INSERT INTO loop_extract_scans (source_id, page_slug, content_hash, outcome, loops, scanned_at)
      SELECT $1, $2, $3, $4, 0, now() FROM pages WHERE slug = $2 AND source_id = $1 AND content_hash = $3 AND deleted_at IS NULL
-     ON CONFLICT (source_id, page_slug) DO UPDATE SET content_hash = EXCLUDED.content_hash, outcome = EXCLUDED.outcome, loops = 0, dropped = '{}', scanned_at = now()`,
+     ON CONFLICT (source_id, page_slug) DO UPDATE SET content_hash = EXCLUDED.content_hash, outcome = EXCLUDED.outcome, loops = 0, dropped = '{}', scanned_at = now(),
+       attempts = CASE WHEN loop_extract_scans.content_hash = EXCLUDED.content_hash THEN loop_extract_scans.attempts + 1 ELSE 1 END`,
     [sourceId, row.slug, row.content_hash, outcome],
   );
 }
@@ -760,6 +785,8 @@ async function storeExtraction(
            last_activity_at = CASE WHEN open_loops.status = 'open' THEN open_loops.last_activity_at
                                    ELSE GREATEST(open_loops.last_activity_at, EXCLUDED.last_activity_at, now()) END,
            reply_check_reason = CASE WHEN open_loops.closed_by = 'staleness' THEN NULL ELSE open_loops.reply_check_reason END,
+           snoozed_until = CASE WHEN open_loops.status = 'open' THEN open_loops.snoozed_until END,
+           asked_at = CASE WHEN open_loops.status = 'open' THEN open_loops.asked_at END,
            status = 'open', closed_at = NULL, closed_by = NULL, updated_at = NOW()
          -- Settled on a sentence of the page, it stays so however often its own is named again.
          WHERE open_loops.status = 'open' OR open_loops.closed_by = 'staleness'
@@ -805,7 +832,7 @@ async function storeExtraction(
     await tx.query(
       `INSERT INTO loop_extract_scans (source_id, page_slug, content_hash, outcome, loops, dropped, scanned_at) VALUES ($1, $2, $3, $4, $5, $6::text::jsonb, now())
        ON CONFLICT (source_id, page_slug) DO UPDATE SET content_hash = EXCLUDED.content_hash, outcome = EXCLUDED.outcome,
-         loops = EXCLUDED.loops, dropped = EXCLUDED.dropped, scanned_at = now()`,
+         loops = EXCLUDED.loops, dropped = EXCLUDED.dropped, scanned_at = now(), attempts = 1`,
       [sourceId, row.slug, row.content_hash, keys.length > 0 ? "extracted" : items.length > 0 ? "rejected" : "empty", keys.length,
         JSON.stringify(Object.fromEntries(DROP_REASONS.flatMap((reason) => (checked.dropped[reason] ? [[reason, checked.dropped[reason]]] : []))))],
     );

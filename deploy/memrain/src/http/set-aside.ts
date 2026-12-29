@@ -1,7 +1,7 @@
 /**
  * "What Memrain set aside" (core/loops/set-aside.ts), for the admin:
  *
- *   GET  <prefix>?kind=judge|not_needed|done&cursor=   one page, most recently closed first
+ *   GET  <prefix>?kind=judge|not_needed|done|later&cursor=   one page, most recently closed first (later: the next back first)
  *   POST <prefix>/bring-back                           {id} put one loop back on the list
  *
  * Mounted at /admin/api/loops/set-aside behind the admin gates (the brain

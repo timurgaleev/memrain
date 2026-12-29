@@ -133,8 +133,8 @@ export const api = {
   setDigestEmail: (address: string | null): Promise<DigestDestinations> =>
     apiFetch("/admin/api/digest/destinations/email", { method: "POST", body: JSON.stringify({ address }) }),
   digestItem: (ref: string): Promise<{ item: DigestItem }> => apiFetch(`/admin/api/digest/item/${encodeURIComponent(ref)}`),
-  actOnDigestItem: (ref: string, action: "done" | "not_needed" | "reopen"): Promise<{ item: DigestItem; result: string }> =>
-    apiFetch(`/admin/api/digest/item/${encodeURIComponent(ref)}`, { method: "POST", body: JSON.stringify({ action }) }),
+  actOnDigestItem: (ref: string, action: "done" | "not_needed" | "later" | "reopen", days?: number): Promise<{ item: DigestItem; result: string }> =>
+    apiFetch(`/admin/api/digest/item/${encodeURIComponent(ref)}`, { method: "POST", body: JSON.stringify({ action, days }) }),
   evalCandidates: (signal?: AbortSignal) => apiFetch("/admin/api/eval/candidates", signal ? { signal } : undefined),
   evalPreview: (target: { candidate_id: number } | { query: string }) =>
     apiFetch("/admin/api/eval/preview", { method: "POST", body: JSON.stringify(target) }),

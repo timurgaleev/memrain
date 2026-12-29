@@ -51,8 +51,9 @@ export const LOOPS_REPLY_JUDGE_JOB_KIND = "loops_reply_judge";
  * v4: a promise from a meeting, voice note or chat older than three days needs a
  * concrete sign it is still open; "no delivery shown" is not enough.
  * v5: later evidence is chosen and dated by when it was said, not by when its page was stored.
+ * v6: the v4 rule on older conversation promises is gone: age is the freshness close's business, which asks first.
  */
-export const REPLY_JUDGE_VERSION = "v5";
+export const REPLY_JUDGE_VERSION = "v6";
 
 /** Loop types the judge decides on: the ones the morning digest lists. */
 export const JUDGED_LOOP_TYPES = ["unanswered_inbound", "rsvp_owed", "commitment_owed_by_me", "decision_pending"] as const;

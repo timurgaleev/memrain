@@ -298,6 +298,7 @@ export function scenario(over: Partial<AutomationState["connectors"]> = {}): Aut
           paused: { by: "operator", reason: "noisy", at: "2026-11-09T10:00:00Z" },
           next_window: null, last_window: null, last_run_at: null, last_outcome: null, consecutive_failures: 0, sources: [] },
       ],
+      digest: { on: true, blocker: null, to: ["telegram"], last_sent_at: "2026-11-09T06:00:12Z", next_at: "2026-11-10T06:00:00Z" },
     },
     pausedSpend: [],
     holds: [],
@@ -684,6 +685,10 @@ export async function automationRoute(request: Request): Promise<Response | null
     return Response.json({ ok: true, reconnected: false, account: {} });
   }
   if (/^\/admin\/api\/connectors\/[^/]+\/client\/delete$/.test(path)) return Response.json({ ok: true, deleted: true });
+  if (path === "/admin/api/daemons/control" && body.daemon === "digest" && body.action === "enable") {
+    const report = st.daemons as { digest: object };
+    report.digest = { ...report.digest, on: true, blocker: null, next_at: "2026-11-10T06:00:00Z" };
+  }
   if (path === "/admin/api/daemons/control") return Response.json({ ok: true, action: body.action, daemon: body.daemon, source_id: "*" });
   if (path === "/admin/api/spend/resume") {
     st.pausedSpend = [];

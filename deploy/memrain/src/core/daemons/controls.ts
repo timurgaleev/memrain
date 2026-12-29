@@ -161,6 +161,23 @@ export async function setDaemonEnabled(engine: Engine, t: ControlTarget & { enab
   audit({ action: t.enabled ? "enable" : "disable", daemon: t.daemon, source_id: t.sourceId ?? ALL, by: t.by });
 }
 
+/**
+ * Switch a daemon on or off for every source and drop each source's own
+ * switch, so all of them follow it. One statement: both or neither.
+ */
+export async function setDaemonEnabledForAll(engine: Pick<Engine, "query">, t: Omit<ControlTarget, "sourceId"> & { enabled: boolean }): Promise<void> {
+  await engine.query(
+    `WITH own AS (
+       UPDATE daemon_controls SET enabled = NULL, updated_at = NOW() WHERE daemon = $1 AND source_id <> '*' AND enabled IS NOT NULL
+     )
+     INSERT INTO daemon_controls (daemon, source_id, enabled, updated_at)
+     VALUES ($1, '*', $2, NOW())
+     ON CONFLICT (daemon, source_id) DO UPDATE SET enabled = $2, updated_at = NOW()`,
+    [t.daemon, t.enabled],
+  );
+  audit({ action: t.enabled ? "enable" : "disable", daemon: t.daemon, source_id: ALL, by: t.by, follow: true });
+}
+
 /** Pause after repeated failures. True only for the call that paused it. */
 export async function autoPause(engine: Engine, daemon: string, sourceId: string, failures: number): Promise<boolean> {
   const r = await engine.query<{ daemon: string }>(
