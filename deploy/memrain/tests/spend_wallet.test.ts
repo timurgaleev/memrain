@@ -15,6 +15,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
+import { withStorage } from "../src/commands/with-storage.ts";
 import {
   WalletRefusal,
   isBudgetRefusal,
@@ -218,6 +219,29 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       .catch((x: unknown) => x);
     expect((err as WalletRefusal).scope).toBe("no_pricing");
     expect(sent).toBe(false);
+  });
+
+  it("refuses every paid call under a daily cap when no ledger is open to count it", async () => {
+    setSpendLedgerEngine(null);
+    process.env.MEMRAIN_DAILY_BUDGET_USD = "1";
+    let sent = 0;
+    const err = await trackedInvoke(TWO_CENTS, async (m) => { sent++; m.report({ inputTokens: 1, outputTokens: 1 }); })
+      .catch((x: unknown) => x);
+    expect((err as WalletRefusal).scope).toBe("unconfigured");
+    expect(sent).toBe(0);
+  });
+
+  it("a command that skips migrations still books what it spends", async () => {
+    setSpendLedgerEngine(null);
+    process.env.MEMRAIN_DAILY_BUDGET_USD = "1";
+    const close = db.storage.close.bind(db.storage);
+    db.storage.close = async () => undefined;
+    try {
+      await withStorage(db.storage, () => trackedInvoke(TWO_CENTS, billWorst), { migrate: false });
+    } finally {
+      db.storage.close = close;
+    }
+    expect(await heldOrSpentCents(e, "operation = 'wallet-test'")).toBeCloseTo(2, 1);
   });
 
   it("a new paid path refuses while MEMRAIN_DAILY_BUDGET_USD is unset, and runs once it is", async () => {

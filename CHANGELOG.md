@@ -48,6 +48,13 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.57.2] — 2026-12-30
+
+### Fixed
+
+- **With a daily limit set, no paid call leaves uncounted.** A script that opened the database without the spending log could call the models past `MEMRAIN_DAILY_BUDGET_USD`, and nothing showed on the Spend page. Such a call is now refused before it is sent.
+- Commands that skip the database upgrade, such as `memrain import-calls`, now write what they spend to the spending log and count against the daily limit.
+
 ## [0.57.1] — 2026-12-30
 
 ### Fixed

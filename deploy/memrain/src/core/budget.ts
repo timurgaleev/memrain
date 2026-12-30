@@ -881,8 +881,8 @@ export interface SpendMeter {
  * The ledger's engine. A module-level sink rather than a threaded argument
  * because the paid sites are leaf helpers (embed a string, classify a query)
  * that have no business taking a database handle. Wired once by whoever opens
- * the DB; until then the chokepoint is a no-op passthrough, exactly like
- * telemetry before its first `setEngine`.
+ * the DB; until then a paid call is refused when MEMRAIN_DAILY_BUDGET_USD is
+ * set (nothing could count it), and passes unrecorded when it is not.
  */
 let _ledgerEngine: Engine | null = null;
 
@@ -1710,9 +1710,15 @@ async function holdDurable(
   failClosed = false,
 ): Promise<string | null> {
   const engine = _ledgerEngine;
-  if (!engine) return null;
-  const ctx = currentSpendContext();
   const brainCap = brainDailyCapUsd();
+  if (!engine) {
+    if (brainCap === null) return null;
+    // A script that opened the database without `Storage.init` would spend past the cap and leave no row.
+    throw new WalletRefusal("unconfigured", frames.at(-1)?.path.role ?? currentSpendTags().phase ?? "job",
+      `'${call.operation}' was not sent: MEMRAIN_DAILY_BUDGET_USD is set, and no spend ledger is open to count the call against it`,
+      "Run it from a process that opened the brain (serve, the worker or the CLI).");
+  }
+  const ctx = currentSpendContext();
   const cycleCap = cycleDailyCapUsd();
   const walletCaps = walletDurableCaps(frames);
   if (!ctx && brainCap === null && cycleCap === null && walletCaps.length === 0) return null;

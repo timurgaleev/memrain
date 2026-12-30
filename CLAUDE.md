@@ -22,6 +22,23 @@ must follow when editing this codebase.
   configurations without warning.
 - If a terraform plan shows ANY resource being destroyed or replaced — STOP and ask first.
 
+### Spending money
+- NEVER start work that costs money without an explicit yes to a stated price:
+  reading history again, backfills, re-embedding or re-extraction, bulk model
+  calls, paid trials and samples. Say what will run, how many items, the
+  expected price and the most it can cost, then wait for the answer.
+- A request for a feature is not a yes to its paid run. A yes covers that run
+  and that amount only.
+- NEVER raise, override or go around a spending limit
+  (`MEMRAIN_DAILY_BUDGET_USD`, `MEMRAIN_CYCLE_MAX_USD_PER_DAY`, a path's or an
+  account's cap), also not through `process.env` in a one-off script. If a
+  limit stops the work, report it and ask.
+- A one-off script that calls a model opens the brain with `Storage.init()` or
+  `withStorage`, never with `makeEngine` alone, so every call is counted
+  against the limit and shows on the Spend page.
+- After a paid run, report the real amount from the AWS bill next to the
+  estimate.
+
 ### File and git operations
 - NEVER run `git reset --hard` or any destructive git command.
 - NEVER commit files that were not explicitly included in the request.

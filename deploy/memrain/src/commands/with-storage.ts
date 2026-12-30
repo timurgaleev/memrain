@@ -17,6 +17,7 @@
  *     that tells an operator what actually broke.
  */
 import type { Storage } from "../core/storage.ts";
+import { setSpendLedgerEngine } from "../core/budget.ts";
 import { applyRuntimeEnvOverlay } from "../core/runtime-config.ts";
 import { loadSecretMarkerKey } from "../core/secret-marker-key.ts";
 
@@ -42,6 +43,7 @@ export async function withStorage<T>(
       await storage.engine().ready();
       await loadSecretMarkerKey(storage.engine());
       await applyRuntimeEnvOverlay(storage.engine());
+      setSpendLedgerEngine(storage.engine());
     } else await storage.init();
     return await body();
   } catch (e) {
