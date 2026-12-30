@@ -49,6 +49,6 @@ describe("source flag preview", () => {
     expect(readerChangeText({ known: true, unchanged: false, gain: [], lose: [ref("laptop"), ref("work")] })).toEqual(["Stops reading it: laptop, work."]);
     expect(readerChangeText({ known: true, unchanged: false, gain: [], lose: [] })).toEqual(["No key or app starts or stops reading it."]);
     expect(readerChangeText({ known: true, unchanged: true, gain: [], lose: [] })).toEqual(["It is already set this way; nothing changes."]);
-    expect(readerChangeText({ known: false, unchanged: false, gain: [], lose: [] })).toEqual(["Who reads it could not be worked out on this database; check Credentials after saving."]);
+    expect(readerChangeText({ known: false, unchanged: false, gain: [], lose: [] })).toEqual(["Memrain could not work out who reads it; look at it again on Who can read what after saving."]);
   });
 });

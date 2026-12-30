@@ -14,7 +14,7 @@ export function PendingConsent({ pending, source, onSource, error, onAllow, onDi
   const choice = pending.source_choice;
   return (
     <section className="consent-panel" aria-labelledby="consent-title">
-      <h2 className="consent-title" id="consent-title">Let “{name}” use your brain?</h2>
+      <h2 className="consent-title" id="consent-title">Let “{name}” use your Memrain?</h2>
       {/* The address leads, because that is who actually receives the access; the name is client-supplied and can be anything. */}
       <p>
         Access goes to <strong className="mono-inherit break-all">{originOf(pending.redirect_uri) ?? "an address nobody registered"}</strong>.
@@ -27,7 +27,7 @@ export function PendingConsent({ pending, source, onSource, error, onAllow, onDi
           <>
             <dt>
               {choice.options.length > 0 ? <label htmlFor="consent-source">It saves new notes into</label> : "It saves new notes into"}{" "}
-              <InfoTip label="Where it saves">The app writes to this source and reads it. You can change it later under Connect an app.</InfoTip>
+              <InfoTip label="Where it saves">The app writes to this source and reads it. You can change it later under Apps.</InfoTip>
             </dt>
             <dd>
               {choice.options.length > 0 ? (

@@ -1,8 +1,7 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, type ReactNode } from "react";
 import { tool } from "../api.ts";
 import { describeError, useAsync } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
-import { SearchRankingCard } from "./SearchRanking.tsx";
 import { Highlight } from "../components/Highlight.tsx";
 import { SourceLink } from "../components/SourceLink.tsx";
 import { parseSearch } from "../lib/tool-result.ts";
@@ -14,7 +13,8 @@ import { InfoTip } from "../components/InfoTip.tsx";
 const K = 20;
 const MAX_OFFSET = 100;
 
-export function SearchPage({ query }: { query: string | null }) {
+/** `children`: what the panel that shows it adds at the foot of the page. */
+export function SearchPage({ query, children }: { query: string | null; children?: ReactNode }) {
   const q = (query ?? "").trim();
   const [draft, setDraft] = useState(q);
   const [extra, setExtra] = useState<SearchHit[]>([]);
@@ -101,7 +101,7 @@ export function SearchPage({ query }: { query: string | null }) {
         </Section>
       )}
 
-      <SearchRankingCard />
+      {children}
     </>
   );
 }

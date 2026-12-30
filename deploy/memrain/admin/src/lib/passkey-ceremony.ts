@@ -15,6 +15,7 @@ import type {
   RegistrationResponseJSON,
 } from "@simplewebauthn/browser";
 import { ApiError, expectOk, passkeyApi } from "../api.ts";
+import { errorCodeOf, passkeyErrorCopy } from "./passkey.ts";
 
 export class CeremonyError extends Error {
   constructor(readonly code: "cancelled" | "credential_exists" | "unsupported" | "ceremony_failed") {
@@ -78,4 +79,20 @@ export function failureCode(e: unknown): string {
   if (e instanceof CeremonyError || e instanceof ApiError) return e.code;
   if (e instanceof TypeError) return "network";
   return "unknown";
+}
+
+/** Opens a session in this browser with a passkey. */
+export async function passkeySignIn(): Promise<void> {
+  const opts = await passkeyApi.loginOptions();
+  if (!opts.ok) throw new Error(errorCodeOf(opts.status, opts.body));
+  const response = await authenticate(opts.body.optionsJSON);
+  const verified = await passkeyApi.loginVerify(response);
+  if (!verified.ok) throw new Error(errorCodeOf(verified.status, verified.body));
+}
+
+/** Why passkeySignIn did not open one. */
+export function signInErrorCopy(e: unknown): string {
+  const c = failureCode(e);
+  const code = c === "unknown" && e instanceof Error ? e.message : c;
+  return passkeyErrorCopy(code === "cancelled" ? "login_cancelled" : code);
 }

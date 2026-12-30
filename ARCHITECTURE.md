@@ -96,7 +96,7 @@ ingress configured before the rename to Memrain keeps working.
 | `mcp/visibility.ts` + `mcp/surface.ts` | The one predicate behind `tools/list` and `tools/call`: the ingress walls (public denylist, internal-token wall) and the per-credential gates (fail-closed write source, operator-only tools, per-op scope, slug-bound deny-by-default, tool surface). A listed tool is never refused for scope or permission. Argument-level refusals (a slug outside the bound prefixes) stay in dispatch. |
 | `mcp/http_transport.ts` + `mcp/rate_limit.ts` | MCP JSON-RPC handler. Public and internal traffic use separate token-bucket limiters (public keyed on Cloudflare's `Cf-Connecting-Ip`); an optional per-token limit sits behind authentication. Idle buckets are evicted, so memory stays bounded. |
 | `http/public_guard.ts` | Detects a public request, checks the static bearer in constant time, and keeps the destructive and raw-text tools off the static bearer (constructive writes only with `MEMRAIN_PUBLIC_WRITE=1`). |
-| `http/admin*.ts` | The admin panel: passkey sign-in (WebAuthn), setup links, recovery codes, and the API behind its pages: Health, Pages, Search, Ask, Graph, Timeline, Connections, Collections, Approvals, Autonomy, Spend, Jobs, Notifications, Office, Agents (credentials) and Security. |
+| `http/admin*.ts` | The admin panel: passkey sign-in (WebAuthn), setup links, recovery codes, and the API behind its pages: Home, Ask, Library, To review, My settings, Connected accounts, Apps, Who can read what, Features, Spend and System. |
 | `http/body_limit.ts` + `core/path_guard.ts` | 1 MiB POST body cap (`MEMRAIN_MAX_BODY_BYTES`). The `index` tool's `path` form is confined to `MEMRAIN_VAULT_PATHS` / `MEMRAIN_CODE_PATHS`, symlinks resolved, with a dotfile / `.env` / `.git` / `.ssh` / credentials deny-list inside the roots. |
 | `core/write-requests.ts` | Retry-safe writes: a `request_id` claims a `write_requests` row keyed by caller grant, tool and id, so a retry replays the stored result. |
 | `core/budget.ts` | The spend ledger and wallet: every paid call (Titan or Claude) is held at its maximum cost before it is sent, then settled; day caps per brain, client, daemon and path. See [Scheduler and spend wallet](#scheduler-and-spend-wallet). |
@@ -276,7 +276,7 @@ outside text in `flag` mode.
   without the brain day cap. A path whose call costs more than its hold is
   paused until `memrain spend resume <path>`.
 - **Approvals.** What an autonomous writer would change can be held for the
-  owner on the admin Approvals page.
+  owner on the To review page.
 
 ### Trust tiers and the write gate
 

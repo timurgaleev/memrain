@@ -27,7 +27,7 @@ export function originOf(uri?: string | null): string | null {
 const MAY: Record<string, string> = {
   read: "Read your notes",
   write: "Save new notes and change the ones in its source",
-  admin: "Manage your brain: change settings and apps",
+  admin: "Manage Memrain: change settings and apps",
   agent: "Run background jobs",
 };
 

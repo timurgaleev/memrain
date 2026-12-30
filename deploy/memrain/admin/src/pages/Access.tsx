@@ -1,11 +1,12 @@
-import { useCallback, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import { accessApi } from "../api-access.ts";
+import { collectionsApi, type CollectionsOverview } from "../api-collections.ts";
 import { useAsync } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
-import { InfoTip } from "../components/InfoTip.tsx";
 import { withReauth } from "../lib/passkey-ceremony.ts";
 import { accessErrorText, type SharingView } from "../lib/access.ts";
+import { accessNames, nameOf } from "../lib/collections.ts";
 import { SourceFlagsPanel } from "./AccessSourceFlags.tsx";
 
 type Flash = { ok: boolean; message: string };
@@ -41,20 +42,19 @@ export type AccessRun = ReturnType<typeof useAccessAction>["run"];
 
 export function AccessPage() {
   const sharing = useAsync<SharingView>(() => accessApi.sharing(), []);
-  const { busy, flash, setFlash, run } = useAccessAction(sharing.reload);
+  const overview = useAsync<CollectionsOverview>(() => collectionsApi.overview(), []);
+  const reload = useCallback(() => { sharing.reload(); overview.reload(); }, [sharing.reload, overview.reload]);
+  const names = useMemo(() => accessNames(overview.data), [overview.data]);
+  const { busy, flash, setFlash, run } = useAccessAction(reload);
 
   return (
     <>
       <div className="page-head">
         <div className="page-head-text">
-          <h1 className="page-title">
-            Access{" "}
-            <InfoTip label="Access">
-              To choose which chats see which sources, use the Collections page. Here you set, per source, whether only you see it and
-              whether keys with no source list see it.
-            </InfoTip>
-          </h1>
-          <PageIntro>Who sees each source.</PageIntro>
+          <h1 className="page-title">Rules</h1>
+          <PageIntro>
+            Finer limits than <a href="#collections">Who can read what</a>: keep one source to yourself, or stop a warning about it. You may need none.
+          </PageIntro>
         </div>
       </div>
 
@@ -66,7 +66,7 @@ export function AccessPage() {
       )}
 
       <Section state={sharing}>
-        {(s) => <SourceFlagsPanel sharing={s} busy={busy !== null} run={run} />}
+        {(s) => <SourceFlagsPanel sharing={s} overview={overview} nameOf={(id) => nameOf(names, "source", id)} busy={busy !== null} run={run} />}
       </Section>
     </>
   );

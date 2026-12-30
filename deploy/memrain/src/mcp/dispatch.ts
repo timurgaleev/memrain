@@ -4473,7 +4473,7 @@ async function callForgetFact(
       r.contested.fact_id === r.id
         ? `forget_requires_owner: fact ${r.id} is ${r.contested.fact_tier}-written, so this credential cannot forget it; trust proposal ${r.contested.proposal_id} asks the owner`
         : `forget_requires_owner: forgetting fact ${r.id} would also withdraw a more trusted copy of the same claim, so nothing was forgotten; trust proposal ${r.contested.proposal_id} asks the owner`,
-      `Do not retry. Tell the user forgetting fact ${r.id} needs their decision: memrain trust accept ${r.contested.proposal_id} on the brain host, or the admin Approvals page.`,
+      `Do not retry. Tell the user forgetting fact ${r.id} needs their decision: memrain trust accept ${r.contested.proposal_id} on the brain host, or To review in the admin panel.`,
     );
   }
   if (!r.forgotten) return jsonResult({ ok: true, ...r });

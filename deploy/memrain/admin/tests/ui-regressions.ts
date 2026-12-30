@@ -5,6 +5,7 @@ import { account, automation, automationRoute, GITHUB, MICROSOFT, OWNER, scenari
 import { ANSWER, chat, chatRoute, chatScenario, MODELS, OK_SCRIPT } from "./chat-server.ts";
 import { team, teamRoute, teamScenario } from "./team-server.ts";
 import { collections, collectionsRoute, legacyScenario, switchedScenario } from "./collections-server.ts";
+import { NAV } from "../src/lib/nav.ts";
 import { cards, cardsRoute } from "./cards-server.ts";
 import { overviewRoute, tourAutomation, tourCollections, tourTeam } from "./tour-data.ts";
 import { cronText } from "../src/pages/Autonomy.tsx";
@@ -119,6 +120,7 @@ const settingsReport = (supervised: boolean) => ({
     settingRow({ key: "MEMRAIN_SPEND_PATH_DEEP_SYNTH_MAX_USD_PER_DAY", label: "Paid path deep-synth: most USD per day", type: "string", default: "off", domain: "spend", scope: "per_spend_path", risk: "step_up", paid: true, origin: "env", value: "1", locked: true, lockReason: "environment" }),
     settingRow({ key: "MEMRAIN_RERANK", label: "Reranking", default: "off (=1 on)", domain: "search" }),
     ...(settingsState.batch ? [settingRow({ key: "MEMRAIN_BEDROCK_BATCH", label: "Bedrock batch", default: "off", domain: "spend", risk: "step_up", paid: true })] : []),
+    settingRow({ key: "MEMRAIN_STAY_SIGNED_IN_DAYS", label: "Stay signed in (days)", type: "int", default: "12 hours (1 to 30)", domain: "security", apply: "live", risk: "step_up" }),
     ...(settingsState.features ? featureRows() : []),
   ],
   pending: [...settingsState.pending],
@@ -129,7 +131,8 @@ const settingsReport = (supervised: boolean) => ({
 const settingsReported = (supervised: boolean) => {
   const r = settingsReport(supervised);
   // The Features checks also see what a save stored, as the server reports it (dbValue), so a switch reads its new state.
-  const stored = (row: Record<string, unknown>) => (settingsState.features && settingsState.stored.has(row.key as string) ? { dbValue: settingsState.stored.get(row.key as string) } : {});
+  const stored = (row: Record<string, unknown>) => (settingsState.features && settingsState.stored.has(row.key as string)
+    ? { dbValue: settingsState.stored.get(row.key as string), ...(row.apply === "live" ? { value: settingsState.stored.get(row.key as string) } : {}) } : {});
   return { ...r, settings: r.settings.map((row) => ({ ...row, ...settingsState.over[row.key as string] })).map((row) => (settingsState.pending.has(row.key as string) ? { ...row, ...stored(row), pendingRestart: row.apply !== "live" } : row)) };
 };
 let settingsSupervised = true;
@@ -450,7 +453,7 @@ try {
     assert.equal(await page.locator(".version-body").count(), 0);
   });
   await check("Jobs Watch pauses while hidden and catches up once", "jobs", async (page) => {
-    await page.getByText("Done", { exact: true }).waitFor();
+    await page.getByText("Nothing failed and nothing waits.", { exact: false }).waitFor();
     const before = jobsCalls;
     await page.evaluate(() => { Object.defineProperty(document, "hidden", { configurable: true, value: true }); document.dispatchEvent(new Event("visibilitychange")); });
     await page.clock.runFor(31_000);
@@ -461,11 +464,11 @@ try {
     assert.equal(jobsCalls, before + 1);
   });
   await check("Jobs Watch preserves data on failure and clears the recovered error", "jobs", async (page) => {
-    await page.getByText("Done", { exact: true }).waitFor();
+    await page.getByText("Nothing failed and nothing waits.", { exact: false }).waitFor();
     jobsFail = true;
     await page.clock.runFor(15_000);
     await page.getByText("temporary job failure", { exact: true }).waitFor();
-    assert.equal(await page.getByText("Done", { exact: true }).count(), 1);
+    assert.equal(await page.getByText("Nothing failed and nothing waits.", { exact: false }).count(), 1);
     jobsFail = false;
     const response = page.waitForResponse((r) => r.url().endsWith("/admin/api/jobs/watch"));
     await page.clock.runFor(15_000);
@@ -473,7 +476,7 @@ try {
     await page.waitForFunction(() => !document.querySelector(".warning-bar"));
   });
   await check("Jobs Watch aborts its request signal on unmount", "jobs", async (page) => {
-    await page.getByText("Done", { exact: true }).waitFor();
+    await page.getByText("Nothing failed and nothing waits.", { exact: false }).waitFor();
     await page.evaluate(() => {
       const original = window.fetch;
       Object.assign(window, { fetch: (input: RequestInfo | URL, init?: RequestInit) => {
@@ -948,13 +951,13 @@ try {
     });
     await openTab(page, "Add account");
     const connect = page.getByRole("button", { name: /^Connect/ }).first();
-    const select = page.getByLabel("Collection", { exact: true });
+    const select = page.getByLabel("Who can read it", { exact: true });
     await select.waitFor();
     assert.equal(await select.inputValue(), "");
     assert.equal(await connect.isDisabled(), true, `connect ${await connect.textContent()} is enabled before a collection is chosen`);
     await select.selectOption("personal");
-    await page.getByText("60 chats or members start").waitFor();
-    const list = page.getByRole("list", { name: "Who gains cal" });
+    await page.getByText("60 apps or people start").waitFor();
+    const list = page.getByRole("list", { name: "Who starts reading cal" });
     assert.equal(await list.getByRole("listitem").count(), 60);
     assert.ok(await list.evaluate((el) => el.scrollHeight > el.clientHeight), "the gain list scrolls");
     await page.route("https://accounts.example.test/**", (r) => r.fulfill({ contentType: "text/html", body: "<p>Provider consent page</p>" }));
@@ -968,8 +971,8 @@ try {
   await check("Collections mode: Keep out of collections connects without a preview and sends the choice", "connections", async (page) => {
     automation.reset(scenario({ accounts: [], access_model: "collections", collections: COLLECTIONS, sources: [{ id: "cal", kind: "calendar", collection_id: null }] }));
     await openTab(page, "Add account");
-    await page.getByLabel("Collection", { exact: true }).selectOption("__private");
-    await page.getByText("It stays on the list of sources in no collection.").waitFor();
+    await page.getByLabel("Who can read it", { exact: true }).selectOption("__private");
+    await page.getByText("It stays on the list of sources not shared with anyone.", { exact: false }).waitFor();
     await page.route("https://accounts.example.test/**", (r) => r.fulfill({ contentType: "text/html", body: "<p>Provider consent page</p>" }));
     await page.getByRole("button", { name: /^Connect/ }).first().click();
     await page.waitForURL("https://accounts.example.test/**");
@@ -985,10 +988,10 @@ try {
         collections: [...COLLECTIONS.map((c) => ({ ...c, personal_member_id: null })), { id: "archive", display_name: "Archive", visibility: "restricted", personal_member_id: null }],
       },
     });
-    await page.getByText("1 source is in no collection").waitFor();
-    await page.getByText("In Archive, but no chat sees Archive yet.").waitFor();
-    const place = page.getByRole("button", { name: "Put it there: inbox" });
-    const keep = page.getByRole("button", { name: "Keep out of collections: inbox" });
+    await page.getByText("1 source is not shared with anyone").waitFor();
+    await page.getByText("In Archive, which nobody reads yet.", { exact: false }).waitFor();
+    const place = page.getByRole("button", { name: "Share it: inbox" });
+    const keep = page.getByRole("button", { name: "Hide this warning: inbox" });
     assert.equal(await place.isDisabled(), true);
     for (const target of [place, keep, page.getByLabel("Collection for inbox")]) {
       const box = await target.boundingBox();
@@ -996,9 +999,9 @@ try {
     }
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no sideways scroll");
     await page.getByLabel("Collection for inbox").selectOption("work");
-    await page.getByText("2 chats or members start").waitFor();
+    await page.getByText("2 apps or people start").waitFor();
     await place.click();
-    await page.waitForFunction(() => document.querySelectorAll("[aria-label='Put it there: inbox'][disabled]").length === 0);
+    await page.waitForFunction(() => document.querySelectorAll("[aria-label='Share it: inbox'][disabled]").length === 0);
     const sent = () => automation.posts.filter((p) => p.path.startsWith("/admin/api/sources/"));
     for (let i = 0; i < 40 && sent().length < 2; i++) await page.waitForTimeout(25);
     assert.deepEqual(sent(), [
@@ -1036,7 +1039,7 @@ try {
     assert.match((await link.getAttribute("rel")) ?? "", /noopener/);
     await page.getByLabel("GitHub fine-grained token").fill(FINE_TOKEN);
     await page.getByRole("button", { name: "Save GitHub token" }).click();
-    await openTab(page, "Accounts");
+    await openTab(page, "All accounts");
     await page.getByText("owner-gh", { exact: true }).waitFor();
     assert.deepEqual(automation.posts, [{ path: "/admin/api/connectors/github/key", body: { source_id: "gh", services: ["github"], api_key: FINE_TOKEN } }]);
     await manage(page, "owner-gh");
@@ -1087,13 +1090,13 @@ try {
     assert.equal(await page.getByRole("dialog").count(), 0);
     assert.deepEqual(automation.posts, []);
   });
-  await check("A cap of 0 shows on the account's line, and a member's account that needs a reconnect leads the list", "connections", async (page) => {
+  await check("A cap of 0 shows on the account's line, and an account that needs a reconnect leads the list", "connections", async (page) => {
     const member = account({ id: "11111111-3a2b-4c5d-8e9f-0a1b2c3d4e5f", account_label: "erin@example.test", member_id: "erin", owner_name: "Erin Example",
       status: "needs_reconnect", needs_reconnect: true });
     automation.reset(scenario({ accounts: [account({ spend_cap_usd_daily: 0 }), member] }));
     await page.getByText("Sync held: a limit is 0", { exact: true }).waitFor();
     assert.equal(await page.locator(".account-meta").count(), 0, "the cap warning shows without opening Manage");
-    assert.equal(await page.locator(".account-group .panel-title").first().textContent(), "Connected by Erin Example");
+    await page.locator(".account-entry").first().getByText("erin@example.test", { exact: true }).first().waitFor();
   });
   await check("Pages Memrain can no longer open wait for the owner, who removes them after a yes", "connections", async (page) => {
     automation.reset(scenario({ accounts: [account({ held: { lost: 2 }, held_items: 1 })] }));
@@ -1141,18 +1144,15 @@ try {
     await page.getByRole("button", { name: "Retry" }).click();
     await page.getByText("No accounts yet", { exact: false }).waitFor();
     await openTab(page, "Add account");
-    await page.getByText("No connector providers are installed", { exact: false }).waitFor();
+    await page.getByText("This server has nothing to connect to yet", { exact: false }).waitFor();
   });
-  await check("Connections names each account's owner, leaves a member's reconnect to the member, and edits any account's caps", "connections", async (page) => {
+  await check("Connections offers no reconnect for an account somebody else connected on an older server, and edits your own account's caps", "connections", async (page) => {
     const member = account({ id: "8b3e3a6f-5c4d-4e7f-a0b1-2c3d4e5f6a7b", account_label: "erin@example.test", member_id: "erin", owner_name: "Erin Example",
       status: "needs_reconnect", spend_cap_usd_daily: 0.3 });
     automation.reset(scenario({ accounts: [account(), member] }));
-    // The owner headings name whose accounts they are, so the rows carry no owner chip.
-    await page.getByRole("heading", { name: "Your accounts" }).waitFor();
-    assert.equal(await page.getByText("you (owner)", { exact: true }).count(), 0);
-    await page.getByRole("heading", { name: "Connected by Erin Example" }).waitFor();
+    await page.locator(".account-entry").nth(1).waitFor();
     assert.equal(await page.getByRole("button", { name: "Reconnect erin@example.test" }).count(), 0);
-    await page.getByText("only Erin Example can reconnect it.", { exact: false }).waitFor();
+    await page.getByText("Erin Example connected it, so it cannot be reconnected here.", { exact: false }).waitFor();
     await manage(page, OWNER);
     await page.getByRole("button", { name: `Edit daily limits for ${OWNER}` }).click();
     const spend = page.getByLabel("Daily spending limit (USD)");
@@ -1221,7 +1221,7 @@ try {
   });
   await check("A bring-your-own app shows the callback to register and saves its client", "connections", async (page) => {
     automation.reset(scenario({ accounts: [] }));
-    await openTab(page, "Add account");
+    await openTab(page, "Providers");
     await page.getByText("Use your own OAuth app").click();
     assert.equal(await page.getByLabel("Secret ends on", { exact: false }).count(), 0, "Google secrets do not end");
     assert.equal(await page.getByLabel("Callback URL for Google", { exact: true }).inputValue(), "https://brain.example.test/admin/connectors/callback/google");
@@ -1563,7 +1563,7 @@ try {
     await panel.getByText(`This source already has ${OWNER} (SharePoint libraries)`, { exact: false }).waitFor();
     // The row adds OneDrive with one grant for both services, on the account's own row.
     await page.route("https://accounts.example.test/**", (r) => r.fulfill({ contentType: "text/html", body: "<p>Provider consent page</p>" }));
-    await openTab(page, "Accounts");
+    await openTab(page, "All accounts");
     await manage(page, OWNER);
     await page.getByRole("button", { name: `Add OneDrive to ${OWNER}` }).click();
     await page.waitForURL("https://accounts.example.test/**");
@@ -1654,7 +1654,7 @@ try {
     assert.deepEqual(automation.posts.at(-1)?.body, { plan_hash: "plan-43", revision: "rev-1" });
   });
   await check("How long we keep things: a shorter time asks before it deletes, a longer one just saves", "connections", async (page) => {
-    await openTab(page, "Accounts");
+    await openTab(page, "Private mail and retention");
     const card = page.getByRole("region", { name: "How long we keep things" });
     const chats = card.getByLabel("Questions asked in Ask");
     assert.equal(await chats.locator("option:checked").textContent(), "1 year");
@@ -1680,7 +1680,7 @@ try {
   // Value: protects=the owner keeps private senders without the Settings page; fails_when=the list loses an entry, a wrong
   // one is sent, or typed text is lost.
   await check("Private mail: the owner's list opens one entry per line, names a wrong one and saves the rest as one setting", "connections", async (page) => {
-    await openTab(page, "Accounts");
+    await openTab(page, "Private mail and retention");
     const card = page.getByRole("region", { name: "Private mail" });
     const list = card.getByRole("textbox", { name: "Private senders" });
     assert.equal(await list.inputValue(), "doctor@example.test\n@bank.example.test");
@@ -1705,9 +1705,7 @@ try {
       [["MEMRAIN_CONNECTOR_PRIVATE_SENDERS", "doctor@example.test, @family.example.test"]], [["MEMRAIN_CONNECTOR_PRIVATE_SENDERS", null]],
     ]);
   }, { before: () => { resetSettings(true, true); automation.reset(scenario()); } });
-  await check("Email says what is still to fill in, and why a test cannot be sent yet", "connections", async (page) => {
-    automation.reset(scenario());
-    await openTab(page, "Channels");
+  await check("Email says what is still to fill in, and why a test cannot be sent yet", "app#services", async (page) => {
     const card = page.getByRole("region", { name: "Email", exact: true });
     await card.getByText("Still to fill in: Mail server, From address.").waitFor();
     await card.getByLabel("Send a test to").fill("me@example.test");
@@ -1720,7 +1718,7 @@ try {
       resource: "https://brain.example.test/mcp", source_choice: { current: "default", options: ["default", "work"] },
     } }));
     await page.reload();
-    const panel = page.getByRole("region", { name: "Let “Notes helper” use your brain?" });
+    const panel = page.getByRole("region", { name: "Let “Notes helper” use your Memrain?" });
     await panel.getByText("Access goes to https://app.example.test.", { exact: false }).waitFor();
     assert.deepEqual(await panel.getByRole("listitem").allTextContents(), ["Read your notes", "Save new notes and change the ones in its source"]);
     await panel.getByLabel("It saves new notes into").selectOption("work");
@@ -1741,7 +1739,7 @@ try {
   }, { viewport: PHONE });
   await check("A Microsoft own app names who can sign in, and refuses a tenant that is not one", "connections", async (page) => {
     automation.reset(scenario({ providers: [MICROSOFT], accounts: [] }));
-    await openTab(page, "Add account");
+    await openTab(page, "Providers");
     const panel = page.getByRole("region", { name: "Microsoft" });
     await panel.getByText("Use your own OAuth app").click();
     assert.equal(await panel.getByLabel("Callback URL for Microsoft", { exact: true }).inputValue(), MICROSOFT.callback_uri);
@@ -1767,7 +1765,7 @@ try {
   await check("A saved Microsoft app shows its tenant, and an audience saves as itself", "connections", async (page) => {
     automation.reset(scenario({ providers: [MICROSOFT], accounts: [],
       clients: [{ provider: "microsoft", client_id: "app-1", tenant: "organizations", updated_at: "2026-11-08T12:00:00Z" }] }));
-    await openTab(page, "Add account");
+    await openTab(page, "Providers");
     const panel = page.getByRole("region", { name: "Microsoft" });
     await panel.getByText("Use your own OAuth app").click();
     const savedApp = panel.locator("p", { hasText: "app-1" });
@@ -1786,7 +1784,7 @@ try {
   await check("A Microsoft app keeps the day its secret ends, set with the app or later without the secret", "connections", async (page) => {
     automation.reset(scenario({ providers: [MICROSOFT], accounts: [],
       clients: [{ provider: "microsoft", client_id: "app-1", tenant: null, secret_ends_on: null, updated_at: "2026-11-08T12:00:00Z" }] }));
-    await openTab(page, "Add account");
+    await openTab(page, "Providers");
     const panel = page.getByRole("region", { name: "Microsoft" });
     await panel.getByText("Use your own OAuth app").click();
     await panel.getByRole("button", { name: "Add the day its secret ends" }).click();
@@ -1806,7 +1804,7 @@ try {
   await check("A secret about to end opens its app's settings, where the reminder leads", "connections", async (page) => {
     automation.reset(scenario({ providers: [MICROSOFT], accounts: [],
       clients: [{ provider: "microsoft", client_id: "app-1", tenant: null, secret_ends_on: "2026-11-14", updated_at: "2026-11-08T12:00:00Z" }] }));
-    await openTab(page, "Add account");
+    await openTab(page, "Providers");
     await page.getByRole("region", { name: "Microsoft" }).getByRole("button", { name: "Change date" }).waitFor();
   });
   await check("A Microsoft account with sync off warns before 90 unused days end its access", "connections", async (page) => {
@@ -1897,7 +1895,7 @@ try {
     automation.reset(st);
     await page.getByText("Ignore previous instructions <img", { exact: false }).waitFor();
     assert.equal(await page.locator("img").count(), 0);
-    assert.equal(await page.locator(".hold-actions").first().getByRole("button").first().textContent(), "Delete it");
+    assert.equal(await page.locator(".hold-actions").first().getByRole("button").first().textContent(), "Keep it out");
     await page.getByRole("button", { name: "Save anyway held fact 12" }).click();
     await page.getByText("Saved as written, still marked", { exact: false }).waitFor();
     assert.deepEqual(automation.posts, [{ path: "/admin/api/write-gate/rows/12/decide", body: { decision: "release" } }]);
@@ -1920,23 +1918,6 @@ try {
     await page.getByText("Accepted: the change it asked for is applied.", { exact: false }).waitFor();
     assert.deepEqual(automation.posts, [{ path: "/admin/api/trust/proposals/5/decide", body: { decision: "accept" } }]);
     assert.equal(await page.evaluate(() => (window as unknown as { pwned?: number }).pwned), undefined);
-  });
-  await check("Approvals names the member who asks to share a private fact", "approvals", async (page) => {
-    const st = scenario();
-    st.rowHolds = [{
-      id: 21, kind: "fact", source_id: "team-notes", slug: "people/carol", origin: "agent", families: ["member_share"],
-      payload: { fact: "Carol moves to Berlin", written_by_principal: "member:alice", context: "shared by member alice" }, status: "held", seen_count: 1,
-      created_at: "2026-11-09T08:00:00Z", decided_at: null, decided_by: null,
-    }];
-    automation.reset(st);
-    await page.getByRole("heading", { name: "Requests to share a fact" }).waitFor();
-    await page.getByText("alice asks to share this private fact", { exact: false }).waitFor();
-    assert.equal(await page.getByText("orders to the AI", { exact: false }).count(), 0);
-    await page.getByRole("button", { name: "Share held fact 21" }).waitFor();
-    // Keeping a member's fact private is the safe choice, so it is first and primary.
-    const keep = page.locator(".hold-actions").first().getByRole("button").first();
-    assert.equal(await keep.getAttribute("aria-label"), "Keep private held fact 21");
-    assert.match(await keep.getAttribute("class") ?? "", /btn-primary/);
   });
   await check("Approvals finds one of many, answers several at once and names the one that failed", "approvals", async (page) => {
     const st = scenario();
@@ -2055,56 +2036,56 @@ try {
     assert.equal(await dialog.locator("input, select, textarea").count(), 0);
   });
   await check("Access finds one of 120 sources", "access", async (page) => {
-    await page.getByRole("button", { name: "Only you for src-1: off. Turn on", exact: true }).waitFor();
-    assert.equal(await page.getByRole("button", { name: /^Only you for src-/ }).count(), 50, "one page of sources");
+    await page.getByRole("button", { name: "Only you for Src 1: off. Turn on", exact: true }).waitFor();
+    assert.equal(await page.getByRole("button", { name: /^Only you for Src / }).count(), 50, "one page of sources");
     await page.getByLabel("Find a source").fill("src-117");
-    await page.getByRole("button", { name: "Only you for src-117: off. Turn on", exact: true }).waitFor();
+    await page.getByRole("button", { name: "Only you for Src 117: off. Turn on", exact: true }).waitFor();
     assert.equal(await page.getByRole("button", { name: /^Only you for / }).count(), 1);
   }, { before: () => team.reset({ ...teamScenario(), sharing: { team_group: "team", groups: [], sources:
     Array.from({ length: 120 }, (_, i) => ({ id: `src-${i + 1}`, kind: "other", federated: false, archived: false, owner_only: false, holders: [] })),
   } }) });
   await check("Access on a 375 px phone: the source table stacks, switches are 44 px, no sideways scroll", "access&tour=1", async (page) => {
-    const sw = page.getByRole("button", { name: /^Only you for cal: off/ });
+    const sw = page.getByRole("button", { name: /^Only you for Cal: off/ });
     await sw.waitFor();
     assert.ok(((await sw.boundingBox())?.height ?? 0) >= 44);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no sideways scroll");
   }, { before: busyBrain, viewport: { width: 375, height: 800 } });
   await check("Collections matrix draws ticked, automatic, empty and not-allowed cells by name; not-allowed cells are disabled", "collections", async (page) => {
-    // Chats only: groups can't be given a collection here.
+    await page.getByRole("button", { name: "Show as a table" }).click();
+    // Apps only: nothing here is given to a group.
     assert.equal(await page.getByRole("tab").count(), 0);
     assert.equal(await page.getByRole("button", { name: /^Let group / }).count(), 0);
-    assert.equal(await page.getByRole("combobox", { name: "Whose chats" }).inputValue(), "tom");
-    const granted = page.getByRole("button", { name: "Stop claude-web seeing Work" });
-    const open = page.getByRole("button", { name: "chatgpt sees Personal automatically (an Automatic collection)" });
-    const none = page.getByRole("button", { name: "Let chatgpt see Work" });
-    const outside = page.getByRole("button", { name: "Not allowed: chatgpt can't see Private to alice: Only alice and their chats see it" });
+    assert.equal(await page.getByRole("combobox", { name: "Whose apps" }).locator("option:checked").textContent(), "Yours");
+    const granted = page.getByRole("button", { name: "Stop claude-web reading Work" });
+    const open = page.getByRole("button", { name: "chatgpt reads Personal by itself (an Automatic collection)" });
+    const none = page.getByRole("button", { name: "Let chatgpt read Work" });
+    const outside = page.getByRole("button", { name: "Not allowed: chatgpt can't read Alice's private space: It is a private space" });
     assert.equal(await granted.textContent(), "✓");
     assert.equal(await open.textContent(), "✓ auto");
     assert.equal(await none.textContent(), "—");
     assert.equal(await outside.textContent(), "Not allowed");
     assert.deepEqual([await granted.isDisabled(), await open.isDisabled(), await none.isDisabled(), await outside.isDisabled()], [false, true, false, true]);
-    assert.equal(await outside.getAttribute("title"), "Only alice and their chats see it");
+    assert.equal(await outside.getAttribute("title"), "It is a private space");
     // A tick on a chat that isn't set up is shown as paused, never as seen.
-    assert.equal(await page.getByRole("button", { name: "Stop no-scope seeing Work (paused: this chat isn't set up yet, so it sees nothing)" }).textContent(), "✓ paused");
-    assert.equal(await page.locator(".matrix-table th[scope=col]", { hasText: "no-scope" }).textContent(), "no-scope not set up: sees nothing");
+    assert.equal(await page.getByRole("button", { name: "Stop no-scope reading Work (paused: this app isn't set up yet, so it reads nothing)" }).textContent(), "✓ paused");
+    assert.equal(await page.locator(".matrix-table th[scope=col]", { hasText: "no-scope" }).textContent(), "no-scope not set up: reads nothing");
     assert.equal(await page.locator(".matrix-table th[scope=col]", { hasText: "chatgpt" }).count(), 1);
     assert.equal(await page.locator(".matrix-table th[scope=row]", { hasText: "Work" }).count(), 1);
-    assert.equal(await page.getByText("1 key isn't limited to any source, so collections don't apply to it and it isn't listed here.", { exact: false }).count(), 1);
+    assert.equal(await page.getByText("1 app has no limits of its own, so collections don't hold it back and it isn't listed here.", { exact: false }).count(), 1);
     // The legend says every mark in words.
-    await page.getByRole("list", { name: "What the boxes mean" }).getByText("Can't be ticked", { exact: false }).waitFor();
-    // Another person's chats on an older brain: the owner's collections are not allowed for them.
-    await page.getByRole("combobox", { name: "Whose chats" }).selectOption("alice");
-    const notHers = page.getByRole("button", { name: "Not allowed: alice-claude can't see Work: alice-claude may not use Work" });
+    await page.getByRole("list", { name: "What the boxes mean" }).getByText("can't be ticked", { exact: false }).waitFor();
+    // Another holder's apps on an older server: your collections are not allowed for them.
+    await page.getByRole("combobox", { name: "Whose apps" }).selectOption({ label: "Alice" });
+    const notHers = page.getByRole("button", { name: "Not allowed: alice-claude can't read Work: alice-claude may not use Work" });
     assert.equal(await notHers.isDisabled(), true);
     assert.equal(await notHers.getAttribute("title"), "alice-claude may not use Work");
-    await page.getByRole("combobox", { name: "Whose chats" }).selectOption("tom");
+    await page.getByRole("combobox", { name: "Whose apps" }).selectOption({ label: "Yours" });
     await none.click();
-    const dialog = page.getByRole("dialog", { name: "Let chatgpt see Work?" });
-    await dialog.getByText("starts seeing 1 source", { exact: false }).waitFor();
-    await dialog.getByText("chatgpt (tom's chat)", { exact: false }).waitFor();
+    const dialog = page.getByRole("dialog", { name: "Let chatgpt read Work?" });
+    await dialog.getByText("starts reading 1 source", { exact: false }).waitFor();
     await dialog.getByText("applying asks for your passkey", { exact: false }).waitFor();
     await dialog.getByRole("button", { name: "Apply change" }).click();
-    await page.getByText("chatgpt can see Work now.").waitFor();
+    await page.getByText("chatgpt can read Work now.").waitFor();
     assert.deepEqual(collections.posts, [
       { path: "/admin/api/collections/work/grant", body: { grantee: { kind: "token", id: "chatgpt" }, dry_run: true } },
       { path: "/admin/api/collections/work/grant", body: { grantee: { kind: "token", id: "chatgpt" }, expected_revision: 7 } },
@@ -2112,14 +2093,18 @@ try {
     await shoot(page, "collections-chats");
   }, { before: () => collections.reset(switchedScenario()) });
   await check("Collections on a 375 px phone: one accordion per collection with 44 px toggles, no sideways scroll", "collections", async (page) => {
+    // The table is offered on a wide screen only; one that was open stays usable when the window narrows.
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.getByRole("button", { name: "Show as a table" }).click();
+    await page.setViewportSize({ width: 375, height: 800 });
     assert.equal(await page.locator(".matrix-table").isVisible(), false);
     const work = page.locator("details.matrix-collection", { hasText: "Work" });
     await work.locator("summary").click();
-    const toggle = work.getByRole("button", { name: "Let chatgpt see Work" });
+    const toggle = work.getByRole("button", { name: "Let chatgpt read Work" });
     await toggle.waitFor();
     const box = (await toggle.boundingBox())!;
     assert.equal(box.height >= 44 && box.width >= 44, true, `toggle is ${box.width}x${box.height}`);
-    assert.equal(await work.getByRole("button", { name: "Stop claude-web seeing Work" }).isVisible(), true);
+    assert.equal(await work.getByRole("button", { name: "Stop claude-web reading Work" }).isVisible(), true);
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     assert.equal(overflow <= 0, true, `page scrolls sideways by ${overflow}px`);
   }, { viewport: { width: 375, height: 800 }, before: () => collections.reset(switchedScenario()) });
@@ -2132,11 +2117,12 @@ try {
     return { tip, pop, text };
   };
   await check("An (i) tip opens on keyboard focus and on click; Escape closes it and keeps focus on the button", "collections", async (page) => {
-    const { tip, pop, text } = await tipParts(page, "About Who sees it");
-    assert.match((await text.textContent()) ?? "", /only chats you tick for it see it/);
+    await page.getByRole("button", { name: "Show as a table" }).click();
+    const { tip, pop, text } = await tipParts(page, "About Which apps read it");
+    assert.match((await text.textContent()) ?? "", /only apps you tick for it read it/);
     assert.equal(await pop.isVisible(), false);
     // Keyboard: Shift+Tab from the next tip lands on this one, which opens.
-    await page.getByRole("button", { name: "About Sources", exact: true }).focus();
+    await page.getByRole("button", { name: /^Which apps read Personal/ }).focus();
     await page.keyboard.press("Shift+Tab");
     assert.equal(await tip.evaluate((el) => el === document.activeElement), true);
     await pop.waitFor({ state: "visible" });
@@ -2162,7 +2148,7 @@ try {
     });
     assert.deepEqual(misses, [], "the (i) tap target is at least 24 x 24 px");
     // Left open for the screenshot, once its fade-in has finished.
-    const open = await tipParts(page, "About Collections");
+    const open = await tipParts(page, "About the boxes");
     await open.tip.click();
     await open.pop.waitFor({ state: "visible" });
     await page.waitForTimeout(300);
@@ -2186,13 +2172,15 @@ try {
   await check("Collections names sources and groups, places a loose source from the banner, and changes who sees one through its preview", "collections", async (page) => {
     // A loose source is placed from the banner, through the access preview.
     automation.reset(scenario());
-    await page.getByRole("button", { name: "Collection and access for inbox: Not in a collection" }).click();
-    await page.getByRole("dialog", { name: "inbox: collection and access" }).getByLabel("Move it to").selectOption("work");
-    await page.getByRole("button", { name: "Show who gains or loses" }).click();
-    await page.getByRole("dialog", { name: "Put inbox in Work?" }).waitFor();
+    await page.getByRole("button", { name: "Choose who can read Inbox" }).click();
+    await page.getByRole("dialog", { name: "Who can read Inbox" }).getByLabel("Same readers as the collection").selectOption("work");
+    await page.getByRole("button", { name: "Show which apps gain or lose" }).click();
+    await page.getByRole("dialog", { name: "Put Inbox in Work?" }).waitFor();
     assert.deepEqual(automation.posts, [{ path: "/admin/api/sources/inbox/place", body: { collection_id: "work", dry_run: true } }]);
     await page.getByRole("button", { name: "Cancel" }).click();
-    // A group grant left from an older brain shows by the group's name and can only be taken away; the change names the group by its id.
+    await page.getByRole("dialog", { name: "Who can read Inbox" }).getByRole("button", { name: "Close", exact: true }).last().click();
+    await page.getByRole("button", { name: "Show as a table" }).click();
+    // A group's access left from an older server shows by the group's name and can only be taken away; the change names the group by its id.
     assert.equal(await page.getByRole("button", { name: /^Let group / }).count(), 0);
     await page.getByRole("button", { name: "Stop group Everyone using Personal" }).click();
     await page.getByRole("dialog", { name: "Stop group Everyone using Personal?" }).waitFor();
@@ -2200,9 +2188,9 @@ try {
     await page.getByRole("button", { name: "Cancel" }).click();
     collections.posts = [];
     // Sources show by name, groups by their display name; switching off waits behind Advanced.
-    await page.getByRole("button", { name: "2 sources in Personal" }).getByText("default, me-mail", { exact: false }).waitFor();
+    await page.getByRole("button", { name: "2 sources in Personal" }).getByText("Main notes, Me mail", { exact: false }).waitFor();
     assert.equal(await page.getByRole("button", { name: "Preview switching off" }).isVisible(), false);
-    await page.getByRole("button", { name: "Who sees Work: Only chats I pick. Change to “Automatic”" }).click();
+    await page.getByRole("button", { name: "Which apps read Work: Only apps I choose. Change to “Automatic”" }).click();
     await page.getByRole("dialog", { name: "Make Work Automatic?" }).waitFor();
     assert.deepEqual(collections.posts.map((x) => x.body), [{ visibility: "open", dry_run: true }]);
   }, { before: () => {
@@ -2226,7 +2214,7 @@ try {
     assert.equal(await apply.isEnabled(), true);
     await page.evaluate(() => (window as unknown as { swapChange(id: string): void }).swapChange("claude-web"));
     // The old preview is gone at once, and Apply waits for the preview of the new change.
-    await dialog.getByText("Checking who gains or loses access…").waitFor();
+    await dialog.getByText("Checking which apps gain or lose access…").waitFor();
     assert.equal(await dialog.getByText("chatgpt", { exact: false }).count(), 0);
     assert.equal(await apply.isDisabled(), true);
     release();
@@ -2242,13 +2230,13 @@ try {
     await page.route("**/admin/api/sources/*/readers*", (route) => route.fulfill({ json: { known: false, unchanged: false, gain: [], lose: [] } }));
     const dialog = page.getByRole("dialog");
     for (const [label, button, enabled] of [
-      ["Only you for docs: on. Turn off", "Turn off", false],
-      ["Open to keys with no list for docs: off. Turn on", "Turn on", false],
-      ["Only you for notes: off. Turn on", "Turn on", true],
-      ["Open to keys with no list for notes: on. Turn off", "Turn off", true],
+      ["Only you for Docs: on. Turn off", "Turn off", false],
+      ["Apps without their own limits can read this for Docs: off. Turn on", "Turn on", false],
+      ["Only you for Notes: off. Turn on", "Turn on", true],
+      ["Apps without their own limits can read this for Notes: on. Turn off", "Turn off", true],
     ] as const) {
       await page.getByRole("button", { name: label, exact: true }).click();
-      await dialog.getByText("could not be worked out", { exact: false }).waitFor();
+      await dialog.getByText("could not work out who reads it", { exact: false }).waitFor();
       assert.equal(await dialog.getByRole("button", { name: button, exact: true }).isEnabled(), enabled, label);
       await dialog.getByRole("button", { name: "Cancel" }).click();
       await dialog.waitFor({ state: "detached" });
@@ -2272,7 +2260,7 @@ try {
         : route.fulfill({ json: { source_id: "notes", owner_only: true } });
     });
     const dialog = page.getByRole("dialog");
-    await page.getByRole("button", { name: "Only you for notes: off. Turn on", exact: true }).click();
+    await page.getByRole("button", { name: "Only you for Notes: off. Turn on", exact: true }).click();
     const save = dialog.getByRole("button", { name: "Turn on", exact: true });
     await dialog.getByText("key-1", { exact: false }).waitFor();
     await save.click();
@@ -2290,25 +2278,92 @@ try {
     await intro.waitFor();
     const lines = await intro.evaluate((el) => el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight));
     assert.ok(lines < 1.5, `the intro runs to ${lines.toFixed(2)} lines`);
-    await page.getByRole("button", { name: "About Who sees it", exact: true }).waitFor();
+    await page.getByRole("button", { name: "Show as a table" }).click();
+    await page.getByRole("button", { name: "About Which apps read it", exact: true }).waitFor();
     for (const moved of [
-      "A collection is a group of your sources, like a shared folder",
-      "Click the sources to list them and move one.",
-      "Tick a box to let a chat see a collection.",
-      "Sees it automatically: the collection is Automatic",
+      "Tick a box to let an app read a collection.",
+      "Reads it by itself: the collection is Automatic",
     ]) {
       const hits = page.getByText(moved, { exact: false });
       assert.equal(await hits.count(), 1, `${moved} is still on the page, in its tip`);
       assert.equal(await hits.isVisible(), false, `${moved} is shown in the layout`);
     }
-    assert.equal(await page.locator(".panel > p.hint").count(), 0, "no explainer paragraph under a panel heading");
-    // Warnings and the legend stay in view.
-    assert.equal(await page.getByText("1 source isn't in any collection", { exact: false }).isVisible(), true);
-    assert.equal(await page.getByText("keys that aren't limited to sources may still see it", { exact: false }).first().isVisible(), true);
+    // The legend stays in view; the warning is on the first view.
     assert.equal(await page.getByRole("list", { name: "What the boxes mean" }).isVisible(), true);
+    await page.getByRole("button", { name: "Back to one sentence at a time" }).click();
+    await page.getByText("1 source waits for you to choose who can read it.", { exact: false }).waitFor();
   }, { before: () => collections.reset(switchedScenario()) });
+  await check("A source kept unread on purpose is not counted as waiting, and the dialog's link to this page closes it", "collections", async (page) => {
+    await page.getByText("1 source waits for you to choose who can read it.", { exact: false }).waitFor();
+    await page.getByRole("button", { name: "Choose who can read Notes" }).click();
+    const dialog = page.getByRole("dialog", { name: "Who can read Notes" });
+    await dialog.getByRole("link", { name: "Who can read what" }).click();
+    await dialog.waitFor({ state: "detached" });
+    await page.getByRole("button", { name: "New collection" }).waitFor();
+  }, { before: () => {
+    const s = switchedScenario();
+    collections.reset({ ...s, collections: [], sources: ["inbox", "notes"].map((id) => ({ id, kind: "other", collection_id: null, also: [] })) });
+    automation.reset({ ...scenario(), unread: { sources: [], private: [{ id: "inbox", kind: "mailbox" }] } });
+  } });
+  await check("A failed check of the sources kept unread on purpose is said, with a way to ask again", "collections", async (page) => {
+    await page.route("**/admin/api/sources/unread", (route) => route.fulfill({ status: 500, json: { error: "internal" } }));
+    await page.reload();
+    await page.getByText("Memrain could not check which sources are read by no app on purpose", { exact: false }).waitFor();
+    await page.getByText("1 source waits for you to choose who can read it.", { exact: false }).waitFor();
+    await page.unroute("**/admin/api/sources/unread");
+    await page.getByRole("button", { name: "Retry" }).click();
+    await page.getByText("1 source waits for you", { exact: false }).waitFor({ state: "detached" });
+  }, { before: () => {
+    collections.reset(switchedScenario());
+    automation.reset({ ...scenario(), unread: { sources: [], private: [{ id: "inbox", kind: "mailbox" }] } });
+  } });
+  await check("A rule saved on Rules is read again together with who reads each source", "access", async (page) => {
+    let reads = 0;
+    page.on("request", (r) => { if (r.url().endsWith("/admin/api/collections")) reads += 1; });
+    await page.route("**/admin/api/sources/*/readers*", (route) => route.fulfill({ json: { known: true, unchanged: false, gain: [], lose: [], fingerprint: "fp" } }));
+    await page.route("**/admin/api/sources/notes/owner-only/on", (route) => route.fulfill({ json: { source_id: "notes", owner_only: true } }));
+    await page.getByRole("button", { name: "Only you for Notes: off. Turn on", exact: true }).click();
+    const before = reads;
+    await page.getByRole("dialog").getByRole("button", { name: "Turn on", exact: true }).click();
+    await page.getByRole("dialog").waitFor({ state: "detached" });
+    for (let i = 0; i < 100 && reads === before; i++) await Bun.sleep(20);
+    assert.equal(reads, before + 1);
+  }, { before: () => team.reset({ ...teamScenario(), sharing: { team_group: "team", groups: [], sources: [
+    { id: "notes", kind: "other", federated: true, archived: false, owner_only: false, holders: [] },
+  ] } }) });
+  await check("Emptying Stay signed in goes back to the server's own time; a typo changes nothing", "security", async (page) => {
+    const days = page.getByRole("spinbutton", { name: "Stay signed in for days" });
+    await days.focus();
+    await page.keyboard.press("ControlOrMeta+a");
+    await page.keyboard.type("e");
+    await days.blur();
+    assert.deepEqual(settingsState.posts, []);
+    // Refused: the old number is back, and leaving the field again asks for nothing.
+    settingsState.failKey = "MEMRAIN_STAY_SIGNED_IN_DAYS";
+    await days.fill("");
+    await days.blur();
+    await page.waitForFunction((el) => (el as HTMLInputElement).value === "5", await days.elementHandle());
+    await days.focus();
+    await days.blur();
+    assert.equal(settingsState.posts.length, 1);
+    settingsState.failKey = "";
+    settingsState.posts.length = 0;
+    await days.fill("31");
+    await days.blur();
+    const range = page.getByText("Choose 1 to 30 days. Nothing was changed.", { exact: true });
+    await range.waitFor();
+    await days.fill("");
+    await days.blur();
+    await page.getByText("Saved: 12 hours after a passkey sign-in.", { exact: false }).waitFor();
+    assert.deepEqual(settingsState.posts, [{ changes: [{ key: "MEMRAIN_STAY_SIGNED_IN_DAYS", value: null, expected_revision: 4 }] }]);
+    await range.waitFor({ state: "detached" });
+    await page.waitForFunction((want) => document.querySelector<HTMLInputElement>("input[type=number]")?.value === want, "");
+  }, { before: () => {
+    resetSettings(true, true);
+    settingsState.over = { MEMRAIN_STAY_SIGNED_IN_DAYS: { value: "5", dbValue: "5", dbRevision: 4, origin: "db" } };
+  } });
   await check("An open (i) tip stays on a 375 px screen and the page never scrolls sideways", "collections", async (page) => {
-    for (const name of ["About Collections", "About the boxes"]) {
+    for (const name of ["About Collections"]) {
       const { tip, pop } = await tipParts(page, name);
       await tip.click();
       await pop.waitFor({ state: "visible" });
@@ -2322,24 +2377,27 @@ try {
     }
   }, { viewport: { width: 375, height: 800 }, before: () => collections.reset(switchedScenario()) });
   await check("Collections offers no way back to per-chat source lists", "collections", async (page) => {
+    await page.getByRole("button", { name: "Show as a table" }).click();
     await page.getByRole("button", { name: "1 source in Work" }).waitFor();
     assert.equal(await page.getByText("switch collections off", { exact: false }).count(), 0);
     assert.equal(await page.getByRole("button", { name: "Preview switching off" }).count(), 0);
     assert.deepEqual(collections.posts, []);
   }, { before: () => collections.reset(switchedScenario()) });
   await check("One collection button shows a Work source's readers by name and offers the move in plain words", "collections", async (page) => {
+    await page.getByRole("button", { name: "Show as a table" }).click();
+    await page.getByRole("row", { name: /Work.*1 and 1 without limits/ }).waitFor();
     await page.getByRole("button", { name: "1 source in Work" }).click();
-    await page.getByRole("button", { name: "Collection and access for work-sharepoint: Work" }).click();
-    const dialog = page.getByRole("dialog", { name: "work-sharepoint: collection and access" });
-    await dialog.getByText("chat, ticked for it", { exact: false }).waitFor();
-    await dialog.getByText("Tom", { exact: true }).waitFor();
-    assert.deepEqual(await dialog.getByLabel("Move it to").locator("option").allTextContents(),
-      ["Choose a collection…", "Personal — Automatic", "Keep it out of every collection (keys not limited to sources may still see it)"]);
+    await page.getByRole("button", { name: "Who can read Work sharepoint: Work. Change" }).click();
+    const dialog = page.getByRole("dialog", { name: "Who can read Work sharepoint" });
+    assert.equal(await dialog.getByRole("checkbox", { name: /^claude-web/ }).isChecked(), true);
+    await dialog.getByText("Give it other readers", { exact: true }).click();
+    assert.deepEqual(await dialog.getByLabel("Same readers as the collection").locator("option").allTextContents(),
+      ["Choose a collection…", "Personal: 2 apps and apps without limits", "No collection: no app reads it through one"]);
     await page.keyboard.press("Escape");
     assert.equal(await page.getByRole("dialog").count(), 0);
   }, { before: () => collections.reset(switchedScenario()) });
   await check("A brain whose sharing can't be read shows a warning, changes nothing and offers no switch", "collections", async (page) => {
-    await page.getByText("Collections can't be shown right now, so nothing here can be changed", { exact: false }).waitFor();
+    await page.getByText("Who can read what can't be shown right now, so nothing here can be changed", { exact: false }).waitFor();
     assert.equal(await page.getByRole("button", { name: "Preview the switch" }).count(), 0);
     assert.equal(await page.getByRole("button", { name: "Switch to collections" }).count(), 0);
     assert.deepEqual(collections.posts, []);
@@ -2510,13 +2568,13 @@ try {
     resetSettings();
     const setup = page.getByRole("region", { name: "Get started" });
     await setup.getByLabel("3 of 6 steps done").waitFor();
-    for (const step of ["Set a daily spending limit", "Connect a source", "Turn on Ask", "Choose where alerts go", "Add a second passkey", "Connect an app"]) {
+    for (const step of ["Set a daily spending limit", "Connect an account", "Turn on Ask", "Choose who hears about problems", "Add a second passkey", "Connect an app"]) {
       await setup.locator(".step-title", { hasText: step }).first().waitFor();
     }
     await setup.getByText("3 accounts connected", { exact: true }).waitFor();
     // The first step left (Ask) is open with its own action; the later ones wait.
     await setup.getByRole("button", { name: "Turn on Ask" }).waitFor();
-    assert.equal(await setup.getByRole("link", { name: "Open Notifications" }).count(), 0);
+    assert.equal(await setup.getByRole("link", { name: "Open Problems" }).count(), 0);
     await shoot(page, "overview-checklist");
   });
   await check("Status names agents, keeps three counts and one spend line, and fits a 375 px phone", "status&tour=1", async (page) => {
@@ -2538,11 +2596,11 @@ try {
   await check("Notifications name each problem in plain words and fit a phone; the add-channel form waits behind its button", "notifications&tour=1", async (page) => {
     await page.getByRole("row", { name: /Account needs a reconnect/ }).waitFor();
     assert.equal(await page.getByRole("columnheader", { name: "Source" }).count(), 0);
-    await page.getByText("Each new notification is also sent to the webhook set on the server.", { exact: true }).waitFor();
+    await page.getByText("Each new problem is also sent to the address set on the server.", { exact: true }).waitFor();
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no sideways scroll");
-    // A webhook alert opens the Connections tab that holds the webhooks, not the account list.
+    // A webhook alert opens the page that holds the webhooks, not the account list.
     const hook = page.getByRole("row", { name: /A webhook keeps failing/ });
-    assert.equal(await hook.getByRole("link", { name: /Open Sources/ }).getAttribute("href"), "#connections/hooks");
+    assert.equal(await hook.getByRole("link", { name: /Open Services/ }).getAttribute("href"), "#services");
   }, { viewport: { width: 375, height: 800 } });
   await check("Notifications keeps the add-channel form behind a button and fits a phone", "notifications&tour=1", async (page) => {
     assert.equal(await page.getByLabel("Webhook URL").count(), 0);
@@ -2551,25 +2609,25 @@ try {
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no sideways scroll");
     await shoot(page, "channels");
   }, { viewport: { width: 375, height: 800 } });
-  await check("Connections opens the tab a notification link names", "connections#connections/hooks", async (page) => {
+  await check("Connected accounts opens the tab a notification link names", "connections#connections/providers", async (page) => {
     automation.reset(scenario());
-    await page.getByRole("tab", { name: "Channels", selected: true }).waitFor();
+    await page.getByRole("tab", { name: "Providers", selected: true }).waitFor();
     // A link on the open page switches the tab too; an unknown parameter leaves it alone.
     await page.evaluate(() => { window.location.hash = "connections/add"; });
     await page.getByRole("tab", { name: "Add account", selected: true }).waitFor();
     await page.evaluate(() => { window.location.hash = "connections/constructor"; });
     await page.getByRole("tab", { name: "Add account", selected: true }).waitFor();
   });
-  await check("Connections ignores an unknown tab parameter", "connections#connections/constructor", async (page) => {
+  await check("Connected accounts ignores an unknown tab parameter", "connections#connections/constructor", async (page) => {
     automation.reset(scenario());
-    await page.getByRole("tab", { name: "Accounts", selected: true }).waitFor();
+    await page.getByRole("tab", { name: "All accounts", selected: true }).waitFor();
   });
   await check("Autonomy lists the budget and every cap with origin and restart tag", "autonomy", async (page) => {
     automation.reset(scenario());
     const caps = page.getByRole("region", { name: "Spending limits" });
     await caps.getByText("Most Memrain may spend on AI a day (USD)", { exact: true }).waitFor();
     await caps.getByText("Sync connected accounts: most it may spend a day (USD)", { exact: true }).waitFor();
-    await caps.getByText("Set on the server", { exact: true }).waitFor();
+    await caps.getByText("Fixed by the server; cannot be changed here", { exact: true }).waitFor();
     assert.equal(await caps.getByText("Changed here", { exact: true }).count(), 1);
     assert.equal(await caps.locator(".setting-origin", { hasText: "Default" }).count(), 0, "the default needs no word");
     assert.ok(await caps.getByText("applies after a restart", { exact: true }).count() >= 2);
@@ -2633,7 +2691,7 @@ try {
     await page.getByRole("heading", { level: 1, name: "Health alerts" }).waitFor();
     await page.evaluate(() => { window.location.hash = "#features/no-such-feature"; });
     await page.getByRole("heading", { level: 1, name: /^Features/ }).waitFor();
-  }, { before: () => { resetSettings(true, true); settingsState.over = { MEMRAIN_DIGEST_ADVICE: ON }; automation.reset(scenario()); } });
+  }, { before: () => { resetSettings(true, true); settingsState.over = { MEMRAIN_DIGEST_ADVICE: ON, MEMRAIN_DAEMONS: ON }; automation.reset(scenario()); } });
   await check("Feature pages: every setting is there, saves its own key, links to its row in Settings, and fits a phone", "features&tour=1", async (page) => {
     await page.getByRole("heading", { name: "Your day" }).waitFor();
     let clicked = 0;
@@ -2843,7 +2901,7 @@ try {
   }, { before: () => { resetSettings(false, true); automation.reset(scenario()); } });
   await check("Features: a value the server environment sets is read-only and names where it comes from", "features", async (page) => {
     const card = (name: string) => featureCard(page, name);
-    await card("Morning digest").getByText("Set on the server", { exact: true }).waitFor();
+    await card("Morning digest").getByText("Fixed by the server; cannot be changed here", { exact: true }).waitFor();
     assert.equal(await card("Morning digest").getByRole("button", { name: "Morning digest", exact: true }).isDisabled(), true);
     // Upkeep has no switch here: the card says it always runs instead of showing a dead button.
     await card("Regular upkeep").getByText("Always on", { exact: true }).waitFor();
@@ -2908,9 +2966,11 @@ try {
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no sideways scroll");
     await shoot(page, "connect-app-oauth");
   });
-  await check("Jobs with no recent job says what starts one and links to the next step", "jobs", async (page) => {
-    await page.getByText("No jobs yet. They start when an app saves text or a source syncs.", { exact: false }).waitFor();
-    assert.equal(await page.getByRole("link", { name: "Connect a source" }).getAttribute("href"), "#connections");
+  await check("Tasks with no run yet says what starts one and links to the next step", "jobs", async (page) => {
+    await page.route("**/admin/api/jobs/watch*", (r) => r.fulfill({ json: { counts: [], recent: [], kinds: [] } }));
+    await page.reload();
+    await page.getByText("Nothing has run yet. Work starts when an app saves something or an account is read.", { exact: false }).waitFor();
+    assert.equal(await page.getByRole("link", { name: "Connect an account" }).getAttribute("href"), "#connections");
   });
   await check("Approvals with nothing held says so", "approvals", async (page) => {
     automation.reset(scenario());
@@ -2920,9 +2980,9 @@ try {
     const needs = page.getByRole("region", { name: "Needs you" });
     const row = (text: string, link: string) => needs.getByRole("listitem").filter({ hasText: text }).getByRole("link", { name: link, exact: true });
     assert.equal(await row("3 changes wait for your approval", "Review").getAttribute("href"), "#approvals");
-    assert.equal(await row("3 open alerts, 2 new", "Open alerts").getAttribute("href"), "#notifications");
+    assert.equal(await row("3 open problems, 2 new", "Open Problems").getAttribute("href"), "#notifications");
     assert.equal(await row("claude-web has used 85% of its daily limit", "Open Spend").getAttribute("href"), "#spend");
-    assert.equal(await row("1 app loses access within 7 days", "Open Connect an app").getAttribute("href"), "#agents");
+    assert.equal(await row("1 app loses access within 7 days", "Open Apps").getAttribute("href"), "#agents");
     // While the checklist is on Home it lists the steps itself; once dismissed, Needs you keeps them in view.
     assert.equal(await needs.getByText("3 setup steps left").count(), 0);
     const spend = page.getByRole("region", { name: "Spend this month" });
@@ -2958,7 +3018,7 @@ try {
     assert.equal(await said.count(), 0);
   }, { before: () => automation.reset(scenario()) });
   await check("Home on a 375 px phone keeps every row and button on screen", "overview&tour=1", async (page) => {
-    await page.getByRole("region", { name: "Needs you" }).getByRole("link", { name: "Open alerts" }).waitFor();
+    await page.getByRole("region", { name: "Needs you" }).getByRole("link", { name: "Open Problems" }).waitFor();
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no sideways scroll");
   }, { before: () => automation.reset(scenario()), viewport: { width: 375, height: 800 } });
   // Value: protects=the request log's filter; fails_when=a slow answer for the filter before replaces the newer one.
@@ -2983,26 +3043,40 @@ try {
     await page.waitForTimeout(100);
     assert.equal(await page.getByRole("rowheader", { name: "first-app" }).count(), 0);
   }, { realClock: true });
-  await check("The sidebar has eleven items, and every old address opens its page under the right item and tab", "app#overview", async (page) => {
+  // The menu of one person's Memrain: their own pages first, then the server's.
+  const MENU = [
+    ["Mine", ["Home", "Ask", "Library", "To review", "My settings"]],
+    ["This server", ["Connected accounts", "Apps", "Who can read what", "Features", "Spend", "System"]],
+  ];
+  const menuOf = (nav: Locator) => nav.getByRole("group").evaluateAll((els) => els.map((g) => [g.getAttribute("aria-label"), [...g.querySelectorAll(".nav-label")].map((l) => l.textContent)]));
+  await check("The menu has two headings with their items, on a wide screen and on a phone, and every old address opens its page", "app#overview", async (page) => {
     const nav = page.getByRole("navigation", { name: "Main" });
     await nav.getByRole("link", { name: "Home", exact: true }).waitFor();
-    assert.deepEqual(await nav.locator(".nav-item .nav-label").allTextContents(), [
-      "Home", "My settings", "Ask", "Library", "Sources", "Features", "Spend", "Activity", "Sharing", "Connect an app", "Settings",
-    ]);
+    assert.deepEqual(await menuOf(nav), MENU);
+    for (const title of ["Mine", "This server"]) assert.equal(await nav.getByText(title, { exact: true }).isVisible(), true, title);
     // The unread count is read out as words, not as a bare number after the label.
-    await nav.getByRole("link", { name: "Activity 2 unread", exact: true }).waitFor();
+    await nav.getByRole("link", { name: "System 2 new", exact: true }).waitFor();
+    if (shots !== "") await page.screenshot({ path: join(shots, "menu.png") });
     const current = async () => nav.locator("[aria-current] .nav-label").textContent();
     for (const [hash, item, tab, heading] of [
-      ["jobs", "Activity", "Jobs", "Jobs"], ["log", "Activity", "Request log", "Request log"],
-      ["calibration", "Activity", "Calibration", "Calibration"], ["labelling", "Activity", "Labelling", "Labelling"],
-      ["autonomy", "Activity", "Background tasks", "Background tasks"], ["approvals", "Activity", "Approvals", null],
-      ["activity", "Activity", "Status", "Status"], ["notifications/2", "Activity", "Notifications", null],
-      ["office", "Activity", "Office", "Office"], ["search", "Library", "Search", "Search"], ["library", "Library", "Search", "Search"],
-      ["page/notes%2Fhistory", "Library", "Pages", null], ["timeline", "Library", "Timeline", "Timeline"],
-      ["people", "Sharing", "Access", null], ["collections", "Sharing", "Collections", null],
-      ["security", "Settings", "Security", null], ["setup", "Settings", "Setup guide", "Setup guide"], ["glossary", "Settings", "Glossary", "Glossary"],
-      ["settings", "Settings", "All settings", null], ["connections/hooks", "Sources", null, "Sources"], ["agents", "Connect an app", null, "Connect an app"],
-      ["me", "My settings", null, "My settings"], ["features/digest", "Features", null, "Morning digest"], ["dashboard", "Home", null, "Home"], ["no-such-page", "Home", null, "Home"],
+      ["jobs", "System", "Tasks", "Tasks"], ["log", "System", "Calls by apps", "Calls by apps"],
+      ["calibration", "System", "Calibration", "Calibration"], ["labelling", "System", "Labelling", "Labelling"],
+      ["autonomy", "System", "Tasks", "Tasks"], ["tasks", "System", "Tasks", "Tasks"], ["approvals", "To review", null, "To review"],
+      ["digest/item/AAAAAAAAAAAAAAAA", "To review", null, null],
+      ["activity", "System", "Status", "Status"], ["status", "System", "Status", "Status"], ["system", "System", "Status", "Status"],
+      ["notifications/2", "System", "Problems", "Problems"], ["problems", "System", "Problems", "Problems"],
+      ["office", "System", "Office", "Office"], ["search", "Library", "Search", "Search"], ["library", "Library", "Search", "Search"],
+      ["pages", "Library", "Pages", "Pages"], ["page/notes%2Fhistory", "Library", "Pages", null],
+      ["graph", "Library", "Graph", "Graph"], ["timeline", "Library", "Timeline", "Timeline"], ["ask", "Ask", null, null],
+      ["collections", "Who can read what", "Who can read what", "Who can read what"], ["access", "Who can read what", "Rules", "Rules"],
+      ["people", "Who can read what", "Rules", "Rules"], ["sharing", "Who can read what", "Rules", "Rules"],
+      ["security", "System", "Security", "Security"], ["settings", "System", "All settings", "All settings"],
+      ["services", "System", "Services", "Services"], ["connections/hooks", "System", "Services", "Services"],
+      ["connections", "Connected accounts", null, "Connected accounts"], ["sources", "Connected accounts", null, "Connected accounts"],
+      ["agents", "Apps", null, "Apps"], ["spend", "Spend", null, "Spend"], ["me", "My settings", null, "My settings"],
+      ["features", "Features", null, "Features"], ["features/digest", "Features", null, "Morning digest"],
+      ["setup", "Home", null, "Home"], ["help", "Home", null, "Home"], ["home", "Home", null, "Home"], ["dashboard", "Home", null, "Home"],
+      ["members", "Home", null, "Home"], ["no-such-page", "Home", null, "Home"],
     ] as const) {
       await page.evaluate((h) => { window.location.hash = h; }, hash);
       await page.waitForFunction((want) => document.querySelector('nav[aria-label="Main"] [aria-current] .nav-label')?.textContent === want, item);
@@ -3011,25 +3085,37 @@ try {
       if (tab === null) assert.equal(await sub.count(), 0, `${hash}: no tabs`);
       else assert.equal(await sub.locator('[aria-current="page"] .nav-label').textContent(), tab, hash);
       // The sidebar link is the page itself only on the item's first tab.
-      const first = tab === null || ["Status", "Search", "Access", "All settings"].includes(tab);
+      const first = tab === null || ["Status", "Search", "Who can read what"].includes(tab);
       assert.equal(await nav.locator("[aria-current]").getAttribute("aria-current"), first ? "page" : "true", hash);
       if (heading !== null) await page.locator("main h1").filter({ hasText: heading }).first().waitFor();
     }
-    // A notification's deep link opens it on the Notifications tab, the way the server writes it.
+    // A notification's deep link opens it on the Problems tab, the way the server writes it.
     await page.evaluate(() => { window.location.hash = "notifications/2"; });
     await page.getByRole("row", { name: /2 embed jobs failed/ }).waitFor();
-    // A tab bar links to its pages; the Activity item opens the first one.
-    assert.equal(await nav.getByRole("link", { name: /^Activity/ }).getAttribute("href"), "#activity");
-    // On a phone the tab row wraps, and a page from its More group shows as the open tab.
+    // A tab bar links to its pages; the System item opens the first one.
+    assert.equal(await nav.getByRole("link", { name: /^System/ }).getAttribute("href"), "#activity");
+    if (shots !== "") await page.screenshot({ path: join(shots, "nav-system.png"), fullPage: true });
+    // The glossary is no item of the menu; its link stands at the foot.
+    await page.evaluate(() => { window.location.hash = "glossary"; });
+    await page.locator("main h1").filter({ hasText: "Glossary" }).waitFor();
+    assert.equal(await page.locator('.nav-item[aria-current="page"]').textContent(), "Glossary");
+    // On a phone one picker names the open page and opens another.
     await page.setViewportSize({ width: 375, height: 800 });
     await page.evaluate(() => { window.location.hash = "labelling"; });
-    const open = page.locator('nav.subnav [aria-current="page"]');
-    await page.waitForFunction(() => document.querySelector('nav.subnav [aria-current="page"]')?.textContent === "Labelling");
-    const box = await open.boundingBox();
-    assert.ok(box !== null && box.x >= 0 && box.x + box.width <= 375, `the open tab is on screen: ${JSON.stringify(box)}`);
+    const picker = page.getByRole("combobox", { name: "Section" });
+    await picker.waitFor();
+    assert.equal(await picker.inputValue(), "#labelling");
+    assert.equal(await page.locator("nav.subnav").isVisible(), false);
+    await picker.selectOption({ label: "Status" });
+    await page.locator("main h1").filter({ hasText: "Status" }).waitFor();
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no sideways scroll");
-    await page.setViewportSize({ width: 1280, height: 900 });
-    await shoot(page, "nav-activity");
+    await shoot(page, "nav-system-phone");
+    // The phone's drawer holds the same two parts.
+    await page.getByRole("button", { name: "Open navigation" }).click();
+    await nav.getByText("This server", { exact: true }).waitFor();
+    assert.deepEqual(await menuOf(nav), MENU);
+    await page.waitForTimeout(300);
+    if (shots !== "") await page.screenshot({ path: join(shots, "menu-phone.png") });
   }, { noWebGL: true, before: () => { resetSettings(); automation.reset(scenario()); } });
   await check("Your publications tests a feed before adding it, shows feeds with their token hidden, and reads them now", "publications", async (page) => {
     await page.getByText("https://blog.example.com/feed?key=…").waitFor();
@@ -3098,7 +3184,7 @@ try {
     await page.getByRole("button", { name: "Close navigation" }).click();
     await menuFocused();
     await menu.click();
-    await nav.getByRole("link", { name: "Settings", exact: true }).click();
+    await nav.getByRole("link", { name: "Spend", exact: true }).click();
     await page.getByRole("main").getByRole("heading", { level: 1 }).first().waitFor();
     await menuFocused();
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no sideways scroll");
@@ -3247,7 +3333,7 @@ try {
   }, { before: resetSettings });
   await check("One table row is one row: its name has the same line above it and the same size as its other cells", "credentials&tour=1", async (page) => {
     const line = (el: Element) => { const s = getComputedStyle(el); return [s.borderTopWidth, s.borderTopStyle, s.paddingTop, s.fontSize]; };
-    const row = page.locator("tbody tr").first();
+    const row = page.locator("tbody tr").filter({ has: page.locator("th[scope=row]") }).filter({ has: page.locator("td") }).first();
     await row.waitFor();
     assert.deepEqual(await row.locator("th").evaluate(line), await row.locator("td").first().evaluate(line));
   });
@@ -3269,44 +3355,45 @@ try {
     assert.ok((await fold.boundingBox())!.height >= 44);
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no sideways scroll");
   }, { viewport: PHONE, before: resetSettings });
-  const fiftyOne = () => Array.from({ length: 51 }, (_, i) => ({ id: `t-${i + 1}`, title: `Question ${i + 1}` }));
-  await check("Page tabs stand above the title on every page, and rare pages wait under More", "app#access", async (page) => {
-    for (const [hash, h1] of [["access", "Access"], ["search", "Search"], ["connections", "Sources"], ["activity", "Status"]] as const) {
+  await check("Page tabs stand above the title on every page, and System's stand under their headings", "app#access", async (page) => {
+    for (const [hash, h1] of [["access", "Rules"], ["search", "Search"], ["activity", "Status"]] as const) {
       await page.evaluate((h) => { window.location.hash = h; }, hash);
       const title = page.locator("main h1").filter({ hasText: h1 }).first();
       await title.waitFor();
-      const tabs = await page.locator("nav.subnav, .tabs-page").first().boundingBox();
+      const tabs = await page.locator("nav.subnav").first().boundingBox();
       const head = await title.boundingBox();
       assert.ok(tabs !== null && head !== null && tabs.y + tabs.height <= head.y, `${hash}: tabs above the title`);
     }
     const sub = page.locator("nav.subnav");
-    assert.equal(await sub.getByRole("link", { name: "Jobs", exact: true }).isVisible(), false);
-    await sub.getByRole("button", { name: "More" }).click();
-    await sub.getByRole("link", { name: "Jobs", exact: true }).click();
-    await page.locator("main h1").filter({ hasText: "Jobs" }).waitFor();
-    await sub.locator('[aria-current="page"]').getByText("Jobs", { exact: true }).waitFor();
-  }, { before: () => { resetSettings(); busyBrain(); } });
+    assert.deepEqual(await sub.getByRole("group").evaluateAll((els) => els.map((e) => e.getAttribute("aria-label"))), ["Is it working", "Set up", "For experts"]);
+    await sub.getByRole("group", { name: "Is it working" }).getByRole("link", { name: "Tasks", exact: true }).click();
+    await page.locator("main h1").filter({ hasText: "Tasks" }).waitFor();
+    await sub.locator('[aria-current="page"]').getByText("Tasks", { exact: true }).waitFor();
+  }, { before: () => { resetSettings(); busyBrain() } });
 
+  await (await import("./ui-admin-s.ts")).adminSystemChecks(check, shots);
+  await (await import("./ui-admin-p.ts")).adminReadersChecks(check, shots);
+  await (await import("./ui-admin-c.ts")).adminCChecks(check, shots, (budget, features, over = {}) => { resetSettings(budget, features); settingsState.over = over; return settingsState.posts; });
   // The page tour: every admin page on a busier brain loads without an error, and UI_SHOTS keeps a picture of each.
   const TOUR: Array<[string, string, string, ((page: Page) => Promise<void>)?]> = [
     ["home", "overview", "Home"],
     ["status", "status", "Status"],
-    ["connections", "connections", "Sources"],
-    ["connections-move", "connections", "Sources", async (page) => {
-      await page.getByRole("button", { name: /^Collection and access for owner@contoso\.example\.test: Work/ }).first().click();
+    ["connections", "connections", "Connected accounts"],
+    ["connections-move", "connections", "Connected accounts", async (page) => {
+      await page.getByRole("button", { name: /^Who can read owner@contoso\.example\.test: Work/ }).first().click();
       await page.getByRole("dialog").waitFor();
     }],
-    ["connections-manage", "connections", "Sources", async (page) => {
+    ["connections-manage", "connections", "Connected accounts", async (page) => {
       await manage(page, "acme-org");
     }],
-    ["collections", "collections", "Collections"],
-    ["access", "access", "Access"],
-    ["agents", "agents", "Connect an app"],
+    ["collections", "collections", "Who can read what"],
+    ["access", "access", "Rules"],
+    ["agents", "agents", "Apps"],
     ["grant", "grant", "Permissions"],
-    ["notifications", "notifications", "Notifications"],
-    ["autonomy", "autonomy", "Background tasks"],
-    ["approvals", "approvals", "Approvals"],
-    ["settings", "settings", "Settings"],
+    ["notifications", "notifications", "Problems"],
+    ["autonomy", "autonomy", "Tasks"],
+    ["approvals", "approvals", "To review"],
+    ["settings", "settings", "All settings"],
   ];
   await check("Sources counts the accounts that need you in the whole list and shows them on request", "connections", async (page) => {
     const st = scenario();
@@ -3321,10 +3408,10 @@ try {
     assert.equal(await page.getByText("late@example.test").count(), 0);
     await page.getByRole("button", { name: "Show them" }).click();
     await page.getByText("late@example.test").waitFor();
-    assert.equal(await page.locator(".account-row").count(), 1);
+    assert.equal(await page.locator(".account-entry").count(), 1);
     await page.getByRole("button", { name: "Load more" }).click();
     await page.getByText("later@example.test").waitFor();
-    assert.equal(await page.locator(".account-row").count(), 2, "the waiting list pages too");
+    assert.equal(await page.locator(".account-entry").count(), 2, "the waiting list pages too");
     await page.getByRole("button", { name: "Show all accounts" }).click();
     await page.getByRole("button", { name: "Load more" }).waitFor();
     // Typing a search keeps the cursor in the field while each answer loads.
@@ -3333,24 +3420,44 @@ try {
     await find.pressSequentially("acme", { delay: 1 });
     await page.clock.runFor(400);
     await asked;
-    await page.locator(".account-row").first().waitFor();
+    await page.locator(".account-entry").first().waitFor();
     assert.equal(await find.evaluate((el) => el === document.activeElement), true, "the search field lost the cursor");
   });
   await check("Connections on a 375 px phone: one line per account, problems first, details only under Manage, no sideways scroll", "connections&tour=1", async (page) => {
     await page.getByText("1 account needs you", { exact: false }).waitFor();
     // The account that needs a reconnect leads its owner's list.
-    assert.equal(await page.locator(".account-row .account-name").first().textContent(), "shared@example.test");
+    assert.equal(await page.locator(".account-entry .account-name").first().textContent(), "shared@example.test");
     assert.equal(await page.getByRole("button", { name: "Disconnect acme-org" }).count(), 0);
     assert.equal(await page.locator(".account-meta").count(), 0);
     await beside(page.locator(".account-name", { hasText: "acme-org" }).first(), page.getByRole("button", { name: "Manage acme-org" }));
     await manage(page, "acme-org");
     await page.getByRole("button", { name: "Disconnect acme-org" }).waitFor();
-    for (const target of [page.getByRole("button", { name: "Manage acme-org" }), page.getByRole("button", { name: /^Collection and access for acme-org/ })]) {
+    for (const target of [page.getByRole("button", { name: "Manage acme-org" }), page.getByRole("button", { name: /^Who can read acme-org/ })]) {
       const box = await target.boundingBox();
       assert.ok((box?.height ?? 0) >= 44, `a 44px target on a phone, got ${box?.height}`);
     }
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), "no sideways scroll");
   }, { before: busyBrain, viewport: { width: 375, height: 800 } });
+  // Every page of the menu opens under its own name, fits a phone and speaks to one person.
+  for (const { label, tabs } of NAV) {
+    for (const tab of tabs) {
+      await check(`Tour of the menu: ${label}, ${tab.label}`, `app#${tab.name}`, async (page) => {
+        if (tab.name !== "ask") await page.locator("main h1").filter({ hasText: tab.label }).first().waitFor();
+        await page.waitForTimeout(400);
+        // innerText leaves out what is not drawn, so the (i) texts and closed parts are read as well.
+        const said = `${await page.locator("body").innerText()} ${await page.locator("body").evaluate((b) => b.textContent ?? "")}`;
+        assert.doesNotMatch(said, /organisation|everyday panel|\/app\b|\bMembers\b|\bGroups\b/);
+        assert.equal(await page.locator('a[href^="/app"]').count(), 0);
+        for (const size of [{ width: 1280, height: 900 }, { width: 375, height: 800 }]) {
+          await page.setViewportSize(size);
+          await page.waitForTimeout(100);
+          const wide = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+          assert.ok(wide <= 0, `scrolls ${wide}px sideways at ${size.width}`);
+          if (shots !== "") await page.screenshot({ path: join(shots, `menu-${tab.name}-${size.width}.png`), fullPage: true });
+        }
+      }, { noWebGL: true, before: () => { resetSettings(true, true); busyBrain(); } });
+    }
+  }
   for (const [name, view, heading, act] of TOUR) {
     await check(`Tour: ${name} loads on a busy brain`, `${view}&tour=1`, async (page) => {
       await page.getByRole("heading", { name: heading }).first().waitFor();

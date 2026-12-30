@@ -25,7 +25,7 @@ Every user-facing document, one line each. New here? Read
 
 | Doc | What is in it |
 |---|---|
-| [CHAT.md](./CHAT.md) | The admin Ask chat: turning it on, money, privacy, HTTP API |
+| [CHAT.md](./CHAT.md) | The Ask chat: turning it on, money, privacy, HTTP API |
 | [TRANSCRIPTS.md](./TRANSCRIPTS.md) | Importing ChatGPT, Claude, Codex and Claude Code history |
 | [NOTIFICATIONS.md](./NOTIFICATIONS.md) | What each notification and health alert means; sending them to Telegram, Slack, Teams, Google Chat or a webhook |
 | [DIGEST.md](./DIGEST.md) | The morning digest on Telegram, Slack, Teams, Google Chat or by email, and acting on its items |

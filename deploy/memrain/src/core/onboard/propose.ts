@@ -178,7 +178,7 @@ export async function proposeJobs(
     jobs,
     quiet,
     declined,
-    ...(jobs.length === 0 ? { empty: { fix: "No open loops in the window. Connect a mailbox in the admin panel (Sources), let it sync, then ask again." } } : {}),
+    ...(jobs.length === 0 ? { empty: { fix: "No open loops in the window. Connect a mailbox (Connected accounts in the admin panel), let it sync, then ask again." } } : {}),
   };
 }
 

@@ -9,8 +9,8 @@ import { CopyField } from "./CopyField.tsx";
 import { Dialog } from "./Dialog.tsx";
 import { InfoTip } from "./InfoTip.tsx";
 
-// "Add an app" and "Create a key": the two ways to let something new into the
-// brain. Both ask in plain words, keep their errors inside the dialog, and show
+// "Add an app" and "Create a key": the two ways to let something new into
+// Memrain. Both ask in plain words, keep their errors inside the dialog, and show
 // the new secret once, with the setup for the app it was made for.
 
 export interface SourceChoice { id: string; name: string }

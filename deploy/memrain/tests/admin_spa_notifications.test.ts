@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import { buildHash, parseHash } from "../admin/src/lib/route.ts";
-import { actionPage, actionParam, badgeText, kindLabel, linkedNotificationId } from "../admin/src/lib/notifications.ts";
+import { actionLink, badgeText, kindLabel, linkedNotificationId } from "../admin/src/lib/notifications.ts";
 import { NOTIFICATION_KINDS, notificationLink } from "../src/core/notifications/store.ts";
 
 describe("notifications route", () => {
@@ -46,30 +46,33 @@ describe("kindLabel", () => {
   });
 });
 
-describe("actionPage", () => {
-  it("sends each kind to the admin page where its action lives", () => {
-    expect(actionPage("needs_reconnect")).toBe("connections");
-    expect(actionPage("deletions_held")).toBe("connections");
-    expect(actionPage("items_held")).toBe("connections");
-    expect(actionPage("write_gate_hold")).toBe("approvals");
-    expect(actionPage("spend_path_paused")).toBe("autonomy");
-    expect(actionPage("daemon_auto_paused")).toBe("autonomy");
-    expect(actionPage("oauth_client_rejected")).toBe("connections");
-    expect(actionPage("webhook_failing")).toBe("connections");
-    expect(actionPage("connector_stalled")).toBe("connections");
-    expect(actionPage("telegram_webhook_lost")).toBe("connections");
-    expect(actionPage("jobs_failing")).toBe("jobs");
-    // The form that saves a new secret is on the Add account tab.
-    expect([actionPage("client_secret_ending"), actionParam("client_secret_ending")]).toEqual(["connections", "add"]);
-    // A full disk is fixed on the host, not in the admin.
-    expect(actionPage("disk_low")).toBeNull();
-    for (const k of NOTIFICATION_KINDS.filter(k => k !== "disk_low")) {
-      const page = actionPage(k)!;
-      expect(parseHash(buildHash({ name: page, param: null })).name).toBe(page);
+describe("actionLink", () => {
+  const link = (kind: string) => actionLink(kind)?.href ?? null;
+
+  it("sends each problem to the page that holds its fix", () => {
+    for (const k of ["needs_reconnect", "deletions_held", "items_held", "access_ending", "connector_stalled", "source_unread"]) expect(link(k)).toBe("#connections");
+    expect(link("spend_path_paused")).toBe("#autonomy");
+    expect(link("daemon_auto_paused")).toBe("#autonomy");
+    expect(link("jobs_failing")).toBe("#jobs");
+    expect(link("telegram_webhook_lost")).toBe("#services");
+    expect(link("webhook_failing")).toBe("#services");
+    expect(link("write_gate_hold")).toBe("#approvals");
+    expect(link("email_bouncing")).toBe("#me");
+    expect(link("oauth_client_rejected")).toBe("#connections/providers");
+    expect(link("client_secret_ending")).toBe("#connections/providers");
+  });
+
+  it("knows a page, by its name in the menu, for every kind the server can send but a full disk", () => {
+    // A full disk is fixed on the server itself.
+    expect(link("disk_low")).toBeNull();
+    for (const k of NOTIFICATION_KINDS.filter((x) => x !== "disk_low")) {
+      const l = actionLink(k)!;
+      expect(l.page).toMatch(/^[A-Z]/);
+      expect(buildHash(parseHash(l.href))).toBe(l.href);
     }
   });
 
   it("has no page for a kind it does not know", () => {
-    expect(actionPage("something_new")).toBeNull();
+    expect(link("something_new")).toBeNull();
   });
 });

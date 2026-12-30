@@ -101,12 +101,12 @@ export function FactsPanel({ account: a, onClose, onSaved }: {
       )}
       {never === null && !view.extraction_on && (
         <div className="notice" role="status">
-          Fact extraction is switched off for the whole brain, so nothing is read yet even when this account is on.
+          Fact extraction is switched off for the whole of Memrain, so nothing is read yet even when this account is on.
         </div>
       )}
       {view.member_owned && (
         <div className="notice" role="status">
-          A member connected this account. Whether its pages are read for facts is that member's choice, so it is not
+          Somebody else connected this account. Whether its pages are read for facts is their choice, so it is not
           turned on from here{view.facts_extraction ? "; you can turn it off" : ""}.
         </div>
       )}

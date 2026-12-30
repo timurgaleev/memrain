@@ -108,7 +108,7 @@ export function LabellingPage() {
               (<span className="mono">evalCapture.enabled</span>).
             </InfoTip>
           </h1>
-          <PageIntro>Tell the brain which pages answer a real search, so it can check that search stays good.</PageIntro>
+          <PageIntro>For whoever looks after the quality of search: say which pages answer a real search, and Memrain checks every night that they still come first.</PageIntro>
         </div>
       </div>
 

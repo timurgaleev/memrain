@@ -42,10 +42,10 @@ shares or deletes a file. Every request it sends to Drive is a read.
   then, unchanged.
   Each run counts them as `skipped`, and the reason stays on the account's
   item (`skipped: <code>: <reason>`).
-- **Held with a reason**, one held item each on the account (the Sources
-  page counts them): a damaged file, an extraction that ran out of time, and
-  a refusal by Google; these are tried again. A file that had a page and
-  turns unreadable for one of the reasons above is held too, and keeps its
+- **Held with a reason**, one held item each on the account (the
+  **Connected accounts** page counts them): a damaged file, an extraction that ran
+  out of time, and a refusal by Google; these are tried again. A file that had a
+  page and turns unreadable for one of the reasons above is held too, and keeps its
   page.
 - **Deletions.** A file you move to the bin is soft-deleted from the brain
   (recoverable with `page_restore` until the purge); many at once are
@@ -128,13 +128,14 @@ app is External and in Testing.
 docker exec deploy-memrain-1 bun run src/cli.ts sources register my-drive --kind drive --path-prefix drive/
 ```
 
-The Sources page only offers sources of the kind a service writes into,
-so Drive has nowhere to go without one. The `drive` kind needs migration 203.
+The form only offers sources of the kind a service writes into, so Drive has
+nowhere to go without one. The `drive` kind needs migration 203.
 
 ### 4. Connect and turn sync on
 
-1. On the **Sources** page, pick the drive source under **Into source**,
-   tick **drive** and choose **Connect Google**.
+1. Open **Connected accounts**, tab **Add account**.
+   In the **Google** panel choose **Google Drive**, pick the drive source under
+   **Save into** and choose **Connect Google**.
 2. Sign in with the test user and allow read access to Drive.
 3. Choose **Finish connecting**, then **Turn sync on**. Nothing is read
    before that.
@@ -161,10 +162,10 @@ starts over three times in a row without getting further, the run ends with
 
 By default the account reads every shared drive it is a member of, including
 ones added later. To read only some, choose **Shared drives** on the Drive
-account on the **Sources** page. The list is what Google's `drives.list`
-returns with the account's own access, up to 200 drives. Pick **Only the
-ticked shared drives**, tick the ones to read and choose **Save shared
-drives**:
+account, under **Manage** on **Connected accounts**. The
+list is what Google's `drives.list` returns with the account's own access, up to
+200 drives. Pick **Only the ticked shared drives**, tick the ones to read and
+choose **Save shared drives**:
 
 - **Every shared drive** (the default): no list is saved, and new shared
   drives are read as the account joins them.
@@ -186,7 +187,7 @@ stay in the brain or are removed
 
 ### Leave folders out (optional)
 
-Choose **Folders** on the Drive account to browse the folder tree from My
+Choose **Folders to leave out** on the Drive account to browse the folder tree from My
 Drive and tick **Don't index** on up to 200 folders (setting
 `drive_excluded_folders`). A file is left out when every folder it sits in lies
 under a ticked one; a file also placed in a folder that is read stays. While
@@ -215,7 +216,7 @@ Disconnecting revokes the token at Google, and Google revokes a grant as a
 whole: a Calendar or Gmail of the same Google account connected with the same
 client turns `needs_reconnect` too ([GOOGLE.md](./GOOGLE.md#disconnecting)).
 Pages already synced stay in the brain unless you also delete the account's
-data from the Sources page.
+data (**Delete its data…**).
 
 ## Verification
 

@@ -90,7 +90,7 @@ export async function checkConnectorHealth(engine: Engine, now: number = Date.no
   const runs = states.filter((s) => s.last_run !== null || s.refused.length > 0);
   const today = new Date(now).toISOString().slice(0, 10);
   const secrets = (await endingSecrets(engine, new Date(now))).map((s) =>
-    `${s.provider}: the OAuth app's client secret ${s.ends_on > today ? "ends" : "ended"} on ${s.ends_on}; save a new one on the Sources page`);
+    `${s.provider}: the OAuth app's client secret ${s.ends_on > today ? "ends" : "ended"} on ${s.ends_on}; save a new one on Connected accounts, under Providers`);
   const notices = [...secrets, ...noticeProblems(await listOpenNotices(engine))];
   const accounts = await listAccountStatus(engine, now);
   if (runs.length === 0 && notices.length === 0 && accounts.length === 0) {

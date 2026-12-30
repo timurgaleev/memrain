@@ -17,9 +17,8 @@ attachment's name, type and size, nothing more).
   uses the same Google Cloud project and the same client as Google Calendar;
   you do not need a second one. If you have not set up Calendar, follow those
   steps first and skip its step 7.
-- A source of kind `mailbox` (step 3 below). The Sources page only offers
-  sources of the kind a service writes into, so Gmail has nowhere to go
-  without one.
+- A source of kind `mailbox` (step 3 below). The form only offers sources of
+  the kind a service writes into, so Gmail has nowhere to go without one.
 
 ## What Memrain asks for
 
@@ -101,14 +100,15 @@ Check that `before` and `after` differ only by `me-mail`: a source missing from
 `after` is one the token would stop reading (your calendar, say). Then run the
 same command without `--dry-run`.
 
-Reload the Sources page after registering, so it lists the new source.
+Reload the **Connected accounts** page after registering, so it lists the new source.
 
 ### 4. Connect Gmail
 
-1. On the **Sources** page, in the **Google** panel, choose **Gmail**
-   under **Read**. **Google Calendar** and **Gmail** are a single choice: the
-   two go into sources of different kinds and are connected one at a time.
-2. Pick `me-mail` under **Into source** and choose **Connect Google**.
+1. Open **Connected accounts**, tab **Add account**.
+   In the **Google** panel choose **Gmail** under **Read**. **Google Calendar**
+   and **Gmail** are a single choice: the two go into sources of different kinds
+   and are connected one at a time.
+2. Pick `me-mail` under **Save into** and choose **Connect Google**.
 3. Google opens. Sign in with the test user and allow the access it lists
    (with a calendar connected, that includes your calendar; see
    [What Memrain asks for](#what-memrain-asks-for) if this is another Google
@@ -163,8 +163,8 @@ The window never reaches past mail retention: pages are hard-deleted 180 days
 after a thread's last message by default
 (`MEMRAIN_CONNECTOR_RETENTION_DAYS_MAIL`, see [PRIVACY.md](../../PRIVACY.md)).
 
-To reach further back, open **Sources**, choose **Manage** on the account and
-then **Change** next to **How far back**: 90 days, 1 year, 3 years or 10 years
+To reach further back, open **Connected accounts**, choose **Manage** on the
+account and then **Change** next to **How far back**: 90 days, 1 year, 3 years or 10 years
 ([how that works](./ENABLE.md#how-far-back-an-account-goes)). For Gmail, Memrain
 first counts the older mail (message ids only, nothing is loaded; ten years can
 take a few minutes) and shows how many conversations that is, what making them
@@ -250,8 +250,8 @@ An External app in Testing gets refresh tokens that expire after 7 days
 ([OAuth 2.0, "Refresh token expiration"](https://developers.google.com/identity/protocols/oauth2#expiration)).
 About a week after you connect, the account turns `needs_reconnect`, the
 `doctor` command in [Verification](#verification) names it, and syncing
-pauses with nothing lost. Choose **Reconnect** on the account on the
-Sources page (it asks for the same scopes) and the sync carries on from
+pauses with nothing lost. Choose **Reconnect** on the account's
+row (it asks for the same scopes) and the sync carries on from
 where it stopped.
 
 The Internal user type (a Google Workspace organization that owns the
@@ -261,7 +261,7 @@ assessment, which a brain of your own does not need.
 
 ## Verification
 
-On the Sources page the Gmail account reads **Syncing** and, after the
+On the **Connected accounts** page the Gmail account reads **Syncing** and, after the
 first clean run, **Last sync** shows when. From the host:
 
 ```bash
@@ -277,7 +277,7 @@ the brain for the subject of a mail from this week.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| The **Into source** list says "No source fits" with Gmail chosen | No `mailbox` source | Step 3, then reload the page |
+| With Gmail chosen, the form asks for a new source instead of showing **Save into** | No `mailbox` source | Add one there, or do step 3 and reload the page |
 | Back in Memrain, the page reports `scope_mismatch` | The Gmail box was unticked on Google's consent page | Connect again and allow the Gmail access |
 | Back in Memrain, the page reports `scope_mismatch_not_revoked` | A box was unticked on Google's consent page; a Google account is already connected here, so Memrain left the grant in place rather than risk the Calendar's access | Connect again and allow every listed access; the Calendar keeps working meanwhile |
 | Back in Memrain, the page reports `source_kind` | The source picked is not a mailbox | Pick a `mailbox` source |
@@ -294,13 +294,13 @@ whole grant, so a Calendar of the same Google account loses its access too
 and has to be reconnected. With sync off nothing is read from the mailbox,
 the grant stays as it is and the Calendar keeps syncing.
 
-Disconnect the account on the Sources page when you are done with it. Memrain revokes the token at
+Disconnect the account on **Connected accounts** when you are done with it. Memrain revokes the token at
 Google and deletes the stored credential. Google revokes a grant as a whole:
 the scopes of every account connected with the same client and Google
 account go together, so a connected Google Calendar of the same Google
 account turns `needs_reconnect` too, and you reconnect it to keep it
 syncing. Pages already synced stay in the brain unless you also delete the
-account's data from the Sources page.
+account's data (**Delete its data…**).
 
 ## Related
 

@@ -34,7 +34,7 @@ const LIST_CAP = 200;
 
 const plural = (n: number, one: string, many: string) => `${fmtInt(n)} ${n === 1 ? one : many}`;
 
-/** What waits for the owner, from the checks that answered; null while the first answers are still loading. */
+/** What waits for you, from the checks that answered; null while the first answers are still loading. */
 function needsFrom(c: {
   approvals: { n: number; more: boolean } | null;
   summary: NotificationSummary | null;
@@ -43,13 +43,13 @@ function needsFrom(c: {
   caps: AgentSpendRow[] | null;
 }): Need[] {
   const out: Need[] = [];
+  if (c.summary !== null && c.summary.open > 0) {
+    const unread = c.summary.unread > 0 ? `, ${fmtInt(c.summary.unread)} new` : "";
+    out.push({ key: "alerts", text: `${plural(c.summary.open, "open problem", "open problems")}${unread}`, href: "#notifications", action: "Open Problems", tone: "error" });
+  }
   if (c.approvals !== null && c.approvals.n > 0) {
     const text = c.approvals.more ? `More than ${fmtInt(c.approvals.n)} changes wait` : plural(c.approvals.n, "change waits", "changes wait");
     out.push({ key: "approvals", text: `${text} for your approval`, href: "#approvals", action: "Review", tone: "warning" });
-  }
-  if (c.summary !== null && c.summary.open > 0) {
-    const unread = c.summary.unread > 0 ? `, ${fmtInt(c.summary.unread)} new` : "";
-    out.push({ key: "alerts", text: `${plural(c.summary.open, "open alert", "open alerts")}${unread}`, href: "#notifications", action: "Open alerts", tone: "error" });
   }
   for (const r of c.caps ?? []) {
     const use = capUse(r);
@@ -61,7 +61,7 @@ function needsFrom(c: {
     });
   }
   if (c.expiring !== null && c.expiring > 0) {
-    out.push({ key: "tokens", text: `${plural(c.expiring, "app loses", "apps lose")} access within 7 days`, href: "#agents", action: "Open Connect an app", tone: "warning" });
+    out.push({ key: "tokens", text: `${plural(c.expiring, "app loses", "apps lose")} access within 7 days`, href: "#agents", action: "Open Apps", tone: "warning" });
   }
   if (c.setupLeft !== null && c.setupLeft > 0) {
     out.push({ key: "setup", text: `${plural(c.setupLeft, "setup step", "setup steps")} left`, href: "#setup", action: "Open the setup guide", tone: "info" });
@@ -69,9 +69,10 @@ function needsFrom(c: {
   return out;
 }
 
-// Home: what needs the owner first, then the setup steps, today's changes and the month's spend.
-// The server's own health, traffic and jobs are under Activity → Status.
-export function OverviewPage() {
+// Home: problems first, then what waits, the setup steps and the month's spend.
+// The server's own health, traffic and tasks are under System.
+/** `setup`: the address of the former setup guide, which shows every step in full. */
+export function OverviewPage({ setup }: { setup: boolean }) {
   const now = useNow(POLL_MS);
   const summary = useAsync<NotificationSummary>((signal) => api.notificationSummary(signal), [], { intervalMs: POLL_MS });
   const approvals = useAsync(async () => {
@@ -98,7 +99,7 @@ export function OverviewPage() {
   const sayTime = setupMinutes !== null && setupStart !== null && seenStart !== setupStart;
   useEffect(() => {
     if (!sayTime || setupStart === null) return;
-    // Counted as said only once the page is in front of the owner, not in a background tab.
+    // Counted as said only once the page is in front of you, not in a background tab.
     const mark = () => {
       if (document.hidden) return;
       try {
@@ -114,7 +115,7 @@ export function OverviewPage() {
     approvals: approvals.data,
     summary: summary.data,
     // The checklist below lists the steps itself; once dismissed, this row keeps them in view.
-    setupLeft: progress && readDismissed() ? progress.total - progress.done : null,
+    setupLeft: progress && !setup && readDismissed() ? progress.total - progress.done : null,
     expiring: indicators.data?.access_ending_7d ?? null,
     caps: caps.data?.agents ?? null,
   });
@@ -144,17 +145,17 @@ export function OverviewPage() {
         ) : loading ? (
           <div className="skeleton" aria-busy="true" aria-label="Loading"><span /><span /></div>
         ) : failed.length === 0 ? (
-          <p className="needs-clear">Nothing needs you right now.</p>
+          <p className="needs-clear">Everything is working. Last checked {fmtAgo(new Date(Math.min(...checks.map((c) => c.updatedAt ?? now))).toISOString(), now)}.</p>
         ) : null}
         {failed.length > 0 && (
-          <div className="tile-error tile-error-inline">
-            <span>{failed.length === 1 ? "One check" : `${failed.length} checks`} did not load: {describeError(failed[0]!.error)}</span>
-            <button className="btn-link" onClick={() => failed.forEach((c) => c.reload())}>Retry</button>
+          <div className="tile-error tile-error-inline" role="alert">
+            <span>{failed.includes(summary) ? "We could not check for problems" : failed.length === 1 ? "One check did not load" : `${failed.length} checks did not load`}: {describeError(failed[0]!.error)}</span>
+            <button className="btn-link" onClick={() => failed.forEach((c) => c.reload())}>Try again</button>
           </div>
         )}
       </section>
 
-      <SetupChecklist />
+      <SetupChecklist key={String(setup)} force={setup} />
 
       <div className="split">
         <ChangedToday now={now} />
@@ -209,7 +210,7 @@ function ValueCard() {
   return (
     <section className="panel mt-4" aria-labelledby="value-title">
       <header className="panel-head">
-        <h2 id="value-title" className="panel-title">What your brain did in 30 days</h2>
+        <h2 id="value-title" className="panel-title">What Memrain did in 30 days</h2>
       </header>
       <Section state={card}>
         {(c) => (

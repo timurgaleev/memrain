@@ -51,12 +51,12 @@ interface Props {
   /** The connected accounts, so the form can say when a connect adds to one. */
   accounts: ConnectorAccountView[];
   client: OAuthClientView | null;
-  /** The organization approval: undefined when the provider has none, null until it is given. */
-  adminConsent?: AdminConsentView | null;
+  /** Opens the tab with your own sign-in apps and the administrator's approval. */
+  onProviders: () => void;
   connectorsOn: boolean;
   /** The list the sources came from: its last failure and how to read it again. */
   refresh: { error: unknown; reload: () => void };
-  /** Collections mode only: where a source in no collection may go. Undefined before the switch: nothing is asked. */
+  /** Where a source nobody reads yet may go. Undefined while access does not go through collections: nothing is asked. */
   collections?: CollectionChoiceView[];
   onDone: (message: string) => void;
   onError: (e: unknown) => void;
@@ -67,8 +67,8 @@ export function providerKeyFieldId(provider: string): string {
   return `connect-key-${provider}`;
 }
 
-/** One provider: what to read and where to put it, then connect; plus its own-app settings. */
-export function ProviderPanel({ provider: p, sources, accounts, client, adminConsent, connectorsOn, refresh, collections, onDone, onError }: Props) {
+/** One provider: what to read and where to put it, then connect. */
+export function ProviderPanel({ provider: p, sources, accounts, client, onProviders, connectorsOn, refresh, collections, onDone, onError }: Props) {
   const name = providerLabel(p.id);
   const [services, setServices] = useState<string[]>(() => initialServices(p));
   const fitting = sourcesFor(p.service_kinds, services, sources, privateChosen(p, services));
@@ -89,7 +89,7 @@ export function ProviderPanel({ provider: p, sources, accounts, client, adminCon
   // Collections mode: a source in no collection is placed (or kept private) by an explicit choice, previewed first.
   const unplaced = collections !== undefined && fitting.find((s) => s.id === chosen)?.collection_id === null;
   const placedId = collections === undefined ? null : fitting.find((s) => s.id === chosen)?.collection_id ?? null;
-  // The source's collection by name (a member's personal one never reaches the owner's form).
+  // The source's collection by name (somebody else's private one never reaches this form).
   const placedIn = placedId === null ? null : collections?.find((c) => c.id === placedId)?.display_name ?? placedId;
   const [placement, setPlacement] = useState<ConnectPlacementBody | null>(null);
   // Bumped when access moved since the preview: the field starts over and asks again.
@@ -103,7 +103,7 @@ export function ProviderPanel({ provider: p, sources, accounts, client, adminCon
   const ready = connectorsOn && chosen !== "" && awaited === null && services.some((s) => !optIn.includes(s)) && (p.auth === "oauth" || key.trim() !== "")
     && (!unplaced || placement !== null);
   // A provider that also takes a pasted token connects with it when one is given, else through its consent page.
-  // A person's own Slack always signs in: a pasted token is the workspace bot's.
+  // Your own Slack always signs in: a pasted token is the workspace bot's.
   const takesPaste = p.auth === "oauth" && p.pasted_token === true && !soloChosen(p, services);
   const pasted = takesPaste && key.trim() !== "";
 
@@ -131,8 +131,10 @@ export function ProviderPanel({ provider: p, sources, accounts, client, adminCon
         <h3 className="panel-title" id={`${sourceFieldId}-title`}>{name}</h3>
         {client && <span className="badge badge-read">Your own app</span>}
       </div>
-      {clientRejectedNote(p.id, p.client_rejected) !== null && (
-        <p className="error-text" role="alert">{clientRejectedNote(p.id, p.client_rejected)}</p>
+      {p.client_rejected && (
+        <p className="error-text" role="alert">
+          {name} refuses your app now, so connecting may fail. <button type="button" className="btn-link" onClick={onProviders}>Fix it under Providers</button>
+        </p>
       )}
 
       <form className="connect-form" onSubmit={(e) => { e.preventDefault(); void connect(); }}>
@@ -188,7 +190,7 @@ export function ProviderPanel({ provider: p, sources, accounts, client, adminCon
         ))}
         {mergeNote !== null && <p className="hint connect-merge-note">{mergeNote}</p>}
         {placedIn !== null && (
-          <p className="hint connect-collection-note">Goes into <strong>{placedIn}</strong>: every chat that reads {placedIn} reads what this account brings in.</p>
+          <p className="hint connect-collection-note">Goes into <strong>{placedIn}</strong>: every app that reads {placedIn} reads what this account brings in.</p>
         )}
         {unplaced && (
           <PlacementField
@@ -254,14 +256,31 @@ export function ProviderPanel({ provider: p, sources, accounts, client, adminCon
           {soloChosen(p, services) ? "It reads every channel, group message and direct message you are in, private ones included" : "It reads every chat you are in, one-to-one chats included"}, so
           it is saved only into a source nobody but you can read. <a href="#access">See or change which sources are only for you</a>.{" "}
           <InfoTip label={`your own ${name}`}>
-            Signs you in to {name} as yourself and reads into the chat source you pick. Each person connects their own from their own page.
+            Signs you in to {name} as yourself and reads into the chat source you pick.
           </InfoTip>
         </p>
       )}
 
-      {adminConsent !== undefined && <OrganizationApproval provider={p.id} consent={adminConsent} connectorsOn={connectorsOn} />}
+    </section>
+  );
+}
 
-      {p.auth === "oauth" && <OwnAppSettings provider={p} client={client} onDone={onDone} onError={onError} />}
+/** One provider's setup: your own sign-in app, and the approval an administrator gives once. */
+export function ProviderSettings({ provider: p, client, adminConsent, connectorsOn, onDone, onError }: Pick<Props, "provider" | "client" | "connectorsOn" | "onDone" | "onError"> & {
+  /** The administrator's approval: undefined when the provider has none, null until it is given. */
+  adminConsent?: AdminConsentView | null;
+}) {
+  const titleId = useId();
+  const rejected = clientRejectedNote(p.id, p.client_rejected);
+  return (
+    <section className="panel provider-panel" aria-labelledby={titleId}>
+      <div className="panel-head">
+        <h3 className="panel-title" id={titleId}>{providerLabel(p.id)}</h3>
+        {client && <span className="badge badge-read">Your own app</span>}
+      </div>
+      {rejected !== null && <p className="error-text" role="alert">{rejected}</p>}
+      {adminConsent !== undefined && <OrganisationApproval provider={p.id} consent={adminConsent} connectorsOn={connectorsOn} />}
+      <OwnAppSettings provider={p} client={client} onDone={onDone} onError={onError} />
     </section>
   );
 }
@@ -278,7 +297,7 @@ function approvalError(e: unknown): string {
  * The organization-wide approval a Microsoft 365 administrator gives once, so
  * you can connect what your organization lets only an administrator approve. Starting it asks for a passkey confirmation.
  */
-function OrganizationApproval({ provider, consent, connectorsOn }: { provider: string; consent: AdminConsentView | null; connectorsOn: boolean }) {
+function OrganisationApproval({ provider, consent, connectorsOn }: { provider: string; consent: AdminConsentView | null; connectorsOn: boolean }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const approve = async () => {
@@ -311,7 +330,7 @@ function OrganizationApproval({ provider, consent, connectorsOn }: { provider: s
 
 const TENANT_OPTIONS: ReadonlyArray<{ value: TenantChoice; label: string }> = [
   { value: "common", label: "Work, school and personal accounts (common)" },
-  { value: "organizations", label: "Work or school accounts only (organizations)" },
+  { value: "organizations", label: "Work or school accounts only" },
   { value: "consumers", label: "Personal accounts only (consumers)" },
   { value: "tenant", label: "One organization: its directory ID or domain" },
 ];
@@ -483,7 +502,7 @@ function OwnAppSettings({ provider: p, client, onDone, onError }: {
             <CopyField value={p.callback_uri} label={`Callback URL for ${name}`} />
           </div>
         ) : (
-          <p className="hint">This brain has no web address set yet, and the app needs one to send people back here. <PublicAddressTip /></p>
+          <p className="hint">Memrain has no web address set yet, and the app needs one to send people back here. <PublicAddressTip /></p>
         )}
         <form className="own-app-form" onSubmit={(e) => { e.preventDefault(); void save(); }}>
           <div className="field">

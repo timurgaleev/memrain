@@ -3,7 +3,7 @@ import { expectOk, passkeyFetch, ApiError } from "./lib/passkey-fetch.ts";
 import type { ClientGrant, GrantSource } from "./components/ClientGrant.tsx";
 import type { SetAsideKind, SetAsidePage } from "./lib/set-aside.ts";
 import type { DigestAdvice, DigestDestinations, DigestItem, DigestWanted } from "./admin-types.ts";
-import { rememberReturn } from "./lib/return-to.ts";
+import { adminSession } from "./lib/return-to.ts";
 
 const BASE = "";
 
@@ -17,8 +17,7 @@ async function apiFetch(path: string, options?: RequestInit) {
     headers: { "Content-Type": "application/json", ...options?.headers },
   });
   if (res.status === 401) {
-    rememberReturn(window.location.hash);
-    window.location.hash = "#login";
+    adminSession.ended();
     throw new Error("Unauthorized");
   }
   if (!res.ok) {
@@ -43,7 +42,7 @@ export async function tool(name: string, args: Record<string, unknown>, signal?:
   try {
     return normalizeToolResponse(res.status, body);
   } catch (e) {
-    if (e instanceof ToolError && e.code === "unauthorized") window.location.hash = "#login";
+    if (e instanceof ToolError && e.code === "unauthorized") adminSession.ended();
     throw e;
   }
 }
@@ -158,7 +157,7 @@ export type { PasskeyResponse } from "./lib/passkey-fetch.ts";
 async function sessionCall<T = Record<string, unknown>>(path: string, init?: RequestInit): Promise<T> {
   const r = await passkeyFetch<T>(path, init);
   if (r.status === 401) {
-    window.location.hash = "#login";
+    adminSession.ended();
     throw new ApiError("unauthorized", 401, r.body as Record<string, unknown>);
   }
   return expectOk(r);

@@ -24,7 +24,7 @@ Fireflies meeting notes carry no reply state and add nothing here.
 - Connectors are on and at least one account syncs: [ENABLE.md](./ENABLE.md)
   steps 1 to 6.
 - That account writes into a source of kind `mailbox`, `calendar` or `chat`.
-  The Sources page only offers sources of the connector's kind, so register
+  The connect form only offers sources of the connector's kind, so register
   one first, for example
   `memrain sources register me-calendar --kind calendar --path-prefix calendar/`.
   A `meeting` source (Fireflies) has no reply state and is ignored.
@@ -350,7 +350,7 @@ limited to some sources (`loops_list` with a scoped token, `waiting --source`)
 gets no reason. **What Memrain set aside** lists what it closed,
 with its reason, the promises set aside as too old or as automated mail, and
 what you marked Not needed or Done or put off for later, in the
-admin under Activity → Notifications. Its **Bring back** button (or `waiting reopen <id>`,
+admin panel under **System → Problems**. Its **Bring back** button (or `waiting reopen <id>`,
 or `loops_update` with `reopen`) puts back a loop, and the judge leaves it until
 a newer message arrives; a promise of yours that you put back stays open
 whatever else is written in the thread. With the switch off the digest lists every

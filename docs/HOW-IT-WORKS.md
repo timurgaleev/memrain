@@ -401,7 +401,7 @@ What happens on each run:
    and chats, 365 for calendars and meetings), unless you edited them yourself. A Gmail account can load and
    keep up to 10 years of mail when you choose that on its card.
 
-What you do with an account on the Sources page (sync on or off, retry,
+What you do with an account on the Connected accounts page (sync on or off, retry,
 remove or keep held deletions, bring back removed pages, disconnect, delete its
 data, change what it reads) leaves a row in the `connector_audit` table. The rows hold counts and
 settings, never the name of a calendar, channel, site, repository or folder.
@@ -455,7 +455,7 @@ quarantined), and a trust proposal waits for you: `memrain trust proposals`,
 then `memrain trust accept <id>` (apply the change) or `reject <id>` (keep
 yours; the other is retired). The same goes for an agent asking to forget a
 fact you wrote: nothing is forgotten until you accept its proposal. The admin
-Approvals page lists them too. Rows of a page's `## Facts` and `## Takes` tables
+panel's **To review** page lists them too. Rows of a page's `## Facts` and `## Takes` tables
 are kept the same way: when a less trusted writer changes or drops a row you
 wrote, the page keeps your row, the rest of the write is saved, and a proposal
 waits. The answer names the rows in `kept_rows`. Your own edit always wins at
@@ -796,8 +796,8 @@ A few that are easy to miss:
 - `submit_agent` queues a read-only research agent that runs under your own
   grant, sources and daily budget, and `get_agent_job` returns its status and
   answer. Both need the `agent` scope, a daily budget on the client, and
-  `MEMRAIN_AGENT_ENABLED=1` plus `MEMRAIN_AGENT_TENANT_ENABLED=1` (admin
-  Settings page or `memrain config set`).
+  `MEMRAIN_AGENT_ENABLED=1` plus `MEMRAIN_AGENT_TENANT_ENABLED=1` (in the admin
+  panel under **System → All settings**, or `memrain config set`).
 
 ## MCP response metadata
 

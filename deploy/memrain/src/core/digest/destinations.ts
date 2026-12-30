@@ -151,7 +151,11 @@ export async function listDestinations(engine: Pick<Engine, "query">, memberId: 
 /** Switch one of the person's destinations on (active, failures and email refusals forgotten) or off (paused). False: no such destination of theirs. */
 export async function setDestinationActive(engine: Pick<Engine, "query">, recipient: string, id: number, on: boolean): Promise<boolean> {
   // Refusals are forgotten before the switch, so a bounce pause still in flight finds no count and leaves it on.
-  if (on && (await destinationOf(engine, recipient, id))?.type === "email") await clearEmailBounces(engine, id);
+  // The place is locked before its refusals: a change of address removes it first and them after.
+  if (on) {
+    const r = await engine.query<{ type: string }>(`SELECT type FROM digest_destinations WHERE id = $1 AND recipient = $2 FOR NO KEY UPDATE`, [id, recipient]);
+    if (r.rows[0]?.type === "email") await clearEmailBounces(engine, id);
+  }
   const r = await engine.query(
     `UPDATE digest_destinations SET state = $3, failures = CASE WHEN $3 = 'active' THEN 0 ELSE failures END,
             last_error = CASE WHEN $3 = 'active' THEN NULL ELSE last_error END, updated_at = now()
@@ -186,7 +190,7 @@ export async function setOwnerEmail(engine: Engine, address: string | null): Pro
   return engine.transaction(async (tx) => {
     await tx.query(`SELECT pg_advisory_xact_lock(hashtext('memrain:digest-destinations:operator'))`);
     const old = await tx.query<{ id: number | string; email: string | null }>(
-      `SELECT id, email FROM digest_destinations WHERE recipient = $1 AND type = 'email'`, [OPERATOR_RECIPIENT]);
+      `SELECT id, email FROM digest_destinations WHERE recipient = $1 AND type = 'email' FOR NO KEY UPDATE`, [OPERATOR_RECIPIENT]);
     const same = old.rows.find(r => email !== null && r.email?.toLowerCase() === email.toLowerCase());
     await tx.query(`DELETE FROM digest_destinations WHERE recipient = $1 AND type = 'email' AND id <> $2`, [OPERATOR_RECIPIENT, same ? Number(same.id) : 0]);
     if (email === null) return null;

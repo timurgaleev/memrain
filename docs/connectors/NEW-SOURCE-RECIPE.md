@@ -234,7 +234,7 @@ a reviewer found in a shipped connector.
       (`src/http/connector-pickers.ts`): list what the account can read, save
       the owner's choice in the account's `config`, read nothing that is not
       listed.
-- [ ] `memrain doctor` and the Sources page show the account and its
+- [ ] `memrain doctor` and the **Connected accounts** page show the account and its
       last run without new code; if not, say why.
 - [ ] The owner's guide covers: what syncs, what is skipped or held, how
       deletions follow, the scopes and why, setup, limits, troubleshooting.
@@ -261,7 +261,8 @@ Read `src/http/hooks.ts`, `src/core/webhooks/tokens.ts`,
 5. A push integration learns deletions only from deletion events. Without
    them, say in the guide that a page stays until the owner deletes it.
 6. Admin: a webhook URL can point only at a source it may write into
-   (`webhookTargetRefusal`); job errors show as fixed codes on Jobs Watch;
+   (`webhookTargetRefusal`); job errors show as fixed codes under
+   **System → Tasks**;
    `webhook_failing` alerts when the last events of a source all failed.
 
 ## 6. Test matrix
@@ -339,11 +340,11 @@ the provider's API doc links and this file. One prompt per round:
    docs/CONFIGURATION.md) and explain every line of the diff: only the
    constraint and function the migration names may change.
 3. **Operator setup**: the OAuth app or API key at the provider, the client
-   id and secret through the admin Sources page or the documented env
-   names, the connector switch on (docs/connectors/ENABLE.md).
+   id and secret through the admin panel (**Connected accounts → Providers**) or
+   the documented env names, the connector switch on (docs/connectors/ENABLE.md).
 4. **Live smoke** on the operator's own account before anyone relies on it: connect,
    first run, an edit, a deletion, an item that must be skipped, and a search
-   that finds a synced page. Check the run counts on the Sources page and
-   that no `connector_stalled` alert opened.
+   that finds a synced page. Check the run counts on the **Connected accounts**
+   page and that no `connector_stalled` alert opened.
 5. **Setup** from the owner's guide, with the provider's administrator when
    it needs consent.

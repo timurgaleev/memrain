@@ -1106,16 +1106,16 @@ function landingPage(provider: string, url: URL): string {
     ? [
         "Consent not recorded",
         `${name} did not record the consent (${codes}). Nothing was connected. An administrator can try the consent link again; `
-        + `the owner then connects from Memrain's Sources page. You can close this tab.`,
+        + `the owner then connects from Memrain's Connected accounts page. You can close this tab.`,
       ]
     : adminConsent
       ? [
           "Admin consent recorded",
-          `Admin consent recorded at ${name}. The owner can now connect from Memrain's Sources page. You can close this tab.`,
+          `Admin consent recorded at ${name}. The owner can now connect from Memrain's Connected accounts page. You can close this tab.`,
         ]
       : [
           "Nothing to finish",
-          `This page finishes a ${name} sign-in started from Memrain, and there is none to finish here. Start connecting from Memrain's Sources page.`,
+          `This page finishes a ${name} sign-in started from Memrain, and there is none to finish here. Start connecting from Memrain's Connected accounts page.`,
         ];
   return `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(title)}</title></head><body>`
     + `<p>${escapeHtml(text)}</p></body></html>`;

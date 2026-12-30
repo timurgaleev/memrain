@@ -6,6 +6,7 @@ import { buildSnippets, checklistProgress, ownerSteps } from "../lib/onboarding.
 import { nextTab } from "../lib/tabs.ts";
 import { browserStorage } from "../lib/range.ts";
 import { fmtAgo } from "../lib/format.ts";
+import { CheckIcon } from "./CheckIcon.tsx";
 import { CopyField } from "./CopyField.tsx";
 import { InfoTip } from "./InfoTip.tsx";
 import { PublicAddressTip } from "./PublicAddressTip.tsx";
@@ -32,15 +33,6 @@ export function readDismissed(): boolean {
   } catch {
     return false;
   }
-}
-
-function CheckIcon({ done }: { done: boolean }) {
-  return (
-    <svg className={`step-icon${done ? " step-icon-done" : ""}`} viewBox="0 0 20 20" width="20" height="20" aria-hidden="true">
-      <circle cx="10" cy="10" r="8.5" />
-      {done && <path d="M6 10.4 8.7 13 14 7.5" />}
-    </svg>
-  );
 }
 
 const TABS = ["Claude Code", "claude.ai", "ChatGPT"] as const;
@@ -83,7 +75,7 @@ function ConnectTabs({ mcpUrl }: { mcpUrl: string }) {
         <div key={t} role="tabpanel" id={`${base}-panel-${i}`} aria-labelledby={`${base}-tab-${i}`} tabIndex={0} hidden={i !== sel} className="conn-panel">
           {i === 0 && (
             <>
-              <p>Make a key on the <a href="#agents">Connect an app</a> page, then run this with the key in place of <code>&lt;PAT&gt;</code>:</p>
+              <p>Make a key on the <a href="#agents">Apps</a> page, then run this with the key in place of <code>YOUR-KEY</code>:</p>
               <CopyField value={s.claudeCode} label="Claude Code command" multiline />
             </>
           )}
@@ -116,7 +108,7 @@ function Step({ done, title, meta, open, children }: StepProps) {
 
 // The owner's six first-run steps, each ticked from the brain's own state. On
 // Home it shows until every step is done or it is dismissed; `force`
-// (the #setup page) always shows it in full.
+// (the old #setup address) always shows it in full.
 export function SetupChecklist({ force = false }: { force?: boolean }) {
   const now = useNow(15_000);
   const status = useAsync<OnboardingStatus>(loadOnboarding, []);
@@ -189,12 +181,12 @@ export function SetupChecklist({ force = false }: { force?: boolean }) {
         </Step>
         <Step
           done={st.source.done}
-          title="Connect a source"
+          title="Connect an account"
           meta={st.source.accounts > 0 ? plural(st.source.accounts, "account connected", "accounts connected") : undefined}
           open={isOpen(1)}
         >
           <p>Connect your mail, calendar or drive so Memrain has something to remember. It only reads them.</p>
-          <a className="btn btn-secondary btn-sm" href="#connections">Open Sources</a>
+          <a className="btn btn-secondary btn-sm" href="#connections">Open Connected accounts</a>
         </Step>
         <Step done={st.ask.done} title="Turn on Ask" open={isOpen(2)}>
           <p>Ask questions about everything Memrain holds and get answers with their sources.</p>
@@ -203,9 +195,9 @@ export function SetupChecklist({ force = false }: { force?: boolean }) {
             <a href="#ask">Open Ask</a>
           </div>
         </Step>
-        <Step done={st.alerts.done} title="Choose where alerts go" open={isOpen(3)}>
+        <Step done={st.alerts.done} title="Choose who hears about problems" open={isOpen(3)}>
           <p>Hear about it when a sync stops or the disk fills up: in Telegram, Slack, Teams or a webhook.</p>
-          <a className="btn btn-secondary btn-sm" href="#notifications">Open Notifications</a>
+          <a className="btn btn-secondary btn-sm" href="#notifications">Open Problems</a>
         </Step>
         <Step
           done={st.passkeys.done}
@@ -213,7 +205,7 @@ export function SetupChecklist({ force = false }: { force?: boolean }) {
           meta={st.passkeys.count > 0 ? plural(st.passkeys.count, "passkey", "passkeys") : undefined}
           open={isOpen(4)}
         >
-          <p>A passkey on a second device or a security key keeps you signed in to your brain if you lose this one.</p>
+          <p>A passkey on a second device or a security key lets you in if you lose this one.</p>
           <a className="btn btn-secondary btn-sm" href="#security">Open Security</a>
         </Step>
         <Step
@@ -222,8 +214,8 @@ export function SetupChecklist({ force = false }: { force?: boolean }) {
           meta={st.agent_connected.last_seen ? `last seen ${fmtAgo(st.agent_connected.last_seen, now)}` : undefined}
           open={isOpen(5)}
         >
-          <p>Let Claude, ChatGPT or another AI app read and write your brain. Point it at this address:</p>
-          <CopyField value={d.mcp_url} label="MCP server address" />
+          <p>Let Claude, ChatGPT or another AI app read and write in Memrain. Give it this address:</p>
+          <CopyField value={d.mcp_url} label="Memrain address for apps" />
           {!d.public_url_set && (
             <p className="hint">
               This address comes from your browser.{" "}

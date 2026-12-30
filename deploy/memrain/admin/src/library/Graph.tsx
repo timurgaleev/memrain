@@ -5,7 +5,7 @@ import { Section } from "../components/Tile.tsx";
 import { RadialGraph } from "../components/RadialGraph.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
-import { PageFinder } from "../components/PageFinder.tsx";
+import { PageFinder } from "./PageFinder.tsx";
 import { HBarList } from "../components/charts/HBarList.tsx";
 import { parseGraphNeighbors } from "../lib/tool-result.ts";
 import type { NeighborEdge } from "../lib/tool-result.ts";

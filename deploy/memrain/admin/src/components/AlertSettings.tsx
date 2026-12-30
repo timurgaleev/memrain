@@ -14,8 +14,8 @@ const ALERTS: readonly Alert[] = [
       { key: "MEMRAIN_ALERT_CONNECTOR_STALL_HOURS", before: "Everything else: after", after: "hours" },
     ],
   },
-  { key: "MEMRAIN_ALERT_CLIENT_SECRET_ENDING", name: "An app's secret is about to end", help: "30 days before the end date you saved with your own OAuth app, and again 7 days before." },
-  { key: "MEMRAIN_ALERT_JOBS_FAILING", name: "Background jobs keep failing", levels: [{ key: "MEMRAIN_ALERT_JOBS_FAILING_COUNT", before: "More than", after: "failed jobs in an hour" }] },
+  { key: "MEMRAIN_ALERT_CLIENT_SECRET_ENDING", name: "An app's secret is about to end", help: "For the apps you registered yourself with Google, Microsoft and others. 30 days before the end date you saved, and again 7 days before." },
+  { key: "MEMRAIN_ALERT_JOBS_FAILING", name: "Tasks keep failing", levels: [{ key: "MEMRAIN_ALERT_JOBS_FAILING_COUNT", before: "More than", after: "failed runs in an hour" }] },
   {
     key: "MEMRAIN_ALERT_DISK_LOW", name: "The server's disk is almost full",
     levels: [
@@ -23,8 +23,8 @@ const ALERTS: readonly Alert[] = [
       { key: "MEMRAIN_ALERT_DISK_LOW_GB", before: "Or less than", after: "GB free" },
     ],
   },
-  { key: "MEMRAIN_ALERT_SOURCE_UNREAD", name: "Nobody can read a source", help: "A source holds pages, but no app and no key may read them. Sources you marked private are left out." },
-  { key: "MEMRAIN_ALERT_TELEGRAM_WEBHOOK", name: "Your Telegram bot stops hearing you", help: "This one is never sent to Telegram itself, so add another channel above to hear about it." },
+  { key: "MEMRAIN_ALERT_SOURCE_UNREAD", name: "Nobody can read some of the saved content", help: "Pages were saved from an account or an app, but no app may read them. What you marked private is left out." },
+  { key: "MEMRAIN_ALERT_TELEGRAM_WEBHOOK", name: "The Telegram bot stops hearing messages", help: "This one is never sent to Telegram itself, so add another channel above to hear about it." },
   { key: "MEMRAIN_ALERT_WEBHOOK_FAILING", name: "VoiceNotes recordings are not saved", levels: [{ key: "MEMRAIN_ALERT_WEBHOOK_FAILING_COUNT", before: "After", after: "failures in a row" }] },
 ];
 const KEEP: Level = { key: "MEMRAIN_NOTIFICATIONS_RETENTION_DAYS", before: "Keep closed notifications for", after: "days" };

@@ -48,6 +48,30 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.56.0] — 2026-12-30
+
+### Added
+
+- **A menu in two parts.** **Mine** has Home, Ask, Library, To review and My settings. **This server** has Connected accounts, Apps, Who can read what, Features, Spend and System. Library holds Search, Pages, Graph and Timeline as tabs; System holds everything about the server itself. On a phone the tabs are one list.
+- **Who can read what** answers in a sentence. Choose a source and read who can see it. One button changes it and says who gains and who loses before anything is saved. The table is still there under **Show as a table**.
+- **Stay signed in.** Choose under System → Security how long a sign-in lasts, 1 to 30 days (`MEMRAIN_STAY_SIGNED_IN_DAYS`). Until you do, it is 12 hours as before. Lowering it ends older sign-ins at once. What needs your passkey still asks for it, and a restart of the server still signs you out.
+- **Services**, under System, holds what the server itself is connected to: the Telegram bot, the sending mail address and the VoiceNotes link.
+- The daily limit can be changed on **Spend**.
+- A feature that is on but waits for something else says **Waiting**, why, and has a button that fixes it.
+
+### Changed
+
+- New names: Sources is **Connected accounts**, Connect an app is **Apps**, Sharing is **Who can read what**, Access is **Rules**, Approvals is **To review**, Notifications is **Problems**, Background tasks and Jobs are **Tasks**, Request log is **Calls by apps**, Activity and Settings are now **System**. Old addresses open the new pages.
+- The setup guide is gone. What is left to do stands on Home.
+- Each notice says in plain words what happened and which page fixes it.
+- On To review the buttons say what they do: **Keep it out** or **Save anyway**.
+
+### Fixed
+
+- **Sign out everywhere** says so when it could not end the setup links nobody has used. You stay signed in on that browser and can press it again. Before, it looked finished.
+- Deciding on a held page while an app was saving it could fail. Both now go through.
+- A key without limits is now listed at every source it can read on Who can read what. Before, the page left such keys out.
+
 ## [0.55.0] — 2026-12-29
 
 ### Added

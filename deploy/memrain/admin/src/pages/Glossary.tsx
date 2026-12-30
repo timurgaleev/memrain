@@ -30,7 +30,7 @@ export function GlossaryPage({ term }: { term: string | null }) {
                     return t ? (
                       <React.Fragment key={s}>
                         {i > 0 && ", "}
-                        <a href={buildHash({ name: "glossary", param: s })}>{t.term.toLowerCase()}</a>
+                        <a href={buildHash({ name: "glossary", param: s })}>{t.term}</a>
                       </React.Fragment>
                     ) : null;
                   })}
@@ -42,7 +42,7 @@ export function GlossaryPage({ term }: { term: string | null }) {
         ))}
       </dl>
       <p className="hint glossary-foot">
-        New here? The <a href="#setup">Setup guide</a> connects your first agent. Connection guides are in docs/clients in the repository.
+        New here? <a href="#overview">Overview</a> lists what is left to set up, and <a href="#agents">Apps</a> shows how to connect each app.
       </p>
     </>
   );

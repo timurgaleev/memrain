@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { PageViewPage } from "../src/pages/PageView.tsx";
+import { PageViewPage } from "../src/library/PageView.tsx";
 import { JobsWatchPage } from "../src/pages/JobsWatch.tsx";
 import { ConnectionsPage } from "../src/pages/Connections.tsx";
 import { AutonomyPage } from "../src/pages/Autonomy.tsx";

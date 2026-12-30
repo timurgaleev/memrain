@@ -98,7 +98,7 @@ export function EnrollPage({ onDone }: { onDone: () => void }) {
 
         {step === "unconfigured" && (
           <div className="notice">
-            Passkeys do not work here yet: this brain has no web address set. <PublicAddressTip />
+            Passkeys do not work here yet: Memrain has no web address set. <PublicAddressTip />
           </div>
         )}
 

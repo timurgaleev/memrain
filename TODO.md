@@ -11,7 +11,7 @@ its line in the same change. A new item is one line in the section it belongs to
 
 These wait for a choice, not for code.
 
-- **An owner's credential can approve a rule it proposed itself.** Refusing only the approval closes nothing, because the same credential can save an active rule. It would need owner rules saved by an assistant to wait as proposals, and a card on the Approvals page (`core/rules/standing-rules.ts`).
+- **An owner's credential can approve a rule it proposed itself.** Refusing only the approval closes nothing, because the same credential can save an active rule. It would need owner rules saved by an assistant to wait as proposals, and a card on the To review page (`core/rules/standing-rules.ts`).
 - **A merge does not carry lineage to the kept page.** Moving the closed page's origins either narrows the kept page or opens pages built from the closed one. Today such a page is hidden, nothing leaks (`core/entity-merge.ts`, `moveLineage` in `core/pages.ts`).
 - **Concept pages cleaned before 0.52.0 keep their older versions**, which can quote purged text. Removing them needs a preview first (`core/synthesis/derived-cleanup.ts`; the versions before the one whose `change_reason` names a purge).
 - **Two sources cannot both hold a page with the same name, and a refused name tells that it exists elsewhere.** A slug is unique in the whole brain. The cure is a key of source and slug: a large migration through every reader (`core/migrations/015_pages.sql`, `core/pages.ts`). The worth gate that keys on the slug alone goes with it (`core/cycle/conversation-facts-backfill.ts`), and so does the mirror path clash below.
@@ -49,7 +49,7 @@ These wait for a choice, not for code.
 - Facts stored before slots existed carry none until their page is read again; a paid re-tag command is not built.
 - The digest counts learned items but cannot keep or undo one. It needs the items with their ids, stored digest items and two actions, in mail and Telegram too (`core/digest/content.ts`, `core/learning/learned.ts`).
 - A new default-source page whose first segment is the id of another source gets the same mirror path as that source's page. The second one never becomes searchable; nothing leaks (`pageSourcePath` in `core/page-index.ts`).
-- After a prune took versions of a page between an assistant's and a later one of the owner's, a row of the assistant's can count as the owner's: its change then waits on the Approvals page instead of being saved. The guess leans that way on purpose (`core/fence-guard.ts`).
+- After a prune took versions of a page between an assistant's and a later one of the owner's, a row of the assistant's can count as the owner's: its change then waits on the To review page instead of being saved. The guess leans that way on purpose (`core/fence-guard.ts`).
 
 ## Write gate and secrets
 

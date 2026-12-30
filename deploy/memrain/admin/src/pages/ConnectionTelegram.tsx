@@ -14,10 +14,10 @@ const POLL_MS = 10_000;
 function webhookLine(w: TelegramWebhookView, now: number): string {
   const queued = w.pending_update_count ? ` ${w.pending_update_count} update${w.pending_update_count === 1 ? "" : "s"} waiting at Telegram.` : "";
   const lastError = w.last_error_at ? ` Last delivery error ${fmtAgo(w.last_error_at, now)}${w.last_error_message ? `: ${w.last_error_message}` : ""}.` : "";
-  if (w.state === "ok") return `Telegram delivers to this brain.${queued}${lastError}`;
-  if (w.state === "missing") return `Telegram has no webhook for this bot, so messages go nowhere.${queued}`;
-  if (w.state === "elsewhere") return `Telegram delivers this bot's messages to ${w.other_host ?? "another address"}, not to this brain.${queued}${lastError}`;
-  return `The webhook could not be checked (${w.error ?? "unknown error"}), so it is not known whether messages arrive.`;
+  if (w.state === "ok") return `Telegram delivers messages to Memrain.${queued}${lastError}`;
+  if (w.state === "missing") return `Telegram does not know where to deliver this bot's messages, so they go nowhere.${queued}`;
+  if (w.state === "elsewhere") return `Telegram delivers this bot's messages to ${w.other_host ?? "another address"}, not to Memrain.${queued}${lastError}`;
+  return `We could not ask Telegram (${w.error ?? "unknown error"}), so it is not known whether messages arrive.`;
 }
 
 /** Who holds a chat, as the card names them. */
@@ -26,10 +26,10 @@ function holder(c: TelegramChatView): string {
 }
 
 /**
- * Webhooks → Telegram: the bot token (sealed on the server, never shown
+ * Services → Telegram: the bot token (sealed on the server, never shown
  * again), connect or disconnect its webhook, answer on/off, notifications,
- * the owner's own linked chats, and every linked chat with its holder. Saving
- * the token, connecting, linking and confirming the owner's chat confirm with a
+ * and the linked chats. Saving
+ * the token, connecting, linking and confirming a chat confirm with a
  * passkey when the session needs a step-up.
  */
 export function TelegramCard({ onDone, onError }: { onDone: (message: string) => void; onError: (e: unknown) => void }) {
@@ -80,7 +80,7 @@ export function TelegramCard({ onDone, onError }: { onDone: (message: string) =>
   const toggle = (s: { enabled?: boolean; notify?: boolean }) => run(async () => {
     await automationApi.telegramSettings(s);
     if (s.enabled !== undefined) return s.enabled ? "The bot answers confirmed chats." : "The bot no longer answers.";
-    return s.notify ? "Notifications go to your own confirmed chats." : "Notifications no longer go to Telegram.";
+    return s.notify ? "You hear about problems in your confirmed chats." : "Problems are no longer sent to Telegram.";
   });
   const newLink = () => run(async () => {
     const res = await withReauth(() => automationApi.linkTelegram());
@@ -92,7 +92,7 @@ export function TelegramCard({ onDone, onError }: { onDone: (message: string) =>
     const chatId = c.chat_id ?? "";
     await withReauth(() => automationApi.confirmTelegramChat(chatId, c.legacy ? undefined : (checks[c.link_id] ?? "").trim()));
     setLink(null);
-    return `${c.label || chatId} now gets answers from your brain.`;
+    return `${c.label || chatId} now gets answers from Memrain.`;
   });
   const reject = (c: TelegramChatView) => run(async () => {
     await automationApi.rejectTelegramChat(c.chat_id ?? "");
@@ -104,7 +104,7 @@ export function TelegramCard({ onDone, onError }: { onDone: (message: string) =>
   });
   const test = () => run(async () => {
     const res = await automationApi.testTelegram();
-    return `Test notification sent to ${res.sent} chat${res.sent === 1 ? "" : "s"}.`;
+    return `Test message sent to ${res.sent} chat${res.sent === 1 ? "" : "s"}.`;
   });
 
   // The first page is polled again while later pages stay: keep one row per linking.
@@ -137,27 +137,26 @@ export function TelegramCard({ onDone, onError }: { onDone: (message: string) =>
       <div className="panel-head">
         <h3 className="panel-title" id={`${fieldId}-title`}>Telegram</h3>
         {connection === "connected" && <span className="badge badge-read">Connected</span>}
-        {connection === "drifted" && <span className="badge">Webhook not here</span>}
+        {connection === "drifted" && <span className="badge">Messages go elsewhere</span>}
         {connection === "check_failed" && <span className="badge">Check failed</span>}
         {connection === "not_connected" && <span className="badge">Not connected</span>}
       </div>
       <p className="hint">
-        Ask your brain and save notes from Telegram.{" "}
+        The bot you ask questions and send notes to from Telegram.{" "}
         <InfoTip label="Telegram buttons and replies">
-          Each person links their own chat. It answers from what that person may read, within their own spending limit, and
-          keeps anything that is not a question as a note in their own space. Only your own chats get a short message when a
-          notification opens.{" "}
-          A short model call reads each plain message and decides whether it is a question, a note, or about the morning
+          Link your own chat. It answers from everything you can read, within your spending limit, and keeps anything that is not
+          a question as a note. It also gets a short message when a problem comes up.{" "}
+          An AI model reads each plain message and decides whether it is a question, a note, or about the morning
           digest; /ask and /note always do what they say. The digest has Done, No need and Later buttons for each
           item. Later hides an item for a week. A reply to the digest such as "I don't need to answer these" closes the items it
           names, "put 2 off for two weeks" brings one back on that day,
           and the bot lists what changed with an Undo button. Closed items show in the waiting list with their reason, and
-          Undo opens them again. If the model is unavailable, a message ending in ? is a
+          Undo opens them again. If the AI model does not answer, a message ending in ? is a
           question and anything else a note.
         </InfoTip>
       </p>
-      {!r.vault.ready && <p className="error-text" role="alert">The connector key is not set, so a bot token cannot be stored. {r.vault.reason}</p>}
-      {!r.public_url && <p className="hint">Telegram needs this brain's web address, and none is set yet. <PublicAddressTip /></p>}
+      {!r.vault.ready && <p className="error-text" role="alert">This server has no key to lock secrets with, so a bot token cannot be saved. {r.vault.reason}</p>}
+      {!r.public_url && <p className="hint">Telegram needs Memrain's web address, and none is set yet. <PublicAddressTip /></p>}
 
       {bot.configured && (
         <p className="hint">
@@ -183,7 +182,7 @@ export function TelegramCard({ onDone, onError }: { onDone: (message: string) =>
         <div className="warning-bar" role="status">
           <p>
             <strong>Is this you?</strong> Confirm only a chat you linked yourself, with the number the bot sent there: your
-            confirmed chat gets answers from your whole brain, as Ask does.
+            confirmed chat gets answers from everything you can read, as Ask does.
           </p>
           <ul className="account-list">
             {mine.map((c) => (
@@ -234,9 +233,9 @@ export function TelegramCard({ onDone, onError }: { onDone: (message: string) =>
             </label>
             <label className="checkbox-label">
               <input type="checkbox" checked={bot.notify} disabled={busy} onChange={(e) => void toggle({ notify: e.target.checked })} />
-              Send notifications
+              Tell me about problems
             </label>
-            <button className="btn btn-secondary" type="button" disabled={busy || !bot.connected || !ownConfirmed} onClick={() => void test()}>Test notification</button>
+            <button className="btn btn-secondary" type="button" disabled={busy || !bot.connected || !ownConfirmed} onClick={() => void test()}>Send me a test</button>
             {confirmForget ? (
               <>
                 <button className="btn btn-danger" type="button" disabled={busy} onClick={() => void forget()}>Delete token now</button>

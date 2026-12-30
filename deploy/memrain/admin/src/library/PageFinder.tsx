@@ -3,7 +3,7 @@ import { tool } from "../api.ts";
 import { useAsync, useDebounced } from "../hooks.ts";
 import { parseResolveSlugs } from "../lib/tool-result.ts";
 import { buildHash } from "../lib/route.ts";
-import { Section } from "./Tile.tsx";
+import { Section } from "../components/Tile.tsx";
 
 /** Find a page by its name or address and open it in one of the library's views; nobody has to type an exact address. */
 export function PageFinder({ view, label }: { view: "entity" | "graph"; label: string }) {

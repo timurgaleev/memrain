@@ -72,7 +72,7 @@ saved as a note.
   button carries one id and nothing else is taken from it. No need
   closes the loop as dropped with `closed_by` `owner_not_needed`, Done as
   done with `owner_done`; both show in `loops_list` and in **What Memrain
-  set aside** (admin: Activity → Notifications), and reopen with **Undo**,
+  set aside** (admin panel: **System → Problems**), and reopen with **Undo**,
   that list's **Bring back**, `memrain waiting reopen <id>` or
   `loops_update` `reopen`. A bot
   connected before buttons existed gets its webhook pointed here again,
@@ -80,7 +80,7 @@ saved as a note.
   presses too; until that worked the digest has no buttons.
 - **Answers.** A message from a confirmed chat is queued as a durable
   `telegram_update` job and Telegram gets its `200` at once. The job asks the
-  same chat engine as the admin's **Ask**. The per-answer cap
+  same chat engine as the panel's **Ask**. The per-answer cap
   (`MEMRAIN_CHAT_ANSWER_MAX_USD`), your daily cap
   (`MEMRAIN_CHAT_USER_DAY_USD`, shared with **Ask**)
   and the brain's (`MEMRAIN_DAILY_BUDGET_USD`) all apply, and the model gets
@@ -104,9 +104,9 @@ saved as a note.
   most one chat turn: if a restart interrupts an answer, the bot asks you to
   try again instead of paying for a second one. A note's page is named by its
   update id, so a re-run writes nothing new.
-- **Notifications.** With **Send notifications** ticked, each new notification
-  goes to each of your confirmed chats as one message: its kind and a link to
-  it in the admin, never the problem's own text. Telegram delivery has its own state and
+- **Notifications.** With **Tell the owner about problems** ticked, each new
+  notification goes to each of your confirmed chats as one message: its kind and
+  a link to it in the admin panel, never the problem's own text. Telegram delivery has its own state and
   retries, apart from the signed webhook (`MEMRAIN_NOTIFY_WEBHOOK_URL`): after
   5, 15, 60 and 240 minutes, then it is marked failed. A lost Telegram webhook
   is never sent here; add a Slack or Teams channel to hear about it
@@ -138,13 +138,14 @@ follow the prompts, or `/token` for a bot you already have. Copy the token
 ### 2. Save it and connect
 
 1. Open the admin console (`https://<your host>/admin/`) and sign in.
-2. On **Sources → Channels → Telegram**, paste the token and select
+2. Under **System → Services**, on the **Telegram** card, paste the token and select
    **Save token**. Memrain checks it with Telegram (`getMe`) before sealing it.
    Confirm with your passkey when asked.
 3. Select **Connect**. Memrain calls `setWebhook` with a new path token and
    secret. Telegram keeps one webhook per bot, so this replaces whatever the
    bot was pointed at before (an n8n workflow, say) at once.
-4. Tick **Answer messages**, and **Send notifications** if you want them.
+4. Tick **Answer messages**, and **Tell the owner about problems** if you want
+   notifications there.
 
 ### 3. Link your chat
 
@@ -158,7 +159,7 @@ follow the prompts, or `/token` for a bot you already have. Copy the token
 3. Ask the bot something, ending with `?`. The answer arrives within the chat
    engine's time limit (two minutes at most). Send anything else and it is
    saved as a note.
-4. **Test notification** sends one message to each of your own confirmed
+4. **Send a test to the owner** sends one message to each of your own confirmed
    chats.
 
 A brain upgraded from a version where you approved chats keeps them, but

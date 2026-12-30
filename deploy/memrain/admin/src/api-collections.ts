@@ -1,9 +1,9 @@
 import { errorSentence } from "./lib/error-text.ts";
 import { ApiError, expectOk, passkeyFetch } from "./lib/passkey-fetch.ts";
+import { adminSession } from "./lib/return-to.ts";
 
-// Calls behind the Collections page, a credential's "Reads" section, a
-// source's collection chip and "Who can read" drawer
-// (src/http/admin-collections.ts, src/http/admin-access.ts). A change is
+// Calls behind Who can read what, a credential's "Reads" section and a
+// source's collection chip (src/http/admin-collections.ts). A change is
 // always previewed first (dry_run) and applied at the revision the preview
 // returned; one that widens a read needs a step-up: wrap it in withReauth.
 
@@ -18,7 +18,7 @@ export interface CollectionView {
   personal_member_id: string | null;
   sources: Array<{ id: string; kind: string }>;
   groups: string[];
-  readers: Array<{ kind: CredentialKind; id: string; name: string; via: "open" | "grant" }>;
+  readers: Array<{ kind: CredentialKind; id: string; name: string; member: string | null; via: "open" | "grant" }>;
 }
 
 export interface CredentialReadsView {
@@ -31,10 +31,13 @@ export interface CredentialReadsView {
   /** null: no scope row, so it reads nothing through collections. */
   mode: ScopeMode | null;
   grants: string[];
-  /** The collections its member may read; nothing outside it can be granted. */
+  /** The collections it may read; nothing outside them can be granted. */
   ceiling: string[];
   reads: Array<{ collection: string; via: "open" | "grant" }>;
 }
+
+/** A key without limits of its own that may read a source whatever its collection says; `bearer` is the server's shared access key. */
+export interface FreeReader { kind: CredentialKind | "bearer"; id: string; name: string; member: string | null }
 
 export interface CollectionsOverview {
   model: "legacy" | "collections";
@@ -44,14 +47,14 @@ export interface CollectionsOverview {
   owner: string | null;
   owner_reads_members: boolean;
   collections: CollectionView[];
-  sources: Array<{ id: string; kind: string; collection_id: string | null }>;
+  sources: Array<{ id: string; kind: string; collection_id: string | null; also: FreeReader[] }>;
   groups: Array<{ id: string; display_name: string | null }>;
   members: Array<{ id: string; display_name: string | null }>;
   credentials: CredentialReadsView[];
   last_change: { actor: string; via: string; action: string; at: string } | null;
 }
 
-/** One reader a change widens or narrows: a credential, or a member's own app and chat. */
+/** One reader a change widens or narrows: a credential, or somebody's own chat. */
 export interface ReaderChangeRef {
   kind: CredentialKind | "member";
   id: string;
@@ -68,22 +71,10 @@ export interface AccessDiff {
   lose: ReaderChangeRef[];
 }
 
-export interface WhoCanReadView {
-  source_id: string;
-  model: "legacy" | "collections";
-  known: boolean;
-  reason?: string;
-  collection?: string | null;
-  members?: Array<{ id: string; via: "owner" | "personal" | "group"; groups: string[] }>;
-  credentials?: Array<{ kind: CredentialKind; id: string; name: string; member: string | null; via: "open" | "grant" }>;
-  /** Keys whose grant names no source: outside collections, they may read every source. */
-  unscoped?: string[];
-}
-
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
   const r = await passkeyFetch<T>(path, init);
   if (r.status === 401) {
-    window.location.hash = "#login";
+    adminSession.ended();
     throw new ApiError("unauthorized", 401, r.body as Record<string, unknown>);
   }
   return expectOk(r);
@@ -102,10 +93,8 @@ export const collectionsApi = {
   overview: () => call<CollectionsOverview>("/admin/api/collections"),
   create: (id: string, displayName: string, visibility: "open" | "restricted") =>
     call<unknown>("/admin/api/collections", post({ id, display_name: displayName, visibility })),
-  whoCanRead: (sourceId: string) => call<WhoCanReadView>(`/admin/api/sources/${seg(sourceId)}/who-can-read`),
   preview: (c: CollectionChange) => call<{ diff: AccessDiff }>(c.path, post({ ...c.body, dry_run: true })).then((r) => r.diff),
   apply: (c: CollectionChange, revision: number) => call<{ diff: AccessDiff }>(c.path, post({ ...c.body, expected_revision: revision })).then((r) => r.diff),
-
 };
 
 export const changes = {
@@ -119,22 +108,15 @@ export const changes = {
     ({ path: `/admin/api/sources/${seg(sourceId)}/place`, body: { collection_id: collection } }),
 };
 
-/** How a reader is named in a preview: "claude-web (tom's chat)" or "alice's own Memrain app and chat". */
-export function readerLabel(r: ReaderChangeRef, names: ReadonlyMap<string, string> = new Map()): string {
-  if (r.kind === "member") return `${r.id}'s own Memrain app and chat`;
-  const name = names.get(`${r.kind}:${r.id}`) ?? r.id;
-  return r.member === null ? name : `${name} (${r.member}'s chat)`;
-}
-
 /**
- * The words the owner sees for who sees a collection: an open one is
- * "Automatic" (every chat set to see all automatic collections, whose member
- * may use it, sees it, now and later; the owner's new chats start that way), a restricted one "Only
- * chats I pick" (chats it is ticked for). Not "all chats": a chat set to
- * ticked collections only does not see an open one.
+ * The words the owner sees for which apps read a collection: an open one is
+ * "Automatic" (every app set to read all automatic collections reads it, now
+ * and later; new apps start that way), a
+ * restricted one "Only apps I choose" (apps it is ticked for). Not "all apps":
+ * an app set to ticked collections only does not read an open one.
  */
 export const AUTOMATIC = "Automatic";
-export const PICKED_CHATS = "Only chats I pick";
+export const PICKED_CHATS = "Only apps I choose";
 export const visibilityText = (v: CollectionView["visibility"]) => (v === "open" ? AUTOMATIC : PICKED_CHATS);
 
 /** "1 source" / "9 sources". */
@@ -145,7 +127,7 @@ export function collectionsErrorText(e: unknown): string {
   if (e instanceof ApiError) {
     if (e.code === "reauth_required") return "Confirm with your passkey to make this change.";
     if (e.code === "cooldown") return "A passkey added in the last 24 hours cannot change access yet.";
-    if (e.code === "access_model_legacy") return "Memrain could not read how this brain shares sources, so nothing was changed.";
+    if (e.code === "access_model_legacy") return "Memrain could not read how its sources are shared, so nothing was changed.";
     if (e.code === "preview_unknown") return "Memrain could not check who this affects, so nothing was changed. Try again.";
   }
   return errorSentence(e);

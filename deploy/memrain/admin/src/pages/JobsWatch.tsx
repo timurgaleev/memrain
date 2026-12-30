@@ -1,7 +1,7 @@
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { buildHash } from "../lib/route.ts";
 import { useAsync } from "../hooks.ts";
-import { PageIntro } from "../components/PageIntro.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
 import { Section } from "../components/Tile.tsx";
 import { fmtInt, fmtTime } from "../lib/format.ts";
@@ -17,84 +17,130 @@ interface Job {
   created_at: string;
   finished_at: string | null;
 }
+interface Count { status: string; n: number }
 
 const statusBadge = (s: string) =>
   s === "succeeded" ? "success" : s === "failed" ? "error" : s === "running" ? "write" : "read";
 
-/** `kind` (from `#jobs/<kind>`) narrows the counts and the list to one job kind. */
-export function JobsWatchPage({ kind = null }: { kind?: string | null }) {
-  const state = useAsync<{ counts: { status: string; n: number }[]; recent: Job[]; kinds?: string[] }>(
+/** Failed, waiting or running: everything that did not end well or has not ended. */
+const isOpen = (status: string) => status !== "succeeded" && status !== "cancelled";
+const total = (counts: readonly Count[]) => counts.reduce((sum, c) => sum + c.n, 0);
+const runs = (n: number) => `${fmtInt(n)} ${n === 1 ? "run" : "runs"}`;
+
+/** "3 failed, 1 waiting": the counts of the runs this part is about, in words. */
+function openText(counts: readonly Count[]): string {
+  const open = counts.filter((c) => isOpen(c.status) && c.n > 0);
+  return open.length === 0 ? "None failed, none wait" : open.map((c) => `${fmtInt(c.n)} ${jobStateName(c.status).toLowerCase()}`).join(", ");
+}
+
+/**
+ * The runs behind the tasks, on the Tasks page. `kind` (from `#jobs/<kind>`) narrows the counts and the list to one
+ * kind of work. `shown`: the page was opened for this part, so it is open and scrolled to; `ready` says that what
+ * stands above it has loaded and will not move it any more.
+ */
+export function JobsWatchPage({ kind = null, shown = true, ready = true }: { kind?: string | null; shown?: boolean; ready?: boolean }) {
+  const state = useAsync<{ counts: Count[]; recent: Job[]; kinds?: string[] }>(
     (signal) => api.jobsWatch(signal, kind), [kind], { intervalMs: 15000 },
   );
   const kinds = [...new Set([...(state.data?.kinds ?? []), ...(kind ? [kind] : [])])].sort();
+  const [open, setOpen] = useState(shown);
+  const [all, setAll] = useState(false);
+
+  useEffect(() => { if (shown) setOpen(true); }, [shown, kind]);
+
+  const part = useRef<HTMLHeadingElement>(null);
+  const scrolledTo = useRef<string | null>(null);
+  const settled = ready && state.status !== "loading";
+  useEffect(() => {
+    if (!shown) { scrolledTo.current = null; return; }
+    if (scrolledTo.current === (kind ?? "") || !part.current) return;
+    window.scrollTo({ top: part.current.getBoundingClientRect().top + window.scrollY - 96 });
+    // Once per link: a later refresh must not pull a reader back here.
+    if (settled) scrolledTo.current = kind ?? "";
+  }, [shown, kind, settled]);
 
   return (
     <>
-      <h1 className="page-title">
-        Jobs{" "}
-        <InfoTip label="Jobs">
-          Each job is one piece of background work, such as syncing an account or answering a Telegram message. A failed
-          job says why. Most are tried again on their own.
+      <h2 className="section-title" ref={part}>
+        Runs that failed or wait{" "}
+        <InfoTip label="Runs that failed or wait">
+          One run is one piece of work, such as reading an account or answering a Telegram message. A failed run says why,
+          and most are tried again on their own. A task that fails five times in a row pauses itself: resume it in the table
+          above once the cause is gone.
         </InfoTip>
-      </h1>
-      <PageIntro>Work the server runs in the background, and what failed.</PageIntro>
-      <div className="field list-search">
-        <label htmlFor="jobs-kind">Show</label>
-        <select
-          id="jobs-kind"
-          value={kind ?? ""}
-          onChange={(e) => { window.location.hash = buildHash({ name: "jobs", param: e.target.value || null }); }}
-        >
-          <option value="">All jobs</option>
-          {kinds.map((k) => <option key={k} value={k}>{workName(k)}</option>)}
-        </select>
-      </div>
+      </h2>
+      <details className="panel disclosure" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
+        <summary>{state.data ? openText(state.data.counts) : "Show the runs"}</summary>
+        <div className="field list-search mt-3">
+          <label htmlFor="jobs-kind">Kind of work</label>
+          <select
+            id="jobs-kind"
+            value={kind ?? ""}
+            onChange={(e) => { window.location.hash = buildHash({ name: "jobs", param: e.target.value || null }); }}
+          >
+            <option value="">Everything</option>
+            {kinds.map((k) => <option key={k} value={k}>{workName(k)}</option>)}
+          </select>
+        </div>
+        <div className="segmented mb-3" role="group" aria-label="Show runs">
+          <button type="button" className={all ? "" : "active"} aria-pressed={!all} onClick={() => setAll(false)}>Failed or waiting</button>
+          <button type="button" className={all ? "active" : ""} aria-pressed={all} onClick={() => setAll(true)}>All latest</button>
+        </div>
+        <Section state={state}>
+          {({ counts, recent }) => <Runs counts={counts} recent={recent} all={all} kind={kind} />}
+        </Section>
+      </details>
+    </>
+  );
+}
 
-      <Section state={state}>
-        {({ counts, recent }) => (
-          <>
-            {counts.length > 0 && (
-              <div className="metrics">
-                {counts.map((c) => (
-                  <div className="metric" key={c.status}>
-                    <div className="metric-value">{fmtInt(c.n)}</div>
-                    <div className="metric-label">{jobStateName(c.status)}</div>
-                  </div>
-                ))}
-              </div>
-            )}
-            <h2 className="section-title">Latest jobs</h2>
-            {recent.length === 0 ? (
-              <div className="feed-empty">
-                {kind ? "No jobs of this kind yet." : "No jobs yet. They start when an app saves text or a source syncs."}{" "}
-                {!kind && <a href="#connections">Connect a source</a>}
-              </div>
-            ) : (
-              <div className="table-wrap">
-                <table className="stack-table">
-                  <thead>
-                    <tr><th>Job</th><th>Result</th><th>Started</th><th>Finished</th><th>Tried again</th></tr>
-                  </thead>
-                  <tbody>
-                    {recent.map((j) => (
-                      <tr key={j.id}>
-                        <th scope="row" title={j.kind}>{workName(j.kind)}</th>
-                        <td data-label="Result">
-                          <span className={`badge badge-${statusBadge(j.status)}`}>{jobStateName(j.status)}</span>
-                          {j.error_code && <div className="muted small" title={j.error_code}>{jobErrorText(j.error_code)}</div>}
-                        </td>
-                        <td data-label="Started" className="text-secondary">{fmtTime(j.created_at)}</td>
-                        <td data-label="Finished" className="text-secondary">{j.finished_at ? fmtTime(j.finished_at) : "—"}</td>
-                        <td data-label="Tried again" className="text-secondary">{j.retry_count === 0 ? "no" : j.retry_count === 1 ? "once" : `${j.retry_count} times`}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </>
-        )}
-      </Section>
+/** The list, and under it what the counts know that the list does not show: the server sends its latest runs only. */
+function Runs({ counts, recent, all, kind }: { counts: readonly Count[]; recent: readonly Job[]; all: boolean; kind: string | null }) {
+  const rows = all ? recent : recent.filter((j) => isOpen(j.status));
+  const known = total(counts);
+  const wanted = total(all ? counts : counts.filter((c) => isOpen(c.status)));
+  const older = Math.max(0, wanted - rows.length);
+  if (known === 0) {
+    return (
+      <div className="feed-empty">
+        {kind ? "Nothing of this kind has run yet." : <>Nothing has run yet. Work starts when an app saves something or an account is read. <a href="#connections">Connect an account</a></>}
+      </div>
+    );
+  }
+  if (wanted === 0) {
+    return <div className="feed-empty">Nothing failed and nothing waits. {runs(known)} ended well or {known === 1 ? "was" : "were"} cancelled.</div>;
+  }
+  return (
+    <>
+      {rows.length > 0 && (
+        <div className="table-wrap">
+          <table className="stack-table">
+            <thead>
+              <tr><th>Work</th><th>Result</th><th>Started</th><th>Finished</th><th>Tried again</th></tr>
+            </thead>
+            <tbody>
+              {rows.map((j) => (
+                <tr key={j.id}>
+                  <th scope="row" title={j.kind}>{workName(j.kind)}</th>
+                  <td data-label="Result">
+                    <span className={`badge badge-${statusBadge(j.status)}`}>{jobStateName(j.status)}</span>
+                    {j.error_code && <div className="muted small" title={j.error_code}>{jobErrorText(j.error_code)}</div>}
+                  </td>
+                  <td data-label="Started" className="text-secondary">{fmtTime(j.created_at)}</td>
+                  <td data-label="Finished" className="text-secondary">{j.finished_at ? fmtTime(j.finished_at) : "—"}</td>
+                  <td data-label="Tried again" className="text-secondary">{j.retry_count === 0 ? "no" : j.retry_count === 1 ? "once" : `${j.retry_count} times`}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {older > 0 && (
+        <p className="muted small">
+          {fmtInt(older)} older {older === 1 ? "run" : "runs"} {all ? "" : `that failed or ${older === 1 ? "waits" : "wait"} `}{older === 1 ? "is" : "are"} not shown: this list covers the latest runs only.
+          {kind === null && " Choose a kind of work above to see further back."}
+        </p>
+      )}
     </>
   );
 }

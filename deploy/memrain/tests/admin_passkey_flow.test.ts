@@ -834,6 +834,73 @@ describe("setup-links route", () => {
   });
 });
 
+// Value: protects=the length the owner set for a sign-in; fails_when=a value nobody may set lengthens it, a lowered one
+// leaves older sessions open, or the passkey is no longer asked for again; why_new=new setting; seam=env
+describe("stay signed in", () => {
+  const KEY = "MEMRAIN_STAY_SIGNED_IN_DAYS";
+  const saved = process.env[KEY];
+  const set = (v: string | undefined) => { if (v === undefined) delete process.env[KEY]; else process.env[KEY] = v; };
+  beforeEach(() => set(undefined));
+  afterEach(() => set(saved));
+  const maxAge = (res: Response) => Number(/^memrain_admin=[0-9a-f]{64};.*Max-Age=(\d+)/.exec(res.headers.getSetCookie().find((c) => /^memrain_admin=[0-9a-f]/.test(c))!)![1]);
+
+  it("lasts 12 hours when nothing usable is set, and as many days as set otherwise", async () => {
+    const { soft } = await settledOwner();
+    let ip = 0;
+    for (const [value, hours] of [[undefined, 12], ["", 12], ["0", 12], ["31", 12], ["-1", 12], ["1.5", 12], ["soon", 12], ["1e1", 12], ["0x1e", 12], ["1", 24], ["30", 720]] as const) {
+      set(value);
+      const b = new Browser(`198.51.100.${++ip}`);
+      expect({ value, maxAge: maxAge(await login(b, soft)) }).toEqual({ value, maxAge: hours * 3600 });
+      tick(hours * HOUR - MIN);
+      expect({ value, open: b.signedIn() }).toEqual({ value, open: true });
+      tick(2 * MIN);
+      expect({ value, open: b.signedIn() }).toEqual({ value, open: false });
+    }
+  });
+
+  it("lowering it ends an older session at its next request and leaves a newer one", async () => {
+    const { soft } = await settledOwner();
+    set("30");
+    const old = new Browser("198.51.100.61");
+    await login(old, soft);
+    tick(3 * 24 * HOUR);
+    const recent = new Browser("198.51.100.62");
+    await login(recent, soft);
+    expect([old.signedIn(), recent.signedIn()]).toEqual([true, true]);
+    set("2");
+    expect([old.signedIn(), recent.signedIn()]).toEqual([false, true]);
+    // Ended for good: raising it again does not bring the session back.
+    set("30");
+    expect([old.signedIn(), recent.signedIn()]).toEqual([false, true]);
+  });
+
+  it("still asks for the passkey before a dangerous action on a day-old session", async () => {
+    const { soft } = await settledOwner();
+    set("30");
+    const b = new Browser("198.51.100.63");
+    await login(b, soft);
+    expect((await reauth(b, soft)).status).toBe(200);
+    expect((await b.post("/admin/api/setup-links", {})).status).toBe(200);
+    tick(24 * HOUR);
+    expect(b.signedIn()).toBe(true);
+    expect(await (await b.post("/admin/api/setup-links", {})).json()).toEqual({ error: "reauth_required" });
+    expect((await reauth(b, soft)).status).toBe(200);
+    tick(5 * MIN + 1000);
+    expect(await (await b.post("/admin/api/setup-links", {})).json()).toEqual({ error: "reauth_required" });
+  });
+
+  it("only ever shortens a sign-in that names no passkey", async () => {
+    for (const [value, secret, link] of [[undefined, 24, 168], ["30", 24, 168], ["2", 24, 48]] as const) {
+      set(value);
+      const b = new Browser("203.0.113.9");
+      expect(maxAge(await b.post("/admin/login", { token: BOOT }))).toBe(secret * 3600);
+      const minted = await new Browser("203.0.113.9").post("/admin/api/issue-magic-link", {}, { authorization: `Bearer ${BOOT}` });
+      const { url } = (await minted.json()) as { url: string };
+      expect(maxAge(await new Browser("203.0.113.9").call(new URL(url).pathname))).toBe(link * 3600);
+    }
+  });
+});
+
 describe("step-up, revoke and cooldown", () => {
   it("revoke, regenerate and setup-link need a fresh step-up that lasts 5 minutes", async () => {
     const { b, soft } = await settledOwner();
@@ -1326,7 +1393,9 @@ describe("sign-out-everywhere", () => {
     expect((await new Browser("198.51.100.210").post("/admin/api/passkey/recovery", { code: codes[7] })).status).toBe(200);
     const gate = gateQuery(/UPDATE admin_setup_links SET revoked_at/, true);
     try {
-      expect((await b.post("/admin/api/sign-out-everywhere")).status).toBe(200);
+      const res = await b.post("/admin/api/sign-out-everywhere");
+      expect(res.status).toBe(503);
+      expect(await res.json()).toMatchObject({ error: "setup_links_left" });
     } finally {
       gate.restore();
     }

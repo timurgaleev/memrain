@@ -178,7 +178,7 @@ a container whose image did not change, so a restart is the step that applies
 it. Captured queries are scrubbed of personal data before they are stored
 unless you also set `scrub: false`.
 
-Then open **Labelling** in the admin panel (Operations section). For each
+Then open **System → Labelling** in the admin panel. For each
 captured query, click Review. You see the top ten documents the current search
 returns; mark every one that answers the query, add tags such as
 `intent:topic kind:alias`, and save. Leave Split on `auto`: three in ten

@@ -26,8 +26,8 @@ let toastSeq = 0;
 const FILTERS: { id: SettingsFilter; label: string }[] = [
   { id: "all", label: "All" },
   { id: "changed", label: "Changed from default" },
-  { id: "locked", label: "Locked" },
-  { id: "pending", label: "Pending restart" },
+  { id: "locked", label: "Cannot be changed here" },
+  { id: "pending", label: "Waits for a restart" },
 ];
 
 type View = "settings" | "history";
@@ -56,12 +56,12 @@ export function SettingsPage({ param = null }: { param?: string | null }) {
       <div className="page-head">
         <div className="page-head-text">
           <h1 className="page-title">
-            Settings{" "}
-            <InfoTip label="Settings">
-              Most changes apply after a restart. Security settings can only be made stricter here.
+            All settings{" "}
+            <InfoTip label="All settings">
+              Everything you need day to day is on Features and the other pages. Most changes start working after a restart. Settings that protect your data can only be made stricter here.
             </InfoTip>
           </h1>
-          <PageIntro>Every setting Memrain reads, what it is set to now and where that value comes from.</PageIntro>
+          <PageIntro>Every setting Memrain has: what it is set to now, who set it, and whether you can change it here.</PageIntro>
         </div>
       </div>
       {report.data && <SystemBlock report={report.data} />}
@@ -96,8 +96,8 @@ function SettingsBody({ report, actions, initialQuery }: { report: SettingsRepor
     <>
       {report.database === "unavailable" && (
         <div className="warning-bar" role="alert">
-          The database could not be read, so stored settings are missing below and nothing can be changed. What you see
-          comes from the server environment and the built-in defaults.
+          The database could not be read, so what was saved here is missing below and nothing can be changed. What you see
+          comes from the server's own configuration and the built-in defaults.
         </div>
       )}
       {report.database === "disabled" && (
@@ -115,7 +115,7 @@ function SettingsBody({ report, actions, initialQuery }: { report: SettingsRepor
             id={searchId}
             type="search"
             value={query}
-            placeholder="Name, key or what it does"
+            placeholder="Its name or what it does"
             autoComplete="off"
             onChange={(e) => setQuery(e.target.value)}
           />
@@ -136,10 +136,10 @@ function SettingsBody({ report, actions, initialQuery }: { report: SettingsRepor
       </div>
 
       {related.length > 0 && (
-        <section className="panel settings-related" aria-label="Elsewhere in the admin">
+        <section className="panel settings-related" aria-label="On other pages">
           {related.map((h) => (
             <p key={h.title}>
-              <a href={buildHash({ name: h.route, param: null })}>{h.title}</a> — {h.note}
+              <a href={buildHash({ name: h.route, param: null })}>{h.title}</a>: {h.note}
             </p>
           ))}
         </section>
@@ -183,7 +183,7 @@ function SettingGroupView({ title, items, open, actions }: { title: string; item
   );
 }
 
-const VIA: Record<string, string> = { admin: "admin", cli: "server CLI", "import-env": "environment import", boot: "start-up" };
+const VIA: Record<string, string> = { admin: "in this panel", cli: "on the server", "import-env": "taken over from the server's configuration", boot: "at start-up" };
 
 /** The change history, newest first, 50 at a time, optionally for one setting. */
 function SettingsHistory({ keyFilter, onKeyFilter, settings }: { keyFilter: string; onKeyFilter: (k: string) => void; settings: SettingView[] }) {

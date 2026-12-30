@@ -69,7 +69,7 @@ const audits = async (e: Engine) => Number((await e.query<{ n: number }>(`SELECT
 for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) describe(`admin collections routes (${name})`, () => {
   const BOOT = "boot-secret";
 
-  async function harness(fresh: { value: boolean }) {
+  async function harness(fresh: { value: boolean }, publicBearer = false) {
     const db = await open();
     const auth = createAdminAuth({ bootstrapToken: BOOT });
     const login = await auth.handleAuthRoute(
@@ -80,7 +80,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     const call = async (path: string, body?: unknown, headers: Record<string, string> = { cookie, origin: HOST }) => {
       const init: RequestInit = body === undefined ? {} : { method: "POST", body: JSON.stringify(body) };
       const r = new Request(`${HOST}${path}`, { ...init, headers });
-      return (await handleAdminApi(r, new URL(r.url), { storage: db.storage, requireAdmin: auth.requireAdmin, sessionFresh: async () => fresh.value }))!;
+      return (await handleAdminApi(r, new URL(r.url), { storage: db.storage, requireAdmin: auth.requireAdmin, publicBearer, sessionFresh: async () => fresh.value }))!;
     };
     return { db, e: db.storage.engine(), call };
   }
@@ -182,6 +182,54 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       const alice = view.credentials.find((c) => c.id === "alice-claude")!;
       expect(alice).toMatchObject({ member: "alice", mode: "selected", grants: [], ceiling: ["personal-alice"], reads: [] });
       expect(view.members.map((m) => m.id)).toEqual(["alice", "tom"]);
+    } finally { await db.close(); }
+  });
+
+  // Value: protects=the "who can read it" sentence for keys whose grant names no source; fails_when=the panel says "only"
+  // while such a key reads the source, or names one the read path refuses; why_new=no other test asks who they are.
+  it("the overview names, source by source, the keys without limits that really read it", async () => {
+    const { db, e, call } = await harness({ value: false }, true);
+    try {
+      type View = { owner_reads_members: boolean; sources: Array<{ id: string; also: Array<{ id: string }> }> };
+      const also = async (): Promise<Record<string, unknown>> => {
+        const v = await (await call("/admin/api/collections")).json() as View;
+        return { too: v.owner_reads_members, ...Object.fromEntries(v.sources.map((s) => [s.id, s.also.map((x) => x.id)])) };
+      };
+      await registerSource(e, { id: "me-mail", kind: "mailbox", pathPrefix: "/me-mail" });
+      await registerSource(e, { id: "person-ora", kind: "other", pathPrefix: "/person-ora" });
+      await seedMember(e, "ora", { personalSource: "person-ora" }, OPS);
+      await setOwner(e, "ora");
+      const free = async (id: string, member?: string) => {
+        await token(e, id, member);
+        await e.query(`UPDATE access_tokens SET permissions = '{}'::jsonb WHERE name = $1`, [id]);
+      };
+      await free("own-cli", "ora");
+      await free("root");
+      // One person: a key bound to nobody and the shared key read all but mail; nothing is kept from the owner.
+      expect(await also()).toEqual({ too: true, default: ["own-cli", "root", "public"], "me-mail": ["own-cli"], "person-ora": ["own-cli", "root", "public"] });
+      // Fail-closed mode refuses a key without a list, not the shared key.
+      const saved = process.env.MEMRAIN_TENANT_FAIL_CLOSED;
+      process.env.MEMRAIN_TENANT_FAIL_CLOSED = "1";
+      try {
+        expect(await also()).toEqual({ too: true, default: ["public"], "me-mail": [], "person-ora": ["public"] });
+      } finally {
+        if (saved === undefined) delete process.env.MEMRAIN_TENANT_FAIL_CLOSED;
+        else process.env.MEMRAIN_TENANT_FAIL_CLOSED = saved;
+      }
+      // A server that asks every key to belong to a person refuses the one bound to nobody.
+      const asks = process.env.MEMRAIN_REQUIRE_MEMBER;
+      process.env.MEMRAIN_REQUIRE_MEMBER = "1";
+      try {
+        expect(await also()).toMatchObject({ default: ["own-cli", "public"] });
+      } finally {
+        if (asks === undefined) delete process.env.MEMRAIN_REQUIRE_MEMBER;
+        else process.env.MEMRAIN_REQUIRE_MEMBER = asks;
+      }
+
+      // Marked for the owner only: their own key without limits still reads it, nothing else does.
+      await registerSource(e, { id: "board", kind: "other", pathPrefix: "/board" });
+      await e.query(`UPDATE sources SET owner_only = true WHERE id = 'board'`);
+      expect(await also()).toMatchObject({ board: ["own-cli"] });
     } finally { await db.close(); }
   });
 

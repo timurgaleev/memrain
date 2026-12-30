@@ -42,7 +42,7 @@ interface UnreadReport {
   private: Array<{ id: string; kind: string }>;
 }
 
-/** Once the brain reads through collections: sources in no collection (or in one no chat holds), and where they may go. */
+/** Once access goes through collections: sources in no collection (or in one nobody reads), and where they may go. */
 interface PlacementReport {
   model: "collections";
   sources: Array<{ id: string; kind: string; pages: number; collection_id: string | null }>;
@@ -51,7 +51,7 @@ interface PlacementReport {
 }
 
 /**
- * One banner per source that holds documents no chat can read. The owner picks
+ * One banner per source that holds documents no app can read. The owner picks
  * which of their credentials to open it to (nothing is ticked), previews the
  * change, then applies it; or keeps the source private. Sources kept private
  * are listed below, each with an Undo.
@@ -81,12 +81,12 @@ export function UnreadSourcesBanner() {
         : report.sources.map((s) => <UnreadSourceCard key={s.id} source={s} onDone={load} />)}
       {report.private.length > 0 && (
         <details className="panel">
-          <summary>Sources set aside on purpose ({fmtInt(report.private.length)}): you aren't warned that no chat sees them</summary>
+          <summary>Hidden warnings ({fmtInt(report.private.length)}): sources you know nobody reads</summary>
           <ul>
             {report.private.map((p) => (
               <li key={p.id}>
                 {p.id} ({p.kind}){" "}
-                <button type="button" className="btn-link" aria-label={`Undo set aside for ${p.id}`} onClick={() => void undo(p.id)}>Undo</button>
+                <button type="button" className="btn-link" aria-label={`Show the warning again: ${p.id}`} onClick={() => void undo(p.id)}>Show the warning again</button>
               </li>
             ))}
           </ul>
@@ -149,21 +149,21 @@ function UnreadSourceCard({ source, onDone }: { source: UnreadSource; onDone: ()
   return (
     <div className="warning-bar" role="status">
       <p>
-        No chat can see <strong>{source.id}</strong> ({fmtInt(source.pages)} documents).
-        {source.held ? ` It belongs to ${source.member === null ? "a member" : `member ${source.member}`}, who sees it with their own keys.` : " Choose which of your apps and keys should see it:"}
+        No app can read <strong>{source.id}</strong> ({fmtInt(source.pages)} documents).
+        {source.held ? ` Somebody else connected it and reads it with their own apps.` : " Choose which of your apps may read it:"}
       </p>
       {!source.held && (source.candidates.length === 0
-        ? <p className="empty-note">You have no working API key or app to share it with.</p>
+        ? <p className="empty-note">You have no working app to share it with. <a href="#agents">Connect one under Apps</a>.</p>
         : (
           <fieldset className="calendar-list">
-            <legend>Your apps and keys</legend>
+            <legend>Your apps</legend>
             {source.candidates.map((c) => {
               const k = keyOf(c);
               return (
                 <label key={k} className="checkbox-label calendar-option">
                   <input type="checkbox" checked={chosen.has(k)} disabled={busy} onChange={(e) => toggle(k, e.target.checked)} />
                   <span className="calendar-name">
-                    {c.name} ({c.kind === "token" ? "API key" : "app"}; sees {c.read_sources.join(", ") || "nothing"})
+                    {c.name} ({c.kind === "token" ? "key" : "app"}; reads {c.read_sources.join(", ") || "nothing"})
                   </span>
                 </label>
               );
@@ -172,14 +172,14 @@ function UnreadSourceCard({ source, onDone }: { source: UnreadSource; onDone: ()
         ))}
       {preview && (
         <ul>
-          {preview.map((d) => <li key={keyOf(d)}>{d.name} sees {d.before.join(", ") || "nothing"} now, and {d.after.join(", ")} after</li>)}
+          {preview.map((d) => <li key={keyOf(d)}>{d.name} reads {d.before.join(", ") || "nothing"} now, and {d.after.join(", ")} after</li>)}
         </ul>
       )}
       {error && <p className="error-text" role="alert">{error}</p>}
       <div className="dialog-actions">
         {!source.held && <button type="button" className="btn btn-secondary btn-sm" disabled={busy || credentials.length === 0} onClick={doPreview}>Preview</button>}
         {!source.held && <button type="button" className="btn btn-primary btn-sm" disabled={busy || preview === null || credentials.length === 0} onClick={apply}>Apply</button>}
-        <button type="button" className="btn-link" disabled={busy} onClick={keepPrivate} aria-label={`Set aside (stop this warning): ${source.id}`}>Set aside (stop this warning)</button>
+        <button type="button" className="btn-link" disabled={busy} onClick={keepPrivate} aria-label={`Hide this warning: ${source.id}`}>Hide this warning</button>
       </div>
     </div>
   );
@@ -187,9 +187,9 @@ function UnreadSourceCard({ source, onDone }: { source: UnreadSource; onDone: ()
 
 /**
  * Collections mode: one banner for every source in no collection, each row
- * with where it may go, Place (previewed first: who gains it), and Keep
- * private, which is a recorded decision that stops the banner and the alert.
- * A source in a collection no chat holds is flagged with that collection.
+ * with where it may go, Share it (previewed first: who gains it), and Hide
+ * this warning, a recorded decision that stops the banner and the alert.
+ * A source in a collection nobody reads is flagged with that collection.
  */
 function UnplacedSourcesBanner({ report, onDone }: { report: PlacementReport; onDone: () => void }) {
   const unplaced = report.sources.filter((s) => s.collection_id === null);
@@ -202,10 +202,10 @@ function UnplacedSourcesBanner({ report, onDone }: { report: PlacementReport; on
       {unplaced.length > 0 && (
         <>
           <p>
-            <strong>{fmtInt(unplaced.length)} {unplaced.length === 1 ? "source is" : "sources are"} in no collection</strong>, so no chat can see{" "}
-            {unplaced.length === 1 ? "it" : "them"} through a collection (keys that aren't limited to sources may still see it).{" "}
-            <InfoTip label="sources in no collection">
-              Put each in a collection (you'll see who gains it first), or keep it out of collections to stop this warning.
+            <strong>{fmtInt(unplaced.length)} {unplaced.length === 1 ? "source is" : "sources are"} not shared with anyone</strong>. Only apps without limits of their own can read{" "}
+            {unplaced.length === 1 ? "it" : "them"}. Choose who may, or hide the warning if that is how you want it.{" "}
+            <InfoTip label="sources not shared with anyone">
+              A collection is a set of sources with the same readers. You see who starts reading before anything changes.
             </InfoTip>
           </p>
           <ul className="placement-rows">
@@ -220,7 +220,7 @@ function UnplacedSourcesBanner({ report, onDone }: { report: PlacementReport; on
             return (
               <li key={s.id} className="placement-row">
                 <span className="placement-source"><strong>{s.id}</strong> <span className="muted small">({s.kind}, {fmtInt(s.pages)} documents)</span></span>
-                <span>In {name}, but no chat sees {name} yet. To share it, tick {name} for a chat on the Collections page.</span>
+                <span>In {name}, which nobody reads yet. Open {name} under <a href="#collections">Who can read what</a> and tick who may read it.</span>
               </li>
             );
           })}
@@ -264,7 +264,7 @@ function UnplacedRow({ source, collections, onDone }: {
     } catch (e) {
       if (e instanceof ApiError && e.status === 409) {
         setPreview((await automationApi.previewPlacement(source.id, target)).diff);
-        throw new Error("Someone changed access since the preview, so nothing was moved. Check the updated list and try again.");
+        throw new Error("Someone changed access since the preview, so nothing was changed. Check the updated list and try again.");
       }
       throw e;
     }
@@ -280,11 +280,11 @@ function UnplacedRow({ source, collections, onDone }: {
       <span className="placement-controls">
         <label className="sr-only" htmlFor={selectId}>Collection for {source.id}</label>
         <select id={selectId} value={target} disabled={busy || collections.length === 0} onChange={(e) => choose(e.target.value)}>
-          <option value="">{collections.length === 0 ? "No collection to put it in yet" : "Choose a collection…"}</option>
+          <option value="">{collections.length === 0 ? "No collection yet" : "Choose a collection…"}</option>
           {collections.map((c) => <option key={c.id} value={c.id}>{c.display_name} ({c.visibility === "open" ? AUTOMATIC : PICKED_CHATS})</option>)}
         </select>
-        <button type="button" className="btn btn-primary btn-sm" disabled={busy || preview === null} onClick={place} aria-label={`Put it there: ${source.id}`}>Put it there</button>
-        <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={keepPrivate} aria-label={`Keep out of collections: ${source.id}`}>Keep out</button>
+        <button type="button" className="btn btn-primary btn-sm" disabled={busy || preview === null} onClick={place} aria-label={`Share it: ${source.id}`}>Share it</button>
+        <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={keepPrivate} aria-label={`Hide this warning: ${source.id}`}>Hide this warning</button>
       </span>
       {preview && <GainList source={source.id} preview={preview} />}
       {error && <p className="error-text" role="alert">{error}</p>}

@@ -132,6 +132,9 @@ export async function decideWriteGateHold(
 ): Promise<{ status: WriteGateDecisionStatus }> {
   const decidedBy = opts.decidedBy.trim().slice(0, 200) || "operator";
   const status = await engine.transaction(async (tx): Promise<WriteGateDecisionStatus> => {
+    // The document before its hold, the order an edit of it takes them in.
+    // scope: operator-only the document of the hold named below
+    await tx.query(`SELECT 1 FROM documents WHERE id = (SELECT document_id FROM write_gate_holds WHERE id = $1) FOR UPDATE`, [opts.holdId]);
     // scope: operator-only a decision names one hold by id from the operator's queue
     const held = await tx.query<{ document_id: string; source_id: string; target_ref: string; binding: string; decision: string | null }>(
       `SELECT document_id, source_id, target_ref, binding, decision FROM write_gate_holds WHERE id = $1 FOR UPDATE`,
@@ -145,7 +148,7 @@ export async function decideWriteGateHold(
     if (opts.decision === "approve") {
       // scope: upstream the document id comes from the hold row locked above
       const doc = await tx.query<{ frontmatter: Record<string, unknown> | null }>(
-        `SELECT frontmatter FROM documents WHERE id = $1 FOR UPDATE`,
+        `SELECT frontmatter FROM documents WHERE id = $1`,
         [hold.document_id],
       );
       const fm = doc.rows[0]?.frontmatter ?? null;

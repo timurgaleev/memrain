@@ -14,10 +14,8 @@ import { useConfirm } from "../components/Confirm.tsx";
 import { useListFilter } from "../components/ListFilter.tsx";
 import { Section } from "../components/Tile.tsx";
 
-// Credentials section of the Agents page: the unified view over OAuth
-// clients + legacy API keys (personal access tokens), with per-credential
-// usage, PAT mint/revoke, OAuth client register/revoke, and the per-client
-// token TTL override. Minted secrets are shown ONCE — only hashes persist.
+// The list on the Apps page: OAuth clients and API keys together, with use, key mint/revoke, OAuth client register/revoke, and
+// the per-client token TTL override. Minted secrets are shown ONCE — only hashes persist.
 
 interface CredentialUsage {
   requests_today: number;
@@ -74,7 +72,7 @@ export function CredentialsSection() {
   const [confirmUi, ask] = useConfirm();
   // Revoked rows are history: the working ones come first.
   const rows = [...(list.data?.agents ?? [])].sort((a, b) => Number(b.status === "active") - Number(a.status === "active"));
-  const { shown, search, more } = useListFilter(rows, "Find an app or key", (r) => `${r.name} ${r.id} ${r.member_id ?? ""}`);
+  const { shown, search, more } = useListFilter(rows, "Find an app or key", (r) => `${r.name} ${r.id}`);
   const close = () => setEditing(null);
   const row = editing?.row;
 
@@ -282,8 +280,8 @@ function TokenGrantView({ row, onClose }: { row: CredentialRow; onClose: () => v
     ["Tool set", toolSetWords(row.tool_surface ?? null) ?? ""],
     ["Reads text written by", writerWords(row.min_trust ?? null) ?? ""],
     ["Daily limit (USD)", row.budget_usd_per_day == null ? "unlimited" : String(row.budget_usd_per_day)],
-    ["Whose takes it sees", refused ?? (row.takes_holders_effective ? list(row.takes_holders_effective) : "everyone's")],
-  ];
+    ["Whose opinions it sees", refused ?? (row.takes_holders_effective ? list(row.takes_holders_effective) : "everyone's")],
+      ];
   return (
     <Dialog title={`Permissions: ${row.name}`} onClose={onClose}>
       <p className="text-xs mt-0">

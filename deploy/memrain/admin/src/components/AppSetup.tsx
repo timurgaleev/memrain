@@ -38,7 +38,7 @@ export function AppSetup({ cred }: { cred: NewCredential }) {
           </div>
         ))}
       </Tabs>
-      <p className="hint">Shown once: closing this dialog clears the secret from the page. Check the connection by asking the app to call memrain’s whoami tool.</p>
+      <p className="hint">Shown once: closing this dialog clears the secret from the page. To check it, ask the app “who am I in Memrain?”.</p>
     </section>
   );
 }

@@ -372,7 +372,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await page(db.storage, "late", "late/a");
       expect((await syncNotifications(e, { webhook: true, env })).opened).toBe(1);
       expect((await deliveries()).find((d) => d.ref === "late")).toEqual({ ref: "late", state: "pending", error: null });
-      expect(await notificationSentence(e, { kind: "source_unread", ref: "late" }, "alert")).toBe("No chat can read source late");
+      expect(await notificationSentence(e, { kind: "source_unread", ref: "late" }, "alert")).toBe("No app can read source late");
 
       await readsExactly(e, { kind: "token", id: "laptop" }, ["drive"]);
       await markSourcePrivate(e, "mail");

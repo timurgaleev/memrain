@@ -112,9 +112,9 @@ unless the user asked for it.
 ### Slack and Teams
 
 These are connectors, not transcript lanes: the brain's operator sets them up
-on the admin Sources page, never through this skill, and they stay off
-until configured. Point the user to `docs/connectors/SLACK.md` (a Slack app of
-their own, channels the bot was invited to, direct messages never read) or
+on the admin panel's Connected accounts page, never through this skill, and they
+stay off until configured. Point the user to `docs/connectors/SLACK.md` (a Slack
+app of their own, channels the bot was invited to, direct messages never read) or
 `docs/connectors/MICROSOFT.md` Part 4 (Teams chats and meeting transcripts,
 one permission needing admin consent). Once a sync ran, `sources_list` shows
 the `chat` source and `search` finds the channel or chat days. Do not ask for a

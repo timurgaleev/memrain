@@ -156,7 +156,7 @@ once, or one is only missing, Memrain first asks the provider about each and
 removes only what was deleted there. What the account can no longer open stays
 until you remove it.
 Disconnecting an account drops its stored credential; the synced pages stay
-until the operator deletes them from the Sources page.
+until the operator deletes them on the Connected accounts page.
 
 There is no support inbox to email — the operator runs the entire
 stack.

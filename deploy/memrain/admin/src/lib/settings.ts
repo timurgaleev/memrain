@@ -144,14 +144,16 @@ export function stateText(s: SettingView): { text: string; tone: StateTone } {
   return { text: shown, tone: "value" };
 }
 
+const FIXED = "Fixed by the server; cannot be changed here";
+
 /** Where a value comes from, in the owner's words; the same words on every page that shows a setting. */
 export function originLabel(s: SettingView): string {
   switch (s.lockReason) {
     case "secret": return "Secret";
     case "env_only":
-    case "environment": return "Set on the server";
+    case "environment": return FIXED;
     default:
-      if (s.origin === "env" || s.origin === "env_empty") return "Set on the server";
+      if (s.origin === "env" || s.origin === "env_empty") return FIXED;
       return s.origin === "db" ? (s.setAtInstall ? "Set at install" : "Changed here") : "Default";
   }
 }
@@ -260,16 +262,16 @@ export function classCounts(list: readonly SettingView[]): { behaviour: number; 
 
 const GROUPS: readonly [string, string][] = [
   ["alerts", "Alerts"],
-  ["search", "Search & ranking"],
+  ["search", "Search"],
   ["facts", "Facts"],
-  ["models", "Models"],
-  ["chat", "Chat & agents"],
-  ["connectors", "Connectors"],
-  ["cycle", "Background work"],
-  ["ingest", "Ingest & indexing"],
-  ["spend", "Spend & limits"],
-  ["security", "Security"],
-  ["system", "Server & infrastructure"],
+  ["models", "AI models"],
+  ["chat", "Ask and apps"],
+  ["connectors", "Connected accounts"],
+  ["cycle", "Tasks"],
+  ["ingest", "Saving and preparing text"],
+  ["spend", "Spending limits"],
+  ["security", "Security and access"],
+  ["system", "Server"],
   ["other", "Other"],
   ["secrets", "Secrets"],
 ];
@@ -294,31 +296,31 @@ const RELATED: readonly RelatedHit[] = [
     terms: ["grant", "grants", "credential", "credentials", "token", "permissions", "read set", "read-shared"],
     title: "What a key or an app may read",
     route: "agents",
-    note: "What each key and app may read is set under Connect an app → Permissions.",
+    note: "What each key and app may read is set on Apps.",
   },
   {
     terms: ["facts", "fact extraction", "connector", "item cap", "account cap"],
     title: "Per-account fact extraction and limits",
     route: "connections",
-    note: "Each connected account's fact extraction and limits are on its row under Sources, then Manage.",
+    note: "Each connected account's fact extraction and limits are on its row under Connected accounts, then Manage.",
   },
   {
     terms: ["alert", "alerts", "notification", "notifications", "notify"],
     title: "Alerts",
     route: "notifications",
-    note: "Alert switches and their thresholds are also under Notifications, beside the alerts they raise.",
+    note: "Alert switches and their thresholds are also on Problems, under Tell me when.",
   },
   {
     terms: ["owner only", "owner-only", "federated", "sharing", "private", "access"],
-    title: "Source sharing",
-    route: "access",
-    note: "Who reads each source is set under Access.",
+    title: "Who can read what",
+    route: "collections",
+    note: "Who may read each part of what is saved is set under Who can read what.",
   },
   {
     terms: ["daemon", "pause", "autonomy", "spend path", "caps", "spend cap", "budget"],
-    title: "Background tasks and their spending limits",
+    title: "Tasks and their spending limits",
     route: "autonomy",
-    note: "Pause or resume background work, and set what each task may spend, under Background tasks.",
+    note: "Pause or resume background work, and set what each task may spend, on Tasks.",
   },
 ];
 

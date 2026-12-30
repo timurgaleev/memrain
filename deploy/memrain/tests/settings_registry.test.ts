@@ -56,9 +56,11 @@ describe("settings registry", () => {
       "MEMRAIN_LOOPS_EXTRACT", "MEMRAIN_LOOPS_EXTRACT_CHATS", "MEMRAIN_LOOPS_EXTRACT_DAYS", "MEMRAIN_LOOPS_EXTRACT_FILES", "MEMRAIN_LOOPS_EXTRACT_MAIL", "MEMRAIN_LOOPS_EXTRACT_MEETINGS", "MEMRAIN_LOOPS_EXTRACT_NOTES", "MEMRAIN_LOOPS_EXTRACT_VOICE",
       "MEMRAIN_LOOPS_FRESH_DAYS", "MEMRAIN_OWNER_NAMES", "MEMRAIN_PUBLISHED_FEEDS", "MEMRAIN_QUIET_HOURS", "MEMRAIN_RERANK", "MEMRAIN_RERANK_PROVIDER",
       "MEMRAIN_SMTP_FROM", "MEMRAIN_SMTP_HOST", "MEMRAIN_SMTP_PORT", "MEMRAIN_SMTP_SECURITY", "MEMRAIN_SMTP_USER",
-      "MEMRAIN_TIMEZONE",
+      "MEMRAIN_STAY_SIGNED_IN_DAYS", "MEMRAIN_TIMEZONE",
     ]);
     expect(settingDef("MEMRAIN_RERANK_PROVIDER")?.risk).toBe("step_up");
+    // How long a stolen session lives is a step-up too.
+    expect(settingDef("MEMRAIN_STAY_SIGNED_IN_DAYS")).toMatchObject({ risk: "step_up", domain: "security" });
     // Where email goes is a step-up; opening a private relay is environment only.
     expect(settingDef("MEMRAIN_SMTP_HOST")?.risk).toBe("step_up");
     expect(settingDef("MEMRAIN_SMTP_ALLOW_PRIVATE")?.class).toBe("infra");

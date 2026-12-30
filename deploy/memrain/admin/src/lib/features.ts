@@ -24,8 +24,10 @@ export const SUGGESTED_LIMIT = "1.00";
 export type Need =
   /** The daily spending limit: the page offers the one-click amount beside it. */
   | { kind: "limit" }
-  /** A switch that must be on, or a setting that must hold one of `values`. */
-  | { kind: "setting"; key: string; label: string; values?: readonly string[] }
+  /** A switch that must be on, or a setting that must hold one of `values`; `off` is what its card says while it is not. */
+  | { kind: "setting"; key: string; label: string; off: string; values?: readonly string[] }
+  /** The background tasks must not all be paused. A "task" asks for that too. */
+  | { kind: "unpaused" }
   | { kind: "connector_key" }
   | { kind: "mailbox" }
   | { kind: "task"; daemon: string; label: string };
@@ -74,9 +76,10 @@ export interface FeatureGroup { id: string; title: string; intro: string; featur
 
 const feature = (id: FeatureId, parts: FeatureParts): Feature => ({ id, ...FEATURE_TEXT[id], ...parts });
 
-const needSetting = (key: string, label: string, values?: readonly string[]): Need => (values ? { kind: "setting", key, label, values } : { kind: "setting", key, label });
-const daemons = needSetting("MEMRAIN_DAEMONS", "background tasks");
-const connectors = needSetting("MEMRAIN_CONNECTORS_ENABLED", "connected accounts");
+const needSetting = (key: string, label: string, off = `“${label}” is off`, values?: readonly string[]): Need =>
+  ({ kind: "setting", key, label, off, ...(values ? { values } : {}) });
+const daemons = needSetting("MEMRAIN_DAEMONS", "background tasks", "background tasks are off");
+const connectors = needSetting("MEMRAIN_CONNECTORS_ENABLED", "connected accounts", "connected accounts are off");
 const upTo = (key: string, fallback: string, per: string) => (c: Caps) => `Up to ${c(key, fallback)} ${per}`;
 
 export const FEATURE_GROUPS: readonly FeatureGroup[] = [
@@ -170,9 +173,9 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
       feature("facts", { stops: ["account-facts"], items: [{ key: "MEMRAIN_FACTS_EXTRACTION", price: upTo("MEMRAIN_FACTS_WRITE_BUDGET_USD", "0.25", "a page") }] }),
       feature("account-facts", {
         needs: [{ kind: "limit" }, connectors, needSetting("MEMRAIN_FACTS_EXTRACTION", "Facts from conversations"),
-          needSetting("MEMRAIN_WRITE_GATE_ROWS", "new facts held for your review", ["quarantine"]),
+          needSetting("MEMRAIN_WRITE_GATE_ROWS", "new facts held for your review", "new facts are not held for review", ["quarantine"]),
           // The outside-text gate caps the row gate for mail and chat rows: off or flag lowers quarantine (connectors-facts.ts).
-          needSetting("MEMRAIN_WRITE_GATE_EXTERNAL", "text from outside held for your review", ["quarantine", "reject"])],
+          needSetting("MEMRAIN_WRITE_GATE_EXTERNAL", "text from outside held for your review", "text from outside is not held for review", ["quarantine", "reject"])],
         price: () => "Up to each account's own daily limit",
         link: { href: "#connections", label: "Choose accounts" },
         items: [],
@@ -181,7 +184,7 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
         link: { href: "#approvals/people", label: "Choose people" },
         items: [
           { key: "MEMRAIN_PEOPLE_SYNTH", name: "Pages about people", price: upTo("MEMRAIN_PEOPLE_SYNTH_DAILY_USD", "0.20", "a day") },
-          { key: "MEMRAIN_PEOPLE_SYNTH_SOURCE", name: "Save them in", kind: "text", placeholder: "A source only you read", help: "The name of a source marked as owner-only on Sources. Without one, no page is written." },
+          { key: "MEMRAIN_PEOPLE_SYNTH_SOURCE", name: "Save them in", kind: "text", placeholder: "A source only you read", help: "The name of a source marked “Only you” under Rules. Without one, no page is written." },
         ],
       }),
       feature("contradictions", {
@@ -237,7 +240,7 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
     title: "How it runs",
     intro: "The clock and the upkeep behind everything else.",
     features: [
-      feature("daemons", { stops: ["digest", "priorities", "promises", "replies"], items: [{ key: "MEMRAIN_DAEMONS" }] }),
+      feature("daemons", { stops: ["digest", "priorities", "promises", "replies"], needs: [{ kind: "unpaused" }], items: [{ key: "MEMRAIN_DAEMONS" }] }),
       feature("local-time", {
         items: [
           { key: ZONE_KEY, name: "Memrain's time zone", kind: "timezone" },
@@ -268,7 +271,7 @@ export function stopsWith(f: Feature, settings: readonly SettingView[]): string[
   });
 }
 
-/** The search ranking models by name, as the card on Search calls them. */
+/** The search ranking models by name, as the choice of the model calls them. */
 export const RERANK_NAMES = { haiku: "Haiku (AI model)", bedrock: "Amazon Rerank" } as const;
 
 export function rerankPrice(usdPer1000: number | null): string {
@@ -472,34 +475,68 @@ export function ownAccounts(r: ConnectorsReport) {
   return r.accounts.filter((a) => a.member_id === null);
 }
 
-/** A missing need in words, with where to fix it. */
-export interface Missing { text: string; href: string | null }
+/** The button beside a missing need that puts it right here. */
+export type Fix = { label: string } & (
+  | { kind: "setting"; key: string }
+  /** `daemon` is "all" for the pause of every task. */
+  | { kind: "task"; action: "enable" | "resume"; daemon: string }
+);
+
+/**
+ * A missing need in words: `text` is what must be there ("background tasks on"), `state` what a switched-on feature waits
+ * for ("background tasks are off"). Put right by `fix`, or on the page `href` names.
+ */
+export interface Missing { text: string; state: string; href: string | null; fix: Fix | null }
 
 /** What a card still needs, leaving out anything a report that failed to load cannot tell. */
 export function missingNeeds(f: Feature, ctx: NeedsContext): Missing[] {
   const out: Missing[] = [];
+  const add = (m: Missing) => { if (!out.some((x) => x.text === m.text)) out.push(m); };
   for (const n of f.needs ?? []) {
     if (n.kind === "setting") {
       const s = ctx.settings.find((x) => x.key === n.key);
       if (s && (n.values ? !n.values.includes(chosen(s)) : !isOn(s))) {
-        out.push({ text: n.values ? n.label : `${n.label} on`, href: n.values ? advancedHref(n.key) : null });
+        const here = !n.values && switchBlock(s, "1", dailyLimit(ctx.settings)) === null;
+        add({
+          text: n.values ? n.label : `${n.label} on`, state: n.off, href: here ? null : advancedHref(n.key),
+          fix: here ? { kind: "setting", key: n.key, label: `Turn on ${n.label}` } : null,
+        });
       }
     }
     if (n.kind === "connector_key" && ctx.connectors && ctx.connectors.kek_id === null) {
-      out.push({ text: "a key on the server that protects account sign-ins", href: "#connections" });
+      add({ text: "a key on the server that protects account sign-ins", state: "the server has no key that protects account sign-ins; whoever runs it can add one", href: "#connections", fix: null });
     }
     if (n.kind === "mailbox" && ctx.connectors) {
       const mail = new Set(ctx.connectors.providers.flatMap((p) => Object.entries(p.service_kinds).filter(([, k]) => k.includes("mailbox")).map(([svc]) => svc)));
       if (!ownAccounts(ctx.connectors).some((a) => a.status !== "revoked" && a.services.some((svc) => mail.has(svc)))) {
-        out.push({ text: "a mailbox connected", href: "#connections" });
+        add({ text: "a mailbox connected", state: "no mailbox is connected", href: "#connections", fix: null });
       }
     }
-    if (n.kind === "task" && ctx.daemons) {
+    if ((n.kind === "task" || n.kind === "unpaused") && ctx.daemons?.paused_all) {
+      add({ text: "background tasks resumed", state: "background tasks are paused", href: null, fix: { kind: "task", action: "resume", daemon: "all", label: "Resume all background tasks" } });
+    } else if (n.kind === "task" && ctx.daemons) {
       const d = ctx.daemons.daemons.find((x) => x.name === n.daemon);
-      if (ctx.daemons.paused_all) out.push({ text: "background tasks resumed", href: "#autonomy" });
-      else if (d && (!d.enabled || d.env_disabled)) out.push({ text: `the “${n.label}” task on`, href: "#autonomy" });
-      else if (d?.paused) out.push({ text: `the “${n.label}” task resumed`, href: "#autonomy" });
+      if (d && (!d.enabled || d.env_disabled)) {
+        // Switched off in the server's own configuration: nothing here turns it on.
+        add({
+          text: `the “${n.label}” task on`, state: `the “${n.label}” task is off${d.env_disabled ? " on the server" : ""}`, href: d.env_disabled ? "#autonomy" : null,
+          fix: d.env_disabled ? null : { kind: "task", action: "enable", daemon: n.daemon, label: `Turn on the “${n.label}” task` },
+        });
+      } else if (d?.paused) {
+        add({ text: `the “${n.label}” task resumed`, state: `the “${n.label}” task is paused`, href: null, fix: { kind: "task", action: "resume", daemon: n.daemon, label: `Resume the “${n.label}” task` } });
+      }
     }
   }
   return out;
+}
+
+/** Whether the feature's own on-and-off switch is on; a choice, an amount and what is always on are not one. */
+export function switchedOn(f: Feature, item: FeatureItem, s: SettingView): boolean {
+  return !item.kind && !f.always && isOn(s);
+}
+
+/** Whether something missing keeps the feature from working even when it is on. A daily limit counts only where nothing works without one. */
+export function isHeld(f: Feature, ctx: NeedsContext): boolean {
+  const needsLimit = f.items[0]?.gated === true || Boolean(f.needs?.some((n) => n.kind === "limit"));
+  return missingNeeds(f, ctx).length > 0 || (needsLimit && dailyLimit(ctx.settings) === null);
 }

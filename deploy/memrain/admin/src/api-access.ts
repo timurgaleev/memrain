@@ -1,7 +1,7 @@
 import { ApiError, expectOk, passkeyFetch } from "./lib/passkey-fetch.ts";
 import type { ReaderChange, SharingView, SourceFlag } from "./lib/access.ts";
 
-// Calls behind the Access page. A 401 goes to sign-in like every panel call;
+// Calls behind the Rules page. A 401 goes to sign-in like every panel call;
 // any other refusal keeps its code and body (ApiError), so withReauth can
 // answer reauth_required and the page can show the server's own message.
 async function call<T>(path: string, init?: RequestInit): Promise<T> {

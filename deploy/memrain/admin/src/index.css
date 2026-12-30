@@ -140,14 +140,10 @@ kbd {
 .kbd-hint:hover kbd { color: var(--text-primary); border-color: var(--text-muted); }
 
 .sidebar-nav { display: flex; flex-direction: column; gap: 2px; margin-bottom: var(--space-4); }
-.nav-section {
-  font-size: var(--fs-xs);
-  font-weight: 600;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--text-muted);
-  padding: 0 var(--space-4) 6px;
-}
+/* The menu's two parts, each under its own quiet heading. */
+.nav-group { display: flex; flex-direction: column; gap: 2px; }
+.nav-group + .nav-group { margin-top: var(--space-4); }
+.nav-title { font-size: var(--fs-xs); color: var(--text-muted); padding: 0 var(--space-4) 6px; }
 
 .nav-item {
   display: flex;
@@ -503,6 +499,20 @@ label { display: block; font-size: var(--fs-sm); font-weight: 500; margin-bottom
 .subnav-more[aria-expanded="true"]::after { content: "\25B4"; }
 .subnav-later { display: flex; flex-wrap: wrap; gap: 0 var(--space-1); flex-basis: 100%; border-top: 1px solid var(--border); }
 
+/* An item with many pages: each heading with its links beside it. */
+.subnav-groups { display: grid; gap: 0; }
+.subnav-group { display: grid; grid-template-columns: 104px minmax(0, 1fr); align-items: baseline; }
+.subnav-title { color: var(--text-muted); font-size: var(--fs-xs); }
+.subnav-links { display: flex; flex-wrap: wrap; gap: 0 var(--space-1); }
+.subnav-group .subnav-item { min-height: 36px; padding-block: 6px; }
+.section-picker { display: none; }
+@media (max-width: 768px) {
+  .subnav-wide { display: none; }
+  .section-picker { display: flex; align-items: center; gap: var(--space-3); margin-bottom: var(--space-4); }
+  .section-picker label { margin: 0; color: var(--text-secondary); }
+  .section-picker select { flex: 1; min-width: 0; }
+}
+
 /* Home: what needs the owner. */
 .needs-list { list-style: none; margin: 0; padding: 0; }
 .needs-row {
@@ -537,6 +547,7 @@ label { display: block; font-size: var(--fs-sm); font-weight: 500; margin-bottom
 .login-logo { font-size: var(--fs-md); font-weight: 600; color: var(--text-secondary); margin-bottom: var(--space-2); }
 .login-title { font-size: var(--fs-xl); font-weight: 600; margin: 0 0 var(--space-5); }
 .login-box .btn { margin-top: var(--space-3); }
+/* A line under the title: the title gives up its own distance to it. */
 .login-hint { color: var(--text-muted); font-size: var(--fs-xs); margin-top: var(--space-3); }
 .login-error { color: var(--error); font-size: var(--fs-sm); margin-top: var(--space-2); }
 
@@ -2000,11 +2011,11 @@ pre.copy-value {
 .setting-origin {
   display: inline-flex;
   padding: 1px var(--space-2);
-  border-radius: 999px;
+  border-radius: 10px;
   border: 1px solid var(--border-strong);
   font-size: var(--fs-xs);
   color: var(--text-secondary);
-  white-space: nowrap;
+  white-space: normal;
 }
 .origin-db { color: var(--accent-text); border-color: var(--accent-line); background: var(--accent-soft); }
 .origin-locked { color: var(--warning-text); border-color: var(--warning-line); background: var(--warning-weak); }
@@ -2247,6 +2258,7 @@ details.how > * + * { margin-top: 6px; }
 @media (max-width: 768px) {
   .stack-table, .stack-table tbody { display: block; width: 100%; }
   .table-wrap .stack-table { min-width: 0; }
+  .table-wrap .spend-table { min-width: 0; }
   .stack-table thead { display: none; }
   /* One row: its name with the buttons on the right, then the facts flowing on as "label value". */
   .stack-table tr { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1) var(--space-4); padding: 10px 0; border-bottom: 1px solid var(--border); }
@@ -2314,7 +2326,7 @@ details.how > * + * { margin-top: 6px; }
 .feature-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); }
 .feature-name { margin: 0; font-size: var(--fs-sm); font-weight: 600; line-height: 1.4; color: var(--text-primary); text-wrap: balance; }
 .feature-purpose { margin: 0; font-size: var(--fs-sm); line-height: 1.5; color: var(--text-secondary); }
-.feature-control { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px var(--space-2); flex: none; }
+.feature-control { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px var(--space-2); flex: 0 1 auto; min-width: 0; }
 .feature-choice { display: flex; flex-wrap: wrap; gap: var(--space-1); }
 .feature-items { list-style: none; margin: var(--space-1) 0 0; padding: var(--space-2) 0 0; border-top: 1px solid var(--border); display: grid; gap: var(--space-2); }
 fieldset.feature-items { border-width: 0; padding-inline: 0; }
@@ -2438,6 +2450,7 @@ fieldset.feature-items { border-width: 0; padding-inline: 0; }
 .list-plain { padding-left: var(--space-4); }
 .list-plain li { margin-bottom: var(--space-2); }
 .sidebar-foot { margin-top: auto; padding: var(--space-4) var(--space-3); border-top: 1px solid var(--border); }
+.sidebar-foot .nav-item { margin: 0 calc(-1 * var(--space-3)) var(--space-2); }
 /* An OAuth connect waiting for the owner's yes, above every page. */
 .consent-panel {
   background: var(--accent-weak);
@@ -2474,6 +2487,19 @@ fieldset.feature-items { border-width: 0; padding-inline: 0; }
 .brand-loop { stroke: var(--white); }
 .tile .kv { font-size: var(--fs-xs); }
 .setup-time { color: var(--success); margin: 0 0 var(--space-3); }
+
+/* Who can read what: the answer in one sentence, which takes the focus after a choice. */
+.readers-sentence { font-size: var(--fs-md); line-height: 1.5; max-width: 70ch; }
+.readers-sentence:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 4px; }
+/* One connected account is up to three table rows: a line only under the last. */
+.account-entry tr:not(:last-child) > * { border-bottom: 0; }
+/* The whole card opens the feature. */
+.feature-card { cursor: pointer; }
+.feature-card:hover { border-color: var(--border-strong); }
+@media (max-width: 768px) {
+  .desktop-only { display: none; }
+  .account-entry tr:not(:last-child) { border-bottom: 0; }
+}
 
 /* Cards for publications, search ranking and the batch lane. */
 .setting-source { justify-content: flex-start; }
@@ -2535,6 +2561,9 @@ fieldset.feature-items { border-width: 0; padding-inline: 0; }
 }
 .line-list > li:first-child { border-top: 0; }
 .line-list > li > :first-child { flex: 1 1 240px; min-width: 0; }
+.line-sub { display: block; margin-top: 2px; }
 @media (max-width: 640px) {
   .line-list .btn { min-height: 44px; }
 }
+
+@media (max-width: 768px) { .cmdk-row { min-height: 44px; } }

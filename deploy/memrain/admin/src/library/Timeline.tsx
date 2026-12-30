@@ -55,7 +55,7 @@ export function TimelinePage({ param }: { param: string | null }) {
     <>
       <h1 className="page-title">Timeline</h1>
       <PageIntro>
-        Dated events from across the brain, newest first: meetings, decisions, releases and anything else an agent
+        Dated events from everything Memrain holds, newest first: meetings, decisions, releases and anything else an agent
         recorded with a date.
       </PageIntro>
       <div className="filter-bar filter-wrap">

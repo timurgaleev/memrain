@@ -65,7 +65,7 @@ const CORPUS_WORDS = { pages: "pages", facts: "facts", entities: "people & thing
 
 interface Chip { label: string; href: string; tone: "error" | "warning" }
 
-// Activity → Status: how the server is doing, for whoever runs it. Home shows what needs the owner.
+// System → Status: how the server is doing, for whoever runs it. Overview shows what needs a person.
 export function StatusPage() {
   const now = useNow(5000);
   const health = useAsync<HealthBody>(() => api.health(), [], { intervalMs: HEALTH_MS });
@@ -92,14 +92,14 @@ export function StatusPage() {
     .sort((a, b) => b.use - a.use);
 
   const chips: Chip[] = [];
-  if (h && h.failed_jobs_24h > 0) chips.push({ label: `${fmtInt(h.failed_jobs_24h)} failed jobs (24 hours)`, href: "#jobs", tone: "error" });
-  if (indicators.data && indicators.data.error_rate_24h > 2) chips.push({ label: `${indicators.data.error_rate_24h}% of calls failed`, href: "#log", tone: "error" });
+  if (h && h.failed_jobs_24h > 0) chips.push({ label: `${h.failed_jobs_24h === 1 ? "1 run of a task" : `${fmtInt(h.failed_jobs_24h)} runs of tasks`} failed in 24 hours: see why`, href: "#jobs", tone: "error" });
+  if (indicators.data && indicators.data.error_rate_24h > 2) chips.push({ label: `${indicators.data.error_rate_24h}% of the calls by apps failed: see which`, href: "#log", tone: "error" });
   if (indicators.data && indicators.data.access_ending_7d > 0) {
     const n = indicators.data.access_ending_7d;
     chips.push({ label: `${fmtInt(n)} ${n === 1 ? "app loses" : "apps lose"} access within 7 days`, href: "#agents", tone: "warning" });
   }
-  if (h && h.embed_coverage_pct === null) chips.push({ label: "How much text can be searched could not be checked", href: "#activity", tone: "warning" });
-  else if (h && h.embed_coverage_pct !== null && h.embed_coverage_pct < 0.99) chips.push({ label: `${pct(h.embed_coverage_pct)} of the text can be searched`, href: "#activity", tone: "warning" });
+  if (h && h.embed_coverage_pct === null) chips.push({ label: "We could not check how much of the text a search can find", href: "#features/embed-gaps", tone: "warning" });
+  else if (h && h.embed_coverage_pct !== null && h.embed_coverage_pct < 0.99) chips.push({ label: `A search finds only ${pct(h.embed_coverage_pct)} of the text: catch up`, href: "#features/embed-gaps", tone: "warning" });
   if (spend7.data && spend7.data.coverage.unpriced_calls > 0) chips.push({ label: `${fmtInt(spend7.data.coverage.unpriced_calls)} calls with no known price (7 days)`, href: "#spend", tone: "warning" });
   for (const c of capRows.filter((c) => c.use > 0.8)) {
     chips.push({ label: `${c.row.client_name ?? c.row.client_id} at ${Math.round(c.use * 100)}% of its daily limit`, href: "#spend", tone: c.use >= 1 ? "error" : "warning" });
@@ -121,7 +121,7 @@ export function StatusPage() {
       <div className="status-strip" role="status">
         <span className="strip-item">
           <span className={`dot ${health.data ? (health.data.ok ? "dot-ok" : "dot-error") : health.status === "error" ? "dot-error" : "dot-idle"}`} />
-          {health.data ? <span className="mono">{health.data.version ?? "unknown build"}</span> : health.status === "error" ? "health check failed" : "checking…"}
+          {health.data ? <span className="mono">{health.data.version ?? "unknown version"}</span> : health.status === "error" ? "the server does not answer" : "checking…"}
           {health.data?.maintenance === true && <span className="badge badge-write">maintenance</span>}
         </span>
         <span className="strip-item">
@@ -142,16 +142,16 @@ export function StatusPage() {
             Status{" "}
             <InfoTip label="Status">
               Every number has an <span className="info-inline">i</span> that says what it counts. The boxes show the last
-              24 hours; the charts count days in UTC.
+              24 hours. In the charts a day starts at midnight UTC.
             </InfoTip>
           </h1>
-          <PageIntro>Is everything running, who uses the brain, and what it costs.</PageIntro>
+          <PageIntro>Is everything running, which apps use Memrain, and what it costs.</PageIntro>
         </div>
         <RangePicker value={range} onChange={pickRange} />
       </div>
 
       <div className="tiles">
-        <Tile title="Health" help={<InfoTip id="tile.health" />} state={brain} intervalMs={HEALTH_MS} now={now} isEmpty={(d) => d.health === null} emptyText="Health metrics are unavailable on this engine.">
+        <Tile title="Health" help={<InfoTip id="tile.health" />} state={brain} intervalMs={HEALTH_MS} now={now} isEmpty={(d) => d.health === null} emptyText="This server does not report these numbers.">
           {(d) => {
             const x = d.health;
             if (!x) return null;
@@ -160,9 +160,9 @@ export function StatusPage() {
                 <div className="tile-figure">{x.embed_coverage_pct === null ? "Not known" : pct(x.embed_coverage_pct)}<span className="tile-unit">{x.embed_coverage_pct === null ? "could not check" : "searchable"}</span></div>
                 <dl className="kv">
                   <dt>Ready to search</dt><dd>{x.embedded_chunks === null || x.embeddable_chunks === null ? "not known" : `${fmtInt(x.embedded_chunks)} / ${fmtInt(x.embeddable_chunks)}`}</dd>
-                  <dt>Last write</dt><dd>{x.lag_seconds === null ? "n/a" : fmtAgo(new Date(now - x.lag_seconds * 1000).toISOString(), now)}</dd>
+                  <dt>Last saved</dt><dd>{x.lag_seconds === null ? "not known" : fmtAgo(new Date(now - x.lag_seconds * 1000).toISOString(), now)}</dd>
                   <dt>Waiting to process</dt><dd>{fmtInt(x.queue_depth)}</dd>
-                  <dt>Failed jobs (24 h)</dt><dd className={x.failed_jobs_24h > 0 ? "error-text" : undefined}>{fmtInt(x.failed_jobs_24h)}</dd>
+                  <dt>Failed runs (24 h)</dt><dd className={x.failed_jobs_24h > 0 ? "error-text" : undefined}>{fmtInt(x.failed_jobs_24h)}</dd>
                 </dl>
               </>
             );
@@ -172,12 +172,12 @@ export function StatusPage() {
         <Tile title="Traffic" window="last 24h" help={<InfoTip id="tile.traffic" />} state={stats} intervalMs={HEALTH_MS} now={now}>
           {(d) => (
             <>
-              <div className="tile-figure">{fmtInt(d.requests_today ?? 0)}<span className="tile-unit">requests</span></div>
+              <div className="tile-figure">{fmtInt(d.requests_today ?? 0)}<span className="tile-unit">calls</span></div>
               {trends.data && <><Sparkline values={last7(trends.data.requests.map((r) => r.requests))} tone={1} /><span className="tile-sub spark-caption">7-day trend</span></>}
               <dl className="kv">
                 <dt>Failed calls</dt>
                 <dd className={(indicators.data?.error_rate_24h ?? 0) > 2 ? "error-text" : undefined}>
-                  {indicators.data ? `${indicators.data.error_rate_24h}%` : indicators.status === "error" ? "unavailable" : "…"}
+                  {indicators.data ? `${indicators.data.error_rate_24h}%` : indicators.status === "error" ? "not known" : "…"}
                 </dd>
               </dl>
               <div className="tile-sub">Busiest apps today</div>
@@ -207,15 +207,15 @@ export function StatusPage() {
           )}
         </Tile>
 
-        <Tile title="Jobs" help={<InfoTip id="tile.jobs" />} state={jobs} intervalMs={JOBS_MS} now={now}>
+        <Tile title="Tasks" help={<InfoTip id="tile.jobs" />} state={jobs} intervalMs={JOBS_MS} now={now}>
           {(d) => {
             const lastFail = d.recent.find((j) => j.status === "failed");
             return (
               <>
                 <div className="tile-figure">{fmtInt(jobCount("running"))}<span className="tile-unit">running</span></div>
                 <dl className="kv">
-                  <dt>Queued</dt><dd>{fmtInt(jobCount("pending"))}</dd>
-                  <dt>Failed (all time)</dt><dd className={jobCount("failed") > 0 ? "error-text" : undefined}>{fmtInt(jobCount("failed"))}</dd>
+                  <dt>Waiting</dt><dd>{fmtInt(jobCount("pending"))}</dd>
+                  <dt>Failed, still on record</dt><dd className={jobCount("failed") > 0 ? "error-text" : undefined}>{fmtInt(jobCount("failed"))}</dd>
                   <dt>Last failure</dt>
                   <dd className="ellipsis" title={lastFail?.last_error ?? undefined}>{lastFail ? <a href="#jobs">{workName(lastFail.kind)}, {fmtAgo(lastFail.finished_at ?? lastFail.created_at, now)}</a> : "none recent"}</dd>
                 </dl>
@@ -225,7 +225,7 @@ export function StatusPage() {
         </Tile>
       </div>
 
-      <section className="corpus" aria-label="What the brain holds">
+      <section className="corpus" aria-label="What Memrain holds">
         {(["pages", "facts", "entities"] as const).map((k) => (
           <div className="corpus-cell" key={k}>
             <div className="corpus-value">
@@ -291,7 +291,7 @@ function retentionNote(d: AdminTimeseries): React.ReactNode {
 
 function activityEmpty(d: AdminTimeseries): React.ReactNode {
   return d.request_log.db_enabled
-    ? <>No app has called the brain in this range. Connect one from the <a href="#setup">setup guide</a>.{retentionNote(d)}</>
+    ? <>No app has called Memrain in this range. <a href="#agents">Connect an app</a>.{retentionNote(d)}</>
     : <>No calls listed in this range. Some calls are not listed on this server. <InfoTip label="Which calls are listed">Calls from an app with its own key or sign-in are always listed. Calls with the server's shared key, or from the server itself, are listed only when <a className="info-link" href={advancedHref("MEMRAIN_REQUEST_LOG_DB")}>this setting</a> is on.</InfoTip>{retentionNote(d)}</>;
 }
 
@@ -388,7 +388,7 @@ function TrendCharts({ trends, now }: { trends: AsyncState<AdminTimeseries>; now
         </ChartFrame>
         <ChartFrame
           {...frame}
-          title="Searches (all sources)"
+          title="Searches"
           help="chart.searches"
           isEmpty={(d) => searches(d).total === 0}
           empty="No searches ran in this range. Your own searches in this panel are not counted. New searches can take a minute to appear."
@@ -425,7 +425,7 @@ function TrendCharts({ trends, now }: { trends: AsyncState<AdminTimeseries>; now
             />
           )}
         </ChartFrame>
-        <ChartFrame {...frame} title="Who uses the brain" help="chart.agents" isEmpty={(d) => noCalls(d) || d.top_agents.length === 0} empty={activityEmpty} note={oauthOnly}>
+        <ChartFrame {...frame} title="Which apps use Memrain" help="chart.agents" isEmpty={(d) => noCalls(d) || d.top_agents.length === 0} empty={activityEmpty} note={oauthOnly}>
           {(d) => {
             const rest = d.totals.requests - sum(d.top_agents.map((a) => a.calls));
             return (
@@ -459,7 +459,7 @@ export function SpendTable({ rows, label, name = (k) => k, none = "Not recorded"
   const max = Math.max(...sorted.map((r) => r.usd), 0);
   return (
     <div className="table-wrap">
-      <table>
+      <table className="spend-table">
         <thead><tr><th>{label}</th><th className="num">Calls</th><th className="num">USD</th><th className="bar-col" aria-hidden="true" /></tr></thead>
         <tbody>
           {sorted.map((r) => (

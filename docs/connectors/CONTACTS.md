@@ -12,9 +12,9 @@ to you) read it. No collection or public read opens it, and
 
 ## Connect
 
-All of it can be done in the admin: tick the contacts service under **Sources →
-Add account** (the form adds a source for it when there is none), sign in at the
-provider, then press **Check contacts** on the account and, when the numbers look
+All of it can be done in the admin: choose the contacts service under
+**Connected accounts → Add account** (the form adds a source for it when there is
+none), sign in at the provider, then press **Check contacts** on the account and, when the numbers look
 right, **Start syncing contacts**, which saves your yes and turns the account's
 sync on in one step. If the account or the address book changed since the check,
 nothing is saved and the page shows the new numbers first. The same steps on the
@@ -22,7 +22,7 @@ command line:
 
 1. Create the source: `memrain sources register contacts --kind contacts --path-prefix people/`
    (any id; the kind is what matters).
-2. Connect the account from /admin like any other Google or Microsoft service,
+2. Connect the account like any other Google or Microsoft service,
    picking **contacts** (Google, scope `contacts.readonly`) or
    **outlook_contacts** (Microsoft, permission `Contacts.Read`). Connecting it
    does not touch the grants of your mail, calendar or drive accounts: it is a

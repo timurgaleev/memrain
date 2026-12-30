@@ -11,22 +11,24 @@ export interface CollectionsState {
 
 const CRED = (over: Json) => ({ kind: "token", unscoped: false, grants: [], reads: [], ...over });
 
+const CLI = { kind: "token", id: "cli", name: "cli", member: "tom" };
+
 export function switchedScenario(): Json {
   return {
     model: "collections", revision: 7, known: true, owner: "tom", owner_reads_members: false,
     collections: [
       { id: "personal", display_name: "Personal", visibility: "open", personal_member_id: null,
         sources: [{ id: "default", kind: "other" }, { id: "me-mail", kind: "mailbox" }], groups: [],
-        readers: [{ kind: "token", id: "chatgpt", name: "chatgpt", via: "open" }, { kind: "token", id: "claude-web", name: "claude-web", via: "open" }] },
+        readers: [{ kind: "token", id: "chatgpt", name: "chatgpt", member: "tom", via: "open" }, { kind: "token", id: "claude-web", name: "claude-web", member: "tom", via: "open" }] },
       { id: "personal-alice", display_name: "Alice's own", visibility: "restricted", personal_member_id: "alice",
-        sources: [{ id: "person-alice", kind: "other" }], groups: [], readers: [{ kind: "token", id: "alice-claude", name: "alice-claude", via: "grant" }] },
+        sources: [{ id: "person-alice", kind: "other" }], groups: [], readers: [{ kind: "token", id: "alice-claude", name: "alice-claude", member: "alice", via: "grant" }] },
       { id: "work", display_name: "Work", visibility: "restricted", personal_member_id: null,
-        sources: [{ id: "work-sharepoint", kind: "drive" }], groups: [], readers: [{ kind: "token", id: "claude-web", name: "claude-web", via: "grant" }] },
+        sources: [{ id: "work-sharepoint", kind: "drive" }], groups: [], readers: [{ kind: "token", id: "claude-web", name: "claude-web", member: "tom", via: "grant" }] },
     ],
     sources: [
-      { id: "default", kind: "other", collection_id: "personal" }, { id: "me-mail", kind: "mailbox", collection_id: "personal" },
-      { id: "person-alice", kind: "other", collection_id: "personal-alice" }, { id: "work-sharepoint", kind: "drive", collection_id: "work" },
-      { id: "inbox", kind: "mailbox", collection_id: null },
+      { id: "default", kind: "other", collection_id: "personal", also: [CLI] }, { id: "me-mail", kind: "mailbox", collection_id: "personal", also: [CLI] },
+      { id: "person-alice", kind: "other", collection_id: "personal-alice", also: [] }, { id: "work-sharepoint", kind: "drive", collection_id: "work", also: [CLI] },
+      { id: "inbox", kind: "mailbox", collection_id: null, also: [CLI] },
     ],
     groups: [{ id: "team", display_name: "Everyone" }],
     members: [{ id: "alice", display_name: "Alice" }, { id: "tom", display_name: "Tom" }],

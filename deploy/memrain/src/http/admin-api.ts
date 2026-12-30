@@ -496,6 +496,7 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
   }
   if (isAdminCollectionsPath(p)) {
     const r = await handleAdminCollections(req, url, engine, {
+      publicBearer: deps.publicBearer === true,
       ...(deps.sessionFresh ? { sessionFresh: deps.sessionFresh } : {}),
     }).catch((e: unknown) => serverError("collections", e));
     if (r) return r;

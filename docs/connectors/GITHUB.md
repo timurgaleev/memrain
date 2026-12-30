@@ -6,10 +6,9 @@ description, and `#123` references become links between pages.
 
 There are two ways in:
 
-- **Connect GitHub** in the admin console: you paste a fine-grained personal
-  access token, pick
-  repositories, and the connector syncs them every 15 minutes. This page is
-  about this way.
+- **Connect GitHub** in the admin panel, on **Connected accounts**: you paste a
+  fine-grained personal access token, pick repositories, and the connector syncs
+  them every 15 minutes. This page is about this way.
 - `memrain connectors github sync` from the command line, with a token file.
   It writes under `github/<owner>/<repo>/…` and does not change.
 
@@ -138,5 +137,5 @@ Memrain cannot withdraw a personal access token, so **delete the token itself
 on GitHub**: **Settings** → **Developer settings** → **Personal access tokens**
 → **Fine-grained tokens**, then the token's **Delete**. The disconnect message
 links there.
-The pages already read stay until you delete them (**Delete its data…** in the
-admin console).
+The pages already read stay until you delete them (**Delete its data…** on
+the account).

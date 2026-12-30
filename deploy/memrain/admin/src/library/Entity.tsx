@@ -7,7 +7,7 @@ import { parseEntityRecall, parseFacts, parseRecall } from "../lib/tool-result.t
 import type { Fact } from "../lib/tool-result.ts";
 import { buildHash } from "../lib/route.ts";
 import { PageIntro } from "../components/PageIntro.tsx";
-import { PageFinder } from "../components/PageFinder.tsx";
+import { PageFinder } from "./PageFinder.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
 
 export function EntityPage({ slug }: { slug: string | null }) {
@@ -20,7 +20,7 @@ export function EntityPage({ slug }: { slug: string | null }) {
             A fact is one short claim, such as “Alice leads the launch project”, with its date and the page it came from.
           </InfoTip>
         </h1>
-        <PageIntro>What the brain knows about one person, company, project or topic.</PageIntro>
+        <PageIntro>What Memrain knows about one person, company, project or topic.</PageIntro>
         <PageFinder view="entity" label="Find a person, company, project or topic" />
       </>
     );

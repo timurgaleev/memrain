@@ -154,7 +154,7 @@ async function read(e: Engine, legacyVersions = false, legacyFacts = false, with
 // Keep the pre-reason schema covered after the release pointer advances, and
 // the 0.18, 0.19, 0.20 and 0.21 schemas once the pointer moves past them.
 const BASELINES = [...new Map([
-  { tag: "v0.15.0", lastMigration: 146 }, { tag: "v0.18.0", lastMigration: 175 }, { tag: "v0.19.0", lastMigration: 177 }, { tag: "v0.20.0", lastMigration: 179 }, { tag: "v0.21.0", lastMigration: 180 }, { tag: "v0.22.0", lastMigration: 186 }, { tag: "v0.23.0", lastMigration: 195 }, { tag: "v0.24.0", lastMigration: 196 }, { tag: "v0.25.0", lastMigration: 196 }, { tag: "v0.26.0", lastMigration: 196 }, PREVIOUS_RELEASE,
+  { tag: "v0.15.0", lastMigration: 146 }, { tag: "v0.18.0", lastMigration: 175 }, { tag: "v0.19.0", lastMigration: 177 }, { tag: "v0.20.0", lastMigration: 179 }, { tag: "v0.21.0", lastMigration: 180 }, { tag: "v0.22.0", lastMigration: 186 }, { tag: "v0.23.0", lastMigration: 195 }, { tag: "v0.24.0", lastMigration: 196 }, { tag: "v0.25.0", lastMigration: 196 }, { tag: "v0.26.0", lastMigration: 196 }, { tag: "v0.55.0", lastMigration: 271 }, PREVIOUS_RELEASE,
 ].map(release => [release.lastMigration, release])).values()];
 
 for (const baseline of BASELINES) for (const { name, open } of ENGINES) {

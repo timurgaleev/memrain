@@ -19,8 +19,17 @@ const Icon = ({ d }: { d: string }) => (
   <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true" className="icon"><path d={d} /></svg>
 );
 
+export function SearchIcon() {
+  return (
+    <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true" className="icon">
+      <circle cx="8.5" cy="8.5" r="5" />
+      <path d="M12.3 12.3 17 17" />
+    </svg>
+  );
+}
+
 /**
- * The frame of the admin: a sidebar on a wide screen, and on a phone a top bar whose menu
+ * The frame of the panel: a sidebar on a wide screen, and on a phone a top bar whose menu
  * button opens the same sidebar as a drawer. The drawer takes the focus while it is open and gives it back to the
  * menu button when it closes: by its Close button, Escape, a tap outside, or a page chosen in it.
  */

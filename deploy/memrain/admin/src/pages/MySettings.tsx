@@ -1,7 +1,7 @@
 import { useCallback, useId, useState, type ReactNode } from "react";
 import { api } from "../api.ts";
 import { automationApi } from "../api-automation.ts";
-import { DigestSendTo } from "../components/DigestSendTo.tsx";
+import { DigestSendTo, type SendToCalls } from "../components/DigestSendTo.tsx";
 import { TextControl } from "../components/FeatureControls.tsx";
 import { InlineSettingsPanel, LockedSetting, useInlineSettings } from "../components/InlineSetting.tsx";
 import { OwnAdvice } from "../components/OwnAdvice.tsx";
@@ -9,12 +9,20 @@ import { PageIntro } from "../components/PageIntro.tsx";
 import { Section } from "../components/Tile.tsx";
 import { Toast, type ToastSpec } from "../components/Toast.tsx";
 import { useAsync, useNow } from "../hooks.ts";
-import { DIGEST_BLOCKED, digestLine } from "../lib/automation.ts";
+import { DIGEST_BLOCKED_PAGE, digestLine } from "../lib/automation.ts";
 import { errorSentence } from "../lib/error-text.ts";
 import { FEATURE_TEXT } from "../lib/feature-text.ts";
 import { featureHref, textValue } from "../lib/features.ts";
 
 let toastSeq = 0;
+
+const SEND_TO: SendToCalls = {
+  load: api.digestDestinations,
+  setChat: api.setDigestDestination,
+  setChannel: api.setDigestChannel,
+  setEmail: api.setDigestEmail,
+  errorText: (e) => (e instanceof Error && e.message === "bad_email" ? "That is not one email address." : "The change was not saved."),
+};
 
 /** `#me`: the choices that are yours and no feature of their own. What Memrain does is switched on under Features. */
 export function MySettingsPage() {
@@ -101,10 +109,10 @@ function OwnDigest({ say }: { say: (message: string) => void }) {
                         Turn on
                       </button>
                     )
-                    : digest.blocker !== null && DIGEST_BLOCKED[digest.blocker].href === "#autonomy" && <a href="#autonomy">Open Background tasks</a>}
+                    : digest.blocker !== null && DIGEST_BLOCKED_PAGE[digest.blocker] === "#autonomy" && <a href="#autonomy">Open Tasks</a>}
                 </p>
               )}
-              {on && <DigestSendTo />}
+              {on && <DigestSendTo calls={SEND_TO} telegram={<a href="#services">Services</a>} channels={<a href="#notifications">Problems</a>} />}
             </>
           )}
       </Section>

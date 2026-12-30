@@ -21,7 +21,13 @@
  * access_model_legacy), as the writers do.
  */
 import type { Engine } from "../core/engine/interface.ts";
+import { readBrainAccess, type BrainAccess } from "../core/caller-access.ts";
 import { listGroups } from "../core/groups.ts";
+import { memberRequired } from "../core/members.ts";
+import { isolationFor, narrowMemberScope, readMemberSources, type MemberSources } from "../core/member-isolation.ts";
+import { narrowOwnerOnlyScope } from "../core/owner-only.ts";
+import { narrowGroupOnlyScope } from "../core/read-shared.ts";
+import { tenantFailClosedEnabled } from "../core/auth-info.ts";
 import { readAccessState } from "../core/collection-holders.ts";
 import {
   collectionCeiling,
@@ -60,6 +66,8 @@ export function isAdminCollectionsPath(p: string): boolean {
 
 export interface AdminCollectionsDeps {
   sessionFresh?: (req: Request) => Promise<boolean>;
+  /** The server has a shared public bearer (PUBLIC_AUTH_MODE and its token): a reader without a name of its own. */
+  publicBearer?: boolean;
 }
 
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } });
@@ -118,7 +126,42 @@ function credentialView(rows: CollectionRows, c: LiveCredential) {
   return { kind: c.kind, id: c.id, name: c.name, member: c.member, unscoped: c.unscoped, mode, grants, ceiling: [...ceiling].sort(), reads };
 }
 
-async function overview(engine: Engine): Promise<Record<string, unknown>> {
+/** A key no collection holds back, and whose it is; `bearer` is the server's shared access key. */
+interface FreeReader { kind: ScopedCredentialKind | "bearer"; id: string; name: string; member: string | null }
+
+/**
+ * Which sources each key without limits may read, by the rules a call of its
+ * own goes through (mcp/dispatch.ts): refused while the brain serves several
+ * people unless it is bound to one, then without the owner-only sources, the
+ * mail, drive and chat it does not hold, and other members' private spaces.
+ */
+async function freeReaders(
+  engine: Engine, brain: BrainAccess, held: MemberSources, creds: LiveCredential[], publicBearer: boolean,
+): Promise<Map<string, FreeReader[]>> {
+  const out = new Map<string, FreeReader[]>();
+  // Fail-closed mode refuses a key without a list; the shared access key carries no grant to check, so it stays.
+  const free: FreeReader[] = (tenantFailClosedEnabled() ? [] : creds.filter((c) => c.unscoped)).map((c) => ({ kind: c.kind, id: c.id, name: c.name, member: c.member }));
+  if (publicBearer) free.push({ kind: "bearer", id: "public", name: "public bearer", member: null });
+  const reach = new Map<string | null, readonly string[]>();
+  for (const f of free) {
+    if (f.member === null && (brain.serves.several || (f.kind !== "bearer" && memberRequired()))) continue;
+    let sources = reach.get(f.member);
+    if (sources === undefined) {
+      const owner = f.member !== null && f.member === brain.ownerMember;
+      const granted = owner ? undefined : (await narrowGroupOnlyScope(engine, narrowOwnerOnlyScope(undefined, brain, true), f.member)).scope;
+      const isolation = isolationFor(held, { member: f.member, owner }, granted, brain.allSources);
+      sources = narrowMemberScope(granted, isolation, brain.allSources) ?? brain.allSources;
+      reach.set(f.member, sources);
+    }
+    for (const id of sources) {
+      const at = out.get(id);
+      if (at === undefined) out.set(id, [f]); else at.push(f);
+    }
+  }
+  return out;
+}
+
+async function overview(engine: Engine, publicBearer: boolean): Promise<Record<string, unknown>> {
   const state = await readAccessState(engine);
   let rows: CollectionRows;
   try {
@@ -133,17 +176,22 @@ async function overview(engine: Engine): Promise<Record<string, unknown>> {
     `SELECT id, kind, collection_id FROM sources ORDER BY id`,
   );
   const kinds = new Map(sources.rows.map((s) => [s.id, s.kind]));
-  const creds = (await liveCredentials(engine)).map((c) => credentialView(rows, c));
-  const readers = new Map<string, Array<{ kind: string; id: string; name: string; via: "open" | "grant" }>>();
+  const live = await liveCredentials(engine);
+  const creds = live.map((c) => credentialView(rows, c));
+  const brain = await readBrainAccess(engine);
+  const held = await readMemberSources(engine, brain.serves.several);
+  const free = await freeReaders(engine, brain, held, live, publicBearer);
+  const readers = new Map<string, Array<{ kind: string; id: string; name: string; member: string | null; via: "open" | "grant" }>>();
   for (const c of creds) {
-    for (const r of c.reads) readers.set(r.collection, [...(readers.get(r.collection) ?? []), { kind: c.kind, id: c.id, name: c.name, via: r.via }]);
+    for (const r of c.reads) readers.set(r.collection, [...(readers.get(r.collection) ?? []), { kind: c.kind, id: c.id, name: c.name, member: c.member, via: r.via }]);
   }
   return {
     model: state.model,
     revision: state.revision,
     known: true,
     owner: rows.owner,
-    owner_reads_members: rows.ownerReadsMembers,
+    // Nothing is kept from the owner while the brain is one person's.
+    owner_reads_members: !held.team || held.ownerReadsMembers,
     collections: records.map((c) => ({
       id: c.id,
       display_name: c.display_name,
@@ -153,7 +201,7 @@ async function overview(engine: Engine): Promise<Record<string, unknown>> {
       groups: c.grants.filter((g) => g.kind === "group").map((g) => g.id),
       readers: readers.get(c.id) ?? [],
     })),
-    sources: sources.rows,
+    sources: sources.rows.map((s) => ({ ...s, also: free.get(s.id) ?? [] })),
     groups: (await listGroups(engine)).map((g) => ({ id: g.id, display_name: g.display_name ?? null })),
     members: await enabledMembers(engine),
     credentials: creds,
@@ -280,7 +328,7 @@ async function change(req: Request, p: string, engine: Engine, deps: AdminCollec
 export async function handleAdminCollections(req: Request, url: URL, engine: Engine, deps: AdminCollectionsDeps): Promise<Response | null> {
   const p = url.pathname;
   try {
-    if (p === COLLECTIONS && req.method === "GET") return json(await overview(engine));
+    if (p === COLLECTIONS && req.method === "GET") return json(await overview(engine, deps.publicBearer === true));
     const who = WHO_RE.exec(p);
     if (who) return req.method === "GET" ? await whoReads(engine, segment(who, 1)) : null;
     if (req.method !== "POST") return null;

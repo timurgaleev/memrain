@@ -13,10 +13,12 @@ import {
   featureById,
   featureHref,
   stopsWith,
+  switchedOn,
   capReader,
   chosen,
   dailyLimit,
   findZone,
+  isHeld,
   isOn,
   missingNeeds,
   quietHours,
@@ -278,6 +280,38 @@ describe("needs first", () => {
     settings[2] = s({ key: "MEMRAIN_WRITE_GATE_ROWS", type: "string", risk: "guard", value: "quarantine" });
     settings[3] = s({ key: "MEMRAIN_WRITE_GATE_EXTERNAL", type: "string", risk: "guard", value: "reject" });
     expect(missingNeeds(card("account-facts"), ctx({ settings }))).toEqual([]);
+  });
+
+  it("says what a switched-on feature waits for, with the button that fixes it", () => {
+    const off = ctx({ settings: [s({ key: "MEMRAIN_DAEMONS", value: "0" })], daemons: daemons(false) });
+    expect(missingNeeds(card("replies"), off).map(({ state, href, fix }) => ({ state, href, fix }))).toEqual([
+      { state: "background tasks are off", href: null, fix: { kind: "setting", key: "MEMRAIN_DAEMONS", label: "Turn on background tasks" } },
+      { state: "the “Reply check” task is off", href: null, fix: { kind: "task", action: "enable", daemon: "loops_reply_judge", label: "Turn on the “Reply check” task" } },
+    ]);
+    const paused = { ...daemons(true), paused_all: { by: "owner", reason: null, at: null } } as unknown as DaemonsReport;
+    expect(missingNeeds(card("daemons"), ctx({ daemons: paused })).map((m) => m.fix)).toEqual([
+      { kind: "task", action: "resume", daemon: "all", label: "Resume all background tasks" },
+    ]);
+  });
+
+  it("offers no button for what only the server can change", () => {
+    const locked = ctx({ settings: [s({ key: "MEMRAIN_DAEMONS", value: "0", locked: true })] });
+    expect(missingNeeds(card("replies"), locked).map((m) => [m.fix, m.href !== null])).toEqual([[null, true]]);
+    const env = { daemons: [{ name: "loops_reply_judge", enabled: true, env_disabled: true }] } as unknown as DaemonsReport;
+    expect(missingNeeds(card("replies"), ctx({ daemons: env })).map((m) => [m.fix, m.href, m.state])).toEqual([[null, "#autonomy", "the “Reply check” task is off on the server"]]);
+  });
+
+  it("is held back by a missing need or a missing daily limit, and by nothing else", () => {
+    const held = (id: string, ...settings: SettingView[]) => isHeld(card(id), ctx({ settings }));
+    const tasks = (value: string) => s({ key: "MEMRAIN_DAEMONS", value });
+    const limit = s({ key: "MEMRAIN_DAILY_BUDGET_USD", type: "string", value: "1", default: "" });
+    expect(held("digest", tasks("0"), limit)).toBe(true);
+    expect(held("digest", tasks("1"), limit)).toBe(false);
+    const gated = FEATURE_GROUPS.flatMap((g) => g.features).find((f) => f.items[0]?.gated && !f.needs)!;
+    expect(isHeld(gated, ctx({ settings: [] }))).toBe(true);
+    expect(isHeld(gated, ctx({ settings: [limit] }))).toBe(false);
+    const item = card("digest").items[0]!;
+    expect([switchedOn(card("digest"), item, s({ value: "1" })), switchedOn(card("digest"), item, s({ value: "0" }))]).toEqual([true, false]);
   });
 
   it("names a missing connector key", () => {

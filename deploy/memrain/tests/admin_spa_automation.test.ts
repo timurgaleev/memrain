@@ -7,7 +7,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import { buildHash, parseHash } from "../admin/src/lib/route.ts";
-import { accountsByOwner, capsChange, ownerText, parseCaps, voicenotesEventLine, webhookSourceChoices } from "../admin/src/lib/automation.ts";
+import { capsChange, ownerText, parseCaps, voicenotesEventLine, webhookSourceChoices } from "../admin/src/lib/automation.ts";
 import {
   accountView,
   adminConsentErrorCopy,
@@ -245,7 +245,7 @@ describe("Microsoft service labels and the tenant field", () => {
   // code falls back to "The connect did not finish".
   it("explains an account someone else in the brain already connected", () => {
     expect(connectorErrorCopy("account_connected_elsewhere")).toBe(
-      "This account is already connected by someone else in this brain. Each person connects their own account.",
+      "This account is already connected by someone else. Each person connects their own account.",
     );
   });
 
@@ -514,7 +514,7 @@ describe("daemonView", () => {
     expect(daemonView({ ...d, env_disabled: true }, null)).toEqual({ tone: "idle", label: "Off on the server" });
     expect(daemonView({ ...d, paused: { by: "operator", reason: "noisy", at: null } }, null)).toEqual({ tone: "warn", label: "Paused by you" });
     expect(daemonView({ ...d, consecutive_failures: 5 }, null)).toEqual({ tone: "error", label: "Failing (5 in a row)" });
-    expect(daemonView(d, { by: "admin", reason: null, at: null })).toEqual({ tone: "warn", label: "Paused (all background tasks)" });
+    expect(daemonView(d, { by: "admin", reason: null, at: null })).toEqual({ tone: "warn", label: "Paused (all tasks)" });
   });
 });
 
@@ -580,11 +580,11 @@ describe("voicenotesEventLine", () => {
     expect(voicenotesEventLine({ ...base, state: "queued" })).toMatchObject({ tone: "pending", href: "#jobs/webhook_voicenotes" });
   });
 
-  // Value: protects=a held or quarantined note links to where the owner can act: its Approvals item when one
+  // Value: protects=a held or quarantined note links to where the owner can act: its To review item when one
   // exists, else the page (quarantine) or the job with the reason (held write); fails_when=every such event is
-  // sent to Approvals, where there may be nothing to act on.
+  // sent to To review, where there may be nothing to act on.
   it("links held and quarantined notes to where the owner can act", () => {
-    expect(voicenotesEventLine({ ...base, state: "filed", search_quarantined: true, has_approval: true })).toMatchObject({ href: "#approvals", text: expect.stringContaining("Approvals") });
+    expect(voicenotesEventLine({ ...base, state: "filed", search_quarantined: true, has_approval: true })).toMatchObject({ href: "#approvals", text: expect.stringContaining("To review") });
     expect(voicenotesEventLine({ ...base, state: "filed", search_quarantined: true, has_approval: false })).toMatchObject({ href: "#page/voicenotes%2F2026-11-30-a", text: expect.stringContaining("whoever runs the server can let it back in") });
     expect(voicenotesEventLine({ ...base, state: "held", has_approval: true })).toMatchObject({ href: "#approvals" });
     expect(voicenotesEventLine({ ...base, state: "held", has_approval: false, held_reason: "authored_edit" })).toMatchObject({ href: "#jobs/webhook_voicenotes", text: expect.stringContaining("edited the page by hand") });
@@ -614,16 +614,6 @@ describe("account caps and owner", () => {
     expect(ownerText({ member_id: null, owner_name: null })).toBe("you (owner)");
     expect(ownerText({ member_id: "erin", owner_name: "Erin Example" })).toBe("Erin Example");
     expect(ownerText({ member_id: "erin", owner_name: null })).toBe("erin");
-  });
-
-  it("groups accounts by who connected them, the owner's first", () => {
-    const a = (id: string, member_id: string | null) => ({ id, member_id, owner_name: null });
-    const groups = accountsByOwner([a("1", "erin"), a("2", null), a("3", "erin"), a("4", "sam"), a("5", null)]);
-    expect(groups.map((g) => [g.owner, g.accounts.map((x) => x.id)])).toEqual([
-      ["you (owner)", ["2", "5"]], ["erin", ["1", "3"]], ["sam", ["4"]],
-    ]);
-    // Keyed by member id, not by the shown name, which two members may share.
-    expect(groups.map((g) => g.key)).toEqual(["", "erin", "sam"]);
   });
 });
 

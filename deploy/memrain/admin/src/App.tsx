@@ -4,19 +4,19 @@ import { OverviewPage } from "./pages/Overview.tsx";
 import { StatusPage } from "./pages/Status.tsx";
 import { OfficePage } from "./pages/Office.tsx";
 import { AskPage } from "./pages/Ask.tsx";
-import { SearchPage } from "./pages/Search.tsx";
-import { PagesPage } from "./pages/Pages.tsx";
-import { PageViewPage } from "./pages/PageView.tsx";
-import { EntityPage } from "./pages/Entity.tsx";
-import { GraphPage } from "./pages/Graph.tsx";
-import { TimelinePage } from "./pages/Timeline.tsx";
+import { SearchPage } from "./library/Search.tsx";
+import { PagesPage } from "./library/Pages.tsx";
+import { PageViewPage } from "./library/PageView.tsx";
+import { EntityPage } from "./library/Entity.tsx";
+import { GraphPage } from "./library/Graph.tsx";
+import { TimelinePage } from "./library/Timeline.tsx";
+import { SearchRankingCard } from "./pages/SearchRanking.tsx";
 import { SpendPage } from "./pages/Spend.tsx";
 import { AgentsPage } from "./pages/Agents";
 import { RequestLogPage } from "./pages/RequestLog";
-import { JobsWatchPage } from "./pages/JobsWatch";
 import { CalibrationPage } from "./pages/Calibration";
 import { GlossaryPage } from "./pages/Glossary.tsx";
-import { SetupPage } from "./pages/Setup.tsx";
+import { ServicesPage } from "./pages/Services.tsx";
 import { EnrollPage } from "./pages/Enroll.tsx";
 import { SecurityPage } from "./pages/Security.tsx";
 import { NotificationsPage } from "./pages/Notifications.tsx";
@@ -30,7 +30,9 @@ import { SettingsPage } from "./pages/Settings.tsx";
 import { FeaturesPage } from "./pages/Features.tsx";
 import { MySettingsPage } from "./pages/MySettings.tsx";
 import { CommandPalette } from "./components/CommandPalette.tsx";
-import { AppShell } from "./components/AppShell.tsx";
+import { AppShell, SearchIcon } from "./components/AppShell.tsx";
+import { ConfirmItIsYou } from "./components/ConfirmItIsYou.tsx";
+import { PageTabs } from "./components/PageTabs.tsx";
 import { useConfirm } from "./components/Confirm.tsx";
 import { PendingConsent } from "./components/PendingConsent.tsx";
 import { api, passkeyApi } from "./api";
@@ -40,10 +42,10 @@ import { useAsync } from "./hooks.ts";
 import { badgeText } from "./lib/notifications.ts";
 import { eventLabel, isPreAuthRoute, listOf } from "./lib/passkey.ts";
 import { buildHash, parseHash } from "./lib/route.ts";
-import { takeReturn } from "./lib/return-to.ts";
+import { adminSession, takeReturn, toSignIn } from "./lib/return-to.ts";
 import { DigestItemPage } from "./pages/DigestItem.tsx";
 import type { Route, RouteName } from "./lib/route.ts";
-import { NAV, navPlace, type NavItem, type NavTab } from "./lib/nav.ts";
+import { NAV, navPlace } from "./lib/nav.ts";
 import type { PendingApproval } from "./lib/consent.ts";
 import { fmtTime } from "./lib/format.ts";
 
@@ -56,49 +58,23 @@ function currentRoute(): Route {
   return parseHash(window.location.hash);
 }
 
-function UnreadBadge({ text }: { text: string }) {
+function CountBadge({ text, of }: { text: string; of: string }) {
   if (text === "") return null;
-  return <><span className="badge badge-write nav-badge" aria-hidden="true">{text}</span><span className="sr-only">{text} unread</span></>;
+  return <><span className="badge badge-write nav-badge" aria-hidden="true">{text}</span><span className="sr-only">{text} {of}</span></>;
 }
 
-/** The pages of one sidebar item, as links above the page title. The rarely opened ones wait behind More. */
-function PageTabs({ item, open, unread }: { item: NavItem; open: NavTab; unread: string }) {
-  const [more, setMore] = useState(false);
-  const later = item.tabs.filter((t) => t.more);
-  const showLater = more || open.more === true;
-  const link = (t: NavTab) => (
-    <a
-      key={t.name}
-      href={buildHash({ name: t.name, param: null })}
-      className={`subnav-item${t === open ? " active" : ""}`}
-      aria-current={t === open ? "page" : undefined}
-    >
-      <span className="nav-label">{t.label}</span>
-      {t.name === "notifications" && <UnreadBadge text={unread} />}
-    </a>
-  );
-  return (
-    <nav className="subnav" aria-label={item.label}>
-      {item.tabs.filter((t) => !t.more).map(link)}
-      {later.length > 0 && (
-        <button type="button" className="subnav-item subnav-more" aria-expanded={showLater} disabled={open.more === true} onClick={() => setMore(!more)}>More</button>
-      )}
-      {showLater && later.length > 0 && <div className="subnav-later">{later.map(link)}</div>}
-    </nav>
-  );
-}
-
-function SearchIcon() {
-  return (
-    <svg viewBox="0 0 20 20" width="20" height="20" aria-hidden="true" className="icon">
-      <circle cx="8.5" cy="8.5" r="5" />
-      <path d="M12.3 12.3 17 17" />
-    </svg>
-  );
-}
+const NAV_GROUPS = [...new Set(NAV.map((i) => i.group))].map((g) => [g, NAV.filter((i) => i.group === g)] as const);
 
 export function App() {
   const [route, setRoute] = useState<Route>(currentRoute);
+  useEffect(() => {
+    const onHash = () => {
+      setRoute(currentRoute());
+      window.scrollTo(0, 0);
+    };
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
   const page = route.name;
   const [pending, setPending] = useState<PendingApproval | null>(null);
   const [pendingSource, setPendingSource] = useState("");
@@ -112,15 +88,14 @@ export function App() {
   );
   const unreadBadge = badgeText(notificationSummary.data);
   const place = navPlace(page);
-
+  const badges: Partial<Record<RouteName, { text: string; of: string }>> = { notifications: { text: unreadBadge, of: "new" } };
+  // A session that ends while a page is open is confirmed again over that page, so what was typed stays.
+  const [expired, setExpired] = useState(false);
+  const opened = notificationSummary.data !== null;
   useEffect(() => {
-    const onHash = () => {
-      setRoute(currentRoute());
-      window.scrollTo(0, 0);
-    };
-    window.addEventListener("hashchange", onHash);
-    return () => window.removeEventListener("hashchange", onHash);
-  }, []);
+    adminSession.ended = opened && signedIn ? () => setExpired(true) : toSignIn;
+    return () => { adminSession.ended = toSignIn; };
+  }, [opened, signedIn]);
 
   useEffect(() => {
     if (isPreAuthRoute(page)) return;
@@ -239,30 +214,41 @@ export function App() {
   return (
     <>
     {confirmUi}
+    {expired && <ConfirmItIsYou onDone={() => setExpired(false)} onOther={() => { setExpired(false); toSignIn(); }} />}
     <AppShell
       home="#overview"
-      topbarAction={<button className="icon-btn" aria-label="Search the brain" onClick={() => setPaletteOpen(true)}><SearchIcon /></button>}
+      topbarAction={<button className="icon-btn" aria-label="Search Memrain" onClick={() => setPaletteOpen(true)}><SearchIcon /></button>}
       sidebarAction={
         <button className="kbd-hint" onClick={() => setPaletteOpen(true)} aria-label="Open the command palette" title="Jump to a page">
           <kbd>⌘K</kbd>
         </button>
       }
-      nav={NAV.map((item) => {
-        const current = place?.item === item;
-        return (
-          <a
-            key={item.label}
-            href={buildHash({ name: item.tabs[0]!.name, param: null })}
-            className={`nav-item ${current ? "active" : ""}`}
-            // "page" only on the page the link opens; on another of its tabs the item is current, not the page.
-            aria-current={current ? (place.tab === item.tabs[0] ? "page" : "true") : undefined}
-          >
-            <span className="nav-label">{item.label}</span>
-            {item.label === "Activity" && <UnreadBadge text={unreadBadge} />}
-          </a>
-        );
-      })}
-      foot={<button onClick={() => void handleSignOut()} className="btn btn-secondary w-full">Sign out</button>}
+      nav={NAV_GROUPS.map(([group, items]) => (
+        <div key={group} className="nav-group" role="group" aria-label={group}>
+          <span className="nav-title" aria-hidden="true">{group}</span>
+          {items.map((item) => {
+            const current = place?.item === item;
+            return (
+              <a
+                key={item.label}
+                href={buildHash({ name: item.tabs[0]!.name, param: null })}
+                className={`nav-item ${current ? "active" : ""}`}
+                // "page" only on the page the link opens; on another of its tabs the item is current, not the page.
+                aria-current={current ? (place.tab === item.tabs[0] ? "page" : "true") : undefined}
+              >
+                <span className="nav-label">{item.label}</span>
+                {item.tabs.map((t) => badges[t.name] && <CountBadge key={t.name} {...badges[t.name]!} />)}
+              </a>
+            );
+          })}
+        </div>
+      ))}
+      foot={
+        <>
+          <a className="nav-item" href="#glossary" aria-current={page === "glossary" ? "page" : undefined}>Glossary</a>
+          <button onClick={() => void handleSignOut()} className="btn btn-secondary w-full">Sign out</button>
+        </>
+      }
     >
         {pending && (
           <PendingConsent pending={pending} source={pendingSource} onSource={setPendingSource} error={pendingError}
@@ -287,13 +273,13 @@ export function App() {
           </div>
         )}
         {place && place.item.tabs.length > 1 && (
-          <PageTabs key={place.item.label} item={place.item} open={place.tab} unread={unreadBadge} />
+          <PageTabs item={place.item} open={place.tab} count={(t) => badges[t.name] && <CountBadge {...badges[t.name]!} />} />
         )}
-        {page === "overview" && <OverviewPage />}
+        {(page === "overview" || page === "setup") && <OverviewPage setup={page === "setup"} />}
         {page === "activity" && <StatusPage />}
         {page === "ask" && <AskPage threadId={route.param} />}
         {page === "office" && <OfficePage />}
-        {page === "search" && <SearchPage query={route.param} />}
+        {page === "search" && <SearchPage query={route.param}><SearchRankingCard /></SearchPage>}
         {page === "pages" && <PagesPage />}
         {page === "page" && <PageViewPage slug={route.param} quote={route.quote ?? null} />}
         {page === "entity" && <EntityPage slug={route.param} />}
@@ -302,15 +288,14 @@ export function App() {
         {page === "spend" && <SpendPage />}
         {page === "agents" && <AgentsPage />}
         {page === "log" && <RequestLogPage />}
-        {page === "jobs" && <JobsWatchPage kind={route.param} />}
         {page === "calibration" && <CalibrationPage />}
         {page === "glossary" && <GlossaryPage term={route.param} />}
-        {page === "setup" && <SetupPage />}
         {page === "security" && <SecurityPage />}
         {page === "notifications" && <NotificationsPage param={route.param} onChange={notificationSummary.reload} />}
         {page === "labelling" && <LabellingPage />}
         {page === "connections" && <ConnectionsPage />}
-        {page === "autonomy" && <AutonomyPage />}
+        {(page === "autonomy" || page === "jobs") && <AutonomyPage jobs={page === "jobs" ? { kind: route.param } : null} />}
+        {page === "services" && <ServicesPage />}
         {page === "approvals" && <ApprovalsPage />}
         {page === "access" && <AccessPage />}
         {page === "collections" && <CollectionsPage />}

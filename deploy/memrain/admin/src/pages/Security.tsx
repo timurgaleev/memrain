@@ -5,6 +5,7 @@ import { CopyField } from "../components/CopyField.tsx";
 import { useConfirm } from "../components/Confirm.tsx";
 import { Dialog } from "../components/Dialog.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
+import { InlineSettingsPanel, LevelField, useInlineSettings } from "../components/InlineSetting.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
 import { RecoveryCodes } from "../components/RecoveryCodes.tsx";
 import { fmtTime } from "../lib/format.ts";
@@ -25,6 +26,36 @@ function describeFailure(e: unknown): string {
     return `${base} Available again ${fmtWhen(e.body.until)}.`;
   }
   return base;
+}
+
+const STAY = { key: "MEMRAIN_STAY_SIGNED_IN_DAYS", before: "Stay signed in for", after: "days", cleared: "Saved: 12 hours after a passkey sign-in." };
+
+function StaySignedIn() {
+  const settings = useInlineSettings();
+  // The save count at the refusal, so the next save takes the message away.
+  const [outside, setOutside] = useState(-1);
+  return (
+    <InlineSettingsPanel
+      id="stay-signed-in-title"
+      title="Stay signed in"
+      help="How long this browser stays signed in. After a passkey sign-in it is 12 hours until you choose 1 to 30 days here. Lowering it signs older sessions out at once. Dangerous actions ask for your passkey either way."
+      settings={settings}
+      keys={[STAY.key]}
+      empty="This setting could not be found on this server."
+    >
+      {() => (
+        <>
+          <LevelField level={STAY} settings={settings} onCommit={async (v) => {
+            const good = v >= 1 && v <= 30;
+            setOutside(good ? -1 : settings.saves);
+            return good;
+          }} />
+          <p className="hint">Empty the field to go back to 12 hours after a passkey sign-in.</p>
+          {outside === settings.saves && <p className="setting-error" role="alert">Choose 1 to 30 days. Nothing was changed.</p>}
+        </>
+      )}
+    </InlineSettingsPanel>
+  );
 }
 
 export function SecurityPage() {
@@ -107,7 +138,7 @@ export function SecurityPage() {
   });
 
   const signOutEverywhere = async () => {
-    if (!(await confirm({ title: "Sign out everywhere?", body: "Every admin session ends, including this one, and unused setup links stop working. Passkeys keep working: you sign in again with yours.", action: "Sign out everywhere", danger: true }))) return;
+    if (!(await confirm({ title: "Sign out everywhere?", body: "Every session ends, including this one. Unused setup links stop working. Passkeys keep working: you sign in again with yours.", action: "Sign out everywhere", danger: true }))) return;
     try {
       await api.signOutEverywhere();
     } catch (e) {
@@ -115,7 +146,13 @@ export function SecurityPage() {
         setError(passkeyErrorCopy("cooldown"));
         return;
       }
-      // the session may already be gone
+      if (e instanceof Error && e.message === "setup_links_left") {
+        setError("Every other session has ended, but unused setup links still work. Press Sign out everywhere again.");
+        return;
+      }
+      // A 401 has gone to sign-in already: this session was over.
+      if (!(e instanceof Error && e.message === "Unauthorized")) setError("We could not confirm that everything is signed out. Press Sign out everywhere again.");
+      return;
     }
     window.location.hash = "#login";
   };
@@ -139,7 +176,7 @@ export function SecurityPage() {
   return (
     <>
       <h1 className="page-title">Security</h1>
-      <PageIntro>The passkeys that can sign in to this panel, your recovery codes, and recent sign-in activity.</PageIntro>
+      <PageIntro>Who can open this panel: its passkeys, the recovery codes for when they are lost, and who signed in lately.</PageIntro>
 
       {confirmUi}
       {naming !== null && (
@@ -185,7 +222,7 @@ export function SecurityPage() {
       {data === null ? (
         loadError === "" ? <div className="skeleton" aria-busy="true" aria-label="Loading"><span /><span /></div> : <div className="empty-note">Not loaded.</div>
       ) : passkeys.length === 0 ? (
-        <div className="empty-note">No passkeys yet. Add one so you can sign in without the server’s token.</div>
+        <div className="empty-note">No passkeys yet. Add one, and you sign in with your fingerprint, face or screen lock.</div>
       ) : (
         <div className="table-wrap">
           <table className="stack-table">
@@ -258,7 +295,8 @@ export function SecurityPage() {
 
       <div className="section-title">Sessions</div>
       <button className="btn btn-secondary" title={waits} onClick={() => void signOutEverywhere()} disabled={inCooldown}>Sign out everywhere</button>
-      <p className="hint">Ends every admin session, including this one, and cancels unused setup links.</p>
+      <p className="hint">Ends every session, including this one. Unused setup links stop working.</p>
+      <StaySignedIn />
 
       <div className="section-title">Recent sign-in activity</div>
       {events === null ? (

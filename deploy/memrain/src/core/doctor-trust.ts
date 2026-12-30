@@ -75,7 +75,7 @@ export async function checkTrustTiers(engine: Engine): Promise<OpsCheckResult> {
     ok: true,
     status: "warn",
     detail: `${tiers}${waiting}, ${p.stale} for over ${PROPOSAL_WAIT_DAYS} days: a less trusted writer asked to replace or withdraw a more trusted fact ` +
-      `and nothing changes until the owner decides (memrain trust accept|reject <id>, or the admin Approvals page)`,
+      `and nothing changes until the owner decides (memrain trust accept|reject <id>, or To review in the admin panel)`,
   };
 }
 

@@ -180,7 +180,7 @@ export async function notificationSentence(
       return `${recovery ? RECOVERY_LABELS.disk_low : KIND_LABELS.disk_low}${tail}`;
     }
     case "source_unread":
-      return recovery ? `A chat can read source ${n.ref} again, or it was marked private` : `No chat can read source ${n.ref}`;
+      return recovery ? `An app can read source ${n.ref} again, or it was marked private` : `No app can read source ${n.ref}`;
     case "provider_access_open": {
       // `app:<member>:<provider>`: the grant an OAuth app held before a reconnect moved the account to another app. Both
       // parts are ids, never an address.

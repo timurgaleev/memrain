@@ -45,12 +45,12 @@ page per recording:
 ### 1. Generate the URL in Memrain
 
 1. Open the admin console (`https://<your host>/admin/`) and sign in.
-2. On the **Sources** page, under **Channels → VoiceNotes**, pick the
-   source the notes are written into and select **Generate URL**. Confirm
-   with your passkey when asked. Only your own sources (kind `vault`, `memory`
-   or `other`) are offered; the one with your notes is preselected. A
-   connector's source (a calendar, a mailbox, a drive) is refused with `400`:
-   its connector writes it, and the job would refuse to write there too.
+2. Under **System → Services**, on the **VoiceNotes** card, pick the source the
+   notes are written into and select **Make a link**. Confirm with your passkey
+   when asked. Only your own sources (kind `vault`, `memory` or `other`) are
+   offered; the one with your notes is preselected. A connector's source (a
+   calendar, a mailbox, a drive) is refused with `400`: its connector writes it,
+   and the job would refuse to write there too.
 3. Copy the URL. It is not shown again.
 
 VoiceNotes calls the URL from the internet, so your host must be reachable
@@ -71,12 +71,12 @@ bearer.
 Record a short note. Its trail is request accepted → job queued → job
 outcome, and only a filed outcome means the note is in the brain:
 
-1. **Request accepted**: VoiceNotes got `202`. The card's "last request" time
-   moves and the **Request log** shows a `webhook_voicenotes` call. Nothing is
-   written yet.
+1. **Request accepted**: VoiceNotes got `202`. The time of the last note
+   moves and **System → Calls by apps** shows a `webhook_voicenotes` call. Nothing is written yet.
 2. **Job queued**: a `webhook_voicenotes` job waits for the worker, usually for
    seconds.
-3. **Job outcome**: read it on the VoiceNotes card or on **Jobs Watch**. A
+3. **Job outcome**: read it on the VoiceNotes card or under **System → Tasks**,
+   **Runs that failed or wait**. A
    filed note also shows as a `webhook:voicenotes` row in `get_ingest_log`;
    a failed job writes no ingest-log row, its outcome lives on the job.
 
@@ -86,27 +86,27 @@ to where you can act on it:
 - **Filed**: linked to the page.
 - **Filed, held out of search**: the page is in the brain, but indexing held it
   out of search. When the write gate opened an item for it, the link goes to
-  **Approvals**, where you approve or reject it. Otherwise the quarantine check
+  **To review**, where you save it anyway or keep it out. Otherwise the quarantine check
   held it: the link opens the page, and `memrain quarantine clear <slug>` on the
   brain host releases it.
 - **Not filed, held**: the page write itself was held, so nothing was written.
-  If an Approvals item exists the link goes there; otherwise it goes to the job,
+  If an item waits under **To review** the link goes there; otherwise it goes to the job,
   and the card says why (for example the page was edited by hand, and the
   webhook leaves such a page alone).
 - **Skipped**: a newer event already holds the page.
 - **Queued**: not written yet.
 - **Failed**: a fixed error code (`source_not_writable`, `permission_denied`,
   `version_conflict`, `timeout`, `stall`, …; never the note's text), linked to
-  **Jobs Watch** narrowed to `webhook_voicenotes` jobs
-  (`#jobs/webhook_voicenotes`), which shows each job's error as such a code.
+  the `webhook_voicenotes` runs under **System → Tasks**
+  (`#jobs/webhook_voicenotes`), which show each job's error as such a code.
 
 ## Rotate or revoke
 
-- **Rotate** (Sources → Channels → VoiceNotes) makes a new URL. The old one
+- **Replace the link**, on the VoiceNotes card, makes a new URL. The old one
   keeps working for an hour, long enough to paste the new one into VoiceNotes.
-- **Revoke** ends the URL, and an old one still in its hour, at once. A revoked
-  or unknown URL answers `404`, the same answer as one that never existed. Use
-  it the moment a URL may have leaked, then generate a new one.
+- **Stop the link** ends the URL, and an old one still in its hour, at once. A
+  revoked or unknown URL answers `404`, the same answer as one that never existed.
+  Use it the moment a URL may have leaked, then make a new one.
 
 ## Limits
 

@@ -25,15 +25,15 @@ export function CalibrationPage() {
       <h1 className="page-title">
         Calibration{" "}
         <InfoTip label="Calibration">
-          When the brain says it is 70% sure, it should be right about 70 times in 100. This page checks that, using
+          When Memrain says it is 70% sure, it should be right about 70 times in 100. This page checks that, using
           predictions whose outcome is known. The regular upkeep does the counting.
         </InfoTip>
       </h1>
-      <PageIntro>How often the brain's predictions came true.</PageIntro>
+      <PageIntro>For whoever checks the quality of Memrain's conclusions: how often its predictions came true.</PageIntro>
       <Section
         state={state}
         isEmpty={(d) => d.profile === null}
-        emptyText={<>Nothing to show yet. It appears once some predictions have a known outcome. <a href="#autonomy">See background tasks</a></>}
+        emptyText={<>Nothing to show yet. It appears once some predictions have a known outcome. <a href="#autonomy">Open Tasks</a></>}
       >
         {(d) => d.profile && <CalibrationResult profile={d.profile} />}
       </Section>

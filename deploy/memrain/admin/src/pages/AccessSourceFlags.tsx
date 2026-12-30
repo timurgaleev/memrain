@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react";
 import { accessApi } from "../api-access.ts";
-import { useAsync } from "../hooks.ts";
+import { useAsync, type AsyncState } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
 import { Dialog } from "../components/Dialog.tsx";
-import { accessErrorText, readerChangeText, type ReaderChange, type SharingSource, type SharingView, type SourceFlag } from "../lib/access.ts";
+import { readerChangeText, accessErrorText, type ReaderChange, type SharingSource, type SharingView, type SourceFlag } from "../lib/access.ts";
 import type { AccessRun } from "./Access.tsx";
-import { collectionsApi, isMoved, type CollectionsOverview } from "../api-collections.ts";
+import { isMoved, type CollectionsOverview } from "../api-collections.ts";
 import { SourceCollection } from "../components/CollectionChange.tsx";
 import { Toast, type ToastSpec } from "../components/Toast.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
@@ -16,18 +16,18 @@ type Run = AccessRun;
 const FLAGS: Record<SourceFlag, { title: string; explain: string; widens: (on: boolean) => boolean }> = {
   owner_only: {
     title: "Only you",
-    explain: "Only you (your own keys and this panel) see it. Every other key and app loses it at once.",
+    explain: "Only you (this panel and your own keys) read it. Every other app loses it at once.",
     widens: (on) => !on,
   },
   federated: {
-    title: "Open to keys with no list",
-    explain: "Apps and keys that weren't set to particular sources see it, along with your main source.",
+    title: "Apps without their own limits can read this",
+    explain: "An app that was never set to particular sources reads it, along with the main notes.",
     widens: (on) => on,
   },
 };
-const PRIVATE_EXPLAIN = "You know no chat or app sees it, on purpose, so Memrain won't warn you about it. It doesn't hide the source from anyone.";
-const PRIVATE_TITLE = "Don't warn";
-const COLLECTION_EXPLAIN = "Where the source sits. A chat sees it only if it may see that collection; a key that isn't limited to sources may see it anyway.";
+const PRIVATE_EXPLAIN = "No app reads this source and that is on purpose, so Memrain does not warn about it. This does not hide the source from anyone.";
+const PRIVATE_TITLE = "Hide this warning";
+const COLLECTION_EXPLAIN = "The set of sources it is shared with. Apps that may read the collection read the source. Click it to change who can read.";
 
 type Pending = { source: SharingSource; flag: SourceFlag; on: boolean };
 
@@ -36,26 +36,28 @@ type Pending = { source: SharingSource; flag: SourceFlag; on: boolean };
  * (previewed, then saved), and the private mark. A change that widens who
  * reads a source asks for the passkey.
  */
-export function SourceFlagsPanel({ sharing, busy, run }: { sharing: SharingView; busy: boolean; run: Run }) {
+export function SourceFlagsPanel({ sharing, overview, nameOf, busy, run }: {
+  sharing: SharingView; overview: AsyncState<CollectionsOverview>; nameOf: (sourceId: string) => string; busy: boolean; run: Run;
+}) {
   const priv = useAsync(() => accessApi.privateSources(), []);
-  const overview = useAsync<CollectionsOverview>(() => collectionsApi.overview(), []);
   const [pending, setPending] = useState<Pending | null>(null);
   const [toast, setToast] = useState<ToastSpec | null>(null);
-  // Once the brain reads through collections, each source also shows the collection it sits in.
+  // Once Memrain reads through collections, each source also shows the collection it sits in.
   const coll = overview.data?.model === "collections" && overview.data.known ? overview.data : null;
   const placed = (m: string) => { setToast({ id: Date.now(), message: m }); overview.reload(); };
-  const list = useListFilter(sharing.sources, "Find a source", (s) => `${s.id} ${s.kind}`);
+  const list = useListFilter(sharing.sources, "Find a source", (s) => `${nameOf(s.id)} ${s.id} ${s.kind}`);
   const isPrivate = new Set((priv.data?.private ?? []).map((s) => s.id));
 
   const togglePrivate = (s: SharingSource, on: boolean) => void run(
     `private:${s.id}`,
     () => accessApi.setPrivate(s.id, on),
-    () => (on ? `${s.id}: no warning while no chat sees it.` : `${s.id}: you are warned again while no chat sees it.`),
+    () => (on ? `${nameOf(s.id)}: no warning while no app reads it.` : `${nameOf(s.id)}: Memrain warns again while no app reads it.`),
   ).then(() => priv.reload());
 
   return (
     <section className="panel">
-      <h2 className="panel-title">Who sees each source</h2>
+      <h2 className="panel-title">Limits on one source</h2>
+      <p className="dialog-text">These apply on top of <a href="#collections">Who can read what</a>. “Only you” wins over everything else.</p>
       <Section state={priv}>
         {() => (
           <div className="table-wrap">
@@ -73,7 +75,7 @@ export function SourceFlagsPanel({ sharing, busy, run }: { sharing: SharingView;
               <tbody>
                 {list.shown.map((s) => (
                   <tr key={s.id}>
-                    <th scope="row"><span className="mono">{s.id}</span> <span className="muted small">{s.kind}</span></th>
+                    <th scope="row" title={s.id}>{nameOf(s.id)}</th>
                     {coll && <td data-label="Collection"><SourceCollection sourceId={s.id} view={coll} onChanged={placed} /></td>}
                     {(["owner_only", "federated"] as const).map((flag) => (
                       <td key={flag} data-label={FLAGS[flag].title}>
@@ -82,7 +84,7 @@ export function SourceFlagsPanel({ sharing, busy, run }: { sharing: SharingView;
                         ) : (
                           // One switch per flag: its word says the state, a click opens the preview of who gains or loses it.
                           <button type="button" className={`switch-btn${s[flag] ? " on" : ""}`} disabled={busy} aria-haspopup="dialog"
-                            aria-label={`${FLAGS[flag].title} for ${s.id}: ${s[flag] ? "on" : "off"}. Turn ${s[flag] ? "off" : "on"}`}
+                            aria-label={`${FLAGS[flag].title} for ${nameOf(s.id)}: ${s[flag] ? "on" : "off"}. Turn ${s[flag] ? "off" : "on"}`}
                             onClick={() => setPending({ source: s, flag, on: !s[flag] })}>
                             {s[flag] ? "On" : "Off"}
                           </button>
@@ -91,7 +93,7 @@ export function SourceFlagsPanel({ sharing, busy, run }: { sharing: SharingView;
                     ))}
                     <td data-label={PRIVATE_TITLE}>
                       <button type="button" className={`switch-btn${isPrivate.has(s.id) ? " on" : ""}`} disabled={busy} aria-pressed={isPrivate.has(s.id)}
-                        aria-label={`${PRIVATE_TITLE} for ${s.id}`} onClick={() => togglePrivate(s, !isPrivate.has(s.id))}>
+                        aria-label={`${PRIVATE_TITLE} for ${nameOf(s.id)}`} onClick={() => togglePrivate(s, !isPrivate.has(s.id))}>
                         {isPrivate.has(s.id) ? "On" : "Off"}
                       </button>
                     </td>
@@ -103,14 +105,17 @@ export function SourceFlagsPanel({ sharing, busy, run }: { sharing: SharingView;
           </div>
         )}
       </Section>
-      {pending && <FlagDialog pending={pending} busy={busy} run={run} onClose={() => setPending(null)} />}
+      {pending && <FlagDialog pending={pending} name={nameOf(pending.source.id)} busy={busy} run={run} onClose={() => setPending(null)} />}
       <Toast toast={toast} onClose={() => setToast(null)} />
     </section>
   );
 }
 
-function FlagDialog({ pending: { source, flag, on }, busy, run, onClose }: { pending: Pending; busy: boolean; run: Run; onClose: () => void }) {
-  const [change, setChange] = useState<ReaderChange | null>(null);
+function FlagDialog({ pending: { source, flag, on }, name, busy, run, onClose }: { pending: Pending; name: string; busy: boolean; run: Run; onClose: () => void }) {
+  // A preview belongs to the inputs it was taken for: for any other it is no preview at all, so Save never sends one.
+  const key = `${source.id}\n${flag}\n${on}`;
+  const [preview, setPreview] = useState<{ key: string; change: ReaderChange } | null>(null);
+  const change = preview?.key === key ? preview.change : null;
   const [error, setError] = useState("");
   const meta = FLAGS[flag];
   // More access whose gainers could not be worked out is not saved blind; turning access down always can be.
@@ -118,19 +123,19 @@ function FlagDialog({ pending: { source, flag, on }, busy, run, onClose }: { pen
 
   const load = () => {
     let live = true;
-    setChange(null);
+    setPreview(null);
     setError("");
-    accessApi.readers(source.id, flag, on).then((c) => { if (live) setChange(c); }, (e: unknown) => { if (live) setError(accessErrorText(e)); });
+    accessApi.readers(source.id, flag, on).then((c) => { if (live) setPreview({ key, change: c }); }, (e: unknown) => { if (live) setError(accessErrorText(e)); });
     return () => { live = false; };
   };
-  useEffect(load, [source.id, flag, on]);
+  useEffect(load, [key]);
 
   const save = async () => {
     if (change === null) return;
     let moved = false;
     const r = await run(`flag:${source.id}:${flag}`,
       () => accessApi.setFlag(source.id, flag, on, change.fingerprint).catch((e: unknown) => { moved = isMoved(e); throw e; }),
-      () => `${meta.title} is ${on ? "on" : "off"} for ${source.id}.`);
+      () => `${meta.title}: ${on ? "on" : "off"} for ${name}.`);
     if (r !== null) onClose();
     else if (moved) {
       // Show the new list, so the next save is for what it says.
@@ -140,17 +145,17 @@ function FlagDialog({ pending: { source, flag, on }, busy, run, onClose }: { pen
   };
 
   return (
-    <Dialog title={`Turn ${on ? "on" : "off"} “${meta.title}” for ${source.id}?`} onClose={onClose}>
+    <Dialog title={`Turn ${on ? "on" : "off"} “${meta.title}” for ${name}?`} onClose={onClose}>
       <p className="dialog-text">{meta.explain}</p>
       {error && <p className="error-text" role="alert">{error}</p>}
-      {!error && !change && <p className="muted small" aria-live="polite">Checking who sees it…</p>}
+      {!error && !change && <p className="muted small" aria-live="polite">Checking who reads it…</p>}
       {change && (
         <ul className="facts-preview" aria-live="polite">
           {readerChangeText(change).map((line) => <li key={line}>{line}</li>)}
         </ul>
       )}
       <p className="muted small">
-        Commands on the server and this panel see every source either way.{meta.widens(on) ? " Saving asks for your passkey." : ""}
+        Commands on the server and this panel read every source either way.{meta.widens(on) ? " Saving asks for your passkey." : ""}
       </p>
       {blind && <p className="error-text" role="status">This gives more access and who would gain it is unknown, so it can't be saved here.</p>}
       <div className="page-actions mt-3">

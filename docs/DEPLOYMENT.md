@@ -107,7 +107,7 @@ the installer opts you into the recommended tier). It then writes three
   copy the rest of the tier block into a file on the host, e.g. `/root/tier.env`, and run
   `sudo docker exec --env-file /root/tier.env deploy-memrain-1 bun run src/cli.ts config import-env --apply`,
   then restart Memrain (`sudo docker restart deploy-memrain-1`). From then on
-  the admin Settings page changes them.
+  **System → All settings** in the admin panel changes them.
 - `terraform/terraform.tfvars` — terraform inputs.
 - `terraform/backend.hcl` — the S3 partial-backend config.
 
@@ -447,7 +447,9 @@ in [CONFIGURATION.md](./CONFIGURATION.md#enrollment-mode-connectors).
 The person who runs the panel signs in with a passkey: Touch ID, Face ID,
 Windows Hello or a hardware key. No
 password and no email are involved, and the bootstrap token stays the
-operator's emergency way in.
+operator's emergency way in. A sign-in lasts 12 hours; **System → Security →
+Stay signed in** makes it 1 to 30 days (`MEMRAIN_STAY_SIGNED_IN_DAYS`), and
+sensitive actions ask for the passkey as before.
 
 Passkeys need `MEMRAIN_PUBLIC_URL` set to the `https://` address people open
 the panel on; the passkey is bound to that hostname. Without it the panel shows
@@ -486,15 +488,15 @@ The owner's first passkey created from a setup link has no cooldown, so a new
 client can connect agents right away. That also holds after every passkey has
 been revoked: whoever opens the next live setup link becomes the owner with no
 cooldown, so mint links only when you mean to hand them over. If a link or code may have leaked: sign in with the
-bootstrap token, revoke the unknown passkey on the Security page, mint a new
+bootstrap token, revoke the unknown passkey on the **Security** page, mint a new
 link and replace the recovery codes.
 
 A setup link or recovery code can be reserved at most five times. A redeem
 holds it for one browser for 15 minutes; retrying in that browser within those
 15 minutes is free and does not extend them, but a redeem after they lapse, or
 from another browser, counts. The fifth reservation raises a notice on the
-Security page; after that the link or code is refused. Mint a new link if that
-happens. Sign-out-everywhere releases every reserved recovery code.
+**Security** page; after that the link or code is refused. Mint a new link
+if that happens. Sign-out-everywhere releases every reserved recovery code.
 
 Operator sessions (bootstrap token or magic link) can do sensitive actions,
 such as minting a setup link or revoking a passkey, for 10 minutes once a
@@ -783,7 +785,7 @@ terraform-managed resource with ad-hoc CLI/console calls.
 
 To enable optional features (synthesis, paid Sonnet slices, tenancy flags,
 retrieval tuning), see [CONFIGURATION.md](./CONFIGURATION.md). They are
-database settings: change them on the admin Settings page or with
+database settings: change them in the admin panel under **System → All settings** or with
 `memrain config set` in the container, and they survive a bootstrap re-run.
 
 ### Switching a running host to the SSM deploy key

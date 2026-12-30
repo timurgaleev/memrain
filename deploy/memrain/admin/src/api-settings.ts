@@ -1,11 +1,12 @@
 import { ApiError, expectOk, passkeyFetch } from "./lib/passkey-fetch.ts";
+import { adminSession } from "./lib/return-to.ts";
 import type { SettingChangeBody, SettingsAuditEntry, SettingsReport, SettingWriteResult } from "./lib/settings.ts";
 
 // Calls behind the Settings page (http/admin-settings.ts).
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
   const r = await passkeyFetch<T>(path, init);
   if (r.status === 401) {
-    window.location.hash = "#login";
+    adminSession.ended();
     throw new ApiError("unauthorized", 401, r.body as Record<string, unknown>);
   }
   return expectOk(r);
@@ -26,7 +27,7 @@ export const settingsApi = {
   save: async (changes: SettingChangeBody[]): Promise<SaveOutcome> => {
     const r = await passkeyFetch<SaveOutcome>("/admin/api/settings", { method: "POST", body: JSON.stringify({ changes }) });
     if (r.status === 401) {
-      window.location.hash = "#login";
+      adminSession.ended();
       throw new ApiError("unauthorized", 401, r.body as unknown as Record<string, unknown>);
     }
     if ((r.status === 400 || r.status === 409) && Array.isArray(r.body.results)) return r.body;

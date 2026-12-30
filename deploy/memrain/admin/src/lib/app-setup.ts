@@ -1,5 +1,5 @@
-// Ready-to-paste setup for the app a person just connected on "Connect an
-// app": one tab per client, filled with the brain's address and the new key or
+// Ready-to-paste setup for the app a person just connected under
+// Apps: one tab per client, filled with Memrain's address and the new key or
 // OAuth client. The steps follow docs/clients (CLAUDE_CODE.md, CLAUDE_AI.md,
 // CHATGPT.md); keep them in step. Kept free of DOM and React so the root test
 // runner can load it.
@@ -56,8 +56,8 @@ function tokenTabs(mcpUrl: string, token: string): SetupTab[] {
     },
     {
       id: "json", label: "Other app",
-      copies: [{ label: "MCP server configuration", text: JSON.stringify({ mcpServers: { memrain: { type: "http", url: mcpUrl, headers: { Authorization: bearer } } } }, null, 2), multiline: true }],
-      steps: ["For any other app that takes an MCP server address and a key."],
+      copies: [{ label: "Settings for the app", text: JSON.stringify({ mcpServers: { memrain: { type: "http", url: mcpUrl, headers: { Authorization: bearer } } } }, null, 2), multiline: true }],
+      steps: ["For any other app that takes a server address and a key."],
     },
   ];
 }
@@ -100,7 +100,7 @@ function oauthTabs(mcpUrl: string, c: Extract<NewCredential, { kind: "oauth" }>)
         "In Claude.ai open Customize, then Connectors, click + and choose Add custom connector.",
         "Name it and paste the server address.",
         "Open Advanced settings and paste the client ID and secret.",
-        "Click Connect. The browser signs in to this brain and comes back.",
+        "Click Connect. The browser signs in to Memrain and comes back.",
       ],
       ...(callbackWarning(missing(c.redirectUris, CLAUDE_AI_CALLBACKS)) ? { warning: callbackWarning(missing(c.redirectUris, CLAUDE_AI_CALLBACKS))! } : {}),
     },
@@ -109,8 +109,8 @@ function oauthTabs(mcpUrl: string, c: Extract<NewCredential, { kind: "oauth" }>)
       copies: [{ label: "Server address", text: mcpUrl }, ...ids, { label: "Callback address this app needs", text: CHATGPT_CALLBACK }],
       steps: [
         "In ChatGPT open Settings, then Security and login, and turn on Developer mode.",
-        "Create an app for a remote MCP server with the server address and authentication OAuth, and paste the client ID and secret.",
-        "Connect. The browser signs in to this brain and comes back.",
+        "Create an app, paste the server address, choose OAuth for signing in, and paste the client ID and secret.",
+        "Connect. The browser signs in to Memrain and comes back.",
         "If ChatGPT says the redirect address is not registered, copy the address it shows and add it here under Manage, then Sign-in addresses.",
       ],
       ...(hasChatgptCallback(c.redirectUris) ? {} : { warning: callbackWarning([CHATGPT_CALLBACK])! }),

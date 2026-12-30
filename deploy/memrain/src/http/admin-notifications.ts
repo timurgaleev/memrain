@@ -48,25 +48,25 @@ import { loadTelegramTarget, sendToChats } from "../core/telegram/notify.ts";
 const MAX_IDS = 500;
 const MAX_BODY = 16 * 1024;
 
-/** What the owner can do about each kind, and where; the detail lives in `memrain doctor`. */
+/** What the owner can do about each kind, and on which page; the detail lives in `memrain doctor`. */
 const HINTS: Record<NotificationKind, string> = {
-  needs_reconnect: "The connector account lost its authorization. Reconnect it on the Sources page; stored data is kept and sync resumes from its cursor.",
-  deletions_held: "Some stored pages wait for an answer: Memrain can no longer open their items at the service, a folder choice left them out, or many passed the age limit at once. Keep or remove them on the account's row on the Sources page; they stay until then. Items that were deleted at the service are checked and removed without asking.",
-  items_held: "Some connector items failed repeatedly and are held. See memrain doctor (connector-health) for the cause, then retry them on the Sources page.",
-  spend_path_paused: "A paid call cost more than its hold, so its spend path is paused. Check the price table in memrain doctor, then resume the path on the Background tasks page (or: memrain spend resume <path>).",
-  daemon_auto_paused: "The daemon failed five runs in a row and was paused. Check its failed jobs, then resume it on the Background tasks page (or: memrain daemons resume <daemon>).",
-  write_gate_hold: "Writes from this source read as instructions to an AI and are held out of search. Approve or reject them on the Approvals page (or: memrain write-gate list).",
-  oauth_client_rejected: "The provider refused this OAuth app when renewing access: its client secret has expired or is wrong, or the app was deleted. Save a new secret for the same client ID on the Sources page (Use your own OAuth app); the provider's accounts need no reconnect and sync again once it is saved. Until then they try once an hour.",
-  provider_access_open: "Memrain could not end an access at this provider itself: usually an account was reconnected through another OAuth app, and another connected account may still use the old app's access, or the revoke failed for a day (a database brought over from Memrain Pro can also hold rows its offboardings left). memrain connectors revocations lists each one with the OAuth app and the step to take: remove that app in the account's security settings at the provider, then mark it done (memrain connectors revocations clear <id>).",
-  email_bouncing: "The receiving mail server refused the morning digest for this address three times in a row, so Memrain stopped sending it there. Check the address under Features, Morning digest, then switch it on again; a typo or a mailbox that no longer exists is the usual cause.",
-  access_ending: "A provider ends this account's access soon, or has by now. Microsoft ends a sign-in that nothing used for 90 days, which happens while sync is off: turn sync on, or reconnect the account, on the Sources page. A GitHub token ends on the date set when it was made: make a new one and paste it there. If you no longer need the account, disconnect it.",
-  webhook_failing: "The last VoiceNotes recordings sent to Memrain all failed to save. Check the failed webhook_voicenotes jobs on the Jobs page (or: memrain jobs list --kind webhook_voicenotes); the integration's URL is on the Sources page under Channels.",
-  connector_stalled: "This connector account has not finished a clean sync for longer than its alert threshold. See memrain doctor (connector-health) for its last run and stop reason, then reconnect or retry it on the Sources page.",
-  telegram_webhook_lost: "Telegram is not delivering the bot's messages to Memrain: its webhook is missing, set to another URL, or failing. Connect the bot again on the Telegram card (Sources, Channels). This alert is never sent through Telegram itself.",
-  jobs_failing: "Many background jobs failed in the last hour. Open the Jobs page (or: memrain jobs list --status failed) to see which kinds and why.",
-  disk_low: "The server's disk is almost full; writes, builds and deploys start failing when it fills. Free space on the host (old docker images and build cache: docker system prune), or grow the volume.",
-  source_unread: "This source holds documents that no live credential reads, so every chat answers as if they were missing. Open it to the credentials that should read it, or mark it private, on the Sources page (or: memrain auth permissions <name> set-read-sources, memrain auth rescope-client).",
-  client_secret_ending: "Create a new client secret at the provider and save it, with its end date, for the same client ID on the Sources page (Use your own OAuth app). The connected accounts need no reconnect. If the date is wrong, change it there without entering the secret.",
+  needs_reconnect: "Memrain may no longer read this account. Reconnect it on Connected accounts. What is saved stays, and reading goes on where it stopped.",
+  deletions_held: "Some saved pages wait for your answer: their originals can no longer be opened, a folder choice left them out, or many passed the age limit at once. Keep or remove them on the account's row on Connected accounts. They stay until then.",
+  items_held: "Some items of this account failed several times and are set aside. Try them again on the account's row on Connected accounts.",
+  spend_path_paused: "One paid call cost more than was set aside for it, so this feature stopped spending. Resume it on Tasks, under Paused spending.",
+  daemon_auto_paused: "This task failed five times in a row and paused itself. See why on Tasks, under Runs that failed or wait, then resume it.",
+  write_gate_hold: "A text reads like orders to an AI, so searches do not show it. Decide whether to keep it out.",
+  oauth_client_rejected: "The provider refuses the app Memrain signs in with: its secret has expired or is wrong, or the app was deleted. Save a new secret on Connected accounts, under Providers. The accounts need no reconnect; until then they try once an hour.",
+  provider_access_open: "Memrain could not end an access at this provider itself. The command memrain connectors revocations lists it with the step to take: remove that app in the account's security settings at the provider, then mark it done (memrain connectors revocations clear <id>).",
+  email_bouncing: "The mail server refused the morning digest for this address three times, so it is no longer sent there. Check the address in My settings, then switch it on again.",
+  access_ending: "The provider ends access to this account soon, or already has. Reconnect it on Connected accounts, or paste a new token for GitHub. Disconnect it if you no longer need it.",
+  webhook_failing: "The last VoiceNotes recordings could not be saved. Tasks says why, under Runs that failed or wait.",
+  connector_stalled: "This account has not been read to the end for longer than it should. Reconnect it or try again on Connected accounts.",
+  telegram_webhook_lost: "Telegram does not deliver messages to Memrain. Connect the bot again on Services. This is never sent through Telegram itself.",
+  jobs_failing: "Many runs failed in the last hour. Tasks shows which ones and why, under Runs that failed or wait.",
+  disk_low: "The server's disk is almost full, and saving stops when it is. The person who runs the server must free space or add more.",
+  source_unread: "Something is saved here that no app may read, so apps answer as if it did not exist. Choose who may read it, or mark it private, on Connected accounts.",
+  client_secret_ending: "Create a new secret at the provider and save it with its end date on Connected accounts, under Providers. The accounts need no reconnect.",
 };
 
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } });

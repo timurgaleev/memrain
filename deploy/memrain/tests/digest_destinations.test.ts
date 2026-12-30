@@ -335,6 +335,38 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect((await chats()).map(c => c.state)).toEqual(["paused", "paused"]);
   });
 
+  it("an address switched on while it is being replaced waits for the replacement, and neither fails", async () => {
+    if (name !== "Postgres") return;
+    const id = (await setOwnerEmail(e, "owner.race@example.test"))!;
+    await e.query(`INSERT INTO email_bounces (destination_id, consecutive, last_code, last_at) VALUES ($1, 1, 'recipient_rejected', now())`, [id]);
+    let holding!: () => void;
+    const held = new Promise<void>((resolve) => { holding = resolve; });
+    // As a change of address does it: the place first, its refusals with it.
+    const replaced = e.transaction(async (tx) => {
+      await tx.query(`SELECT 1 FROM digest_destinations WHERE id = $1 FOR UPDATE`, [id]);
+      holding();
+      await new Promise((r) => setTimeout(r, 300));
+      await tx.query(`DELETE FROM digest_destinations WHERE id = $1`, [id]);
+    });
+    await held;
+    expect(await Promise.allSettled([e.transaction((tx) => setDestinationActive(tx, "operator", id, true)), replaced]))
+      .toEqual([{ status: "fulfilled", value: false }, { status: "fulfilled", value: undefined }]);
+  });
+
+  it("an address switched on while the same one is saved again: the save waits, and neither fails", async () => {
+    if (name === "PGLite") return; // one connection: the two never overlap
+    const id = (await setOwnerEmail(e, "owner.same@example.test"))!;
+    await e.query(`INSERT INTO email_bounces (destination_id, consecutive, last_code, last_at) VALUES ($1, 1, 'recipient_rejected', now())`, [id]);
+    let saved: Promise<number | null> | undefined;
+    await e.transaction(async (tx) => {
+      await tx.query(`SELECT 1 FROM digest_destinations WHERE id = $1 FOR NO KEY UPDATE`, [id]);
+      saved = setOwnerEmail(e, "owner.same@example.test");
+      await new Promise((r) => setTimeout(r, 300));
+      expect(await setDestinationActive(tx, "operator", id, true)).toBe(true);
+    });
+    expect(await saved).toBe(id);
+  });
+
   it("tells the owner which of their accounts stopped syncing", async () => {
     // Value: protects=an honest digest: a silent mailbox is named instead of an empty list reading as "nothing waits";
     // fails_when=an account that synced today is named, or a silent one is not; why_new=new line in the digest; seam=none

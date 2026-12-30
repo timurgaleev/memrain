@@ -1067,3 +1067,39 @@ Conservative is Basic.
 Rollback: stop the app, run `apply-migrations --down 271 --yes` from a one-off container
 of the 0.55.0 image, then deploy `v0.54.0`. If you switched your digest off without a
 Telegram bot, 0.54 sends it again; untick the places under **Send to** first.
+
+## From 0.55 to 0.56
+
+0.56.0 is a normal deploy: `git pull --ff-only`, then `bash deploy/deploy.sh`. There is
+nothing to do by hand. The first start applies migrations 272 to 275, which add columns
+this edition does not use and widen two checks. No row changes.
+
+**The menu is new.** Your own pages stand under **Mine**, the server's under **This
+server**. Old links and bookmarks open the new pages:
+
+| Before | Now |
+| --- | --- |
+| Settings → Setup guide | Home |
+| Activity → Approvals | To review |
+| Sources | Connected accounts |
+| Sources → Channels: Telegram, email, VoiceNotes | System → Services |
+| Sources → Channels: Slack, Teams, Google Chat | System → Problems, under Where problems are sent |
+| Connect an app | Apps |
+| Sharing → Collections | Who can read what |
+| Sharing → Access | Who can read what → Rules |
+| Activity → Status | System → Status |
+| Activity → Notifications | System → Problems |
+| Activity → Background tasks, Jobs | System → Tasks |
+| Activity → Request log, Calibration, Labelling, Office | System, under For experts (Request log is Calls by apps) |
+| Settings → All settings, Security | System → All settings, Security |
+| Settings → Glossary | Glossary, at the foot of the menu |
+
+**How long you stay signed in** does not change: 12 hours after a passkey sign-in. To make
+it 1 to 30 days, set it under **System → Security → Stay signed in**
+(`MEMRAIN_STAY_SIGNED_IN_DAYS`). A restart or a deploy still signs you out.
+
+Rollback: stop the app, run `apply-migrations --down 275 --yes`, then `--down 274 --yes`,
+`--down 273 --yes` and `--down 272 --yes`, from a one-off container of the 0.56.0 image,
+then deploy `v0.55.0`. A sign-in lasts 12 hours again, whatever was set. One harmless
+trace stays: the check on `member_web_sessions.via` still admits `oidc`, which 0.55.0
+never writes.

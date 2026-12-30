@@ -99,7 +99,7 @@ export class Storage {
     if (result.fresh && opts.freshInstallDefaults) {
       const set = await applyFreshInstallDefaults(this._engine);
       if (set.settings.length + set.daemons.length > 0) {
-        console.log(`[memrain] new install: turned on ${[...set.settings, ...set.daemons].join(", ")} (see Settings → Change history)`);
+        console.log(`[memrain] new install: turned on ${[...set.settings, ...set.daemons].join(", ")} (see All settings, Change history in the admin panel)`);
       }
     } else if (result.fresh) {
       console.error("[memrain] new database set up by a command other than serve or init: the new-install defaults were not written");

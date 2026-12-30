@@ -2,8 +2,8 @@
 
 Memrain tells the owner when something needs attention: a connector that lost
 its authorization, pages that wait to be kept or removed, or something that simply
-stopped working. Every notification shows on the admin **Notifications** page
-and in `memrain doctor` (`notifications`). Channels send it on to Telegram,
+stopped working. Every notification shows in the admin panel under **System →
+Problems** and in `memrain doctor` (`notifications`). Channels send it on to Telegram,
 Slack, Teams, Google Chat or a signed webhook.
 
 A notification is a pointer, not a copy. It holds a kind, a reference (an
@@ -20,7 +20,7 @@ carry page text, a transcript, a mail subject, an address or an error body.
 | `telegram_webhook_lost` | Telegram is not delivering messages to Memrain: the bot has no webhook | Telegram reports the bot's webhook missing, pointing elsewhere, or failing (a delivery error in the last 30 minutes with updates waiting). Checked at most every 15 minutes. | Telegram reports the webhook back, or the bot is connected again. |
 | `jobs_failing` | 12 background jobs failed in the last hour | More than 10 jobs ended failed in the last hour (`MEMRAIN_ALERT_JOBS_FAILING_COUNT`), not counting notification runs or VoiceNotes ingest. | 3 or fewer in the last hour (`MEMRAIN_ALERT_JOBS_FAILING_CLEAR`). |
 | `disk_low` | Server disk is almost full: 1.8 GB free | Under 15 % or 2 GB free on the filesystem holding `/` (`MEMRAIN_ALERT_DISK_*`). The container shares the host disk, so a full docker build cache shows here. | Over 20 % and 2 GB free. |
-| `source_unread` | No chat can read source me-drive | A source holds live pages that no live credential reads (`MEMRAIN_ALERT_SOURCE_UNREAD`); the code corpus and sources marked private are left out. Its first run is baseline. | A credential is opened to it on the Sources page, or it is marked private. |
+| `source_unread` | No app can read source me-drive | A source holds live pages that no live credential reads (`MEMRAIN_ALERT_SOURCE_UNREAD`); the code corpus and sources marked private are left out. Its first run is baseline. | A credential is opened to it on the **Connected accounts** page, or its warning is hidden there. |
 | `client_secret_ending` | The client secret of your Microsoft app ends on 16 Nov 2028; its accounts stop syncing then | The end date you saved with your own OAuth app is 30 days away or less, or has passed (`MEMRAIN_ALERT_CLIENT_SECRET_ENDING`). Sent once more 7 days before if it is still open. An app without a date never alerts. | A new secret or a later date is saved, or the app is removed. |
 | `needs_reconnect` | A connector needs to be reconnected | An account lost its authorization. | It is reconnected. |
 | `access_ending` | A connector's access ends soon | A Microsoft sign-in that nothing used has 15 days or less of its 90 left, or is past them: every sync renews it, so this is an account whose sync is off. Or a GitHub token is 14 days or less from its own end date. | The account syncs again, is reconnected, or is disconnected. |
@@ -56,7 +56,7 @@ others.
 
 ## Channels
 
-The **Channels** card on the **Notifications** page lists every channel and
+The card **Where problems are sent** on **System → Problems** lists every channel and
 whether it is sending. For each channel you can:
 
 - choose **Health alerts only**, to skip the other kinds;
@@ -88,19 +88,19 @@ Telegram is set up on its own card. See docs/connectors/TELEGRAM.md:
 
 1. Save the bot token.
 2. Connect.
-3. Approve your chat.
-4. Tick **Send notifications**.
+3. Link your chat.
+4. Tick **Tell the owner about problems**.
 
 The Telegram channel then appears as sending. A lost Telegram webhook is never
 sent through Telegram. Add a second channel to hear about it; with none, the
-Notifications page and `memrain doctor` show it and say it cannot be sent
+**Problems** page and `memrain doctor` show it and say it cannot be sent
 anywhere.
 
 ### Slack
 
 1. In Slack, create an app with **Incoming Webhooks** on, add a webhook to the
    channel, and copy its URL (`https://hooks.slack.com/services/...`).
-2. On **Notifications**, select **Add a channel**, pick Slack, paste the
+2. On **System → Problems**, select **Add a channel**, pick Slack, paste the
    URL, name it, and select **Add channel**. The admin asks for your passkey
    when the session needs a step-up.
 3. Select **Send test**.
@@ -151,9 +151,9 @@ of the answer is read, and the POST times out after 10 seconds.
 ## Email delivery
 
 The morning digest can also go out by email, through an SMTP server you
-choose. Set it up in **Sources → Channels → Email**: the server, port,
-connection security, user name, password and From address, then **Send test
-email**, which goes to your own address.
+choose. Set it up under **System → Services**, card **Email**: the
+server, port, connection security, user name, password and From address, then
+**Send test email**, which goes to the address under **Send a test to**.
 
 - **Use your own domain.** The From address should be on a domain you
   control, with SPF and DKIM set up for it at your mail provider; without

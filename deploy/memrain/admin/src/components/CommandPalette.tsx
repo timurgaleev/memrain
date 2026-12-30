@@ -199,7 +199,7 @@ export function CommandPalette({ open, onClose }: { open: boolean; onClose: () =
           className="cmdk-input"
           value={input}
           onChange={(e) => { setInput(e.target.value); setAskArmed(false); }}
-          placeholder="Jump to a page or search the brain…"
+          placeholder="Jump to a page or search Memrain…"
           role="combobox"
           aria-expanded={rows.length > 0}
           aria-controls="cmdk-list"

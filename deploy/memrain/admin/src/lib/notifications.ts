@@ -1,26 +1,28 @@
-// Owner notifications in the panel: the sidebar badge, the kind labels, the
-// page where each kind is acted on and the id a `#notifications/<id>` link
+// Problems in the panel: the sidebar badge, the kind labels, the page
+// that holds the fix for each kind and the id a `#notifications/<id>` link
 // points at. Kept free of DOM and React so the root test runner can load it.
 
-import type { RouteName } from "./route.ts";
+import { navPlace } from "./nav.ts";
+import { buildHash } from "./route.ts";
+import type { Route } from "./route.ts";
 
 const LABELS: Record<string, string> = {
   needs_reconnect: "Account needs a reconnect",
   deletions_held: "Pages waiting for your answer",
-  items_held: "Account items held",
+  items_held: "Items of an account that could not be saved",
   spend_path_paused: "Paid feature paused",
   daemon_auto_paused: "Background task paused itself",
   write_gate_hold: "Text held for your approval",
-  oauth_client_rejected: "OAuth app refused by its provider",
-  provider_access_open: "Old OAuth app's access to end",
-  email_bouncing: "Digest email address bouncing",
+  oauth_client_rejected: "A provider refuses the app Memrain signs in with",
+  provider_access_open: "Old app may still have access",
+  email_bouncing: "Digest email address does not work",
   access_ending: "Account access ends soon",
   webhook_failing: "VoiceNotes stopped saving notes",
   connector_stalled: "Account stopped syncing",
-  telegram_webhook_lost: "Telegram webhook lost",
-  jobs_failing: "Many jobs failing",
+  telegram_webhook_lost: "Telegram no longer reaches Memrain",
+  jobs_failing: "Many tasks failing",
   disk_low: "Server disk almost full",
-  source_unread: "A source no chat sees",
+  source_unread: "Saved content that no app can read",
   client_secret_ending: "App secret ends soon",
 };
 
@@ -28,40 +30,34 @@ export function kindLabel(kind: string): string {
   return LABELS[kind] ?? kind;
 }
 
-const ACTION_PAGES: Record<string, RouteName> = {
-  needs_reconnect: "connections",
-  deletions_held: "connections",
-  items_held: "connections",
-  spend_path_paused: "autonomy",
-  daemon_auto_paused: "autonomy",
-  write_gate_hold: "approvals",
-  oauth_client_rejected: "connections",
-  provider_access_open: "connections",
-  email_bouncing: "me",
-  access_ending: "connections",
-  webhook_failing: "connections",
-  connector_stalled: "connections",
-  telegram_webhook_lost: "connections",
-  jobs_failing: "jobs",
-  source_unread: "connections",
-  client_secret_ending: "connections",
+/** Where a problem is solved: the address of the page and what its link says after "Open". */
+export interface ActionLink { href: string; page: string }
+
+const PAGES: Record<string, Route> = {
+  needs_reconnect: { name: "connections", param: null },
+  deletions_held: { name: "connections", param: null },
+  items_held: { name: "connections", param: null },
+  spend_path_paused: { name: "autonomy", param: null },
+  daemon_auto_paused: { name: "autonomy", param: null },
+  // The app Memrain signs in with, and the form for its new secret, are under Providers.
+  oauth_client_rejected: { name: "connections", param: "providers" },
+  client_secret_ending: { name: "connections", param: "providers" },
+  provider_access_open: { name: "connections", param: null },
+  webhook_failing: { name: "services", param: null },
+  write_gate_hold: { name: "approvals", param: null },
+  email_bouncing: { name: "me", param: null },
+  access_ending: { name: "connections", param: null },
+  connector_stalled: { name: "connections", param: null },
+  telegram_webhook_lost: { name: "services", param: null },
+  jobs_failing: { name: "jobs", param: null },
+  source_unread: { name: "connections", param: null },
 };
 
-/** The Connections tab that holds the fix, as the page's route parameter. */
-const ACTION_TABS: Record<string, string> = {
-  oauth_client_rejected: "add",
-  client_secret_ending: "add",
-  webhook_failing: "hooks",
-  telegram_webhook_lost: "hooks",
-};
-
-export function actionParam(kind: string): string | null {
-  return Object.hasOwn(ACTION_TABS, kind) ? ACTION_TABS[kind]! : null;
-}
-
-/** The admin page that holds the action for a kind: reconnect, confirm or retry, resume, approve. */
-export function actionPage(kind: string): RouteName | null {
-  return Object.hasOwn(ACTION_PAGES, kind) ? ACTION_PAGES[kind]! : null;
+/** The page that holds the fix for a problem, or null when it is fixed on the server itself or the kind is not known. */
+export function actionLink(kind: string): ActionLink | null {
+  if (!Object.hasOwn(PAGES, kind)) return null;
+  const route = PAGES[kind]!;
+  return { href: buildHash(route), page: navPlace(route.name)?.tab.label ?? route.name };
 }
 
 /** Unread open notifications for the sidebar badge; empty when there are none. */

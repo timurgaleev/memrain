@@ -123,7 +123,7 @@ export function SettingRow({ s, actions }: { s: SettingView; actions: SettingRow
           <span className={`setting-state state-${state.tone}`}>{state.text}</span>
           {origin !== "Default" && <span className={`setting-origin origin-${s.class === "secret" ? "secret" : s.locked ? "locked" : "db"}`}>{origin}</span>}
           {lock && <InfoTip label={`Why ${plainLabel(s.label)} cannot be changed here`}>{lock}</InfoTip>}
-          {s.pendingRestart && <span className="setting-tag tag-pending">Waiting for a restart</span>}
+          {s.pendingRestart && <span className="setting-tag tag-pending">Waits for a restart</span>}
         </div>
         {!s.pendingRestart && !s.locked && s.apply === "restart" && <span className="muted small">applies after a restart</span>}
         {!editing && (mode === "toggle" || mode === "input" || (mode === "choice" && tighter.length > 0) || canReset) && (

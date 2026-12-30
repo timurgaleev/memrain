@@ -226,15 +226,6 @@ export function ownerText(a: Pick<ConnectorAccountView, "member_id" | "owner_nam
   return a.member_id === null ? "you (owner)" : a.owner_name ?? a.member_id;
 }
 
-/** Accounts grouped by who connected them: the owner's first, then each member's, in list order. */
-export function accountsByOwner<A extends Pick<ConnectorAccountView, "member_id" | "owner_name">>(accounts: readonly A[]): { key: string; owner: string; accounts: A[] }[] {
-  const groups = new Map<string | null, A[]>();
-  for (const a of [...accounts].sort((x, y) => Number(x.member_id !== null) - Number(y.member_id !== null))) {
-    groups.set(a.member_id, [...(groups.get(a.member_id) ?? []), a]);
-  }
-  return [...groups.entries()].map(([member, list]) => ({ key: member ?? "", owner: ownerText(list[0]!), accounts: list }));
-}
-
 const USD_RE = /^\d{1,6}(?:\.\d{1,2})?$/;
 const ITEMS_RE = /^\d{1,10}$/;
 const MAX_ITEMS = 2_147_483_647;
@@ -433,7 +424,7 @@ export function clientRejectedNote(provider: string, rejected: ClientRejectedVie
   if (!rejected) return null;
   const name = providerLabel(provider);
   const code = rejected.service_code === null ? rejected.reason : `${rejected.reason}, AADSTS${rejected.service_code}`;
-  return `${name} refused your app when renewing access (${code}): its client secret has expired or is wrong, or the app was deleted. Create a new client secret for the app, then save it with the same client ID below, under Use your own OAuth app. `
+  return `${name} refused your app when renewing access (${code}): its client secret has expired or is wrong, or the app was deleted. Create a new client secret for the app, then save it with the same client ID under Providers, Use your own OAuth app. `
     + `No reconnect is needed: every ${name} account syncs again once it is saved. Until then they try once an hour.`;
 }
 
@@ -777,10 +768,10 @@ const CONNECT_ERRORS: Record<string, string> = {
   unknown_provider: "That provider is not installed on this server.",
   unknown_service: "Choose at least one thing to read.",
   service_combination: "Connect your own Slack on its own, without the workspace's channels ticked.",
-  source_not_owner_only: "Your own Slack and your Teams chats hold direct messages, so they go only into a source that is only for you. Add a new one, or open Sharing, Access and make one only for you.",
+  source_not_owner_only: "Your own Slack and your Teams chats hold direct messages, so they go only into a source that is only for you. Add a new one, or open Who can read what, Rules, and make one only for you.",
   source_not_found: "That source no longer exists.",
   source_kind: "That source cannot hold this kind of data. Pick another source.",
-  redirect_uri: "This brain has no https web address set, so the provider cannot send you back. Whoever runs the server sets it.",
+  redirect_uri: "Memrain has no https web address set, so the provider cannot send you back. Whoever runs the server sets it.",
   no_client: "No OAuth app is set up for this provider. Add your own client below.",
   invalid_tenant: "That is not a tenant. Use common, organizations, consumers, a directory ID (a GUID) or a domain such as contoso.onmicrosoft.com.",
   invalid_secret_ends_on: "That is not a day the secret can end on. Enter today or a later date.",
@@ -800,9 +791,9 @@ const CONNECT_ERRORS: Record<string, string> = {
   identity_not_revoked: "Memrain could not read which account this is. Nothing was saved. The grant was left in place, because another connected account may share it. Start again.",
   vault: "The connector key could not seal the credential. Check the key, then start again.",
   refresh_in_progress: "A sync is renewing this account's access. Try again in a minute.",
-  member_source: "That source belongs to a member, so only that member connects accounts to it. Pick another source.",
+  member_source: "That source belongs to somebody else, so you cannot connect accounts to it. Pick another source.",
   account_not_found: "That account no longer exists.",
-  account_connected_elsewhere: "This account is already connected by someone else in this brain. Each person connects their own account.",
+  account_connected_elsewhere: "This account is already connected by someone else. Each person connects their own account.",
   confirm_mismatch: "The name you typed does not match the account.",
   still_connected: "Disconnect the account first, so a sync cannot write the pages back.",
   conflict: "The account's data changed since the preview. Review the new counts.",
@@ -813,7 +804,7 @@ const CONNECT_ERRORS: Record<string, string> = {
   key_kind: "GitHub takes only a fine-grained token (github_pat_…). A classic token can write to your repositories, so it was not saved: make a fine-grained one with Connect GitHub.",
   unknown_repo: "A repository you ticked is no longer in GitHub's list for this token. Open the list again and choose again.",
   too_many_repos: "Too many repositories are ticked. Choose fewer and save again.",
-  account_in_other_source: "This GitHub login is already connected in another source of this brain. Disconnect it there first, or pick that source.",
+  account_in_other_source: "This GitHub login is already connected in another place. Disconnect it there first, or pick that place.",
   provider_unavailable: "The provider could not be reached to check the key. Nothing was saved; try again in a minute.",
   delete_incomplete: "Deleting stopped part-way. Preview again and delete what is left.",
   admin_consent_required: "The account's organization lets only an administrator approve this app. Ask your Microsoft 365 admin to grant consent, then connect again.",
@@ -833,8 +824,8 @@ const CONNECT_ERRORS: Record<string, string> = {
   tenant_mismatch: "Microsoft approved another organization than the one this app is registered for, so nothing was recorded. Sign in with an administrator of the app's own organization and approve again.",
   collection_required: "This source is in no collection. Choose one, or Keep private, before connecting.",
   revision_required: "Check who gains access first, then connect.",
-  revision_conflict: "Who reads the brain changed since you checked. Nothing was connected. Check who gains access again.",
-  placement_changed: "Who reads the brain changed after you approved where this source goes, so nothing was connected. Check who gains access again and connect again.",
+  revision_conflict: "Who can read this changed since you checked. Nothing was connected. Check who gains access again.",
+  placement_changed: "Who can read this changed after you approved where it goes, so nothing was connected. Check who gains access again and connect again.",
   refused: "That source cannot go into that collection. Pick another collection, or keep it private.",
   preview_unknown: "Memrain could not work out who would gain access, so nothing was changed. Try again.",
   access_model_legacy: "Collections take effect after the switch. Nothing was changed.",
@@ -933,14 +924,24 @@ export function digestPlaces(to: readonly string[]): string {
   return names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
 }
 
-/** Each reason in words that hold for anyone, what the owner does about their own, and the page that has it. */
-export const DIGEST_BLOCKED: Record<DigestBlocker, { why: string; todo?: string; href?: "#features/digest" | "#me" | "#autonomy" }> = {
-  feature_off: { why: "the digest is switched off", todo: "turn on Morning digest", href: "#features/digest" },
-  not_wanted: { why: "you stopped yours", todo: "turn it on in My settings", href: "#me" },
-  no_destination: { why: "nowhere to send it", todo: "check Send to", href: "#me" },
-  scheduler_off: { why: "its background task is off on the server", href: "#autonomy" },
-  task_off: { why: "its background task is off", href: "#autonomy" },
-  task_paused: { why: "its background task is paused", href: "#autonomy" },
+/** Each reason in words that hold for anyone, and what the owner does about their own. */
+export const DIGEST_BLOCKED: Record<DigestBlocker, { why: string; todo?: string }> = {
+  feature_off: { why: "the digest is switched off", todo: "turn on Morning digest" },
+  not_wanted: { why: "you stopped yours", todo: "turn it on in My settings" },
+  no_destination: { why: "nowhere to send it", todo: "check Send to" },
+  scheduler_off: { why: "its background task is off on the server" },
+  task_off: { why: "its background task is off" },
+  task_paused: { why: "its background task is paused" },
+};
+
+/** The page that has each reason. */
+export const DIGEST_BLOCKED_PAGE: Partial<Record<DigestBlocker, "#features/digest" | "#me" | "#autonomy">> = {
+  feature_off: "#features/digest",
+  not_wanted: "#me",
+  no_destination: "#me",
+  scheduler_off: "#autonomy",
+  task_off: "#autonomy",
+  task_paused: "#autonomy",
 };
 
 /** "today 07:00", "tomorrow 07:00", "yesterday 07:00" or "4 Nov 07:00", on the clock of `timeZone` (default: this browser's). */
@@ -998,7 +999,7 @@ export function daemonView(d: DaemonView & Partial<Pick<DaemonRow, "sources">>, 
   if (d.env_disabled) return { tone: "idle", label: "Off on the server" };
   const own = d.name === "digest" ? d.sources?.find((s) => s.source_id === "operator") : undefined;
   if (!(own?.enabled ?? d.enabled)) return { tone: "idle", label: "Off" };
-  if (pausedAll) return { tone: "warn", label: "Paused (all background tasks)" };
+  if (pausedAll) return { tone: "warn", label: "Paused (all tasks)" };
   if (d.paused) return { tone: "warn", label: d.paused.by ? `Paused by ${d.paused.by === "operator" ? "you" : d.paused.by}` : "Paused" };
   if (own?.paused) return { tone: "warn", label: "Paused" };
   if (d.consecutive_failures >= FAILING_AFTER) return { tone: "error", label: `Failing (${d.consecutive_failures} in a row)` };
@@ -1014,152 +1015,8 @@ export interface PausedSpendPath {
   pausedAt: string;
 }
 
-export interface WriteGateHold {
-  id: number;
-  source_id: string;
-  document_id: string;
-  target_ref: string;
-  origin: "external" | "agent";
-  families: string[];
-  detector_version: string;
-  excerpt: string;
-  /** Set when the text belongs to a member alone and was left out. */
-  withheld?: string;
-  created_at: string;
-  decision: "approved" | "rejected" | "superseded" | null;
-  decided_at: string | null;
-  decided_by: string | null;
-  current: boolean;
-}
-
-export type HoldDecisionStatus = "approved" | "rejected" | "stale" | "already_decided" | "not_found";
-
-/** What a write-gate decision did, in one sentence. */
-export function decisionMessage(status: HoldDecisionStatus): string {
-  switch (status) {
-    case "approved": return "Saved: the document is released into search, still marked as outside text.";
-    case "rejected": return "Kept out: the document stays hidden from search.";
-    case "stale": return "The document changed since it was held, so nothing was released. The new text is assessed on its own.";
-    case "already_decided": return "Someone already decided this one.";
-    case "not_found": return "This item no longer exists.";
-  }
-}
-
-/** A fact, take or timeline entry the write gate held instead of storing. */
-export interface WriteGateRowHold {
-  id: number;
-  kind: "fact" | "take" | "timeline";
-  source_id: string;
-  slug: string;
-  origin: "external" | "agent";
-  families: string[];
-  payload: Record<string, unknown>;
-  /** Set when the text belongs to a member alone and was left out. */
-  withheld?: string;
-  status: "held" | "released" | "dropped";
-  seen_count: number;
-  created_at: string;
-  decided_at: string | null;
-  decided_by: string | null;
-}
-
-export type RowHoldDecisionStatus = "released" | "dropped" | "already_decided" | "not_found";
-
-/** What a held-row decision did, in one sentence; `share` for a member's request to share a private fact. */
-export function rowDecisionMessage(status: RowHoldDecisionStatus, share = false): string {
-  switch (status) {
-    case "released": return share ? "Shared: a copy is stored in the shared source." : "Saved as written, still marked as text to be careful with.";
-    case "dropped": return share ? "Kept private: nothing was shared." : "Deleted: it stays out of memory.";
-    case "already_decided": return "Someone already decided this entry.";
-    case "not_found": return "This item no longer exists.";
-  }
-}
-
-/** A person named in the owner's mail or chats who has no page yet (GET /admin/api/review/people). */
-export interface PersonCandidate { slug: string; name: string; mentions: number }
-export interface PeopleReview {
-  enabled: boolean;
-  /** Why no page can be written now, even for someone approved; null when nothing stands in the way. */
-  blocked: "no_source" | "daily_limit" | null;
-  people: PersonCandidate[];
-  next_cursor: string | null;
-  /** The list was counted anew since the page before: load it from the start. */
-  expired?: true;
-}
-
-export type PersonDecisionStatus = "approved" | "rejected" | "already_decided" | "has_page" | "not_found";
-
-/** What an answer about a person did, in one or two sentences. */
-export function personDecisionMessage(status: PersonDecisionStatus, blocked: PeopleReview["blocked"] = null): string {
-  switch (status) {
-    case "approved":
-      return blocked === "no_source" ? "Approved, but no page can be written yet: choose the source to save them in first."
-        : blocked === "daily_limit" ? "Approved. Today's money for these pages is used up, so the page waits for another day."
-        : "Approved for upkeep.";
-    case "rejected": return "No page: Memrain will not ask about this person again.";
-    case "already_decided": return "This person was already decided, so nothing was changed. The list is up to date now.";
-    case "has_page": return "This person has a page by now, so nothing was changed. The list is up to date now.";
-    case "not_found": return "This person is no longer on the list, so nothing was changed. The list is up to date now.";
-  }
-}
-
-/** Two links of one page that can hardly both hold (GET /admin/api/review/links). */
-export interface LinkConflict { id: number; subject_slug: string; link_type: string; a_slug: string; b_slug: string; confidence: number; created_at: string }
-export interface LinksReview { enabled: boolean; links: LinkConflict[] }
-
-/** A lower-tier write that would have replaced or forgotten a more trusted fact or value. */
-export interface TrustProposal {
-  id: number;
-  /** `forget`: a less trusted credential asked to forget the fact; there is no new fact. */
-  action: "supersede_fact" | "forget";
-  guard: "conflict" | "replaces" | "ontology" | "remote_forget" | "page_row";
-  source_id: string;
-  entity_slug: string | null;
-  dimension: string | null;
-  /** Null when the proposal names a row of a page's table. */
-  target_id: number | null;
-  related_id: number | null;
-  old_tier: string;
-  new_tier: string;
-  old_fact: string | null;
-  new_fact: string | null;
-  /** Set when the text belongs to a member alone and is left out. */
-  withheld?: string;
-  status: "pending" | "accepted" | "rejected" | "stale";
-  created_at: string;
-  decided_at: string | null;
-  decided_by: string | null;
-}
-
-export type TrustDecisionStatus = "accepted" | "rejected" | "stale" | "already_decided" | "not_found";
-
-/** What a trust-proposal decision did, in one sentence. */
-export function trustDecisionMessage(status: TrustDecisionStatus): string {
-  switch (status) {
-    case "accepted": return "Accepted: the change it asked for is applied.";
-    case "rejected": return "Kept: the more trusted fact stays.";
-    case "stale": return "A fact it names changed since, so nothing was applied.";
-    case "already_decided": return "Someone already decided this one.";
-    case "not_found": return "This item no longer exists.";
-  }
-}
-
-/** The held entry's main text and its detail, whatever its kind. */
-export function rowHoldText(h: WriteGateRowHold): { text: string; detail: string } {
-  const s = (k: string) => (typeof h.payload[k] === "string" ? h.payload[k] as string : "");
-  return { text: s("fact") || s("claim_text") || s("event"), detail: s("detail") || s("context") };
-}
-
-/**
- * The member who asked to share one of their private facts with the team
- * (core/member-fact-share.ts), or null for any other held row. Releasing
- * stores a copy in the shared source; the member's own fact stays private.
- */
-export function memberShareOf(h: Pick<WriteGateRowHold, "families" | "payload">): string | null {
-  if (!h.families.includes("member_share")) return null;
-  const by = h.payload["written_by_principal"];
-  return typeof by === "string" && by.startsWith("member:") ? by.slice("member:".length) : null;
-}
+// What waits for a yes or no.
+export * from "./review.ts";
 
 /** One inbound webhook URL's state (GET /admin/api/webhooks); the token itself is never listed. */
 export interface WebhookStatusView {
@@ -1216,12 +1073,12 @@ export function voicenotesEventLine(e: VoicenotesEventView): { text: string; ton
   const page = e.slug ? `#page/${encodeURIComponent(e.slug)}` : null;
   if (e.state === "filed" && e.search_quarantined) {
     return e.has_approval
-      ? { text: `Filed as ${e.slug ?? "a page"}, held out of search: approve or reject it on Approvals`, tone: "pending", href: "#approvals", at }
+      ? { text: `Filed as ${e.slug ?? "a page"}, held out of search: approve or reject it under To review`, tone: "pending", href: "#approvals", at }
       : { text: `Filed as ${e.slug ?? "a page"}, held out of search by a safety check. Read the page; whoever runs the server can let it back in`, tone: "pending", href: page, at };
   }
   if (e.state === "filed") return { text: `Filed as ${e.slug ?? "a page"}`, tone: "ok", href: page, at };
   if (e.state === "held") {
-    if (e.has_approval) return { text: "Not filed: held for review, approve or reject it on Approvals", tone: "pending", href: "#approvals", at };
+    if (e.has_approval) return { text: "Not filed: held for review, approve or reject it under To review", tone: "pending", href: "#approvals", at };
     const why = (e.held_reason && HELD_REASONS[e.held_reason]) ?? "the page write was held";
     return { text: `Not filed: ${why}; the job has the details`, tone: "pending", href: jobs, at };
   }

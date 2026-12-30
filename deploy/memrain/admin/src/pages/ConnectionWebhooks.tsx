@@ -16,10 +16,10 @@ import {
 
 const LABELS: Record<string, string> = { voicenotes: "VoiceNotes" };
 
-/** Webhooks → one card per integration: generate, rotate or revoke its URL. */
+/** One card per service that sends notes to an address of ours: make, replace or stop it. */
 export function WebhooksSection({ onDone, onError }: { onDone: (message: string) => void; onError: (e: unknown) => void }) {
   const report = useAsync<WebhooksReport>(() => automationApi.webhooks(), []);
-  if (report.error) return <section className="panel"><p className="error-text" role="alert">Webhooks could not be loaded.</p></section>;
+  if (report.error) return <section className="panel"><p className="error-text" role="alert">The VoiceNotes link could not be loaded. Reload the page to try again.</p></section>;
   if (!report.data) return <section className="panel"><div className="empty-note">Loading…</div></section>;
   const r = report.data;
   return (
@@ -73,16 +73,16 @@ function WebhookCard({ status: w, sources, preferred, overlapMinutes, onChanged,
 
   const generate = () => run(async () => {
     show(await withReauth(() => automationApi.generateWebhook(w.integration, chosen)));
-    onDone(`${name} webhook URL created. Copy it now; it is not shown again.`);
+    onDone(`${name} link made. Copy it now; it is not shown again.`);
   });
   const rotate = () => run(async () => {
     show(await withReauth(() => automationApi.rotateWebhook(w.integration)));
-    onDone(`${name} webhook URL replaced. The old one keeps working for ${overlapMinutes} minutes.`);
+    onDone(`${name} link replaced. The old one keeps working for ${overlapMinutes} minutes.`);
   });
   const revoke = () => run(async () => {
     await automationApi.revokeWebhook(w.integration);
     setShown(null);
-    onDone(`${name} webhook URL revoked. Events sent to it are refused from now on.`);
+    onDone(`${name} link stopped. Notes sent to it are refused from now on.`);
   });
 
   return (
@@ -90,19 +90,19 @@ function WebhookCard({ status: w, sources, preferred, overlapMinutes, onChanged,
       <div className="panel-head">
         <span className="label-row">
           <h3 className="panel-title" id={`${fieldId}-title`}>{name}</h3>
-          <InfoTip label={`the ${name} webhook`}>
-            {name} posts each new or changed note to this URL, and Memrain files it as a page under <code>voicenotes/</code>.
+          <InfoTip label={`the ${name} link`}>
+            {name} posts each new or changed note to this address, and Memrain saves it as a page.
           </InfoTip>
         </span>
-        {w.state === "active" && <span className="badge badge-read">URL active</span>}
-        {w.state === "revoked" && <span className="badge">Revoked</span>}
+        {w.state === "active" && <span className="badge badge-read">Link on</span>}
+        {w.state === "revoked" && <span className="badge">Stopped</span>}
       </div>
-      <p className="hint">The URL is the only credential, so treat it like a password.</p>
+      <p className="hint">Whoever has the link can add notes, so treat it like a password.</p>
       {w.state === "active" ? (
         <p className="hint">
-          Writes to <code>{w.source_id}</code>. Created {fmtAgo(w.created_at, now)}
-          {w.rotated_at ? `, replaced ${fmtAgo(w.rotated_at, now)}` : ""}; last request {w.last_used_at ? fmtAgo(w.last_used_at, now) : "never"}.
-          {w.previous_valid_until ? ` The previous URL works until ${fmtTime(w.previous_valid_until)}.` : ""}
+          Saves into {w.source_id}. Created {fmtAgo(w.created_at, now)}
+          {w.rotated_at ? `, replaced ${fmtAgo(w.rotated_at, now)}` : ""}; last note {w.last_used_at ? fmtAgo(w.last_used_at, now) : "never"}.
+          {w.previous_valid_until ? ` The old link works until ${fmtTime(w.previous_valid_until)}.` : ""}
         </p>
       ) : null}
       {w.integration === "voicenotes" && w.state !== "none" && <VoicenotesEvents now={now} />}
@@ -110,8 +110,8 @@ function WebhookCard({ status: w, sources, preferred, overlapMinutes, onChanged,
         <form className="connect-form" onSubmit={(e) => { e.preventDefault(); void generate(); }}>
           <div className="field connect-source">
             <span className="label-row">
-              <label htmlFor={fieldId}>Into source</label>
-              <InfoTip label="the source" textId={`${fieldId}-hint`}>Notes are written into this source.</InfoTip>
+              <label htmlFor={fieldId}>Save into</label>
+              <InfoTip label="where notes go" textId={`${fieldId}-hint`}>The source the notes are saved in decides who can read them.</InfoTip>
             </span>
             <select id={fieldId} value={chosen} disabled={ids.length === 0} aria-describedby={`${fieldId}-hint`} onChange={(e) => setSourceId(e.target.value)}>
               {ids.length === 0 && <option value="">No source of your own</option>}
@@ -119,26 +119,26 @@ function WebhookCard({ status: w, sources, preferred, overlapMinutes, onChanged,
             </select>
           </div>
           <button className="btn btn-primary" type="submit" disabled={busy || chosen === ""}>
-            {busy ? "Creating…" : "Generate URL"}
+            {busy ? "Making it…" : "Make a link"}
           </button>
         </form>
       )}
       {shown && (
         <div className="notice" role="status">
-          <p>Copy this URL now; it is not shown again. In {name}: Settings → Integrations → Webhooks, add it and enable Creating notes and Updating notes.</p>
-          <CopyField value={shown} label={`${name} webhook URL`} />
+          <p>Copy this link now; it is not shown again. In {name}: Settings → Integrations → Webhooks, add it and enable Creating notes and Updating notes.</p>
+          <CopyField value={shown} label={`${name} link`} />
         </div>
       )}
       {w.state === "active" && (
         <div className="row-actions">
-          <button className="btn btn-secondary" type="button" disabled={busy} onClick={() => void rotate()}>Rotate</button>
+          <button className="btn btn-secondary" type="button" disabled={busy} onClick={() => void rotate()}>Replace the link</button>
           {confirmRevoke ? (
             <>
-              <button className="btn btn-danger" type="button" disabled={busy} onClick={() => void revoke()}>Revoke now</button>
+              <button className="btn btn-danger" type="button" disabled={busy} onClick={() => void revoke()}>Stop it now</button>
               <button className="btn-link" type="button" disabled={busy} onClick={() => setConfirmRevoke(false)}>Cancel</button>
             </>
           ) : (
-            <button className="btn btn-danger" type="button" disabled={busy} onClick={() => setConfirmRevoke(true)}>Revoke</button>
+            <button className="btn btn-danger" type="button" disabled={busy} onClick={() => setConfirmRevoke(true)}>Stop the link</button>
           )}
         </div>
       )}
@@ -149,11 +149,11 @@ function WebhookCard({ status: w, sources, preferred, overlapMinutes, onChanged,
 /** The latest events' outcomes: a request the URL took is not a filed note until its job says so. */
 function VoicenotesEvents({ now }: { now: number }) {
   const events = useAsync<{ events: VoicenotesEventView[] }>(() => automationApi.voicenotesEvents(), [], { intervalMs: 30_000 });
-  if (events.error) return <p className="hint">The latest events could not be loaded.</p>;
+  if (events.error) return <p className="hint">The latest notes could not be loaded.</p>;
   const list = events.data?.events ?? [];
-  if (list.length === 0) return <p className="hint">No event yet. Record a note and it shows here once it is filed.</p>;
+  if (list.length === 0) return <p className="hint">No note yet. Record one and it shows here once it is filed.</p>;
   return (
-    <ul className="account-list" aria-label="Latest VoiceNotes events">
+    <ul className="account-list" aria-label="Latest VoiceNotes notes">
       {list.slice(0, 5).map((e) => {
         const line = voicenotesEventLine(e);
         return (

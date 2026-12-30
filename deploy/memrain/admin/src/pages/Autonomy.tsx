@@ -10,11 +10,29 @@ import { daemonView, digestLine, type DaemonRow, type DaemonsReport, type Paused
 import { SettingsSection } from "../components/SettingsSection.tsx";
 import { capSettings } from "../lib/settings.ts";
 import { TurnOnSetting } from "../components/TurnOnSetting.tsx";
+import { FEATURE_TEXT } from "../lib/feature-text.ts";
+import { JobsWatchPage } from "./JobsWatch.tsx";
 
 type Flash = { ok: boolean; message: string };
 type Control = "pause" | "resume" | "enable" | "disable";
 
-export function AutonomyPage() {
+/** What a task does, in one sentence; one this page does not know shows its name alone. */
+const PURPOSE: Readonly<Record<string, string>> = {
+  cycle: FEATURE_TEXT.cycle.purpose,
+  connector_sync: "Reads what is new in the connected accounts.",
+  notifications: "Checks for problems and tells the channels chosen on Problems.",
+  loops_sweep: "Looks through new mail for messages that wait for a reply.",
+  loops_reply_judge: FEATURE_TEXT.replies.purpose,
+  loops_extract: FEATURE_TEXT.promises.purpose,
+  digest: FEATURE_TEXT.digest.purpose,
+  digest_advice: FEATURE_TEXT.priorities.purpose,
+  dedupe_auto: "Joins two pages when both are surely about the same person.",
+  folder_sync: "Saves new and changed files from the folders this server watches.",
+  published_works: "Saves new articles, episodes and videos from the feeds you publish in.",
+};
+
+/** `jobs`: the page was opened by a #jobs link, for the runs that failed or wait, narrowed to one kind when it names one. */
+export function AutonomyPage({ jobs = null }: { jobs?: { kind: string | null } | null }) {
   const report = useAsync<DaemonsReport>(() => automationApi.daemons(), [], { intervalMs: 30_000 });
   const paused = useAsync<{ paths: PausedSpendPath[] }>(() => automationApi.pausedSpend(), [], { intervalMs: 60_000 });
   const now = useNow(15_000);
@@ -54,14 +72,14 @@ export function AutonomyPage() {
       <div className="page-head">
         <div className="page-head-text">
           <h1 className="page-title">
-            Background tasks{" "}
-            <InfoTip label="Background tasks">
+            Tasks{" "}
+            <InfoTip label="Tasks">
               The tasks Memrain runs on its own, such as syncing accounts or writing briefings, and
               what they may spend on AI. Pause one or all of them here; a paused task skips its scheduled runs until you resume
               it. A task that spent more than its limit stays paused until you resume it.
             </InfoTip>
           </h1>
-          <PageIntro>What Memrain does on its own, when, and how much it may spend.</PageIntro>
+          <PageIntro>What Memrain does on its own, when it runs, what failed, and how much it may spend.</PageIntro>
         </div>
         {report.data && (
           <div className="page-actions">
@@ -156,6 +174,8 @@ export function AutonomyPage() {
         </Section>
       </section>
 
+      <JobsWatchPage kind={jobs?.kind ?? null} shown={jobs !== null} ready={report.status !== "loading" && paused.status !== "loading"} />
+
       <SettingsSection
         title="Spending limits"
         intro="Paid work runs only once the first limit below is set, and nothing can spend past it."
@@ -211,7 +231,7 @@ function DaemonLine({ d, report, now, busy, onControl }: {
   onControl: (action: Control, daemon: string) => void;
 }) {
   const view = daemonView(d, report.paused_all);
-  // The digest's own switch wins over the task's: the owner's state says what the task's row cannot.
+  // The digest's own switch wins over the task's: your digest's state says what the task's row cannot.
   const digest = d.name === "digest" ? report.digest : undefined;
   const lastRun = digest?.last_sent_at ?? d.last_run_at;
   const runs = digest === undefined || (view.tone === "ok" && digest.blocker !== "feature_off" && digest.blocker !== "scheduler_off");
@@ -221,6 +241,7 @@ function DaemonLine({ d, report, now, busy, onControl }: {
         <span>{workName(d.name)}</span>{" "}
         <InfoTip label={workName(d.name)}>Its name on the server: <code>{d.name}</code>.</InfoTip>
         {d.paid && <span className="badge badge-write daemon-paid">paid</span>}
+        {Object.hasOwn(PURPOSE, d.name) && <div className="muted small">{PURPOSE[d.name]}</div>}
       </th>
       <td data-label="Status">
         <span className="status-cell"><span className={`dot dot-${view.tone}`} aria-hidden="true" />{view.label}</span>
@@ -242,7 +263,7 @@ function DaemonLine({ d, report, now, busy, onControl }: {
         <button
           className="btn btn-secondary btn-sm"
           disabled={busy || d.env_disabled}
-          title={d.env_disabled ? "Switched off on the server." : undefined}
+          title={d.env_disabled ? "Switched off by the server; it cannot be turned on here." : undefined}
           aria-label={`${d.enabled ? "Turn off" : "Turn on"} ${workName(d.name)}`}
           onClick={() => onControl(d.enabled ? "disable" : "enable", d.name)}
         >

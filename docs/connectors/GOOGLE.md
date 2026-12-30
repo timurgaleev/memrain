@@ -131,9 +131,9 @@ host.
 ### 6. Store the client in Memrain
 
 1. Open the admin console (`https://<your host>/admin/`) and sign in.
-2. On the **Sources** page, in the **Google** panel, open
-   **Use your own OAuth app**. It also shows the redirect URL from step 1, with
-   a copy button.
+2. On the **Connected accounts** page, open the **Providers** tab and, in the
+   **Google** panel, **Use your own OAuth app**. It also shows the redirect URL
+   from step 1, with a copy button.
 3. Paste the client ID and client secret and choose **Save app**.
 
 Memrain seals the secret with the connector key ([KEY.md](./KEY.md)) before it
@@ -154,9 +154,10 @@ of `.env` files and shell history.)
 
 ### 7. Connect your calendar
 
-1. On the **Sources** page, pick a source of kind `calendar` under
-   **Into source** and choose **Connect Google**. The list is empty until such
-   a source exists: register one first ([ENABLE.md](./ENABLE.md) step 5).
+1. Open **Connected accounts**, tab **Add account**.
+   In the **Google** panel choose **Google Calendar**, pick a source of kind
+   `calendar` under **Save into** and choose **Connect Google**. When no such
+   source exists, the form offers to add one.
 2. Google opens. Sign in with the test user from step 4, and allow the access
    it lists. On an app in Testing, Google first warns that it has not verified
    the app; continue, since it is your own.
@@ -245,7 +246,7 @@ revoked, so it counts toward that limit until it expires.
 
 ## Verification
 
-On the Sources page the Google account reads **Syncing** and, after the
+On the **Connected accounts** page the Google account reads **Syncing** and, after the
 first clean run, **Last sync** shows when. From the host:
 
 ```bash
@@ -267,8 +268,8 @@ meeting from this week.
 | Back in Memrain, the page reports `scope_mismatch_not_revoked` or `identity_not_revoked` | The grant was refused while a connected account of the same Google user (same Google id) is here, or one whose Google id is not known yet, so Memrain stored nothing and left the grant in place rather than risk ending that account's access | Connect again and allow every listed access |
 | The account shows the notice "the provider names it by another address" | It was connected before Memrain recorded Google's id for each account, and Google now names it by another address (renamed, or another user behind the grant), so its id was not recorded | Disconnect it and connect it again under the address Google now shows |
 | Back in Memrain, the page reports `provider_denied` | You chose **Cancel** on Google's consent page | Connect again |
-| The Sources page answers `no_client` | No OAuth client is stored for Google | Step 6 |
-| The Sources page answers `redirect_uri` | `MEMRAIN_PUBLIC_URL` is unset or not `https` | Fix the domain in your stack settings and redeploy |
+| The **Connected accounts** page answers `no_client` | No OAuth client is stored for Google | Step 6 |
+| The **Connected accounts** page answers `redirect_uri` | `MEMRAIN_PUBLIC_URL` is unset or not `https` | Fix the domain in your stack settings and redeploy |
 | Syncs fail with `accessNotConfigured` | The Google Calendar API is off in the project | Step 3 |
 | The account turns `needs_reconnect` about 7 days after you connected | The Testing-mode 7-day token limit | **Reconnect** on the row; see [the 7-day reconnect](#the-7-day-reconnect) |
 | No **Calendars** button on the account | Connectors are off, or the account needs a reconnect | Turn connectors on ([ENABLE.md](./ENABLE.md) step 3) or reconnect |
@@ -276,7 +277,7 @@ meeting from this week.
 
 ## Disconnecting
 
-Disconnect the account on the Sources page. Memrain revokes the token at
+Disconnect the account on **Connected accounts**, under **Manage**. Memrain revokes the token at
 Google, then deletes the stored credential. Google revokes a grant as a whole:
 every account of the same Google user connected with the same client holds
 it. So while another account of that Google user (Gmail, Calendar or Drive)

@@ -2,8 +2,9 @@ import { useId } from "react";
 import { Control, LocalTimeLine, MainControl, Needs, featureFacts, type FeatureFacts, type FeatureState } from "../components/FeatureControls.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
 import { PromiseCounts } from "../components/PromiseCounts.tsx";
-import { advancedHref, countOn, type Feature } from "../lib/features.ts";
+import { advancedHref, countOn, isOn, type Feature } from "../lib/features.ts";
 import { plainLabel } from "../lib/settings.ts";
+import { SearchRankingCard } from "./SearchRanking.tsx";
 
 /** One feature on its own page: its switch, what it does and costs, and every setting it has. */
 export function FeatureDetail({ f, st }: { f: Feature; st: FeatureState }) {
@@ -30,6 +31,7 @@ export function FeatureDetail({ f, st }: { f: Feature; st: FeatureState }) {
             {text("If you turn it off", f.off)}
           </div>
           <div className="feature-side">
+            {f.id === "rerank" && <SearchRankingCard version={`${facts.main && isOn(facts.main.s)}:${st.rerank}`} onSaved={st.refresh} />}
             {facts.rest.length > 0 && <SettingsPanel f={f} facts={facts} st={st} />}
           </div>
         </div>
@@ -48,7 +50,7 @@ function SwitchPanel({ f, facts, st }: { f: Feature; facts: FeatureFacts; st: Fe
       {main && (
         <div className="feature-head">
           <span className="feature-name">{f.name}</span>
-          <MainControl f={f} row={main} st={st} />
+          <MainControl f={f} row={main} st={st} waiting={facts.waiting} />
         </div>
       )}
       {accounts && <p className="feature-purpose">{accounts}</p>}
@@ -56,7 +58,6 @@ function SwitchPanel({ f, facts, st }: { f: Feature; facts: FeatureFacts; st: Fe
       <Needs facts={facts} st={st} />
       {f.id === "promises" && <PromiseCounts path="/admin/api/promise-counts" />}
       <div className="feature-links">
-        {f.id === "rerank" && <a href="#search">Choose the model</a>}
         {f.link && <a href={f.link.href}>{f.link.label}</a>}
         {main && <a href={advancedHref(main.s.key)}>Advanced setting</a>}
       </div>

@@ -311,11 +311,11 @@ function DisabledNote({ code, fix }: { code: string | null; fix: AskFix | null }
             Ask is on, but it answers only inside a daily limit on AI spending.{" "}
             <InfoTip label="Daily spending limit">
               The most Memrain may spend on AI in a day, for every paid feature together. An answer costs about two cents
-              at most. You can change the amount any time under Background tasks, Spending limits.
+              at most. You can change the amount any time on the Tasks page.
             </InfoTip>
             {fix("limit")}
           </>
-        ) : <>Ask works once the brain's owner sets a daily spending limit.</>}
+        ) : <>Ask works once the owner sets a daily spending limit.</>}
       </div>
     );
   }
@@ -323,7 +323,7 @@ function DisabledNote({ code, fix }: { code: string | null; fix: AskFix | null }
     return (
       <div className="warning-bar" role="status">
         <strong>Ask has no model it can use.</strong>{" "}
-        {fix ? "No listed model can answer within the most an answer may cost; see the chat settings under Settings." : "Ask the brain's owner to check it."}
+        {fix ? "No listed model can answer within the most an answer may cost; see the chat settings under All settings." : "Ask the owner to check it."}
       </div>
     );
   }
@@ -336,7 +336,7 @@ function DisabledNote({ code, fix }: { code: string | null; fix: AskFix | null }
           Each answer costs a little money, inside the daily spending limit.{" "}
           {fix("chat")}
         </>
-      ) : <>Ask the brain's owner to turn it on.</>}
+      ) : <>Ask the owner to turn it on.</>}
     </div>
   );
 }
@@ -418,8 +418,8 @@ function Outcome({ code, pages, onRetry, live = false }: { code: string; pages: 
       <p className="chat-outcome-detail">
         {c.detail}
         {c.spendLink && <> <a href="#spend">Open Spend</a> for today's totals and limits.</>}
-        {c.enableHint && !fix && <> Ask the brain's owner to turn it on.</>}
-        {c.limitHint && !fix && <> Ask the brain's owner to set one.</>}
+        {c.enableHint && !fix && <> Ask the owner to turn it on.</>}
+        {c.limitHint && !fix && <> Ask the owner to set one.</>}
       </p>
       {c.enableHint && fix?.("chat")}
       {c.limitHint && fix?.("limit")}

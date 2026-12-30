@@ -66,7 +66,7 @@ export function DeleteDataDialog({ account, kind, calls, lead, initialName = "",
       {preview === null ? (error ? null : <Skeleton label="Counting what would be deleted" />) : (
         <>
           <p className="dialog-text">
-            {preview.pages === 0 ? "Nothing this account brought in is left in the brain." : `This cannot be undone. From ${kind} it removes:`}
+            {preview.pages === 0 ? "Nothing this account brought in is left in Memrain." : `This cannot be undone. From ${kind} it removes:`}
           </p>
           <dl className="kv preview-counts">
             <dt>Pages</dt><dd className="num">{plural(preview.pages, "page", "pages")}</dd>

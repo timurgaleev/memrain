@@ -13,7 +13,7 @@ import {
   type RestartPhase,
   type RestartWatch,
 } from "../lib/restart.ts";
-import type { SettingsReport } from "../lib/settings.ts";
+import { plainLabel, type SettingsReport } from "../lib/settings.ts";
 import { fmtTime } from "../lib/format.ts";
 
 /**
@@ -36,7 +36,7 @@ export function RestartButton({ report, variant = "primary" }: { report: Setting
       {block && <p className="restart-block">{block}</p>}
       {confirming && (
         <RestartDialog
-          pending={pending.map((s) => s.label)}
+          pending={pending.map((s) => plainLabel(s.label))}
           onClose={() => setConfirming(false)}
           onStarted={() => { setConfirming(false); setRestarting(true); }}
         />
@@ -57,7 +57,7 @@ export function RestartBanner({ report }: { report: SettingsReport }) {
           <strong>Safe boot.</strong> Memrain failed to start twice after the last settings change, so it is running on the
           last settings that worked
           {report.safe_boot?.known_good_at ? ` (from ${fmtTime(report.safe_boot.known_good_at)})` : " (none had worked yet, so the defaults)"}.
-          Security guards, credentials and spending limits keep their stricter value. Change or reset the setting that broke
+          Settings that protect your data, saved secrets and spending limits keep their stricter value. Change or reset the setting that broke
           the start (any change does), and the next restart tries the stored settings again.
         </div>
       )}
@@ -67,7 +67,7 @@ export function RestartBanner({ report }: { report: SettingsReport }) {
             <strong>
               {pending.length === 1 ? "1 saved change needs" : `${pending.length} saved changes need`} a restart:
             </strong>{" "}
-            {pending.slice(0, 5).map((s) => s.label).join(", ")}
+            {pending.slice(0, 5).map((s) => plainLabel(s.label)).join(", ")}
             {pending.length > 5 ? ` and ${pending.length - 5} more` : ""}. Memrain keeps running on the old values until it
             restarts. Requests in progress finish first; you will sign in again.
           </p>
@@ -196,7 +196,7 @@ function RestartScreen() {
         {stuck ? (
           <div role="alert">
             <p className="restart-copy">
-              It has been two minutes. Check the server: <code>docker compose ps</code> shows whether the container is
+              It has been two minutes. Ask the person who runs the server to look: <code>docker compose ps</code> shows whether the container is
               running, and <code>docker compose logs memrain</code> why not.
             </p>
             <div className="dialog-actions restart-actions">

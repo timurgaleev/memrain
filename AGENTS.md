@@ -71,7 +71,7 @@ cycle [--phases a,b,c] [--stale-days N]  # run one maintenance cycle on demand; 
                                       #   `memrain-cycle` advisory lock, so it skips while the loop runs
 collections …                        # what each credential reads
 transcripts ingest <path>            # import ChatGPT, Claude, Codex or Claude Code history as pages
-write-gate … / quarantine …          # work the review queues (also on the admin Approvals page)
+write-gate … / quarantine …          # work the review queues (also on the panel's To review page)
 secrets audit|originals|reveal|restore|backup  # find stored credentials; work the kept originals
 ```
 

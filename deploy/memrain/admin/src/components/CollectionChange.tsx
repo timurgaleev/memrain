@@ -1,6 +1,7 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import { Dialog } from "./Dialog.tsx";
 import { InfoTip } from "./InfoTip.tsx";
+import { useListFilter } from "./ListFilter.tsx";
 import { withReauth } from "../lib/passkey-ceremony.ts";
 import {
   AUTOMATIC,
@@ -10,29 +11,25 @@ import {
   collectionsErrorText,
   isMoved,
   plural,
-  readerLabel,
   type AccessDiff,
   type CollectionChange,
   type CollectionsOverview,
   type CredentialReadsView,
+  type FreeReader,
   type ReaderChangeRef,
   type ScopeMode,
-  type WhoCanReadView,
 } from "../api-collections.ts";
+import { accessApi } from "../api-access.ts";
+import { accessNames, appNames, appRow, collectionName, listed, nameOf, readerName, readersLine, sourceReaders, sourceSentence, type Names } from "../lib/collections.ts";
 
-/** `kind:id` → a credential's name, for preview lines. */
-export function credentialNames(view: CollectionsOverview | null): Map<string, string> {
-  return new Map((view?.credentials ?? []).map((c) => [`${c.kind}:${c.id}`, c.name]));
-}
-
-function ChangeLines({ refs, gain, names, label }: { refs: ReaderChangeRef[]; gain: boolean; names: ReadonlyMap<string, string>; label: string }) {
+function ChangeLines({ refs, gain, names, label }: { refs: ReaderChangeRef[]; gain: boolean; names: Names; label: string }) {
   if (refs.length === 0) return null;
   return (
     <ul className="channel-list placement-gain-list collection-change-list" aria-label={label}>
       {refs.map((r) => (
         <li key={`${r.kind}:${r.id}:${r.member ?? ""}`}>
-          {readerLabel(r, names)} <strong>{gain ? "starts" : "stops"} seeing {plural(r.sources.length, "source")}</strong>
-          <span className="muted small">: {r.sources.join(", ")}</span>
+          {readerName(r, names)} <strong>{gain ? "starts" : "stops"} reading {plural(r.sources.length, "source")}</strong>
+          <span className="muted small">: {r.sources.map((id) => nameOf(names, "source", id)).join(", ")}</span>
         </li>
       ))}
     </ul>
@@ -49,7 +46,7 @@ export function ChangeDialog({ title, explain, change, names, onClose, onDone, o
   title: string;
   explain?: string;
   change: CollectionChange;
-  names: ReadonlyMap<string, string>;
+  names: Names;
   onClose: () => void;
   /** After a successful apply, with the line the page's toast shows. */
   onDone: (message: string) => void;
@@ -81,7 +78,7 @@ export function ChangeDialog({ title, explain, change, names, onClose, onDone, o
       await withReauth(() => collectionsApi.apply(change, diff.revision));
       const gained = diff.gain.reduce((n, r) => n + r.sources.length, 0);
       const lost = diff.lose.reduce((n, r) => n + r.sources.length, 0);
-      onDone(gained + lost === 0 ? `${title.replace(/\?$/, "")}: done. No one gained or lost anything.` : `${title.replace(/\?$/, "")}: done.`);
+      onDone(gained + lost === 0 ? `${title.replace(/\?$/, "")}: done. No app gained or lost anything.` : `${title.replace(/\?$/, "")}: done.`);
       onClose();
     } catch (e) {
       if (isMoved(e) && onMoved) {
@@ -89,7 +86,7 @@ export function ChangeDialog({ title, explain, change, names, onClose, onDone, o
         onClose();
       } else if (isMoved(e)) {
         setDiff(await collectionsApi.preview(change).catch(() => null));
-        setError("Someone changed access while this was open, so nothing was changed. Check the updated list and apply again.");
+        setError("Access changed while this was open, so nothing was changed. Check the updated list and apply again.");
       } else {
         setError(collectionsErrorText(e));
       }
@@ -102,18 +99,18 @@ export function ChangeDialog({ title, explain, change, names, onClose, onDone, o
   return (
     <Dialog title={title} onClose={onClose} wide>
       {explain && <p className="dialog-text">{explain}</p>}
-      {!diff && !error && <p className="muted small" role="status">Checking who gains or loses access…</p>}
+      {!diff && !error && <p className="muted small" role="status">Checking which apps gain or lose access…</p>}
       {diff && (
         <div aria-live="polite">
-          {diff.gain.length === 0 && diff.lose.length === 0 && <p className="dialog-text">No one gains or loses access right now.</p>}
-          <ChangeLines refs={diff.gain} gain names={names} label="Who starts seeing" />
-          <ChangeLines refs={diff.lose} gain={false} names={names} label="Who stops seeing" />
+          {diff.gain.length === 0 && diff.lose.length === 0 && <p className="dialog-text">No app gains or loses access right now.</p>}
+          <ChangeLines refs={diff.gain} gain names={names} label="Who starts reading" />
+          <ChangeLines refs={diff.lose} gain={false} names={names} label="Who stops reading" />
         </div>
       )}
       {error && <p className="error-text" role="alert">{error}</p>}
       {widens && (
         <p className="muted small">
-          {(diff?.gain.length ?? 0) > 0 ? "This gives someone more access" : "This gives more access to someone who is turned off now (it counts if they are turned back on)"}, so applying asks for your passkey.
+          {(diff?.gain.length ?? 0) > 0 ? "This gives more access" : "This gives more access to an app that is turned off now (it counts if it is turned back on)"}, so applying asks for your passkey.
         </p>
       )}
       <div className="page-actions mt-3">
@@ -126,7 +123,7 @@ export function ChangeDialog({ title, explain, change, names, onClose, onDone, o
   );
 }
 
-/** The padlock a member's private collection shows next to its name. */
+/** The padlock a private collection shows next to its name. */
 export const LOCK = (
   <svg className="lock-icon" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" focusable="false">
     <path d="M4.5 7V5a3.5 3.5 0 0 1 7 0v2" fill="none" stroke="currentColor" strokeWidth="1.5" />
@@ -134,133 +131,184 @@ export const LOCK = (
   </svg>
 );
 
-/** A member's name from the overview, else the id. */
-const memberName = (view: CollectionsOverview, id: string) => view.members.find((m) => m.id === id)?.display_name || id;
-
-/** Who reads one source: members (as owner, through a group or their private collection) and chats (automatically or ticked). */
-function WhoHasAccess({ sourceId, view }: { sourceId: string; view: CollectionsOverview }) {
-  const [who, setWho] = useState<WhoCanReadView | null>(null);
-  const [error, setError] = useState("");
+/** The sources marked “Only you”, which the collections overview leaves out. */
+function useOwnerOnly(version: number) {
+  const [ownerOnly, setOwnerOnly] = useState<ReadonlySet<string> | "failed" | null>(null);
   useEffect(() => {
     let live = true;
-    collectionsApi.whoCanRead(sourceId).then((w) => { if (live) setWho(w); }, (e: unknown) => { if (live) setError(collectionsErrorText(e)); });
+    accessApi.sharing().then((v) => { if (live) setOwnerOnly(new Set(v.sources.filter((x) => x.owner_only).map((x) => x.id))); }, () => { if (live) setOwnerOnly("failed"); });
     return () => { live = false; };
-  }, [sourceId]);
+  }, [version]);
+  return ownerOnly;
+}
 
-  const unscoped = who?.unscoped ?? [];
-  const nobody = who?.known === true && (who.members ?? []).length === 0 && (who.credentials ?? []).length === 0;
+type Pending = { title: string; explain?: string; change: CollectionChange; done: string; moves?: true };
+
+/** One line of the list of readers: a tick, a name, and what the tick means for them. */
+interface ReaderRow { key: string; name: string; note: string; on: boolean; locked: boolean; pending: Pending | null }
+
+function ReaderList({ title, empty, search, rows, onPick }: { title: string; empty: React.ReactNode; search: string; rows: ReaderRow[]; onPick: (p: Pending) => void }) {
+  // Who reads it now comes first, so a long list opens on the answer.
+  const list = useListFilter([...rows].sort((a, b) => Number(b.on) - Number(a.on)), search, (r) => `${r.name} ${r.note}`);
   return (
-    <section aria-label="Who has access" aria-live="polite">
-      <h3 className="section-title">
-        Who has access
-        {who?.known && !nobody && (
-          <>
-            {" "}
-            <InfoTip label="hidden parts">Folder rules and owner-only settings can still hide parts of it from these people.</InfoTip>
-          </>
-        )}
-      </h3>
-      {!who && !error && <p className="muted small" role="status">Checking who has access…</p>}
-      {error && <p className="error-text" role="alert">{error}</p>}
-      {who && !who.known && (
-        <p className="notice" role="status">Memrain couldn't check right now. That doesn't mean nobody has access. {who.reason ?? ""}</p>
-      )}
-      {nobody && (
-        <div className="warning-bar" role="status">
-          {unscoped.length > 0 ? "No member or chat has access through a collection." : "No one has access."} Put it in a collection to share it.
-        </div>
-      )}
-      {who?.known && !nobody && (
-        <ul className="link-list who-list">
-          {(who.members ?? []).map((m) => (
-            <li key={`m:${m.id}`}><span>{memberName(view, m.id)}</span> <span className="muted small">
-              {m.via === "owner" ? "owner" : m.via === "personal" ? "their private collection" : `through ${m.groups.map((g) => view.groups.find((x) => x.id === g)?.display_name || g).join(", ")}`}
-            </span></li>
-          ))}
-          {(who.credentials ?? []).map((c) => (
-            <li key={`c:${c.kind}:${c.id}:${c.member ?? ""}`}><span className="mono">{c.name}</span> <span className="muted small">
-              {c.via === "open" ? "chat, automatically" : "chat, ticked for it"}{c.member ? ` · ${memberName(view, c.member)}'s` : ""}
-            </span></li>
-          ))}
-        </ul>
-      )}
-      {who?.known && unscoped.length > 0 && (
-        <p className="notice" role="status">
-          {plural(unscoped.length, "key isn't", "keys aren't")} limited to collections, so {unscoped.length === 1 ? "it" : "they"} may see it
-          too, unless it is another member's private collection: <span className="mono">{unscoped.join(", ")}</span>
-        </p>
+    <section aria-label={title}>
+      <h3 className="section-title">{title}</h3>
+      {rows.length === 0 ? <p className="muted small">{empty}</p> : (
+        <>
+          {list.search}
+          <ul className="link-list who-list">
+            {list.shown.map((r) => (
+              <li key={r.key}>
+                <label className="checkbox-label">
+                  {/* The tick follows what the server says, so it moves once the change is confirmed. */}
+                  <input type="checkbox" checked={r.on} disabled={r.locked || r.pending === null} onChange={() => r.pending && onPick(r.pending)} />
+                  <span>{r.name}{r.note && <span className="muted small"> {r.note}</span>}</span>
+                </label>
+              </li>
+            ))}
+          </ul>
+          {list.more}
+        </>
       )}
     </section>
   );
 }
 
 /**
- * One source's collection and who has access, in one dialog: the list of
- * readers now, then a move to another collection (or out of every one) that
- * goes through the shared preview before anything changes.
+ * Who can read one source, and every way to change it: ticks for apps, and
+ * the collection it shares its readers with. Each change shows which apps
+ * gain and lose before anything is saved.
  */
-export function SourceAccessDialog({ sourceId, label, view, onClose, onDone }: {
+export function SourceAccessDialog({ sourceId, label, view, onClose, onChanged }: {
   sourceId: string;
-  /** What people call it (an account address); the source id when there is none. */
-  label: string;
+  /** What people call it (an account address); the source's own name when there is none. */
+  label?: string;
   view: CollectionsOverview;
   onClose: () => void;
-  onDone: (message: string) => void;
+  /** After a change, with the line that says what it did: the caller reads the view again and hands it down. */
+  onChanged: (message: string) => void;
 }) {
   const selectId = useId();
-  const [target, setTarget] = useState<string | null | undefined>(undefined);
+  const [pending, setPending] = useState<Pending | null>(null);
+  const [said, setSaid] = useState("");
+  const names = useMemo(() => accessNames(view), [view]);
+  const ownerOnly = useOwnerOnly(view.revision);
+  const name = label ?? nameOf(names, "source", sourceId);
   const current = view.sources.find((s) => s.id === sourceId)?.collection_id ?? null;
   const here = current === null ? null : view.collections.find((c) => c.id === current) ?? null;
-  const personal = here?.personal_member_id != null;
+  const personal = here !== null && here.personal_member_id !== null;
+  const shut = ownerOnly instanceof Set ? ownerOnly : new Set<string>();
+  const readers = sourceReaders(view, sourceId, shut, names);
   const choices = view.collections.filter((c) => c.personal_member_id === null && c.id !== current);
-  if (target !== undefined) {
-    const name = target === null ? "no collection" : view.collections.find((c) => c.id === target)?.display_name ?? target;
-    return (
-      <ChangeDialog title={target === null ? `Take ${label} out of every collection?` : `Put ${label} in ${name}?`} change={changes.place(sourceId, target)}
-        names={credentialNames(view)} onClose={onClose}
-        onDone={() => onDone(target === null ? `${label} is in no collection now, so no chat sees it through a collection (keys not limited to sources may still see it).` : `${label} is in ${name} now.`)} />
-    );
-  }
+  const others = (here?.sources ?? []).filter((s) => s.id !== sourceId).map((s) => nameOf(names, "source", s.id));
+
+  const move = (to: string | null) => {
+    const target = to === null ? null : view.collections.find((c) => c.id === to);
+    setPending({
+      title: to === null ? `Stop sharing ${name}?` : `Put ${name} in ${target?.display_name ?? to}?`,
+      explain: to === null ? "It leaves its collection. No app reads it through one; an app without limits of its own still can." : "From then on it has the same readers as everything else in that collection.",
+      change: changes.place(sourceId, to),
+      done: to === null ? `${name} is in no collection now.` : `${name} is in ${target?.display_name ?? to} now.`,
+      moves: true,
+    });
+  };
+  const appRows = here === null || personal ? [] : view.credentials.filter((c) => !c.unscoped).map((c): ReaderRow => {
+    const { on, note, locked } = appRow(here, c, names);
+    return {
+      key: `${c.kind}:${c.id}:${c.member ?? ""}`, name: c.name, note, on, locked,
+      pending: {
+        title: on ? `Stop ${c.name} reading ${here.display_name}?` : `Let ${c.name} read ${here.display_name}?`,
+        change: changes.grant(here.id, c.kind, c.id, !on), done: on ? `${c.name} no longer reads ${here.display_name}.` : `${c.name} can read ${here.display_name} now.`,
+      },
+    };
+  });
   return (
-    <Dialog title={`${label}: collection and access`} onClose={onClose}>
-      <p className="dialog-text">
-        {here === null
-          ? <>In <strong>no collection</strong>: no chat sees it through a collection.</>
-          : personal
-            ? <>In <strong>{collectionLabel(here)}</strong>: only {memberName(view, here.personal_member_id!)} and their chats see it.</>
-            : <>In <strong>{here.display_name}</strong> ({here.visibility === "open" ? AUTOMATIC : PICKED_CHATS}).</>}
-        {sourceId !== label && <span className="muted small"> Saved in source <span className="mono">{sourceId}</span>.</span>}
-      </p>
-      <WhoHasAccess sourceId={sourceId} view={view} />
-      {!personal && (
-        <form onSubmit={(e) => { e.preventDefault(); const v = new FormData(e.currentTarget).get("target"); if (typeof v === "string" && v !== "") setTarget(v === "__none" ? null : v); }}>
-          <div className="field field-wide mt-3">
-            <label htmlFor={selectId}>Move it to</label>
-            <select id={selectId} name="target" defaultValue="" required>
-              <option value="" disabled>Choose a collection…</option>
-              {choices.map((c) => <option key={c.id} value={c.id}>{c.display_name} — {c.visibility === "open" ? AUTOMATIC : PICKED_CHATS}</option>)}
-              {current !== null && <option value="__none">Keep it out of every collection (keys not limited to sources may still see it)</option>}
-            </select>
-          </div>
-          <div className="page-actions mt-3">
-            <button type="submit" className="btn btn-primary btn-sm">Show who gains or loses</button>
-            <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>Close</button>
-          </div>
-        </form>
-      )}
-      {personal && (
+    <>
+      <Dialog title={`Who can read ${name}`} onClose={onClose} wide>
+        <p className="dialog-text" aria-live="polite"><strong>{sourceSentence(name, readers)}</strong></p>
+        {said && <p className="notice" role="status">{said}</p>}
+        {ownerOnly === "failed" && <p className="notice" role="status">Memrain could not check whether this is marked “Only you”. If it is, no other app reads it, whatever is ticked here.</p>}
+        {readers.state === "owner" && <div className="warning-bar" role="status">“Only you” is on for it, {readers.apps.length === 0 ? "so the ticks below count for nothing" : "so of the apps ticked below only the ones named above can read it"} until you turn that off on <a href="#access">Rules</a>.</div>}
+        {personal && <p className="dialog-text">This is a private space. It cannot be shared from here.</p>}
+        {here !== null && !personal && (
+          <>
+            <p className="dialog-text">
+              {others.length === 0
+                ? <>It sits in the collection <strong>{here.display_name}</strong>. Everything you put there gets the same readers.</>
+                : <>It sits in the collection <strong>{here.display_name}</strong>, so a change here also counts for {listed(others)}.</>}
+              {" "}Before anything is saved you see which apps gain and which lose access.
+            </p>
+            <ReaderList title="Apps" search="Find an app" rows={appRows} onPick={setPending} empty={<>No apps yet. <a href="#agents">Connect one</a> first.</>} />
+            {readers.unlimited.length > 0 && <p className="muted small">Not in this list, since they have no limits of their own: {readers.unlimited.join(", ")}. Give each one limits under <a href="#agents">Apps</a>.</p>}
+          </>
+        )}
+        {!personal && (
+          <details className="advanced" open={here === null}>
+            <summary>{here === null ? "Share it" : "Give it other readers"}</summary>
+            {choices.length === 0 && here === null ? <p className="muted small">There is no collection to put it in yet. Make one with “New collection” on <a href="#collections" onClick={onClose}>Who can read what</a>.</p> : (
+              <form onSubmit={(e) => { e.preventDefault(); const v = new FormData(e.currentTarget).get("target"); if (typeof v === "string" && v !== "") move(v === "__none" ? null : v); }}>
+                <div className="field field-wide">
+                  <label htmlFor={selectId}>Same readers as the collection</label>
+                  <select id={selectId} name="target" defaultValue="" required>
+                    <option value="" disabled>Choose a collection…</option>
+                    {choices.map((c) => <option key={c.id} value={c.id}>{c.display_name}: {collectionReaders(view, c, names)}</option>)}
+                    {current !== null && <option value="__none">No collection: no app reads it through one</option>}
+                  </select>
+                </div>
+                <button type="submit" className="btn btn-secondary btn-sm mt-2">Show which apps gain or lose</button>
+              </form>
+            )}
+            {here !== null && (
+              <p className="mt-3">
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setPending(visibilityChange(view, here))}>
+                  {here.visibility === "open" ? "Stop new apps reading it by themselves" : "Let new apps read it by themselves"}
+                </button>
+              </p>
+            )}
+          </details>
+        )}
         <div className="page-actions mt-3">
           <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>Close</button>
         </div>
+      </Dialog>
+      {pending && (
+        <ChangeDialog title={pending.title} {...(pending.explain ? { explain: pending.explain } : {})} change={pending.change} names={names}
+          onClose={() => setPending(null)}
+          onDone={() => { setSaid(pending.done); onChanged(pending.done); if (pending.moves) onClose(); }} />
       )}
-    </Dialog>
+    </>
   );
 }
 
-const collectionLabel = (c: { display_name: string; personal_member_id: string | null }) =>
-  c.personal_member_id ? `Private to ${c.personal_member_id}` : c.display_name;
+/** The apps without limits that read anything in a collection, each once. */
+export function freeOf(view: CollectionsOverview, c: CollectionsOverview["collections"][number]): FreeReader[] {
+  const inside = new Set(c.sources.map((s) => s.id));
+  return [...new Map(view.sources.filter((s) => inside.has(s.id)).flatMap((s) => s.also.map((x) => [`${x.kind}:${x.id}:${x.member}`, x] as const))).values()];
+}
 
-/** A source's collection as one button: it names the collection and opens who has access and the move. */
+/** Who reads what sits in a collection, as the short line of a list; an empty collection is asked the same way. */
+export function collectionReaders(view: CollectionsOverview, c: CollectionsOverview["collections"][number], names: Names): string {
+  const probe = "\0collection";
+  const also = freeOf(view, c);
+  return readersLine(sourceReaders({ ...view, sources: [{ id: probe, kind: "", collection_id: c.id, also }] }, probe, new Set(), names));
+}
+
+/** Turning a collection's “Automatic” on or off, with how many apps that reaches now. */
+export function visibilityChange(view: CollectionsOverview, c: CollectionsOverview["collections"][number]): Pending {
+  const opening = c.visibility === "restricted";
+  const free = appNames(freeOf(view, c), accessNames(view));
+  const start = view.credentials.filter((x) => !x.unscoped && x.mode === "all_open" && x.ceiling.includes(c.id) && !x.grants.includes(c.id)).length;
+  return {
+    title: opening ? `Make ${c.display_name} ${AUTOMATIC}?` : `Stop apps reading ${c.display_name} by themselves?`,
+    explain: opening
+      ? `${start === 0 ? "No app starts" : plural(start, "app starts", "apps start")} reading it now. Later, every app that may read all ${AUTOMATIC} collections reads this one too.`
+      : `Apps that read it by themselves stop. Apps you ticked for ${c.display_name} keep it.${free.length === 0 ? "" : ` ${listed(free)} ${free.length === 1 ? "has" : "have"} no limits and still ${free.length === 1 ? "reads" : "read"} it.`}`,
+    change: changes.visibility(c.id, opening ? "open" : "restricted"),
+    done: opening ? `${c.display_name} is ${AUTOMATIC} now.` : `Apps no longer read ${c.display_name} by themselves.`,
+  };
+}
+
+/** Who can read a source as one button: it names its collection and opens the readers and every way to change them. */
 export function SourceCollection({ sourceId, label, view, onChanged }: {
   sourceId: string;
   label?: string;
@@ -268,18 +316,17 @@ export function SourceCollection({ sourceId, label, view, onChanged }: {
   onChanged: (message: string) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const names = useMemo(() => accessNames(view), [view]);
   const current = view.sources.find((s) => s.id === sourceId)?.collection_id ?? null;
   const c = current === null ? null : view.collections.find((x) => x.id === current);
-  const name = current === null ? "Not in a collection" : c ? collectionLabel(c) : current;
-  const shown = label ?? sourceId;
+  const name = current === null ? readersLine(sourceReaders(view, sourceId, new Set(), names)) : c ? collectionName(c, names) : current;
   return (
     <>
       <button type="button" className={`collection-btn${current === null ? " collection-btn-warn" : ""}`} aria-haspopup="dialog"
-        aria-label={`Collection and access for ${shown}: ${name}`} onClick={() => setOpen(true)}>
+        aria-label={`Who can read ${label ?? nameOf(names, "source", sourceId)}: ${name}. Change`} onClick={() => setOpen(true)}>
         {c?.personal_member_id ? LOCK : null}{name} <span aria-hidden="true">▾</span>
       </button>
-      {open && <SourceAccessDialog sourceId={sourceId} label={shown} view={view} onClose={() => setOpen(false)}
-        onDone={(m) => { setOpen(false); onChanged(m); }} />}
+      {open && <SourceAccessDialog sourceId={sourceId} {...(label === undefined ? {} : { label })} view={view} onClose={() => setOpen(false)} onChanged={onChanged} />}
     </>
   );
 }
@@ -290,7 +337,7 @@ const READS_SKELETON = <div className="skeleton" aria-busy="true" aria-label="Lo
  * A credential's "What it can see" section (its Reads): every open
  * ("Automatic") collection now and later, or only the ticked ones, plus the
  * restricted ones ticked for it; then the sources that gives, each with the
- * collection it comes through. Only collections its member may use are
+ * collection it comes through. Only collections it may use are
  * offered. Saved through the shared preview.
  */
 export function CredentialReads({ kind, id, member, onModel }: {
@@ -311,19 +358,27 @@ export function CredentialReads({ kind, id, member, onModel }: {
   useEffect(() => { if (view) onModel?.(view.model === "collections" ? "collections" : "legacy"); }, [view?.model]);
 
   if (view === null) return <section className="facts-panel" aria-label="What it can see">{error ? <p className="error-text" role="alert">{error}</p> : READS_SKELETON}</section>;
+  if (view.model === "collections" && !view.known) {
+    return (
+      <section className="facts-panel" aria-label="What it can see">
+        <h3 className="panel-title">What it can see</h3>
+        <p className="error-text" role="alert">Memrain could not read which collections it sees. Reload the page to try again.</p>
+      </section>
+    );
+  }
   if (view.model !== "collections") {
     return (
       <section className="facts-panel" aria-label="What it can see">
         <h3 className="panel-title">
           What it can see{" "}
-          <InfoTip label="switching to collections">Once you switch to collections on the Collections page, collections decide instead.</InfoTip>
+          <InfoTip label="switching to collections">Once this server shares by collections, collections decide instead.</InfoTip>
         </h3>
         <p className="muted small">It sees the sources in its own list (below).</p>
       </section>
     );
   }
   const cred = view.credentials.find((c) => c.kind === kind && c.id === id && (member === undefined || c.member === member));
-  const otherHolders = view.credentials.filter((c) => c.kind === kind && c.id === id && c !== cred).map((c) => c.member ?? "no member (owner's access)");
+  const otherHolders = view.credentials.filter((c) => c.kind === kind && c.id === id && c !== cred).map((c) => c.member === null || c.member === view.owner ? "you" : nameOf(accessNames(view), "member", c.member));
   if (!cred) {
     return (
       <section className="facts-panel" aria-label="What it can see">
@@ -331,8 +386,7 @@ export function CredentialReads({ kind, id, member, onModel }: {
         <p className="warning-bar" role="status">
           Sees nothing through collections on its own.{" "}
           <InfoTip label="why it sees nothing">
-            Either people sign in to it with their own account (each person then sees what they are allowed), or the member it belongs
-            to is turned off.
+            Either it is signed in to with an account of its own, or the person it belongs to is turned off.
           </InfoTip>
         </p>
       </section>
@@ -353,7 +407,7 @@ export function CredentialReads({ kind, id, member, onModel }: {
       {otherHolders.length > 0 && (
         <p className="notice">
           Keys with this name also belong to {otherHolders.join(", ")}. The choices below apply to all of them.{" "}
-          <InfoTip label="keys with the same name">Each still sees only what its member is allowed.</InfoTip>
+          <InfoTip label="keys with the same name">Each still sees only what the person it belongs to is allowed.</InfoTip>
         </p>
       )}
       <ReadsEditor key={view.revision} view={view} cred={cred}
@@ -376,8 +430,7 @@ function ReadsEditor({ view, cred, onSaved, onMoved }: {
   if (cred.unscoped) {
     return (
       <p className="notice" role="status">
-        Not limited by collections. This key isn't limited to any source, so collections don't apply to it.{" "}
-        <InfoTip label="keys not limited to sources">Other members' private sources stay closed to it.</InfoTip>
+        Not limited by collections. This key isn't limited to any source, so collections don't apply to it.
       </p>
     );
   }
@@ -385,6 +438,7 @@ function ReadsEditor({ view, cred, onSaved, onMoved }: {
   const open = reach.filter((c) => c.visibility === "open");
   const restricted = reach.filter((c) => c.visibility === "restricted");
   const byId = new Map(view.collections.map((c) => [c.id, c]));
+  const names = accessNames(view);
   const toggle = (c: string, on: boolean) => setPicked((p) => { const n = new Set(p); if (on) n.add(c); else n.delete(c); return n; });
   const dirty = mode !== (cred.mode ?? "selected") || [...picked].sort().join() !== [...cred.grants].sort().join();
   const effective = cred.reads.flatMap((r) => (byId.get(r.collection)?.sources ?? []).map((s) => ({ source: s.id, collection: r.collection, via: r.via })));
@@ -392,8 +446,8 @@ function ReadsEditor({ view, cred, onSaved, onMoved }: {
     <li key={c.id}>
       <label className="checkbox-label">
         <input type="checkbox" checked={implied || picked.has(c.id)} disabled={implied}
-          onChange={(e) => toggle(c.id, e.target.checked)} aria-label={`See ${c.display_name}`} />
-        {c.display_name} <span className="muted small">{plural(c.sources.length, "source")}{implied ? " · included automatically" : ""}</span>
+          onChange={(e) => toggle(c.id, e.target.checked)} aria-label={`See ${collectionName(c, names)}`} />
+        {collectionName(c, names)} <span className="muted small">{plural(c.sources.length, "source")}{implied ? " · included automatically" : ""}</span>
       </label>
     </li>
   );
@@ -430,13 +484,13 @@ function ReadsEditor({ view, cred, onSaved, onMoved }: {
           <ul className="link-list reads-list">{restricted.map((c) => check(c, false))}</ul>
         </>
       )}
-      {reach.length === 0 && <p className="muted small">This chat may not use any collection yet.</p>}
+      {reach.length === 0 && <p className="muted small">This app may not use any collection yet.</p>}
       <details>
         <summary>Sources it sees ({effective.length})</summary>
         <ul className="link-list">
           {effective.map((e) => (
-            <li key={e.source}><span className="mono">{e.source}</span> <span className="muted small">
-              from {byId.get(e.collection)?.display_name ?? e.collection} ({e.via === "open" ? "automatically" : "ticked"})
+            <li key={e.source}><span title={e.source}>{nameOf(names, "source", e.source)}</span> <span className="muted small">
+              from {byId.has(e.collection) ? collectionName(byId.get(e.collection)!, names) : e.collection} ({e.via === "open" ? "automatically" : "ticked"})
             </span></li>
           ))}
         </ul>
@@ -447,9 +501,9 @@ function ReadsEditor({ view, cred, onSaved, onMoved }: {
       {confirm && (
         <ChangeDialog
           title={`Change what ${cred.name} can see?`}
-          // Grants outside the member's reach are not offered here and stay as they are (they read again if the reach returns).
+          // Grants outside its reach are not offered here and stay as they are (they read again if the reach returns).
           change={changes.reads(cred.kind, cred.id, mode, [...new Set([...[...picked].filter((c) => cred.ceiling.includes(c)), ...cred.grants.filter((c) => !cred.ceiling.includes(c))])].sort())}
-          names={credentialNames(view)}
+          names={names}
           onClose={() => setConfirm(false)}
           onMoved={onMoved}
           onDone={() => onSaved(mode === "all_open" ? `${cred.name} now sees every Automatic collection.` : `${cred.name} now sees only the ticked collections.`)}

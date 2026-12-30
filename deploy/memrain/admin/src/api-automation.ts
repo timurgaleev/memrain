@@ -1,4 +1,5 @@
 import { ApiError, expectOk, passkeyFetch } from "./lib/passkey-fetch.ts";
+import { adminSession } from "./lib/return-to.ts";
 import type { HistoryChoice, HistoryState, OlderMail } from "./lib/history.ts";
 import type {
   ConnectPlacementBody,
@@ -33,7 +34,7 @@ import type {
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
   const r = await passkeyFetch<T>(path, init);
   if (r.status === 401) {
-    window.location.hash = "#login";
+    adminSession.ended();
     throw new ApiError("unauthorized", 401, r.body as Record<string, unknown>);
   }
   return expectOk(r);
@@ -43,7 +44,7 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
 async function decide<S extends string, B = unknown>(path: string, body: unknown): Promise<{ status: S } & B> {
   const r = await passkeyFetch<{ status?: S } & B>(path, post(body));
   if (r.status === 401) {
-    window.location.hash = "#login";
+    adminSession.ended();
     throw new ApiError("unauthorized", 401, r.body as Record<string, unknown>);
   }
   if (r.body.status) return r.body as { status: S } & B;

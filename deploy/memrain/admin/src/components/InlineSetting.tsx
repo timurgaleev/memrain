@@ -91,6 +91,8 @@ export interface Level {
   after: string;
   /** A dollar amount: cents allowed. */
   money?: boolean;
+  /** Said once an emptied field put the server's own number back; without it an empty field changes nothing. */
+  cleared?: string;
 }
 
 /** A number inside its sentence, saved when the field is left or Enter is pressed, only when it changed and is a number. */
@@ -113,7 +115,14 @@ function LevelInput({ level, s, now, settings, onCommit }: {
   const text = draft.trim();
   const good = level.money ? /^\d{1,6}(?:\.\d{1,2})?$/.test(text) : /^\d{1,6}$/.test(text);
   const locked = editMode(s) === "none";
-  const commit = async () => {
+  const commit = async (unreadable: boolean) => {
+    // A field holding something that is no number reads as empty too: that is a typo, not a wish.
+    if (text === "" && !unreadable && level.cleared && !settings.busy && !locked) {
+      if (s.dbValue !== null) await settings.save(s, null, level.cleared);
+      // Refused, or nothing was set here: the field shows what counts again.
+      setDraft(now);
+      return;
+    }
     if (settings.busy || locked || !good || Number(text) === Number(now || NaN)) return;
     const value = String(Number(text));
     if (onCommit && !(await onCommit(Number(value), now))) { setDraft(now); return; }
@@ -127,7 +136,7 @@ function LevelInput({ level, s, now, settings, onCommit }: {
           type="number" inputMode={level.money ? "decimal" : "numeric"} min={0} step={level.money ? 0.01 : 1} value={draft}
           disabled={settings.busy || locked} aria-invalid={(text !== "" && !good) || undefined}
           onChange={(e) => setDraft(e.target.value)}
-          onBlur={() => void commit()}
+          onBlur={(e) => void commit(e.currentTarget.validity.badInput)}
           onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
         />
         <span>{level.after}</span>

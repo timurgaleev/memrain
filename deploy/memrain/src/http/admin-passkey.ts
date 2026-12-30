@@ -83,6 +83,7 @@ import { resolveClientKey } from "./client-key.ts";
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 export const PASSKEY_SESSION_TTL_MS = 12 * HOUR;
+export const STAY_SIGNED_IN_KEY = "MEMRAIN_STAY_SIGNED_IN_DAYS";
 export const REAUTH_WINDOW_MS = 5 * MINUTE;
 export const ENROLL_COOLDOWN_MS = 24 * HOUR;
 /** Every 401 from login or reauth verify takes at least this long, known credential or not. */
@@ -119,6 +120,8 @@ export interface SessionCred {
 }
 
 export interface AdminSession {
+  /** When the person signed in (ms). */
+  since: number;
   exp: number;
   kind: SessionKind;
   reauthUntil: number;
@@ -162,6 +165,16 @@ export function cooldownUntil(s: AdminSession, now: number = Date.now()): number
   const until = s.cred.createdAt + ENROLL_COOLDOWN_MS;
   return now < until ? until : null;
 }
+
+/** MEMRAIN_STAY_SIGNED_IN_DAYS in ms: whole days from 1 to 30; null when it is unset or anything else. */
+export function staySignedInMs(env: NodeJS.ProcessEnv = process.env): number | null {
+  const text = env[STAY_SIGNED_IN_KEY]?.trim() ?? "";
+  const days = /^\d+$/.test(text) ? Number(text) : 0;
+  return days >= 1 && days <= 30 ? days * 24 * HOUR : null;
+}
+
+/** How long a sign-in with a passkey lasts: the setting, else 12 hours. */
+export const passkeySessionTtlMs = (env: NodeJS.ProcessEnv = process.env): number => staySignedInMs(env) ?? PASSKEY_SESSION_TTL_MS;
 
 interface Challenge {
   challenge: string;
@@ -692,7 +705,7 @@ export function createPasskeyRoutes(deps: PasskeyRouteDeps): PasskeyRoutes {
         grants.delete(preauth);
         challenges.delete(`p:${preauth}`);
         headers.append("Set-Cookie", preauthCookie(ctx.rp, null));
-        deps.sessionApi.create(ctx.req, headers, "passkey", PASSKEY_SESSION_TTL_MS, {
+        deps.sessionApi.create(ctx.req, headers, "passkey", passkeySessionTtlMs(), {
           id: row.id,
           createdVia: via,
           initial: result.initial,
@@ -823,7 +836,7 @@ export function createPasskeyRoutes(deps: PasskeyRouteDeps): PasskeyRoutes {
         challenges.delete(`p:${preauth}`);
       }
       headers.append("Set-Cookie", preauthCookie(ctx.rp, null));
-      deps.sessionApi.create(ctx.req, headers, "passkey", PASSKEY_SESSION_TTL_MS, {
+      deps.sessionApi.create(ctx.req, headers, "passkey", passkeySessionTtlMs(), {
         id: row.id,
         createdVia: row.createdVia,
         initial: row.initial,

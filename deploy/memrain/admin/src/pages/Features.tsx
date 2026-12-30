@@ -19,7 +19,7 @@ export function FeaturesPage({ param }: { param: string | null }) {
             <h1 className="page-title">
               Features{" "}
               <InfoTip label="Features">
-                Each switch is also a row under Settings, where its change history is.
+                Each switch is also a row under All settings, where its change history is.
                 Paid features spend only inside the daily spending limit.
               </InfoTip>
             </h1>
@@ -44,7 +44,7 @@ export function FeaturesPage({ param }: { param: string | null }) {
                   <h2 id={`features-${g.id}`} className="section-title">{g.title}</h2>
                   <p className="feature-intro">
                     {g.intro}
-                    {g.id === "day" && <> Where your digest goes is on <a href="#me">My settings</a>.</>}
+                    {g.id === "day" && <> Your own choices are on <a href="#me">My settings</a>.</>}
                   </p>
                   <ul className="feature-grid">
                     {g.features.map((f) => <FeatureCard key={f.id} f={f} st={st} />)}
@@ -63,13 +63,16 @@ export function FeaturesPage({ param }: { param: string | null }) {
 function FeatureCard({ f, st }: { f: Feature; st: FeatureState }) {
   const facts = featureFacts(f, st);
   if (facts === null) return null;
-  const { main, rest, price, paid, accounts } = facts;
+  const { main, rest, price, paid, accounts, waiting } = facts;
   const switches = rest.filter((r) => !r.item.kind).map((r) => r.s);
   return (
-    <li className="panel feature-card" aria-labelledby={`feature-${f.id}`}>
+    // The name's link is the way in by keyboard; a click anywhere else on the card, except on a control, does the same.
+    <li className="panel feature-card" aria-labelledby={`feature-${f.id}`} onClick={(e) => {
+      if (!(e.target as Element).closest("a, button, input, select, label") && window.getSelection()?.isCollapsed !== false) window.location.hash = featureHref(f.id);
+    }}>
       <div className="feature-head">
         <h3 id={`feature-${f.id}`} className="feature-name"><a href={featureHref(f.id)}>{f.name}</a></h3>
-        {main && <MainControl f={f} row={main} st={st} />}
+        {main && <MainControl f={f} row={main} st={st} waiting={waiting} />}
       </div>
       <p className="feature-purpose">{f.purpose}</p>
       <div className="feature-meta">

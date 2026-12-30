@@ -32,11 +32,13 @@ The values below live as CSS custom properties at the top of
 
 ## Navigation
 
-Eleven sidebar items (`src/lib/nav.ts`): Home, My settings, Ask, Library, Sources,
-Features, Spend, Activity, Sharing, Connect an app, Settings. An item with several pages
-shows them as a row of tab links above the page title; each tab is its own
-hash route, so old links keep working. The row wraps on a phone. Pages few people
-open (Jobs, Request log, Calibration, Labelling, Office) wait behind More.
+Eleven sidebar items (`src/lib/nav.ts`) under two headings. **Mine**: Home, Ask,
+Library, To review, My settings. **This server**: Connected accounts, Apps, Who can
+read what, Features, Spend, System. Glossary and Sign out sit at the foot. An item with
+several pages shows them as tab links above the page title; each tab is its own
+hash route, so old links keep working. System has many, so its tabs stand in three
+named rows: Is it working, Set up, For experts. A phone shows the tabs as one
+Section list.
 
 - Page-level tabs are **links** (`nav.subnav`, `aria-current="page"`).
 - In-page tabs that switch a panel without changing the page use the `Tabs`

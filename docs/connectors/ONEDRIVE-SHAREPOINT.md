@@ -14,7 +14,7 @@ shares or deletes a file. Every request it sends to Microsoft Graph is a read.
   OneDrive, personal or work. Files other people shared with the account sit
   in their drives, not in this one, and are not read.
 - **SharePoint** (service `sharepoint`): the document libraries of the sites
-  you choose on the Sources page (the account's `sharepoint_sites`
+  you choose on the account's row (its `sharepoint_sites`
   setting), and nothing else.
   Without that list SharePoint reads no site at all; Memrain never walks the
   tenant's sites on its own. See [Choose the SharePoint sites](#5-choose-the-sharepoint-sites).
@@ -47,10 +47,10 @@ shares or deletes a file. Every request it sends to Microsoft Graph is a read.
   unchanged. Each run
   counts them as `skipped`, and the reason stays on the account's item
   (`skipped: <code>: <reason>`).
-- **Held with a reason**, one held item each on the account (the Sources
-  page counts them): a damaged file, an extraction that ran out of time, and
-  one Graph refuses to read; these are tried again. A file that had a page
-  and turns unreadable for one of the reasons above is held too, and keeps
+- **Held with a reason**, one held item each on the account (the
+  **Connected accounts** page counts them): a damaged file, an extraction that ran
+  out of time, and one Graph refuses to read; these are tried again. A file that
+  had a page and turns unreadable for one of the reasons above is held too, and keeps
   its page. A text longer than
   `MEMRAIN_FILE_EXTRACT_MAX_CHARS` is cut there and its page says so.
 - **Changes.** Each drive and each library is read with Graph's delta query
@@ -153,20 +153,20 @@ console instead ([MICROSOFT.md Part 5](./MICROSOFT.md#part-5-approve-memrain-for
 docker exec deploy-memrain-1 bun run src/cli.ts sources register my-files --kind drive --path-prefix drive/
 ```
 
-The Sources page offers OneDrive and SharePoint only for a source of kind
+The form offers OneDrive and SharePoint only for a source of kind
 `drive` (migration 203). One account can carry both services into one source,
 or use one source each. OneDrive is the account's own files; SharePoint is the
 company's sites, which you choose after connecting ([step 5](#5-choose-the-sharepoint-sites)).
 
 ### 4. Connect and turn sync on
 
-1. On the **Sources** page, under **Files**, tick **OneDrive**,
-   **SharePoint libraries** or both, pick the drive source under **Into
-   source**, and choose the button, which names what will be read (**Connect
-   OneDrive**, **Connect SharePoint** or **Connect OneDrive and SharePoint**).
-   Neither is ticked for you: SharePoint asks for `Sites.Read.All`, which many
-   work tenants keep for an administrator and a personal account cannot use.
-   With one ticked, the form says the other is left out.
+1. Open **Connected accounts**, tab **Add account**.
+   Under **Files**, tick **OneDrive**, **SharePoint libraries** or both, pick
+   the drive source under **Save into**, and choose the button, which names what
+   will be read (**Connect OneDrive**, **Connect SharePoint** or **Connect
+   OneDrive and SharePoint**). Neither is ticked for you: SharePoint asks for
+   `Sites.Read.All`, which many work tenants keep for an administrator and a
+   personal account cannot use. With one ticked, the form says the other is left out.
 2. Sign in and allow the permissions shown.
 3. Choose **Finish connecting**, then **Turn sync on**. Nothing is read before
    that.
@@ -191,7 +191,8 @@ again with the service ticked: an earlier grant does not carry them.
 
 ### 5. Choose the SharePoint sites
 
-On the **Sources** page, choose **SharePoint sites** on the account. The
+Choose **SharePoint sites** on the account, under **Manage** on **Connected
+accounts**. The
 list is what Microsoft's site search (`GET /sites?search=*`) finds with the
 account's own access, up to 200 sites. Tick the sites whose document libraries
 should be read and choose **Save sites**: only the sites you tick are read, at
@@ -243,7 +244,7 @@ You can leave out up to 200 folders of OneDrive and of the libraries of your
 chosen sites (account setting `ms_excluded_folders`). Everything inside a folder
 you leave out goes with it.
 
-1. On the **Sources** page, open **Manage** on the account and open its folders.
+1. Open **Manage** on the account on **Connected accounts** and choose **Folders to leave out**.
    Choose OneDrive or a library, then browse to the folder.
 2. Tick the folders to leave out and save. Memrain lists the drives again.
 3. When that is done, the same place shows how many stored files the change
@@ -268,8 +269,7 @@ To stop them, choose **Turn sync off** on the account.
 `MEMRAIN_CONNECTORS_ENABLED=0` stops every connector. Disconnecting deletes the
 stored token; withdraw the consent itself at Microsoft
 ([MICROSOFT.md](./MICROSOFT.md#withdrawing-access)). Pages already synced stay
-in the brain unless you also delete the account's data from the Sources
-page.
+in the brain unless you also delete the account's data (**Delete its data…**).
 
 ## Verification
 

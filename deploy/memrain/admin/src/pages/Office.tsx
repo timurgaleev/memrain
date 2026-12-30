@@ -569,7 +569,7 @@ function ActivityList({ view }: { view: OfficeState | null }) {
   }));
   return (
     <>
-      {clients.length === 0 && <p className="office-note">No apps have used this brain in the last day. <a href="#agents">Connect an app</a></p>}
+      {clients.length === 0 && <p className="office-note">No app has used Memrain in the last day. <a href="#agents">Connect an app</a></p>}
       <PeopleList lines={lines} />
       <h3 className="office-recent-title">Recent</h3>
       {view.recent.length === 0 ? (
@@ -688,11 +688,11 @@ export function OfficePage() {
       <h1 className="page-title">
         Office{" "}
         <InfoTip label="Office">
-          Each figure is an app connected to the brain or one of its background workers. They walk to the room that
-          matches their real work and take a break in between. Only the kind of work is shown, never what is in your brain.
+          Each figure is an app connected to Memrain or one of its own tasks. They walk to the room that
+          matches their real work and take a break in between. Only the kind of work is shown, never what is saved in Memrain.
         </InfoTip>
       </h1>
-      <PageIntro>A live picture of who is working in your brain.</PageIntro>
+      <PageIntro>For showing Memrain at work: a live picture of which apps and tasks are busy right now.</PageIntro>
       <div className="office-status" role="status">
         <span className="strip-item">
           <span className={`dot ${feed === "connected" ? "dot-ok" : feed === "connecting" ? "dot-warn" : "dot-error"}`} />

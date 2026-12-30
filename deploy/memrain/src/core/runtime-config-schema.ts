@@ -381,6 +381,7 @@ export const CONFIG_KEY_TYPES: Readonly<Record<string, ConfigValueType>> = {
   MEMRAIN_SMTP_SECURITY: "string",
   MEMRAIN_SMTP_USER: "string",
   MEMRAIN_SLACK_SHARED_WINDOW_BYTES: "int",
+  MEMRAIN_STAY_SIGNED_IN_DAYS: "int",
   MEMRAIN_SUPERVISED: "flag",
   MEMRAIN_SYNTHESIS_ONCE_PER_DAY: "flag",
   MEMRAIN_SYNTH_PAGES: "flag",
@@ -444,7 +445,7 @@ export function validateConfigValue(key: string, value: string, force = false): 
     if (!/^[+-]?\d+$/.test(value.trim()) || !Number.isSafeInteger(n)) {
       return { ok: false, error: `${canon} requires a safe integer` };
     }
-    const maxDays = canon === LOOPS_FRESH_DAYS_KEY ? MAX_FRESH_DAYS : canon === LOOPS_EXTRACT_DAYS_KEY ? MAX_EXTRACT_DAYS : null;
+    const maxDays = canon === LOOPS_FRESH_DAYS_KEY ? MAX_FRESH_DAYS : canon === LOOPS_EXTRACT_DAYS_KEY ? MAX_EXTRACT_DAYS : canon === "MEMRAIN_STAY_SIGNED_IN_DAYS" ? 30 : null;
     if (maxDays !== null && (n < 1 || n > maxDays)) {
       return { ok: false, error: `${canon} takes a number of days from 1 to ${maxDays}` };
     }

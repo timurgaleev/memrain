@@ -1,35 +1,20 @@
 import { ApiError, expectOk, passkeyFetch } from "./lib/passkey-fetch.ts";
+import { adminSession } from "./lib/return-to.ts";
 import type { SettingView, SettingWriteResult } from "./lib/settings.ts";
+import type { FeedEdit, FeedResult, FeedTest, StoredState, WorksReport } from "./lib/works.ts";
 
 // Calls behind the cards for publications, search ranking and the batch lane
 // (http/admin-works.ts, admin-search-lanes.ts).
 async function call<T>(path: string, init?: RequestInit): Promise<T> {
   const r = await passkeyFetch<T>(path, init);
   if (r.status === 401) {
-    window.location.hash = "#login";
+    adminSession.ended();
     throw new ApiError("unauthorized", 401, r.body as Record<string, unknown>);
   }
   return expectOk(r);
 }
 const post = (body: unknown): RequestInit => ({ method: "POST", body: JSON.stringify(body) });
 const get = (signal?: AbortSignal): RequestInit | undefined => (signal ? { signal } : undefined);
-
-export type StoredState = "ok" | "unavailable" | "disabled";
-
-export interface FeedEntry { index: number; label: string; kind: "youtube" | "feed" | "invalid" }
-export interface WorksReport {
-  setting: SettingView | null;
-  database: StoredState;
-  feeds: FeedEntry[];
-  max: number;
-  catalog: number | null;
-  last_run: { at: string; outcome: string | null } | null;
-  scheduler: boolean;
-}
-export interface FeedTest { ok: boolean; label?: string; title?: string | null; works?: number; error?: string }
-export interface FeedResult { feed: string; ok: boolean; works: number; written: number; unchanged: number; kept: number; error?: string }
-/** A refused list change: the Settings save path's per-key verdict, or a plain message. */
-export type FeedEdit = { ok: true; applied: "live" | "restart" } | { ok: false; message: string; conflict: boolean };
 
 export type RerankChoice = "haiku" | "bedrock";
 export interface RerankReport {
@@ -65,7 +50,7 @@ export const cardsApi = {
     const r = await passkeyFetch<{ ok?: boolean; applied?: "live" | "restart"; message?: string; results?: SettingWriteResult[] }>(
       "/admin/api/works/feeds", post({ ...change, expected_revision: expectedRevision }));
     if (r.status === 401) {
-      window.location.hash = "#login";
+      adminSession.ended();
       throw new ApiError("unauthorized", 401, r.body as Record<string, unknown>);
     }
     if (r.ok) return { ok: true, applied: r.body.applied ?? "restart" };

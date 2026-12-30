@@ -112,9 +112,9 @@ Print yours on the host:
 docker exec deploy-memrain-1 sh -c 'echo "${MEMRAIN_PUBLIC_URL%/}/admin/connectors/callback/microsoft"'
 ```
 
-The Sources page shows the same line with a **Copy** button, under
-**Use your own OAuth app** in the **Microsoft** panel. Microsoft compares it
-letter for letter, so copy it rather than typing it.
+The **Connected accounts** page shows the same line with a **Copy** button, on
+the **Providers** tab under **Use your own OAuth app** in the **Microsoft** panel.
+Microsoft compares it letter for letter, so copy it rather than typing it.
 
 ### 2. Register the app
 
@@ -197,8 +197,8 @@ does not use them, and they cost you twice:
 ### 6. Save the app in Memrain
 
 1. Open the admin console (`https://<your host>/admin/`) and sign in.
-2. On the **Sources** page, in the **Microsoft** panel, open
-   **Use your own OAuth app**.
+2. On the **Connected accounts** page, open the **Providers** tab and, in the
+   **Microsoft** panel, **Use your own OAuth app**.
 3. Paste the **Application (client) ID** under **Client ID** and the secret
    **Value** under **Client secret**.
 4. Under **Secret ends on**, enter the date from the **Expires** column.
@@ -256,7 +256,7 @@ docker exec deploy-memrain-1 bun run src/cli.ts sources register work-mail --kin
 docker exec deploy-memrain-1 bun run src/cli.ts sources register work-calendar --kind calendar --path-prefix work-calendar/
 ```
 
-Reload the Sources page afterwards so it lists them.
+Reload the **Connected accounts** page afterwards so it lists them.
 
 ### 9. Decide which agents may read them
 
@@ -307,9 +307,9 @@ the app works before you involve your IT administrator.
 
 ### 10. Connect your personal account
 
-1. On the **Sources** page, in the **Microsoft** panel, choose
-   **Outlook mail** under **Read** and `outlook-mail` under **Into source**,
-   then choose **Connect Microsoft**.
+1. Open **Connected accounts**, tab **Add account**.
+   In the **Microsoft** panel choose **Outlook mail** under **Read** and
+   `outlook-mail` under **Save into**, then choose **Connect Microsoft**.
 2. Microsoft asks which account to use. Pick your personal account. If the
    same address shows twice, pick the one marked **Personal account**.
 3. Microsoft shows the permissions, with the app marked **unverified**: the
@@ -318,7 +318,7 @@ the app works before you involve your IT administrator.
    with sync off.
 5. Choose **Turn sync on**. Nothing is read before that.
 6. Repeat with **Outlook calendar** under **Read** and `outlook-calendar` under
-   **Into source**.
+   **Save into**.
 
 With `connector_sync` enabled ([ENABLE.md](./ENABLE.md) step 6), the first
 sync starts within 15 minutes.
@@ -347,8 +347,8 @@ Your company may only allow sign-ins from its own devices, so do this on
 your work computer, in its usual browser, signed in to the Memrain admin
 console there.
 
-1. Choose **Outlook mail** under **Read** and `work-mail` under **Into
-   source**, then **Connect Microsoft**.
+1. Choose **Outlook mail** under **Read** and `work-mail` under **Save
+   into**, then **Connect Microsoft**.
 2. Pick your work account. If the same address shows twice, pick the one
    marked **Work or school account**.
 3. After your administrator's approval Microsoft usually asks nothing more,
@@ -519,9 +519,9 @@ sources added.
 
 On your work computer, signed in to the Memrain admin console:
 
-1. On the **Sources** page, in the **Microsoft** panel, choose **Teams
-   chats** under **Read** and `work-teams` under **Into source**. The button
-   reads **Add Teams**: choose it.
+1. Open **Connected accounts**, tab **Add account**.
+   In the **Microsoft** panel choose **Teams chats** under **Read** and
+   `work-teams` under **Save into**. The button reads **Add Teams**: choose it.
 2. Pick your work account. After the admin consent of step 15 Microsoft
    usually asks nothing more; if it shows the permissions, choose **Accept**.
 3. Choose **Finish connecting**, then **Turn sync on**.
@@ -617,9 +617,9 @@ personal accounts have no administrator.
 
 ### 20. Approve from the admin console
 
-1. Sign in to Memrain's admin console. On the **Sources** page, in the
-   **Microsoft** panel, choose **Approve for my organization** and confirm
-   with your passkey.
+1. Sign in to Memrain's admin console. On the **Connected accounts** page, open
+   the **Providers** tab, choose **Approve for my organisation** in the
+   **Microsoft** panel and confirm with your passkey.
 2. Memrain sends you to Microsoft's admin consent page
    (`https://login.microsoftonline.com/<tenant>/v2.0/adminconsent`, where
    `<tenant>` is the directory saved under **Who can sign in**, or
@@ -628,8 +628,8 @@ personal accounts have no administrator.
    registered.
 3. Sign in with a Microsoft 365 (Entra) administrator account of the
    organization, review the permissions and choose **Accept**.
-4. Back on the Sources page, the panel reads **Approved for organization
-   _tenant_ on _date_**.
+4. Back on the **Connected accounts** page, the panel reads **Approved for
+   organization _tenant_ on _date_**.
 
 If you choose **Cancel** or refuse, Memrain shows `consent_declined` and
 records nothing. Step 3 needs an administrator account of the organization;
@@ -917,7 +917,7 @@ Memrain renews it whenever a sync runs, about once an hour. So:
 
 1. **Disconnect** the account in Memrain (type its name to confirm). Memrain
    deletes the access it stored and stops syncing. Pages already synced stay
-   until you also delete the account's data on the Sources page.
+   until you also delete the account's data (**Delete its data…**).
 2. Remove the consent at Microsoft, since Microsoft gives an app no way to
    withdraw it for you:
    - **Personal account:** open
@@ -935,7 +935,7 @@ at once.
 
 ## Verification
 
-On the Sources page each of the four accounts reads **Syncing** and,
+On the **Connected accounts** page each of the four accounts reads **Syncing** and,
 after the first clean run, **Last sync** shows when. From the host:
 
 ```bash
@@ -974,16 +974,16 @@ message.
 | Your IT administrator's browser shows **Admin consent recorded at Microsoft** | That is the end of their approval | Nothing: close the tab and connect the work account ([step 12](#12-connect-your-work-account-on-your-company-device)) |
 | The work account connects, then turns `needs_reconnect` within hours | A Conditional Access policy blocks the server's renewals | Ask IT about [Conditional Access](#for-your-it-administrator) |
 | The account turns `needs_reconnect` after weeks | 90 days without use, or sessions revoked | **Reconnect** on its row; see [Keeping access alive](#keeping-access-alive) |
-| **Into source** says "No source fits" | No source of the chosen kind | [Step 8](#8-register-the-four-sources), then reload the page |
-| The Sources page answers `no_client` | No app is saved for Microsoft | [Step 6](#6-save-the-app-in-memrain) |
-| The Sources page answers `redirect_uri` | `MEMRAIN_PUBLIC_URL` is unset or not `https` | Fix the domain in your stack settings and redeploy |
+| The form asks for a new source instead of showing **Save into** | No source of the chosen kind | Add one there, or do [step 8](#8-register-the-four-sources) and reload the page |
+| The **Connected accounts** page answers `no_client` | No app is saved for Microsoft | [Step 6](#6-save-the-app-in-memrain) |
+| The **Connected accounts** page answers `redirect_uri` | `MEMRAIN_PUBLIC_URL` is unset or not `https` | Fix the domain in your stack settings and redeploy |
 | You lost the client secret | Microsoft shows the value only when it is created | [Renewing the secret](#renewing-the-secret) |
 | `source_not_owner_only` when you connect Teams chats, or a Teams chats account stops as `forbidden` and names an owner-only source | Its source can be read by other people, and your one-to-one chats would go into it | `memrain sources owner-only <source> on`, then connect again; a stopped account goes on with its next sync |
 | A Teams chats account stops as `forbidden` and names `Chat.Read` | The app lacks `Chat.Read`, or the account's grant does not hold it | [Step 14](#14-add-three-permissions-to-the-app), then **Reconnect** the account |
 | A Teams transcripts account stops as `forbidden` and names `GraphAccessToTranscriptsDisabled` | Your organization turned Graph access to transcripts off | [Step 15](#15-grant-admin-consent): a Teams administrator turns it back on. The account is asked again at each scheduled sync, once, and needs no reconnect |
 | Adding Teams says to ask your Microsoft 365 admin (`admin_consent_required`) | `OnlineMeetingTranscript.Read.All` has no admin consent yet | [Step 15](#15-grant-admin-consent), then **Add Teams** again |
 | Teams chats sync but transcripts never appear | Transcription is off for your meetings, or the meetings have no event on your calendar | [Step 15](#15-grant-admin-consent) and [How Teams syncs](#how-teams-syncs-and-its-limits) |
-| **Approve for my organization** answers `invalid_tenant` | **Who can sign in** is `consumers`: personal accounts have no administrator | [Step 19](#19-list-every-permission-in-the-app): save the app for your organization's directory, `organizations` or `common` |
+| **Approve for my organisation** answers `invalid_tenant` | **Who can sign in** is `consumers`: personal accounts have no administrator | [Step 19](#19-list-every-permission-in-the-app): save the app for your organization's directory, `organizations` or `common` |
 
 ## Related
 

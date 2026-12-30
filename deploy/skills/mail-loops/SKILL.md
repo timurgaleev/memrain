@@ -75,10 +75,10 @@ Follow `docs/connectors/ENABLE.md` in order; each gate is safe alone:
    `memrain sources register me-mail --kind mailbox --path-prefix mail/`
    (Gmail), a separate mailbox source for Outlook mail, and a `calendar`
    source per calendar.
-3. Connect each account from the admin panel's Sources page, with the
-   owner's own OAuth app: a Google Cloud client for Gmail and Google Calendar,
-   a Microsoft Entra app for Outlook mail and calendar (personal and work
-   accounts).
+3. Connect each account from the admin panel's Connected accounts page, with
+   the owner's own OAuth app, saved there under **Providers**: a Google Cloud
+   client for Gmail and Google Calendar, a Microsoft Entra app for Outlook mail
+   and calendar (personal and work accounts).
 4. Let the agents read the new sources: `memrain auth rescope-client <id>
    --source <write source> --federated-read <current>,me-mail --dry-run`,
    then the same without `--dry-run`.
@@ -163,8 +163,8 @@ Never dump raw JSON at the user.
 ## When it fails
 
 - `stale: true`, or `waiting` refuses: name the account that is behind; the
-  owner checks the Sources page or `source_health`, and reconnects an
-  account in `needs_reconnect`.
+  owner checks the admin panel's Connected accounts page or `source_health`, and
+  reconnects an account in `needs_reconnect`.
 - No mail loops at all: a mail connector may not be connected yet (calendar
   alone gives only RSVP loops), or `loops_sweep` is off. Check `sources_list`
   for a `mailbox` source, and `memrain daemons status`.

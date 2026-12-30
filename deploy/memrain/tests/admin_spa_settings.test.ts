@@ -76,9 +76,9 @@ describe("origin and lock copy", () => {
     expect(originLabel(s({}))).toBe("Default");
     expect(originLabel(s({ origin: "db" }))).toBe("Changed here");
     expect(originLabel(s({ origin: "db", setAtInstall: true }))).toBe("Set at install");
-    expect(originLabel(s({ origin: "env", locked: true, lockReason: "environment" }))).toBe("Set on the server");
-    expect(originLabel(s({ origin: "env_empty", locked: true, lockReason: "environment" }))).toBe("Set on the server");
-    expect(originLabel(s({ locked: true, lockReason: "env_only" }))).toBe("Set on the server");
+    expect(originLabel(s({ origin: "env", locked: true, lockReason: "environment" }))).toBe("Fixed by the server; cannot be changed here");
+    expect(originLabel(s({ origin: "env_empty", locked: true, lockReason: "environment" }))).toBe("Fixed by the server; cannot be changed here");
+    expect(originLabel(s({ locked: true, lockReason: "env_only" }))).toBe("Fixed by the server; cannot be changed here");
     expect(originLabel(s({ class: "secret", locked: true, lockReason: "secret" }))).toBe("Secret");
   });
 
@@ -126,10 +126,10 @@ describe("filters and search", () => {
 });
 
 describe("related pages", () => {
-  it("points a search for grants at Connect an app", () => {
+  it("points a search for grants at Apps", () => {
     const hit = relatedHits("grants")[0];
     expect(hit?.route).toBe("agents");
-    expect(hit?.note).toContain("Connect an app → Permissions");
+    expect(hit?.note).toContain("set on Apps");
   });
 
   it("points per-account fact extraction at Connections, and finds nothing for an empty query", () => {

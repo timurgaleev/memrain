@@ -6,7 +6,7 @@ import { withReauth } from "../lib/passkey-ceremony.ts";
 import type { NotificationChannel, NotificationChannelList } from "../admin-types.ts";
 import { InfoTip } from "../components/InfoTip.tsx";
 
-const TYPE_NAMES: Record<NotificationChannel["type"], string> = { webhook: "Signed webhook", telegram: "Telegram", slack: "Slack", teams: "Teams", google_chat: "Google Chat" };
+const TYPE_NAMES: Record<NotificationChannel["type"], string> = { webhook: "Address set on the server", telegram: "Telegram", slack: "Slack", teams: "Teams", google_chat: "Google Chat" };
 type ChatType = "slack" | "teams" | "google_chat";
 const isChat = (t: NotificationChannel["type"]): t is ChatType => t === "slack" || t === "teams" || t === "google_chat";
 const PLACEHOLDER: Record<ChatType, string> = {
@@ -17,8 +17,8 @@ const PLACEHOLDER: Record<ChatType, string> = {
 
 /** Where a built-in channel is switched on, since this card cannot. */
 const BUILT_IN_HINT: Record<"webhook" | "telegram", string> = {
-  webhook: "Set on the server.",
-  telegram: "Turn it on under Sources → Channels → Telegram.",
+  webhook: "The person who runs the server sets this one.",
+  telegram: "Connect Telegram on Services and switch its messages on.",
 };
 
 function statusLine(c: NotificationChannel): string {
@@ -29,7 +29,7 @@ function statusLine(c: NotificationChannel): string {
 }
 
 /**
- * Channels (on Notifications; Sources → Channels links here): where each notification,
+ * "Where problems are sent" (on Problems; Services links here): where each problem,
  * and the owner's morning digest when ticked under My settings, is sent. Slack,
  * Teams and Google Chat channels are added with their incoming-webhook URL, which the server seals
  * and never shows again; adding one confirms with a passkey when the session
@@ -87,22 +87,22 @@ export function ChannelsCard() {
   return (
     <section className="panel mt-4" aria-labelledby={`${fieldId}-title`}>
       <div className="panel-head">
-        <h3 className="panel-title" id={`${fieldId}-title`}>Channels</h3>
+        <h3 className="panel-title" id={`${fieldId}-title`}>Where problems are sent</h3>
       </div>
       <p className="muted small">
-        Where else notifications go.{" "}
-        <InfoTip label="channels">
-          Each channel gets every notification, or only the health alerts (an account stopped syncing, Telegram stopped working, tasks failing, disk almost full), and a short message when the problem is fixed. That Telegram stopped working is never sent through Telegram.
-          {" "}A Slack, Teams or Google Chat channel can also get your morning digest: tick it in My settings, under Send to.
-          Everyone who can read that channel then sees your whole digest (names, subjects, reasons), so pick a channel only you read.
+        Who is told when something stops working, besides this page.{" "}
+        <InfoTip label="where problems are sent">
+          Each channel gets every problem, or only the health alerts (an account stopped syncing, Telegram stopped working, tasks failing, disk almost full), and a short message when the problem is fixed. That Telegram stopped working is never sent through Telegram.
+          {" "}You can also have your own morning digest sent to a Slack, Teams or Google Chat channel: tick it in My settings, under Send to.
+          Everyone who can read that channel then sees the whole digest (names, subjects, reasons), so pick a channel only you read.
         </InfoTip>
       </p>
       {message && <p className="hint" role="status">{message}</p>}
       {error && <p className="error-text" role="alert">{error}</p>}
-      {list.error !== null && !list.data && <p className="error-text" role="alert">Channels could not be loaded.</p>}
+      {list.error !== null && !list.data && <p className="error-text" role="alert">We could not load this list. It is tried again every minute.</p>}
       {list.data && !list.data.channels.some((c) => c.working) && (
         <p className="empty-note">
-          No channel can send alerts yet. Add Slack, Teams or Google Chat below, or link Telegram on <a href="#connections/hooks">Sources</a>.
+          Nobody is told yet: problems show on this page only. Add Slack, Teams or Google Chat below, or connect Telegram on <a href="#services">Services</a>.
         </p>
       )}
       {list.data && (

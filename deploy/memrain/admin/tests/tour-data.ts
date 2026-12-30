@@ -44,7 +44,7 @@ export function tourCollections(): Json {
       groups: c.id === "work" ? ["sales", "team"] : c.id === "meetings" ? ["team"] : [],
       readers: CHATS.slice(0, c.visibility === "open" ? 6 : 2).map((id) => ({ kind: "token", id, name: id, via: c.visibility === "open" ? "open" : "grant" })),
     })),
-    sources: SOURCES,
+    sources: SOURCES.map((s) => ({ ...s, also: [] })),
     groups: [{ id: "team", display_name: "Everyone" }, { id: "sales", display_name: "Sales" }, { id: "eng", display_name: "Engineering" }],
     members: ["owner", "alice", "bob", "carol", "dave"].map((id) => ({ id, display_name: id[0]!.toUpperCase() + id.slice(1) })),
     credentials: [
@@ -134,6 +134,16 @@ export function overviewRoute(path: string): Response | null {
       health: { embed_coverage_pct: 0.998, embeddable_chunks: 48210, embedded_chunks: 48113, lag_seconds: 4, queue_depth: 3, failed_jobs_24h: 2 },
       counts: { documents: 9120, pages: 9120, chunks: 48210, facts: 15340, entities: 2210, links: 30110 },
     });
+    case "/admin/api/passkeys": return Response.json({ recovery_codes_left: 10, passkeys: [
+      { id: "pk-1", label: "Laptop", device_type: "multiDevice", backed_up: true, created_at: "2026-10-01T09:00:00Z", last_used_at: "2026-11-09T08:00:00Z", created_via: "setup", in_cooldown: false },
+    ] });
+    case "/admin/api/value": return Response.json({ window_days: 30, state: "complete", rows: [
+      { id: "pages", label: "Pages", status: "measured", value: { total: 9120, new_in_window: 310 } },
+      { id: "facts", label: "Facts", status: "measured", value: { active: 15340, new_in_window: 820 } },
+      { id: "lookups_served", label: "Searches", status: "measured", value: { searches: 1905 } },
+      { id: "loops_closed", label: "Loops", status: "measured", value: { closed_in_window: 42, open_now: 17 } },
+      { id: "model_spend", label: "Spend", status: "measured", value: { usd: 4.12, calls: 910 } },
+    ] });
     case "/admin/api/stats": return Response.json({ connected_agents: 8, active_tokens: 11, active_api_keys: 4, requests_today: 182 });
     case "/admin/api/health-indicators": return Response.json({ access_ending_7d: 1, error_rate_24h: 0.7 });
     case "/admin/api/agents/spend": return Response.json({ agents: [

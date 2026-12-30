@@ -26,7 +26,7 @@ function errorText(e: unknown, fallback: string): string {
 }
 
 /**
- * Channels → Email: the SMTP server the morning digest is emailed through.
+ * Services → Email: the SMTP server the morning digest is emailed through.
  * Server, port, security, user and From are settings saved in one batch
  * (with the settings' own passkey step-up); the password is sealed on the
  * server, never shown again, and is kept only for the server and user it
@@ -125,7 +125,7 @@ export function EmailCard({ onDone, onError }: { onDone: (message: string) => vo
       <div className="field">
         <label htmlFor={`${id}-${k}`}>{label}</label>
         {input}
-        {s?.locked && <p className="hint">Set on the server; it cannot be changed here.</p>}
+        {s?.locked && <p className="hint">Fixed by the server; cannot be changed here.</p>}
       </div>
     );
   };
@@ -166,7 +166,7 @@ export function EmailCard({ onDone, onError }: { onDone: (message: string) => vo
         </InfoTip>
       </p>
       {!r.vault.ready && <p className="error-text" role="alert">A password cannot be saved here yet. {r.vault.reason}</p>}
-      {!r.unsubscribe_links && <p className="hint">Emails need this brain's web address for the link that stops them, and none is set yet. <PublicAddressTip /></p>}
+      {!r.unsubscribe_links && <p className="hint">Emails need Memrain's web address for the link that stops them, and none is set yet. <PublicAddressTip /></p>}
       {empties.length > 0 && <p className="hint">Still to fill in: {empties.join(", ")}.</p>}
       {wrong.length > 0 && <p className="error-text" role="alert">Please check: {wrong.join("; ")}.</p>}
       {pw.stale && <p className="error-text" role="alert">The server or user name changed since the password was saved. Enter the password again.</p>}

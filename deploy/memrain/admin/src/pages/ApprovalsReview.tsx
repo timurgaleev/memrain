@@ -3,30 +3,10 @@ import { automationApi } from "../api-automation.ts";
 import { useAsync, useDebounced, useNow, usePagedList } from "../hooks.ts";
 import { DecisionQueue } from "../components/DecisionQueue.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
-import { fmtAgo } from "../lib/format.ts";
-import { buildHash } from "../lib/route.ts";
+import { ItemHead, LinksText, plainName } from "../components/ReviewCards.tsx";
 import { FEATURE_TEXT, type FeatureId } from "../lib/feature-text.ts";
 import { featureHref } from "../lib/features.ts";
 import { personDecisionMessage, type LinksReview, type PeopleReview, type PersonCandidate } from "../lib/automation.ts";
-
-/** The last part of a page's path as words: "mail/2026/weekly-update" is "Weekly update". */
-export function plainName(slug: string): string {
-  const s = (slug.split("/").pop() ?? slug).replaceAll(/[-_]+/g, " ").trim() || slug;
-  return s.charAt(0).toUpperCase() + s.slice(1);
-}
-
-export function ItemHead({ name, path, sourceId, at, now, children }: { name: string; path: string; sourceId?: string; at: string; now: number; children?: ReactNode }) {
-  return (
-    <div>
-      <div className="hold-head">
-        <strong className="hold-target">{name}</strong>
-        {children}
-        <span className="muted small">{fmtAgo(at, now)}</span>
-      </div>
-      <div className="muted small wrap-anywhere">{sourceId && <>In <span className="mono">{sourceId}</span></>}{sourceId && path && " · "}{path && <span className="mono">{path}</span>}</div>
-    </div>
-  );
-}
 
 const PEOPLE = FEATURE_TEXT["people-pages"].name;
 
@@ -131,11 +111,7 @@ export function LinksQueue() {
       {(l) => (
         <>
           <ItemHead name={plainName(l.subject_slug)} path={l.subject_slug} at={l.created_at} now={now} />
-          <p className="hold-why">
-            “{l.link_type.replaceAll("_", " ")}” points to both <a href={buildHash({ name: "page", param: l.a_slug })}>{plainName(l.a_slug)}</a> and{" "}
-            <a href={buildHash({ name: "page", param: l.b_slug })}>{plainName(l.b_slug)}</a>.{" "}
-            <a href={buildHash({ name: "page", param: l.subject_slug })}>Read the page</a>
-          </p>
+          <LinksText conflict={l} />
         </>
       )}
     </DecisionQueue>

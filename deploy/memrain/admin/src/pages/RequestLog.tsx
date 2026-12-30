@@ -48,15 +48,15 @@ export function RequestLogPage() {
 
   return (
     <>
-      <h1 className="page-title">Request log</h1>
+      <h1 className="page-title">Calls by apps</h1>
       <PageIntro>
-        Every call an app made to the brain, and whether it worked.{" "}
-        <InfoTip label="Request log">
+        Every time a connected app asked Memrain for something, and whether it worked. Pages that people opened are in <a href="#reads">Pages people opened</a>.{" "}
+        <InfoTip label="Calls by apps">
           Each row is one call: which app made it, what it asked for, how long the answer took and whether it worked.
           Your own clicks in this panel are not counted.
         </InfoTip>
         {data?.db_enabled === false && (
-          <> Some calls are not logged on this server. <InfoTip label="Which calls are logged">Calls from an app with its own key or sign-in are always logged. Calls with the server's shared key, or from inside the server, are logged only when the setting <a href={advancedHref("MEMRAIN_REQUEST_LOG_DB")}>Request log</a> is on.</InfoTip></>
+          <> Some calls are not logged on this server. <InfoTip label="Which calls are logged">Calls from an app with its own key or sign-in are always logged. Calls with the server's shared key, or from inside the server, are logged only when <a href={advancedHref("MEMRAIN_REQUEST_LOG_DB")}>this setting</a> is on.</InfoTip></>
         )}
         {data && data.retention_days !== undefined && (
           data.retention_days === null

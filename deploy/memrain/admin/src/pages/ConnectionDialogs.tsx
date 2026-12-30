@@ -1,11 +1,9 @@
 import { useId, useState } from "react";
 import { automationApi } from "../api-automation.ts";
 import { Dialog } from "../components/Dialog.tsx";
-import { Section } from "../components/Tile.tsx";
-import { useAsync } from "../hooks.ts";
-import { fmtInt } from "../lib/format.ts";
-import { confirmMatches, plural } from "../lib/accounts.ts";
+import { confirmMatches } from "../lib/accounts.ts";
 import { disconnectConsentNote, providerLabel, type ConnectorAccountView } from "../lib/automation.ts";
+import { ContactsDialog as SharedContactsDialog } from "../components/account/ContactsDialog.tsx";
 import { DeleteDataDialog } from "../components/account/DeleteDataDialog.tsx";
 import { NameConfirm } from "../components/account/NameConfirm.tsx";
 import { actionError, kindOf, OWNER_CALLS, picked } from "./connection-actions.ts";
@@ -41,7 +39,7 @@ export function DisconnectDialog({ account, canRevoke, onClose, onDone, onChange
         calls={OWNER_CALLS}
         initialName={typed}
         lead={next.kept
-          ? `${providerLabel(account.provider)} did not confirm the revoke, so the credential is kept for another Disconnect. Its pages can still be deleted.`
+          ? `${providerLabel(account.provider)} did not confirm that access ended, so the access is kept for another Disconnect. Its pages can still be deleted.`
           : consent ? `${account.account_label} is disconnected and Memrain deleted its access. ${consent}` : `${account.account_label} is disconnected.`}
         onClose={onClose}
         onDone={onDone}
@@ -60,10 +58,10 @@ export function DisconnectDialog({ account, canRevoke, onClose, onDone, onChange
         return;
       }
       onDone(r.credential_kept
-        ? `${providerLabel(account.provider)} did not confirm the revoke. The credential is kept so Disconnect can be tried again; sync is off.`
+        ? `${providerLabel(account.provider)} did not confirm that access ended. The access is kept so Disconnect can be tried again; sync is off.`
         : consent
-          ? `${account.account_label} is disconnected and Memrain deleted its access. Its pages stay in the brain. ${consent}`
-          : `${account.account_label} is disconnected. Its pages stay in the brain.`);
+          ? `${account.account_label} is disconnected and Memrain deleted its access. Its pages stay in Memrain. ${consent}`
+          : `${account.account_label} is disconnected. Its pages stay in Memrain.`);
     } catch (e) {
       setError(actionError(e));
     } finally {
@@ -83,11 +81,11 @@ export function DisconnectDialog({ account, canRevoke, onClose, onDone, onChange
         </>
       ) : (
         <p className="dialog-text">
-          Memrain revokes its access at {providerLabel(account.provider)}, forgets the credential and stops syncing. Pages it
+          Memrain ends its access at {providerLabel(account.provider)}, forgets it and stops syncing. Pages it
           already brought in stay searchable.
         </p>
       )}
-      <p className="hint">To pause for a while instead, close this and use Turn sync off: reconnecting means consenting again.</p>
+      <p className="hint">To pause for a while instead, close this and use Turn sync off: reconnecting means giving permission again.</p>
       <NameConfirm label={account.account_label} value={typed} onChange={setTyped} />
       <label className="checkbox-label" htmlFor={deleteId}>
         <input id={deleteId} type="checkbox" checked={thenDelete} onChange={(e) => setThenDelete(e.target.checked)} />
@@ -104,59 +102,10 @@ export function DisconnectDialog({ account, canRevoke, onClose, onDone, onChange
   );
 }
 
-/**
- * The first look at a contacts account: how many people its first sync adds
- * and links, and the button that starts it. The server counts again on the
- * click and refuses when the address book changed since, so the numbers shown
- * are the ones agreed to.
- */
+/** The first look at a contacts account, with the owner's calls (components/account/ContactsDialog.tsx). */
 export function ContactsDialog({ account, onClose, onDone }: { account: ConnectorAccountView; onClose: () => void; onDone: (message: string) => void }) {
-  const look = useAsync(() => automationApi.contacts(account.id), [account.id]);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const start = async (planHash: string, revision: string) => {
-    setBusy(true);
-    setError("");
-    try {
-      await automationApi.confirmContacts(account.id, planHash, revision);
-      onDone(`Contacts of ${account.account_label} start syncing.`);
-    } catch (e) {
-      setError(actionError(e));
-      setBusy(false);
-      look.reload();
-    }
-  };
   return (
-    <Dialog onClose={onClose} title={`Contacts of ${account.account_label}`}>
-      <Section state={look}>
-        {({ preview: p, revision }) => {
-          const unread = p.incomplete || p.failed > 0;
-          return (
-            <>
-              <p className="dialog-text">Nothing is saved yet. This is what the first sync does. Only you can read these contacts.</p>
-              <dl className="kv preview-counts">
-                <dt>Contacts found</dt><dd className="num">{fmtInt(p.contacts)}</dd>
-                <dt>New pages</dt><dd className="num">{fmtInt(p.would_create)}</dd>
-                {p.would_update > 0 && <><dt>Pages updated</dt><dd className="num">{fmtInt(p.would_update)}</dd></>}
-                <dt>Linked to people you already have</dt><dd className="num">{fmtInt(p.would_link)}</dd>
-                {p.ambiguous > 0 && <><dt>Not linked: two or more people share the email or phone</dt><dd className="num">{fmtInt(p.ambiguous)}</dd></>}
-              </dl>
-              {(p.truncated || unread) && (
-                <div className="warning-bar" role="status">
-                  {p.truncated ? "This address book is too long to check in one go, so it cannot be synced." : `${p.failed > 0 ? plural(p.failed, "contact", "contacts") : "Some contacts"} could not be read, so the sync cannot start. Try again later.`}
-                </div>
-              )}
-              {error && <p className="error-text" role="alert">{error}</p>}
-              <div className="dialog-actions">
-                <button type="button" className="btn btn-secondary" onClick={onClose}>Not now</button>
-                <button type="button" className="btn btn-primary" disabled={busy || p.truncated || unread} onClick={() => void start(p.plan_hash, revision)}>
-                  {busy ? "Starting…" : "Start syncing contacts"}
-                </button>
-              </div>
-            </>
-          );
-        }}
-      </Section>
-    </Dialog>
+    <SharedContactsDialog label={account.account_label} look={() => automationApi.contacts(account.id)}
+      start={(planHash, revision) => automationApi.confirmContacts(account.id, planHash, revision)} errorText={actionError} onClose={onClose} onDone={onDone} />
   );
 }

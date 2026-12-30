@@ -1,10 +1,9 @@
-import { useEffect, useId, useState } from "react";
-import { api } from "../api.ts";
+import { useCallback, useEffect, useId, useState, type ReactNode } from "react";
 import type { DigestDestinations, DigestDestinationState } from "../admin-types.ts";
 import { sendError } from "../lib/error-text.ts";
 import { InfoTip } from "./InfoTip.tsx";
 
-// My settings, Morning digest, Send to: where the owner's own digest goes.
+// My settings, Morning digest, Send to: where your digest goes.
 // Telegram chats, the Slack, Teams and Google Chat channels set up on
 // Notifications, and email to an address of the owner's choosing.
 
@@ -16,16 +15,28 @@ function stateNote(state: DigestDestinationState, error: string | null): string 
   return null;
 }
 
-export function DigestSendTo() {
+export interface SendToCalls {
+  load: () => Promise<DigestDestinations>;
+  setChat: (id: number, on: boolean) => Promise<DigestDestinations>;
+  setChannel: (channelId: number, on: boolean) => Promise<DigestDestinations>;
+  setEmail: (address: string | null) => Promise<DigestDestinations>;
+  /** Why a change was not saved. */
+  errorText: (e: unknown) => string;
+}
+
+/** `telegram`, `channels`: where a chat is linked and a channel is added, as the page links them. */
+export function DigestSendTo({ calls, telegram, channels, onSaved }: { calls: SendToCalls; telegram: ReactNode; channels: ReactNode; onSaved?: () => void }) {
   const id = useId();
   const [data, setData] = useState<DigestDestinations | null>(null);
   const [address, setAddress] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
-  useEffect(() => {
-    api.digestDestinations().then((d) => { setData(d); setAddress(d.email?.address ?? ""); }).catch(() => setError("Could not load where the digest goes."));
-  }, []);
+  const read = useCallback(() => {
+    setError("");
+    calls.load().then((d) => { setData(d); setAddress(d.email?.address ?? ""); }).catch(() => setError("Could not load where the digest goes."));
+  }, [calls]);
+  useEffect(read, [read]);
 
   const run = async (fn: () => Promise<DigestDestinations>) => {
     setBusy(true);
@@ -34,14 +45,15 @@ export function DigestSendTo() {
       const d = await fn();
       setData(d);
       setAddress(d.email?.address ?? "");
+      onSaved?.();
     } catch (e) {
-      setError(e instanceof Error && e.message === "bad_email" ? "That is not one email address." : "The change was not saved.");
+      setError(calls.errorText(e));
     } finally {
       setBusy(false);
     }
   };
 
-  if (error && !data) return <p className="setting-error" role="alert">{error}</p>;
+  if (error && !data) return <div className="tile-error" role="alert"><span>{error}</span><button type="button" className="btn-link" onClick={read}>Retry</button></div>;
   if (!data) return null;
   const none = data.destinations.length === 0 && data.channels.length === 0;
   return (
@@ -51,13 +63,13 @@ export function DigestSendTo() {
         <InfoTip label="Send to">
           Where your own digest goes. Telegram gets Done, No need and Later buttons. Slack, Teams, Google Chat and email get a link per item
           that opens it here, after you sign in, with the same buttons. A Slack, Teams or Google Chat channel shows your whole digest to
-          everyone in it. Add a Slack, Teams or Google Chat channel on Notifications.
+          everyone in it. Add a Slack, Teams or Google Chat channel under {channels}.
         </InfoTip>
       </legend>
-      {none && <p className="muted small">No chat or channel yet: link Telegram under <a href="#connections/hooks">Sources → Channels</a>, or add a channel on <a href="#notifications">Notifications</a>.</p>}
+      {none && <p className="muted small">No chat or channel yet: link Telegram under {telegram}, or add a channel under {channels}.</p>}
       {data.destinations.map((d) => (
         <label key={`t${d.id}`} className="checkbox-label">
-          <input type="checkbox" checked={d.state === "active"} disabled={busy} onChange={(e) => void run(() => api.setDigestDestination(d.id, e.target.checked))} />
+          <input type="checkbox" checked={d.state === "active"} disabled={busy} onChange={(e) => void run(() => calls.setChat(d.id, e.target.checked))} />
           <span>
             Telegram: {d.label}
             {stateNote(d.state, d.last_error) && <span className="muted small"> ({stateNote(d.state, d.last_error)})</span>}
@@ -66,21 +78,21 @@ export function DigestSendTo() {
       ))}
       {data.channels.map((c) => (
         <label key={`c${c.id}`} className="checkbox-label">
-          <input type="checkbox" checked={c.destination?.state === "active"} disabled={busy} onChange={(e) => void run(() => api.setDigestChannel(c.id, e.target.checked))} />
+          <input type="checkbox" checked={c.destination?.state === "active"} disabled={busy} onChange={(e) => void run(() => calls.setChannel(c.id, e.target.checked))} />
           <span>
             {TYPE[c.type]}: {c.label}
             {c.destination && stateNote(c.destination.state, c.destination.last_error) && <span className="muted small"> ({stateNote(c.destination.state, c.destination.last_error)})</span>}
           </span>
         </label>
       ))}
-      <form className="connect-form" onSubmit={(e) => { e.preventDefault(); void run(() => api.setDigestEmail(address.trim() === "" ? null : address.trim())); }}>
+      <form className="connect-form" onSubmit={(e) => { e.preventDefault(); void run(() => calls.setEmail(address.trim() === "" ? null : address.trim())); }}>
         <div className="field">
           <label htmlFor={`${id}-email`}>
             Email to{" "}
             <InfoTip label="Email">
               {data.email_configured
                 ? "Your digest by email, to this address, every morning. Each email has a one-click unsubscribe link. Leave it empty to stop."
-                : "Email needs an outgoing mail server first (Sources → Channels → Email). The address is kept until then."}
+                : "Email needs an outgoing mail server first (System, Services). The address is kept until then."}
             </InfoTip>
           </label>
           <input id={`${id}-email`} type="email" value={address} maxLength={254} autoComplete="email" placeholder="you@example.com"

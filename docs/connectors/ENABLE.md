@@ -14,7 +14,7 @@ sync run, and all four must be open:
 |---|---|---|
 | Connector key (`MEMRAIN_CONNECTOR_KEK`) | Secrets Manager, fetched into `deploy/.secrets/memrain.env` | Connectors stay closed; `memrain doctor` says why |
 | `MEMRAIN_CONNECTORS_ENABLED=1` | `runtime_config` (`memrain config set`) | No account is connected, synced or queued |
-| `MEMRAIN_DAILY_BUDGET_USD` | `runtime_config` (admin Settings page or `memrain config set`) | Paid daemons, `connector_sync` included, never start (`no_brain_cap`) |
+| `MEMRAIN_DAILY_BUDGET_USD` | `runtime_config` (admin panel, **System → All settings**, or `memrain config set`) | Paid daemons, `connector_sync` included, never start (`no_brain_cap`) |
 | `MEMRAIN_DAEMONS=1` and `connector_sync` enabled | `runtime_config`, then `memrain daemons enable` | Nothing schedules a sync |
 
 ## Prerequisites
@@ -73,16 +73,16 @@ every bootstrap run does, and it is read at start-up, hence the restart.
 `deploy.sh` is not enough here: it leaves an unchanged container running, so the
 process would never read the new setting. It
 is deliberately not in the compose `environment:` allowlist: an entry there,
-even an empty one, would hide the stored setting. With it on, the Sources
-page in the admin console opens and you can store OAuth clients and connect
-accounts. Nothing syncs yet.
+even an empty one, would hide the stored setting. With it on, the
+**Connected accounts** page in the admin panel opens and you can store OAuth clients and
+connect accounts. Nothing syncs yet.
 
 ### 4. Set the brain-wide daily budget
 
 `connector_sync` embeds every new page it writes, so it is a paid daemon, and
-paid daemons do not run at all without a brain-wide cap. Set the cap on the
-admin Settings page, or in the container, then restart Memrain (the admin's
-**Restart Memrain**, or `docker restart deploy-memrain-1`):
+paid daemons do not run at all without a brain-wide cap. Set the cap in the
+admin panel under **System → All settings**, or in the container, then restart
+Memrain (the panel's **Restart Memrain**, or `docker restart deploy-memrain-1`):
 
 ```bash
 docker exec deploy-memrain-1 bun run src/cli.ts config set MEMRAIN_DAILY_BUDGET_USD 1.00
@@ -101,8 +101,9 @@ day counts against it. Pick a value you are happy to spend on a bad day.
 
 Each connector writes into a source of its own kind, never into a source that
 holds your notes: retention and upstream deletes only ever run in such a
-source. The Sources page offers only sources of the right kind, so
-register one first (the id and prefix are yours to choose):
+source. The form offers only sources of the right kind, and offers to add one
+when there is none. To register them yourself first (the id and prefix are yours
+to choose):
 
 ```bash
 docker exec deploy-memrain-1 bun run src/cli.ts sources register me-calendar --kind calendar --path-prefix calendar/
@@ -111,17 +112,22 @@ docker exec deploy-memrain-1 bun run src/cli.ts sources register me-meetings --k
 docker exec deploy-memrain-1 bun run src/cli.ts sources register team-chat --kind chat --path-prefix chat/           # Slack
 ```
 
-Then let your agents read it. A new source enters no token's or OAuth
+Then connect the account in the admin panel: **Connected accounts**, tab **Add
+account**. **All accounts** lists each one with its state and last sync, and
+**Providers** holds your own OAuth apps. The guides below go through it service
+by service.
+
+Last, let your agents read it. A new source enters no token's or OAuth
 client's read set on its own, and Memrain never widens one for you. Once the
-source holds pages and no live credential reads it, the Sources page shows
-a banner for it: "No chat can read <source> (<N> documents). Open it to:", with
-an unticked box for each token and OAuth client you hold. Tick the ones that
-should read it, press Preview to see each read set before and after, then
-Apply (a passkey step-up when you have one). Apply changes every ticked
+source holds pages and no live credential reads it, the **Connected accounts**
+page shows a banner for it: "No app can read <source> (<N> documents).", with
+an unticked box for each key and app you hold. Tick the ones that
+should read it, press **Preview** to see each read set before and after, then
+**Apply** (a passkey step-up when you have one). Apply changes every ticked
 credential or none: if one changed since the preview, nothing is applied and you
-preview again. Keep private marks a source you
-mean no agent to read, and the banner goes; the page lists such sources with an
-Undo. The same warning shows in `memrain doctor`
+preview again. **Hide this warning** marks a source you
+mean no agent to read, and the banner goes; the page lists such sources under
+**Hidden warnings**, with **Show the warning again**. The same warning shows in `memrain doctor`
 (`unread-sources`) and as the `source_unread` notification.
 
 From the command line instead: add the source to an OAuth client's read set
@@ -219,9 +225,9 @@ docker exec deploy-memrain-1 bun run src/cli.ts spend --days 2     # where the m
 ## How far back an account goes
 
 Every account that reads by date has a **How far back** row under **Manage** on
-the **Sources** page: mail, calendars, Slack, Teams chats and transcripts, and
-Fireflies. Drives, contacts and GitHub read everything that is there, so they
-have no such row.
+the **Connected accounts** page: mail, calendars, Slack, Teams chats and
+transcripts, and Fireflies. Drives, contacts and GitHub read everything that is
+there, so they have no such row.
 
 Choose **Change** to go further back or less far:
 
@@ -245,7 +251,7 @@ transcript only until the meeting expires.
 ## Leave something out of an account
 
 You choose what each account reads, under **Manage** on its row on the
-**Sources** page.
+**Connected accounts** page.
 
 | Account | What you can leave out |
 |---|---|
@@ -338,7 +344,7 @@ An item that is only missing does not count as deleted, and a large deletion is 
 applied at once: more than 200 items in one run, or at least 10 that are more than 5%
 of the account's items (`MEMRAIN_CONNECTOR_MASS_DELETE_*`). Memrain asks the service
 about each of them first, up to 100 in every sync, and the pages stay in search until
-then. You see this on the account on the **Sources** page:
+then. You see this on the account on the **Connected accounts** page:
 
 | What it says | Where | What it means | What to do |
 |---|---|---|---|
@@ -500,9 +506,9 @@ data is a separate, explicit action.
 | doctor: `connectors requested but closed: no connector key: ...` | The secret has no value yet, or fetch-secrets ran before you filled it | Fill it ([KEY.md](./KEY.md)), rerun `fetch-secrets.sh`, redeploy |
 | doctor: `... MEMRAIN_CONNECTOR_KEK must decode to 32 bytes` (or `is not base64`) | The value is not base64 of exactly 32 bytes | Put a new value in with [KEY.md](./KEY.md) step 3 before any account is connected |
 | `daemons status` shows `connector_sync` but it never runs | `MEMRAIN_DAEMONS` is not `1` in the running process, or no daily budget | Recheck steps 4 and 6; `status` says `MEMRAIN_DAEMONS is not 1` when that is it |
-| The admin Sources page answers `connectors_disabled` | Step 3 not applied, or the key failed to load | `docker exec deploy-memrain-1 bun run src/cli.ts doctor` names the reason |
-| An account shows `needs_reconnect` | The provider refused its token (expired or revoked). A reason with `unauthorized_client` (`connectors status` and `doctor` show it) means the provider would not renew this one account with the app: for a work account, its organization most likely disabled or removed the app, and only that account stops | Choose **Reconnect** on its row on the Sources page (after `unauthorized_client`, once that organization's administrator has restored the app); the sync resumes from where it stopped. For Google in Testing mode, see [GOOGLE.md](./GOOGLE.md#the-7-day-reconnect); for Microsoft, [MICROSOFT.md](./MICROSOFT.md#keeping-access-alive) |
-| A notification says **OAuth app refused by its provider**, and the provider's accounts stop with `client_rejected` | The provider refused the app itself on a renewal (`invalid_client`: an expired or wrong client secret, or a deleted app). Every account of the app would fail alike, so they wait without a reconnect and try once an hour | Create a new client secret for the app and save it with the same client ID under **Use your own OAuth app** on the Sources page; syncing resumes at once. For Microsoft, see [MICROSOFT.md](./MICROSOFT.md#renewing-the-secret) |
+| The **Connected accounts** page answers `connectors_disabled` | Step 3 not applied, or the key failed to load | `docker exec deploy-memrain-1 bun run src/cli.ts doctor` names the reason |
+| An account shows `needs_reconnect` | The provider refused its token (expired or revoked). A reason with `unauthorized_client` (`connectors status` and `doctor` show it) means the provider would not renew this one account with the app: for a work account, its organization most likely disabled or removed the app, and only that account stops | Choose **Reconnect** on its row on the **Connected accounts** page (after `unauthorized_client`, once that organization's administrator has restored the app); the sync resumes from where it stopped. For Google in Testing mode, see [GOOGLE.md](./GOOGLE.md#the-7-day-reconnect); for Microsoft, [MICROSOFT.md](./MICROSOFT.md#keeping-access-alive) |
+| A notification says **OAuth app refused by its provider**, and the provider's accounts stop with `client_rejected` | The provider refused the app itself on a renewal (`invalid_client`: an expired or wrong client secret, or a deleted app). Every account of the app would fail alike, so they wait without a reconnect and try once an hour | Create a new client secret for the app and save it with the same client ID under **Use your own OAuth app** (**Connected accounts**, tab **Providers**); syncing resumes at once. For Microsoft, see [MICROSOFT.md](./MICROSOFT.md#renewing-the-secret) |
 | `connectors status` lists an account as `sync on` with `no run recorded yet` | `connector_sync` has not run for it since this release, or connectors are off (the first line says `connectors: off (...)`) | Fix the reason on that first line (step 3); otherwise wait for the next 15-minute window and check `daemons status` (step 6) if it stays |
 | `memrain config set MEMRAIN_CONNECTORS_ENABLED 1` prints `WARN — environment ... overrides this stored value` | The variable is also set in the container environment, which wins | Remove it from wherever it is set (a compose override or the `.env`) |
 

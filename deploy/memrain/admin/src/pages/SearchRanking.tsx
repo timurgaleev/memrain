@@ -24,10 +24,11 @@ export function storedChoice(rerank: SettingView | null, provider: SettingView |
   return p === "bedrock" ? "bedrock" : "haiku";
 }
 
-// Search result ranking (Library > Search): a second pass that puts the best
-// of an agent's search results first. One choice of three, each with its price.
-export function SearchRankingCard() {
-  const report = useAsync<RerankReport>((signal) => cardsApi.rerank(signal), []);
+// Search result ranking (Best match first on Features, and Search): a second pass that puts the best of an app's search results first.
+// One choice of three, each with its price. `version`: what the page around it
+// holds; when that changes, the choice is read again.
+export function SearchRankingCard({ version, onSaved }: { version?: string; onSaved?: () => void } = {}) {
+  const report = useAsync<RerankReport>((signal) => cardsApi.rerank(signal), [version]);
   const [picked, setPicked] = useState<Choice | null>(null);
   const [busy, setBusy] = useState<"save" | "test" | null>(null);
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
@@ -40,8 +41,8 @@ export function SearchRankingCard() {
         <h2 className="panel-title" id="ranking-title">
           Search result ranking{" "}
           <InfoTip label="Search result ranking">
-            When an app searches your brain, a second look can put the most useful results first. Searches on this page skip it.
-            It is the same switch as <a className="info-link" href={featureHref("rerank")}>{FEATURE_TEXT.rerank.name} on Features</a>.
+            When an app searches Memrain, a second look can put the most useful results first. Searches in the Library skip it.
+            {version === undefined && <>It is the same switch as <a className="info-link" href={featureHref("rerank")}>{FEATURE_TEXT.rerank.name} on Features</a>.</>}
           </InfoTip>
         </h2>
       </div>
@@ -64,6 +65,7 @@ export function SearchRankingCard() {
               setMessage({ ok: true, text: `Saved. ${out.applied === "live" ? "It applies to the next search." : "It applies after Memrain restarts."}` });
               setPicked(null);
               report.reload();
+              onSaved?.();
             } else setMessage({ ok: false, text: out.text });
           };
           const test = async () => {

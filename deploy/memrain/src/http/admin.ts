@@ -32,6 +32,8 @@ import { releaseRecoveryReservations, revokeUnusedSetupLinks, recordAuthEvent } 
 import {
   cooldownUntil,
   createPasskeyRoutes,
+  passkeySessionTtlMs,
+  staySignedInMs,
   type AdminSession,
   type PasskeyRoutes,
   type SessionApi,
@@ -41,6 +43,17 @@ import {
 
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 24h for password login
 const MAGIC_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7d for magic-link
+
+/**
+ * How long a session of this kind lasts at most, by the settings now. MEMRAIN_STAY_SIGNED_IN_DAYS sets it for a
+ * passkey; a sign-in with the server secret or a magic link names no passkey, so it is only ever shortened.
+ */
+function sessionTtlMs(kind: SessionKind): number {
+  if (kind === "passkey") return passkeySessionTtlMs();
+  const own = kind === "magic" ? MAGIC_SESSION_TTL_MS : SESSION_TTL_MS;
+  return Math.min(own, staySignedInMs() ?? own);
+}
+
 const NONCE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const NONCE_LRU_CAP = 1000;
 // Written under the current names, and read under both, current name first.
@@ -321,6 +334,7 @@ export function createAdminAuth(opts: AdminAuthOptions): AdminAuth {
     const id = randomBytes(32).toString("hex");
     const now = Date.now();
     sessions.set(id, {
+      since: now,
       exp: now + ttl,
       kind,
       reauthUntil: kind === "passkey" ? 0 : now + OPERATOR_FRESH_MS,
@@ -346,7 +360,8 @@ export function createAdminAuth(opts: AdminAuthOptions): AdminAuth {
     for (const id of COOKIE_NAMES.flatMap((name) => readCookies(req, name))) {
       const session = sessions.get(id);
       if (session === undefined) continue;
-      if (Date.now() > session.exp) {
+      // The setting is read on every request, so lowering it ends an older session at once.
+      if (Date.now() > Math.min(session.exp, session.since + sessionTtlMs(session.kind))) {
         sessions.delete(id);
         continue;
       }
@@ -445,9 +460,10 @@ export function createAdminAuth(opts: AdminAuthOptions): AdminAuth {
       if (!safeHexEqual(hash, bootstrapHash)) {
         return Response.json({ error: "Invalid token. Check your terminal output." }, { status: 401 });
       }
-      const id = newSession(SESSION_TTL_MS, "bootstrap");
+      const ttl = sessionTtlMs("bootstrap");
+      const id = newSession(ttl, "bootstrap");
       const headers = new Headers();
-      headers.append("Set-Cookie", buildSetCookie(req, id, SESSION_TTL_MS));
+      headers.append("Set-Cookie", buildSetCookie(req, id, ttl));
       for (const clear of buildLegacyCookieClears(req)) headers.append("Set-Cookie", clear);
       // A parked /authorize target is deliberately NOT consumed here: the SPA
       // shows it as a confirmation the operator has to accept.
@@ -486,9 +502,10 @@ export function createAdminAuth(opts: AdminAuthOptions): AdminAuth {
       }
       nonces.delete(nonce);
       consumed.add(nonce);
-      const id = newSession(MAGIC_SESSION_TTL_MS, "magic");
+      const ttl = sessionTtlMs("magic");
+      const id = newSession(ttl, "magic");
       const headers = new Headers({ Location: "/admin/" });
-      headers.append("Set-Cookie", buildSetCookie(req, id, MAGIC_SESSION_TTL_MS));
+      headers.append("Set-Cookie", buildSetCookie(req, id, ttl));
       for (const clear of buildLegacyCookieClears(req)) headers.append("Set-Cookie", clear);
       return new Response(null, { status: 302, headers });
     }
@@ -624,6 +641,7 @@ export function createAdminAuth(opts: AdminAuthOptions): AdminAuth {
         const cooldown = sessionCooldown(req);
         if (cooldown !== null) return cooldownRefusal(cooldown);
         const count = sessions.size;
+        const own = liveSession(req);
         sessions.clear();
         approvals.clear();
         // An unredeemed magic link would otherwise mint a fresh session.
@@ -636,9 +654,17 @@ export function createAdminAuth(opts: AdminAuthOptions): AdminAuth {
           } catch (e) {
             console.error("[admin] releasing recovery-code reservations failed:", e instanceof Error ? e.message : e);
           }
+          let revoked = 0;
           try {
-            const revoked = await revokeUnusedSetupLinks(storage.engine());
-            if (revoked > 0) {
+            revoked = await revokeUnusedSetupLinks(storage.engine());
+          } catch (e) {
+            console.error("[admin] revoking unused setup links failed:", e instanceof Error ? e.message : e);
+            // An unused link still makes a passkey, so the sign-out is not done. This session stays, so the owner can press it again.
+            if (own) sessions.set(own.id, own.session);
+            return Response.json({ error: "setup_links_left" }, { status: 503 });
+          }
+          if (revoked > 0) {
+            try {
               await recordAuthEvent(storage.engine(), {
                 event: "setup_link.revoked",
                 outcome: "ok",
@@ -646,11 +672,10 @@ export function createAdminAuth(opts: AdminAuthOptions): AdminAuth {
                 clientKey: resolveClientKey(req),
                 userAgent: req.headers.get("user-agent"),
               });
+            } catch (e) {
+              // The links are gone; a log that missed it must not read as a failed sign-out.
+              console.error("[admin] recording the revoked setup links failed:", e instanceof Error ? e.message : e);
             }
-          } catch (e) {
-            // The sessions are already gone; a storage failure here must not
-            // read as a failed sign-out.
-            console.error("[admin] revoking unused setup links failed:", e instanceof Error ? e.message : e);
           }
         }
         return Response.json({ revoked_sessions: count });

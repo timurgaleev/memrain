@@ -19,7 +19,10 @@ import { locateQuote } from "../lib/quote-find.ts";
 
 let toastSeq = 0;
 
-export function PageViewPage({ slug, quote = null }: { slug: string | null; quote?: string | null }) {
+/** Whether the reader may change the tags of a page of this source; without the answer every page's tags can be changed. */
+type CanTag = (sourceId: string | null) => boolean;
+
+export function PageViewPage({ slug, quote = null, canTag }: { slug: string | null; quote?: string | null; canTag?: CanTag }) {
   if (!slug) {
     return (
       <>
@@ -28,7 +31,7 @@ export function PageViewPage({ slug, quote = null }: { slug: string | null; quot
       </>
     );
   }
-  return <PageView key={slug} slug={slug} quote={quote} />;
+  return <PageView key={slug} slug={slug} quote={quote} canTag={canTag} />;
 }
 
 const QUOTE_HIGHLIGHT = "cite-quote";
@@ -61,7 +64,7 @@ function useQuoteHighlight(body: React.RefObject<HTMLElement | null>, quote: str
   }, [body, quote, rendered]);
 }
 
-function PageView({ slug, quote }: { slug: string; quote: string | null }) {
+function PageView({ slug, quote, canTag }: { slug: string; quote: string | null; canTag: CanTag | undefined }) {
   const now = useNow(30_000);
   const page = useAsync(async (s) => parsePageGet(await tool("page_get", { slug }, s)), [slug]);
   const tags = useAsync(async (s) => parseGetTags(await tool("get_tags", { slug }, s)), [slug]);
@@ -156,7 +159,7 @@ function PageView({ slug, quote }: { slug: string; quote: string | null }) {
         <aside className="page-side">
           <section className="panel">
             <h2 className="panel-title">Tags</h2>
-            <TagEditor slug={slug} state={tags} />
+            <TagEditor slug={slug} state={tags} locked={canTag !== undefined && (p === null || !canTag(p.page.source_id))} />
           </section>
 
           <section className="panel">
@@ -216,7 +219,8 @@ function LinkGroups({ slug, groups }: { slug: string; groups: LinkGroup[] }) {
   );
 }
 
-function TagEditor({ slug, state }: { slug: string; state: AsyncState<string[]> }) {
+/** `locked`: the tags are shown, not changed. */
+function TagEditor({ slug, state, locked }: { slug: string; state: AsyncState<string[]>; locked: boolean }) {
   const [tags, setTags] = useState<string[] | null>(null);
   const [draft, setDraft] = useState("");
   const [busy, setBusy] = useState(false);
@@ -270,15 +274,15 @@ function TagEditor({ slug, state }: { slug: string; state: AsyncState<string[]> 
           {tags.map((t) => (
             <li key={t} className="tag">
               <span>{t}</span>
-              <button className="tag-x" aria-label={`Remove tag ${t}`} disabled={busy} onClick={() => remove(t)}>×</button>
+              {!locked && <button className="tag-x" aria-label={`Remove tag ${t}`} disabled={busy} onClick={() => remove(t)}>×</button>}
             </li>
           ))}
         </ul>
       )}
-      <form className="tag-add" onSubmit={add}>
+      {!locked && <form className="tag-add" onSubmit={add}>
         <input value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="Add a tag" aria-label="New tag" maxLength={100} disabled={busy} />
         <button className="btn btn-secondary btn-sm" type="submit" disabled={busy || draft.trim() === ""}>Add</button>
-      </form>
+      </form>}
       {error && <div className="error-text small">{error}</div>}
       <Toast toast={toast} onClose={closeToast} />
     </>

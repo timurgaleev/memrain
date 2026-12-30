@@ -5,6 +5,7 @@ import { automationApi } from "../api-automation.ts";
 import { useAsync, useNow, type AsyncState } from "../hooks.ts";
 import { factsLine, factsUnavailable } from "../lib/automation.ts";
 import { InfoTip } from "./InfoTip.tsx";
+import { errorSentence } from "../lib/error-text.ts";
 import { useConfirm, type Ask } from "./Confirm.tsx";
 import { Toast, type ToastSpec } from "./Toast.tsx";
 import { saveSetting } from "./TurnOnSetting.tsx";
@@ -20,6 +21,7 @@ import {
   dailyLimit,
   daysValue,
   findZone,
+  isHeld,
   isOn,
   missingNeeds,
   ownAccounts,
@@ -27,6 +29,7 @@ import {
   quietLine,
   rerankCost,
   stopsWith,
+  switchedOn,
   switchBlock,
   textValue,
   timeValue,
@@ -38,6 +41,7 @@ import {
   zoneValue,
   type Feature,
   type FeatureItem,
+  type Fix,
   type NeedsContext,
   type QuietHours,
 } from "../lib/features.ts";
@@ -61,6 +65,10 @@ export interface FeatureState {
   save: Save;
   /** Store the suggested daily limit through the same save. */
   setLimit: () => void;
+  /** Put a missing need right: a switch through the same save, or a background task. */
+  fix: (f: Fix) => void;
+  /** Read the settings and the model in use again, after a card saved them on its own. */
+  refresh: () => void;
   ask: (a: Ask) => Promise<boolean>;
   say: (message: string) => void;
 }
@@ -102,6 +110,17 @@ export function useFeatures(): { report: AsyncState<SettingsReport>; state: (r: 
     }
     say(`${what}. ${out.applied === "live" ? "It applies now." : "It applies after Memrain restarts."}`);
   }, [reload, reloadTasks, say]);
+  const runTask = useCallback(async (f: Extract<Fix, { kind: "task" }>) => {
+    setBusy(`task:${f.daemon}`);
+    try {
+      await automationApi.controlDaemon(f.action, f.daemon);
+      say(f.daemon === "all" ? "Background tasks are resumed." : `The task is ${f.action === "enable" ? "on" : "resumed"}. It runs at its next time.`);
+    } catch (e) {
+      say(`That did not work. ${errorSentence(e)}`);
+    }
+    setBusy(null);
+    reloadTasks();
+  }, [reloadTasks, say]);
   const settling = settleFrom !== null && report.data === settleFrom && report.status !== "error";
 
   return {
@@ -118,6 +137,12 @@ export function useFeatures(): { report: AsyncState<SettingsReport>; state: (r: 
         rerank: rerank.data ? rerankCost(rerank.data) : null,
         busy: busy ?? (settling ? "settling" : null),
         failures, save, ask, say,
+        fix: (f) => {
+          if (f.kind === "task") { void runTask(f); return; }
+          const s = settings.find((x) => x.key === f.key);
+          if (s) void save(s, "1", f.label.replace(/^Turn on (.)(.*)$/, (_, a: string, b: string) => `${a.toUpperCase()}${b} turned on`));
+        },
+        refresh: () => { reload(); rerank.reload(); },
         setLimit: () => { if (limitRow) void save(limitRow, SUGGESTED_LIMIT, `Daily spending limit set to ${usd(SUGGESTED_LIMIT)} a day`); },
       };
     },
@@ -150,26 +175,30 @@ export function featureFacts(f: Feature, st: FeatureState) {
     : f.price?.(caps)
       ?? (main && main.s.paid ? (f.id === "rerank" ? st.rerank : null) ?? main.item.price?.(caps) ?? "Costs money" : "Free");
   const facts = f.id === "account-facts" && st.ctx.connectors ? ownAccounts(st.ctx.connectors).filter((a) => factsUnavailable(a) === null) : null;
+  const missing = missingNeeds(f, st.ctx);
+  const accountsOn = facts?.filter((a) => factsLine(a).on).length ?? 0;
   return {
     rows, main,
     rest: rows.filter((r) => r !== main),
-    missing: missingNeeds(f, st.ctx),
+    missing,
+    /** Switched on, but doing nothing until what is missing is there. */
+    waiting: ((main !== null && switchedOn(f, main.item, main.s)) || accountsOn > 0) && isHeld(f, st.ctx),
     needsLimit, price, caps,
     paid: rows.some((r) => r.s.paid) || Boolean(f.price),
     accounts: facts && (facts.length === 0 ? "No account to read yet"
-      : `${facts.filter((a) => factsLine(a).on).length} of ${facts.length} ${facts.length === 1 ? "account" : "accounts"} on`),
+      : `${accountsOn} of ${facts.length} ${facts.length === 1 ? "account" : "accounts"} on`),
   };
 }
 export type FeatureFacts = NonNullable<ReturnType<typeof featureFacts>>;
 
-/** The feature's own switch or choice; switching it off first says what stops with it. */
-export function MainControl({ f, row, st }: { f: Feature; row: Row; st: FeatureState }) {
+/** The feature's own switch or choice; switching it off first says what stops with it. `waiting`: on, but it cannot work yet. */
+export function MainControl({ f, row, st, waiting }: { f: Feature; row: Row; st: FeatureState; waiting: boolean }) {
   if (f.always) return <span className="setting-state state-value">{isOn(row.s) ? "Always on" : "Off on this server"}</span>;
   const stops = stopsWith(f, st.ctx.settings);
   // What its own text names already is not said twice.
   const others = stops.filter((name) => !f.off.includes(name));
   return (
-    <Control row={row} name={f.name} st={st} beforeOff={stops.length === 0 ? undefined : () => st.ask({
+    <Control row={row} name={f.name} st={st} waiting={waiting} beforeOff={stops.length === 0 ? undefined : () => st.ask({
       title: `Turn ${f.name} off?`,
       body: <><p>{f.off}</p>{others.length > 0 && <p className="mt-2">This also stops {new Intl.ListFormat("en-GB").format(others)}.</p>}</>,
       action: "Turn off",
@@ -178,18 +207,24 @@ export function MainControl({ f, row, st }: { f: Feature; row: Row; st: FeatureS
   );
 }
 
-/** What must be in place before the feature does anything, with where to fix it. */
+/** What must be in place before the feature does anything, each with the button or the page that puts it right. */
 export function Needs({ facts, st }: { facts: FeatureFacts; st: FeatureState }) {
-  const { needsLimit, missing } = facts;
+  const { needsLimit, missing, waiting } = facts;
   if (!needsLimit && missing.length === 0) return null;
   return (
     <div className="feature-needs">
-      <span className="feature-needs-label">Needs first:</span>{" "}
-      {needsLimit && <LimitNeed st={st} />}
+      <span className="feature-needs-label">{waiting ? "Waiting:" : "Needs first:"}</span>{" "}
+      {needsLimit && <LimitNeed st={st} waiting={waiting} />}
       {missing.map((m, i) => (
         <span key={m.text}>
           {(needsLimit || i > 0) && ", "}
-          {m.href ? <a href={m.href}>{m.text}</a> : m.text}
+          {waiting ? m.state : m.text}{" "}
+          {m.fix ? (
+            <button type="button" className="btn-link" aria-disabled={st.busy !== null || undefined}
+              onClick={() => { if (st.busy === null) st.fix(m.fix!); }}>
+              {m.fix.label}
+            </button>
+          ) : m.href && <a href={m.href} aria-label={`Open the page for: ${m.text}`}>Open</a>}
         </span>
       ))}
     </div>
@@ -197,11 +232,11 @@ export function Needs({ facts, st }: { facts: FeatureFacts; st: FeatureState }) 
 }
 
 // The limit a paid card waits for, with the one-click amount the docs suggest.
-function LimitNeed({ st }: { st: FeatureState }) {
+function LimitNeed({ st, waiting }: { st: FeatureState; waiting: boolean }) {
   const s = st.ctx.settings.find((x) => x.key === LIMIT_KEY);
   return (
     <span className="feature-limit-need">
-      a daily spending limit{" "}
+      {waiting ? "no daily spending limit is set" : "a daily spending limit"}{" "}
       {s && !s.locked && (
         <button type="button" className="btn-link" aria-disabled={st.busy !== null || undefined}
           onClick={() => { if (st.busy === null) st.setLimit(); }}>
@@ -222,7 +257,7 @@ function Locked({ s }: { s: SettingView }) {
 }
 
 /** One setting's control. `beforeOff` is asked before a switch goes off; a no leaves it on. */
-export function Control({ row, name, st, beforeOff }: { row: Row; name: string; st: FeatureState; beforeOff?: (() => Promise<boolean>) | undefined }) {
+export function Control({ row, name, st, waiting = false, beforeOff }: { row: Row; name: string; st: FeatureState; waiting?: boolean; beforeOff?: (() => Promise<boolean>) | undefined }) {
   const { item, s } = row;
   const busy = st.busy === s.key;
   const pending = s.pendingRestart ? <span className="setting-tag tag-pending">Waiting for a restart</span> : null;
@@ -243,7 +278,7 @@ export function Control({ row, name, st, beforeOff }: { row: Row; name: string; 
                 {busy ? "Saving…" : `Set ${usd(SUGGESTED_LIMIT)} a day`}
               </button>
             )
-            : <a href="#autonomy" className="feature-change">Change</a>}
+            : <a href="#spend" className="feature-change">Change</a>}
       </div>
     );
   }
@@ -337,10 +372,10 @@ export function Control({ row, name, st, beforeOff }: { row: Row; name: string; 
     <div className="feature-control">
       {pending}
       {block === "locked" && <Locked s={s} />}
-      <button type="button" className={`switch-btn${on ? " on" : ""}`} aria-pressed={on} aria-label={name}
+      <button type="button" className={`switch-btn${on && !waiting ? " on" : ""}`} aria-pressed={on} aria-label={name}
         disabled={block !== null} aria-disabled={st.busy !== null || undefined}
         onClick={() => void flip()}>
-        {busy ? "Saving…" : on ? "On" : "Off"}
+        {busy ? "Saving…" : on ? waiting ? "Waiting" : "On" : "Off"}
       </button>
       {block === "guard" && on && <InfoTip label={`Turning ${name} off`}>It protects your data, so it can be turned on here but turned off only on the server.</InfoTip>}
     </div>

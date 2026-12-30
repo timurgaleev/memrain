@@ -152,7 +152,8 @@ export async function handleAdminDigest(req: Request, p: string, engine: Engine,
   try {
     if (sub === "/digest/destinations") {
       if (!Number.isSafeInteger(body.id) || typeof body.on !== "boolean") return json({ error: "send {\"id\": <destination id>, \"on\": true | false}" }, 400);
-      if (!(await setDestinationActive(engine, OPERATOR_RECIPIENT, body.id as number, body.on))) return notFound();
+      const { id, on } = body as { id: number; on: boolean };
+      if (!(await engine.transaction((tx) => setDestinationActive(tx, OPERATOR_RECIPIENT, id, on)))) return notFound();
     } else if (sub === "/digest/destinations/channel") {
       if (!Number.isSafeInteger(body.channel_id) || typeof body.on !== "boolean") return json({ error: "send {\"channel_id\": <channel id>, \"on\": true | false}" }, 400);
       if (body.on) await addChannelDestination(engine, body.channel_id as number);

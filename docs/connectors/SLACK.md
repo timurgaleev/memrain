@@ -12,7 +12,7 @@ a channel by itself.
   step 6 (connector key, connectors on, a brain-wide daily budget, and the
   scheduler with `connector_sync` enabled). Without step 4 and step 6 no sync
   ever runs; `daemons status` must list `connector_sync` as enabled.
-- A source of kind `chat` to hold the channels. The Sources page offers
+- A source of kind `chat` to hold the channels. The form offers
   only sources of that kind, so register one first:
 
   ```bash
@@ -96,8 +96,9 @@ step 3.
 1. In the app's left menu, open **OAuth & Permissions**.
 2. Under **Redirect URLs**, choose **Add New Redirect URL**, enter
    `https://<host>/admin/connectors/callback/slack` (your brain's address in
-   place of `<host>`; the Sources page shows the exact URL with a copy
-   button under **Use your own OAuth app**), choose **Add**, then **Save URLs**.
+   place of `<host>`; the **Connected accounts** page shows the exact URL with
+   a copy button, on its **Providers** tab under **Use your own OAuth app**),
+   choose **Add**, then **Save URLs**.
 3. Under **Scopes**, in **Bot Token Scopes** (not User Token Scopes), choose
    **Add an OAuth Scope** and add `channels:history`, `channels:read` and
    `users:read`. For private channels add `groups:history` and `groups:read`
@@ -110,7 +111,7 @@ step 3.
 ## Step 3. Connect Memrain
 
 Pick one of the two ways. Both end the same: one sealed bot token for the
-workspace and a Slack account on the Sources page, with its sync off.
+workspace and a Slack account on the **Connected accounts** page, with its sync off.
 
 ### Option A: the Connect button (your app's client ID and secret)
 
@@ -118,15 +119,16 @@ workspace and a Slack account on the Sources page, with its sync off.
    copy the **Client ID**, then choose **Show** next to **Client Secret** and
    copy it.
 2. Open the admin console (`https://<host>/admin/`), sign in, and go to
-   **Sources**.
-3. In the **Slack** panel, open **Use your own OAuth app**, paste the client ID
+   **Connected accounts**.
+3. On the **Providers** tab, in the **Slack** panel, open **Use your own OAuth
+   app**, paste the client ID
    and the client secret, and choose **Save app**. The secret is sealed with
    the connector key and never shown again. (Instead of the form, an operator
    can set `MEMRAIN_SLACK_OAUTH_CLIENT_ID` and `MEMRAIN_SLACK_OAUTH_CLIENT_SECRET`
    in the server's environment; an app saved in the form wins.)
-4. Back at the top of the **Slack** panel, keep **Public channels** ticked, tick
+4. On the tab **Add account**, in the **Slack** panel, keep **Public channels** ticked, tick
    **Private channels too** only if you want them, pick the `chat` source under
-   **Into source**, leave **Slack bot token (optional)** empty, and choose
+   **Save into**, leave **Slack bot token (optional)** empty, and choose
    **Connect Slack**.
 5. Slack shows what the app may read. Choose **Allow**. Slack sends you back to
    the brain; choose **Finish connecting** on the page that opens.
@@ -136,7 +138,7 @@ workspace and a Slack account on the Sources page, with its sync off.
 1. In the Slack app, open **OAuth & Permissions** and choose **Install to
    Workspace** (or **Reinstall to Workspace**), then **Allow**.
 2. Copy the **Bot User OAuth Token**. It starts with `xoxb-`.
-3. On the **Sources** page, in the **Slack** panel, pick the `chat` source,
+3. On the **Connected accounts** page, tab **Add account**, in the **Slack** panel, pick the `chat` source,
    paste the token into **Slack bot token (optional)** and choose
    **Connect Slack**.
 
@@ -167,8 +169,8 @@ then **Add apps**. For a private channel, invite the bot the same way.
 
 ## Step 5. Pick the channels and switch sync on
 
-1. On the **Sources** page, find the Slack row (it is named after the
-   workspace) and choose **Channels**.
+1. On the **Connected accounts** page, find the Slack row (it is named after the
+   workspace), choose **Manage**, then **Channels**.
 2. Tick the channels to sync. A channel the bot is not in yet says so and
    cannot be ticked: invite the bot (step 4), then open **Channels** again.
 3. Choose **Save channels**. A channel's first sync reads the last 14 days; to
@@ -241,10 +243,11 @@ then **Add apps**. For a private channel, invite the bot the same way.
 
 ## Your own Slack
 
-Besides the workspace bot, you can connect your own Slack from **Sources →
-Slack → My own Slack instead** in the admin console. You sign in to Slack as
-yourself and Memrain reads, with your own token, every conversation you are
-in: public and private channels, group messages and direct messages.
+Besides the workspace bot, you can connect your own Slack in the admin panel:
+**Connected accounts → Add account**, then **My own Slack instead** in the
+**Slack** panel. You sign in to Slack as yourself and Memrain reads, with your
+own token, every conversation you are in: public and private channels, group
+messages and direct messages.
 
 ### What to set up once
 
