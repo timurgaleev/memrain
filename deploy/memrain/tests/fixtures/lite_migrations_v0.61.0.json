@@ -153,6 +153,9 @@
     "migrations-down/275_shared_connector_accounts.down.sql": "878cb4b09bb7945af5d1837356bb2ee159955f3c30e7801457a2d62ca657bc3d",
     "migrations-down/276_access_token_display_name.down.sql": "bc123cc6966a1d30aea69bd5de31e0ffcbde85d96dc080506bc71d8d23d5420d",
     "migrations-down/277_pages_live_deleted_indexes.down.sql": "c9dc4964137f83a9b896fa9be377bb7fbaba79ab34400181a81d660db0529c1f",
+    "migrations-down/278_telegram_reading_choice.down.sql": "bd4729f68996c3bcf4a221eb166777650f862390b8ce9650d2c0a856202fb90a",
+    "migrations-down/279_fireflies_reading_choice.down.sql": "3dd8d089fc907691b37595a0f97d7d56873d013d85cd7c63eceb3ef7e946f28b",
+    "migrations-down/280_webhook_link_copy.down.sql": "f92cff2857a098a7c940afb7e028de16c36122f31fe59843b5be1bff2a39c97a",
     "migrations/001_initial.sql": "610bb290437c2d8b97087bdebe4b64671366fa156f4cdc1ec5f990ec6b0adda0",
     "migrations/002_entities.sql": "edf63a3cdaae551203ae0dd80112be404eb629e0c67a12c2f48f5c1a082aaab5",
     "migrations/003_cycle_snapshots.sql": "6705ff58a7a2bcc28f39ff20608cb2bad5a92ef20e69d205f395da4b34c67e98",
@@ -423,6 +426,9 @@
     "migrations/274_owner_app_placement.sql": "7bc269a048550f97d3111dcd517cac18d5211b24f947c62db9c2785c7b668581",
     "migrations/275_shared_connector_accounts.sql": "1a88d8b4c0d255dfcde4d39ed292612512c2bbd9127737f75b7d649f0d7cc532",
     "migrations/276_access_token_display_name.sql": "df0035b2fb495223740f03d8fb2d64009da1f12a2168942509b0266d0a38b45d",
-    "migrations/277_pages_live_deleted_indexes.sql": "0035422abec0a8afd71e00b008d32da2f067d1c7c00a04b753030c9761155d4e"
+    "migrations/277_pages_live_deleted_indexes.sql": "0035422abec0a8afd71e00b008d32da2f067d1c7c00a04b753030c9761155d4e",
+    "migrations/278_telegram_reading_choice.sql": "74f646a5aa7baaeb3a0d3d1d10721b1d8e57abe1f3ff67317e7d2044cc11efc9",
+    "migrations/279_fireflies_reading_choice.sql": "d870c957baf41fbc25fdd839f111fc9af44e48b5a7d5c4d07ebb84c277d68d5d",
+    "migrations/280_webhook_link_copy.sql": "eb8cec1335a2974dffc42fb082b480d8a00f6af8005e8ff79f71a86b6062da5c"
   }
 }

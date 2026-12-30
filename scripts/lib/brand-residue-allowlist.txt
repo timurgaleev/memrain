@@ -46,6 +46,7 @@ deploy/memrain/src/core/facts-fence.ts|COMPAT|5|legacy facts fence markers
 deploy/memrain/src/core/facts-reconcile.ts|COMPAT|2|mixed-brand fence guard
 deploy/memrain/src/core/fence-shared.ts|COMPAT|3|fence brands
 deploy/memrain/src/core/migrations-down/120_memrain_rename.down.sql|COMPAT|1|re-points the trigger to the legacy function
+deploy/memrain/src/core/migrations-down/279_fireflies_reading_choice.down.sql|COMPAT|1|refuses to run while the setting is stored under either prefix
 deploy/memrain/src/core/migrations/001_initial.sql|HISTORY|1|applied migration; its text never changes
 deploy/memrain/src/core/migrations/002_entities.sql|HISTORY|1|applied migration; its text never changes
 deploy/memrain/src/core/migrations/003_cycle_snapshots.sql|HISTORY|1|applied migration; its text never changes

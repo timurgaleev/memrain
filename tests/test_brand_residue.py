@@ -45,6 +45,7 @@ LEGACY_ENV_FILES = {
     f"{SRC}/core/brand.ts",
     f"{SRC}/commands/config.ts",
     f"{SRC}/commands/doctor.ts",
+    f"{SRC}/core/migrations-down/279_fireflies_reading_choice.down.sql",
 }
 MIGRATIONS_GLOB = f"{SRC}/core/migrations/*.sql"
 # The legacy env prefix at the start of a word (POSIX ERE has no word boundary).

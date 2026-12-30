@@ -55,6 +55,14 @@
           },
           "description": "≤20 lower-case page types; matches live pages and their mirrors/file twins, never non-page documents. Empty: no filter."
         },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "meeting",
+            "other"
+          ],
+          "description": "meeting: every meeting, whatever recorded it (VoiceNotes, Teams, Fireflies, by hand); other: the rest."
+        },
         "slug_prefix": {
           "type": "string",
           "description": "Literal canonical slug prefix (e.g. projects/x/), no wildcards; applied before limits."
@@ -703,6 +711,24 @@
         },
         "type": {
           "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "meeting",
+            "other"
+          ],
+          "description": "meeting: every meeting, whatever recorded it, newest meeting first, with held_at and recorded_by; other: the rest."
+        },
+        "recorded_by": {
+          "type": "string",
+          "enum": [
+            "voicenotes",
+            "teams_transcripts",
+            "fireflies",
+            "hand"
+          ],
+          "description": "Only meetings this service recorded; hand: written by a person."
         },
         "since": {
           "type": "string"
@@ -2775,6 +2801,14 @@
             "type": "string"
           },
           "description": "≤20 lower-case page types; matches live pages and their mirrors/file twins, never non-page documents. Empty: no filter."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "meeting",
+            "other"
+          ],
+          "description": "meeting: every meeting, whatever recorded it (VoiceNotes, Teams, Fireflies, by hand); other: the rest."
         },
         "slug_prefix": {
           "type": "string",
