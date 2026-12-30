@@ -1,9 +1,16 @@
 # How to connect VoiceNotes
 
-[VoiceNotes](https://voicenotes.com) records and transcribes voice notes. With
-its webhook pointed at Memrain, every new or changed note lands in the brain as
-a page a few seconds after you record it. No connector key and no
+[VoiceNotes](https://voicenotes.com) records and transcribes meetings: calls in
+Zoom, Teams, Google Meet and Slack, and conversations in person. With its
+webhook pointed at Memrain, every new or changed recording lands in the brain as
+a page a few seconds later. No connector key and no
 `MEMRAIN_CONNECTORS_ENABLED` are needed: VoiceNotes sends, Memrain listens.
+
+Every recording is a meeting. It is listed under **Library → Meetings** beside
+the transcripts of Teams and Fireflies and the meetings written by hand, with
+VoiceNotes named as its recorder, and `page_list {kind: "meeting"}` returns it.
+The keep time of a connected account's meetings does not apply: Memrain never
+deletes a recording from VoiceNotes by age.
 
 ## How it works
 
@@ -20,12 +27,12 @@ page per recording:
   UTC and the recording id in lowercase. The slug is keyed on the id alone, so
   the untitled `created` event and the titled `updated` that follows land on the
   same page. A later edit stays on the page the recording first got, even on
-  another day, and so does an edit to a note filed before this webhook existed.
+  another day, and so does an edit to a recording filed before this webhook existed.
   Ids that fold to the same slug (`A_B` and `a-b`) get separate pages: the
   second gets a short hash of its id appended. Pages written here keep the raw
   id in their header (`voicenotes_id`); a page filed by the old workflow is
   reused only by an id that its frontmatter quotes unchanged.
-- **Page**: type `note`, tag `voicenotes` (plus `voicenotes_event_at` and
+- **Page**: type `note` (a meeting all the same: its place says so), tag `voicenotes` (plus `voicenotes_event_at` and
   `voicenotes_event_rank` in its header, the newest event applied), the recording title as page title
   and `#` heading, the transcript as body (cut at 200,000 characters), and
   `date` plus `voicenotes_id` in the frontmatter.
@@ -46,7 +53,7 @@ page per recording:
 
 1. Open the admin console (`https://<your host>/admin/`) and sign in.
 2. Under **System → Services**, on the **VoiceNotes** card, pick the source the
-   notes are written into and select **Make a link**. Confirm with your passkey
+   meetings are written into and select **Make a link**. Confirm with your passkey
    when asked. Only your own sources (kind `vault`, `memory` or `other`) are
    offered; the one with your notes is preselected. A connector's source (a
    calendar, a mailbox, a drive) is refused with `400`: its connector writes it,
@@ -68,16 +75,16 @@ bearer.
 
 ### 3. Check it
 
-Record a short note. Its trail is request accepted → job queued → job
-outcome, and only a filed outcome means the note is in the brain:
+Make a short recording. Its trail is request accepted → job queued → job
+outcome, and only a filed outcome means the meeting is in the brain:
 
-1. **Request accepted**: VoiceNotes got `202`. The time of the last note
+1. **Request accepted**: VoiceNotes got `202`. The time of the last recording
    moves and **System → Calls by apps** shows a `webhook_voicenotes` call. Nothing is written yet.
 2. **Job queued**: a `webhook_voicenotes` job waits for the worker, usually for
    seconds.
 3. **Job outcome**: read it on the VoiceNotes card or under **System → Tasks**,
    **Runs that failed or wait**. A
-   filed note also shows as a `webhook:voicenotes` row in `get_ingest_log`;
+   filed recording also shows as a `webhook:voicenotes` row in `get_ingest_log`;
    a failed job writes no ingest-log row, its outcome lives on the job.
 
 The VoiceNotes card lists the latest events with their outcome, each linked
@@ -96,7 +103,7 @@ to where you can act on it:
 - **Skipped**: a newer event already holds the page.
 - **Queued**: not written yet.
 - **Failed**: a fixed error code (`source_not_writable`, `permission_denied`,
-  `version_conflict`, `timeout`, `stall`, …; never the note's text), linked to
+  `version_conflict`, `timeout`, `stall`, …; never the transcript's text), linked to
   the `webhook_voicenotes` runs under **System → Tasks**
   (`#jobs/webhook_voicenotes`), which show each job's error as such a code.
 

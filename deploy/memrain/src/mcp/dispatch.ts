@@ -170,6 +170,7 @@ import {
   getTakesScorecard,
   getTakesCalibration,
 } from "../core/synthesis/reads.ts";
+import { isPageKind } from "../core/meetings.ts";
 import { listRecentTranscripts } from "../core/transcripts-read.ts";
 import { setTakeStatus } from "../core/synthesis/takes.ts";
 import { syncTakesForPage } from "../core/synthesis/takes-canon.ts";
@@ -1610,6 +1611,7 @@ function searchPageFilters(args: Record<string, unknown>): PageFilters {
   const filters: PageFilters = {
     ...(args["types"] !== undefined ? { types: args["types"] as string[] } : {}),
     ...(typeof args["slug_prefix"] === "string" ? { slugPrefix: args["slug_prefix"] } : {}),
+    ...(isPageKind(args["kind"]) ? { kind: args["kind"] } : {}),
   };
   validatePageFilters(filters);
   return filters;
@@ -3152,6 +3154,7 @@ async function callPageList(
 ): Promise<ToolCallResult> {
   const opts: Parameters<typeof listPages>[1] = {};
   if (typeof args["type"] === "string") opts.type = args["type"];
+  if (isPageKind(args["kind"])) opts.kind = args["kind"];
   if (typeof args["since"] === "string") opts.since = args["since"];
   if (typeof args["tag"] === "string" && args["tag"]) opts.tag = args["tag"];
   if (
@@ -5640,7 +5643,8 @@ async function callGetRecentTranscripts(
   if (remote) transcripts = transcripts.filter((t) => !isDiaryPage(t.type, t.slug));
   // Public ingress: `content` is note body — strip it, mirroring the page_list
   // body-redaction policy (slug/type/title metadata stays).
-  const out = redact ? transcripts.map((t) => ({ ...t, content: "" })) : transcripts;
+  const visible = await applyQuarantineVisibility(storage.engine(), transcripts, remote);
+  const out = visible.map((t) => (redact || t.notice === "page_quarantined" ? { ...t, content: "" } : t));
   return jsonResult({ ok: true, transcripts: out });
 }
 
@@ -6048,7 +6052,7 @@ async function callLoopsList(
   const status = typeof args["status"] === "string" ? args["status"] as LoopStatus | "all" : "open";
   const limit = typeof args["limit"] === "number" ? Math.max(1, Math.trunc(Math.min(args["limit"], 200))) : 50;
   // An item is no more open than the page it was read out of. More rows than asked for, so that closed ones do not empty the answer.
-  const listed = await listLoops(engine, readSources, { status, ...(isLoopType(args["type"]) ? { loopType: args["type"] } : {}), limit: 500 });
+  const listed = await listLoops(engine, readSources, { status, ...(isLoopType(args["type"]) ? { loopType: args["type"] } : {}), limit: 500, remote });
   const closed = await closedPageSlugs(engine, listed.flatMap((l) => (l.page_slug === null ? [] : [l.page_slug])), remote);
   const loops = listed.filter((l) => l.page_slug === null || !closed.has(l.page_slug)).slice(0, limit);
   const now = new Date();

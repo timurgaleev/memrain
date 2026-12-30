@@ -20,7 +20,7 @@ const LABELS: Record<string, string> = {
   provider_access_open: "Old app may still have access",
   email_bouncing: "Digest email address does not work",
   access_ending: "Account access ends soon",
-  webhook_failing: "VoiceNotes stopped saving notes",
+  webhook_failing: "VoiceNotes meetings are not saved",
   connector_stalled: "Account stopped syncing",
   telegram_webhook_lost: "Telegram no longer reaches Memrain",
   jobs_failing: "Many tasks failing",

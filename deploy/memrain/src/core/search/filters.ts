@@ -11,6 +11,7 @@
  * COALESCE(effective_date, updated_at) — cast to timestamptz so the compare is
  * temporal, never a lexical string compare across the "…T…" vs "… …+00" gap.
  */
+import { isPageKind, PAGE_KINDS, pageKindFilterSql, type PageKind } from "../meetings.ts";
 import { OperationError } from "../operation-error.ts";
 import { validateSlugPrefix } from "../pages.ts";
 import { documentPageSlugsSql } from "../model-read-opt-out.ts";
@@ -20,6 +21,8 @@ import { isTrustTier, minTrustClause, pageRankSql, TRUST_TIERS, trustRank, type 
 export interface PageFilters {
   types?: readonly string[];
   slugPrefix?: string;
+  /** Meetings only, or everything else, whatever the page's type (meetings.ts). */
+  kind?: PageKind;
   /**
    * Keep rows whose effective trust tier is at least this one. Every arm that
    * takes page filters applies it before its own LIMIT, so a lower-tier row
@@ -35,6 +38,9 @@ export function validatePageFilters(f: PageFilters): void {
       "Use names such as person, note or meeting; each name must have at most 64 characters.");
   }
   validateSlugPrefix(f.slugPrefix);
+  if (f.kind !== undefined && !isPageKind(f.kind)) {
+    throw new OperationError("invalid_params", `kind must be one of ${PAGE_KINDS.join(", ")}.`);
+  }
   if (f.minTrust !== undefined && !isTrustTier(f.minTrust)) {
     throw new OperationError("invalid_params", `min_trust must be one of ${TRUST_TIERS.join(", ")}.`);
   }
@@ -47,7 +53,7 @@ export function pageFilterClauses(params: unknown[], f: PageFilters | undefined)
   // A document that is no page (an inline index) is judged on its own tier,
   // so the floor sits beside the page lookup rather than inside it.
   const trust = minTrustClause(params, f.minTrust);
-  if (!f.types?.length && !f.slugPrefix) return trust;
+  if (!f.types?.length && !f.slugPrefix && !f.kind) return trust;
   const where = ["p.deleted_at IS NULL", "p.source_id = d.source_id", `p.slug IN (${documentPageSlugsSql("d")})`,
     `(d.source_path = (${PAGE_MIRROR_PATH_SQL}) OR d.source_path = (${PAGE_TRUTH_PATH_SQL}) OR d.source_path IN (p.slug, p.slug || '.md', p.slug || '.markdown'))`];
   const { minTrust: _floor, ...rows } = f;
@@ -60,6 +66,7 @@ export function pageRowFilterClauses(params: unknown[], f: PageFilters | undefin
   validatePageFilters(f);
   let sql = "";
   if (f.types?.length) sql += ` AND p.type = ANY($${params.push([...f.types])}::text[])`;
+  if (f.kind) sql += ` AND ${pageKindFilterSql("p", f.kind)}`;
   if (f.slugPrefix) sql += ` AND p.slug LIKE $${params.push(f.slugPrefix.replace(/([\\%_])/g, "\\$1") + "%")} ESCAPE '\\'`;
   if (f.minTrust !== undefined && f.minTrust !== "external") {
     sql += ` AND (${pageRankSql("p")}) >= $${params.push(trustRank(f.minTrust))}::int`;
@@ -80,7 +87,7 @@ export interface ChunkFilters extends PageFilters {
 
 /** True when at least one filter axis is set. */
 export function hasChunkFilters(f: ChunkFilters | undefined): boolean {
-  return Boolean(f && (f.lang || f.symbolKind || f.since || f.until || f.types?.length || f.slugPrefix || f.minTrust));
+  return Boolean(f && (f.lang || f.symbolKind || f.since || f.until || f.types?.length || f.slugPrefix || f.kind || f.minTrust));
 }
 
 const RELATIVE_DURATION = /^(\d+)([dwmy])$/;

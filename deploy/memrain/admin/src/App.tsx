@@ -5,6 +5,7 @@ import { StatusPage } from "./pages/Status.tsx";
 import { OfficePage } from "./pages/Office.tsx";
 import { AskPage } from "./pages/Ask.tsx";
 import { SearchPage } from "./library/Search.tsx";
+import { MeetingsPage } from "./library/Meetings.tsx";
 import { PagesPage } from "./library/Pages.tsx";
 import { PageViewPage } from "./library/PageView.tsx";
 import { EntityPage } from "./library/Entity.tsx";
@@ -286,6 +287,7 @@ export function App() {
         {page === "ask" && <AskPage threadId={route.param} />}
         {page === "office" && <OfficePage />}
         {page === "search" && <SearchPage query={route.param}><SearchRankingCard /></SearchPage>}
+        {page === "meetings" && <MeetingsPage />}
         {page === "pages" && <CountedPages key={route.param} only={route.param} />}
         {page === "page" && <PageViewPage slug={route.param} quote={route.quote ?? null} />}
         {page === "entity" && <EntityPage slug={route.param} />}

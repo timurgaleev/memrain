@@ -385,7 +385,7 @@ interface Candidate {
 }
 
 const EXTRACT_KIND_OF: Readonly<Record<ConversationPageKind, Exclude<ExtractKind, "mail">>> = {
-  meeting: "meeting", chat: "chat", voicenote: "voice", telegram: "voice", note: "note", assistant: "note", file: "file",
+  meeting: "meeting", chat: "chat", voicenote: "voice", telegram: "telegram", note: "note", assistant: "note", file: "file",
 };
 const kindOf = (row: Candidate): ExtractKind => (row.page_kind === null ? "mail" : EXTRACT_KIND_OF[row.page_kind]);
 

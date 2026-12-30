@@ -19,6 +19,7 @@ import type { Storage } from "./storage.ts";
 import type { Engine } from "./engine/interface.ts";
 import { bumpDocumentClock, bumpPageGeneration } from "./generation.ts";
 import { pageSourcePath, pageTruthSourcePath } from "./page-index.ts";
+import { meetingAtSql, meetingPageSql, pageKindFilterSql, recordedBySql, type PageKind } from "./meetings.ts";
 import { stripNul, wellFormJsonbValue } from "./well-form.ts";
 import { extractAliasNorms, setPageAliases } from "./page-aliases.ts";
 import { reconnectWantedLinks } from "./wanted-links.ts";
@@ -382,6 +383,9 @@ export interface PageRow {
   /** Top of the version chain, read in the same statement as the row. Set only
    *  when read with `withVersion`. */
   version?: number;
+  /** A list of meetings only: when it took place, and the service that recorded it (null: written by hand). */
+  held_at?: string;
+  recorded_by?: string | null;
 }
 
 export interface PutResult {
@@ -1329,6 +1333,8 @@ export interface ListPagesOptions {
   type?: string;
   since?: string;
   limit?: number;
+  /** Meetings only, or everything else (meetings.ts). Meetings carry `held_at` and `recorded_by`, and are listed by when they took place unless `sort` says otherwise. */
+  kind?: PageKind;
   /** Filter to pages carrying this tag (normalized: trim + lowercase). */
   tag?: string;
   /** Sort order. Default `updated_desc` (the historical ordering). */
@@ -1369,9 +1375,9 @@ export async function listPagesPage(storage: Storage, opts: ListPagesOptions & {
   pages: Array<PageRow | PageMetadata>; next_cursor: string | null; complete: boolean;
 }> {
   validateSlugPrefix(opts.slugPrefix);
-  const sort = opts.sort ?? "updated_desc";
+  const sort = opts.sort ?? (opts.kind === "meeting" ? "held_desc" : "updated_desc");
   const context = createHash("sha256").update(JSON.stringify({
-    sort, prefix: opts.slugPrefix ?? "", type: opts.type?.toLowerCase() ?? "",
+    sort, prefix: opts.slugPrefix ?? "", type: opts.type?.toLowerCase() ?? "", ...(opts.kind ? { kind: opts.kind } : {}),
     since: opts.since ?? "", tag: opts.tag?.replace(/\s+/g, " ").trim().toLowerCase() ?? "",
     includeDeleted: opts.includeDeleted === true, excludeDiary: opts.excludeDiary === true,
     sourceIds: opts.sourceIds === undefined ? null : [...new Set(opts.sourceIds)].sort(),
@@ -1383,18 +1389,19 @@ export async function listPagesPage(storage: Storage, opts: ListPagesOptions & {
   const complete = rows.length <= limit;
   const last = pages.at(-1);
   return { pages, complete, next_cursor: complete || !last ? null : encodePageListCursor(context, {
-    slug: last.slug, key: sort === "slug" ? null : sort === "created_desc" ? last.created_at : last.updated_at,
+    slug: last.slug, key: sort === "slug" ? null : sort === "held_desc" ? last.held_at! : sort === "created_desc" ? last.created_at : last.updated_at,
   }) };
 }
 
-/** How many pages of each type the list would show the reader, the largest first. */
+/** How many pages of each type the list would show the reader, the largest first; every meeting counts as `meeting`, whatever its page's type. */
 export async function countPagesByType(
   storage: Storage, opts: Pick<ListPagesOptions, "excludeDiary" | "sourceIds">,
 ): Promise<Array<{ type: string | null; pages: number }>> {
   const { where, lineage, params } = pageListFilter(opts);
   const r = await storage.engine().query<{ type: string | null; pages: number }>(
     // scope: upstream opts.sourceIds and the caller's isolation, as the page list
-    `SELECT type, count(*)::int AS pages FROM pages WHERE ${where.join(" AND ")}${lineage} GROUP BY type ORDER BY 2 DESC, 1`,
+    `SELECT CASE WHEN ${meetingPageSql("pages")} THEN 'meeting' ELSE type END AS type, count(*)::int AS pages
+       FROM pages WHERE ${where.join(" AND ")}${lineage} GROUP BY 1 ORDER BY 2 DESC, 1`,
     params,
   );
   return r.rows;
@@ -1418,6 +1425,7 @@ function pageListFilter(opts: ListPagesOptions): { where: string[]; lineage: str
     params.push(opts.type.toLowerCase());
     where.push(`type = $${params.length}`);
   }
+  if (opts.kind) where.push(pageKindFilterSql("pages", opts.kind));
   if (opts.since) {
     params.push(opts.since);
     where.push(`updated_at >= $${params.length}::timestamptz`);
@@ -1442,13 +1450,14 @@ async function queryPageList(
 ): Promise<Array<PageRow | PageMetadata>> {
   // Closed pages go before the limit: the cursor names the last row and may not name one of them.
   const { where, lineage, params } = pageListFilter(opts);
-  const order =
-    PAGE_SORT_SQL[opts.sort ?? "updated_desc"] ?? PAGE_SORT_SQL.updated_desc;
+  const meetings = opts.kind === "meeting";
+  const byTime = meetings && opts.sort === undefined;
+  const order = byTime ? `${meetingAtSql("pages")} DESC, slug COLLATE "C" ASC` : PAGE_SORT_SQL[opts.sort ?? "updated_desc"] ?? PAGE_SORT_SQL.updated_desc;
   if (position) {
     const slug = `$${params.push(position.slug)}`;
     if (opts.sort === "slug") where.push(`slug COLLATE "C" > ${slug} COLLATE "C"`);
     else {
-      const column = opts.sort === "created_desc" ? "created_at" : "updated_at";
+      const column = byTime ? meetingAtSql("pages") : opts.sort === "created_desc" ? "created_at" : "updated_at";
       const direction = opts.sort === "updated_asc" ? ">" : "<";
       // Bind as text so postgres-js does not round the cursor to JS milliseconds.
       const key = `$${params.push(position.key)}::text::timestamptz`;
@@ -1461,7 +1470,8 @@ async function queryPageList(
            content_hash, source_id,
            created_at::text AS created_at,
            updated_at::text AS updated_at,
-           deleted_at::text AS deleted_at
+           deleted_at::text AS deleted_at${meetings ? `,
+           (${meetingAtSql("pages")})::text AS held_at, ${recordedBySql("pages")} AS recorded_by` : ""}
       FROM pages
       WHERE ${where.join(" AND ") || "true"}${lineage}
       ORDER BY ${order}

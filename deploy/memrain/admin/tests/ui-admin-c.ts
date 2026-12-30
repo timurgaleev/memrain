@@ -78,12 +78,22 @@ export async function adminCChecks(check: Check, shots: string, settings: Settin
     await both(page, "apps-renamed");
   }, { before: () => automation.reset(scenario()) });
 
+  await check("Meetings lists every recording by the day it was held, and one recorder's on request", "app#meetings", async (page) => {
+    await page.getByRole("heading", { level: 1, name: "Meetings" }).waitFor();
+    await page.getByRole("link", { name: "Weekly planning" }).waitFor();
+    assert.deepEqual(await page.locator(".timeline .badge").allInnerTexts(), ["VoiceNotes", "Teams", "Written by hand"]);
+    await both(page, "meetings");
+    await page.getByLabel("Recorded by").selectOption("VoiceNotes");
+    await page.getByRole("link", { name: "Weekly planning" }).waitFor({ state: "detached" });
+    await page.getByRole("link", { name: "Harbour office: lease and moving dates" }).waitFor();
+  }, { before: () => automation.reset(scenario()) });
+
   await check("Home says how much there is, and each number opens the list behind it", "app#overview", async (page) => {
     const holds = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: /^What Memrain holds for you/ }) });
     await holds.getByText("36,141 pages in all.").waitFor();
     assert.deepEqual(await holds.getByRole("link").evaluateAll((all) => all.map((a) => [a.getAttribute("href"), a.textContent])), [
-      ["#pages/connector-file", "24,352Files"], ["#pages/connector-mail", "7,395Emails"], ["#pages/connector-meeting", "88Calendar and meetings"],
-      ["#pages", "0Chats"], ["#pages", "4,306Notes and the rest"], ["#entity", "12,757Facts"],
+      ["#pages/connector-file", "24,352Files"], ["#pages/connector-mail", "7,395Emails"], ["#meetings", "88Meetings"],
+      ["#pages", "0Calendar"], ["#pages", "0Chats"], ["#pages", "4,306Notes and the rest"], ["#entity", "12,757Facts"],
     ]);
     await both(page, "home");
     await holds.getByRole("link", { name: "Emails" }).click();

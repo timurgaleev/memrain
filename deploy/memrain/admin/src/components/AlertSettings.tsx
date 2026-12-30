@@ -25,7 +25,7 @@ const ALERTS: readonly Alert[] = [
   },
   { key: "MEMRAIN_ALERT_SOURCE_UNREAD", name: "Nobody can read some of the saved content", help: "Pages were saved from an account or an app, but no app may read them. What you marked private is left out." },
   { key: "MEMRAIN_ALERT_TELEGRAM_WEBHOOK", name: "The Telegram bot stops hearing messages", help: "This one is never sent to Telegram itself, so add another channel above to hear about it." },
-  { key: "MEMRAIN_ALERT_WEBHOOK_FAILING", name: "VoiceNotes recordings are not saved", levels: [{ key: "MEMRAIN_ALERT_WEBHOOK_FAILING_COUNT", before: "After", after: "failures in a row" }] },
+  { key: "MEMRAIN_ALERT_WEBHOOK_FAILING", name: "VoiceNotes meetings are not saved", levels: [{ key: "MEMRAIN_ALERT_WEBHOOK_FAILING_COUNT", before: "After", after: "failures in a row" }] },
 ];
 const KEEP: Level = { key: "MEMRAIN_NOTIFICATIONS_RETENTION_DAYS", before: "Keep closed notifications for", after: "days" };
 

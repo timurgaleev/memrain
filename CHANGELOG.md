@@ -48,6 +48,23 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.58.0] — 2026-12-30
+
+### Added
+
+- **One place for every meeting.** Library has a Meetings page: every recorded conversation, newest first by when it took place, with a small mark for what recorded it (VoiceNotes, Teams, Fireflies). Meetings recorded before are there too. Nothing was moved: addresses, links, history, facts and promises stay as they were.
+- **Search and lists can show meetings only.** `search`, `query` and `page_list` take `kind: "meeting"` or `kind: "other"`; the pages of a meeting list carry `held_at` and `recorded_by`. Search in the panel has the same choice.
+
+### Changed
+
+- **What VoiceNotes records is called a meeting everywhere**: Home, Library, page view, settings, notifications, docs. It was shown as notes or voice notes, one heading with what is sent to the Telegram bot.
+- **Notes sent to the Telegram bot have their own switch** for promises, `MEMRAIN_LOOPS_EXTRACT_TELEGRAM`, under Features. Until it is set it follows VoiceNotes' switch, so nothing starts or stops being read. Migration 278 adds it to the stored reading choices.
+- **A promise that two recordings of one meeting hold is listed once.** When VoiceNotes and Teams both recorded a call, a promise in the same words, to the same person and with the same date shows once in the list, in the digest and in the advice. The other is kept and comes back when the first one's page goes.
+
+### Fixed
+
+- **`get_recent_transcripts` no longer shows a remote caller the text of a page that is held back** for looking like junk or an attack; it gives the title and why, as `page_list` does.
+
 ## [0.57.2] — 2026-12-30
 
 ### Fixed

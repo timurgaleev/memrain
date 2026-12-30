@@ -17,12 +17,15 @@ const MAX_OFFSET = 100;
 export function SearchPage({ query, children }: { query: string | null; children?: ReactNode }) {
   const q = (query ?? "").trim();
   const [draft, setDraft] = useState(q);
+  const [meetings, setMeetings] = useState(false);
+  const kind = meetings ? { kind: "meeting" } : {};
   const [extra, setExtra] = useState<SearchHit[]>([]);
   const [more, setMore] = useState<{ status: "idle" | "loading" | "done" | "error"; error: string }>({ status: "idle", error: "" });
 
-  useEffect(() => { setDraft(q); setExtra([]); setMore({ status: "idle", error: "" }); }, [q]);
+  useEffect(() => { setDraft(q); }, [q]);
+  useEffect(() => { setExtra([]); setMore({ status: "idle", error: "" }); }, [q, meetings]);
 
-  const first = useAsync(async (signal) => parseSearch(await tool("search", { q, k: K }, signal)), [q], { enabled: q !== "" });
+  const first = useAsync(async (signal) => parseSearch(await tool("search", { q, k: K, ...kind }, signal)), [q, meetings], { enabled: q !== "" });
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -37,7 +40,7 @@ export function SearchPage({ query, children }: { query: string | null; children
     if (offset > MAX_OFFSET) return;
     setMore({ status: "loading", error: "" });
     try {
-      const r = parseSearch(await tool("search", { q, k: K, offset }));
+      const r = parseSearch(await tool("search", { q, k: K, offset, ...kind }));
       setExtra((prev) => [...prev, ...r.hits]);
       setMore({ status: r.hits.length < K ? "done" : "idle", error: "" });
     } catch (e) {
@@ -66,6 +69,9 @@ export function SearchPage({ query, children }: { query: string | null; children
         />
         <button className="btn btn-primary" type="submit" disabled={draft.trim() === ""}>Search</button>
       </form>
+      <label className="checkbox-label mt-2">
+        <input type="checkbox" checked={meetings} onChange={(e) => setMeetings(e.target.checked)} /> Only meetings
+      </label>
 
       {q === "" ? (
         <div className="empty-note">Type a word, a name or a question.</div>

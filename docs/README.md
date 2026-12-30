@@ -49,7 +49,7 @@ Every user-facing document, one line each. New here? Read
 | [connectors/SLACK.md](./connectors/SLACK.md) | Slack channels |
 | [connectors/FIREFLIES.md](./connectors/FIREFLIES.md) | Fireflies meeting transcripts |
 | [connectors/GITHUB.md](./connectors/GITHUB.md) | GitHub issues and pull requests, with a fine-grained token |
-| [connectors/VOICENOTES.md](./connectors/VOICENOTES.md) | VoiceNotes voice notes, by webhook |
+| [connectors/VOICENOTES.md](./connectors/VOICENOTES.md) | VoiceNotes meeting recordings, by webhook |
 | [connectors/TELEGRAM.md](./connectors/TELEGRAM.md) | Telegram bot: ask the brain, get notifications |
 | [connectors/LOOPS.md](./connectors/LOOPS.md) | Open loops: who is waiting on whom |
 | [connectors/NEW-SOURCE-RECIPE.md](./connectors/NEW-SOURCE-RECIPE.md) | Building a connector for a new source: pull, push or folder, the safety checklist, tests, review and rollout |

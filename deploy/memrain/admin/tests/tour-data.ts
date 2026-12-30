@@ -145,7 +145,7 @@ export function overviewRoute(path: string): Response | null {
       { id: "model_spend", label: "Spend", status: "measured", value: { usd: 4.12, calls: 910 } },
     ] });
     case "/admin/api/numbers": return Response.json({
-      types: [{ type: "connector-file", pages: 24352 }, { type: "connector-mail", pages: 7395 }, { type: "atom", pages: 3100 }, { type: "note", pages: 1204 }, { type: "connector-meeting", pages: 88 }, { type: null, pages: 2 }],
+      types: [{ type: "connector-file", pages: 24352 }, { type: "connector-mail", pages: 7395 }, { type: "atom", pages: 3100 }, { type: "note", pages: 1204 }, { type: "meeting", pages: 88 }, { type: null, pages: 2 }],
       total: 36141, facts: 12757,
     });
     case "/admin/api/stats": return Response.json({ connected_agents: 8, active_tokens: 11, active_api_keys: 4, requests_today: 182 });

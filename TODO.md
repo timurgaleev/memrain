@@ -66,6 +66,7 @@ These wait for a choice, not for code.
 
 - GitHub: reviews and comments on issues and pull requests are not read (`core/connectors/github.ts`).
 - GitHub: the command-line sync keeps no item rows, so it does not notice deletions; the connected account does (`core/connectors/github.ts`).
+- Slack huddles have no connection of their own: Slack gives apps the notes of a huddle, not its transcript, so a huddle becomes a meeting only when VoiceNotes records it (`core/connectors/slack/`).
 - Slack: an edit to an old reply, and a reply in a thread older than about 33 days, is not seen (`core/connectors/slack/adapter.ts`).
 - Outlook: the change feed covers the main calendar only; changes in other calendars come with their listing (`core/connectors/microsoft/calendar.ts`).
 - A run reads what is new before it goes on with a long listing. Should a provider serve that listing from an older snapshot, an item changed meanwhile shows its older state until the listing ends and the changes after it are read (`core/connectors/{google,microsoft}/{calendar,contacts}.ts`).

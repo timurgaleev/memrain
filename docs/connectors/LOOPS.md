@@ -147,7 +147,7 @@ Memrain set aside, where Bring back puts one back for good.
 
 #### How long a promise stays
 
-Work promised in a meeting or a voice note is usually followed up where the
+Work promised in a meeting is usually followed up where the
 brain does not look (a client's chat, a call), so a promise or decision read
 out of a page stays on the list only while the page was active in the last
 `MEMRAIN_LOOPS_FRESH_DAYS` days (default 7), or while its due date is ahead or
@@ -194,7 +194,7 @@ docker exec deploy-memrain-1 bun run src/cli.ts config set MEMRAIN_LOOPS_EXTRACT
 A conversation an earlier version read (cut in the middle, its speakers
 unknown) is read once more when it is older than `MEMRAIN_LOOPS_FRESH_DAYS`.
 
-#### Conversations: meetings, voice notes, chats
+#### Conversations: meetings, chats, Telegram notes
 
 Mail is read by default; each other kind of conversation has its own switch,
 off until turned on (on the same page, or `config set`):
@@ -202,8 +202,9 @@ off until turned on (on the same page, or `config set`):
 | Switch | Reads |
 |---|---|
 | `MEMRAIN_LOOPS_EXTRACT_MAIL` (on) | mail threads |
-| `MEMRAIN_LOOPS_EXTRACT_MEETINGS` | meeting transcripts a connector wrote (Fireflies, Teams transcripts) |
-| `MEMRAIN_LOOPS_EXTRACT_VOICE` | VoiceNotes recordings (`voicenotes/`) and notes sent to the Telegram bot (`telegram/`) |
+| `MEMRAIN_LOOPS_EXTRACT_VOICE` | meetings VoiceNotes recorded (`voicenotes/`) |
+| `MEMRAIN_LOOPS_EXTRACT_MEETINGS` | meetings from a connected account (Teams, Fireflies) |
+| `MEMRAIN_LOOPS_EXTRACT_TELEGRAM` (as `_VOICE` until set) | notes sent to the Telegram bot (`telegram/`) |
 | `MEMRAIN_LOOPS_EXTRACT_CHATS` | chat days a connector wrote (Teams, Slack) |
 | `MEMRAIN_LOOPS_EXTRACT_NOTES` | your own notes, and your imported chats with an AI assistant ([below](#notes-ai-chats-and-documents)) |
 | `MEMRAIN_LOOPS_EXTRACT_FILES` | documents of a connected drive that name you ([below](#notes-ai-chats-and-documents)) |
@@ -212,7 +213,7 @@ Nothing else is read: no transcript of a session an agent ran by itself, no
 page the brain wrote itself (`synthesis/`, `reflections/`, `patterns/`,
 `atoms/`), no diary (`life/`), no page copied in from another brain.
 
-From a meeting or a voice note the model names the action items you took on
+From a meeting the model names the action items you took on
 ("I'll send the offer by Friday", or a task given to you by name), promises
 others made to you, and decisions left open that wait on you; a due date is
 counted from the day of the conversation. Each item must quote a sentence of

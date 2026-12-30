@@ -579,6 +579,14 @@ A few that are easy to miss:
   retrieval limit and also applies to alias injection and query refinement.
   An unknown type produces `unknown_page_types` with available types in the
   caller's scope. Omit both filters to search the whole accessible corpus.
+- `search`, `query` and `page_list` accept `kind`: `meeting` is every meeting,
+  whatever recorded it, and `other` is every page that is not one. A meeting is
+  a recording from VoiceNotes, a Teams or Fireflies transcript (a long one
+  counts once), or a page of type `meeting`. It is worked out from the page and
+  stored nowhere, so it never decides who may read a page or how long it is
+  kept. `type` and `types` keep matching the exact stored type. A `page_list` of
+  meetings is ordered by when they took place unless `sort` is given, and each
+  row carries `held_at` and `recorded_by` (null: written by hand).
 - `search`, `query` and `page_list` accept `source_ids` to narrow the caller's
   source grant for that call. Omitting it keeps the full grant; `[]` reads
   nothing, `null` is invalid, and any forbidden source rejects the request

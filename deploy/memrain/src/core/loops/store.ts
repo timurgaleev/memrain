@@ -21,6 +21,7 @@ import { digestTimeZone } from "../digest/daemon.ts";
 import { detectCalendar, detectThread, LOOP_TYPES, type LoopSpec, type LoopSuppressions, type LoopType } from "./detect.ts";
 import { isLoopSignals, mergeThreadSignals, signalsActivityAt, type LoopSignals, type ThreadLoopSignals } from "./signals.ts";
 import { askablePromiseSql, closeStaleExtracted, staleCutoffs, staleLoopSql } from "./freshness.ts";
+import { andNotRepeatedSql } from "./repeats.ts";
 import { mailTurns, promisedSentence, sameSentence } from "./mail-attribution.ts";
 
 export type LoopStatus = "open" | "done" | "dropped" | "stale";
@@ -338,6 +339,8 @@ export interface ListLoopsOptions {
   status?: LoopStatus | "all";
   loopType?: LoopType;
   limit?: number;
+  /** Anybody but the owner: a promise is never left out for one on a page closed to them. */
+  remote?: boolean;
 }
 
 /**
@@ -370,7 +373,7 @@ export async function listLoops(engine: Engine, scope: SourceScope, opts: ListLo
     `SELECT l.id, l.source_id, l.loop_type, l.status, l.kind, l.summary, l.counterparty_label, l.page_slug,
             l.due_at, l.opened_at, l.last_activity_at, l.closed_at, l.closed_by, l.reply_check, l.reply_check_reason, ${snoozedSql("l.")}
        FROM open_loops l LEFT JOIN pages p ON p.slug = l.page_slug
-      WHERE ${where.join(" AND ")}${scoped}${loopFolderSql("l")}
+      WHERE ${where.join(" AND ")}${scoped}${loopFolderSql("l")}${andNotRepeatedSql("l", "p", scope, params, opts.remote === true)}
       ORDER BY l.last_activity_at DESC, l.id DESC
       LIMIT ${limit}`,
     params,
@@ -494,7 +497,7 @@ export async function digestLoops(
          FROM open_loops l LEFT JOIN pages p ON p.slug = l.page_slug LEFT JOIN loop_threads t ON t.page_slug = l.page_slug
         WHERE l.status = 'open' AND l.loop_type = ANY($1::text[]) AND (l.page_slug IS NULL OR p.deleted_at IS NULL)
           AND NOT ${postponedSql("l.")} AND (NOT ${stale} OR ${askHere})
-          AND (l.loop_type <> 'commitment_owed_by_me' OR l.detector <> 'llm_extract' OR l.counterparty_label IS NOT NULL OR l.due_at IS NOT NULL OR l.kept_at IS NOT NULL)${opts.excludeDiary ? ` AND ${notDiaryPageSql("p")}` : ""}${andSourceScope("l.source_id", scope, params)}${own}${andFolderSlug("l.source_id", "l.page_slug")}${andFolderPage("l.page_slug")}${andFolderRow("fact", "l.fact_id")}
+          AND (l.loop_type <> 'commitment_owed_by_me' OR l.detector <> 'llm_extract' OR l.counterparty_label IS NOT NULL OR l.due_at IS NOT NULL OR l.kept_at IS NOT NULL)${opts.excludeDiary ? ` AND ${notDiaryPageSql("p")}` : ""}${andSourceScope("l.source_id", scope, params)}${own}${andFolderSlug("l.source_id", "l.page_slug")}${andFolderPage("l.page_slug")}${andFolderRow("fact", "l.fact_id")}${andNotRepeatedSql("l", "p", scope, params, opts.excludeDiary === true)}
          ) y
      ) x
      WHERE (x.rn > $3 AND x.rn <= $4) OR (x.remind AND $3 = 0)

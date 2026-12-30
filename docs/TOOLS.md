@@ -210,6 +210,7 @@ Ranked vector+keyword chunks, paths and titles. Language/symbol/date/type/slug-p
 |---|---|---|---|
 | `source_ids` | string[] | no | ≤100 exact source IDs within your grant (omitted: whole grant). [] reads nothing; a forbidden ID refuses. |
 | `types` | string[] | no | ≤20 lower-case page types; matches live pages and their mirrors/file twins, never non-page documents. Empty: no filter. |
+| `kind` | string (one of `meeting`, `other`) | no | meeting: every meeting, whatever recorded it (VoiceNotes, Teams, Fireflies, by hand); other: the rest. |
 | `slug_prefix` | string | no | Literal canonical slug prefix (e.g. projects/x/), no wildcards; applied before limits. |
 | `q` | string | yes | Natural-language query. -word or -"a phrase" drops rows whose title or text holds it. |
 | `k` | integer (1–100) | no | Number of hits to return. Default 20. |
@@ -285,6 +286,7 @@ List pages; sort defaults to updated_desc (newest first). tag is normalized; sin
 |---|---|---|---|
 | `source_ids` | string[] | no | ≤100 exact source IDs within your grant (omitted: whole grant). [] reads nothing; a forbidden ID refuses. |
 | `type` | string | no |  |
+| `kind` | string (one of `meeting`, `other`) | no | meeting: every meeting, whatever recorded it, newest meeting first, with held_at and recorded_by; other: the rest. |
 | `since` | string | no |  |
 | `tag` | string | no | Filter to pages carrying this tag. |
 | `sort` | string (one of `updated_desc`, `updated_asc`, `created_desc`, `slug`) | no |  |
@@ -748,6 +750,7 @@ Hybrid retrieval with detail, salience/recency, date/code filters, offset and ad
 |---|---|---|---|
 | `source_ids` | string[] | no | ≤100 exact source IDs within your grant (omitted: whole grant). [] reads nothing; a forbidden ID refuses. |
 | `types` | string[] | no | ≤20 lower-case page types; matches live pages and their mirrors/file twins, never non-page documents. Empty: no filter. |
+| `kind` | string (one of `meeting`, `other`) | no | meeting: every meeting, whatever recorded it (VoiceNotes, Teams, Fireflies, by hand); other: the rest. |
 | `slug_prefix` | string | no | Literal canonical slug prefix (e.g. projects/x/), no wildcards; applied before limits. |
 | `q` | string | yes | Natural-language query. -word or -"a phrase" drops rows whose title or text holds it. |
 | `k` | integer (1–100) | no | Number of hits to return. Default 20; without refine, token_budget and no k uses up to 100 candidates. |

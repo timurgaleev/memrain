@@ -110,8 +110,9 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
         items: [
           { key: "MEMRAIN_LOOPS_EXTRACT", name: "Promises and follow-ups", gated: true, price: (c) => `Up to ${c("MEMRAIN_DAEMON_LOOPS_EXTRACT_MAX_USD_PER_DAY", "0.50")} a day` },
           { key: "MEMRAIN_LOOPS_EXTRACT_MAIL", name: "Mail", help: "Mail from shops, banks, delivery services and other automatic senders adds nothing to the list. Mail older than 30 days is read only when you wrote in the thread." },
-          { key: "MEMRAIN_LOOPS_EXTRACT_MEETINGS", name: "Meetings", help: "Transcripts from Fireflies and Teams." },
-          { key: "MEMRAIN_LOOPS_EXTRACT_VOICE", name: "Voice notes and Telegram notes", help: "Recordings, and notes you send to your Telegram bot." },
+          { key: "MEMRAIN_LOOPS_EXTRACT_VOICE", name: "Meetings from VoiceNotes", help: "Everything VoiceNotes records: calls in Zoom, Teams, Google Meet and Slack, and meetings in person." },
+          { key: "MEMRAIN_LOOPS_EXTRACT_MEETINGS", name: "Meetings from Teams and Fireflies", help: "Transcripts from a connected account." },
+          { key: "MEMRAIN_LOOPS_EXTRACT_TELEGRAM", name: "Telegram notes", help: "What you send to your Telegram bot. Goes with VoiceNotes until it is set here." },
           { key: "MEMRAIN_LOOPS_EXTRACT_CHATS", name: "Chats", help: "Slack and Teams, one day at a time." },
           {
             key: "MEMRAIN_LOOPS_EXTRACT_NOTES", name: "Notes and AI chats",
@@ -228,7 +229,7 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
           { key: "MEMRAIN_ALERT_DISK_LOW", name: "Disk space runs low" },
           { key: "MEMRAIN_ALERT_SOURCE_UNREAD", name: "A source nobody can read" },
           { key: "MEMRAIN_ALERT_TELEGRAM_WEBHOOK", name: "The Telegram bot receives nothing" },
-          { key: "MEMRAIN_ALERT_WEBHOOK_FAILING", name: "Voice notes no longer arrive" },
+          { key: "MEMRAIN_ALERT_WEBHOOK_FAILING", name: "VoiceNotes meetings no longer arrive" },
         ],
       }),
       feature("oauth-approval", { items: [{ key: "MEMRAIN_OAUTH_REQUIRE_LOGIN" }] }),

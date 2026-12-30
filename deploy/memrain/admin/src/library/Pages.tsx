@@ -3,7 +3,7 @@ import { tool } from "../api.ts";
 import { useDebounced, useNow, usePagedList } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
 import { fmtAgo, fmtInt } from "../lib/format.ts";
-import { typeName, typeNames, type Numbers } from "../lib/page-types.ts";
+import { pageName, typeFilter, typeNames, type Numbers } from "../lib/page-types.ts";
 import { parsePageList } from "../lib/tool-result.ts";
 import { buildHash } from "../lib/route.ts";
 import { PageIntro } from "../components/PageIntro.tsx";
@@ -34,9 +34,8 @@ export function PagesPage({ numbers, only }: { numbers?: Numbers | null; only?: 
   const dTag = useDebounced(tag.trim(), 300);
 
   const list = usePagedList(async (cursor, limit, signal) => {
-    const args: Record<string, unknown> = { sort, limit };
+    const args: Record<string, unknown> = { sort, limit, ...typeFilter(dType) };
     if (cursor) args.cursor = cursor;
-    if (dType) args.type = dType;
     if (dTag) args.tag = dTag;
     if (since) args.since = new Date(Date.now() - Number(since) * 86_400_000).toISOString();
     const d = await tool("page_list", args, signal ?? undefined);
@@ -95,7 +94,7 @@ export function PagesPage({ numbers, only }: { numbers?: Numbers | null; only?: 
                           {r.title && <span className="mono muted cell-sub">{r.slug}</span>}
                         </a>
                       </th>
-                      <td data-label="Type"><span title={r.type ?? undefined}>{typeName(r.type)}</span></td>
+                      <td data-label="Type"><span title={r.type ?? undefined}>{pageName(r)}</span></td>
                       <td data-label="Updated" className="muted" title={r.updated_at ?? undefined}>{fmtAgo(r.updated_at, now)}</td>
                     </tr>
                   ))}

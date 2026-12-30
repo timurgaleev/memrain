@@ -39,6 +39,7 @@ export const NAV: readonly NavItem[] = [
     label: "Library",
     tabs: [
       { name: "search", label: "Search" },
+      { name: "meetings", label: "Meetings" },
       { name: "pages", label: "Pages", also: ["page", "entity"] },
       { name: "graph", label: "Graph" },
       { name: "timeline", label: "Timeline" },

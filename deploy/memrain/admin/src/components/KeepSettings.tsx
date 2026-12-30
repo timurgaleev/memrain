@@ -10,7 +10,7 @@ const KEEPS: readonly Keep[] = [
   { key: "MEMRAIN_CONNECTOR_RETENTION_DAYS_MAIL", name: "Mail", what: "mail", forever: "Forever" },
   { key: "MEMRAIN_CONNECTOR_RETENTION_DAYS_CHAT", name: "Chats from connected apps", what: "chats", forever: "Forever" },
   { key: "MEMRAIN_CONNECTOR_RETENTION_DAYS_CALENDAR", name: "Calendar events", what: "calendar events", forever: "Forever" },
-  { key: "MEMRAIN_CONNECTOR_RETENTION_DAYS_MEETING", name: "Meeting recordings", what: "meetings", forever: "Forever" },
+  { key: "MEMRAIN_CONNECTOR_RETENTION_DAYS_MEETING", name: "Meetings from connected accounts", what: "meetings", forever: "Forever" },
   { key: "MEMRAIN_CONNECTOR_RETENTION_DAYS_FILE", name: "Files", what: "files", forever: "As long as the file exists" },
   { key: "MEMRAIN_CHAT_RETENTION_DAYS", name: "Questions asked in Ask", what: "questions and answers", forever: "Forever" },
 ];
@@ -29,7 +29,7 @@ export function KeepSettings() {
       title="How long we keep things"
       help={<>
         Counted from the last time a mail thread, event or file changed. After that Memrain deletes its own copy; the original in the
-        account stays. A page you edited yourself is never deleted this way. An account may have its own time, which wins over
+        account stays. A page you edited yourself is never deleted this way, and neither is a meeting VoiceNotes recorded. An account may have its own time, which wins over
         this one. <a className="info-link" href={advancedHref("RETENTION_DAYS")}>All settings for this</a>
       </>}
       settings={settings}

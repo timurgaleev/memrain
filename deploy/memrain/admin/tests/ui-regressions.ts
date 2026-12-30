@@ -55,6 +55,12 @@ const GRANT = {
   federated_read: ["default"], bound_slug_prefixes: null, tenant_mode: "client", scopes: ["read", "write"],
   tool_surface: "starter", budget_usd_per_day: 2, min_trust: "member",
 };
+/** Every meeting, whatever recorded it, as page_list answers `kind: "meeting"`. */
+const MEETINGS = [
+  { slug: "voicenotes/2026-11-09-a1", title: "Harbour office: lease and moving dates", type: "note", source_id: "default", updated_at: "2026-11-09T11:10:00Z", held_at: "2026-11-09 11:00:00+00", recorded_by: "voicenotes" },
+  { slug: "meeting/teams/2026-11-09-b2", title: "Weekly planning", type: "connector-meeting", source_id: "default", updated_at: "2026-11-09T09:40:00Z", held_at: "2026-11-09 08:30:00+00", recorded_by: "teams_transcripts" },
+  { slug: "meetings/2026-11-05-kickoff", title: "Harbour kickoff", type: "meeting", source_id: "default", updated_at: "2026-11-06T10:00:00Z", held_at: "2026-11-05 00:00:00+00", recorded_by: null },
+];
 // A source name that would run script if the editor rendered it as HTML.
 const HOSTILE_SOURCE = "<img src=x onerror=alert(1)>";
 const GRANT_FIELD: Record<string, string> = {
@@ -92,7 +98,7 @@ const featureRows = () => [
   settingRow({ key: "MEMRAIN_QUIET_HOURS", label: "Quiet hours", type: "string", default: "06:00-08:00", domain: "cycle", apply: "live" }),
   settingRow({ key: "MEMRAIN_LOOPS_EXTRACT", label: "Promises and follow-ups", default: "off (=1 on)", domain: "facts", risk: "step_up", paid: true }),
   settingRow({ key: "MEMRAIN_LOOPS_EXTRACT_MAIL", label: "Promises and follow-ups: mail", default: "on (=0 off)", domain: "facts" }),
-  ...["MEETINGS", "VOICE", "CHATS", "NOTES", "FILES"].map((k) => settingRow({ key: `MEMRAIN_LOOPS_EXTRACT_${k}`, label: `Promises and follow-ups: ${k}`, default: "off (=1 on)", domain: "facts" })),
+  ...["MEETINGS", "VOICE", "TELEGRAM", "CHATS", "NOTES", "FILES"].map((k) => settingRow({ key: `MEMRAIN_LOOPS_EXTRACT_${k}`, label: `Promises and follow-ups: ${k}`, default: "off (=1 on)", domain: "facts" })),
   settingRow({ key: "MEMRAIN_LOOPS_EXTRACT_DAYS", label: "How far back to look for promises (days)", type: "int", default: "30", domain: "facts" }),
   settingRow({ key: "MEMRAIN_LOOPS_FRESH_DAYS", label: "Keep promises on the list for (days)", type: "int", default: "7", domain: "facts" }),
   settingRow({ key: "MEMRAIN_CONNECTOR_PRIVATE_SENDERS", label: "Private senders", type: "string", default: "unset", domain: "connectors", value: "doctor@example.test @bank.example.test", origin: "db", dbValue: "doctor@example.test @bank.example.test" }),
@@ -336,7 +342,7 @@ const server = Bun.serve({
           { chunkId: 2, sourcePath: "page://drive/plan", title: "Delivery plan", content: "Delivery plan for the season.", source_url: "https://docs.google.com/document/d/1/edit" },
           { chunkId: 3, sourcePath: "page://notes/delivery", title: "Delivery notes", content: "Own notes on the delivery." },
         ] }; break;
-        case "page_list": data = { pages: [] }; break;
+        case "page_list": data = { pages: args.kind === "meeting" ? MEETINGS.filter((m) => m.slug.startsWith(String(args.slug_prefix ?? ""))) : [] }; break;
         case "chronicle_since":
           sinceAsked.push(String(args.since));
           data = { events: [
@@ -2746,7 +2752,7 @@ try {
         if (item.kind !== "choice") assert.equal(await control.getAttribute("aria-pressed"), wasOn ? "false" : "true");
       }
     }
-    assert.equal(clicked, 35, "every switch the fixture can flip was tried");
+    assert.equal(clicked, 36, "every switch the fixture can flip was tried");
   }, { before: () => { resetSettings(true, true); automation.reset(scenario()); } });
   await check("Features: switching the digest off first says Today's priorities stop too, and a no changes nothing", "features&tour=1", async (page) => {
     const button = featureCard(page, "Morning digest").getByRole("button", { name: "Morning digest", exact: true });
@@ -3093,7 +3099,7 @@ try {
       ["activity", "System", "Status", "Status"], ["status", "System", "Status", "Status"], ["system", "System", "Status", "Status"],
       ["notifications/2", "System", "Problems", "Problems"], ["problems", "System", "Problems", "Problems"],
       ["office", "System", "Office", "Office"], ["search", "Library", "Search", "Search"], ["library", "Library", "Search", "Search"],
-      ["pages", "Library", "Pages", "Pages"], ["page/notes%2Fhistory", "Library", "Pages", null],
+      ["meetings", "Library", "Meetings", "Meetings"], ["pages", "Library", "Pages", "Pages"], ["page/notes%2Fhistory", "Library", "Pages", null],
       ["graph", "Library", "Graph", "Graph"], ["timeline", "Library", "Timeline", "Timeline"], ["ask", "Ask", null, null],
       ["collections", "Who can read what", "Who can read what", "Who can read what"], ["access", "Who can read what", "Rules", "Rules"],
       ["people", "Who can read what", "Rules", "Rules"], ["sharing", "Who can read what", "Rules", "Rules"],

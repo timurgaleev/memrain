@@ -17,7 +17,7 @@ const NAMES: Record<string, string> = {
   subagent: "Helper run",
   telegram_update: "Answer a Telegram message",
   transcripts_ingest: "Read a conversation",
-  webhook_voicenotes: "Save a VoiceNotes recording",
+  webhook_voicenotes: "Save a VoiceNotes meeting",
   // What paid calls are for
   agent: "Helper run",
   chat: "Ask",

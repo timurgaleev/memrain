@@ -186,7 +186,7 @@ function Holds() {
         {(n) => (
           <>
             <ul className="metrics holds">
-              {groupNumbers(n).map((g) => <Held key={g.title} href={buildHash({ name: "pages", param: g.only })} count={g.pages} title={g.title} />)}
+              {groupNumbers(n).map((g) => <Held key={g.title} href={g.only === "meeting" ? "#meetings" : buildHash({ name: "pages", param: g.only })} count={g.pages} title={g.title} />)}
               <Held href="#entity" count={n.facts} title="Facts" />
             </ul>
             <p className="muted small">{plural(n.total, "page", "pages")} in all.</p>

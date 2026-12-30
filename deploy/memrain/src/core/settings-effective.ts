@@ -159,7 +159,11 @@ export function resolveEffectiveSettings(
     const def = settingDef(k);
     if (def) defs.push(def);
   }
-  return defs.map((d) => resolveOne(d, realEnv, winners, bootApplied));
+  const out = defs.map((d) => resolveOne(d, realEnv, winners, bootApplied));
+  // Telegram follows the VoiceNotes switch until it has its own (loops/conversations.ts): show what is read.
+  const [voice, telegram] = ["VOICE", "TELEGRAM"].map((k) => out.find((s) => s.key === `MEMRAIN_LOOPS_EXTRACT_${k}`));
+  if (voice && telegram?.origin === "default") telegram.value = voice.value;
+  return out;
 }
 
 /** Every stored knob row under either brand prefix, with its revision; throws when they cannot be read. */

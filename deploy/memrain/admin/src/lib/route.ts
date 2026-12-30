@@ -3,7 +3,7 @@
 
 export type RouteName =
   | "login" | "overview" | "ask" | "office" | "search" | "pages" | "page" | "entity" | "graph"
-  | "timeline" | "spend" | "agents" | "log" | "jobs" | "calibration" | "glossary" | "setup"
+  | "meetings" | "timeline" | "spend" | "agents" | "log" | "jobs" | "calibration" | "glossary" | "setup"
   | "enroll" | "security" | "notifications" | "connections" | "autonomy" | "approvals" | "labelling"
   | "access" | "collections" | "features" | "settings" | "activity" | "digest" | "me"
   | "services";
@@ -13,7 +13,7 @@ export interface Route { name: RouteName; param: string | null; quote?: string }
 
 export const ROUTE_NAMES: ReadonlySet<RouteName> = new Set<RouteName>([
   "login", "overview", "ask", "office", "search", "pages", "page", "entity", "graph",
-  "timeline", "spend", "agents", "log", "jobs", "calibration", "glossary", "setup",
+  "meetings", "timeline", "spend", "agents", "log", "jobs", "calibration", "glossary", "setup",
   "enroll", "security", "notifications", "connections", "autonomy", "approvals", "labelling",
   "access", "collections", "features", "settings", "activity", "digest", "me",
   "services",

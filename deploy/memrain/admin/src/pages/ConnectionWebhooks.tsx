@@ -16,7 +16,7 @@ import {
 
 const LABELS: Record<string, string> = { voicenotes: "VoiceNotes" };
 
-/** One card per service that sends notes to an address of ours: make, replace or stop it. */
+/** One card per service that sends recordings to an address of ours: make, replace or stop it. */
 export function WebhooksSection({ onDone, onError }: { onDone: (message: string) => void; onError: (e: unknown) => void }) {
   const report = useAsync<WebhooksReport>(() => automationApi.webhooks(), []);
   if (report.error) return <section className="panel"><p className="error-text" role="alert">The VoiceNotes link could not be loaded. Reload the page to try again.</p></section>;
@@ -82,7 +82,7 @@ function WebhookCard({ status: w, sources, preferred, overlapMinutes, onChanged,
   const revoke = () => run(async () => {
     await automationApi.revokeWebhook(w.integration);
     setShown(null);
-    onDone(`${name} link stopped. Notes sent to it are refused from now on.`);
+    onDone(`${name} link stopped. Meetings sent to it are refused from now on.`);
   });
 
   return (
@@ -91,17 +91,17 @@ function WebhookCard({ status: w, sources, preferred, overlapMinutes, onChanged,
         <span className="label-row">
           <h3 className="panel-title" id={`${fieldId}-title`}>{name}</h3>
           <InfoTip label={`the ${name} link`}>
-            {name} posts each new or changed note to this address, and Memrain saves it as a page.
+            {name} posts each meeting it records to this address, and Memrain saves it as a page.
           </InfoTip>
         </span>
         {w.state === "active" && <span className="badge badge-read">Link on</span>}
         {w.state === "revoked" && <span className="badge">Stopped</span>}
       </div>
-      <p className="hint">Whoever has the link can add notes, so treat it like a password.</p>
+      <p className="hint">Whoever has the link can add recordings, so treat it like a password.</p>
       {w.state === "active" ? (
         <p className="hint">
           Saves into {w.source_id}. Created {fmtAgo(w.created_at, now)}
-          {w.rotated_at ? `, replaced ${fmtAgo(w.rotated_at, now)}` : ""}; last note {w.last_used_at ? fmtAgo(w.last_used_at, now) : "never"}.
+          {w.rotated_at ? `, replaced ${fmtAgo(w.rotated_at, now)}` : ""}; last recording {w.last_used_at ? fmtAgo(w.last_used_at, now) : "never"}.
           {w.previous_valid_until ? ` The old link works until ${fmtTime(w.previous_valid_until)}.` : ""}
         </p>
       ) : null}
@@ -111,7 +111,7 @@ function WebhookCard({ status: w, sources, preferred, overlapMinutes, onChanged,
           <div className="field connect-source">
             <span className="label-row">
               <label htmlFor={fieldId}>Save into</label>
-              <InfoTip label="where notes go" textId={`${fieldId}-hint`}>The source the notes are saved in decides who can read them.</InfoTip>
+              <InfoTip label="where meetings go" textId={`${fieldId}-hint`}>The source the meetings are saved in decides who can read them.</InfoTip>
             </span>
             <select id={fieldId} value={chosen} disabled={ids.length === 0} aria-describedby={`${fieldId}-hint`} onChange={(e) => setSourceId(e.target.value)}>
               {ids.length === 0 && <option value="">No source of your own</option>}
@@ -149,11 +149,11 @@ function WebhookCard({ status: w, sources, preferred, overlapMinutes, onChanged,
 /** The latest events' outcomes: a request the URL took is not a filed note until its job says so. */
 function VoicenotesEvents({ now }: { now: number }) {
   const events = useAsync<{ events: VoicenotesEventView[] }>(() => automationApi.voicenotesEvents(), [], { intervalMs: 30_000 });
-  if (events.error) return <p className="hint">The latest notes could not be loaded.</p>;
+  if (events.error) return <p className="hint">The latest recordings could not be loaded.</p>;
   const list = events.data?.events ?? [];
-  if (list.length === 0) return <p className="hint">No note yet. Record one and it shows here once it is filed.</p>;
+  if (list.length === 0) return <p className="hint">No recording yet. Make one and it shows here once it is filed.</p>;
   return (
-    <ul className="account-list" aria-label="Latest VoiceNotes notes">
+    <ul className="account-list" aria-label="Latest VoiceNotes recordings">
       {list.slice(0, 5).map((e) => {
         const line = voicenotesEventLine(e);
         return (

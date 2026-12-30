@@ -32,7 +32,7 @@ language it is written in. It reads only your own sources and never a page kept 
 AI. It costs about $0.10 a day, at most the daily limit of $1
 (`MEMRAIN_DAEMON_DIGEST_ADVICE_MAX_USD_PER_DAY`).
 
-**Still open?** A promise read out of a meeting, a voice note or a chat that
+**Still open?** A promise read out of a meeting or a chat that
 nobody mentioned for a week is not dropped without a word. When it names a
 person or a date and is at most 14 days old, the digest asks about it once, the
 oldest first: one a day when the list is full, up to three when there is room. Press Done, No need or Later;

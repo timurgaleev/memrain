@@ -39,7 +39,7 @@ const OPS: MemberActor = { actor: "ops", via: "cli" };
 const MARK = "mark@studio.example";
 const CTX: ConnectorContext = { service: "fireflies", accountLabel: MARK };
 const MEET = "meet";
-const ALL = ["mail", "meeting", "voice", "chat"] as const;
+const ALL = ["mail", "meeting", "voice", "telegram", "chat"] as const;
 const DAY = 86_400_000;
 
 // Russian fixtures as escapes (the scrub audit refuses literal Cyrillic).
@@ -282,7 +282,10 @@ describe("conversation turns and attribution", () => {
 
   it("reads mail only until a conversation kind is switched on", () => {
     expect(loopsExtractKinds({})).toEqual(["mail"]);
-    expect(loopsExtractKinds({ MEMRAIN_LOOPS_EXTRACT_MAIL: "0", MEMRAIN_LOOPS_EXTRACT_MEETINGS: "1", MEMRAIN_LOOPS_EXTRACT_VOICE: "1" })).toEqual(["meeting", "voice"]);
+    expect(loopsExtractKinds({ MEMRAIN_LOOPS_EXTRACT_MAIL: "0", MEMRAIN_LOOPS_EXTRACT_MEETINGS: "1", MEMRAIN_LOOPS_EXTRACT_VOICE: "1" })).toEqual(["meeting", "voice", "telegram"]);
+    // Telegram notes were read on VoiceNotes' switch before they had their own: unset, they still are.
+    expect(loopsExtractKinds({ MEMRAIN_LOOPS_EXTRACT_MAIL: "0", MEMRAIN_LOOPS_EXTRACT_VOICE: "1", MEMRAIN_LOOPS_EXTRACT_TELEGRAM: "0" })).toEqual(["voice"]);
+    expect(loopsExtractKinds({ MEMRAIN_LOOPS_EXTRACT_MAIL: "0", MEMRAIN_LOOPS_EXTRACT_TELEGRAM: "1" })).toEqual(["telegram"]);
   });
 });
 

@@ -55,9 +55,10 @@ import { asks, LANGUAGE_PROMPT } from "./language.ts";
 import { LEFT_OUT_KEPT } from "../connectors/sync-store.ts";
 import { notSynthesizedPageSql } from "../page-index.ts";
 
-export type ExtractKind = "mail" | "meeting" | "voice" | "chat" | "note" | "file";
-export const EXTRACT_KINDS: readonly ExtractKind[] = ["mail", "meeting", "voice", "chat", "note", "file"];
-/** The page kinds a conversation row carries: a voice switch covers voice notes and Telegram notes. */
+/** `voice`: meetings VoiceNotes recorded; `meeting`: transcripts a connector wrote; `telegram`: notes sent to the bot. */
+export type ExtractKind = "mail" | "meeting" | "voice" | "telegram" | "chat" | "note" | "file";
+export const EXTRACT_KINDS: readonly ExtractKind[] = ["mail", "meeting", "voice", "telegram", "chat", "note", "file"];
+/** The page kinds a conversation row carries. */
 export type ConversationPageKind = "meeting" | "chat" | "voicenote" | "telegram" | WrittenPageKind;
 /** The page kinds written.ts reads: a note, a chat with an AI assistant, a document. */
 export type WrittenPageKind = "note" | "assistant" | "file";
@@ -67,6 +68,7 @@ export const LOOPS_EXTRACT_KIND_KEYS: Readonly<Record<ExtractKind, string>> = {
   mail: "MEMRAIN_LOOPS_EXTRACT_MAIL",
   meeting: "MEMRAIN_LOOPS_EXTRACT_MEETINGS",
   voice: "MEMRAIN_LOOPS_EXTRACT_VOICE",
+  telegram: "MEMRAIN_LOOPS_EXTRACT_TELEGRAM",
   chat: "MEMRAIN_LOOPS_EXTRACT_CHATS",
   note: "MEMRAIN_LOOPS_EXTRACT_NOTES",
   file: "MEMRAIN_LOOPS_EXTRACT_FILES",
@@ -79,9 +81,10 @@ function flag(raw: string | undefined, fallback: boolean): boolean {
   return fallback;
 }
 
-/** The kinds the extractor reads, by their switches. */
+/** The kinds the extractor reads, by their switches. One switch covered VoiceNotes and Telegram before: Telegram follows it until it has its own. */
 export function loopsExtractKinds(env: NodeJS.ProcessEnv = process.env): ExtractKind[] {
-  return EXTRACT_KINDS.filter((k) => flag(env[LOOPS_EXTRACT_KIND_KEYS[k]], k === "mail"));
+  const on = (k: ExtractKind): boolean => flag(env[LOOPS_EXTRACT_KIND_KEYS[k]], k === "mail" || (k === "telegram" && on("voice")));
+  return EXTRACT_KINDS.filter(on);
 }
 
 export function isExtractKind(v: unknown): v is ExtractKind {
@@ -123,7 +126,7 @@ export function conversationKindSql(p: string, k: Exclude<ExtractKind, "mail">):
   if (k === "chat") return `(${p}.type = 'connector-chat' AND ${connectorItem(p)})`;
   if (k === "note") return `(${ownNoteSql(p)} OR ${assistantChatSql(p)})`;
   if (k === "file") return documentSql(p);
-  return `(${isNote(p)} AND (${p}.slug LIKE 'voicenotes/%' OR ${p}.slug LIKE 'telegram/%'))`;
+  return `(${isNote(p)} AND ${p}.slug LIKE '${k === "voice" ? "voicenotes" : "telegram"}/%')`;
 }
 
 /** SQL: the page kind of conversation page `p`. */

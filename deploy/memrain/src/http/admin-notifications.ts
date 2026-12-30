@@ -63,7 +63,7 @@ const HINTS: Record<NotificationKind, string> = {
   provider_access_open: "Memrain could not end an access at this provider itself. The command memrain connectors revocations lists it with the step to take: remove that app in the account's security settings at the provider, then mark it done (memrain connectors revocations clear <id>).",
   email_bouncing: "The mail server refused the morning digest for this address three times, so it is no longer sent there. Check the address in My settings, then switch it on again.",
   access_ending: "The provider ends access to this account soon, or already has. Reconnect it on Connected accounts, or paste a new token for GitHub. Disconnect it if you no longer need it.",
-  webhook_failing: "The last VoiceNotes recordings could not be saved. Tasks says why, under Runs that failed or wait.",
+  webhook_failing: "The last meetings VoiceNotes sent could not be saved. Tasks says why, under Runs that failed or wait.",
   connector_stalled: "This account has not been read to the end for longer than it should. Reconnect it or try again on Connected accounts.",
   telegram_webhook_lost: "Telegram does not deliver messages to Memrain. Connect the bot again on Services. This is never sent through Telegram itself.",
   jobs_failing: "Many runs failed in the last hour. Tasks shows which ones and why, under Runs that failed or wait.",

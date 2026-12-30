@@ -39,6 +39,7 @@ import { detectInstructionLike } from "../write-gate.ts";
 import { Storage } from "../storage.ts";
 import { hybridSearch, type SearchHit } from "../search/hybrid.ts";
 import { slugCandidatesForPath } from "../search/page-slug.ts";
+import { andNotRepeatedSql } from "../loops/repeats.ts";
 import { adviceReopensSql, loopFolderSql, notDiaryPageSql, ownSourceSql, postponedSql, reopenForAdvice } from "../loops/store.ts";
 import { EVENT_AT_SQL, gatherJudgeContext, renderContext, type JudgeLoop, type JudgeReader } from "../loops/judge-context.ts";
 import { dayEvents, type DayEvent } from "./content.ts";
@@ -89,6 +90,7 @@ async function readLoops(engine: Engine, actor: Actor, memberId: string | null, 
   const params: unknown[] = [PICKABLE, addDays(day, -ADVICE_LOOKBACK_DAYS), addDays(day, -ENDED_DAYS)];
   const reader = { member: memberId, ownerMember: memberId === null ? await ownerMemberId(engine) : null };
   const ended = `(l.status = 'done' OR l.closed_by IN ('owner', 'owner_not_needed', 'muted'))`;
+  const readable = (page: string): string => advicePageSql(page, actor.access.remote);
   const r = await engine.query<Row & { id: unknown; at: unknown }>(
     `SELECT l.id, l.source_id, l.loop_type, l.status, l.page_slug, l.thread_ref, l.counterparty_label, l.counterparty_key, l.summary,
             left(l.evidence->0->>'quote', 180) AS quote, to_char(l.due_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS due,
@@ -99,7 +101,7 @@ async function readLoops(engine: Engine, actor: Actor, memberId: string | null, 
         AND ((l.loop_type = ANY($1::text[]) AND ((l.status = 'open' AND NOT ${postponedSql("l.")}) OR ${adviceReopensSql("l.")}))
              OR (l.loop_type = 'commitment_owed_to_me' AND l.status = 'open')
              OR (l.loop_type IN ('commitment_owed_by_me', 'decision_pending') AND ${ended} AND l.closed_at >= $3::date))
-        AND ${advicePageSql("p", actor.access.remote)} AND ${ownSourceSql("l.source_id", reader, params)}${andSourceScope("l.source_id", actor.writeScope, params)}${loopFolderSql("l")}
+        AND ${readable("p")} AND ${ownSourceSql("l.source_id", reader, params)}${andSourceScope("l.source_id", actor.writeScope, params)}${loopFolderSql("l")}${andNotRepeatedSql("l", "p", actor.writeScope, params, actor.access.remote, (page) => ` AND ${readable(page)}`)}
       ORDER BY l.last_activity_at DESC, l.id DESC
       LIMIT ${ROWS}`,
     params,

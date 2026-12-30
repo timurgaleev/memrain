@@ -30,6 +30,7 @@ import { hitProvenance, type SearchProvenance } from "./hit-provenance.ts";
 import { withSearchSlot } from "../pool-budget.ts";
 import type { Storage } from "../storage.ts";
 import { isOperationError } from "../operation-error.ts";
+import type { PageKind } from "../meetings.ts";
 import type { SourceKind } from "../sources.ts";
 import { embedText } from "../embedding.ts";
 import { isStatementTimeoutError } from "../retry.ts";
@@ -333,6 +334,7 @@ export interface SearchOptions {
   /** Filter to chunks of a given source language (chunks.language, e.g. "typescript"). */
   types?: readonly string[];
   slugPrefix?: string;
+  kind?: PageKind;
   lang?: string;
   /** Filter to chunks of a given symbol kind (chunks.symbol_type, e.g. "function"). */
   symbolKind?: string;
@@ -848,7 +850,7 @@ async function hybridSearchUnbounded(
   // entirely — it never reads a cached unfiltered set nor writes a filtered one.
   validatePageFilters(opts);
   const hasFilters = Boolean(
-    opts.lang || opts.symbolKind || opts.since || opts.until || opts.types?.length || opts.slugPrefix || opts.minTrust,
+    opts.lang || opts.symbolKind || opts.since || opts.until || opts.types?.length || opts.slugPrefix || opts.kind || opts.minTrust,
   );
   // Relative time in the query ("last month", "gestern") resolves to a day range
   // that lifts hits dated inside it (step 8e). The caller's explicit
@@ -869,6 +871,7 @@ async function hybridSearchUnbounded(
         ...(opts.until ? { until: opts.until } : {}),
         ...(opts.types?.length ? { types: opts.types } : {}),
         ...(opts.slugPrefix ? { slugPrefix: opts.slugPrefix } : {}),
+        ...(opts.kind ? { kind: opts.kind } : {}),
         ...(opts.minTrust ? { minTrust: opts.minTrust } : {}),
       }
     : undefined;

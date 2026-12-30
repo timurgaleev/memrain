@@ -44,6 +44,14 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     } finally { query.mockRestore(); }
   });
 
+  it("withholds the text of a held page in recent transcripts, and only from a remote caller", async () => {
+    const shown = async (remote: boolean) => Object.fromEntries((await call("get_recent_transcripts", {}, remote)).transcripts.map((t: any) => [t.slug, [t.content, t.notice]]));
+    const remote = await shown(true);
+    expect(remote["notes/held-one"]).toEqual(["", "page_quarantined"]);
+    expect(remote["notes/clean"]).toEqual(["normal content", undefined]);
+    expect((await shown(false))["notes/held-two"]).toEqual([junk, undefined]);
+  });
+
   it("withholds every revision snapshot and leaves version metadata", async () => {
     const r = await call("page_versions", { slug: "notes/held-one", include_body: true });
     expect(r.versions).toHaveLength(2);

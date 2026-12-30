@@ -64,9 +64,9 @@ export const FEATURE_TEXT: Readonly<Record<FeatureId, FeatureText>> = {
       "You choose under Settings which kinds of content are read.",
     ],
     example: "In a call on Tuesday you say: \"I'll send you the contract by Friday.\" On Friday morning that promise is in the digest, with the sentence and a link to the call.",
-    reads: "Your mail, meetings, voice notes, chats, notes and documents, of the kinds switched on under Settings. Muted people and pages closed to AI are never read.",
+    reads: "Your mail, meetings, chats, Telegram notes, other notes and documents, of the kinds switched on under Settings. Muted people and pages closed to AI are never read.",
     sees: "Only you, on your list and in your digest.",
-    cost: "Old conversations are read once, so the first weeks cost most: about $4 for 100 recordings, $0.20 for 100 notes and $0.10 for 100 documents. The daily limit spreads a long history over several days.",
+    cost: "Old conversations are read once, so the first weeks cost most: about $4 for 100 recorded meetings, $0.20 for 100 notes and $0.10 for 100 documents. The daily limit spreads a long history over several days.",
     off: "Nothing new is read and no new promise is found. Today's priorities then works only with what is already on the list. Nothing is deleted.",
   },
   replies: {

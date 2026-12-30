@@ -66,6 +66,7 @@ export interface QueryFamilyInput {
   sourceIds?: readonly string[] | undefined;
   types?: readonly string[] | undefined;
   slugPrefix?: string | undefined;
+  kind?: string | undefined;
   lang?: string | undefined;
   symbolKind?: string | undefined;
   nearSymbol?: string | undefined;
@@ -77,7 +78,7 @@ export interface QueryFamilyInput {
 export function classifyQueryFamily(opts: QueryFamilyInput): SearchQueryFamily {
   const narrowed =
     (opts.types?.length ?? 0) > 0 ||
-    [opts.slugPrefix, opts.lang, opts.symbolKind, opts.nearSymbol, opts.since, opts.until, opts.minTrust]
+    [opts.slugPrefix, opts.kind, opts.lang, opts.symbolKind, opts.nearSymbol, opts.since, opts.until, opts.minTrust]
       .some((v) => typeof v === "string" && v.trim().length > 0);
   if (narrowed) return "narrowed_filtered";
   return opts.sourceIds?.length === 1 ? "broad_source_scoped" : "broad_unfiltered";

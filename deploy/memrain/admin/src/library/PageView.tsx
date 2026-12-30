@@ -5,7 +5,7 @@ import type { AsyncState } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
 import { ShowMore } from "../components/LoadMore.tsx";
 import { plainName } from "../components/ReviewCards.tsx";
-import { typeName } from "../lib/page-types.ts";
+import { isMeeting, pageName, recorderName } from "../lib/page-types.ts";
 import { Markdown } from "../components/Markdown.tsx";
 import { SourceLink } from "../components/SourceLink.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
@@ -118,7 +118,8 @@ function PageView({ slug, quote, canTag }: { slug: string; quote: string | null;
             ) : (
               <article className="panel">
                 <div className="meta-row">
-                  {d.page.type && <span className="badge badge-read" title={d.page.type}>{typeName(d.page.type)}</span>}
+                  {d.page.type && <span className="badge badge-read" title={d.page.type}>{pageName(d.page)}</span>}
+                  {isMeeting(d.page.type, d.page.slug) && <span className="muted">{recorderName(d.page.slug.startsWith("voicenotes/") ? "voicenotes" : d.page.connector)}</span>}
                   {d.quarantined && <span className="badge badge-admin" title="Set aside: search and answers leave this page out">set aside</span>}
                   <span className="muted">version {d.version}</span>
                   {d.page.updated_at && <span className="muted" title={d.page.updated_at}>updated {fmtAgo(d.page.updated_at, now)}</span>}

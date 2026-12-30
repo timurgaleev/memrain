@@ -21,6 +21,7 @@ import { andFolderPage } from "./folder-access.ts";
 export const TRANSCRIPT_PAGE_TYPES: readonly string[] = [
   "conversation",
   "meeting",
+  "connector-meeting",
   "email",
   "journal",
   "note",
@@ -34,6 +35,7 @@ const DEFAULT_DAYS = 30;
 
 export interface RecentTranscript {
   slug: string;
+  source_id: string;
   type: string;
   title: string | null;
   updated_at: string;
@@ -91,13 +93,14 @@ export async function listRecentTranscripts(
 
   const r = await engine.query<{
     slug: string;
+    source_id: string;
     type: string;
     title: string | null;
     updated_at: string;
     length: number;
     markdown_body: string;
   }>(
-    `SELECT slug, type, title, updated_at::text AS updated_at,
+    `SELECT slug, source_id, type, title, updated_at::text AS updated_at,
             length(markdown_body) AS length, markdown_body
        FROM pages
       WHERE deleted_at IS NULL
@@ -109,6 +112,7 @@ export async function listRecentTranscripts(
   );
   return r.rows.map((row) => ({
     slug: row.slug,
+    source_id: row.source_id,
     type: row.type,
     title: row.title,
     updated_at: row.updated_at,

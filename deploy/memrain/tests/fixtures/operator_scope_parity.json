@@ -1613,11 +1613,12 @@
     "call": "get_recent_transcripts {\"days\":36500}",
     "sql": [
       {
-        "text": "SELECT slug, type, title, updated_at::text AS updated_at, length(markdown_body) AS length, markdown_body FROM pages WHERE deleted_at IS NULL AND type = ANY($1::text[]) AND updated_at >= $2::timestamptz ORDER BY updated_at DESC LIMIT $3",
+        "text": "SELECT slug, source_id, type, title, updated_at::text AS updated_at, length(markdown_body) AS length, markdown_body FROM pages WHERE deleted_at IS NULL AND type = ANY($1::text[]) AND updated_at >= $2::timestamptz ORDER BY updated_at DESC LIMIT $3",
         "params": [
           [
             "conversation",
             "meeting",
+            "connector-meeting",
             "email",
             "journal",
             "note"
@@ -1625,13 +1626,52 @@
           "<ts>",
           50
         ]
+      },
+      {
+        "text": "SELECT d.source_path, COALESCE(d.source_id, 'default') AS source_id, d.frontmatter FROM documents d JOIN unnest($1::text[], $2::text[]) AS requested(path, source_id) ON d.source_path = requested.path AND COALESCE(d.source_id, 'default') = requested.source_id",
+        "params": [
+          [
+            "page://tenantB/claim-b2",
+            "page://tenantB/claim-b1",
+            "page://tenantA/claim-a2",
+            "page://tenantA/claim-a1",
+            "page://tenantB/spoke-b3",
+            "page://tenantB/spoke-b2",
+            "page://tenantB/spoke-b1",
+            "page://tenantB/hub-b",
+            "page://tenantA/spoke-a3",
+            "page://tenantA/spoke-a2",
+            "page://tenantA/spoke-a1",
+            "page://tenantA/hub-a",
+            "page://tenantB/vault-b/target",
+            "page://tenantA/vault-a/target",
+            "page://tenantA/shared/gateway"
+          ],
+          [
+            "tenantB",
+            "tenantB",
+            "tenantA",
+            "tenantA",
+            "tenantB",
+            "tenantB",
+            "tenantB",
+            "tenantB",
+            "tenantA",
+            "tenantA",
+            "tenantA",
+            "tenantA",
+            "tenantB",
+            "tenantA",
+            "tenantA"
+          ]
+        ]
       }
     ],
     "result": {
       "content": [
         {
           "type": "text",
-          "text": "{\"ok\":true,\"transcripts\":[{\"slug\":\"claim-b2\",\"type\":\"note\",\"title\":\"claim-b2\",\"updated_at\":\"<ts>\",\"length\":1,\"content\":\"c\"},{\"slug\":\"claim-b1\",\"type\":\"note\",\"title\":\"claim-b1\",\"updated_at\":\"<ts>\",\"length\":1,\"content\":\"c\"},{\"slug\":\"claim-a2\",\"type\":\"note\",\"title\":\"claim-a2\",\"updated_at\":\"<ts>\",\"length\":1,\"content\":\"c\"},{\"slug\":\"claim-a1\",\"type\":\"note\",\"title\":\"claim-a1\",\"updated_at\":\"<ts>\",\"length\":1,\"content\":\"c\"},{\"slug\":\"spoke-b3\",\"type\":\"note\",\"title\":\"spoke-b3\",\"updated_at\":\"<ts>\",\"length\":5,\"content\":\"spoke\"},{\"slug\":\"spoke-b2\",\"type\":\"note\",\"title\":\"spoke-b2\",\"updated_at\":\"<ts>\",\"length\":5,\"content\":\"spoke\"},{\"slug\":\"spoke-b1\",\"type\":\"note\",\"title\":\"spoke-b1\",\"updated_at\":\"<ts>\",\"length\":5,\"content\":\"spoke\"},{\"slug\":\"hub-b\",\"type\":\"note\",\"title\":\"hub-b\",\"updated_at\":\"<ts>\",\"length\":3,\"content\":\"hub\"},{\"slug\":\"spoke-a3\",\"type\":\"note\",\"title\":\"spoke-a3\",\"updated_at\":\"<ts>\",\"length\":5,\"content\":\"spoke\"},{\"slug\":\"spoke-a2\",\"type\":\"note\",\"title\":\"spoke-a2\",\"updated_at\":\"<ts>\",\"length\":5,\"content\":\"spoke\"},{\"slug\":\"spoke-a1\",\"type\":\"note\",\"title\":\"spoke-a1\",\"updated_at\":\"<ts>\",\"length\":5,\"content\":\"spoke\"},{\"slug\":\"hub-a\",\"type\":\"note\",\"title\":\"hub-a\",\"updated_at\":\"<ts>\",\"length\":3,\"content\":\"hub\"},{\"slug\":\"vault-b/target\",\"type\":\"note\",\"title\":\"Target B\",\"updated_at\":\"<ts>\",\"length\":2,\"content\":\"tb\"},{\"slug\":\"vault-a/target\",\"type\":\"note\",\"title\":\"Target A\",\"updated_at\":\"<ts>\",\"length\":2,\"content\":\"ta\"},{\"slug\":\"shared/gateway\",\"type\":\"note\",\"title\":\"Gateway\",\"updated_at\":\"<ts>\",\"length\":1,\"content\":\"g\"}]}"
+          "text": "{\"ok\":true,\"transcripts\":[{\"slug\":\"claim-b2\",\"source_id\":\"tenantB\",\"type\":\"note\",\"title\":\"claim-b2\",\"updated_at\":\"<ts>\",\"length\":1,\"content\":\"c\"},{\"slug\":\"claim-b1\",\"source_id\":\"tenantB\",\"type\":\"note\",\"title\":\"claim-b1\",\"updated_at\":\"<ts>\",\"length\":1,\"content\":\"c\"},{\"slug\":\"claim-a2\",\"source_id\":\"tenantA\",\"type\":\"note\",\"title\":\"claim-a2\",\"updated_at\":\"<ts>\",\"length\":1,\"content\":\"c\"},{\"slug\":\"claim-a1\",\"source_id\":\"tenantA\",\"type\":\"note\",\"title\":\"claim-a1\",\"updated_at\":\"<ts>\",\"length\":1,\"content\":\"c\"},{\"slug\":\"spoke-b3\",\"source_id\":\"tenantB\",\"type\":\"note\",\"title\":\"spoke-b3\",\"updated_at\":\"<ts>\",\"length\":5,\"content\":\"spoke\"},{\"slug\":\"spoke-b2\",\"source_id\":\"tenantB\",\"type\":\"note\",\"title\":\"spoke-b2\",\"updated_at\":\"<ts>\",\"length\":5,\"content\":\"spoke\"},{\"slug\":\"spoke-b1\",\"source_id\":\"tenantB\",\"type\":\"note\",\"title\":\"spoke-b1\",\"updated_at\":\"<ts>\",\"length\":5,\"content\":\"spoke\"},{\"slug\":\"hub-b\",\"source_id\":\"tenantB\",\"type\":\"note\",\"title\":\"hub-b\",\"updated_at\":\"<ts>\",\"length\":3,\"content\":\"hub\"},{\"slug\":\"spoke-a3\",\"source_id\":\"tenantA\",\"type\":\"note\",\"title\":\"spoke-a3\",\"updated_at\":\"<ts>\",\"length\":5,\"content\":\"spoke\"},{\"slug\":\"spoke-a2\",\"source_id\":\"tenantA\",\"type\":\"note\",\"title\":\"spoke-a2\",\"updated_at\":\"<ts>\",\"length\":5,\"content\":\"spoke\"},{\"slug\":\"spoke-a1\",\"source_id\":\"tenantA\",\"type\":\"note\",\"title\":\"spoke-a1\",\"updated_at\":\"<ts>\",\"length\":5,\"content\":\"spoke\"},{\"slug\":\"hub-a\",\"source_id\":\"tenantA\",\"type\":\"note\",\"title\":\"hub-a\",\"updated_at\":\"<ts>\",\"length\":3,\"content\":\"hub\"},{\"slug\":\"vault-b/target\",\"source_id\":\"tenantB\",\"type\":\"note\",\"title\":\"Target B\",\"updated_at\":\"<ts>\",\"length\":2,\"content\":\"tb\"},{\"slug\":\"vault-a/target\",\"source_id\":\"tenantA\",\"type\":\"note\",\"title\":\"Target A\",\"updated_at\":\"<ts>\",\"length\":2,\"content\":\"ta\"},{\"slug\":\"shared/gateway\",\"source_id\":\"tenantA\",\"type\":\"note\",\"title\":\"Gateway\",\"updated_at\":\"<ts>\",\"length\":1,\"content\":\"g\"}]}"
         }
       ]
     }

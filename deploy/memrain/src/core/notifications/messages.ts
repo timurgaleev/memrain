@@ -23,7 +23,7 @@ export const KIND_LABELS: Record<NotificationKind, string> = {
   provider_access_open: "Access at a provider still needs to be ended",
   email_bouncing: "A digest email address keeps refusing mail and was paused",
   access_ending: "A connector's access ends soon",
-  webhook_failing: "VoiceNotes stopped saving notes",
+  webhook_failing: "VoiceNotes meetings are not saved",
   connector_stalled: "A connector stopped syncing",
   telegram_webhook_lost: "Telegram is not delivering messages to Memrain",
   jobs_failing: "Many background jobs are failing",
@@ -43,7 +43,7 @@ const RECOVERY_LABELS: Record<NotificationKind, string> = {
   provider_access_open: "The access at the provider was marked done",
   email_bouncing: "The paused digest email address was dealt with",
   access_ending: "The connector's access was renewed or ended by you",
-  webhook_failing: "VoiceNotes saves notes again",
+  webhook_failing: "VoiceNotes meetings are saved again",
   connector_stalled: "The connector syncs again",
   telegram_webhook_lost: "Telegram delivers messages to Memrain again",
   jobs_failing: "Background jobs run normally again",
@@ -189,7 +189,7 @@ export async function notificationSentence(
   switch (n.kind) {
     case "webhook_failing": {
       if (recovery) return RECOVERY_LABELS.webhook_failing;
-      return `VoiceNotes stopped saving notes: the last ${alertConfig(env).webhookFailingCount} recordings failed`;
+      return `VoiceNotes meetings are not saved: the last ${alertConfig(env).webhookFailingCount} recordings failed`;
     }
     case "connector_stalled": {
       const c = await connectorParts(engine, n.ref);

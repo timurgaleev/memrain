@@ -126,6 +126,8 @@ export interface Page {
   created_at: string | null;
   updated_at: string | null;
   source_id: string | null;
+  /** The service a connector page came from. */
+  connector: string | null;
   source_url: string | null;
   /** Why a page of this kind never has a link to its original. */
   source_note: string | null;
@@ -140,6 +142,7 @@ function parsePageRow(p: Obj): Page {
     created_at: str(p.created_at),
     updated_at: str(p.updated_at),
     source_id: str(p.source_id),
+    connector: isObj(p.compiled_truth) ? str(p.compiled_truth.connector) : null,
     source_url: str(p.source_url),
     source_note: str(p.source_note),
   };
@@ -162,6 +165,9 @@ export interface PageListRow {
   updated_at: string | null;
   created_at: string | null;
   source_id: string | null;
+  /** Meetings only: when it took place, and the service that recorded it (null: written by hand). */
+  held_at: string | null;
+  recorded_by: string | null;
 }
 
 export function parsePageList(d: unknown): PageListRow[] {
@@ -173,6 +179,8 @@ export function parsePageList(d: unknown): PageListRow[] {
       updated_at: str(p.updated_at),
       created_at: str(p.created_at),
       source_id: str(p.source_id),
+      held_at: str(p.held_at),
+      recorded_by: str(p.recorded_by),
     }))
     .filter((p) => p.slug !== "");
 }

@@ -5,7 +5,7 @@ const NAMES: Readonly<Record<string, readonly [string, string]>> = {
   "connector-file": ["File", "Files"],
   "connector-mail": ["Email", "Emails"],
   "connector-calendar": ["Calendar entry", "Calendar entries"],
-  "connector-meeting": ["Meeting recording", "Meeting recordings"],
+  "connector-meeting": ["Part of a long meeting", "Parts of long meetings"],
   "connector-chat": ["Chat", "Chats"],
   "connector-github": ["GitHub item", "GitHub items"],
   atom: ["Idea from a note", "Ideas from notes"],
@@ -30,13 +30,35 @@ export const typeNames = (type: string | null): string => {
   return NAMES[type] || w.endsWith("s") ? w : `${w}s`;
 };
 
+/** The same rule as the server's (core/meetings.ts): a page is a meeting whatever recorded it. A long transcript's further parts are not meetings of their own. */
+export const isMeeting = (type: string | null, slug: string): boolean =>
+  type === "meeting" || slug.startsWith("voicenotes/") || (type === "connector-meeting" && !/\/part-\d{3,}$/.test(slug));
+/** What a page is called, by its type and where it came from. */
+export const pageName = (p: { type: string | null; slug: string }): string => (isMeeting(p.type, p.slug) ? "Meeting" : typeName(p.type));
+
+/** The service that recorded a meeting, by its own name. */
+export function recorderName(service: string | null): string {
+  if (service === null) return "Written by hand";
+  return service === "voicenotes" ? "VoiceNotes" : service.startsWith("teams") ? "Teams" : words(service);
+}
+/** Where meetings come from, and what asks the page list for one of them. */
+export const MEETING_SOURCES: ReadonlyArray<{ name: string; args: Record<string, string> }> = [
+  { name: "VoiceNotes", args: { slug_prefix: "voicenotes/" } },
+  { name: "Teams or Fireflies", args: { type: "connector-meeting" } },
+  { name: "Written by hand", args: { type: "meeting" } },
+];
+/** The page list's filter for a type in the menu: "meeting" is every meeting, and no other type lists one. */
+export const typeFilter = (type: string): Record<string, string> =>
+  type === "" ? {} : type === "meeting" ? { kind: "meeting" } : { type, kind: "other" };
+
 export interface Numbers { types: Array<{ type: string | null; pages: number }>; total: number; facts: number }
 export interface NumberGroup { title: string; pages: number; /** The one type the group holds, to open its list. */ only: string | null }
 
 const GROUPS: ReadonlyArray<readonly [title: string, types: readonly string[]]> = [
   ["Files", ["connector-file"]],
   ["Emails", ["connector-mail", "email"]],
-  ["Calendar and meetings", ["connector-calendar", "connector-meeting", "meeting", "event"]],
+  ["Meetings", ["meeting"]],
+  ["Calendar", ["connector-calendar", "event"]],
   ["Chats", ["connector-chat", "conversation"]],
 ];
 

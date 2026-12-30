@@ -174,7 +174,7 @@ describe("validateParams — unit", () => {
     expect(e.suggestion).toContain("`slug` (required)");
     expect(e.suggestion).toContain("markdown_body");
     const s = caught(() => validateParams(search, { query: "x" }));
-    expect(s.suggestion).toContain("Accepted arguments: `source_ids`, `types`, `slug_prefix`, `q` (required), `k`,");
+    expect(s.suggestion).toContain("Accepted arguments: `source_ids`, `types`, `kind`, `slug_prefix`, `q` (required), `k`,");
   });
 
   it("reports at most 5 unknown keys, each truncated to 64 characters", () => {

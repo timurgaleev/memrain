@@ -347,7 +347,7 @@ export interface FanoutOptions {
   onSeedsResolved?: (n: number) => void;
 }
 
-const hasPageFilters = (f: PageFilters | undefined): boolean => Boolean(f?.types?.length || f?.slugPrefix || f?.minTrust);
+const hasPageFilters = (f: PageFilters | undefined): boolean => Boolean(f?.types?.length || f?.slugPrefix || f?.kind || f?.minTrust);
 
 async function eligibleRelationalSlugs(storage: Storage, slugs: string[], opts: FanoutOptions): Promise<Set<string>> {
   if (slugs.length === 0) return new Set();

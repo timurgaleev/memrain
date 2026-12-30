@@ -107,7 +107,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await syncNotifications(e, { now: t0, env: BASE });
       expect(await openOf(e, "webhook_failing")).toEqual([{ ref: "voicenotes:voice", generation: 1 }]);
       expect(await notificationSentence(e, { kind: "webhook_failing", ref: "voicenotes:voice" }, "alert", { env: BASE }))
-        .toBe("VoiceNotes stopped saving notes: the last 3 recordings failed");
+        .toBe("VoiceNotes meetings are not saved: the last 3 recordings failed");
       await failedJobs(e, "webhook_voicenotes", 1, minutes(t0, 1), p, "succeeded");
       expect((await syncNotifications(e, { now: minutes(t0, 2), env: BASE })).resolved).toBe(1);
       // One failure after the success is not three in a row.
