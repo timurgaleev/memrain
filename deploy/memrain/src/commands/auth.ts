@@ -109,7 +109,7 @@ import {
 } from "../core/config.ts";
 import { patNameSpendConflict } from "../core/budget.ts";
 import { bindCredential, existingMember } from "../core/members.ts";
-import { assertCredentialScoped } from "../core/requester-scope.ts";
+import { assertCredentialScoped, scopeNewClient } from "../core/requester-scope.ts";
 import { resolveGrantProfile } from "../core/grant-profiles.ts";
 import { isTrustTier, TRUST_TIERS, type TrustTier } from "../core/trust-tier.ts";
 import { setCredentialMinTrust } from "../core/token-min-trust.ts";
@@ -302,7 +302,7 @@ async function registerClient(name: string, rest: string[]): Promise<void> {
   const accessTtlSeconds = parseClientTtlFlag("access-ttl", flags["access-ttl"]);
   const refreshTtlSeconds = parseClientTtlFlag("refresh-ttl", flags["refresh-ttl"]);
   warnIfSelfIssuedOff();
-  const { clientId, clientSecret } = await withProvider(async (p, storage) => {
+  const { clientId, clientSecret, memberId } = await withProvider(async (p, storage) => {
     // Read here, once the stored settings apply: the switch is a database setting.
     if (
       tokenEndpointAuthMethod === "none" &&
@@ -333,6 +333,9 @@ async function registerClient(name: string, rest: string[]): Promise<void> {
       tenantMode,
       { accessTtlSeconds, refreshTtlSeconds },
     );
+    const memberId = tenantMode === "client"
+      ? await storage.engine().transaction((tx) => scopeNewClient(tx, registered.clientId, { actor: cliActor(), via: "cli" }, false))
+      : null;
     if (profile) {
       try {
         await p.setClientProfile(registered.clientId, profile, { actor: cliActor(), via: "cli" });
@@ -343,7 +346,7 @@ async function registerClient(name: string, rest: string[]): Promise<void> {
         throw err;
       }
     }
-    return registered;
+    return { ...registered, memberId };
   });
   // The secret is shown ONCE — only its hash is stored.
   console.log(
@@ -357,6 +360,7 @@ async function registerClient(name: string, rest: string[]): Promise<void> {
         source_id: sourceId,
         federated_read: federatedRead ?? [sourceId],
         tenant_mode: tenantMode,
+        member_id: memberId,
         ...(profile ? { profile: profile.profile, tool_surface: profile.toolSurface } : {}),
         access_ttl_seconds: accessTtlSeconds ?? null,
         refresh_ttl_seconds: refreshTtlSeconds ?? null,

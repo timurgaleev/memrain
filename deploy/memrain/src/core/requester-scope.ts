@@ -17,6 +17,8 @@ import type { Engine } from "./engine/interface.ts";
 import { effectiveReadSourceIds, type AuthInfo } from "./auth-info.ts";
 import { OperationError } from "./operation-error.ts";
 import { readBrainAccess, type BrainAccess, type ServesPolicy } from "./caller-access.ts";
+import { bindCredentialIn, type MemberActor } from "./members.ts";
+import { scopeIfNone } from "./collections.ts";
 
 /** Operations that read no page: the caller's own identity and the brain's identity. */
 export const REQUESTER_SCOPE_EXEMPT: ReadonlySet<string> = new Set(["whoami", "get_brain_identity"]);
@@ -122,6 +124,23 @@ export async function assertCredentialScoped(
       ? `Bind it to the person it serves: memrain auth create ${name} --member <member>, or scope it with --source <source>.`
       : `Scope it to a source with --source <source>, then bind it: memrain member bind <member> --client <client_id>.`,
   );
+}
+
+/**
+ * What a client-mode client registered by the operator starts with, in the transaction that made it: without a scope it
+ * would sign in and read nothing. It is the owner's where only the owner can sign it in (`ownersOwn`) or nobody else
+ * uses the brain, and reads what new apps read. On a brain of several it otherwise reads nothing until it is given to a
+ * person, who brings the scope (members.ts bindCredentialIn). Returns whose it is.
+ */
+export async function scopeNewClient(tx: Engine, clientId: string, who: MemberActor, ownersOwn: boolean): Promise<string | null> {
+  const { serves, ownerMember } = await readBrainAccess(tx);
+  const cred = { kind: "client", id: clientId } as const;
+  if (ownerMember !== null && (ownersOwn || !serves.several)) {
+    await bindCredentialIn(tx, ownerMember, cred, who, { expectedMember: null });
+    return ownerMember;
+  }
+  if (!serves.several) await scopeIfNone(tx, cred, who);
+  return null;
 }
 
 /** One live credential bound to nobody, as doctor lists it. */

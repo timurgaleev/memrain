@@ -29,7 +29,7 @@ import { isToolSurface, type ToolSurface } from "../mcp/surface.ts";
 import { memberAccess, memberRequired, throughMember, writeMemberAudit } from "./members.ts";
 import { ACCESS_STATE_COLUMN, collectionReads, parseAccessState, unboundWarningDue, withCollectionReads } from "./collection-access.ts";
 import { AccessModelError, assertLegacyListsWritable, legacyListsFrozen } from "./collection-holders.ts";
-import type { ScopedCredential } from "./collections.ts";
+import { inheritScope, type ScopedCredential } from "./collections.ts";
 import { validateSlug as validatePageSlug } from "./pages.ts";
 import { INGEST_CAPTURE_JOB_KIND, TRANSCRIPTS_INGEST_JOB_KIND } from "./jobs/kinds.ts";
 import {
@@ -284,6 +284,8 @@ export function oauthRequireLoginFromEnv(): boolean {
 export interface EnrollmentInfo {
   id: string;
   label: string | null;
+  /** The person it belongs to, by name; null while it is nobody's. */
+  person: string | null;
   source_id: string;
   federated_read: string[];
   client_id: string | null;
@@ -1160,9 +1162,9 @@ async function writeEnrollmentAudit(
 async function revokeGrantIn(
   tx: Engine,
   id: string,
-): Promise<{ clientId: string | null; wasRevoked: boolean; used: boolean; tokens: number } | undefined> {
-  const e = await tx.query<{ client_id: string | null; source_id: string; used_at: unknown; revoked_at: unknown }>(
-    `SELECT client_id, source_id, used_at, revoked_at FROM oauth_enrollments WHERE id = $1 FOR UPDATE`,
+): Promise<{ clientId: string | null; memberId: string | null; wasRevoked: boolean; used: boolean; tokens: number } | undefined> {
+  const e = await tx.query<{ client_id: string | null; member_id: string | null; source_id: string; used_at: unknown; revoked_at: unknown }>(
+    `SELECT client_id, member_id, source_id, used_at, revoked_at FROM oauth_enrollments WHERE id = $1 FOR UPDATE`,
     [id],
   );
   const enr = e.rows[0];
@@ -1189,6 +1191,7 @@ async function revokeGrantIn(
   );
   return {
     clientId: enr.client_id,
+    memberId: enr.member_id,
     wasRevoked: enr.revoked_at != null,
     used: enr.used_at != null,
     tokens: t.rows.length,
@@ -2447,6 +2450,9 @@ export class OAuthProvider {
         )
       )[0];
       if (!prior) throw new Error(`Unknown enrollment '${input.replaces}'`);
+      if (input.federatedRead?.length || (input.sourceId !== undefined && input.sourceId !== prior.source_id)) {
+        throw new Error("a replacement reads and writes what the old one did; change what it may read under Permissions");
+      }
     }
     const sourceId = input.sourceId ?? prior?.source_id;
     if (sourceId === undefined) throw new Error("an enrollment needs a source (or --replaces)");
@@ -2656,6 +2662,7 @@ export class OAuthProvider {
         source_id: string;
         federated_read: string[] | null;
         replaces_id: string | null;
+        member_id: string | null;
       }>(
         // The redeeming connector is recorded on an any-client enrollment: its
         // daily cap is the fallback for the person's own.
@@ -2666,7 +2673,7 @@ export class OAuthProvider {
             AND revoked_at IS NULL
             AND expires_at > NOW()
             AND (client_id IS NULL OR client_id = $2)
-          RETURNING id, source_id, federated_read, replaces_id`,
+          RETURNING id, source_id, federated_read, replaces_id, member_id`,
         [hashToken(code), clientId],
       );
       const row = r.rows[0];
@@ -2677,6 +2684,10 @@ export class OAuthProvider {
       // redeems the same code again.
       if (row.replaces_id) {
         const prior = await revokeGrantIn(tx, row.replaces_id);
+        // The same person reads the same; an old one given to somebody else since says nothing about this one.
+        if (prior && prior.memberId === row.member_id) {
+          await inheritScope(tx, { kind: "enrollment", id: row.replaces_id }, { kind: "enrollment", id: row.id }, { actor: `enrollment:${row.id}`, via: "app" });
+        }
         if (prior && !prior.wasRevoked) {
           await writeEnrollmentAudit(
             tx,
@@ -2723,6 +2734,7 @@ export class OAuthProvider {
   async listEnrollments(clientId?: string): Promise<EnrollmentInfo[]> {
     const rows = await this.rows(
       `SELECT e.id, e.label, e.source_id, e.federated_read, e.client_id,
+              (SELECT COALESCE(m.display_name, m.id) FROM members m WHERE m.id = e.member_id) AS person,
               e.expires_at::text AS expires_at, e.used_at::text AS used_at,
               e.revoked_at::text AS revoked_at, e.created_at::text AS created_at,
               COALESCE(e.spend_id, e.id) AS spend_id, e.replaces_id, e.budget_usd_per_day,
@@ -2738,6 +2750,7 @@ export class OAuthProvider {
       return {
         id: x.id as string,
         label: (x.label as string | null) ?? null,
+        person: (x.person as string | null) ?? null,
         source_id: x.source_id as string,
         federated_read: (x.federated_read as string[]) ?? [],
         client_id: (x.client_id as string | null) ?? null,
@@ -2782,6 +2795,14 @@ export class OAuthProvider {
     audit: EnrollmentAuditActor = UNATTRIBUTED,
   ): Promise<{ revoked: boolean; tokens: number }> {
     return this.engine.transaction(async (tx) => {
+      // Cut off by the operator: a new code still waiting for the same person would let them back in.
+      // Before the old one, the order a redeemed code takes the two in.
+      const waiting = await tx.query<{ id: string; client_id: string | null }>(
+        `UPDATE oauth_enrollments SET revoked_at = NOW()
+          WHERE replaces_id = $1 AND used_at IS NULL AND revoked_at IS NULL RETURNING id, client_id`,
+        [id],
+      );
+      for (const w of waiting.rows) await writeEnrollmentAudit(tx, w.id, w.client_id, "revoke_code", audit, { revoked: false }, { revoked: true });
       const r = await revokeGrantIn(tx, id);
       if (!r) return { revoked: false, tokens: 0 };
       await writeEnrollmentAudit(

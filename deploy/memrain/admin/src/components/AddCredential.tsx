@@ -90,7 +90,6 @@ export function AddAppDialog({ sources, onClose, onDone }: { sources: readonly S
   const [address, setAddress] = useState("");
   const [ttl, setTtl] = useState<number | null>(null);
   const [saveTo, setSaveTo] = useState("default");
-  const [alsoReads, setAlsoReads] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<{ client_id: string; client_secret: string | null; redirect_uris: string[] } | null>(null);
@@ -106,9 +105,7 @@ export function AddAppDialog({ sources, onClose, onDone }: { sources: readonly S
       const payload: Record<string, unknown> = { name: name.trim(), scopes: access === "save" ? "read write" : "read" };
       if (uris.length > 0) payload.redirect_uris = uris;
       if (ttl !== null) payload.token_ttl = ttl;
-      const extra = alsoReads.filter((s) => s !== saveTo);
-      if (saveTo !== "default" || extra.length > 0) payload.source = saveTo;
-      if (extra.length > 0) payload.read = [saveTo, ...extra];
+      if (saveTo !== "default") payload.source = saveTo;
       const r = (await withReauth(() => api.registerClient(payload))) as { client_id: string; client_secret: string | null };
       setResult({ ...r, redirect_uris: uris });
       onDone();
@@ -135,6 +132,9 @@ export function AddAppDialog({ sources, onClose, onDone }: { sources: readonly S
   return (
     <Dialog title="Add an app" onClose={onClose}>
       <form onSubmit={(e) => { e.preventDefault(); void submit(); }}>
+        <p className="dialog-text">
+          It reads what is open to new apps. You can change that later under Permissions.
+        </p>
         <Choices legend="Which app?" value={app} options={APPS} onChange={setApp} />
         {app === "other" && (
           <div className="field field-wide mb-3">
@@ -157,26 +157,12 @@ export function AddAppDialog({ sources, onClose, onDone }: { sources: readonly S
           <div className="advanced-fields">
             <SignInLength value={ttl} onChange={setTtl} />
             {sources.length > 1 && (
-              <>
-                <div className="field field-wide">
-                  <label className="field-label" htmlFor={`${id}-save`}>Saves new notes into</label>
-                  <select id={`${id}-save`} value={saveTo} onChange={(e) => setSaveTo(e.target.value)}>
-                    {sources.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-                  </select>
-                </div>
-                <fieldset className="plain-fieldset m-0">
-                  <legend className="field-label">Also reads</legend>
-                  <div className="source-checks">
-                    {sources.filter((s) => s.id !== saveTo).map((s) => (
-                      <label key={s.id} className="checkbox-label">
-                        <input type="checkbox" checked={alsoReads.includes(s.id)}
-                          onChange={(e) => setAlsoReads(e.target.checked ? [...alsoReads, s.id] : alsoReads.filter((x) => x !== s.id))} />
-                        {s.name}
-                      </label>
-                    ))}
-                  </div>
-                </fieldset>
-              </>
+              <div className="field field-wide">
+                <label className="field-label" htmlFor={`${id}-save`}>Saves new notes into</label>
+                <select id={`${id}-save`} value={saveTo} onChange={(e) => setSaveTo(e.target.value)}>
+                  {sources.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+                </select>
+              </div>
             )}
           </div>
         </details>

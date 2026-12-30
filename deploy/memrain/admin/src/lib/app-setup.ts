@@ -100,7 +100,7 @@ function oauthTabs(mcpUrl: string, c: Extract<NewCredential, { kind: "oauth" }>)
         "In Claude.ai open Customize, then Connectors, click + and choose Add custom connector.",
         "Name it and paste the server address.",
         "Open Advanced settings and paste the client ID and secret.",
-        "Click Connect. The browser signs in to Memrain and comes back.",
+        "Click Connect. Memrain opens: sign in there and press Allow. Then you are back in Claude.",
       ],
       ...(callbackWarning(missing(c.redirectUris, CLAUDE_AI_CALLBACKS)) ? { warning: callbackWarning(missing(c.redirectUris, CLAUDE_AI_CALLBACKS))! } : {}),
     },
@@ -110,7 +110,7 @@ function oauthTabs(mcpUrl: string, c: Extract<NewCredential, { kind: "oauth" }>)
       steps: [
         "In ChatGPT open Settings, then Security and login, and turn on Developer mode.",
         "Create an app, paste the server address, choose OAuth for signing in, and paste the client ID and secret.",
-        "Connect. The browser signs in to Memrain and comes back.",
+        "Click Connect. Memrain opens: sign in there and press Allow. Then you are back in ChatGPT.",
         "If ChatGPT says the redirect address is not registered, copy the address it shows and add it here under Manage, then Sign-in addresses.",
       ],
       ...(hasChatgptCallback(c.redirectUris) ? {} : { warning: callbackWarning([CHATGPT_CALLBACK])! }),

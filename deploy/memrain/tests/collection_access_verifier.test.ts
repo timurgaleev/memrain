@@ -288,7 +288,10 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
         `INSERT INTO collection_grants (collection_id, grantee_kind, grantee_id, actor, via) VALUES ('team', 'client', $1, 'ops', 'cli')`,
         [reg.clientId],
       );
-      await e.query(`INSERT INTO credential_scopes (credential_kind, credential_id, mode, actor, via) VALUES ('client', $1, 'selected', 'ops', 'cli')`, [reg.clientId]);
+      await e.query(`INSERT INTO credential_scopes (credential_kind, credential_id, mode, actor, via) VALUES ('client', $1, 'selected', 'ops', 'cli')
+                     ON CONFLICT (credential_kind, credential_id) DO UPDATE SET mode = 'selected'`, [reg.clientId]);
+      // The bind gave it Alice's own space; here it reads the team's collection alone.
+      await revokeCollection(e, "personal-alice", { kind: "client", id: reg.clientId }, await apply(e));
       const viaToken = await p.verifyAccessToken((await p.exchangeClientCredentials(reg.clientId, reg.clientSecret!)).access_token);
       expect(viaToken.allowedSources).toEqual(["wiki"]);
       const row = (await e.query<{ client_id: string; source_id: string | null; federated_read: string[] | null }>(

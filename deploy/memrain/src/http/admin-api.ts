@@ -28,7 +28,7 @@ import { requestLogDbEnabled } from "../mcp/request-log-db.ts";
 import { requestLogRetentionDays } from "../core/request-log-retention.ts";
 import { resolveIssuer } from "./oauth-metadata.ts";
 import { patNameSpendConflict } from "../core/budget.ts";
-import { assertCredentialScoped } from "../core/requester-scope.ts";
+import { assertCredentialScoped, scopeNewClient } from "../core/requester-scope.ts";
 import { createHash, randomBytes } from "node:crypto";
 import type { Storage } from "../core/storage.ts";
 import type { Engine } from "../core/engine/interface.ts";
@@ -51,6 +51,7 @@ import {
   resolvePatGrant,
   unboundAllowed,
   validateTokenEndpointAuthMethod,
+  oauthRequireLoginFromEnv,
 } from "../core/oauth-provider.ts";
 import type { GrantChange, TenantMode } from "../core/oauth-provider.ts";
 import { membersAllow } from "../core/members.ts";
@@ -880,7 +881,8 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
   // POST /admin/api/register-client — operator-trusted OAuth client
   // registration (= `auth register-client`). Same defaults as the CLI: a
   // client with redirect_uris is an authorization-code (browser) client;
-  // without, client_credentials. The secret is returned ONCE. An optional
+  // without, client_credentials. The app belongs to the owner, who signs it
+  // in here, and reads what new apps read (scopeNewClient). The secret is returned ONCE. An optional
   // `token_ttl` closes the write side of the per-client TTL the token
   // exchange already honors.
   if (p === "/admin/api/register-client" && req.method === "POST") {
@@ -952,16 +954,18 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
         const missing = await missingSourceIds(engine, sourceId, federatedRead ?? [sourceId]);
         if (missing.length > 0) return badRequest(`unknown source id(s): ${missing.join(", ")}`);
       }
-      const provider = new OAuthProvider({ engine });
-      const { clientId, clientSecret } = await provider.registerClientManual(
-        name,
-        grantTypes,
-        scopeString,
-        redirectUris,
-        sourceId,
-        federatedRead,
-        authMethod,
-      );
+      const { clientId, clientSecret, memberId } = await engine.transaction(async (tx) => {
+        const made = await new OAuthProvider({ engine: tx }).registerClientManual(
+          name,
+          grantTypes,
+          scopeString,
+          redirectUris,
+          sourceId,
+          federatedRead,
+          authMethod,
+        );
+        return { ...made, memberId: await scopeNewClient(tx, made.clientId, { actor: "admin", via: "admin_api" }, oauthRequireLoginFromEnv()) };
+      });
       if (tokenTtl !== null) {
         await engine.query("UPDATE oauth_clients SET token_ttl = $1 WHERE client_id = $2", [tokenTtl, clientId]);
       }
@@ -974,6 +978,7 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
         scope: scopeString,
         source_id: sourceId,
         federated_read: federatedRead ?? [sourceId],
+        member_id: memberId,
         token_ttl: tokenTtl,
         note:
           clientSecret === undefined
@@ -1370,7 +1375,7 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
       // client or enrollment, a client not in enrollment mode, a ttl out of
       // range); the messages name ids the operator typed, nothing internal.
       const msg = e instanceof Error ? e.message : "";
-      if (/^(?:Unknown |Client '|ttl must|an enrollment needs)/.test(msg)) return badRequest(msg);
+      if (/^(?:Unknown |Client '|ttl must|an enrollment needs|a replacement )/.test(msg)) return badRequest(msg);
       return serverError("enrollments-issue", e);
     }
   }

@@ -647,6 +647,34 @@ export async function applyCreationScope(
   return { applied: true, mode, grants };
 }
 
+const hasScope = async (tx: Pick<Engine, "query">, cred: ScopedCredential): Promise<boolean> =>
+  (await tx.query(`SELECT 1 FROM credential_scopes WHERE credential_kind = $1 AND credential_id = $2`, [cred.kind, cred.id])).rows.length > 0;
+
+/** The default scope for a credential nobody chose one for yet; one that has a scope, an empty one too, keeps it. */
+export async function scopeIfNone(tx: Engine, cred: ScopedCredential, who: CollectionActor): Promise<void> {
+  if ((await readAccessState(tx)).model !== "collections") return;
+  // Under the lock a choice takes, so one saved meanwhile is seen and kept.
+  await readAccessState(tx, true);
+  if (!(await hasScope(tx, cred))) await applyCreationScope(tx, cred, undefined, who);
+}
+
+/** `to` reads what `from` reads, unless somebody chose for `to` already: a new code for the same person. */
+export async function inheritScope(tx: Engine, from: ScopedCredential, to: ScopedCredential, who: CollectionActor): Promise<void> {
+  if ((await readAccessState(tx)).model !== "collections") return;
+  await readAccessState(tx, true);
+  const mode = (await tx.query<{ mode: ScopeMode }>(
+    `SELECT mode FROM credential_scopes WHERE credential_kind = $1 AND credential_id = $2`, [from.kind, from.id])).rows[0]?.mode;
+  if (mode === undefined || await hasScope(tx, to)) return;
+  await writeScope(tx, to, mode, who);
+  const grants = await tx.query<{ collection_id: string }>(
+    `INSERT INTO collection_grants (collection_id, grantee_kind, grantee_id, actor, via)
+     SELECT collection_id, $3, $4, $5, $6 FROM collection_grants WHERE grantee_kind = $1 AND grantee_id = $2
+     ON CONFLICT DO NOTHING RETURNING collection_id`,
+    [from.kind, from.id, to.kind, to.id, who.actor, who.via],
+  );
+  await writeCollectionAudit(tx, who, { action: "credential_created", grantee: to, after: { from: from.id, mode, grants: grants.rows.map((g) => g.collection_id) } });
+}
+
 // ---------------------------------------------------------------------------
 // A connect into a source that sits in no collection (F2)
 // ---------------------------------------------------------------------------

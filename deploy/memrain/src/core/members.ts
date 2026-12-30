@@ -31,6 +31,7 @@ import { assertProvenanceForTeam, ProvenanceRequiredError } from "./member-isola
 import { forgetRepoLists } from "./connectors/repo-list-cache.ts";
 import type { Engine } from "./engine/interface.ts";
 import { settleHeldSource } from "./collection-holders.ts";
+import { scopeIfNone } from "./collections.ts";
 import { forgetAdvice } from "./digest/daemon.ts";
 import { heldSources } from "./member-sources.ts";
 import { forgetWebhookHashes } from "./webhooks/tokens.ts";
@@ -547,75 +548,87 @@ export async function bindCredential(
       throw new MemberError("member_not_enabled", `member "${member.id}" is ${member.status}; only an enabled member can be bound`);
     }
   }
-  return engine.transaction(async (tx) => {
-    if (memberId !== null) {
-      // Checked again under the member's lock: a disable may have ended the member meanwhile.
-      const now = (await tx.query<{ status: MemberStatus }>(`SELECT status FROM members WHERE id = $1 FOR SHARE`, [memberId])).rows[0]?.status;
-      if (now !== "enabled") throw new MemberError("member_not_enabled", `member "${memberId}" is ${now ?? "gone"}; only an enabled member can be bound`);
-    }
-    const locked = await tx.query<{ member_id: string | null; status: MemberStatus | null }>(
-      // scope: operator-only binds a credential the operator names
-      `SELECT c.member_id, m.status FROM ${spec.table} c LEFT JOIN members m ON m.id = c.member_id
-        WHERE c.${spec.key} = $1 AND c.${spec.live} FOR UPDATE OF c`,
-      [target.id],
+  return engine.transaction((tx) => bindCredentialIn(tx, memberId, target, who, opts));
+}
+
+/** `bindCredential` inside the caller's transaction, for a credential made in it. */
+export async function bindCredentialIn(
+  tx: Engine,
+  memberId: string | null,
+  target: CredentialRef,
+  who: MemberActor,
+  opts: { expectedMember?: string | null } = {},
+): Promise<BindResult> {
+  const spec = CREDENTIAL_TABLE[target.kind];
+  if (memberId !== null) {
+    // Checked again under the member's lock: a disable may have ended the member meanwhile.
+    const now = (await tx.query<{ status: MemberStatus }>(`SELECT status FROM members WHERE id = $1 FOR SHARE`, [memberId])).rows[0]?.status;
+    if (now !== "enabled") throw new MemberError("member_not_enabled", `member "${memberId}" is ${now ?? "gone"}; only an enabled member can be bound`);
+  }
+  const locked = await tx.query<{ member_id: string | null; status: MemberStatus | null }>(
+    // scope: operator-only binds a credential the operator names
+    `SELECT c.member_id, m.status FROM ${spec.table} c LEFT JOIN members m ON m.id = c.member_id
+      WHERE c.${spec.key} = $1 AND c.${spec.live} FOR UPDATE OF c`,
+    [target.id],
+  );
+  if (locked.rows.length === 0) throw new MemberError("not_found", `no live ${target.kind} "${target.id}"`);
+  // Each member's audit names the one previous holder; live rows of one
+  // token name held by two people would leave the second history silent.
+  if (new Set(locked.rows.map((r) => r.member_id).filter((m) => m !== null)).size > 1) {
+    throw new MemberError(
+      "credential_mixed",
+      `the live rows of ${target.kind} "${target.id}" are bound to different members; revoke the extra ones first`,
     );
-    if (locked.rows.length === 0) throw new MemberError("not_found", `no live ${target.kind} "${target.id}"`);
-    // Each member's audit names the one previous holder; live rows of one
-    // token name held by two people would leave the second history silent.
-    if (new Set(locked.rows.map((r) => r.member_id).filter((m) => m !== null)).size > 1) {
-      throw new MemberError(
-        "credential_mixed",
-        `the live rows of ${target.kind} "${target.id}" are bound to different members; revoke the extra ones first`,
-      );
-    }
-    const previous = locked.rows.find((r) => r.member_id !== null)?.member_id ?? null;
-    if (opts.expectedMember === null && previous !== null) {
-      throw new MemberError("credential_bound", `${target.kind} "${target.id}" is bound to a member since the list was read; nothing changed`);
-    }
-    if (typeof opts.expectedMember === "string" && locked.rows.some((r) => r.member_id !== opts.expectedMember)) {
-      throw new MemberError("not_found", `${target.kind} "${target.id}" is not bound to member "${opts.expectedMember}"`);
-    }
-    if (previous !== null && memberId !== previous && await mintedInApp(tx, target)) {
-      throw new MemberError(
-        "credential_self_minted",
-        `${target.kind} "${target.id}" was made by member "${previous}" in /app and stays that member's; revoke it, or offboard the member, instead`,
-      );
-    }
-    if (locked.rows.some((r) => r.status === "removed") && memberId !== previous) {
-      throw new MemberError(
-        "member_retired",
-        `${target.kind} "${target.id}" belongs to a removed member; revoke it instead of moving it`,
-      );
-    }
-    const changed = await tx.query<{ n: number }>(
-      // scope: operator-only binds a credential the operator names
-      `WITH u AS (UPDATE ${spec.table} SET member_id = $2 WHERE ${spec.key} = $1 AND ${spec.live} RETURNING 1)
-       SELECT count(*)::int AS n FROM u`,
-      [target.id, memberId],
+  }
+  const previous = locked.rows.find((r) => r.member_id !== null)?.member_id ?? null;
+  if (opts.expectedMember === null && previous !== null) {
+    throw new MemberError("credential_bound", `${target.kind} "${target.id}" is bound to a member since the list was read; nothing changed`);
+  }
+  if (typeof opts.expectedMember === "string" && locked.rows.some((r) => r.member_id !== opts.expectedMember)) {
+    throw new MemberError("not_found", `${target.kind} "${target.id}" is not bound to member "${opts.expectedMember}"`);
+  }
+  if (previous !== null && memberId !== previous && await mintedInApp(tx, target)) {
+    throw new MemberError(
+      "credential_self_minted",
+      `${target.kind} "${target.id}" was made by member "${previous}" in /app and stays that member's; revoke it, or offboard the member, instead`,
     );
-    const auditMember = memberId ?? previous;
-    if (auditMember !== null && memberId !== previous) {
+  }
+  if (locked.rows.some((r) => r.status === "removed") && memberId !== previous) {
+    throw new MemberError(
+      "member_retired",
+      `${target.kind} "${target.id}" belongs to a removed member; revoke it instead of moving it`,
+    );
+  }
+  const changed = await tx.query<{ n: number }>(
+    // scope: operator-only binds a credential the operator names
+    `WITH u AS (UPDATE ${spec.table} SET member_id = $2 WHERE ${spec.key} = $1 AND ${spec.live} RETURNING 1)
+     SELECT count(*)::int AS n FROM u`,
+    [target.id, memberId],
+  );
+  const auditMember = memberId ?? previous;
+  if (auditMember !== null && memberId !== previous) {
+    await writeMemberAudit(tx, who, {
+      memberId: auditMember,
+      action: memberId === null ? "unbind" : "bind",
+      detail: { credential: { kind: target.kind, id: target.id }, previous_member_id: previous },
+    });
+    if (memberId !== null && previous !== null) {
       await writeMemberAudit(tx, who, {
-        memberId: auditMember,
-        action: memberId === null ? "unbind" : "bind",
-        detail: { credential: { kind: target.kind, id: target.id }, previous_member_id: previous },
+        memberId: previous,
+        action: "unbind",
+        detail: { credential: { kind: target.kind, id: target.id }, next_member_id: memberId },
       });
-      if (memberId !== null && previous !== null) {
-        await writeMemberAudit(tx, who, {
-          memberId: previous,
-          action: "unbind",
-          detail: { credential: { kind: target.kind, id: target.id }, next_member_id: memberId },
-        });
-      }
     }
-    return {
-      kind: target.kind,
-      id: target.id,
-      member_id: memberId,
-      previous_member_id: previous,
-      rows: Number(changed.rows[0]?.n ?? 0),
-    };
-  });
+  }
+  // An app or a code may have no scope yet, and would read nothing for its person either.
+  if (memberId !== null && target.kind !== "token") await scopeIfNone(tx, target, who);
+  return {
+    kind: target.kind,
+    id: target.id,
+    member_id: memberId,
+    previous_member_id: previous,
+    rows: Number(changed.rows[0]?.n ?? 0),
+  };
 }
 
 export interface MemberAuditRow {

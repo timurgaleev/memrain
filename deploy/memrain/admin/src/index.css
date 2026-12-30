@@ -2534,7 +2534,6 @@ fieldset.feature-items { border-width: 0; padding-inline: 0; }
 .pick-card strong { display: block; font-weight: 600; }
 .pick-about { display: block; font-size: var(--fs-xs); color: var(--text-secondary); line-height: 1.4; }
 .advanced-fields { display: grid; gap: var(--space-3); padding-top: var(--space-2); }
-.source-checks { display: grid; gap: var(--space-1); max-height: 180px; overflow-y: auto; }
 
 /* What your brain did: one figure per line of value, its notes under it. */
 .value-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: var(--space-4) var(--space-5); margin: 0; }

@@ -3262,14 +3262,15 @@ try {
     await dialog.getByText("Advanced", { exact: true }).click();
     await dialog.getByLabel("Sign-in length", { exact: true }).selectOption({ label: "8 hours" });
     await dialog.getByLabel("Saves new notes into").selectOption({ label: "Acme" });
-    await dialog.getByLabel("Shared docs").check();
+    // What it reads is not picked here: the server reads through collections, whatever a list says.
+    assert.equal(await dialog.getByLabel("Shared docs").count(), 0);
     await page.route((u) => u.pathname === "/admin/api/register-client", (r) => r.fulfill({ status: 503, json: {} }), { times: 1 });
     await dialog.getByRole("button", { name: "Add app", exact: true }).click();
     await dialog.getByRole("alert").getByText("Memrain is not answering right now. Try again in a moment.").waitFor();
     await dialog.getByRole("button", { name: "Add app", exact: true }).click();
     await page.getByRole("dialog", { name: "Planner is added" }).waitFor();
     assert.deepEqual(registered, [{ name: "Planner", scopes: "read", redirect_uris: ["https://planner.example.test/cb", "https://planner.example.test/cb2"],
-      token_ttl: 28800, source: "acme", read: ["acme", "shared"] }]);
+      token_ttl: 28800, source: "acme" }]);
   });
   await check("Connect an app: loading, failed with Retry and empty differ, revoke names the app, and a long list has search and paging", "agents&tour=1", async (page) => {
     const usage = { requests_today: 0, total_requests: 0, last_used_at: null };

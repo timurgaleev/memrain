@@ -48,6 +48,20 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.57.1] — 2026-12-30
+
+### Fixed
+
+- **A newly added app signed in but found nothing.** An app added in Admin or with `memrain auth register-client` had no permission to read anything. It now reads what is open to new apps, from its first call. Apps that already work are not changed. If an app you added earlier finds nothing, open **Permissions** and choose what it reads.
+- A new code issued to replace an old sign-in reads what the old one read, instead of nothing.
+- Cutting off a sign-in also cancels a new code that was waiting to replace it.
+
+### Changed
+
+- Where a brain has a named owner, an app added in Admin is the owner's at once.
+- **Add an app** no longer offers "Also reads": it had no effect, because what an app reads is set under **Permissions**. The steps for Claude and ChatGPT now say what happens after **Connect**.
+- `memrain auth enroll --replaces` refuses another source or read list: the new code reads what the old one read.
+
 ## [0.57.0] — 2026-12-30
 
 ### Added

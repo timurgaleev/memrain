@@ -18,6 +18,7 @@ import { Section } from "../components/Tile.tsx";
 interface Member {
   id: string;
   label: string | null;
+  person: string | null;
   source_id: string;
   expires_at: string;
   used_at: string | null;
@@ -55,7 +56,7 @@ export function ClientMembers({ clientId, clientName, tenantMode, sources, onClo
   const [error, setError] = useState("");
   const [confirmUi, ask] = useConfirm();
   const sourceName = (s: string) => sources.find((x) => x.id === s)?.name ?? s;
-  const who = (m: Member) => m.label ?? m.id;
+  const who = (m: Member) => m.label ?? m.person ?? m.id;
   const { shown, search, more } = useListFilter(list.data?.enrollments ?? [], "Find a person", (m) => `${who(m)} ${sourceName(m.source_id)}`);
 
   const run = async (change: () => Promise<unknown>) => {
@@ -92,7 +93,9 @@ export function ClientMembers({ clientId, clientName, tenantMode, sources, onClo
         <div className="mb-4">
           <p className="dialog-text">
             Give this code to the person. It works once, until {fmtTime(issued.expires_at)}, and is shown only now.
-            {issued.replaces && " Their old sign-in ends when they use it."}
+            {issued.replaces
+              ? " Their old sign-in ends when they use it."
+              : " The app reads nothing until you choose it under Who can read what."}
           </p>
           <CopyField label="Sign-in code" value={issued.code} />
         </div>
