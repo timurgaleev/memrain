@@ -11,6 +11,7 @@ import { createAdminAuth } from "../src/http/admin.ts";
 import { handleAdminApi, type AdminApiDeps } from "../src/http/admin-api.ts";
 import { GRAPH_VIEW_LIMIT } from "../admin/src/lib/ring-layout.ts";
 import { ADMIN_TOOL_RESPONSE_CAP, ADMIN_TOOLS, sanitizeAdminToolArgs } from "../src/http/admin-tool.ts";
+import { PAGE_LIST_CURSOR_MAX } from "../src/core/page-list-cursor.ts";
 import { OAuthProvider } from "../src/core/oauth-provider.ts";
 import { registerSource } from "../src/core/sources.ts";
 import { adminPanelSearchKnobs, dispatchTool } from "../src/mcp/dispatch.ts";
@@ -1034,6 +1035,9 @@ describe("admin tool route", () => {
     expect(long.ok).toBe(false);
     expect(sanitizeAdminToolArgs("page_list", { limit: "5", include_deleted: true })).toEqual({ ok: true, args: {} });
     expect(sanitizeAdminToolArgs("page_list", { sort: "random", limit: 500 })).toEqual({ ok: true, args: { limit: 50 } });
+    const meetings = { kind: "meeting", recorded_by: "voicenotes", cursor: "c".repeat(PAGE_LIST_CURSOR_MAX), limit: 50 };
+    expect(sanitizeAdminToolArgs("page_list", meetings)).toEqual({ ok: true, args: meetings });
+    expect(sanitizeAdminToolArgs("search", { q: "a", kind: "meeting" })).toEqual({ ok: true, args: { q: "a", kind: "meeting" } });
     expect(sanitizeAdminToolArgs("page_get", { slug: "a", fuzzy: "yes", include_deleted: true })).toEqual({ ok: true, args: { slug: "a" } });
     expect(sanitizeAdminToolArgs("recall", { id: "42" })).toEqual({ ok: true, args: { id: 42 } });
     expect(sanitizeAdminToolArgs("recall", { id: "0x2a" })).toEqual({ ok: true, args: {} });
@@ -1042,6 +1046,23 @@ describe("admin tool route", () => {
     const marker = { slug: "a", fingerprint: `k:${"0a".repeat(8)}` };
     expect(sanitizeAdminToolArgs("reveal_secret", marker)).toEqual({ ok: true, args: marker });
     expect(sanitizeAdminToolArgs("chronicle_day", { date: "2026-10-01", narrative: true })).toEqual({ ok: true, args: { date: "2026-10-01" } });
+  });
+
+  // Value: protects=the Meetings page naming who recorded each meeting and reading on past its first page;
+  // fails_when=the route drops kind, recorded_by or cursor, and every meeting reads "Written by hand";
+  // why_new=the page's own arguments were tested against a mock only; seam=none
+  it("B-T7 lists meetings with their recorder, one page after another", async () => {
+    for (const day of ["01", "02"]) await seedPage(`voicenotes/2026-10-${day}-panel`);
+    await seedPage("notes/no-meeting");
+    const list = async (args: Record<string, unknown>) => {
+      const r = await tool("page_list", { kind: "meeting", ...args });
+      expect(r?.status).toBe(200);
+      return ((await r!.json()) as { data: { pages: { slug: string; recorded_by: string | null }[]; next_cursor?: string | null } }).data;
+    };
+    const first = await list({ recorded_by: "voicenotes", limit: 1 });
+    const second = await list({ recorded_by: "voicenotes", limit: 1, cursor: first.next_cursor });
+    expect([...first.pages, ...second.pages].map((p) => [p.slug, p.recorded_by]).sort()).toEqual([["voicenotes/2026-10-01-panel", "voicenotes"], ["voicenotes/2026-10-02-panel", "voicenotes"]]);
+    expect((await list({ recorded_by: "hand" })).pages).toEqual([]);
   });
 
   it("B-T7 rejects an over-long string through the route", async () => {
@@ -1151,6 +1172,16 @@ describe("admin tool route", () => {
     } finally {
       if (prev !== undefined) process.env.MEMRAIN_REQUEST_LOG_DB = prev;
     }
+  });
+
+  // Value: protects=a list of long pages opens in the panel; fails_when=page_list reads the bodies it does not show and
+  // 50 transcripts pass the response cap, so Meetings shows an error; why_new=seen on a live brain; seam=none
+  it("lists pages whose bodies together pass the response cap", async () => {
+    for (const n of [1, 2]) await seedPage(`voicenotes/2026-10-0${n}-long`, "word ".repeat(ADMIN_TOOL_RESPONSE_CAP / 8));
+    const r = await tool("page_list", { kind: "meeting", slug_prefix: "voicenotes/2026-10-0", limit: 50 });
+    expect(r?.status).toBe(200);
+    const { data } = await r!.json() as { data: { pages: Record<string, unknown>[] } };
+    expect(data.pages.filter((p) => String(p["slug"]).endsWith("-long")).map((p) => [p["recorded_by"], "markdown_body" in p, "compiled_truth" in p])).toEqual([["voicenotes", false, false], ["voicenotes", false, false]]);
   });
 
   it("B-T13b logs an oversized result as an error, not a success", async () => {

@@ -12,6 +12,7 @@
  */
 import { randomUUID } from "node:crypto";
 import type { Engine } from "./engine/interface.ts";
+import { EXTRACT_KIND_FOLLOWS, LOOPS_EXTRACT_KIND_KEYS, type ExtractKind } from "./loops/conversations.ts";
 import {
   isEnvOnlyKey,
   isNeverStoredKey,
@@ -160,9 +161,11 @@ export function resolveEffectiveSettings(
     if (def) defs.push(def);
   }
   const out = defs.map((d) => resolveOne(d, realEnv, winners, bootApplied));
-  // Telegram follows the VoiceNotes switch until it has its own (loops/conversations.ts): show what is read.
-  const [voice, telegram] = ["VOICE", "TELEGRAM"].map((k) => out.find((s) => s.key === `MEMRAIN_LOOPS_EXTRACT_${k}`));
-  if (voice && telegram?.origin === "default") telegram.value = voice.value;
+  // A switch that follows another one until it is set (loops/conversations.ts): show what is read.
+  for (const [kind, first] of Object.entries(EXTRACT_KIND_FOLLOWS) as Array<[ExtractKind, ExtractKind]>) {
+    const [own, followed] = [kind, first].map((k) => out.find((s) => s.key === LOOPS_EXTRACT_KIND_KEYS[k]));
+    if (followed && own?.origin === "default") own.value = followed.value;
+  }
   return out;
 }
 

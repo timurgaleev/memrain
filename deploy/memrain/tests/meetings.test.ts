@@ -76,6 +76,28 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(await countPagesByType(s, {})).toEqual([{ type: "meeting", pages: 4 }, { type: "note", pages: 2 }, { type: "connector-meeting", pages: 1 }]);
   }));
 
+  it("lists what one service recorded, through the pages of a long list too", async () => withBrain(async (s) => {
+    await fill(s);
+    await page(s, "meeting/fireflies/z", "connector-meeting", { connector: "fireflies", occurred_at: "2026-11-19T12:00:00Z" }, "calls");
+    const by = async (recorded_by: string, limit = 50) => {
+      const slugs: string[] = [];
+      let cursor: string | undefined;
+      do {
+        const r = await dispatchTool(s, { name: "page_list", arguments: { recorded_by, limit, include_body: false, ...(cursor ? { cursor } : {}) } });
+        expect(r.isError).toBeFalsy();
+        const data = JSON.parse(r.content[0]!.text) as { pages: PageRow[]; next_cursor?: string | null };
+        slugs.push(...data.pages.map((p) => p.slug));
+        cursor = data.next_cursor ?? undefined;
+      } while (cursor);
+      return slugs;
+    };
+    expect(await by("voicenotes", 1)).toEqual(["voicenotes/2026-11-21-b", "voicenotes/2026-11-20-a"]);
+    expect(await by("teams_transcripts")).toEqual(["meeting/teams/x"]);
+    expect(await by("fireflies")).toEqual(["meeting/fireflies/z"]);
+    expect(await by("hand")).toEqual(["meetings/2026-10-01-plan"]);
+    expect((await dispatchTool(s, { name: "page_list", arguments: { recorded_by: "zoom" } })).isError).toBe(true);
+  }));
+
   it("finds meetings only, and everything else only, in search", async () => withBrain(async (s) => {
     for (const [slug, type] of [["voicenotes/2026-11-20-a", "note"], ["meetings/m", "meeting"], ["notes/n", "note"]] as const) {
       await page(s, slug, type, {}, "vault", `# ${slug}\n\nThe zephyrine budget was agreed.`);

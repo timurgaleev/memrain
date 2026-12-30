@@ -111,7 +111,8 @@ export const FEATURE_GROUPS: readonly FeatureGroup[] = [
           { key: "MEMRAIN_LOOPS_EXTRACT", name: "Promises and follow-ups", gated: true, price: (c) => `Up to ${c("MEMRAIN_DAEMON_LOOPS_EXTRACT_MAX_USD_PER_DAY", "0.50")} a day` },
           { key: "MEMRAIN_LOOPS_EXTRACT_MAIL", name: "Mail", help: "Mail from shops, banks, delivery services and other automatic senders adds nothing to the list. Mail older than 30 days is read only when you wrote in the thread." },
           { key: "MEMRAIN_LOOPS_EXTRACT_VOICE", name: "Meetings from VoiceNotes", help: "Everything VoiceNotes records: calls in Zoom, Teams, Google Meet and Slack, and meetings in person." },
-          { key: "MEMRAIN_LOOPS_EXTRACT_MEETINGS", name: "Meetings from Teams and Fireflies", help: "Transcripts from a connected account." },
+          { key: "MEMRAIN_LOOPS_EXTRACT_MEETINGS", name: "Meetings from Teams", help: "Transcripts from a connected Microsoft account." },
+          { key: "MEMRAIN_LOOPS_EXTRACT_FIREFLIES", name: "Meetings from Fireflies", help: "Transcripts from a connected Fireflies account. Goes with Teams until it is set here." },
           { key: "MEMRAIN_LOOPS_EXTRACT_TELEGRAM", name: "Telegram notes", help: "What you send to your Telegram bot. Goes with VoiceNotes until it is set here." },
           { key: "MEMRAIN_LOOPS_EXTRACT_CHATS", name: "Chats", help: "Slack and Teams, one day at a time." },
           {

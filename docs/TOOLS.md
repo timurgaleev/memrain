@@ -287,6 +287,7 @@ List pages; sort defaults to updated_desc (newest first). tag is normalized; sin
 | `source_ids` | string[] | no | ≤100 exact source IDs within your grant (omitted: whole grant). [] reads nothing; a forbidden ID refuses. |
 | `type` | string | no |  |
 | `kind` | string (one of `meeting`, `other`) | no | meeting: every meeting, whatever recorded it, newest meeting first, with held_at and recorded_by; other: the rest. |
+| `recorded_by` | string (one of `voicenotes`, `teams_transcripts`, `fireflies`, `hand`) | no | Only meetings this service recorded; hand: written by a person. |
 | `since` | string | no |  |
 | `tag` | string | no | Filter to pages carrying this tag. |
 | `sort` | string (one of `updated_desc`, `updated_asc`, `created_desc`, `slug`) | no |  |

@@ -7,6 +7,7 @@ import { team, teamRoute, teamScenario } from "./team-server.ts";
 import { collections, collectionsRoute, legacyScenario, switchedScenario } from "./collections-server.ts";
 import { NAV } from "../src/lib/nav.ts";
 import { cards, cardsRoute } from "./cards-server.ts";
+import { droppedArgs } from "./panel-args.ts";
 import { overviewRoute, tourAutomation, tourCollections, tourTeam } from "./tour-data.ts";
 import { cronText } from "../src/pages/Autonomy.tsx";
 import { FEATURE_GROUPS, advancedHref, featureHref } from "../src/lib/features.ts";
@@ -98,7 +99,7 @@ const featureRows = () => [
   settingRow({ key: "MEMRAIN_QUIET_HOURS", label: "Quiet hours", type: "string", default: "06:00-08:00", domain: "cycle", apply: "live" }),
   settingRow({ key: "MEMRAIN_LOOPS_EXTRACT", label: "Promises and follow-ups", default: "off (=1 on)", domain: "facts", risk: "step_up", paid: true }),
   settingRow({ key: "MEMRAIN_LOOPS_EXTRACT_MAIL", label: "Promises and follow-ups: mail", default: "on (=0 off)", domain: "facts" }),
-  ...["MEETINGS", "VOICE", "TELEGRAM", "CHATS", "NOTES", "FILES"].map((k) => settingRow({ key: `MEMRAIN_LOOPS_EXTRACT_${k}`, label: `Promises and follow-ups: ${k}`, default: "off (=1 on)", domain: "facts" })),
+  ...["MEETINGS", "VOICE", "TELEGRAM", "CHATS", "NOTES", "FILES", "FIREFLIES"].map((k) => settingRow({ key: `MEMRAIN_LOOPS_EXTRACT_${k}`, label: `Promises and follow-ups: ${k}`, default: "off (=1 on)", domain: "facts" })),
   settingRow({ key: "MEMRAIN_LOOPS_EXTRACT_DAYS", label: "How far back to look for promises (days)", type: "int", default: "30", domain: "facts" }),
   settingRow({ key: "MEMRAIN_LOOPS_FRESH_DAYS", label: "Keep promises on the list for (days)", type: "int", default: "7", domain: "facts" }),
   settingRow({ key: "MEMRAIN_CONNECTOR_PRIVATE_SENDERS", label: "Private senders", type: "string", default: "unset", domain: "connectors", value: "doctor@example.test @bank.example.test", origin: "db", dbValue: "doctor@example.test @bank.example.test" }),
@@ -308,6 +309,8 @@ const server = Bun.serve({
     }
     if (path === "/admin/api/tool") {
       const { name, arguments: args } = await request.json() as { name: string; arguments: Record<string, unknown> };
+      const dropped = droppedArgs(name, args);
+      if (dropped) return dropped;
       let data: unknown;
       switch (name) {
         case "page_get": {
@@ -342,7 +345,7 @@ const server = Bun.serve({
           { chunkId: 2, sourcePath: "page://drive/plan", title: "Delivery plan", content: "Delivery plan for the season.", source_url: "https://docs.google.com/document/d/1/edit" },
           { chunkId: 3, sourcePath: "page://notes/delivery", title: "Delivery notes", content: "Own notes on the delivery." },
         ] }; break;
-        case "page_list": data = { pages: args.kind === "meeting" ? MEETINGS.filter((m) => m.slug.startsWith(String(args.slug_prefix ?? ""))) : [] }; break;
+        case "page_list": data = { pages: args.kind === "meeting" ? MEETINGS.filter((m) => args.recorded_by === undefined || (m.recorded_by ?? "hand") === args.recorded_by) : [] }; break;
         case "chronicle_since":
           sinceAsked.push(String(args.since));
           data = { events: [
@@ -2752,7 +2755,7 @@ try {
         if (item.kind !== "choice") assert.equal(await control.getAttribute("aria-pressed"), wasOn ? "false" : "true");
       }
     }
-    assert.equal(clicked, 36, "every switch the fixture can flip was tried");
+    assert.equal(clicked, 37, "every switch the fixture can flip was tried");
   }, { before: () => { resetSettings(true, true); automation.reset(scenario()); } });
   await check("Features: switching the digest off first says Today's priorities stop too, and a no changes nothing", "features&tour=1", async (page) => {
     const button = featureCard(page, "Morning digest").getByRole("button", { name: "Morning digest", exact: true });

@@ -170,7 +170,7 @@ import {
   getTakesScorecard,
   getTakesCalibration,
 } from "../core/synthesis/reads.ts";
-import { isPageKind } from "../core/meetings.ts";
+import { isMeetingRecorder, isPageKind } from "../core/meetings.ts";
 import { listRecentTranscripts } from "../core/transcripts-read.ts";
 import { setTakeStatus } from "../core/synthesis/takes.ts";
 import { syncTakesForPage } from "../core/synthesis/takes-canon.ts";
@@ -3155,6 +3155,10 @@ async function callPageList(
   const opts: Parameters<typeof listPages>[1] = {};
   if (typeof args["type"] === "string") opts.type = args["type"];
   if (isPageKind(args["kind"])) opts.kind = args["kind"];
+  if (isMeetingRecorder(args["recorded_by"])) {
+    opts.recordedBy = args["recorded_by"];
+    opts.kind ??= "meeting";
+  }
   if (typeof args["since"] === "string") opts.since = args["since"];
   if (typeof args["tag"] === "string" && args["tag"]) opts.tag = args["tag"];
   if (

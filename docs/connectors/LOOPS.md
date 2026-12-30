@@ -203,7 +203,8 @@ off until turned on (on the same page, or `config set`):
 |---|---|
 | `MEMRAIN_LOOPS_EXTRACT_MAIL` (on) | mail threads |
 | `MEMRAIN_LOOPS_EXTRACT_VOICE` | meetings VoiceNotes recorded (`voicenotes/`) |
-| `MEMRAIN_LOOPS_EXTRACT_MEETINGS` | meetings from a connected account (Teams, Fireflies) |
+| `MEMRAIN_LOOPS_EXTRACT_MEETINGS` | meetings from Teams, of a connected Microsoft account |
+| `MEMRAIN_LOOPS_EXTRACT_FIREFLIES` (as `_MEETINGS` until set) | meetings from a connected Fireflies account |
 | `MEMRAIN_LOOPS_EXTRACT_TELEGRAM` (as `_VOICE` until set) | notes sent to the Telegram bot (`telegram/`) |
 | `MEMRAIN_LOOPS_EXTRACT_CHATS` | chat days a connector wrote (Teams, Slack) |
 | `MEMRAIN_LOOPS_EXTRACT_NOTES` | your own notes, and your imported chats with an AI assistant ([below](#notes-ai-chats-and-documents)) |

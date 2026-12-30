@@ -6,10 +6,11 @@
  * Which pages: only these, by what wrote them, so an agent transcript, a page
  * the brain wrote itself (synthesis/, reflections/, patterns/, atoms/) or any
  * other note is never read:
- *   meeting   type connector-meeting, mapped by a connector item;
+ *   meeting   type connector-meeting, mapped by a connector item: Teams, and
+ *   fireflies the same from Fireflies;
  *   chat      type connector-chat, mapped by a connector item;
- *   voice     type note under voicenotes/ (the VoiceNotes webhook) or
- *             telegram/ (a note sent to the Telegram bot);
+ *   voice     type note under voicenotes/ (the VoiceNotes webhook);
+ *   telegram  type note under telegram/ (a note sent to the Telegram bot);
  *   note      the person's own notes and their chats with an AI assistant, and
  *   file      documents of a connected drive: both in written.ts.
  * Each kind has its own switch (loopsExtractKinds); mail stays on by default,
@@ -55,9 +56,9 @@ import { asks, LANGUAGE_PROMPT } from "./language.ts";
 import { LEFT_OUT_KEPT } from "../connectors/sync-store.ts";
 import { notSynthesizedPageSql } from "../page-index.ts";
 
-/** `voice`: meetings VoiceNotes recorded; `meeting`: transcripts a connector wrote; `telegram`: notes sent to the bot. */
-export type ExtractKind = "mail" | "meeting" | "voice" | "telegram" | "chat" | "note" | "file";
-export const EXTRACT_KINDS: readonly ExtractKind[] = ["mail", "meeting", "voice", "telegram", "chat", "note", "file"];
+/** `voice`: meetings VoiceNotes recorded; `meeting`: Teams transcripts; `fireflies`: Fireflies transcripts; `telegram`: notes sent to the bot. */
+export type ExtractKind = "mail" | "meeting" | "fireflies" | "voice" | "telegram" | "chat" | "note" | "file";
+export const EXTRACT_KINDS: readonly ExtractKind[] = ["mail", "meeting", "fireflies", "voice", "telegram", "chat", "note", "file"];
 /** The page kinds a conversation row carries. */
 export type ConversationPageKind = "meeting" | "chat" | "voicenote" | "telegram" | WrittenPageKind;
 /** The page kinds written.ts reads: a note, a chat with an AI assistant, a document. */
@@ -67,6 +68,7 @@ export type WrittenPageKind = "note" | "assistant" | "file";
 export const LOOPS_EXTRACT_KIND_KEYS: Readonly<Record<ExtractKind, string>> = {
   mail: "MEMRAIN_LOOPS_EXTRACT_MAIL",
   meeting: "MEMRAIN_LOOPS_EXTRACT_MEETINGS",
+  fireflies: "MEMRAIN_LOOPS_EXTRACT_FIREFLIES",
   voice: "MEMRAIN_LOOPS_EXTRACT_VOICE",
   telegram: "MEMRAIN_LOOPS_EXTRACT_TELEGRAM",
   chat: "MEMRAIN_LOOPS_EXTRACT_CHATS",
@@ -81,9 +83,15 @@ function flag(raw: string | undefined, fallback: boolean): boolean {
   return fallback;
 }
 
-/** The kinds the extractor reads, by their switches. One switch covered VoiceNotes and Telegram before: Telegram follows it until it has its own. */
+/** Kinds that shared another kind's switch once: each follows it until its own is set, so an update starts and stops no reading. */
+export const EXTRACT_KIND_FOLLOWS: Readonly<Partial<Record<ExtractKind, ExtractKind>>> = { telegram: "voice", fireflies: "meeting" };
+
+/** The kinds the extractor reads, by their switches. */
 export function loopsExtractKinds(env: NodeJS.ProcessEnv = process.env): ExtractKind[] {
-  const on = (k: ExtractKind): boolean => flag(env[LOOPS_EXTRACT_KIND_KEYS[k]], k === "mail" || (k === "telegram" && on("voice")));
+  const on = (k: ExtractKind): boolean => {
+    const first = EXTRACT_KIND_FOLLOWS[k];
+    return flag(env[LOOPS_EXTRACT_KIND_KEYS[k]], first === undefined ? k === "mail" : on(first));
+  };
   return EXTRACT_KINDS.filter(on);
 }
 
@@ -120,9 +128,14 @@ const documentSql = (p: string): string =>
                    WHERE ci.page_slug = ${p}.slug AND ca.source_id = ${p}.source_id AND ci.deleted_upstream_at IS NULL
                      AND ci.fail_count = 0 AND ci.held_reason IS NULL AND ci.last_error IS DISTINCT FROM '${LEFT_OUT_KEPT}'))`;
 
+/** SQL: Fireflies wrote page `p`. */
+export const firefliesSql = (p: string): string => `(${p}.compiled_truth->>'connector' = 'fireflies')`;
+
 /** SQL: page `p` is a conversation page of kind `k`. */
 export function conversationKindSql(p: string, k: Exclude<ExtractKind, "mail">): string {
-  if (k === "meeting") return `(${p}.type = 'connector-meeting' AND ${connectorItem(p)})`;
+  if (k === "meeting" || k === "fireflies") {
+    return `(${p}.type = 'connector-meeting' AND ${firefliesSql(p)} IS ${k === "meeting" ? "NOT " : ""}TRUE AND ${connectorItem(p)})`;
+  }
   if (k === "chat") return `(${p}.type = 'connector-chat' AND ${connectorItem(p)})`;
   if (k === "note") return `(${ownNoteSql(p)} OR ${assistantChatSql(p)})`;
   if (k === "file") return documentSql(p);

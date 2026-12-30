@@ -20,6 +20,8 @@ import { readBodyWithCap } from "./body_limit.ts";
 import { RateLimiter } from "../mcp/rate_limit.ts";
 import { extractErrorMessage } from "../mcp/http_transport.ts";
 import type { Storage } from "../core/storage.ts";
+import { MEETING_RECORDERS, PAGE_KINDS } from "../core/meetings.ts";
+import { PAGE_LIST_CURSOR_MAX } from "../core/page-list-cursor.ts";
 
 export const ADMIN_TOOL_BODY_CAP = 16_384;
 export const ADMIN_TOOL_RESPONSE_CAP = 1_048_576; // chars of content[0].text
@@ -49,17 +51,20 @@ const oneOf = (...values: string[]): ArgRule => ({ kind: "enum", values });
 // dispatch, so `mode`, `expand`, `include_deleted`, `narrative` and friends
 // never reach a handler whatever MEMRAIN_MCP_LENIENT_ARGS says.
 const ARG_RULES = new Map<string, Readonly<Record<string, ArgRule>>>([
-  ["search", { q: str(200), k: int(1, 20), offset: int(0, 100), since: str(40), until: str(40) }],
+  ["search", { q: str(200), k: int(1, 20), offset: int(0, 100), since: str(40), until: str(40), kind: oneOf(...PAGE_KINDS) }],
   ["resolve_slugs", { query: str(200), limit: int(1, 10) }],
   ["page_get", { slug: str(512), version: int(1, 2_147_483_647), fuzzy: bool }],
   [
     "page_list",
     {
       type: str(64),
+      kind: oneOf(...PAGE_KINDS),
+      recorded_by: oneOf(...MEETING_RECORDERS),
       tag: str(100),
       since: str(40),
       sort: oneOf("updated_desc", "updated_asc", "created_desc", "slug"),
       limit: int(1, 50),
+      cursor: str(PAGE_LIST_CURSOR_MAX),
     },
   ],
   ["page_versions", { slug: str(512), limit: int(1, 200) }],
@@ -144,17 +149,6 @@ function embeds(name: string, args: Record<string, unknown>): boolean {
   return name === "entity_recall" && typeof args["query"] === "string" && args["query"].trim() !== "";
 }
 
-/** page_list rows without the heavy body fields; the list view never shows them. */
-function projectPageList(data: Record<string, unknown>): Record<string, unknown> {
-  if (!Array.isArray(data["pages"])) return data;
-  const pages = data["pages"].map((row: unknown) => {
-    if (!isPlainObject(row)) return row;
-    const { markdown_body: _body, compiled_truth: _truth, ...rest } = row;
-    return rest;
-  });
-  return { ...data, pages };
-}
-
 /** Map a tool error result to a 422 that carries validated envelope text only. */
 function toolErrorResponse(name: string, text: string): Response {
   let parsed: unknown;
@@ -233,9 +227,11 @@ export async function handleAdminTool(req: Request, deps: AdminToolDeps): Promis
 
   let result: Awaited<ReturnType<typeof dispatchTool>>;
   try {
+    // A list shows no bodies, and a page of long transcripts would pass the response cap.
+    const sent = name === "page_list" ? { ...args, include_body: false } : args;
     result = await dispatchTool(
       deps.storage,
-      { name, arguments: args },
+      { name, arguments: sent },
       { adminPanel: true, sourceLinks: true, signal: req.signal, ...(deps.embedQuery ? { embedQuery: deps.embedQuery } : {}) },
     );
   } catch (e) {
@@ -271,6 +267,5 @@ export async function handleAdminTool(req: Request, deps: AdminToolDeps): Promis
     return fail(502, "bad_tool_output");
   }
   record(true);
-  if (name === "page_list" && isPlainObject(data)) data = projectPageList(data);
   return Response.json({ ok: true, data });
 }

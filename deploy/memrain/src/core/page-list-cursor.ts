@@ -9,10 +9,12 @@ export function encodePageListCursor(context: string, position: PageListPosition
   return Buffer.from(JSON.stringify({ v: 1, context, ...position })).toString("base64url");
 }
 
+export const PAGE_LIST_CURSOR_MAX = 4096;
+
 export function decodePageListCursor(cursor: string, context: string, timestamp: boolean): PageListPosition {
   const invalid = () => new OperationError("invalid_params", "Invalid page_list cursor or changed listing filters.",
     "Start a new page_list without cursor when changing filters, sort order or source access.");
-  if (cursor.length > 4096 || !/^[\w-]+$/.test(cursor)) throw invalid();
+  if (cursor.length > PAGE_LIST_CURSOR_MAX || !/^[\w-]+$/.test(cursor)) throw invalid();
   let data: unknown;
   try {
     const decoded = Buffer.from(cursor, "base64url");

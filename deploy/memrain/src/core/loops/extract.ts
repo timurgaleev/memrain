@@ -107,7 +107,7 @@ import { counterpartyKey } from "./signals.ts";
 import { detectInstructionLike } from "../write-gate.ts";
 import {
   attributionHolds, brainOwnersSource, CONVERSATION_EXTRACT_SYSTEM_PROMPT, CONVERSATION_TEXT_CHARS, conversationActivitySql, conversationDateSql,
-  conversationHeader, conversationKindSql, conversationOwner, conversationText, decisionHolds, has, loopRowKind, loopsExtractKinds, ownerLabels, pageKindSql,
+  conversationHeader, conversationKindSql, conversationOwner, conversationText, decisionHolds, firefliesSql, has, loopRowKind, loopsExtractKinds, ownerLabels, pageKindSql,
   ownVoiceImportSql, pageOwner, quoteTurns, pageThreadRefSql, type ConversationOwner, type ConversationPageKind, type ExtractKind, type PageOwner,
 } from "./conversations.ts";
 import { CONDITION_RE, hasWordRules, howOf, LANGUAGE_PROMPT, langOf, speechOf, wordRulesApply, type SettledHow, type Speech } from "./language.ts";
@@ -378,6 +378,8 @@ export interface ExtractPreview {
 interface Candidate {
   slug: string; content_hash: string; title: string | null; markdown_body: string | null; thread_ref: string; last_activity_at: string;
   at_epoch: number | string; page_kind: ConversationPageKind | null; conv_date: string | null;
+  /** Fireflies wrote the page; its switch is its own. */
+  fireflies: boolean | null;
   /** A mail thread's loop signals (who sent each message); null for a conversation. */
   signals: unknown;
   /** A mail thread's provider labels (compiled_truth.labels); null for a conversation. */
@@ -387,13 +389,15 @@ interface Candidate {
 const EXTRACT_KIND_OF: Readonly<Record<ConversationPageKind, Exclude<ExtractKind, "mail">>> = {
   meeting: "meeting", chat: "chat", voicenote: "voice", telegram: "telegram", note: "note", assistant: "note", file: "file",
 };
-const kindOf = (row: Candidate): ExtractKind => (row.page_kind === null ? "mail" : EXTRACT_KIND_OF[row.page_kind]);
+const conversationKindOf = (row: Candidate & { page_kind: ConversationPageKind }): Exclude<ExtractKind, "mail"> => (row.page_kind === "meeting" && row.fireflies === true ? "fireflies" : EXTRACT_KIND_OF[row.page_kind]);
+const isConversation = (row: Candidate): row is Candidate & { page_kind: ConversationPageKind } => row.page_kind !== null;
+const kindOf = (row: Candidate): ExtractKind => (isConversation(row) ? conversationKindOf(row) : "mail");
 
 /** `one`: the same rules for one page at one revision ($2 slug, $3 content hash), checked again right before its call. */
 const candidateSql = (w: Window, limit: number, one = false) => `
   SELECT p.slug, p.content_hash, p.title, p.markdown_body, t.thread_ref, t.last_activity_at::text AS last_activity_at,
          extract(epoch FROM t.last_activity_at)::float8 AS at_epoch, NULL::text AS page_kind, NULL::text AS conv_date, t.signals,
-         p.compiled_truth->'labels' AS labels
+         p.compiled_truth->'labels' AS labels, NULL::boolean AS fireflies
     FROM loop_threads t
     JOIN pages p ON p.slug = t.page_slug AND p.source_id = t.source_id AND p.deleted_at IS NULL
    WHERE t.source_id = $1 AND t.kind = 'mail'${one ? " AND p.slug = $2 AND p.content_hash = $3" : ""}
@@ -414,7 +418,8 @@ const candidateSql = (w: Window, limit: number, one = false) => `
 const conversationSql = (w: Window, kinds: readonly Exclude<ExtractKind, "mail">[], limit: number, owner: ConversationOwner, one = false) => `
   SELECT p.slug, p.content_hash, p.title, p.markdown_body, ${pageThreadRefSql("p")} AS thread_ref,
          (${conversationActivitySql("p")})::text AS last_activity_at, extract(epoch FROM ${conversationActivitySql("p")})::float8 AS at_epoch,
-         ${pageKindSql("p")} AS page_kind, ${conversationDateSql("p")} AS conv_date, NULL::jsonb AS signals, NULL::jsonb AS labels
+         ${pageKindSql("p")} AS page_kind, ${conversationDateSql("p")} AS conv_date, NULL::jsonb AS signals, NULL::jsonb AS labels,
+         ${firefliesSql("p")} AS fireflies
     FROM pages p
    WHERE p.source_id = $1 AND p.deleted_at IS NULL${one ? " AND p.slug = $2 AND p.content_hash = $3" : ""}
      AND (${kinds.map((k) => conversationKindSql("p", k)).join(" OR ")})
@@ -552,7 +557,7 @@ async function extractLoopsLocked(engine: Engine, sourceId: string, opts: Extrac
     const body = row.markdown_body ?? "";
     const kind = kindOf(row);
     // An opt-out or a mute set while this run worked through earlier pages holds for this one too.
-    const recheck = row.page_kind === null || owner === null ? candidateSql(w, 1, true) : conversationSql(w, [EXTRACT_KIND_OF[row.page_kind]], 1, owner, true);
+    const recheck = !isConversation(row) || owner === null ? candidateSql(w, 1, true) : conversationSql(w, [conversationKindOf(row)], 1, owner, true);
     if ((await engine.query(recheck, [sourceId, row.slug, row.content_hash, ...(row.page_kind === "file" ? [[row.slug]] : [])])).rows.length === 0) continue;
     const po = row.page_kind !== null && owner !== null
       ? await (isWritten(row.page_kind)

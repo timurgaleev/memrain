@@ -20,7 +20,7 @@
 // constraint is never silently dropped expecting the generator to carry it.
 import { OperationError } from "../core/operation-error.ts";
 import { nearest } from "../core/did-you-mean.ts";
-import { PAGE_KINDS } from "../core/meetings.ts";
+import { MEETING_RECORDERS, PAGE_KINDS } from "../core/meetings.ts";
 import { TRUST_TIERS } from "../core/trust-tier.ts";
 import { LOOP_TYPES } from "../core/loops/detect.ts";
 
@@ -656,6 +656,7 @@ export const OPERATIONS: readonly Operation[] = [
       source_ids: arr({ items: { type: "string" }, description: "≤100 exact source IDs within your grant (omitted: whole grant). [] reads nothing; a forbidden ID refuses." }),
       type: str(),
       kind: str({ enum: [...PAGE_KINDS], description: "meeting: every meeting, whatever recorded it, newest meeting first, with held_at and recorded_by; other: the rest." }),
+      recorded_by: str({ enum: [...MEETING_RECORDERS], description: "Only meetings this service recorded; hand: written by a person." }),
       since: str(),
       tag: str({ description: "Filter to pages carrying this tag." }),
       sort: str({ enum: ["updated_desc", "updated_asc", "created_desc", "slug"] }),

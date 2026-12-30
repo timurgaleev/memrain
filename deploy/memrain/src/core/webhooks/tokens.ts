@@ -2,8 +2,12 @@
  * Inbound webhook URLs: `/hooks/<integration>/<token>`, for apps that sign
  * nothing and send no auth header, so the URL is the credential.
  *
- * The token is 32 random bytes (base64url, `mwh_` prefix) shown to the owner
- * once. Only its SHA-256 is stored (webhook_tokens, migration 204). A
+ * The token is 32 random bytes (base64url, `mwh_` prefix). A request is
+ * checked against its SHA-256 (webhook_tokens, migration 204). So that its
+ * person can see the link in use instead of replacing it, a copy sealed with
+ * the connector key is kept beside the hash (migration 280); without that key
+ * there is no copy and the link is shown once. A link made before copies were
+ * kept gets one when the next recording arrives through it. A
  * rotation keeps the previous hash valid for ROTATE_OVERLAP_MS so the app can
  * be pointed at the new URL without losing events; a revocation ends both at
  * once. One row per person and integration (migration 212): the owner's
@@ -13,6 +17,7 @@
  */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { Engine } from "../engine/interface.ts";
+import { loadKek, seal, unseal, VaultError, webhookTokenAad } from "../connectors/vault.ts";
 
 export const WEBHOOK_INTEGRATIONS = ["voicenotes"] as const;
 export type WebhookIntegration = (typeof WEBHOOK_INTEGRATIONS)[number];
@@ -33,6 +38,14 @@ export function hashWebhookToken(token: string): string {
 function newToken(): { token: string; hash: string } {
   const token = `${TOKEN_PREFIX}${randomBytes(32).toString("base64url")}`;
   return { token, hash: hashWebhookToken(token) };
+}
+
+/** The columns of a token's kept copy; all null without a connector key. */
+function sealedCopy(integration: WebhookIntegration, token: string, hash: string): [string | null, string | null, string | null] {
+  const { kek } = loadKek();
+  if (kek === null) return [null, null, null];
+  const s = seal(kek, token, webhookTokenAad(integration, hash, kek.id));
+  return [s.kek_id, s.nonce, s.ciphertext];
 }
 
 /** The person a URL belongs to: `operator` for the owner, `member:<id>` for a member (webhook_tokens.owner_key). */
@@ -143,6 +156,8 @@ export interface WebhookStatus {
   revoked_at: string | null;
   /** Until when the URL replaced by the last rotation still works; null when none does. */
   previous_valid_until: string | null;
+  /** Whether the link can be shown again: `kept` now, `next` after the next recording, `never` without a connector key. Null with no active link. */
+  link: "kept" | "next" | "never" | null;
 }
 
 interface Row {
@@ -154,11 +169,17 @@ interface Row {
   revoked_at: string | null;
   previous_expires_at: string | null;
   previous_live: boolean;
+  token_kek_id: string | null;
+}
+
+function linkState(kekId: string | null): NonNullable<WebhookStatus["link"]> {
+  const { kek } = loadKek();
+  return kek === null ? "never" : kekId === kek.id ? "kept" : "next";
 }
 
 function toStatus(integration: WebhookIntegration, r: Row | undefined): WebhookStatus {
   if (!r) {
-    return { integration, state: "none", source_id: null, created_at: null, rotated_at: null, last_used_at: null, revoked_at: null, previous_valid_until: null };
+    return { integration, state: "none", source_id: null, created_at: null, rotated_at: null, last_used_at: null, revoked_at: null, previous_valid_until: null, link: null };
   }
   return {
     integration,
@@ -169,18 +190,36 @@ function toStatus(integration: WebhookIntegration, r: Row | undefined): WebhookS
     last_used_at: r.last_used_at,
     revoked_at: r.revoked_at,
     previous_valid_until: r.revoked_at === null && r.previous_live ? r.previous_expires_at : null,
+    link: r.revoked_at === null ? linkState(r.token_kek_id) : null,
   };
 }
 
 const STATUS_COLUMNS = `integration, source_id, created_at::text AS created_at, rotated_at::text AS rotated_at,
   last_used_at::text AS last_used_at, revoked_at::text AS revoked_at,
-  previous_expires_at::text AS previous_expires_at, COALESCE(previous_expires_at > now(), false) AS previous_live`;
+  previous_expires_at::text AS previous_expires_at, COALESCE(previous_expires_at > now(), false) AS previous_live, token_kek_id`;
 
 /** The URL of one person: the owner's with no `memberId`. */
 export async function webhookStatus(engine: Engine, integration: WebhookIntegration, memberId: string | null = null): Promise<WebhookStatus> {
   // scope: operator-only the admin console or the member's own session reads that person's own row
   const r = await engine.query<Row>(`SELECT ${STATUS_COLUMNS} FROM webhook_tokens WHERE integration = $1 AND owner_key = $2`, [integration, webhookOwnerKey(memberId)]);
   return toStatus(integration, r.rows[0]);
+}
+
+/** The token of a person's active link, from its kept copy; null when there is none that opens and matches the link in use. */
+export async function currentWebhookToken(engine: Pick<Engine, "query">, integration: WebhookIntegration, memberId: string | null = null): Promise<string | null> {
+  // scope: operator-only the admin console or the member's own session reads that person's own row
+  const row = (await engine.query<{ token_hash: string; kek_id: string; nonce: string; ciphertext: string }>(
+    `SELECT token_hash, token_kek_id AS kek_id, token_nonce AS nonce, token_ciphertext AS ciphertext FROM webhook_tokens
+      WHERE integration = $1 AND owner_key = $2 AND revoked_at IS NULL AND token_ciphertext IS NOT NULL`, [integration, webhookOwnerKey(memberId)])).rows[0];
+  const { kek } = loadKek();
+  if (row === undefined || kek === null) return null;
+  try {
+    const token = unseal(kek, row, webhookTokenAad(integration, row.token_hash, row.kek_id));
+    return hashWebhookToken(token) === row.token_hash ? token : null;
+  } catch (e) {
+    if (e instanceof VaultError) return null;
+    throw e;
+  }
 }
 
 /**
@@ -201,15 +240,16 @@ export async function generateWebhookToken(
   if (refusal !== null) throw new WebhookTokenError(memberId === null ? "source_not_writable" : "member_not_ready", refusal);
   const { token, hash } = newToken();
   const r = await engine.query<Row>(
-    `INSERT INTO webhook_tokens (integration, source_id, token_hash, member_id, owner_key)
-     VALUES ($1, $2, $3, $4, $5)
+    `INSERT INTO webhook_tokens (integration, source_id, token_hash, member_id, owner_key, token_kek_id, token_nonce, token_ciphertext)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
      ON CONFLICT (integration, owner_key) DO UPDATE
        SET source_id = EXCLUDED.source_id, token_hash = EXCLUDED.token_hash,
+           token_kek_id = EXCLUDED.token_kek_id, token_nonce = EXCLUDED.token_nonce, token_ciphertext = EXCLUDED.token_ciphertext,
            previous_hash = NULL, previous_expires_at = NULL,
            created_at = now(), rotated_at = NULL, last_used_at = NULL, revoked_at = NULL
        WHERE webhook_tokens.revoked_at IS NOT NULL
      RETURNING ${STATUS_COLUMNS}`,
-    [integration, sourceId, hash, memberId, webhookOwnerKey(memberId)],
+    [integration, sourceId, hash, memberId, webhookOwnerKey(memberId), ...sealedCopy(integration, token, hash)],
   );
   if (r.rows.length === 0) throw new WebhookTokenError("already_active");
   forgetWebhookHashes(engine);
@@ -231,10 +271,10 @@ export async function rotateWebhookToken(
     `UPDATE webhook_tokens
         SET previous_hash = token_hash,
             previous_expires_at = now() + ($3::bigint * interval '1 millisecond'),
-            token_hash = $2, rotated_at = now()
+            token_hash = $2, rotated_at = now(), token_kek_id = $5, token_nonce = $6, token_ciphertext = $7
       WHERE integration = $1 AND owner_key = $4 AND revoked_at IS NULL
       RETURNING ${STATUS_COLUMNS}`,
-    [integration, hash, ROTATE_OVERLAP_MS, webhookOwnerKey(memberId)],
+    [integration, hash, ROTATE_OVERLAP_MS, webhookOwnerKey(memberId), ...sealedCopy(integration, token, hash)],
   );
   if (r.rows.length === 0) throw new WebhookTokenError("not_active");
   forgetWebhookHashes(engine);
@@ -245,7 +285,8 @@ export async function rotateWebhookToken(
 export async function revokeWebhookToken(engine: Engine, integration: WebhookIntegration, memberId: string | null = null): Promise<WebhookStatus> {
   const r = await engine.query<Row>(
     `UPDATE webhook_tokens
-        SET revoked_at = now(), previous_hash = NULL, previous_expires_at = NULL
+        SET revoked_at = now(), previous_hash = NULL, previous_expires_at = NULL,
+            token_kek_id = NULL, token_nonce = NULL, token_ciphertext = NULL
       WHERE integration = $1 AND owner_key = $2 AND revoked_at IS NULL
       RETURNING ${STATUS_COLUMNS}`,
     [integration, webhookOwnerKey(memberId)],
@@ -322,10 +363,15 @@ export async function resolveWebhookToken(
   const given = Buffer.from(hash, "hex");
   const matches = (stored: string | null) => stored !== null && stored.length === 64 && timingSafeEqual(Buffer.from(stored, "hex"), given);
   if (!matches(row.token_hash) && !matches(row.previous_hash)) return null;
+  // The copy is written with the time of use: a link made before copies were kept, or sealed under a key since lost, gets one here.
   await engine.query(
-    `UPDATE webhook_tokens SET last_used_at = now()
-      WHERE integration = $1 AND owner_key = $2 AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')`,
-    [integration, row.owner_key],
+    `UPDATE webhook_tokens SET last_used_at = now(),
+            token_kek_id = CASE WHEN token_hash = $3 AND $4::text IS NOT NULL THEN $4 ELSE token_kek_id END,
+            token_nonce = CASE WHEN token_hash = $3 AND $4::text IS NOT NULL THEN $5 ELSE token_nonce END,
+            token_ciphertext = CASE WHEN token_hash = $3 AND $4::text IS NOT NULL THEN $6 ELSE token_ciphertext END
+      WHERE integration = $1 AND owner_key = $2 AND revoked_at IS NULL
+        AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute' OR (token_hash = $3 AND token_kek_id IS DISTINCT FROM COALESCE($4, token_kek_id)))`,
+    [integration, row.owner_key, hash, ...sealedCopy(integration, token, hash)],
   ).catch(() => {});
   return { sourceId: row.source_id, memberId: row.member_id };
 }

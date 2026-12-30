@@ -6,6 +6,8 @@ import { InfoTip } from "../components/InfoTip.tsx";
 import { fmtAgo, fmtTime } from "../lib/format.ts";
 import { withReauth } from "../lib/passkey-ceremony.ts";
 import {
+  linkCopyText,
+  replaceLinkText,
   voicenotesEventLine,
   webhookSourceChoices,
   type SourceView,
@@ -55,7 +57,7 @@ function WebhookCard({ status: w, sources, preferred, overlapMinutes, onChanged,
   const [sourceId, setSourceId] = useState("");
   const { ids, chosen } = webhookSourceChoices(sources, preferred, sourceId);
   const [shown, setShown] = useState<string | null>(null);
-  const [confirmRevoke, setConfirmRevoke] = useState(false);
+  const [confirm, setConfirm] = useState<"replace" | "stop" | null>(null);
   const [busy, setBusy] = useState(false);
 
   const run = async (fn: () => Promise<void>) => {
@@ -66,18 +68,19 @@ function WebhookCard({ status: w, sources, preferred, overlapMinutes, onChanged,
       onError(e);
     }
     setBusy(false);
-    setConfirmRevoke(false);
+    setConfirm(null);
     onChanged();
   };
   const show = (r: { url: string | null; path: string }) => setShown(r.url ?? `${window.location.origin}${r.path}`);
 
   const generate = () => run(async () => {
     show(await withReauth(() => automationApi.generateWebhook(w.integration, chosen)));
-    onDone(`${name} link made. Copy it now; it is not shown again.`);
+    onDone(`${name} link made.`);
   });
+  const showLink = () => run(async () => show(await withReauth(() => automationApi.webhookLink(w.integration))));
   const rotate = () => run(async () => {
     show(await withReauth(() => automationApi.rotateWebhook(w.integration)));
-    onDone(`${name} link replaced. The old one keeps working for ${overlapMinutes} minutes.`);
+    onDone(`${name} link replaced. Paste the new one into ${name}: the old one stops in ${overlapMinutes} minutes.`);
   });
   const revoke = () => run(async () => {
     await automationApi.revokeWebhook(w.integration);
@@ -125,20 +128,26 @@ function WebhookCard({ status: w, sources, preferred, overlapMinutes, onChanged,
       )}
       {shown && (
         <div className="notice" role="status">
-          <p>Copy this link now; it is not shown again. In {name}: Settings → Integrations → Webhooks, add it and enable Creating notes and Updating notes.</p>
+          <p>In {name}: Settings → Integrations → Webhooks, add this link and turn on Creating notes and Updating notes.</p>
           <CopyField value={shown} label={`${name} link`} />
+          {w.link === "never" && <p>Copy it now; it is not shown again.</p>}
         </div>
       )}
+      {!shown && w.state === "active" && linkCopyText(w.link) && <p className="hint">{linkCopyText(w.link)}</p>}
+      {confirm === "replace" && <p className="notice" role="status">{replaceLinkText(overlapMinutes)}</p>}
       {w.state === "active" && (
         <div className="row-actions">
-          <button className="btn btn-secondary" type="button" disabled={busy} onClick={() => void rotate()}>Replace the link</button>
-          {confirmRevoke ? (
+          {confirm !== null ? (
             <>
-              <button className="btn btn-danger" type="button" disabled={busy} onClick={() => void revoke()}>Stop it now</button>
-              <button className="btn-link" type="button" disabled={busy} onClick={() => setConfirmRevoke(false)}>Cancel</button>
+              <button className="btn btn-danger" type="button" disabled={busy} onClick={() => void (confirm === "replace" ? rotate() : revoke())}>{confirm === "replace" ? "Replace it now" : "Stop it now"}</button>
+              <button className="btn btn-secondary" type="button" disabled={busy} onClick={() => setConfirm(null)}>Cancel</button>
             </>
           ) : (
-            <button className="btn btn-danger" type="button" disabled={busy} onClick={() => setConfirmRevoke(true)}>Stop the link</button>
+            <>
+              {w.link === "kept" && <button className="btn btn-secondary" type="button" disabled={busy} onClick={() => (shown ? setShown(null) : void showLink())}>{shown ? "Hide the link" : "Show the link"}</button>}
+              <button className="btn btn-secondary" type="button" disabled={busy} onClick={() => setConfirm("replace")}>Replace the link</button>
+              <button className="btn btn-danger" type="button" disabled={busy} onClick={() => setConfirm("stop")}>Stop the link</button>
+            </>
           )}
         </div>
       )}

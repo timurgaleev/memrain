@@ -246,8 +246,8 @@ const STEP_UP_REQUIRED = new Set<string>([
 
 /** POSTs that widen who reads or writes what; the narrowing direction of each stays open. */
 const STEP_UP_PATTERNS: readonly RegExp[] = [
-  // A new or rotated webhook URL is a credential, and the member switch decides who may make one; revoking one stays open.
-  /^\/admin\/api\/webhooks\/[^/]+\/(?:generate|rotate)$/,
+  // A webhook URL, new, rotated or shown again, is a credential, and the member switch decides who may make one; revoking one stays open.
+  /^\/admin\/api\/webhooks\/[^/]+\/(?:generate|rotate|link)$/,
   // The Telegram bot token, the webhook it is pointed at, and who may ask it.
   /^\/admin\/api\/telegram\/(?:token|connect|link|chats\/confirm)$/,
   // A Slack or Teams incoming-webhook URL is a credential to post into that channel; changing or removing a

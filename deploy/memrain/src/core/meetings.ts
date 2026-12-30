@@ -14,6 +14,11 @@ export const PAGE_KINDS = ["meeting", "other"] as const;
 export type PageKind = (typeof PAGE_KINDS)[number];
 export const isPageKind = (v: unknown): v is PageKind => (PAGE_KINDS as readonly unknown[]).includes(v);
 
+/** What records a meeting: each service by the name its pages carry, and `hand` for a page a person wrote. */
+export const MEETING_RECORDERS = ["voicenotes", "teams_transcripts", "fireflies", "hand"] as const;
+export type MeetingRecorder = (typeof MEETING_RECORDERS)[number];
+export const isMeetingRecorder = (v: unknown): v is MeetingRecorder => (MEETING_RECORDERS as readonly unknown[]).includes(v);
+
 /** SQL: page `p` is a meeting. A long transcript is one meeting, its first page; the `/part-NNN` pages belong to it. */
 export const meetingPageSql = (p: string): string =>
   `(COALESCE(${p}.type, '') = 'meeting' OR ${p}.slug LIKE '${VOICENOTES_SLUG_PREFIX}%'
@@ -38,3 +43,7 @@ export const meetingAtSql = (p: string): string =>
 /** SQL: the service that recorded meeting `p`; null for one written by hand. */
 export const recordedBySql = (p: string): string =>
   `CASE WHEN ${p}.slug LIKE '${VOICENOTES_SLUG_PREFIX}%' THEN 'voicenotes' WHEN ${p}.type = 'connector-meeting' THEN left(${p}.compiled_truth->>'connector', 64) END`;
+
+/** SQL: page `p` is a meeting that `by` recorded. */
+export const recorderFilterSql = (p: string, by: MeetingRecorder): string =>
+  `${meetingPageSql(p)} AND ${recordedBySql(p)} ${by === "hand" ? "IS NULL" : `= '${by}'`}`;

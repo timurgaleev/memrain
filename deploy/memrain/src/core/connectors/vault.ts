@@ -153,6 +153,11 @@ export function telegramBotTokenAad(kekId: string): string {
   return `memrain:telegram-bot-token:v1|${kekId}`;
 }
 
+/** AAD of the kept copy of an inbound webhook URL's token: binds it to the token its row accepts now. */
+export function webhookTokenAad(integration: string, tokenHash: string, kekId: string): string {
+  return `memrain:webhook-token:v1|${integration}|${tokenHash}|${kekId}`;
+}
+
 /** AAD of a Slack or Teams channel's incoming webhook URL: binds it to its channel row and type. */
 export function notificationChannelAad(channelId: number | string, type: string, kekId: string): string {
   return `memrain:notification-channel:v1|${channelId}|${type}|${kekId}`;

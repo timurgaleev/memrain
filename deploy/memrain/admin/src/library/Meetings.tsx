@@ -5,7 +5,7 @@ import { Section } from "../components/Tile.tsx";
 import { LoadMore } from "../components/LoadMore.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
 import { fmtDate, fmtTime } from "../lib/format.ts";
-import { MEETING_SOURCES, recorderName } from "../lib/page-types.ts";
+import { MEETING_RECORDERS, recorderName } from "../lib/page-types.ts";
 import { buildHash } from "../lib/route.ts";
 import { parsePageList } from "../lib/tool-result.ts";
 
@@ -13,8 +13,7 @@ import { parsePageList } from "../lib/tool-result.ts";
 export function MeetingsPage() {
   const [from, setFrom] = useState("");
   const list = usePagedList(async (cursor, limit, signal) => {
-    const source = MEETING_SOURCES.find((s) => s.name === from);
-    const d = await tool("page_list", { kind: "meeting", limit, ...source?.args, ...(cursor ? { cursor } : {}) }, signal ?? undefined);
+    const d = await tool("page_list", { kind: "meeting", limit, ...(from === "" ? {} : { recorded_by: from }), ...(cursor ? { cursor } : {}) }, signal ?? undefined);
     const next = (d as { next_cursor?: unknown } | null)?.next_cursor;
     return { items: parsePageList(d), next: typeof next === "string" ? next : null };
   }, [from]);
@@ -24,19 +23,19 @@ export function MeetingsPage() {
       <h1 className="page-title">Meetings</h1>
       <PageIntro>
         Every meeting Memrain holds, the newest first. VoiceNotes records calls in Zoom, Teams, Google Meet and Slack, and meetings
-        in person. Teams and Fireflies send their transcripts from a connected account.
+        in person. A connected Teams or Fireflies account adds its own transcripts.
       </PageIntro>
       <div className="filter-bar filter-wrap">
         <label className="field">
           <span>Recorded by</span>
           <select value={from} onChange={(e) => setFrom(e.target.value)}>
             <option value="">Any</option>
-            {MEETING_SOURCES.map((s) => <option key={s.name} value={s.name}>{s.name}</option>)}
+            {MEETING_RECORDERS.map((r) => <option key={r} value={r}>{recorderName(r)}</option>)}
           </select>
         </label>
       </div>
       <section className="panel">
-        <Section state={list} isEmpty={(d) => d.items.length === 0} emptyText={from === "" ? "No meetings yet. Connect VoiceNotes or an account with meetings, and they show up here." : `No meetings from ${from}.`}>
+        <Section state={list} isEmpty={(d) => d.items.length === 0} emptyText={from === "" ? "No meetings yet. Connect VoiceNotes or an account with meetings, and they show up here." : from === "hand" ? "No meetings written by hand." : `No meetings from ${recorderName(from)}.`}>
           {({ items }) => (
             <>
               <ol className="timeline">

@@ -586,7 +586,9 @@ A few that are easy to miss:
   stored nowhere, so it never decides who may read a page or how long it is
   kept. `type` and `types` keep matching the exact stored type. A `page_list` of
   meetings is ordered by when they took place unless `sort` is given, and each
-  row carries `held_at` and `recorded_by` (null: written by hand).
+  row carries `held_at` and `recorded_by` (null: written by hand). `page_list`
+  also takes `recorded_by` to list one recorder's meetings: `voicenotes`,
+  `teams_transcripts`, `fireflies` or `hand`.
 - `search`, `query` and `page_list` accept `source_ids` to narrow the caller's
   source grant for that call. Omitting it keeps the full grant; `[]` reads
   nothing, `null` is invalid, and any forbidden source rejects the request

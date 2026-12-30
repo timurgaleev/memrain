@@ -19,7 +19,7 @@ import type { Storage } from "./storage.ts";
 import type { Engine } from "./engine/interface.ts";
 import { bumpDocumentClock, bumpPageGeneration } from "./generation.ts";
 import { pageSourcePath, pageTruthSourcePath } from "./page-index.ts";
-import { meetingAtSql, meetingPageSql, pageKindFilterSql, recordedBySql, type PageKind } from "./meetings.ts";
+import { meetingAtSql, meetingPageSql, pageKindFilterSql, recordedBySql, recorderFilterSql, type MeetingRecorder, type PageKind } from "./meetings.ts";
 import { stripNul, wellFormJsonbValue } from "./well-form.ts";
 import { extractAliasNorms, setPageAliases } from "./page-aliases.ts";
 import { reconnectWantedLinks } from "./wanted-links.ts";
@@ -1335,6 +1335,8 @@ export interface ListPagesOptions {
   limit?: number;
   /** Meetings only, or everything else (meetings.ts). Meetings carry `held_at` and `recorded_by`, and are listed by when they took place unless `sort` says otherwise. */
   kind?: PageKind;
+  /** Meetings only: those this service recorded. */
+  recordedBy?: MeetingRecorder;
   /** Filter to pages carrying this tag (normalized: trim + lowercase). */
   tag?: string;
   /** Sort order. Default `updated_desc` (the historical ordering). */
@@ -1377,7 +1379,7 @@ export async function listPagesPage(storage: Storage, opts: ListPagesOptions & {
   validateSlugPrefix(opts.slugPrefix);
   const sort = opts.sort ?? (opts.kind === "meeting" ? "held_desc" : "updated_desc");
   const context = createHash("sha256").update(JSON.stringify({
-    sort, prefix: opts.slugPrefix ?? "", type: opts.type?.toLowerCase() ?? "", ...(opts.kind ? { kind: opts.kind } : {}),
+    sort, prefix: opts.slugPrefix ?? "", type: opts.type?.toLowerCase() ?? "", ...(opts.kind ? { kind: opts.kind } : {}), ...(opts.recordedBy ? { by: opts.recordedBy } : {}),
     since: opts.since ?? "", tag: opts.tag?.replace(/\s+/g, " ").trim().toLowerCase() ?? "",
     includeDeleted: opts.includeDeleted === true, excludeDiary: opts.excludeDiary === true,
     sourceIds: opts.sourceIds === undefined ? null : [...new Set(opts.sourceIds)].sort(),
@@ -1426,6 +1428,7 @@ function pageListFilter(opts: ListPagesOptions): { where: string[]; lineage: str
     where.push(`type = $${params.length}`);
   }
   if (opts.kind) where.push(pageKindFilterSql("pages", opts.kind));
+  if (opts.recordedBy) where.push(recorderFilterSql("pages", opts.recordedBy));
   if (opts.since) {
     params.push(opts.since);
     where.push(`updated_at >= $${params.length}::timestamptz`);

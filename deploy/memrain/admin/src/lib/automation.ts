@@ -1018,6 +1018,16 @@ export interface PausedSpendPath {
 // What waits for a yes or no.
 export * from "./review.ts";
 
+/** Whether a link can be shown: `kept` now, `next` after the next recording, `never` on a server without a connector key. */
+export type LinkCopy = "kept" | "next" | "never";
+/** Why there is no button to show the link; null when there is one. */
+export function linkCopyText(link: LinkCopy | null | undefined): string | null {
+  if (link === "next") return "This link is older than the button to show it. Memrain can show it once the next recording arrives. It keeps working, so there is no need to replace it.";
+  return link === "never" ? "Memrain cannot show this link: the server has no key to keep a copy with." : null;
+}
+export const replaceLinkText = (minutes: number): string =>
+  `The link you use now stops working ${minutes} minutes after this. By then you have to paste the new one into VoiceNotes, or new meetings do not arrive.`;
+
 /** One inbound webhook URL's state (GET /admin/api/webhooks); the token itself is never listed. */
 export interface WebhookStatusView {
   integration: string;
@@ -1028,6 +1038,7 @@ export interface WebhookStatusView {
   last_used_at: string | null;
   revoked_at: string | null;
   previous_valid_until: string | null;
+  link: LinkCopy | null;
 }
 
 export interface WebhooksReport {

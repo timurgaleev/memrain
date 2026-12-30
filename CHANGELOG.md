@@ -48,6 +48,23 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.59.0] — 2026-12-30
+
+### Added
+
+- **The VoiceNotes link can be shown again.** Services in Admin has Show the link next to an active link: whether it works, when it was made and the last recording that came through it. The server keeps a sealed copy under the connector key and asks for your passkey first; a link made before this release can be shown after its next recording arrives. Without a connector key no copy is kept and the card says so. Migration 280.
+- **`page_list` takes `recorded_by`** (`voicenotes`, `teams_transcripts`, `fireflies` or `hand`) to list the meetings of one recorder.
+
+### Changed
+
+- **Teams and Fireflies are separate.** Each has its own filter on the Meetings page and its own switch for promises (`MEMRAIN_LOOPS_EXTRACT_FIREFLIES`) under Features. Until it is set, the Fireflies switch follows the one it was part of, so nothing starts or stops being read. Migration 279.
+- **Replace the link asks first.** It says that the link in VoiceNotes stops working and that recordings do not arrive until the new one is pasted there; nothing changes until that is confirmed.
+
+### Fixed
+
+- **The Meetings page shows meetings, each with what recorded it.** The panel dropped the filter on its way to the server, so the page listed every page and marked them "Written by hand". For the same reason "Only meetings" in the panel's search had no effect and Load more on a page list repeated the first page. The panel's own checks now refuse an argument the server would drop.
+- **A list of long pages opens in the panel.** Lists were read with the full text of every page, which they do not show; 50 long transcripts passed the size limit of an answer and the page showed an error.
+
 ## [0.58.0] — 2026-12-30
 
 ### Added

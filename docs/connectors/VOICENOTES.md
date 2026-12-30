@@ -17,8 +17,10 @@ deletes a recording from VoiceNotes by age.
 VoiceNotes posts each event as JSON to a URL you give it, and it signs nothing
 and sends no auth header. The URL is therefore the only credential:
 `https://<your host>/hooks/voicenotes/<token>`, with a token of 32 random bytes.
-Memrain stores only the token's SHA-256, shows the full URL once, and lets you
-rotate or revoke it.
+Memrain checks a request against the token's SHA-256. Beside it, it keeps a copy
+of the token sealed with the connector key (AES-256-GCM), so that you can look up
+the URL you use; without `MEMRAIN_CONNECTOR_KEK` there is no copy and the URL is
+shown once. You can show, rotate or revoke it.
 
 Each accepted event is queued as a `webhook_voicenotes` job and written as one
 page per recording:
@@ -58,7 +60,8 @@ page per recording:
    offered; the one with your notes is preselected. A connector's source (a
    calendar, a mailbox, a drive) is refused with `400`: its connector writes it,
    and the job would refuse to write there too.
-3. Copy the URL. It is not shown again.
+3. Copy the URL. With a connector key on the server, **Show the link** on the same
+   card shows it again; without one it is shown only now.
 
 VoiceNotes calls the URL from the internet, so your host must be reachable
 there (the Cloudflare tunnel or the Caddy ingress); `POST /hooks/*` needs no
@@ -107,10 +110,13 @@ to where you can act on it:
   the `webhook_voicenotes` runs under **System → Tasks**
   (`#jobs/webhook_voicenotes`), which show each job's error as such a code.
 
-## Rotate or revoke
+## Show, rotate or revoke
 
-- **Replace the link**, on the VoiceNotes card, makes a new URL. The old one
-  keeps working for an hour, long enough to paste the new one into VoiceNotes.
+- **Show the link**, on the VoiceNotes card, asks for your passkey and shows the
+  URL in use. A URL made before 0.59.0 can be shown once the next recording has
+  arrived through it; until then the card says so.
+- **Replace the link** asks first, then makes a new URL. The old one keeps
+  working for an hour, long enough to paste the new one into VoiceNotes.
 - **Stop the link** ends the URL, and an old one still in its hour, at once. A
   revoked or unknown URL answers `404`, the same answer as one that never existed.
   Use it the moment a URL may have leaked, then make a new one.

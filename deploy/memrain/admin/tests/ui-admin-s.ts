@@ -131,6 +131,27 @@ export async function adminSystemChecks(check: Check, shots: string): Promise<vo
     assert.deepEqual(sent[0]?.map((c) => [c.key, c.value]), [["MEMRAIN_STAY_SIGNED_IN_DAYS", "14"]]);
   }, { before: setUp });
 
+  await check("Services: the VoiceNotes link in use can be seen, and is replaced only after a second yes", "app#services", async (page) => {
+    const card = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: "VoiceNotes", exact: true }) }), link = card.getByRole("textbox", { name: "VoiceNotes link" });
+    await card.getByRole("button", { name: "Show the link" }).click();
+    await link.waitFor();
+    assert.match(await link.inputValue(), /mwh_x{43}$/);
+    await card.getByRole("button", { name: "Hide the link" }).click();
+    await card.getByRole("button", { name: "Replace the link" }).click();
+    await card.getByText("The link you use now stops working 60 minutes after this.", { exact: false }).waitFor();
+    await card.scrollIntoViewIfNeeded();
+    await fits(page, "admin-services-voicenotes");
+    await card.getByRole("button", { name: "Cancel" }).click();
+    assert.deepEqual(automation.state.webhookPosts, ["link"], "one press replaces nothing");
+    await card.getByRole("button", { name: "Replace the link" }).click();
+    await card.getByRole("button", { name: "Replace it now" }).click();
+    await page.getByText("VoiceNotes link replaced.", { exact: false }).waitFor();
+    assert.deepEqual(automation.state.webhookPosts, ["link", "rotate"]);
+  }, { before: () => {
+    setUp();
+    automation.state.webhooks = [{ integration: "voicenotes", state: "active", source_id: "default", created_at: NOW, rotated_at: null, last_used_at: null, revoked_at: null, previous_valid_until: null, link: "kept" }];
+  } });
+
   await check("The other System pages say what they are for in plain words, and no link leads nowhere", "app#settings", async (page) => {
     for (const [hash, title] of [["settings", "All settings"], ["log", "Calls by apps"], ["calibration", "Calibration"], ["labelling", "Labelling"], ["activity", "Status"], ["glossary", "Glossary"]] as const) {
       await page.evaluate((h) => { window.location.hash = h; }, hash);

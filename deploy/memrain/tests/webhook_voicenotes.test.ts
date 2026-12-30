@@ -6,6 +6,7 @@
  * under the webhook's own principal at trust tier `external`.
  */
 import { afterAll, afterEach, beforeAll, describe, expect, it, spyOn } from "bun:test";
+import { randomBytes } from "node:crypto";
 import { runMigrationsSwitched } from "./helpers/collections.ts";
 import { storageEngines } from "./helpers/storage-engines.ts";
 import { registerSource } from "../src/core/sources.ts";
@@ -15,13 +16,18 @@ import { getPage, putPage } from "../src/core/pages.ts";
 import { UnrecoverableJobError } from "../src/core/jobs/types.ts";
 import { mapVoicenotesEvent, VOICENOTES_TRANSCRIPT_MAX } from "../src/core/webhooks/voicenotes-map.ts";
 import {
+  currentWebhookToken,
+  forgetWebhookHashes,
   generateWebhookToken,
   hashWebhookToken,
   resolveWebhookToken,
   revokeWebhookToken,
   rotateWebhookToken,
   WebhookTokenError,
+  webhookStatus,
 } from "../src/core/webhooks/tokens.ts";
+import { loadKek } from "../src/core/connectors/vault.ts";
+import { rotateKek } from "../src/core/connectors/vault-rotate.ts";
 import {
   registerVoicenotesWebhookHandler,
   runVoicenotesJob,
@@ -501,8 +507,58 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     }
   });
 
-  // Value: protects=the admin routes show a new URL once and never again; fails_when=status or a second read returns the token.
-  it("shows the URL once through the admin routes", async () => {
+  const withKey = async (run: () => Promise<void>, key = randomBytes(32).toString("base64")) => {
+    const before = process.env.MEMRAIN_CONNECTOR_KEK;
+    process.env.MEMRAIN_CONNECTOR_KEK = key;
+    try { await run(); } finally {
+      if (before === undefined) delete process.env.MEMRAIN_CONNECTOR_KEK;
+      else process.env.MEMRAIN_CONNECTOR_KEK = before;
+    }
+  };
+
+  // Value: protects=the owner able to see the link in use instead of replacing it, and a link made before copies were
+  // kept getting one without being replaced; fails_when=another link than the live one is shown, the copy outlives a
+  // revoke, a link past its hour is kept, or the copy is stored readable; why_new=links were never shown again; seam=none
+  it("shows the link in use, and only that one", async () => withKey(async () => {
+    const e = db.storage.engine();
+    const link = () => currentWebhookToken(e, "voicenotes");
+    const state = async () => (await webhookStatus(e, "voicenotes")).link;
+    expect([await link(), await state()]).toEqual([null, null]);
+    const { token } = await generateWebhookToken(e, "voicenotes", "tom");
+    expect([await link(), await state()]).toEqual([token, "kept"]);
+    expect(JSON.stringify((await e.query(`SELECT * FROM webhook_tokens`)).rows)).not.toContain(token);
+    expect(JSON.stringify(await webhookStatus(e, "voicenotes"))).not.toContain(token);
+
+    // A link from before copies were kept: it works on, and its next recording leaves a copy.
+    await e.query(`UPDATE webhook_tokens SET token_kek_id = NULL, token_nonce = NULL, token_ciphertext = NULL, last_used_at = now()`);
+    expect([await link(), await state()]).toEqual([null, "next"]);
+    expect(await resolveWebhookToken(e, "voicenotes", token)).toMatchObject({ sourceId: "tom" });
+    expect([await link(), await state()]).toEqual([token, "kept"]);
+
+    const { token: second } = await rotateWebhookToken(e, "voicenotes");
+    expect(await link()).toBe(second);
+    // The old link still works for its hour, and its recording must not put it back.
+    expect(await resolveWebhookToken(e, "voicenotes", token)).toMatchObject({ sourceId: "tom" });
+    expect(await link()).toBe(second);
+
+    // A new connector key takes the copy along; a copy it cannot open is dropped, and nothing stops.
+    const [old, next] = [loadKek().kek!, loadKek({ MEMRAIN_CONNECTOR_KEK: randomBytes(32).toString("base64") }).kek!];
+    expect(await rotateKek(e, old, next)).toMatchObject({ webhookLinks: 1 });
+    expect([await link(), await state()]).toEqual([null, "next"]);
+    expect(await rotateKek(e, next, old)).toMatchObject({ webhookLinks: 1 });
+    expect(await link()).toBe(second);
+    await e.query(`UPDATE webhook_tokens SET token_ciphertext = 'broken', token_kek_id = 'lost'`);
+    expect(await rotateKek(e, next, old)).toMatchObject({ webhookLinks: 1 });
+    expect(await state()).toBe("next");
+
+    await revokeWebhookToken(e, "voicenotes");
+    expect([await link(), await state()]).toEqual([null, null]);
+    expect((await e.query(`SELECT token_kek_id, token_nonce, token_ciphertext FROM webhook_tokens`)).rows).toEqual([{ token_kek_id: null, token_nonce: null, token_ciphertext: null }]);
+  }));
+
+  // Value: protects=the admin routes listing no token: the link comes only from its own request, and without a connector
+  // key only once; fails_when=status or a second read returns the token.
+  it("lists no URL through the admin routes, and shows it when asked", async () => {
     const e = db.storage.engine();
     const call = (path: string, method = "POST", body?: unknown) =>
       handleAdminWebhooks(new Request(`http://brain.test${path}`, { method, ...(body ? { body: JSON.stringify(body) } : {}) }), new URL(`http://brain.test${path}`), e, "https://brain.example");
@@ -513,6 +569,15 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) desc
     expect(body.status.state).toBe("active");
     const listed = await (await call("/admin/api/webhooks", "GET"))!.text();
     expect(listed).not.toContain(body.url.split("/").pop()!);
+    const none = await call("/admin/api/webhooks/voicenotes/link");
+    expect([none!.status, ((await none!.json()) as { error: string }).error]).toEqual([404, "link_not_kept"]);
+    await withKey(async () => {
+      forgetWebhookHashes(e);
+      await resolveWebhookToken(e, "voicenotes", body.url.split("/").pop()!);
+      const shown = await call("/admin/api/webhooks/voicenotes/link");
+      expect([shown!.status, ((await shown!.json()) as { url: string }).url]).toEqual([200, body.url]);
+      expect(await call("/admin/api/webhooks/voicenotes/link", "GET").then((r) => r?.status ?? 404)).not.toBe(200);
+    });
     expect((await call("/admin/api/webhooks/voicenotes/generate", "POST", { source_id: "tom" }))!.status).toBe(409);
     expect((await call("/admin/api/webhooks/voicenotes/revoke"))!.status).toBe(200);
     expect((await call("/admin/api/webhooks/voicenotes/generate", "POST", { source_id: "nope" }))!.status).toBe(400);

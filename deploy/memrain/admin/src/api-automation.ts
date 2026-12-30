@@ -133,10 +133,11 @@ export const automationApi = {
     call<{ ok: true; days: number; keep_days: number | null }>(account(id, "history"), post(choice)),
 
   webhooks: () => call<WebhooksReport>("/admin/api/webhooks"),
-  /** The URL comes back once, here; afterwards only its state is shown. */
   generateWebhook: (integration: string, sourceId: string) =>
     call<WebhookUrlResult>(`/admin/api/webhooks/${encodeURIComponent(integration)}/generate`, post({ source_id: sourceId })),
   voicenotesEvents: () => call<{ events: VoicenotesEventView[] }>("/admin/api/webhooks/voicenotes/events"),
+  /** The link in use. Needs a passkey step-up, as making one does. */
+  webhookLink: (integration: string) => call<Omit<WebhookUrlResult, "status">>(`/admin/api/webhooks/${encodeURIComponent(integration)}/link`, post()),
   rotateWebhook: (integration: string) => call<WebhookUrlResult>(`/admin/api/webhooks/${encodeURIComponent(integration)}/rotate`, post()),
   revokeWebhook: (integration: string) => call<{ ok: true; status: WebhookStatusView }>(`/admin/api/webhooks/${encodeURIComponent(integration)}/revoke`, post()),
 

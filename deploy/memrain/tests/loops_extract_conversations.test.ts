@@ -39,7 +39,7 @@ const OPS: MemberActor = { actor: "ops", via: "cli" };
 const MARK = "mark@studio.example";
 const CTX: ConnectorContext = { service: "fireflies", accountLabel: MARK };
 const MEET = "meet";
-const ALL = ["mail", "meeting", "voice", "telegram", "chat"] as const;
+const ALL = ["mail", "meeting", "fireflies", "voice", "telegram", "chat"] as const;
 const DAY = 86_400_000;
 
 // Russian fixtures as escapes (the scrub audit refuses literal Cyrillic).
@@ -282,7 +282,10 @@ describe("conversation turns and attribution", () => {
 
   it("reads mail only until a conversation kind is switched on", () => {
     expect(loopsExtractKinds({})).toEqual(["mail"]);
-    expect(loopsExtractKinds({ MEMRAIN_LOOPS_EXTRACT_MAIL: "0", MEMRAIN_LOOPS_EXTRACT_MEETINGS: "1", MEMRAIN_LOOPS_EXTRACT_VOICE: "1" })).toEqual(["meeting", "voice", "telegram"]);
+    expect(loopsExtractKinds({ MEMRAIN_LOOPS_EXTRACT_MAIL: "0", MEMRAIN_LOOPS_EXTRACT_MEETINGS: "1", MEMRAIN_LOOPS_EXTRACT_VOICE: "1" })).toEqual(["meeting", "fireflies", "voice", "telegram"]);
+    // Fireflies was read on the Teams switch before it had its own: unset, it still is.
+    expect(loopsExtractKinds({ MEMRAIN_LOOPS_EXTRACT_MAIL: "0", MEMRAIN_LOOPS_EXTRACT_MEETINGS: "1", MEMRAIN_LOOPS_EXTRACT_FIREFLIES: "0" })).toEqual(["meeting"]);
+    expect(loopsExtractKinds({ MEMRAIN_LOOPS_EXTRACT_MAIL: "0", MEMRAIN_LOOPS_EXTRACT_FIREFLIES: "1" })).toEqual(["fireflies"]);
     // Telegram notes were read on VoiceNotes' switch before they had their own: unset, they still are.
     expect(loopsExtractKinds({ MEMRAIN_LOOPS_EXTRACT_MAIL: "0", MEMRAIN_LOOPS_EXTRACT_VOICE: "1", MEMRAIN_LOOPS_EXTRACT_TELEGRAM: "0" })).toEqual(["voice"]);
     expect(loopsExtractKinds({ MEMRAIN_LOOPS_EXTRACT_MAIL: "0", MEMRAIN_LOOPS_EXTRACT_TELEGRAM: "1" })).toEqual(["telegram"]);
@@ -296,6 +299,30 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     // The owner's person page, found by the account's address: the owner's name for the prompt and the turns.
     await putPage(storage, { slug: "people/mark-weber", type: "person", title: "Mark Weber", markdown_body: "The owner.", compiled_truth: { email: MARK, aliases: [RU_MARK] } });
   }
+
+  // Value: protects=each service read only on its own switch; fails_when=a Teams meeting is read (and paid for) on the
+  // Fireflies switch, or the other way round; why_new=one switch split in two; seam=none
+  it("reads Teams and Fireflies meetings each on its own switch", async () => {
+    const db = await open();
+    const e = db.storage.engine();
+    try {
+      await ownerBrain(db.storage);
+      await registerSource(e, { id: "teams", kind: "meeting", pathPrefix: "/teams" });
+      const fireflies = await storeMeeting(db.storage, "f1", SENTENCES);
+      const teams = await storeMeeting(db.storage, "t1", SENTENCES, "teams", { service: "teams_transcripts", accountLabel: MARK });
+      const on = (over: Record<string, string>) => loopsExtractSources(e, { MEMRAIN_LOOPS_EXTRACT: "1", MEMRAIN_LOOPS_EXTRACT_MAIL: "0", ...over });
+      expect((await on({ MEMRAIN_LOOPS_EXTRACT_MEETINGS: "1" })).sort()).toEqual([MEET, "teams"]);
+      expect(await on({ MEMRAIN_LOOPS_EXTRACT_MEETINGS: "1", MEMRAIN_LOOPS_EXTRACT_FIREFLIES: "0" })).toEqual(["teams"]);
+      expect(await on({ MEMRAIN_LOOPS_EXTRACT_FIREFLIES: "1" })).toEqual([MEET]);
+      const s = stub(() => answer({}));
+      expect(await extractLoops(e, MEET, { llmFn: s.fn, kinds: ["meeting"] })).toMatchObject({ candidates: 0 });
+      expect(await extractLoops(e, "teams", { llmFn: s.fn, kinds: ["fireflies"] })).toMatchObject({ candidates: 0 });
+      expect(s.calls).toEqual([]);
+      expect(await extractLoops(e, MEET, { llmFn: s.fn, kinds: ["fireflies"] })).toMatchObject({ candidates: 1, read: 1 });
+      expect(await extractLoops(e, "teams", { llmFn: s.fn, kinds: ["meeting"] })).toMatchObject({ candidates: 1, read: 1 });
+      expect(fireflies).not.toBe(teams);
+    } finally { await db.close(); }
+  });
 
   it("opens the owner's promise with its due date, the other speaker's promise to the owner, and drops a misattributed one", async () => {
     const db = await open();
@@ -438,10 +465,10 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
       await ownerBrain(db.storage);
       const slug = await storeMeeting(db.storage, "m2", SENTENCES);
       const s = stub(() => answer({ commitments: [byMe("I'll send the offer to Lena by Friday."), byMe("Not in this meeting at all, really.")] }));
-      const r = await extractLoops(e, MEET, { llmFn: s.fn, kinds: ["meeting"], dryRun: true });
+      const r = await extractLoops(e, MEET, { llmFn: s.fn, kinds: ["fireflies"], dryRun: true });
       expect(r).toMatchObject({ candidates: 1, read: 1, opened: 0, invented: 1 });
       expect(r.pages).toEqual([{
-        slug, kind: "meeting", costUsd: expect.any(Number), items: [
+        slug, kind: "fireflies", costUsd: expect.any(Number), items: [
           { type: "commitment_owed_by_me", text: "Send the offer to Lena", counterparty: "Lena Ortiz", quote: "I'll send the offer to Lena by Friday.", due: null },
           { type: "commitment_owed_by_me", text: "Send the offer to Lena", counterparty: "Lena Ortiz", quote: "Not in this meeting at all, really.", due: null, dropped: "invented" },
         ],

@@ -38,15 +38,11 @@ export const pageName = (p: { type: string | null; slug: string }): string => (i
 
 /** The service that recorded a meeting, by its own name. */
 export function recorderName(service: string | null): string {
-  if (service === null) return "Written by hand";
+  if (service === null || service === "hand") return "Written by hand";
   return service === "voicenotes" ? "VoiceNotes" : service.startsWith("teams") ? "Teams" : words(service);
 }
-/** Where meetings come from, and what asks the page list for one of them. */
-export const MEETING_SOURCES: ReadonlyArray<{ name: string; args: Record<string, string> }> = [
-  { name: "VoiceNotes", args: { slug_prefix: "voicenotes/" } },
-  { name: "Teams or Fireflies", args: { type: "connector-meeting" } },
-  { name: "Written by hand", args: { type: "meeting" } },
-];
+/** What records meetings, by the page list's `recorded_by`. */
+export const MEETING_RECORDERS = ["voicenotes", "teams_transcripts", "fireflies", "hand"] as const;
 /** The page list's filter for a type in the menu: "meeting" is every meeting, and no other type lists one. */
 export const typeFilter = (type: string): Record<string, string> =>
   type === "" ? {} : type === "meeting" ? { kind: "meeting" } : { type, kind: "other" };

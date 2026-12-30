@@ -2,7 +2,8 @@
  * Admin routes for inbound webhook URLs (core/webhooks/tokens.ts):
  *
  *   GET  /admin/api/webhooks                       each integration's state + the sources
- *   POST /admin/api/webhooks/<integration>/generate {source_id} -> {url} (shown once)
+ *   POST /admin/api/webhooks/<integration>/generate {source_id} -> {url}
+ *   POST /admin/api/webhooks/<integration>/link     -> {url} of the active link; 404 link_not_kept without a copy of it
  *   POST /admin/api/webhooks/<integration>/rotate   -> {url}; the old URL works for an hour
  *   POST /admin/api/webhooks/<integration>/revoke   ends the URL (and the old one) now
  *   GET  /admin/api/webhooks/voicenotes/events      the latest events of the owner's own URL: queued, filed or failed
@@ -10,7 +11,7 @@
  *   POST /admin/api/webhooks/<integration>/members/revoke {member_id} ends a member's URL now
  *
  * Dispatched from handleAdminApi after its gates (admin session, same-origin
- * on writes, post-enroll cooldown); generate and rotate mint a credential, and
+ * on writes, post-enroll cooldown); generate, rotate and link give out a credential, and
  * the member switch decides who may, so they also need a fresh passkey
  * step-up (STEP_UP_PATTERNS). Revokes stay open so a leaked URL can be cut off
  * at once. The admin never makes or rotates a member's URL, and the owner's URL
@@ -20,6 +21,7 @@
  */
 import type { Engine } from "../core/engine/interface.ts";
 import {
+  currentWebhookToken,
   generateWebhookToken,
   isWebhookIntegration,
   listMemberWebhooks,
@@ -40,7 +42,7 @@ import { ownerReadsMembersOn } from "../core/member-isolation.ts";
 import { MEMBER_ID_RE } from "../core/members.ts";
 
 const MAX_BODY = 4 * 1024;
-const ROUTE = /^\/admin\/api\/webhooks\/([a-z][a-z0-9-]{0,31})\/(generate|rotate|revoke)$/;
+const ROUTE = /^\/admin\/api\/webhooks\/([a-z][a-z0-9-]{0,31})\/(generate|rotate|revoke|link)$/;
 const MEMBERS_ROUTE = /^\/admin\/api\/webhooks\/([a-z][a-z0-9-]{0,31})\/members(\/revoke)?$/;
 
 const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } });
@@ -190,6 +192,10 @@ export async function handleAdminWebhooks(
         if (typeof sourceId !== "string" || sourceId.length === 0 || sourceId.length > 128) return json({ error: "source_id is required" }, 400);
         const r = await generateWebhookToken(engine, integration, sourceId);
         return json({ ok: true, ...hookUrl(publicUrl, integration, r.token), status: r.status });
+      }
+      if (action === "link") {
+        const token = await currentWebhookToken(engine, integration);
+        return token === null ? json({ error: "link_not_kept", message: "Memrain has no copy of this link to show" }, 404) : json({ ok: true, ...hookUrl(publicUrl, integration, token) });
       }
       if (action === "rotate") {
         const r = await rotateWebhookToken(engine, integration);

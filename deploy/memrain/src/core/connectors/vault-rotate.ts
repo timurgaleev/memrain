@@ -12,7 +12,7 @@
 import type { Engine } from "../engine/interface.ts";
 import {
   credentialAad, emailUnsubscribeKeyAad, notificationChannelAad, oauthClientAad, oauthStateAad, seal, smtpPasswordAad, telegramBotTokenAad,
-  unseal, type Kek,
+  unseal, VaultError, webhookTokenAad, type Kek,
 } from "./vault.ts";
 import { secretStoreAad } from "../secret-store.ts";
 
@@ -25,6 +25,8 @@ export interface RotationResult {
   secretOriginals: number;
   notificationChannels: number;
   telegramBot: number;
+  /** Kept copies of inbound webhook links. */
+  webhookLinks: number;
   /** The SMTP password and the unsubscribe signing key (email_transport). */
   emailSecrets: number;
 }
@@ -37,7 +39,7 @@ interface SealedRow {
 
 export async function rotateKek(engine: Engine, oldKeys: Kek | readonly Kek[], next: Kek): Promise<RotationResult> {
   return engine.transaction(async (tx) => {
-    await tx.query(`LOCK TABLE connector_credentials, connector_revocations, connector_oauth_clients, connector_oauth_states, secret_store, notification_channels, telegram_bot, email_transport IN SHARE ROW EXCLUSIVE MODE`);
+    await tx.query(`LOCK TABLE connector_credentials, connector_revocations, connector_oauth_clients, connector_oauth_states, secret_store, notification_channels, telegram_bot, email_transport, webhook_tokens IN SHARE ROW EXCLUSIVE MODE`);
 
     // scope: operator-only key rotation reseals every credential in the brain
     const creds = await tx.query<SealedRow & { account_id: string; provider: string }>(
@@ -144,6 +146,26 @@ export async function rotateKek(engine: Engine, oldKeys: Kek | readonly Kek[], n
       );
     }
 
+    // scope: operator-only key rotation reseals the kept copy of every person's link
+    const links = await tx.query<SealedRow & { integration: string; owner_key: string; token_hash: string }>(
+      `SELECT integration, owner_key, token_hash, token_kek_id AS kek_id, token_nonce AS nonce, token_ciphertext AS ciphertext
+         FROM webhook_tokens WHERE token_kek_id <> $1 ORDER BY integration, owner_key`,
+      [next.id],
+    );
+    for (const row of links.rows) {
+      // Only a convenience copy: one that does not open is dropped and made anew by the next recording, never a reason to stop.
+      let sealed: { kek_id: string | null; nonce: string | null; ciphertext: string | null } = { kek_id: null, nonce: null, ciphertext: null };
+      try {
+        sealed = seal(next, unseal(oldKeys, row, webhookTokenAad(row.integration, row.token_hash, row.kek_id)), webhookTokenAad(row.integration, row.token_hash, next.id));
+      } catch (e) {
+        if (!(e instanceof VaultError)) throw e;
+      }
+      await tx.query(
+        `UPDATE webhook_tokens SET token_kek_id = $3, token_nonce = $4, token_ciphertext = $5 WHERE integration = $1 AND owner_key = $2`,
+        [row.integration, row.owner_key, sealed.kek_id, sealed.nonce, sealed.ciphertext],
+      );
+    }
+
     // scope: operator-only key rotation reseals the SMTP password and the unsubscribe key
     const email = (await tx.query<{
       password_host: string | null; password_user: string | null; password_kek_id: string | null; password_nonce: string | null;
@@ -176,7 +198,7 @@ export async function rotateKek(engine: Engine, oldKeys: Kek | readonly Kek[], n
 
     return {
       credentials: creds.rows.length, revocations: queued.rows.length, oauthClients: clients.rows.length, oauthStates: states.rows.length,
-      secretOriginals: originals.rows.length, notificationChannels: channels.rows.length, telegramBot: bot.rows.length, emailSecrets,
+      secretOriginals: originals.rows.length, notificationChannels: channels.rows.length, telegramBot: bot.rows.length, webhookLinks: links.rows.length, emailSecrets,
     };
   });
 }

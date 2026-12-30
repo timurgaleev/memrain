@@ -3,6 +3,7 @@
 // needs; every POST lands in `automation.posts` for the check to assert on.
 
 import { bringBackHeld, heldAnswer, heldListed, settleHeld, type HeldFake } from "./held-fake.ts";
+import type { WebhookStatusView } from "../src/lib/automation.ts";
 
 interface Account {
   id: string;
@@ -182,6 +183,9 @@ export interface AutomationState {
     access_model?: "collections";
     collections?: Array<{ id: string; display_name: string; visibility: string }>;
   };
+  /** The cards of inbound links, and what was asked of them. */
+  webhooks: WebhookStatusView[];
+  webhookPosts: string[];
   failConnectors: number;
   /** Holds the next account list back until the check calls `release`. */
   holdConnectors?: Promise<void>;
@@ -239,6 +243,8 @@ export function scenario(over: Partial<AutomationState["connectors"]> = {}): Aut
       ...over,
     },
     pickers: pickerState(),
+    webhooks: [],
+    webhookPosts: [],
     failConnectors: 0,
     calendars: {
       calendars: [
@@ -469,6 +475,12 @@ export async function automationRoute(request: Request): Promise<Response | null
     const page = all.slice(start, start + limit);
     return Response.json({ days: 30, people: page, next_cursor: start + limit < all.length ? String(start + limit) : null });
   }
+  const hookLink = /^\/admin\/api\/webhooks\/voicenotes\/(link|rotate)$/.exec(path);
+  if (hookLink) {
+    st.webhookPosts.push(hookLink[1]!);
+    const token = `mwh_${(hookLink[1] === "link" ? "x" : "y").repeat(43)}`;
+    return Response.json({ ok: true, url: `https://brain.example.test/hooks/voicenotes/${token}`, path: `/hooks/voicenotes/${token}`, status: st.webhooks[0] });
+  }
   if (request.method === "GET") {
     if (path === "/admin/api/sources/unread") return Response.json(st.unread ?? { sources: [], private: [] });
     if (path === "/admin/api/connectors") {
@@ -505,7 +517,8 @@ export async function automationRoute(request: Request): Promise<Response | null
     });
     if (/\/accounts\/[^/]+\/repos$/.test(path)) return Response.json(st.repos);
     // The Connections page also renders the webhook, Telegram and Email cards; none is set up here.
-    if (path === "/admin/api/webhooks") return Response.json({ webhooks: [], sources: [], preferred_source_id: null, rotate_overlap_seconds: 3600 });
+    if (path === "/admin/api/webhooks") return Response.json({ webhooks: st.webhooks, sources: [], preferred_source_id: null, rotate_overlap_seconds: 3600 });
+    if (path === "/admin/api/webhooks/voicenotes/events") return Response.json({ events: [] });
     if (path === "/admin/api/telegram") return Response.json(TELEGRAM_OFF);
     if (path === "/admin/api/email") return Response.json(EMAIL_OFF);
     if (path === "/admin/api/daemons") return Response.json(st.daemons);
