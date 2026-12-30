@@ -151,8 +151,8 @@ jobs:
     name: Postgres tests
     runs-on: ubuntu-latest
     # Postgres halves only, each on a copy of a migrated template database
-    # (scripts/test-pg.sh): under 10 min. The cap is about twice that.
-    timeout-minutes: 20
+    # (scripts/test-pg.sh): 15 to 20 min, by runner. The cap is about twice that.
+    timeout-minutes: 35
     services:
       postgres:
         image: pgvector/pgvector:pg16
