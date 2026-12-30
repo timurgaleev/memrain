@@ -159,6 +159,24 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(m.asked[1]!.user).not.toContain("by Tina");
   });
 
+  // Value: protects=the earliest open due date of a merged priority; fails_when=it shows its first promise's later date
+  // or none, or takes the date of one that is answered or put off.
+  it("shows the earliest due date among the open promises it merges, and still acts on the first", async () => {
+    const [a, soon, done, later, bare, only] = [await loop({ days: 2 }), await loop({ days: 2 }), await loop({ days: 2 }), await loop({ days: 2 }), await loop({ days: 2 }), await loop({ days: 2 })];
+    const due = (id: number, day: string) => e.query(`UPDATE open_loops SET due_at = $2 WHERE id = $1`, [id, `${day}T00:00:00Z`]);
+    await due(a.id, "2027-12-31");
+    await due(soon.id, "2027-01-08");
+    await due(done.id, "2026-12-22");
+    await due(later.id, "2026-12-23");
+    await due(only.id, "2027-01-15");
+    await run(model(pick([a.id, soon.id, done.id, later.id], [bare.id, only.id]), say({}, {})));
+    await ownerCloseLoop(e, ["person-ora"], done.id, "done");
+    await snoozeLoop(e, ["person-ora"], later.id, new Date(Date.now() + 14 * DAY_MS));
+    const data = await digest();
+    expect(data.first?.map(l => [l.id, l.dueAt?.slice(0, 10), l.dueIsDate])).toEqual([[a.id, "2027-01-08", true], [bare.id, "2027-01-15", true]]);
+    expect(await text()).toContain("due 8 Jan");
+  });
+
   it("takes an item away once it is answered, put off or its page is gone, and its merged twin with it", async () => {
     const [a, twin, b, c] = [await loop({ days: 2 }), await loop({ days: 2 }), await loop({ days: 2 }), await loop({ days: 2 })];
     await run(model(pick([a.id, twin.id], [b.id], [c.id]), say({}, {}, {})));

@@ -136,7 +136,8 @@ const waits = (l: OpenLoopRow | undefined, aside = false): boolean =>
   l !== undefined && (l.status === "open" ? !isPostponed(l) : aside && (l.closed_by === "staleness" || l.closed_by === "not_reply_needed"));
 
 export interface ShownAdvice {
-  items: Array<AdviceItem & { loop: OpenLoopRow }>;
+  /** `loop`: the item's first loop, which its buttons act on. `due`: the one of its waiting loops that is due first; undefined: none has a due date. */
+  items: Array<AdviceItem & { loop: OpenLoopRow; due: OpenLoopRow | undefined }>;
   /** By the meeting's thread reference. */
   prep: Map<string, string>;
   /** Loops the digest's other lists leave out: named above, or answered as part of an earlier item. */
@@ -156,7 +157,9 @@ export async function adviceToShow(engine: Engine, memberId: string | null, day:
   const seen = (ids: readonly number[]) => ids.length > 0 && ids.every(id => rows.has(id));
   const items = (today?.items ?? []).flatMap((i) => {
     const loop = rows.get(i.ids[0]!);
-    return seen(i.ids) && waits(loop) ? [{ ...i, loop: loop! }] : [];
+    if (!seen(i.ids) || !waits(loop)) return [];
+    const due = i.ids.map(id => rows.get(id)!).filter(l => waits(l) && l.due_at !== null).sort((x, y) => x.due_at!.localeCompare(y.due_at!))[0];
+    return [{ ...i, loop: loop!, due }];
   });
   return {
     items,

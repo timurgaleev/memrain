@@ -48,6 +48,13 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.56.1] — 2026-12-30
+
+### Fixed
+
+- The morning digest names the year of a due date that is far away: "due 31 Dec 2027", not "due 31 Dec".
+- A priority made of several promises shows the earliest due date among those still open, not the first promise's.
+
 ## [0.56.0] — 2026-12-30
 
 ### Added

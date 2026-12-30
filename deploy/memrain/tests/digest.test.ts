@@ -115,6 +115,15 @@ describe("digest text", () => {
     expect(itemParts({ summary: "Model wrote this", counterparty: "Jonas" })).toBeNull();
   });
 
+  // Value: protects=a due day in another year being told from the one a few days away; fails_when=a promise due in a
+  // year reads as due next week, or an overdue one from last winter as due soon.
+  it("names the year of a due day half a year or more away in another year", () => {
+    const due = (dueAt: string) => loop(`Due ${dueAt}`, { dueAt: `${dueAt}T00:00:00.000Z`, dueIsDate: true });
+    const promises = [due("2027-12-31"), due("2027-01-08"), due("2025-12-30"), due("2026-01-05")];
+    const text = formatDigest({ ...empty, promises, promisesTotal: 4 }, DAY, BERLIN);
+    expect(text.match(/<i>.*due.*<\/i>/g)).toEqual(["<i>due 31 Dec 2027</i>", "<i>due 8 Jan</i>", "<i>was due 30 Dec 2025</i>", "<i>was due 5 Jan</i>"]);
+  });
+
   // Value: protects=sections listing the top 5 with the rest counted, times in Berlin, a due date instead of the age,
   // and no "URGENT"; fails_when=more than 5 items are listed, the count is wrong, a time is shown in UTC, or a due day
   // is named wrong.

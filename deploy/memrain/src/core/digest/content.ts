@@ -306,9 +306,9 @@ export async function readDigest(
       ...(returned(l) ? { postponed: true } : {}),
     });
     return {
-      ...(advice === null || advice.items.length === 0 ? {} : { first: advice.items.map(({ loop: l, do: what, why, minutes }): DigestLoop => ({
+      ...(advice === null || advice.items.length === 0 ? {} : { first: advice.items.map(({ loop: l, due, do: what, why, minutes }): DigestLoop => ({
         id: l.id, sourceId: l.source_id, summary: l.summary, counterparty: l.counterparty, loopType: l.loop_type, openedAt: l.opened_at, saidAt: l.last_activity_at,
-        dueAt: l.due_at, dueIsDate: l.kind !== "calendar", remind: false, advice: { do: what, why, minutes },
+        dueAt: due?.due_at ?? null, dueIsDate: due !== undefined && due.kind !== "calendar", remind: false, advice: { do: what, why, minutes },
       })) }),
       events: shownEvents.map(({ thread, ...e }) => (advice?.prep.has(thread) ? { ...e, prep: advice.prep.get(thread)! } : e)),
       eventsTotal: shownEvents.length,
@@ -344,6 +344,10 @@ const dayMonth = (date: string) => `${noon(date).getUTCDate()} ${MONTHS[noon(dat
 function daysUntil(day: string, date: string): number {
   return Math.round((Date.parse(`${day}T00:00:00Z`) - Date.parse(`${date}T00:00:00Z`)) / 86_400_000);
 }
+
+/** "18 Dec", with the year when `day` is in another year than `today` and half a year or more away: it would read as a few weeks off. */
+const dayMonthNear = (day: string, today: string) =>
+  `${dayMonth(day)}${day.slice(0, 4) === today.slice(0, 4) || Math.abs(daysUntil(day, today)) < 180 ? "" : ` ${day.slice(0, 4)}`}`;
 
 /** Characters of the judge's reason shown under an item. */
 const REASON_SHOWN = 80;
@@ -462,13 +466,12 @@ export const closingLine = (v: Pick<DigestView, "weekday">) => `That's everythin
 function itemView(n: number, l: DigestLoop, date: string, tz: string, asks = false): DigestItemView {
   const parts = l.advice ? null : itemParts(l);
   const saidDay = localDateTime(new Date(l.saidAt ?? l.openedAt), tz).date;
-  // "since 14 Mar" of last year would read as a few weeks ago.
-  const said = `${dayMonth(saidDay)}${saidDay.slice(0, 4) === date.slice(0, 4) || daysUntil(date, saidDay) < 180 ? "" : ` ${saidDay.slice(0, 4)}`}`;
+  const said = dayMonthNear(saidDay, date);
   let when = asks ? `you said it on ${said}` : `since ${said}`;
   if (l.dueAt !== null) {
     const dueDay = l.dueIsDate ? l.dueAt.slice(0, 10) : localDateTime(new Date(l.dueAt), tz).date;
     const d = daysUntil(dueDay, date);
-    when = `${d < 0 ? "was due" : "due"} ${d === 0 ? "today" : d === 1 ? "tomorrow" : d > 1 && d < 7 ? weekdayOf(dueDay) : dayMonth(dueDay)}`;
+    when = `${d < 0 ? "was due" : "due"} ${d === 0 ? "today" : d === 1 ? "tomorrow" : d > 1 && d < 7 ? weekdayOf(dueDay) : dayMonthNear(dueDay, date)}`;
   }
   if (l.advice) {
     return {
