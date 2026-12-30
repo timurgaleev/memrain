@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { nameOf } from "../lib/collections.ts";
 import { fmtAgo } from "../lib/format.ts";
 import { buildHash } from "../lib/route.ts";
 import { rowHoldText, type LinkConflict, type TrustProposal, type WriteGateHold, type WriteGateRowHold } from "../lib/review.ts";
@@ -12,6 +13,9 @@ export function plainName(slug: string): string {
   return s.charAt(0).toUpperCase() + s.slice(1);
 }
 
+/** A page's name from its address; a person's with every name capitalised. */
+export const slugTitle = (slug: string) => slug.startsWith("people/") ? plainName(slug).replace(/ \p{Ll}/gu, (c) => c.toUpperCase()) : plainName(slug);
+
 export function ItemHead({ name, path = "", sourceId, at, now, children }: { name: string; path?: string; sourceId?: string; at: string; now: number; children?: ReactNode }) {
   return (
     <div>
@@ -20,7 +24,7 @@ export function ItemHead({ name, path = "", sourceId, at, now, children }: { nam
         {children}
         <span className="muted small">{fmtAgo(at, now)}</span>
       </div>
-      <div className="muted small wrap-anywhere">{sourceId && <>In <span className="mono">{sourceId}</span></>}{sourceId && path && " · "}{path && <span className="mono">{path}</span>}</div>
+      <div className="muted small wrap-anywhere">{sourceId && <>In <span title={sourceId}>{nameOf(new Map(), "source", sourceId)}</span></>}{sourceId && path && " · "}{path && <span className="mono">{path}</span>}</div>
     </div>
   );
 }
@@ -28,11 +32,10 @@ export function ItemHead({ name, path = "", sourceId, at, now, children }: { nam
 export const KIND_LABEL: Record<WriteGateRowHold["kind"], string> = { fact: "fact", take: "opinion", timeline: "timeline entry" };
 export const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
-/** Who wrote a held text, in one plain sentence: the reason it waits. */
-function heldBecause(origin: string): string {
-  return origin === "external"
-    ? "This outside text reads like orders to the AI, so it is kept out of search until you decide."
-    : "An agent wrote text that reads like orders to the AI, so it is kept out of search until you decide.";
+/** Who wrote a held text, in one plain sentence: the reason it waits for the person. */
+function heldBecause(origin: string, open: boolean): string {
+  const why = origin === "external" ? "This outside text reads like orders to the AI" : "An agent wrote text that reads like orders to the AI";
+  return open ? `${why}, so it is kept out of search until you decide.` : `${why}.`;
 }
 
 /** A trust tier as the person or kind of writer behind it. */
@@ -44,7 +47,7 @@ const WITHHELD = "This text belongs to somebody else, so it is not shown here.";
 export function DocumentText({ hold }: { hold: WriteGateHold }) {
   return (
     <>
-      <p className="hold-why">{heldBecause(hold.origin)}</p>
+      <p className="hold-why">{heldBecause(hold.origin, hold.decision === null)}</p>
       <blockquote className="hold-excerpt">{hold.excerpt || (hold.withheld ? WITHHELD : "")}</blockquote>
     </>
   );
@@ -56,12 +59,20 @@ export function RowText({ hold }: { hold: WriteGateRowHold }) {
   const { text, detail } = rowHoldText(hold);
   return (
     <>
-      <p className="hold-why">{heldBecause(hold.origin)}</p>
+      <p className="hold-why">{heldBecause(hold.origin, hold.status === "held")}</p>
       <blockquote className="hold-excerpt">{text || (hold.withheld ? WITHHELD : "")}</blockquote>
       {detail && <blockquote className="hold-excerpt">{detail}</blockquote>}
     </>
   );
 }
+
+const DECIDED: Record<NonNullable<WriteGateHold["decision"]>, string> = { approved: "Saved", rejected: "Kept out", superseded: "Replaced by a newer version" };
+const TRUST_DECIDED: Record<TrustProposal["status"], string> = { pending: "", accepted: "The change was accepted", rejected: "The fact stayed as it was", stale: "Out of date: a fact changed since" };
+
+/** What was decided about an item, in a few words. */
+export const documentDecided = (h: WriteGateHold) => (h.decision ? DECIDED[h.decision] : "The document changed since it was held");
+export const rowDecided = (h: WriteGateRowHold) => (h.status === "released" ? "Saved" : "Kept out");
+export const trustDecided = (p: TrustProposal) => TRUST_DECIDED[p.status];
 
 export const proposalName = (p: TrustProposal) => `${p.entity_slug ? plainName(p.entity_slug) : `Fact ${p.target_id}`}${p.dimension ? `: ${p.dimension}` : ""}`;
 

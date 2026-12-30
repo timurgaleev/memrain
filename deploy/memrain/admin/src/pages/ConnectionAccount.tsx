@@ -22,6 +22,7 @@ import {
   providerLabel,
   type ConnectorAccountView,
 } from "../lib/automation.ts";
+import { accessNames, nameOf } from "../lib/collections.ts";
 import { fmtAgo, fmtInt, fmtUsd } from "../lib/format.ts";
 import { withReauth } from "../lib/passkey-ceremony.ts";
 import { FactsPanel, FactsSummary, OnOffBadge } from "./ConnectionFacts.tsx";
@@ -299,7 +300,7 @@ export function AccountEntry({ account: a, columns, connectorsOn, keyBased, onOp
                       onSaved={onDone}
                     />
                   )}
-                  <dt>Saved in</dt><dd>source <span className="mono">{a.source_id}</span></dd>
+                  <dt>Saved in</dt><dd title={a.source_id}>{nameOf(accessNames(collections), "source", a.source_id)}</dd>
                   <dt>Permissions</dt>
                   <dd>
                     {a.credential === null ? "none stored" : a.credential.scopes.length === 0 ? "none" : (

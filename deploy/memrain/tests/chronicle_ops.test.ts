@@ -234,6 +234,23 @@ describe("chronicle timeline reads", () => {
     expect(p.events.map((e: any) => e.summary)).toContain("Kickoff with Alice");
   });
 
+  // Value: protects=a timeline that shows every event asked for; fails_when=a limit above some inner cap falls back to
+  // the default of 20; why_new=the panels asked for 1000 and got 20 without a word; seam=none
+  it("gives as many events as the limit asks for", async () => {
+    await storage.engine().query(
+      `INSERT INTO timeline_events (slug, source_id, occurred_at, event)
+       SELECT 'life/diary/2026-07-05', '${A}', t, 'Many ' || n FROM generate_series(1, 60) n, (VALUES ('2031-03-04T10:00:00Z'::timestamptz), ('2030-03-04T10:00:00Z'::timestamptz)) v(t)`,
+    );
+    try {
+      for (const [name, args, all] of [["chronicle_since", { since: "2030-01-01" }, 120], ["chronicle_on_this_day", { date: "2032-03-04" }, 120], ["chronicle_day", { date: "2031-03-04" }, 60]] as const) {
+        expect([name, payload(await call(name, { ...args, limit: 1000 })).events.length]).toEqual([name, all]);
+        expect([name, payload(await call(name, { ...args, limit: 55 })).events.length]).toEqual([name, 55]);
+      }
+    } finally {
+      await storage.engine().query(`DELETE FROM timeline_events WHERE event LIKE 'Many %'`);
+    }
+  });
+
   it("chronicle_last_seen resolves an entity to a days_ago", async () => {
     const p = payload(await call("chronicle_last_seen", { entity: "people/alice" }));
     expect(p.ok).toBe(true);

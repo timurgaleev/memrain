@@ -646,6 +646,11 @@ export async function removeLink(
   };
 }
 
+/** The document path of the body mirror of the `pages` row aliased `alias`. */
+const pageMirrorPathSql = (alias: string): string => `CASE
+                         WHEN ${alias}.source_id IS NULL OR ${alias}.source_id = 'default' THEN 'page://' || ${alias}.slug
+                         ELSE 'page://' || ${alias}.source_id || '/' || ${alias}.slug END`;
+
 /**
  * SQL that is true unless the endpoint `slugExpr` names a page the reader must
  * not see: one that is soft-deleted, or whose body mirror is archived or
@@ -667,9 +672,7 @@ export function liveEndpointSql(slugExpr: string): string {
          AND (hp.deleted_at IS NOT NULL
               OR EXISTS (
                 SELECT 1 FROM documents hd
-                 WHERE hd.source_path = CASE
-                         WHEN hp.source_id IS NULL OR hp.source_id = 'default' THEN 'page://' || hp.slug
-                         ELSE 'page://' || hp.source_id || '/' || hp.slug END
+                 WHERE hd.source_path = ${pageMirrorPathSql("hp")}
                    AND (hd.archived OR NOT ${quarantineFilterFragment("hd")}))))`;
 }
 
@@ -768,7 +771,7 @@ export interface GraphHubs {
 
 /**
  * The most connected pages of the whole brain, for the admin Graph home. A
- * visible page is a live page row that `liveEndpointSql` keeps; only edges
+ * visible page is a live page row whose mirror is neither archived nor quarantined; only edges
  * with a visible page at BOTH ends count, so a dangling target (kept by
  * `liveEdgeSql`) adds nothing to either side. Ties go to the page with more
  * inbound links, then to the slug.
@@ -780,16 +783,19 @@ export async function graphHubs(engine: Engine, opts: { limit?: number; closedSo
   const closed = opts.closedSources ?? [];
   const shut = (alias: string) => (closed.length === 0 ? "" : ` AND NOT (${alias}.source_id = ANY(${sourceIdsLiteral(closed)}))`) +
     andMemberLineage("page", `${alias}.slug`);
+  // `pages` rows are at hand here, so the mirror is looked up from the row: liveEndpointSql would look the page up again.
+  const live = (alias: string) => `NOT EXISTS (SELECT 1 FROM documents hd
+             WHERE hd.source_path = ${pageMirrorPathSql(alias)} AND (hd.archived OR NOT ${quarantineFilterFragment("hd")}))`;
   // The edge set is driven from `links` with PK lookups into `pages`, not by
   // joining a visible-pages CTE to itself: without table statistics (PGLite
   // never analyzes) the planner estimates such a CTE at one row and nests
   // the two scans, which took seconds on a 2k-page brain.
-  const visibleEdges = `e AS (
+  const visibleEdges = `e AS MATERIALIZED (
       SELECT l.source_slug AS s, l.target_slug AS t FROM links l
         JOIN pages a ON a.slug = l.source_slug AND a.deleted_at IS NULL
         JOIN pages b ON b.slug = l.target_slug AND b.deleted_at IS NULL
        WHERE l.source_slug <> l.target_slug
-         AND ${liveEndpointSql("a.slug")} AND ${liveEndpointSql("b.slug")}${shut("a")}${shut("b")}
+         AND ${live("a")} AND ${live("b")}${shut("a")}${shut("b")}
     )`;
   const hubs = await engine.query<{
     slug: string;
@@ -799,6 +805,7 @@ export async function graphHubs(engine: Engine, opts: { limit?: number; closedSo
     out_degree: number;
     degree: number;
   }>(
+    // scope: upstream `shut` holds every page to the read set, or keeps the closed sources out
     `WITH ${visibleEdges}, deg AS (
        SELECT slug, sum(i)::int AS in_degree, sum(o)::int AS out_degree FROM (
          SELECT t AS slug, 1 AS i, 0 AS o FROM e
@@ -813,11 +820,12 @@ export async function graphHubs(engine: Engine, opts: { limit?: number; closedSo
     [limit],
   );
   const counts = await engine.query<{ linked_pages: number; total_links: number; total_pages: number }>(
+    // scope: upstream `shut` holds every page to the read set, or keeps the closed sources out
     `WITH ${visibleEdges}
      SELECT (SELECT count(*) FROM (SELECT s FROM e UNION SELECT t FROM e) x)::int AS linked_pages,
             (SELECT count(*) FROM e)::int AS total_links,
             (SELECT count(*) FROM pages p
-              WHERE p.deleted_at IS NULL AND ${liveEndpointSql("p.slug")}${shut("p")})::int AS total_pages`,
+              WHERE p.deleted_at IS NULL AND ${live("p")}${shut("p")})::int AS total_pages`,
   );
   const c = counts.rows[0];
   return {

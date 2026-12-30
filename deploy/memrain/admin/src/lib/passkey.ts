@@ -114,6 +114,7 @@ const EVENT_LABELS: Record<string, string> = {
   "recovery.failed": "Recovery code refused",
   "notice.acked": "Security notice dismissed",
   "client.renamed": "App renamed",
+  "key.renamed": "Key renamed",
   rate_limited: "Attempts slowed down",
 };
 

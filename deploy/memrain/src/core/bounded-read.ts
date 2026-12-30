@@ -1,3 +1,4 @@
+import type { Engine } from "./engine/interface.ts";
 import { OperationError } from "./operation-error.ts";
 import { andMemberLineage, worldOrOwnSql } from "./member-isolation.ts";
 import { assertSqlAlias, factSourceEligibleSql } from "./quarantine.ts";
@@ -35,4 +36,19 @@ export function eligibleFactSql(alias: string, remote: boolean): string {
       SELECT 1 FROM unnest(ARRAY[${alias}.entity_slug, ${alias}.source_slug, ${alias}.source_markdown_slug]) origin(slug)
       WHERE origin.slug LIKE 'life/diary/%' OR EXISTS (SELECT 1 FROM pages diary
         WHERE diary.slug = origin.slug AND diary.source_id = ${alias}.source_id AND NOT (${nonDiaryPageSql("diary")})))` : ""}`;
+}
+
+/** What the reader's facts are about, by name: the ones with the most facts first. They need no page of their own. */
+export async function factSubjects(
+  engine: Pick<Engine, "query">, opts: { words: string; limit: number; remote: boolean; sourceIds?: readonly string[] | undefined },
+): Promise<Array<{ slug: string; facts: number }>> {
+  const words = opts.words.toLowerCase().split(/[\s/_-]+/).filter(Boolean).slice(0, 8).map((w) => `%${w.replace(/[\\%_]/g, "\\$&")}%`);
+  if (words.length === 0) return [];
+  // scope: upstream opts.sourceIds and the caller's isolation; undefined is the owner's whole brain
+  return (await engine.query<{ slug: string; facts: number }>(
+    `SELECT f.entity_slug AS slug, count(*)::int AS facts FROM entity_facts f
+      WHERE f.entity_slug ILIKE ALL($1::text[]) AND ($2::text[] IS NULL OR f.source_id = ANY($2::text[])) AND ${eligibleFactSql("f", opts.remote)}
+      GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT $3`,
+    [words, opts.sourceIds ? [...opts.sourceIds] : null, opts.limit],
+  )).rows;
 }

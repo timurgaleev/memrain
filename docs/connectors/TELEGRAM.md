@@ -232,7 +232,7 @@ To go back, see Rollback below.
   delivered waits for it: the bot says
   "try the link again in a few seconds", and neither the code nor the number
   is spent.
-- The Telegram card lists 100 chats at a time, with **Load more** and the
+- The Telegram card lists 100 chats at a time, with **Show more** and the
   total.
 - A body over 64 KiB is refused with `413` before it is read.
 - One answer at a time: a message sent while an earlier answer (from Telegram

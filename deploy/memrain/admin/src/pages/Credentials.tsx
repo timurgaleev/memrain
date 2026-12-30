@@ -26,7 +26,9 @@ interface CredentialUsage {
 interface CredentialRow {
   auth_type: "oauth" | "api_key";
   id: string;
+  /** What a key is called in the log; `display_name` is what its person called it. */
   name: string;
+  display_name?: string | null;
   grant_types: string[] | null;
   scope: string | null;
   token_ttl: number | null;
@@ -61,6 +63,7 @@ export function accessWords(scope: string | null): string {
   return [...has].join(", ");
 }
 
+const called = (r: CredentialRow) => r.display_name ?? r.name;
 const when = (iso: string | null) => (iso ? fmtAgo(iso, Date.now()) : "Never");
 
 export function CredentialsSection() {
@@ -72,14 +75,14 @@ export function CredentialsSection() {
   const [confirmUi, ask] = useConfirm();
   // Revoked rows are history: the working ones come first.
   const rows = [...(list.data?.agents ?? [])].sort((a, b) => Number(b.status === "active") - Number(a.status === "active"));
-  const { shown, search, more } = useListFilter(rows, "Find an app or key", (r) => `${r.name} ${r.id}`);
+  const { shown, search, more } = useListFilter(rows, "Find an app or key", (r) => `${called(r)} ${r.name} ${r.id}`);
   const close = () => setEditing(null);
   const row = editing?.row;
 
   const revoke = async (r: CredentialRow) => {
     const app = r.auth_type === "oauth";
     if (!await ask({
-      title: `Revoke ${r.name}?`,
+      title: `Revoke ${called(r)}?`,
       body: app
         ? "The app stops working at once and everyone signed in through it is signed out. This cannot be undone; you can add the app again."
         : "Anything that uses this key stops working at once. This cannot be undone; you can create a new key.",
@@ -92,7 +95,7 @@ export function CredentialsSection() {
       else await api.revokeApiKey(r.name);
       list.reload();
     } catch (e) {
-      setError(`${r.name} was not revoked. ${errorSentence(e)}`);
+      setError(`${called(r)} was not revoked. ${errorSentence(e)}`);
     }
   };
 
@@ -124,7 +127,7 @@ export function CredentialsSection() {
                 return [
                   <tr key={key}>
                     <th scope="row">
-                      <span title={r.id}>{r.name}</span>
+                      <span title={r.auth_type === "oauth" ? r.id : r.name}>{called(r)}</span>
                       {!active && <span className="badge badge-off ml-2">Revoked</span>}
                     </th>
                     <td data-label="Type">{r.auth_type === "oauth" ? "App sign-in" : "Key"}</td>
@@ -133,12 +136,12 @@ export function CredentialsSection() {
                     <td data-label="Last used"><span title={r.usage.last_used_at ?? undefined}>{when(r.usage.last_used_at)}</span></td>
                     <td className="row-actions">
                       {active && (
-                        <button className="btn btn-secondary btn-sm" aria-label={`Permissions ${r.name}`}
+                        <button className="btn btn-secondary btn-sm" aria-label={`Permissions ${called(r)}`}
                           onClick={() => setEditing({ row: r, what: "permissions" })}>Permissions</button>
                       )}
                       {active && (
                         <button className="btn btn-secondary btn-sm" aria-expanded={open} aria-controls={open ? `cred-${key}` : undefined}
-                          aria-label={`Manage ${r.name}`} onClick={() => setManaging(open ? null : key)}>Manage</button>
+                          aria-label={`Manage ${called(r)}`} onClick={() => setManaging(open ? null : key)}>Manage</button>
                       )}
                     </td>
                   </tr>,
@@ -151,7 +154,7 @@ export function CredentialsSection() {
                             {r.auth_type === "oauth" && <> · a sign-in lasts {lengthWords(r.token_ttl)}</>}
                           </span>
                           <div className="page-actions">
-                            {r.auth_type === "oauth" && <button className="btn btn-secondary btn-sm" onClick={() => setEditing({ row: r, what: "name" })}>Rename</button>}
+                            <button className="btn btn-secondary btn-sm" onClick={() => setEditing({ row: r, what: "name" })}>Rename</button>
                             {r.auth_type === "oauth" && <button className="btn btn-secondary btn-sm" onClick={() => setEditing({ row: r, what: "length" })}>Sign-in length</button>}
                             {signIn && (
                               <button className="btn btn-secondary btn-sm" onClick={() => setEditing({ row: r, what: "addresses" })}>
@@ -230,14 +233,15 @@ interface EditProps { row: CredentialRow; onClose: () => void; onSaved: () => vo
 
 function NameDialog({ row, onClose, onSaved }: EditProps) {
   const id = useId();
-  const [name, setName] = useState(row.name);
+  const [name, setName] = useState(called(row));
+  const save = () => (row.auth_type === "oauth" ? api.renameClient(row.id, name.trim(), row.name) : api.renameApiKey(row.name, name.trim()));
   return (
-    <EditDialog title={`Rename ${row.name}`} ready={name.trim() !== ""} save={() => api.renameClient(row.id, name.trim(), row.name)} onClose={onClose} onSaved={onSaved}>
+    <EditDialog title={`Rename ${called(row)}`} ready={name.trim() !== ""} save={save} onClose={onClose} onSaved={onSaved}>
       <div className="field field-wide">
         <label className="field-label" htmlFor={id}>Name</label>
         <input id={id} value={name} maxLength={100} autoComplete="off" onChange={(e) => setName(e.target.value)} />
       </div>
-      <p className="hint">Only the name changes. The app stays connected and keeps its permissions.</p>
+      <p className="hint">Only the name changes. {row.auth_type === "oauth" ? "The app" : "Whatever uses the key"} stays connected and keeps its permissions.</p>
     </EditDialog>
   );
 }
@@ -281,9 +285,9 @@ function TokenGrantView({ row, onClose }: { row: CredentialRow; onClose: () => v
     ["Reads text written by", writerWords(row.min_trust ?? null) ?? ""],
     ["Daily limit (USD)", row.budget_usd_per_day == null ? "unlimited" : String(row.budget_usd_per_day)],
     ["Whose opinions it sees", refused ?? (row.takes_holders_effective ? list(row.takes_holders_effective) : "everyone's")],
-      ];
+  ];
   return (
-    <Dialog title={`Permissions: ${row.name}`} onClose={onClose}>
+    <Dialog title={`Permissions: ${called(row)}`} onClose={onClose}>
       <p className="text-xs mt-0">
         What it can see is chosen below. The rest is set on the server.{" "}
         <InfoTip label="Permissions of a key">Whoever runs the server can change these there.</InfoTip>

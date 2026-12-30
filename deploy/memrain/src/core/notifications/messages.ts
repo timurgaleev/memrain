@@ -121,6 +121,53 @@ async function connectorParts(engine: Engine, accountId: string): Promise<Connec
 /** "Gmail", or "zoe's Gmail" for a member's account. */
 const whose = (c: ConnectorParts) => (c.member === null ? c.name : `${c.member}'s ${c.name}`);
 
+/**
+ * What each of these notifications is about, in words, for the owner's own
+ * list: the account by its service and member, the former member, the digest,
+ * the bot, or whose private space it is. Never an address. One it has no words
+ * for is left out: a task, a paid feature and a shared source are named by the
+ * page, and an account that is gone has no name left.
+ */
+export async function notificationLabels(engine: Engine, ids: readonly number[]): Promise<Map<number, string>> {
+  if (ids.length === 0) return new Map();
+  // scope: operator-only names for the owner's own list of problems; services, kinds and members' names, no content and no address
+  const r = await engine.query<{
+    id: number; kind: NotificationKind; ref: string; provider: string | null; source_kind: string | null; services: string[] | null;
+    member: string | null; space: string | null; bot: string | null; digest: boolean;
+  }>(
+    `SELECT n.id::int AS id, n.kind, n.ref, a.provider, s.kind AS source_kind, a.services,
+            COALESCE(NULLIF(trim(m.display_name), ''), m.id) AS member,
+            COALESCE(ms.kind, CASE WHEN own.id IS NOT NULL THEN 'private space' END) AS space,
+            b.bot_username AS bot, d.id IS NOT NULL AS digest
+       FROM (SELECT id, kind, ref, CASE kind WHEN 'webhook_failing' THEN substr(ref, length('voicenotes:') + 1)
+                                             WHEN 'write_gate_hold' THEN ref WHEN 'source_unread' THEN ref END AS about
+               FROM notifications WHERE id = ANY($1::bigint[])) n
+       LEFT JOIN connector_accounts a ON a.id::text = n.ref
+       LEFT JOIN sources s ON s.id = a.source_id
+       LEFT JOIN digest_destinations d ON n.kind = 'email_bouncing' AND d.id::text = n.ref
+       LEFT JOIN telegram_bot b ON n.kind = 'telegram_webhook_lost' AND b.bot_id::text = n.ref
+       LEFT JOIN member_sources ms ON ms.source_id = n.about
+       LEFT JOIN members own ON own.personal_source_id = n.about
+       LEFT JOIN members m ON m.id = CASE n.kind
+              WHEN 'provider_access_open' THEN regexp_replace(n.ref, '^(app:)?(.*):[^:]*$', '\\2')
+              WHEN 'email_bouncing' THEN substr(d.recipient, length('member:') + 1)
+              ELSE COALESCE(a.member_id, ms.member_id, own.id) END`,
+    [[...ids]],
+  );
+  const labels = new Map<number, string>();
+  for (const row of r.rows) {
+    const provider = row.ref.slice(row.ref.lastIndexOf(":") + 1);
+    const thing = row.provider !== null ? connectorName(row.provider, row.source_kind ?? "", row.services ?? [])
+      : row.kind === "provider_access_open" ? PROVIDERS[provider] ?? provider
+      : row.digest ? "morning digest"
+      : row.kind === "webhook_failing" && row.member !== null ? "VoiceNotes"
+      : row.space;
+    if (row.bot !== null) labels.set(Number(row.id), `@${row.bot}`);
+    else if (thing !== null) labels.set(Number(row.id), row.member !== null ? `${row.member}'s ${thing}` : row.digest ? "Your own morning digest" : thing);
+  }
+  return labels;
+}
+
 /** The sentences of a member's account that are not connector_stalled; the owner's own keep the plain labels. */
 const MEMBER_ACCOUNT_SENTENCES: Partial<Record<NotificationKind, { alert: (name: string) => string; recovery: (name: string) => string }>> = {
   needs_reconnect: { alert: (n) => `${n} needs to be reconnected`, recovery: (n) => `${n} is connected again` },

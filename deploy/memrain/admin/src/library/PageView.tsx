@@ -1,8 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { tool } from "../api.ts";
-import { describeError, useAsync, useNow } from "../hooks.ts";
+import { describeError, useAsync, useGrowingList, useNow } from "../hooks.ts";
 import type { AsyncState } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
+import { ShowMore } from "../components/LoadMore.tsx";
+import { plainName } from "../components/ReviewCards.tsx";
+import { typeName } from "../lib/page-types.ts";
 import { Markdown } from "../components/Markdown.tsx";
 import { SourceLink } from "../components/SourceLink.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
@@ -11,7 +14,7 @@ import { Toast } from "../components/Toast.tsx";
 import type { ToastSpec } from "../components/Toast.tsx";
 import { fmtAgo, kindOfLink } from "../lib/format.ts";
 import {
-  parseGetLinks, parseGetTags, parseGraphNeighbors, parsePageGet, parsePageVersions, parseTagWrite,
+  ToolError, parseGetLinks, parseGetTags, parseGraphNeighbors, parsePageGet, parsePageVersions, parseTagWrite,
 } from "../lib/tool-result.ts";
 import type { LinkGroup } from "../lib/tool-result.ts";
 import { buildHash } from "../lib/route.ts";
@@ -69,7 +72,7 @@ function PageView({ slug, quote, canTag }: { slug: string; quote: string | null;
   const page = useAsync(async (s) => parsePageGet(await tool("page_get", { slug }, s)), [slug]);
   const tags = useAsync(async (s) => parseGetTags(await tool("get_tags", { slug }, s)), [slug]);
   const links = useAsync(async (s) => parseGetLinks(await tool("get_links", { slug, limit: 200 }, s)), [slug]);
-  const versions = useAsync(async (s) => parsePageVersions(await tool("page_versions", { slug, limit: 10 }, s)), [slug]);
+  const versions = useGrowingList(async (limit, s) => parsePageVersions(await tool("page_versions", { slug, limit }, s)), [slug], { start: 10, max: 200 });
   const neighbors = useAsync(async (s) => parseGraphNeighbors(await tool("graph_neighbors", { slug, direction: "both", limit: 20 }, s)), [slug]);
   const [raw, setRaw] = useState(false);
   const [openVersion, setOpenVersion] = useState<number | null>(null);
@@ -77,7 +80,7 @@ function PageView({ slug, quote, canTag }: { slug: string; quote: string | null;
 
   const p = page.data?.kind === "page" ? page.data : null;
   useQuoteHighlight(body, quote, raw ? null : p?.page.markdown_body);
-  const title = p?.page.title || slug;
+  const title = p?.page.title || plainName(slug);
 
   return (
     <>
@@ -97,7 +100,12 @@ function PageView({ slug, quote, canTag }: { slug: string; quote: string | null;
 
       <div className="page-layout">
         <div className="page-main">
-          <Section state={page}>
+          {page.data === null && page.error instanceof ToolError && page.error.code === "not_found" ? (
+            <div className="panel">
+              <p>There is no page with this name. Another page may link to it before anybody has written it.</p>
+              <p><a href="#pages">All pages</a></p>
+            </div>
+          ) : <Section state={page}>
             {(d) => d.kind === "ambiguous" ? (
               <div className="panel">
                 <h2 className="panel-title">“{slug}” matches more than one page</h2>
@@ -110,11 +118,11 @@ function PageView({ slug, quote, canTag }: { slug: string; quote: string | null;
             ) : (
               <article className="panel">
                 <div className="meta-row">
-                  {d.page.type && <span className="badge badge-read">{d.page.type}</span>}
+                  {d.page.type && <span className="badge badge-read" title={d.page.type}>{typeName(d.page.type)}</span>}
                   {d.quarantined && <span className="badge badge-admin" title="Set aside: search and answers leave this page out">set aside</span>}
                   <span className="muted">version {d.version}</span>
                   {d.page.updated_at && <span className="muted" title={d.page.updated_at}>updated {fmtAgo(d.page.updated_at, now)}</span>}
-                  {d.page.source_id && <span className="muted">in <span className="mono">{d.page.source_id}</span></span>}
+                  {d.page.source_id && <span className="muted">in <span title={d.page.source_id}>{d.page.source_id === "default" ? "Main notes" : plainName(d.page.source_id)}</span></span>}
                   {d.page.source_note && <span className="muted">no link to the original <InfoTip label="No link to the original">{d.page.source_note}</InfoTip></span>}
                   <span className="spacer" />
                   <div className="segmented segmented-sm" role="group" aria-label="How to show the text">
@@ -125,18 +133,19 @@ function PageView({ slug, quote, canTag }: { slug: string; quote: string | null;
                 {raw ? <pre className="raw">{d.page.markdown_body}</pre> : <div ref={body}><Markdown source={d.page.markdown_body} title={title} /></div>}
               </article>
             )}
-          </Section>
+          </Section>}
 
           <h2 className="section-title">Earlier versions</h2>
           <section className="panel">
             <Section state={versions} isEmpty={(d) => d.length === 0} emptyText="No earlier versions recorded.">
               {(rows) => (
+                <>
                 <ul className="versions">
                   {rows.map((v, i) => (
                     <li key={`${v.version_n ?? "x"}:${i}`}>
                       <div className="version-row">
                         <span>Version {v.version_n ?? "?"}</span>
-                        <span className="muted">{v.written_by ? `by ${v.written_by}` : "writer not recorded"}</span>
+                        <span className="muted">{v.written_by ? <span title={v.written_by}>by {plainName(v.written_by)}</span> : "writer not recorded"}</span>
                         <span className="muted" title={v.written_at ?? undefined}>{fmtAgo(v.written_at, now)}</span>
                         <span className="spacer" />
                         <button className="btn-link" disabled={v.version_n === null} aria-expanded={openVersion === i} onClick={() => setOpenVersion(openVersion === i ? null : i)}>
@@ -151,6 +160,8 @@ function PageView({ slug, quote, canTag }: { slug: string; quote: string | null;
                     </li>
                   ))}
                 </ul>
+                <ShowMore list={versions} shown={rows.length} />
+                </>
               )}
             </Section>
           </section>
@@ -207,7 +218,7 @@ function LinkGroups({ slug, groups }: { slug: string; groups: LinkGroup[] }) {
               const target = other === slug ? (g.direction === "outbound" ? l.source_slug : l.target_slug) : other;
               return (
                 <li key={`${l.id}:${target}`}>
-                  <a href={buildHash({ name: "page", param: target })} className="mono" title={l.context ?? target}>{target}</a>
+                  <a href={buildHash({ name: "page", param: target })} title={l.context ? `${target}: ${l.context}` : target}>{plainName(target)}</a>
                   {l.confidence !== null && l.confidence < 1 && <span className="muted ll-meta">{l.confidence.toFixed(2)}</span>}
                 </li>
               );

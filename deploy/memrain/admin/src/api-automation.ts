@@ -177,7 +177,8 @@ export const automationApi = {
   trustProposals: (status: "pending" | "all") => call<{ proposals: TrustProposal[] }>(`/admin/api/trust/proposals?status=${status}`),
   decideTrustProposal: async (id: number, decision: "accept" | "reject") =>
     (await decide<TrustDecisionStatus>(`/admin/api/trust/proposals/${id}/decide`, { decision })).status,
-  rowHolds: (status: "held" | "all") => call<{ holds: WriteGateRowHold[] }>(`/admin/api/write-gate/rows?status=${status}`),
+  rowHolds: (status: "held" | "all", page: { q?: string; limit?: number; cursor?: string | null } = {}) =>
+    call<{ holds: WriteGateRowHold[]; total: number; next_cursor: string | null }>(`/admin/api/write-gate/rows${listQuery({ status, ...page })}`),
   decideRowHold: async (id: number, decision: "release" | "drop") =>
     (await decide<RowHoldDecisionStatus>(`/admin/api/write-gate/rows/${id}/decide`, { decision })).status,
 };

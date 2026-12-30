@@ -1,6 +1,7 @@
 import { useId, useRef, useState } from "react";
 import { api } from "../api.ts";
-import { useAsync } from "../hooks.ts";
+import { usePagedList } from "../hooks.ts";
+import { LoadMore } from "../components/LoadMore.tsx";
 import { Section } from "../components/Tile.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
@@ -12,7 +13,10 @@ import type { EvalCandidate, EvalCandidateList, EvalPreview } from "../admin-typ
 type Split = "auto" | "dev" | "sealed";
 
 export function LabellingPage() {
-  const list = useAsync<EvalCandidateList>((signal) => api.evalCandidates(signal), []);
+  const list = usePagedList<EvalCandidate, Pick<EvalCandidateList, "labels" | "capture" | "total">>(async (cursor, limit, signal) => {
+    const { candidates, next_cursor, ...rest } = await api.evalCandidates({ limit, cursor }, signal);
+    return { items: candidates, next: next_cursor, meta: rest };
+  }, []);
   const [open, setOpen] = useState<EvalCandidate | null>(null);
   const [preview, setPreview] = useState<EvalPreview | null>(null);
   const [picked, setPicked] = useState<Set<string>>(new Set());
@@ -115,12 +119,12 @@ export function LabellingPage() {
       {error && <div className="tile-error tile-error-inline" role="alert"><span>{error}</span></div>}
 
       <Section state={list}>
-        {(r) => (
+        {({ items, meta: state }) => state && (
           <>
             <div className="empty-note">
-              {r.labels.dev + r.labels.sealed} of {r.labels.target} searches answered, {r.labels.sealed} of them kept for the final check.{" "}
-              {r.capture.enabled
-                ? r.capture.scrub ? "New searches are saved here without personal data." : "New searches are saved here as they were typed, personal data included."
+              {state.labels.dev + state.labels.sealed} of {state.labels.target} searches answered, {state.labels.sealed} of them kept for the final check.{" "}
+              {state.capture.enabled
+                ? state.capture.scrub ? "New searches are saved here without personal data." : "New searches are saved here as they were typed, personal data included."
                 : "New searches are not saved: whoever runs the server can turn that on."}
             </div>
             {open && (
@@ -169,14 +173,14 @@ export function LabellingPage() {
                 </div>
               </section>
             )}
-            {r.candidates.length === 0 ? (
+            {items.length === 0 ? (
               <div className="empty-note">No searches are waiting.</div>
             ) : (
               <div className="table-wrap">
                 <table className="stack-table">
                   <thead><tr><th>Search</th><th>Made with</th><th>When</th><th /></tr></thead>
                   <tbody>
-                    {r.candidates.map((c) => (
+                    {items.map((c) => (
                       <tr key={c.id} className={open?.id === c.id ? "active" : undefined}>
                         <th scope="row">{c.query}{!c.scrubbed && <div className="muted small">may hold personal data</div>}</th>
                         <td data-label="Made with">{workName(c.tool_name)}</td>
@@ -191,6 +195,7 @@ export function LabellingPage() {
                 </table>
               </div>
             )}
+            <LoadMore list={list} left={state.total - items.length} />
           </>
         )}
       </Section>

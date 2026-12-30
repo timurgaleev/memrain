@@ -252,8 +252,12 @@ const server = Bun.serve({
     }
     // Connect an app: a new key and a new OAuth app, each shown once.
     if (path === "/admin/api/api-keys" && request.method === "POST") {
-      const { name } = await request.json() as { name: string };
-      return Response.json({ name, token: "mrn_fixture_token_1" });
+      const { label } = await request.json() as { label: string };
+      return Response.json({ name: label, label, token: "mrn_fixture_token_1" });
+    }
+    if (path === "/admin/api/subjects") {
+      const q = (new URL(request.url).searchParams.get("q") ?? "").toLowerCase();
+      return Response.json({ subjects: [{ slug: "people/cora-lind", facts: 3 }, { slug: "people/ben-okafor", facts: 14 }].filter((s) => s.slug.includes(q)) });
     }
     if (path === "/admin/api/register-client" && request.method === "POST") {
       registered.push(await request.json() as Record<string, unknown>);
@@ -390,10 +394,14 @@ const NO_WEBGL = () => {
   } as typeof getContext;
 };
 // UI_FILTER=<text> runs only the checks whose name contains it; several are split by |.
+// UI_PART=2/4 runs the second quarter of them, so four runs can share the work.
 // UI_DUMP=1 prints a failed check's page text and page errors.
 const only = process.env.UI_FILTER ?? "";
+const [part = 1, parts = 1] = (process.env.UI_PART ?? "1/1").split("/").map(Number);
+let seen = 0;
 async function check(name: string, view: string, body: (page: Page) => Promise<void>, opts: CheckOptions = {}) {
   if (only !== "" && !only.split("|").some((x) => name.includes(x))) return;
+  if (seen++ % parts !== part - 1) return;
   const page = await browser.newPage({ ...(opts.viewport ? { viewport: opts.viewport } : {}), ...(opts.timezoneId ? { timezoneId: opts.timezoneId } : {}) });
   page.setDefaultTimeout(2000);
   const pageErrors: string[] = [];
@@ -1919,6 +1927,24 @@ try {
     assert.deepEqual(automation.posts, [{ path: "/admin/api/trust/proposals/5/decide", body: { decision: "accept" } }]);
     assert.equal(await page.evaluate(() => (window as unknown as { pwned?: number }).pwned), undefined);
   });
+  await check("To review reaches the oldest held fact, and finds it by a word", "approvals", async (page) => {
+    const st = scenario();
+    st.rowHolds = Array.from({ length: 60 }, (_, i) => ({
+      id: 60 - i, kind: "fact", source_id: "default", slug: `notes/n${60 - i}`, origin: "agent", families: ["instruction_override"], payload: { fact: `Held text ${60 - i}.` }, status: "held",
+      seen_count: 1, created_at: "2026-11-09T08:00:00Z", decided_at: null, decided_by: null,
+    }));
+    automation.reset(st);
+    await page.reload();
+    const held = page.locator("section", { has: page.getByRole("heading", { name: /^Held facts and notes/ }) }).last();
+    await held.getByText("Held text 60.", { exact: true }).waitFor();
+    assert.equal(await held.getByText("Held text 1.", { exact: true }).count(), 0);
+    await held.getByRole("button", { name: "Show more (10 left)" }).click();
+    await held.getByText("Held text 1.", { exact: true }).waitFor();
+    await held.getByLabel("Find facts and notes").fill("text 7.");
+    await page.clock.runFor(400);
+    await held.getByText("Held text 60.", { exact: true }).waitFor({ state: "detached" });
+    await held.getByText("Held text 7.", { exact: true }).waitFor();
+  });
   await check("Approvals finds one of many, answers several at once and names the one that failed", "approvals", async (page) => {
     const st = scenario();
     st.holds = Array.from({ length: 60 }, (_, i) => ({
@@ -2928,8 +2954,9 @@ try {
   });
   await check("Connect an app: a new key opens its setup with the key in the Claude Code command and Cursor config", "agents&tour=1", async (page) => {
     await page.getByRole("button", { name: "Create a key", exact: true }).click();
-    await page.getByRole("dialog", { name: "Create a key" }).getByLabel("Name").fill("laptop");
+    await page.getByRole("dialog", { name: "Create a key" }).getByLabel("Name").fill("Claude Code, second Mac");
     await page.getByRole("button", { name: "Create key", exact: true }).click();
+    await page.getByRole("dialog", { name: "The key Claude Code, second Mac is ready" }).waitFor();
     const setup = page.getByRole("region", { name: "Set it up in your app" });
     await setup.getByRole("tab", { name: "Claude Code", selected: true }).waitFor();
     const command = await setup.getByLabel("Claude Code command", { exact: true }).textContent();
@@ -3409,11 +3436,11 @@ try {
     await page.getByRole("button", { name: "Show them" }).click();
     await page.getByText("late@example.test").waitFor();
     assert.equal(await page.locator(".account-entry").count(), 1);
-    await page.getByRole("button", { name: "Load more" }).click();
+    await page.getByRole("button", { name: "Show more" }).click();
     await page.getByText("later@example.test").waitFor();
     assert.equal(await page.locator(".account-entry").count(), 2, "the waiting list pages too");
     await page.getByRole("button", { name: "Show all accounts" }).click();
-    await page.getByRole("button", { name: "Load more" }).waitFor();
+    await page.getByRole("button", { name: "Show more" }).waitFor();
     // Typing a search keeps the cursor in the field while each answer loads.
     const find = page.getByRole("searchbox", { name: /^Find an account/ });
     const asked = page.waitForRequest((r) => new URL(r.url()).searchParams.get("q") === "acme");

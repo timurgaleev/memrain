@@ -2,9 +2,12 @@
 // that holds the fix for each kind and the id a `#notifications/<id>` link
 // points at. Kept free of DOM and React so the root test runner can load it.
 
+import { providerLabel } from "./accounts.ts";
+import { nameOf } from "./collections.ts";
 import { navPlace } from "./nav.ts";
 import { buildHash } from "./route.ts";
 import type { Route } from "./route.ts";
+import { workName } from "./work-names.ts";
 
 const LABELS: Record<string, string> = {
   needs_reconnect: "Account needs a reconnect",
@@ -52,6 +55,27 @@ const PAGES: Record<string, Route> = {
   jobs_failing: { name: "jobs", param: null },
   source_unread: { name: "connections", param: null },
 };
+
+const NO_NAMES = new Map<string, string>();
+
+/** What a problem is about, as the list shows it: the server's name for it, else plain words; empty when the problem's own name says it all. */
+export function refLabel(kind: string, ref: string, label: string | null): string {
+  if (label !== null) return label;
+  switch (kind) {
+    case "needs_reconnect": case "deletions_held": case "items_held": case "access_ending": case "connector_stalled":
+      return "An account that was removed";
+    case "spend_path_paused": return workName(ref);
+    case "daemon_auto_paused": {
+      const at = ref.lastIndexOf(":");
+      const source = ref.slice(at + 1);
+      return `${workName(at < 0 ? ref : ref.slice(0, at))}${at < 0 || source === "*" ? "" : `, ${nameOf(NO_NAMES, "source", source)}`}`;
+    }
+    case "write_gate_hold": case "source_unread": return nameOf(NO_NAMES, "source", ref);
+    case "oauth_client_rejected": case "client_secret_ending": return providerLabel(ref);
+    case "email_bouncing": case "webhook_failing": case "telegram_webhook_lost": case "jobs_failing": return "";
+    default: return ref;
+  }
+}
 
 /** The page that holds the fix for a problem, or null when it is fixed on the server itself or the kind is not known. */
 export function actionLink(kind: string): ActionLink | null {

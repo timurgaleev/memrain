@@ -155,3 +155,56 @@ describe("a notification for a client secret that is about to end", () => {
     expect(text).not.toContain("client-id-1");
   });
 });
+
+describe("a long list of problems", () => {
+  type Listed = { total: number; next_cursor: string | null; notifications: Array<{ id: number; kind: string; ref: string; label: string | null }> };
+  const list = async (qs: string) => await (await call(`/admin/api/notifications${qs}`, { headers: { cookie } }))!.json() as Listed;
+
+  // Value: protects=every problem the badge counts can be reached; fails_when=the list ends at its first page or its total is that page's length.
+  it("says how many there are and pages to the oldest", async () => {
+    await storage.engine().query(
+      `INSERT INTO notifications (source_id, kind, ref, created_at, resolved_at) SELECT 'default', 'daemon_auto_paused', 'old-task-' || i || ':*', now() - interval '1 day' - i * interval '1 minute', now() FROM generate_series(1, 7) i`);
+    const seen: number[] = [];
+    let page = await list("?all=1&limit=3");
+    const total = page.total;
+    expect(total).toBeGreaterThan(7);
+    for (;;) {
+      expect(page.total).toBe(total);
+      seen.push(...page.notifications.map((n) => n.id));
+      if (page.next_cursor === null) break;
+      page = await list(`?all=1&limit=3&cursor=${page.next_cursor}`);
+    }
+    expect([seen.length, new Set(seen).size]).toEqual([total, total]);
+    const open = await list("");
+    expect(open.total).toBe(open.notifications.length);
+    for (const bad of ["limit=0", "limit=501", "cursor=nope"]) {
+      expect((await call(`/admin/api/notifications?${bad}`, { headers: { cookie } }))!.status).toBe(400);
+    }
+  });
+
+  // Value: protects=a problem says in words what it is about, without an address; fails_when=a row shows an account's id, or a label carries the mailbox.
+  it("names the account, the person or the space each one is about", async () => {
+    const e = storage.engine();
+    const zoes = "55555555-5555-4555-8555-55555555555c";
+    await registerSource(e, { id: "m-zoe-mailbox", kind: "mailbox", pathPrefix: "m-zoe-mailbox/" });
+    await registerSource(e, { id: "person-zoe", kind: "other", pathPrefix: "person-zoe/" });
+    await e.query(`INSERT INTO members (id, display_name, personal_source_id) VALUES ('zoe', 'Zoe Quill', 'person-zoe')`);
+    await e.query(`INSERT INTO member_sources (source_id, member_id, kind) VALUES ('m-zoe-mailbox', 'zoe', 'mailbox')`);
+    await e.query(
+      `INSERT INTO connector_accounts (id, source_id, provider, principal_ref, account_label, member_id) VALUES ($1, 'm-zoe-mailbox', 'google', 'member:zoe', 'zoe@example.test', 'zoe')`, [zoes]);
+    const digest = await e.query<{ id: string }>(`INSERT INTO digest_destinations (recipient, type) VALUES ('member:zoe', 'email') RETURNING id::text AS id`);
+    // Closed ones, so the check above the list leaves them as they are.
+    const of: Array<[string, string]> = [
+      ["deletions_held", zoes], ["provider_access_open", "zoe:google"], ["provider_access_open", "-:slack"], ["email_bouncing", digest.rows[0]!.id],
+      ["write_gate_hold", "person-zoe"], ["source_unread", "m-zoe-mailbox"], ["webhook_failing", "voicenotes:person-zoe"], ["source_unread", "acme"], ["spend_path_paused", "chat"],
+    ];
+    for (const [kind, ref] of of) await e.query(`INSERT INTO notifications (source_id, kind, ref, resolved_at) VALUES ('default', $1, $2, now())`, [kind, ref]);
+    const page = await list("?all=1&limit=500");
+    const label = (kind: string, ref: string) => page.notifications.find((n) => n.kind === kind && n.ref === ref)!.label;
+    expect(of.map(([kind, ref]) => label(kind, ref))).toEqual([
+      "Zoe Quill's Gmail", "Zoe Quill's Google", "Slack", "Zoe Quill's morning digest",
+      "Zoe Quill's private space", "Zoe Quill's mailbox", "Zoe Quill's VoiceNotes", null, null,
+    ]);
+    expect(JSON.stringify(page)).not.toContain("@example.test");
+  });
+});

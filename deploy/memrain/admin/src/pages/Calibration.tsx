@@ -4,6 +4,7 @@ import { Section } from "../components/Tile.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
 import { fmtTime } from "../lib/format.ts";
+import { modelName } from "../lib/model-name.ts";
 
 interface Profile {
   generated_at: string;
@@ -71,7 +72,7 @@ function CalibrationResult({ profile }: { profile: Profile }) {
       <div className="health-panel measure-sm">
         <div className="health-row"><span>Partly true</span><span className="mono">{profile.partial}</span></div>
         <div className="health-row"><span>Could not be decided</span><span className="mono">{profile.unresolvable}</span></div>
-        <div className="health-row"><span>Model</span><span className="mono">{profile.model_id}</span></div>
+        <div className="health-row"><span>Model</span><span title={profile.model_id}>{modelName(profile.model_id)}</span></div>
         <div className="health-row"><span>Counted</span><span className="mono">{fmtTime(profile.generated_at)}</span></div>
       </div>
     </>

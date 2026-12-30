@@ -201,6 +201,8 @@ export interface AdminNotification {
   source_id: string;
   kind: string;
   ref: string;
+  /** What it is about in words, where the server knows them (lib/notifications.ts refLabel for the rest). */
+  label: string | null;
   link: string;
   hint: string;
   created_at: string;
@@ -298,6 +300,9 @@ export interface NotificationList {
   external_delivery: boolean;
   // The owner's own morning digest: whether it goes out, where, and when.
   digest: DigestState;
+  /** How many there are over all pages. */
+  total: number;
+  next_cursor: string | null;
   notifications: AdminNotification[];
 }
 
@@ -318,6 +323,9 @@ export interface EvalLabelCounts {
 
 export interface EvalCandidateList {
   candidates: EvalCandidate[];
+  /** How many wait over all pages. */
+  total: number;
+  next_cursor: string | null;
   labels: EvalLabelCounts;
   capture: { enabled: boolean; scrub: boolean };
 }

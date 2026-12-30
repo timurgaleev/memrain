@@ -149,6 +149,15 @@ export class Storage {
     return r.rows[0]?.c ?? 0;
   }
 
+  /** Pages that are not soft-deleted. */
+  async livePageCount(): Promise<number> {
+    const r = await this._engine.query<{ c: number }>(
+      // scope: operator-only the count a deploy compares, read by the status command
+      "SELECT COUNT(*)::int AS c FROM pages WHERE deleted_at IS NULL",
+    );
+    return r.rows[0]?.c ?? 0;
+  }
+
   /** OAuth clients that are not soft-deleted. */
   async liveOauthClientCount(): Promise<number> {
     const r = await this._engine.query<{ c: number }>(

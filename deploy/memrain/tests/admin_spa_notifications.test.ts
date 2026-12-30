@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import { buildHash, parseHash } from "../admin/src/lib/route.ts";
-import { actionLink, badgeText, kindLabel, linkedNotificationId } from "../admin/src/lib/notifications.ts";
+import { actionLink, badgeText, kindLabel, linkedNotificationId, refLabel } from "../admin/src/lib/notifications.ts";
 import { NOTIFICATION_KINDS, notificationLink } from "../src/core/notifications/store.ts";
 
 describe("notifications route", () => {
@@ -74,5 +74,21 @@ describe("actionLink", () => {
 
   it("has no page for a kind it does not know", () => {
     expect(link("something_new")).toBeNull();
+  });
+});
+
+describe("refLabel", () => {
+  it("shows the server's name for it, else plain words, never an internal id", () => {
+    const account = "55555555-5555-4555-8555-55555555555a";
+    expect(refLabel("needs_reconnect", account, "Zoe's Gmail")).toBe("Zoe's Gmail");
+    expect(refLabel("needs_reconnect", account, null)).toBe("An account that was removed");
+    expect(refLabel("client_secret_ending", "microsoft", null)).toBe("Microsoft");
+    expect(refLabel("write_gate_hold", "team-notes", null)).toBe("Team notes");
+    expect(refLabel("spend_path_paused", "facts-extract", null)).not.toBe("facts-extract");
+    expect(refLabel("daemon_auto_paused", "connector-sync:*", null)).not.toMatch(/connector-sync|[:*]/);
+    for (const [kind, ref] of [["jobs_failing", "jobs"], ["telegram_webhook_lost", "123456"], ["email_bouncing", "7"], ["webhook_failing", "voicenotes:default"]] as const) {
+      expect(refLabel(kind, ref, null)).toBe("");
+    }
+    expect(refLabel("disk_low", "/data", null)).toBe("/data");
   });
 });

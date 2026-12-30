@@ -22,10 +22,10 @@ const jobs = (page: Page) => page.route("**/admin/api/jobs/watch*", (r) => {
 });
 
 const problem = (id: number, kind: string, ref: string) => ({
-  id, source_id: "default", kind, ref, link: "#notifications", hint: "What to do.", created_at: NOW, reopened_at: null, resolved_at: null, read_at: null, generation: 1, deliveries: [],
+  id, source_id: "default", kind, ref, label: null, link: "#notifications", hint: "What to do.", created_at: NOW, reopened_at: null, resolved_at: null, read_at: null, generation: 1, deliveries: [],
 });
 const problems = (list: unknown[]) => ({
-  summary: { open: list.length, unread: 0, by_kind: {} }, webhook: { state: "off" }, external_delivery: true, notifications: list,
+  summary: { open: list.length, unread: 0, by_kind: {} }, webhook: { state: "off" }, external_delivery: true, notifications: list, total: list.length, next_cursor: null,
   digest: { on: true, blocker: null, to: ["telegram"], last_sent_at: NOW, next_at: NOW },
 });
 
@@ -77,7 +77,7 @@ export async function adminSystemChecks(check: Check, shots: string): Promise<vo
   }, { before: setUp });
 
   await check("Problems: each one opens the page that holds its fix, with your digest and what was set aside below", "app#notifications", async (page) => {
-    await page.route("**/admin/api/notifications", (r) => r.fulfill({ json: problems([
+    await page.route("**/admin/api/notifications?*", (r) => r.fulfill({ json: problems([
       problem(1, "telegram_webhook_lost", ""), problem(2, "client_secret_ending", "microsoft"), problem(3, "write_gate_hold", ""), problem(4, "webhook_failing", ""), problem(5, "email_bouncing", ""),
     ]) }));
     await page.reload();
@@ -93,7 +93,7 @@ export async function adminSystemChecks(check: Check, shots: string): Promise<vo
 
   await check("Problems: nothing wrong and not checked are two different sentences", "app#notifications", async (page) => {
     let fails = true;
-    await page.route("**/admin/api/notifications", (r) => (fails ? r.fulfill({ status: 503, json: { error: "down" } }) : r.fulfill({ json: problems([]) })));
+    await page.route("**/admin/api/notifications?*", (r) => (fails ? r.fulfill({ status: 503, json: { error: "down" } }) : r.fulfill({ json: problems([]) })));
     await page.reload();
     await page.getByText("We could not check for problems.", { exact: true }).waitFor();
     assert.equal(await page.getByText("Everything is working.", { exact: false }).count(), 0);

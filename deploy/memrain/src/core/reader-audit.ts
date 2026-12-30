@@ -1,3 +1,4 @@
+import { KEY_SHOWN_SQL } from "./key-name.ts";
 import type { Storage } from "./storage.ts";
 import { OAuthProvider, InvalidTokenError } from "./oauth-provider.ts";
 import { getPage } from "./pages.ts";
@@ -28,7 +29,7 @@ export async function inspectPageReaders(storage: Storage, slug: string) {
   const provider = new OAuthProvider({ engine: e });
   const page = await getPage(storage, slug, undefined, { includeDeleted: true });
   const pats = await e.query<{ id: number | string; name: string; token_hash: string }>(
-    "SELECT id, name, token_hash FROM access_tokens ORDER BY id LIMIT $1", [LIMIT + 1]);
+    `SELECT id, ${KEY_SHOWN_SQL} AS name, token_hash FROM access_tokens ORDER BY id LIMIT $1`, [LIMIT + 1]);
   const oauth = await e.query<{ client_id: string; grant_id: string | null; token_hash: string }>(
     "SELECT client_id, CASE WHEN grant_bound THEN grant_id END AS grant_id, token_hash FROM oauth_tokens WHERE token_type = 'access' ORDER BY client_id, created_at, token_hash LIMIT $1", [LIMIT + 1]);
   const clients = await e.query<{ client_id: string; client_name: string; deleted_at: unknown }>(

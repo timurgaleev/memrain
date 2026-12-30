@@ -144,6 +144,10 @@ export function overviewRoute(path: string): Response | null {
       { id: "loops_closed", label: "Loops", status: "measured", value: { closed_in_window: 42, open_now: 17 } },
       { id: "model_spend", label: "Spend", status: "measured", value: { usd: 4.12, calls: 910 } },
     ] });
+    case "/admin/api/numbers": return Response.json({
+      types: [{ type: "connector-file", pages: 24352 }, { type: "connector-mail", pages: 7395 }, { type: "atom", pages: 3100 }, { type: "note", pages: 1204 }, { type: "connector-meeting", pages: 88 }, { type: null, pages: 2 }],
+      total: 36141, facts: 12757,
+    });
     case "/admin/api/stats": return Response.json({ connected_agents: 8, active_tokens: 11, active_api_keys: 4, requests_today: 182 });
     case "/admin/api/health-indicators": return Response.json({ access_ending_7d: 1, error_rate_24h: 0.7 });
     case "/admin/api/agents/spend": return Response.json({ agents: [
@@ -172,12 +176,13 @@ export function overviewRoute(path: string): Response | null {
   }
   if (path === "/admin/api/notifications") {
     const n = (id: number, kind: string, ref: string, link: string, hint: string) => ({
-      id, source_id: "default", kind, ref, link, hint, created_at: "2026-11-09T09:00:00Z", reopened_at: null, resolved_at: null, read_at: null, generation: 1,
+      id, source_id: "default", kind, ref, label: null, link, hint, created_at: "2026-11-09T09:00:00Z", reopened_at: null, resolved_at: null, read_at: null, generation: 1,
       deliveries: [{ channel_id: 1, channel_type: "slack", event: "alert", state: "delivered", attempts: 1, delivered_at: "2026-11-09T09:00:05Z", error: null }],
     });
     return Response.json({
       summary: { open: 5, unread: 2, by_kind: { needs_reconnect: 1, client_secret_ending: 1, jobs_failing: 1, source_unread: 1, webhook_failing: 1 } },
       webhook: { state: "on" }, external_delivery: true, digest: { on: true, blocker: null, to: ["telegram", "slack"], last_sent_at: "2026-11-09T06:00:12Z", next_at: "2026-11-10T06:00:00Z" },
+      total: 5, next_cursor: null,
       notifications: [
         n(1, "needs_reconnect", "inbox", "#connections", "shared@example.test needs a reconnect"),
         n(2, "jobs_failing", "embed", "#jobs", "2 embed jobs failed"),

@@ -74,6 +74,51 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     }
   });
 
+  // Value: protects=every held text can be reached, counted and found; fails_when=the list stops at its first page, the
+  // total counts only that page, or a search finds a text the list withholds.
+  it("counts every held row, pages to the oldest one and finds one by its words", async () => {
+    const db = await open();
+    try {
+      const s = db.storage;
+      const e = s.engine();
+      await registerSource(e, { id: "team", kind: "other", pathPrefix: "team:" });
+      for (let i = 1; i <= 205; i++) {
+        await e.query(
+          `INSERT INTO write_gate_row_holds (kind, source_id, slug, fingerprint, detector_version, origin, tier, reason_families, payload)
+           VALUES ('fact', 'team', $1, $2, 'v1', 'agent', 'member', ARRAY['override'], $3::text::jsonb)`,
+          [`people/p${i}`, `fp${i}`, JSON.stringify({ fact: i === 1 ? "the oldest held text" : `fact number ${i}` })]);
+      }
+      const d = apiDeps(s);
+      type Page = { holds: Array<{ id: number; slug: string }>; total: number; next_cursor: string | null };
+      const page = async (qs: string) => await (await call(get(`/admin/api/write-gate/rows?status=held${qs}`), d)).json() as Page;
+      const first = await page("");
+      expect([first.holds.length, first.total]).toEqual([200, 205]);
+      expect(first.holds[0]!.slug).toBe("people/p205");
+      const rest = await page(`&cursor=${first.next_cursor}`);
+      expect(rest.holds.map((h) => h.slug)).toEqual([5, 4, 3, 2, 1].map((n) => `people/p${n}`));
+      expect([rest.total, rest.next_cursor]).toEqual([205, null]);
+      expect(await page("&limit=1")).toMatchObject({ total: 205 });
+      const found = await page("&q=OLDEST");
+      expect([found.holds.map((h) => h.slug), found.total]).toEqual([["people/p1"], 1]);
+      // Any text a held entry shows can be found, whatever its kind.
+      const { id } = found.holds[0]!;
+      for (const key of ["claim_text", "event", "detail", "context"]) {
+        await e.query(`UPDATE write_gate_row_holds SET payload = jsonb_build_object($1::text, 'Ferry at noon') WHERE id = $2`, [key, id]);
+        expect([key, (await page("&q=ferry")).total]).toEqual([key, 1]);
+      }
+      // A space of somebody else, on a database that has one: its text is withheld, so no search may find it there.
+      await e.query(`INSERT INTO members (id) VALUES ('zoe'), ('yan')`);
+      await registerSource(e, { id: "person-zoe", kind: "other", pathPrefix: "person-zoe:" });
+      await e.query(`UPDATE members SET personal_source_id = 'person-zoe' WHERE id = 'zoe'`);
+      await e.query(`UPDATE write_gate_row_holds SET source_id = 'person-zoe' WHERE id = $1`, [id]);
+      expect((await page(`&cursor=${first.next_cursor}`)).holds.at(-1)).toMatchObject({ slug: "people/p1", withheld: "member_personal_source" });
+      expect((await page("&q=ferry")).holds).toEqual([]);
+      for (const bad of ["limit=0", "limit=501", "cursor=x"]) expect((await call(get(`/admin/api/write-gate/rows?${bad}`), d)).status).toBe(400);
+    } finally {
+      await db.close();
+    }
+  });
+
   it("lists trust proposals, accepts one, rejects another, and refuses a repeat or a bad decision", async () => {
     const db = await open();
     try {

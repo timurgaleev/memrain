@@ -4,6 +4,7 @@ import { errorSentence } from "../lib/error-text.ts";
 import { useListFilter } from "./ListFilter.tsx";
 import { useConfirm } from "./Confirm.tsx";
 import { Section } from "./Tile.tsx";
+import { LoadMore } from "./LoadMore.tsx";
 
 /** One of the two answers a waiting item takes. */
 export interface Answer<T> {
@@ -40,7 +41,15 @@ interface Props<T> {
   /** The order of a long list the server cuts at its limit; "newest" unless said otherwise. */
   first?: "newest" | "oldest";
   /** Set when the server searches and pages the list: `items` are then the rows read so far, in `order`. */
-  paged?: { list: PagedList<unknown>; search: string; onSearch: (text: string) => void; order: string };
+  paged?: {
+    /** Its `meta` is how many there are in all, where the server counts them. */
+    list: PagedList<unknown>;
+    search: string;
+    onSearch: (text: string) => void;
+    order: string;
+    /** The items carry a text of their own, so the answers go under them instead of beside them. */
+    tall?: boolean;
+  };
 }
 
 /** The most the server sends in one list; more wait behind them. */
@@ -54,11 +63,7 @@ const SERVER_LIMIT = 200;
  */
 export function DecisionQueue<T extends { id: number | string }>({ title, noun, state, items, empty, name, searchText, waiting, safe, other, children, decided, first = "newest", paged }: Props<T>) {
   const local = useListFilter(items, `Find ${noun}`, searchText);
-  const list = paged ? { shown: items, search: null, more: paged.list.hasMore && (
-    <button type="button" className="btn btn-secondary btn-sm mt-2" disabled={paged.list.loadingMore} onClick={paged.list.loadMore}>
-      {paged.list.loadingMore ? "Loading…" : "Show more"}
-    </button>
-  ) } : local;
+  const list = paged ? { shown: items, search: null, more: <LoadMore list={paged.list} {...(typeof paged.list.data?.meta === "number" ? { left: paged.list.data.meta - items.length } : {})} /> } : local;
   const searchId = useId();
   // Once the list has been longer than a page, the search stays, also while a new answer loads.
   const long = useRef(false);
@@ -143,7 +148,7 @@ export function DecisionQueue<T extends { id: number | string }>({ title, noun, 
             )}
             <ul className="hold-list">
               {list.shown.map((i) => (
-                <li key={i.id} className={`hold-row${waiting(i) && open.length > 1 ? " hold-pickable" : ""}${paged ? " hold-short" : ""}`}>
+                <li key={i.id} className={`hold-row${waiting(i) && open.length > 1 ? " hold-pickable" : ""}${paged && !paged.tall ? " hold-short" : ""}`}>
                   {waiting(i) && open.length > 1 && (
                     <input type="checkbox" className="hold-pick" aria-label={`Select ${name(i)}`} checked={picked.has(i.id)} onChange={() => toggle(i.id)} />
                   )}

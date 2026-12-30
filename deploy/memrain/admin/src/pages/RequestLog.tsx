@@ -12,6 +12,8 @@ import { workName } from "../lib/work-names.ts";
 interface Row {
   id: number;
   agent_name: string | null;
+  /** The name people gave the app; null when the logged name is all there is. */
+  app_name: string | null;
   operation: string;
   latency_ms: number | null;
   status: string;
@@ -94,7 +96,7 @@ export function RequestLogPage() {
               <tbody>
                 {data.rows.map((r) => (
                   <tr key={r.id}>
-                    <th scope="row">{r.agent_name ?? "No name"}</th>
+                    <th scope="row" title={r.agent_name ?? undefined}>{r.app_name ?? r.agent_name ?? "No name"}</th>
                     <td data-label="Asked for" title={r.operation}>{workName(r.operation)}</td>
                     <td data-label="Result">
                       <span className={`badge badge-${r.status === "success" ? "success" : "error"}`}>{r.status === "success" ? "Worked" : "Failed"}</span>

@@ -1,12 +1,13 @@
 import { useState } from "react";
 import { api } from "../api.ts";
-import { useAsync } from "../hooks.ts";
+import { usePagedList } from "../hooks.ts";
+import { LoadMore } from "../components/LoadMore.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
 import { InfoTip } from "../components/InfoTip.tsx";
 import { fmtAgo } from "../lib/format.ts";
 import { DIGEST_BLOCKED_PAGE, digestLine } from "../lib/automation.ts";
-import { type ActionLink, actionLink, kindLabel, linkedNotificationId } from "../lib/notifications.ts";
-import type { NotificationList } from "../admin-types.ts";
+import { type ActionLink, actionLink, kindLabel, linkedNotificationId, refLabel } from "../lib/notifications.ts";
+import type { AdminNotification, NotificationList } from "../admin-types.ts";
 import { ChannelsCard } from "./NotificationChannels.tsx";
 import { SetAsideList } from "../components/SetAsideList.tsx";
 import { AlertSettings } from "../components/AlertSettings.tsx";
@@ -28,8 +29,11 @@ function Fix({ link }: { link: ActionLink | null }) {
 export function NotificationsPage({ param, onChange }: { param: string | null; onChange: () => void }) {
   const [all, setAll] = useState(false);
   const [error, setError] = useState("");
-  const list = useAsync<NotificationList>((signal) => api.notifications(all, signal), [all], { intervalMs: 60_000 });
-  const r = list.data;
+  const list = usePagedList<AdminNotification, Omit<NotificationList, "notifications" | "next_cursor">>(async (cursor, limit, signal) => {
+    const { notifications, next_cursor, ...rest } = await api.notifications(all, { limit, cursor }, signal);
+    return { items: notifications, next: next_cursor, meta: rest };
+  }, [all], { pageSize: 200, intervalMs: 60_000 });
+  const r = list.data?.meta ? { ...list.data.meta, notifications: list.data.items } : null;
   const linked = linkedNotificationId(param);
   const now = Date.now();
 
@@ -89,7 +93,7 @@ export function NotificationsPage({ param, onChange }: { param: string | null; o
               time is on <a href="#features/digest">Features</a>.
             </InfoTip>
           </p>
-          {!r.external_delivery && r.notifications.some((n) => n.kind === "telegram_webhook_lost" && n.resolved_at === null) && (
+          {!r.external_delivery && (r.summary.by_kind["telegram_webhook_lost"] ?? 0) > 0 && (
             <div className="tile-error tile-error-inline" role="alert">
               <span>Telegram no longer reaches Memrain and nothing else is set up to tell you, so this can only be seen here. Add a Slack, Teams or Google Chat channel below.</span>
             </div>
@@ -109,12 +113,12 @@ export function NotificationsPage({ param, onChange }: { param: string | null; o
                     <tr><th>What</th><th>Opened</th><th>What to do</th><th><span className="sr-only">Actions</span></th></tr>
                   </thead>
                   <tbody>
-                    {r.notifications.map((n) => (
+                    {r.notifications.map((n) => ({ ...n, about: refLabel(n.kind, n.ref, n.label) })).map((n) => (
                       <tr key={n.id} id={`notification-${n.id}`} className={n.id === linked ? "active" : undefined}>
                         <th scope="row">
                           {n.read_at === null && n.resolved_at === null && <span className="badge badge-write">new</span>}{" "}
                           {kindLabel(n.kind)}
-                          {n.ref && <div className="muted small">{n.ref}</div>}
+                          {n.about && <div className="muted small" title={n.ref}>{n.about}</div>}
                         </th>
                         <td data-label="Opened">
                           {fmtAgo(n.reopened_at ?? n.created_at, now)}
@@ -134,6 +138,7 @@ export function NotificationsPage({ param, onChange }: { param: string | null; o
                   </tbody>
                 </table>
               </div>
+              <LoadMore list={list} left={r.total - r.notifications.length} />
             </>
           )}
         </>

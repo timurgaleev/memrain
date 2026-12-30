@@ -1103,3 +1103,23 @@ Rollback: stop the app, run `apply-migrations --down 275 --yes`, then `--down 27
 then deploy `v0.55.0`. A sign-in lasts 12 hours again, whatever was set. One harmless
 trace stays: the check on `member_web_sessions.via` still admits `oidc`, which 0.55.0
 never writes.
+
+## From 0.56 to 0.57
+
+0.57.0 is a normal deploy: `git pull --ff-only`, then `bash deploy/deploy.sh`. There is
+nothing to do by hand. The first start applies migration 276, which adds a column for the
+shown name of a key to `access_tokens`. It is empty on every row there is: a key without
+one shows the name it has. Migration 277 adds two indexes on `pages` and changes no row.
+
+**If the deploy stops with "fewer than the N before this deploy"**: 0.56 also counts
+deleted pages, and the new version clears those deleted over 30 days ago as it starts. When
+only those are missing, run `bash deploy/deploy.sh` once more. From 0.57 on, only live pages
+are compared.
+
+**Logs, spend and access rules** still refer to a key's first name, which never changes. A
+script that creates keys with `POST /admin/api/api-keys` keeps working: `name` is as
+before, and `label`, the shown name, may be sent instead of it or beside it.
+
+Rollback: stop the app, run `apply-migrations --down 277 --yes`, then `--down 276 --yes`, from
+a one-off container of the 0.57.0 image, then deploy `v0.56.1`. The names given to keys are forgotten; every key
+keeps working.

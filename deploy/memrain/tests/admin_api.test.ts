@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
 import { createAdminAuth } from "../src/http/admin.ts";
 import { handleAdminApi, type AdminApiDeps } from "../src/http/admin-api.ts";
+import { GRAPH_VIEW_LIMIT } from "../admin/src/lib/ring-layout.ts";
 import { ADMIN_TOOL_RESPONSE_CAP, ADMIN_TOOLS, sanitizeAdminToolArgs } from "../src/http/admin-tool.ts";
 import { OAuthProvider } from "../src/core/oauth-provider.ts";
 import { registerSource } from "../src/core/sources.ts";
@@ -711,6 +712,75 @@ describe("admin-api observability endpoints", () => {
     expect(body.total).toBe(1);
   });
 
+  // Value: protects=an app is shown and found by the name its owner gave it; fails_when=only the client id is sent, or only the id finds its calls.
+  it("requests name the app that called, and are found by that name or by its id", async () => {
+    const e = storage.engine();
+    await e.query(`INSERT INTO oauth_clients (client_id, client_name) VALUES ('mcp_9f2c','Desk Assistant')`);
+    await e.query(`INSERT INTO mcp_request_log (token_name, agent_name, operation, status) VALUES ('mcp_9f2c','mcp_9f2c','search','success'), ('laptop','laptop','search','success')`);
+    type Page = { rows: Array<{ agent_name: string; app_name: string | null }>; total: number };
+    const page = async (agent: string) => (await (await call(`/admin/api/requests?agent=${encodeURIComponent(agent)}`, authed()))!.json()) as Page;
+    for (const typed of ["Desk Assistant", "desk assistant", "mcp_9f2c"]) {
+      const found = await page(typed);
+      expect(found.total).toBe(1);
+      expect(found.rows[0]).toMatchObject({ agent_name: "mcp_9f2c", app_name: "Desk Assistant" });
+    }
+    expect((await page("laptop")).rows[0]).toMatchObject({ agent_name: "laptop", app_name: null });
+  });
+
+  // Value: protects=a key can be renamed in Admin and every list then says the new name; fails_when=the rename changes what the log and the grants refer to, or a list keeps the old name.
+  it("a renamed key shows its new name and stays the same key", async () => {
+    const e = storage.engine();
+    await call("/admin/api/api-keys", { ...authed(), method: "POST", body: JSON.stringify({ name: "second", source: "default" }) });
+    await e.query(`INSERT INTO mcp_request_log (token_name, agent_name, operation, status) VALUES ('second','second','search','success')`);
+    const rename = async (body: unknown) => (await call("/admin/api/api-keys/rename", { ...authed(), method: "POST", body: JSON.stringify(body) }))!;
+    for (const label of ["", " ", 7, "x".repeat(101)]) expect((await rename({ name: "second", label })).status).toBe(400);
+    expect((await rename({ name: "nobody", label: "Work Mac" })).status).toBe(404);
+    expect(await (await rename({ name: "second", label: " Work  Mac " })).json()).toMatchObject({ ok: true, label: "Work Mac" });
+    const { agents } = (await (await call("/admin/api/agents", authed()))!.json()) as { agents: Array<Record<string, unknown>> };
+    expect(agents.find((a) => a["name"] === "second")).toMatchObject({ display_name: "Work Mac" });
+    const log = (await (await call("/admin/api/requests?agent=work%20mac", authed()))!.json()) as { rows: Array<Record<string, unknown>> };
+    expect(log.rows).toMatchObject([{ agent_name: "second", app_name: "Work Mac" }]);
+    expect((await e.query(`SELECT name, display_name FROM access_tokens WHERE display_name IS NOT NULL`)).rows).toEqual([{ name: "second", display_name: "Work Mac" }]);
+  });
+
+  // Value: protects=a key carries the name the person typed, and two keys never share one; fails_when=the label is not kept, a taken one is accepted, or a new key takes over the log name of a renamed one.
+  it("a key made with a label shows it, and the log name is free for it alone", async () => {
+    const e = storage.engine();
+    const make = async (body: unknown) => (await call("/admin/api/api-keys", { ...authed(), method: "POST", body: JSON.stringify(body) }))!;
+    for (const label of ["", " ", 7, "x".repeat(101)]) expect((await make({ label })).status).toBe(400);
+    const first = await (await make({ label: " Desk  Mac " })).json() as Record<string, unknown>;
+    expect(first).toMatchObject({ ok: true, name: "Desk Mac", label: "Desk Mac" });
+    expect((await make({ label: "Desk Mac" })).status).toBe(400);
+    await call("/admin/api/api-keys/rename", { ...authed(), method: "POST", body: JSON.stringify({ name: "Desk Mac", label: "Old Mac" }) });
+    const second = await (await make({ label: "Desk Mac" })).json() as { name: string; label: string };
+    expect(second.label).toBe("Desk Mac");
+    expect(second.name).toMatch(/^Desk Mac-[0-9a-f]{6}$/);
+    expect((await e.query(`SELECT name, display_name FROM access_tokens WHERE display_name IS NOT NULL ORDER BY id`)).rows)
+      .toEqual([{ name: "Desk Mac", display_name: "Old Mac" }, { name: second.name, display_name: "Desk Mac" }]);
+  });
+
+  // Value: protects=Home and the page list say how much there is; fails_when=a deleted page or a forgotten fact counts, or the types do not add up to the total.
+  it("numbers counts the pages of each type and the facts", async () => {
+    const e = storage.engine();
+    const numbers = async () => (await (await call("/admin/api/numbers", authed()))!.json()) as { types: Array<{ type: string | null; pages: number }>; total: number; facts: number };
+    const before = await numbers();
+    await e.query(`INSERT INTO pages (slug, title, type, markdown_body, content_hash, deleted_at) VALUES ('n/a', 'A', 'connector-file', '', 'a', NULL), ('n/b', 'B', 'connector-file', '', 'b', NULL), ('n/c', 'C', 'note', '', 'c', NULL), ('n/d', 'D', 'connector-file', '', 'd', now())`);
+    await e.query(`INSERT INTO entity_facts (entity_slug, fact, source_id, forgotten_at) VALUES ('people/ada','likes tea','default',NULL), ('people/ada','lived abroad','default',now())`);
+    const after = await numbers();
+    expect([after.total - before.total, after.facts - before.facts]).toEqual([3, 1]);
+    expect(after.types.find((t) => t.type === "connector-file")!.pages).toBe(2);
+    expect(after.types.reduce((sum, t) => sum + t.pages, 0)).toBe(after.total);
+  });
+
+  // Value: protects=the finder on Facts names who has facts but no page; fails_when=only pages are found, or a forgotten fact counts.
+  it("subjects names what the facts are about, with how many", async () => {
+    const e = storage.engine();
+    await e.query(`INSERT INTO entity_facts (entity_slug, fact, source_id, forgotten_at) VALUES ('people/zoe-quill','likes tea','default',NULL), ('people/zoe-quill','plays chess','default',NULL), ('people/zoe-quill','lived abroad','default',now())`);
+    const found = async (q: string) => ((await (await call(`/admin/api/subjects?q=${encodeURIComponent(q)}`, authed()))!.json()) as { subjects: unknown }).subjects;
+    expect(await found("zoe")).toEqual([{ slug: "people/zoe-quill", facts: 2 }]);
+    expect(await found("")).toEqual([]);
+  });
+
   it("stats + health-indicators return auth rollups", async () => {
     const e = storage.engine();
     await e.query(`INSERT INTO oauth_clients (client_id, client_name) VALUES ('c2','C2')`);
@@ -945,6 +1015,8 @@ describe("admin tool route", () => {
   it("B-T7 sanitiser keeps listed keys, clamps numbers and drops the rest", () => {
     const s = sanitizeAdminToolArgs("search", { q: "alice", k: 1000, offset: -5, mode: "tokenmax", expand: true, explain: true, token_budget: 5 });
     expect(s).toEqual({ ok: true, args: { q: "alice", k: 20, offset: 0 } });
+    // One more than the graph draws: how it knows that there are more.
+    expect(sanitizeAdminToolArgs("graph_neighbors", { slug: "a", limit: GRAPH_VIEW_LIMIT + 1 })).toEqual({ ok: true, args: { slug: "a", limit: GRAPH_VIEW_LIMIT + 1 } });
     expect(sanitizeAdminToolArgs("search", { q: "a", k: 3.9 })).toEqual({ ok: true, args: { q: "a", k: 3 } });
     expect(sanitizeAdminToolArgs("search", { q: "a", k: Number.NaN })).toEqual({ ok: true, args: { q: "a" } });
     expect(sanitizeAdminToolArgs("entity_recall", { slug: "people/alice", mode: "tokenmax", redact_body: false })).toEqual({

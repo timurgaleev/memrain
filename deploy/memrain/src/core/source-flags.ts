@@ -16,6 +16,7 @@
  * rules and members' private sources can narrow further; the local CLI and the
  * admin panel read every source either way, so they are never listed.
  */
+import { KEY_SHOWN_SQL } from "./key-name.ts";
 import { createHash } from "node:crypto";
 import type { Engine } from "./engine/interface.ts";
 import { readBrainAccess } from "./caller-access.ts";
@@ -86,7 +87,7 @@ async function readShape(engine: Pick<Engine, "query">, sourceId: string): Promi
 async function credentialMembers(engine: Pick<Engine, "query">): Promise<Map<string, { name: string; member: string | null }>> {
   const r = await engine.query<{ kind: string; id: string; name: string; member: string | null }>(
     // scope: operator-only names and member bindings of live credentials, never their secrets
-    `SELECT 'token' AS kind, id::text AS id, name, member_id AS member FROM access_tokens WHERE revoked_at IS NULL
+    `SELECT 'token' AS kind, id::text AS id, ${KEY_SHOWN_SQL} AS name, member_id AS member FROM access_tokens WHERE revoked_at IS NULL
      UNION ALL
      SELECT 'client', client_id, COALESCE(client_name, client_id), member_id FROM oauth_clients WHERE deleted_at IS NULL
      UNION ALL

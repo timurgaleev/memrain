@@ -41,7 +41,7 @@ export function TelegramCard({ onDone, onError }: { onDone: (message: string) =>
   const [confirmForget, setConfirmForget] = useState(false);
   const [checks, setChecks] = useState<Record<string, string>>({});
   const [link, setLink] = useState<string | null>(null);
-  // Pages fetched with "Load more", after the report's first page.
+  // Pages fetched with "Show more", after the report's first page.
   const [more, setMore] = useState<{ chats: TelegramChatView[]; cursor: string | null } | null>(null);
 
   if (report.error && !report.data) return <section className="panel"><p className="error-text" role="alert">Telegram could not be loaded.</p></section>;
@@ -279,7 +279,7 @@ export function TelegramCard({ onDone, onError }: { onDone: (message: string) =>
           {nextCursor !== null && (
             <div className="attention-actions">
               <span className="muted small">{chats.length} of {r.chats_total} chats</span>
-              <button className="btn btn-secondary btn-sm" type="button" disabled={busy} onClick={() => void loadMore()}>Load more</button>
+              <button className="btn btn-secondary btn-sm" type="button" disabled={busy} onClick={() => void loadMore()}>Show more</button>
             </div>
           )}
         </>

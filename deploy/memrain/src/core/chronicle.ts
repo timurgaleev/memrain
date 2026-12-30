@@ -141,7 +141,7 @@ export async function getSince(
   }
   if (opts.excludeDiary) sql += DIARY_EXCLUSION;
   sql += andMemberLineage("timeline", "te.id");
-  const limit = clampLimit(opts.limit, 20, 50);
+  const limit = clampLimit(opts.limit, 20);
   params.push(limit);
   sql += ` ORDER BY te.occurred_at ASC, te.id ASC LIMIT $${params.length}`;
   const r = await storage.engine().query<ChronicleTimelineRow>(sql, params);
@@ -157,7 +157,7 @@ export async function getOnThisDay(
   const scope = requireScope(opts.sourceIds);
   const target = `(te.occurred_at AT TIME ZONE 'UTC')`;
   const params: unknown[] = [targetISO, scope];
-  const limit = clampLimit(opts.limit, 50, 50);
+  const limit = clampLimit(opts.limit, 50);
   params.push(limit);
   const sql = `SELECT ${ROW_SELECT} ${ROW_JOINS}
       AND EXTRACT(MONTH FROM ${target}) = EXTRACT(MONTH FROM $1::date)
@@ -316,7 +316,7 @@ export async function upsertEventProjection(
   return { projected: r.rows.length > 0 };
 }
 
-function clampLimit(limit: number | undefined, dflt: number, max = 1000): number {
-  if (typeof limit === "number" && limit >= 1 && limit <= max) return Math.floor(limit);
+function clampLimit(limit: number | undefined, dflt: number): number {
+  if (typeof limit === "number" && limit >= 1) return Math.min(Math.floor(limit), 1000);
   return dflt;
 }

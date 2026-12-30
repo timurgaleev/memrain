@@ -511,7 +511,13 @@ export async function automationRoute(request: Request): Promise<Response | null
     if (path === "/admin/api/daemons") return Response.json(st.daemons);
     if (path === "/admin/api/spend/paused") return Response.json({ paths: st.pausedSpend });
     if (path === "/admin/api/write-gate/holds") return Response.json({ holds: st.holds });
-    if (path === "/admin/api/write-gate/rows") return Response.json({ holds: st.rowHolds });
+    if (path === "/admin/api/write-gate/rows") {
+      const q = (url.searchParams.get("q") ?? "").toLowerCase();
+      const found = st.rowHolds.filter((h) => JSON.stringify(h).toLowerCase().includes(q));
+      const start = Number(url.searchParams.get("cursor") ?? 0);
+      const end = start + Number(url.searchParams.get("limit") ?? 200);
+      return Response.json({ holds: found.slice(start, end), total: found.length, next_cursor: end < found.length ? String(end) : null });
+    }
     if (path === "/admin/api/review/people") {
       automation.peopleAsks.push(url.search);
       const q = (url.searchParams.get("q") ?? "").toLowerCase();

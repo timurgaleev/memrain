@@ -78,6 +78,24 @@ describe("admin eval labelling", () => {
     expect(body.labels).toMatchObject({ dev: 0, sealed: 0, target: 150 });
   });
 
+  // Value: protects=every saved search can be answered; fails_when=the list ends at its first page without saying so.
+  it("pages to the oldest waiting search and says how many wait", async () => {
+    const e = storage.engine();
+    await e.query(
+      `INSERT INTO eval_candidates (tool_name, query, scrubbed, captured_at) SELECT 'mcp.search', 'paged ' || i, true, now() - interval '1 day' FROM generate_series(1, 105) i`);
+    try {
+      type Page = { candidates: { id: number; query: string }[]; total: number; next_cursor: string | null };
+      const first = await (await get("/admin/api/eval/candidates")).json() as Page;
+      expect([first.candidates.length, first.total]).toEqual([100, 107]);
+      const rest = await (await get(`/admin/api/eval/candidates?cursor=${first.next_cursor}`)).json() as Page;
+      expect([rest.candidates.length, rest.total, rest.next_cursor]).toEqual([7, 107, null]);
+      expect(new Set([...first.candidates, ...rest.candidates].map((c) => c.id)).size).toBe(107);
+      for (const bad of ["limit=0", "limit=501", "cursor=nope"]) expect((await get(`/admin/api/eval/candidates?${bad}`)).status).toBe(400);
+    } finally {
+      await e.query(`DELETE FROM eval_candidates WHERE query LIKE 'paged %'`);
+    }
+  });
+
   it("previews the top documents for a candidate with paid stages off", async () => {
     const res = (await post("/admin/api/eval/preview", { candidate_id: candidateId }))!;
     expect(res.status).toBe(200);

@@ -1,7 +1,8 @@
 /**
  * Admin routes for the owner's notifications:
  *
- *   GET  /admin/api/notifications[?all=1]  list (open, or every kept one) + badge counts + the morning digest's state
+ *   GET  /admin/api/notifications[?all=1][&limit=1..500, default 200][&cursor=]
+ *        list (open, or every kept one) with its total and next_cursor + badge counts + the morning digest's state
  *   GET  /admin/api/notifications/summary  badge counts only
  *   POST /admin/api/notifications/read     {ids: number[]} or {all: true}
  *   GET  /admin/api/notifications/channels          every channel, never a URL
@@ -18,13 +19,14 @@
  */
 import type { Engine } from "../core/engine/interface.ts";
 import {
+  countNotifications,
   listNotifications,
   markNotificationsRead,
   notificationSummary,
   syncNotifications,
   type NotificationKind,
 } from "../core/notifications/store.ts";
-import { notificationSentence } from "../core/notifications/messages.ts";
+import { notificationLabels, notificationSentence } from "../core/notifications/messages.ts";
 import { loadWebhookConfig } from "../core/notifications/webhook.ts";
 import {
   addChannel,
@@ -40,6 +42,7 @@ import {
 } from "../core/notifications/channels.ts";
 import { listAccountStatus } from "../core/connectors/account-status.ts";
 import { digestState } from "../core/digest/state.ts";
+import { decodeRowCursor, encodeRowCursor } from "../core/page-list-cursor.ts";
 import { readBodyWithCap } from "./body_limit.ts";
 import { loadKek } from "../core/connectors/vault.ts";
 import { telegramNotifyOn } from "../core/telegram/store.ts";
@@ -192,8 +195,16 @@ export async function handleAdminNotifications(req: Request, url: URL, engine: E
     const channels = await handleChannels(req, p, engine, deps.publicUrl);
     if (channels) return channels;
     if (p === "/admin/api/notifications" && req.method === "GET") {
+      const limit = Number(url.searchParams.get("limit") ?? 200);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 500) return bad("limit must be a whole number from 1 to 500");
+      const after = decodeRowCursor("notifications", url.searchParams.get("cursor"));
+      if (after === null) return bad("invalid cursor");
       const webhook = await sync(engine);
-      const notifications = await listNotifications(engine, { includeResolved: url.searchParams.get("all") === "1" });
+      const includeResolved = url.searchParams.get("all") === "1";
+      const rows = await listNotifications(engine, { includeResolved, limit: limit + 1, ...(after ? { after } : {}) });
+      const notifications = rows.slice(0, limit);
+      const last = notifications.at(-1);
+      const labels = await notificationLabels(engine, notifications.map(n => n.id));
       const lapsed = await lapsedGrants(engine, notifications);
       const { external } = await channelsReport(engine, webhook);
       return json({
@@ -201,7 +212,9 @@ export async function handleAdminNotifications(req: Request, url: URL, engine: E
         webhook: { state: webhook },
         external_delivery: external,
         digest: await digestState(engine, null),
-        notifications: await Promise.all(notifications.map(async n => ({ ...n, hint: (n.kind === "needs_reconnect" ? lapsed.get(n.ref) : undefined) ?? await hintOf(engine, n) }))),
+        total: await countNotifications(engine, includeResolved),
+        next_cursor: rows.length > limit && last ? encodeRowCursor("notifications", { id: last.id, at: last.created_at }) : null,
+        notifications: await Promise.all(notifications.map(async n => ({ ...n, label: labels.get(n.id) ?? null, hint: (n.kind === "needs_reconnect" ? lapsed.get(n.ref) : undefined) ?? await hintOf(engine, n) }))),
       });
     }
     if (p === "/admin/api/notifications/summary" && req.method === "GET") {

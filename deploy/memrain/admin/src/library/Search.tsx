@@ -91,6 +91,7 @@ export function SearchPage({ query, children }: { query: string | null; children
                 ))}
               </ol>
               {more.status === "error" && <div className="tile-error"><span>{more.error}</span></div>}
+              {more.status !== "done" && hits.length > MAX_OFFSET && <p className="muted small">These are the {hits.length} best matches. Add a word to narrow the search.</p>}
               {more.status !== "done" && d.hits.length >= K && hits.length <= MAX_OFFSET && (
                 <button className="btn btn-secondary" onClick={loadMore} disabled={more.status === "loading"}>
                   {more.status === "loading" ? "Loading…" : "More results"}

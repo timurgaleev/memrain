@@ -305,8 +305,8 @@ export async function grantCandidates(engine: Pick<Engine, "query">, sourceId: s
   }
   const tokens = await engine.query<{ id: number | string; name: string; permissions: unknown; scopes: unknown }>(
     // scope: operator-only lists the owner's tokens and their grants
-    `SELECT id, name, permissions, scopes FROM access_tokens
-      WHERE revoked_at IS NULL AND (member_id IS NULL OR member_id = $1) ORDER BY name, id`,
+    `SELECT id, COALESCE(display_name, name) AS name, permissions, scopes FROM access_tokens
+      WHERE revoked_at IS NULL AND (member_id IS NULL OR member_id = $1) ORDER BY 2, id`,
     [owner],
   );
   const clients = await engine.query<{ client_id: string; client_name: string | null; source_id: string | null; federated_read: string[] | null }>(

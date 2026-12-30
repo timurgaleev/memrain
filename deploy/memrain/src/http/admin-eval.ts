@@ -1,7 +1,8 @@
 /**
  * Admin routes behind the labelling screen for the live eval set:
  *
- *   GET  /admin/api/eval/candidates      captured queries not yet labelled, plus label counts
+ *   GET  /admin/api/eval/candidates[?limit=1..500, default 100][&cursor=]
+ *                                        captured queries not yet labelled, their total and next_cursor, plus label counts
  *   POST /admin/api/eval/preview         {candidate_id} or {query}: the top ten documents
  *   POST /admin/api/eval/label           {candidate_id | query, expected_doc_ids, tags?, lang?, split?}
  *   POST /admin/api/eval/dismiss         {candidate_id}: drop a capture that is not worth a label
@@ -23,6 +24,7 @@ import { chatOwnerAccess } from "../core/chat/chat-access.ts";
 import { OPERATOR_CHAT_OWNER } from "../core/chat/store.ts";
 import { readBrainAccess } from "../core/caller-access.ts";
 import { createHash, randomUUID } from "node:crypto";
+import { decodeRowCursor, encodeRowCursor } from "../core/page-list-cursor.ts";
 import type { Storage } from "../core/storage.ts";
 import type { Engine } from "../core/engine/interface.ts";
 import { hybridSearch, type SearchOptions } from "../core/search/hybrid.ts";
@@ -180,22 +182,33 @@ export async function handleAdminEval(req: Request, url: URL, deps: AdminEvalDep
   const engine = deps.storage.engine();
   try {
     if (p === "/admin/api/eval/candidates" && req.method === "GET") {
+      const limit = Number(url.searchParams.get("limit") ?? 100);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 500) return bad("limit must be a whole number from 1 to 500");
+      const after = decodeRowCursor("eval_candidates", url.searchParams.get("cursor"));
+      if (after === null) return bad("invalid cursor");
       // On a team brain a remote query is a member's own unless it came from the
       // owner's keys or a caller bound to nobody: withheld unless access.owner_reads_members
       // is on. A remote capture that predates the `member` mark is withheld too.
       const { hide, owner } = await panelHidesMembers(engine);
       const query = hide ? `CASE WHEN ${MEMBER_CAPTURE_SQL} THEN NULL ELSE c.query END AS query` : "c.query";
+      const waiting = `FROM eval_candidates c WHERE NOT EXISTS (SELECT 1 FROM eval_queries q WHERE q.candidate_id = c.id)`;
+      const params: unknown[] = hide ? [owner] : [];
+      const param = (v: unknown) => `$${params.push(v)}`;
       const r = await engine.query<{ id: number; captured_at: string; tool_name: string; query: string | null; scrubbed: boolean; result_count: number }>(
         `SELECT c.id, c.captured_at::text AS captured_at, c.tool_name, ${query}, c.scrubbed, c.result_count
-           FROM eval_candidates c
-          WHERE NOT EXISTS (SELECT 1 FROM eval_queries q WHERE q.candidate_id = c.id)
+           ${waiting}${after ? ` AND (c.captured_at, c.id) < (${param(after.at)}::timestamptz, ${param(after.id)}::bigint)` : ""}
           ORDER BY c.captured_at DESC, c.id DESC
-          LIMIT 100`,
-        hide ? [owner] : [],
+          LIMIT ${param(limit + 1)}`,
+        params,
       );
+      const total = await engine.query<{ n: number }>(`SELECT count(*)::int AS n ${waiting}`);
+      const candidates = r.rows.slice(0, limit).map((row) => ({ ...row, id: Number(row.id) }));
+      const last = candidates.at(-1);
       const config = deps.storage.config();
       return json({
-        candidates: r.rows.map((row) => ({ ...row, id: Number(row.id) })),
+        candidates,
+        total: Number(total.rows[0]?.n ?? 0),
+        next_cursor: r.rows.length > limit && last ? encodeRowCursor("eval_candidates", { id: last.id, at: last.captured_at }) : null,
         labels: await labelCounts(engine),
         capture: { enabled: isEvalCaptureEnabled(config), scrub: isEvalScrubEnabled(config) },
       });

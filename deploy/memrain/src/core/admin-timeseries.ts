@@ -170,7 +170,7 @@ export async function adminTimeseries(
   // with the two filters, so they need no table alias.
   const agents = await engine.query<{ id: string; agent: string; calls: number }>(
     `SELECT COALESCE(r.token_name, r.agent_name, 'unknown') AS id,
-            COALESCE(max(c.client_name), max(r.token_name), max(r.agent_name), 'unknown') AS agent,
+            COALESCE(max(c.client_name), (SELECT max(k.display_name) FROM access_tokens k WHERE k.name = max(r.token_name)), max(r.token_name), max(r.agent_name), 'unknown') AS agent,
             count(*)::int AS calls
        FROM mcp_request_log r
        LEFT JOIN oauth_clients c ON c.client_id = COALESCE(r.token_name, r.agent_name)

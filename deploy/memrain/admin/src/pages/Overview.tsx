@@ -4,11 +4,13 @@ import { describeError, useAsync, useNow } from "../hooks.ts";
 import type { AsyncState } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
+import { InfoTip } from "../components/InfoTip.tsx";
 import { useEffect, useState } from "react";
 import { readDismissed, SetupChecklist } from "../components/SetupChecklist.tsx";
 import { browserStorage } from "../lib/range.ts";
 import { fmtAgo, fmtInt, fmtUsd } from "../lib/format.ts";
 import { checklistProgress } from "../lib/onboarding.ts";
+import { groupNumbers } from "../lib/page-types.ts";
 import { parsePageList } from "../lib/tool-result.ts";
 import { buildHash } from "../lib/route.ts";
 import { capUse } from "../admin-types.ts";
@@ -29,7 +31,7 @@ const SPEND_MS = 300_000;
 
 interface Need { key: string; text: string; href: string; action: string; tone: "error" | "warning" | "info" }
 
-// Each approvals list answers at most this many rows (http/admin-approvals.ts); a full list may hold more.
+// The lists of held documents and changes answer at most this many rows (http/admin-approvals.ts); a full list may hold more.
 const LIST_CAP = 200;
 
 const plural = (n: number, one: string, many: string) => `${fmtInt(n)} ${n === 1 ? one : many}`;
@@ -76,12 +78,12 @@ export function OverviewPage({ setup }: { setup: boolean }) {
   const now = useNow(POLL_MS);
   const summary = useAsync<NotificationSummary>((signal) => api.notificationSummary(signal), [], { intervalMs: POLL_MS });
   const approvals = useAsync(async () => {
-    const lists = await Promise.all([
+    const [rows, ...lists] = await Promise.all([
+      automationApi.rowHolds("held", { limit: 1 }).then((r) => r.total),
       automationApi.holds("open").then((r) => r.holds.length),
-      automationApi.rowHolds("held").then((r) => r.holds.length),
       automationApi.trustProposals("pending").then((r) => r.proposals.length),
     ]);
-    return { n: lists.reduce((a, b) => a + b, 0), more: lists.some((n) => n >= LIST_CAP) };
+    return { n: lists.reduce((a, b) => a + b, rows), more: lists.some((n) => n >= LIST_CAP) };
   }, [], { intervalMs: POLL_MS });
   const onboarding = useAsync<OnboardingStatus>((signal) => api.onboarding(signal), [], { intervalMs: POLL_MS });
   const indicators = useAsync<HealthIndicators>(() => api.healthIndicators(), [], { intervalMs: POLL_MS });
@@ -123,7 +125,7 @@ export function OverviewPage({ setup }: { setup: boolean }) {
   return (
     <>
       <h1 className="page-title">Home</h1>
-      <PageIntro>What needs you, and what changed today.</PageIntro>
+      <PageIntro>What needs you, what changed today, and how much Memrain holds for you.</PageIntro>
 
       <section className="panel needs" aria-labelledby="needs-title">
         <h2 id="needs-title" className="panel-title">Needs you</h2>
@@ -162,10 +164,47 @@ export function OverviewPage({ setup }: { setup: boolean }) {
         <MonthSpend now={now} />
       </div>
 
+      <Holds />
+
       <ValueCard />
     </>
   );
 }
+
+/** How much there is, each number a way to the list behind it. */
+function Holds() {
+  const numbers = useAsync((signal) => api.numbers(signal), []);
+  return (
+    <section className="panel mt-4">
+      <h2 className="panel-title">
+        What Memrain holds for you{" "}
+        <InfoTip label="these numbers">
+          Each file, email, meeting or note is one page. A fact is one sentence Memrain took out of them or an app of yours saved.
+        </InfoTip>
+      </h2>
+      <Section state={numbers}>
+        {(n) => (
+          <>
+            <ul className="metrics holds">
+              {groupNumbers(n).map((g) => <Held key={g.title} href={buildHash({ name: "pages", param: g.only })} count={g.pages} title={g.title} />)}
+              <Held href="#entity" count={n.facts} title="Facts" />
+            </ul>
+            <p className="muted small">{plural(n.total, "page", "pages")} in all.</p>
+          </>
+        )}
+      </Section>
+    </section>
+  );
+}
+
+const Held = ({ href, count, title }: { href: string; count: number; title: string }) => (
+  <li>
+    <a className="metric" href={href}>
+      <span className="metric-value">{fmtInt(count)}</span>
+      <span className="metric-label">{title}</span>
+    </a>
+  </li>
+);
 
 interface ValueRow { id: string; label: string; status: "measured" | "unavailable"; value?: Record<string, unknown>; cause?: string }
 interface ValueCardData { window_days: number; state: "complete" | "degraded"; rows: ValueRow[] }

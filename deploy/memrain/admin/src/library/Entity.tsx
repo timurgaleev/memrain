@@ -1,7 +1,9 @@
 import { useState } from "react";
 import { tool } from "../api.ts";
-import { describeError, useAsync, useNow } from "../hooks.ts";
+import { describeError, useGrowingList, useNow } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
+import { ShowMore } from "../components/LoadMore.tsx";
+import { plainName } from "../components/ReviewCards.tsx";
 import { fmtAgo, fmtDue } from "../lib/format.ts";
 import { parseEntityRecall, parseFacts, parseRecall } from "../lib/tool-result.ts";
 import type { Fact } from "../lib/tool-result.ts";
@@ -36,10 +38,10 @@ function EntityView({ slug }: { slug: string }) {
   const now = useNow(30_000);
   const [focusDraft, setFocusDraft] = useState("");
   const [focus, setFocus] = useState("");
-  const recall = useAsync(async (s) => parseEntityRecall(await tool("entity_recall", {
-    slug, fact_limit: 50, timeline_limit: 50, ...(focus ? { query: focus } : {}),
-  }, s)), [slug, focus]);
-  const superseded = useAsync(async (s) => parseFacts(await tool("fact_supersessions", { entity_slug: slug, limit: 100 }, s), "supersessions"), [slug]);
+  const recall = useGrowingList(async (limit, s) => parseEntityRecall(await tool("entity_recall", {
+    slug, fact_limit: limit, timeline_limit: limit, ...(focus ? { query: focus } : {}),
+  }, s)), [slug, focus], { start: 50, max: 200 });
+  const superseded = useGrowingList(async (limit, s) => parseFacts(await tool("fact_supersessions", { entity_slug: slug, limit }, s), "supersessions"), [slug], { start: 50, max: 500 });
 
   return (
     <>
@@ -49,7 +51,7 @@ function EntityView({ slug }: { slug: string }) {
         <span className="mono">{slug}</span>
       </nav>
       <div className="page-head">
-        <h1 className="page-title">{recall.data?.page?.title || slug}</h1>
+        <h1 className="page-title">{recall.data?.page?.title || plainName(slug)}</h1>
         <div className="page-actions">
           <a className="btn btn-secondary btn-sm" href={buildHash({ name: "page", param: slug })}>Page</a>
           <a className="btn btn-secondary btn-sm" href={buildHash({ name: "graph", param: slug })}>Graph</a>
@@ -78,6 +80,7 @@ function EntityView({ slug }: { slug: string }) {
                 <div className="notice">{d.pendingConsolidation} new {d.pendingConsolidation === 1 ? "fact waits" : "facts wait"} to be merged with the older ones. That happens by itself.</div>
               )}
               <FactsTable facts={d.facts} />
+              <ShowMore list={recall} shown={d.facts.length} />
             </>
           )}
         </Section>
@@ -87,6 +90,7 @@ function EntityView({ slug }: { slug: string }) {
       <section className="panel">
         <Section state={recall} isEmpty={(d) => d.timeline.length === 0} emptyText="No dated events yet.">
           {(d) => (
+            <>
             <ol className="timeline">
               {d.timeline.map((t, i) => (
                 <li key={`${t.id}:${i}`}>
@@ -99,6 +103,8 @@ function EntityView({ slug }: { slug: string }) {
                 </li>
               ))}
             </ol>
+            <ShowMore list={recall} shown={d.timeline.length} />
+            </>
           )}
         </Section>
       </section>
@@ -107,6 +113,7 @@ function EntityView({ slug }: { slug: string }) {
       <section className="panel">
         <Section state={superseded} isEmpty={(d) => d.length === 0} emptyText="No fact has been replaced by a newer one.">
           {(rows) => (
+            <>
             <div className="table-wrap">
               <table className="stack-table">
                 <thead><tr><th>Before</th><th>Saved</th><th>Now</th></tr></thead>
@@ -121,6 +128,8 @@ function EntityView({ slug }: { slug: string }) {
                 </tbody>
               </table>
             </div>
+            <ShowMore list={superseded} shown={rows.length} />
+            </>
           )}
         </Section>
       </section>

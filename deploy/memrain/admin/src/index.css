@@ -192,6 +192,11 @@ kbd {
   font-variant-numeric: tabular-nums;
 }
 .metric-label { font-size: var(--fs-xs); color: var(--text-secondary); margin-top: var(--space-1); }
+/* Numbers that open the list behind them */
+.holds { list-style: none; padding: 0; margin: 0 0 var(--space-3); display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }
+.holds .metric { display: block; height: 100%; padding: var(--space-2) 0; color: inherit; text-decoration: none; }
+.holds .metric-label { color: var(--link); text-decoration: underline; text-underline-offset: 3px; }
+.holds .metric-value, .holds .metric-label { display: block; }
 
 /* Tables */
 table { width: 100%; border-collapse: collapse; }

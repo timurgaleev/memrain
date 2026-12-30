@@ -49,6 +49,12 @@ import { NAV, navPlace } from "./lib/nav.ts";
 import type { PendingApproval } from "./lib/consent.ts";
 import { fmtTime } from "./lib/format.ts";
 
+/** The page list with how many pages of each type there are; without the numbers a type is typed in. */
+function CountedPages({ only }: { only: string | null }) {
+  const numbers = useAsync((signal) => api.numbers(signal), []);
+  return <PagesPage only={only} numbers={numbers.data ?? (numbers.error == null ? null : undefined)} />;
+}
+
 function isTypingTarget(el: Element | null): boolean {
   if (!(el instanceof HTMLElement)) return false;
   return el.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName);
@@ -280,7 +286,7 @@ export function App() {
         {page === "ask" && <AskPage threadId={route.param} />}
         {page === "office" && <OfficePage />}
         {page === "search" && <SearchPage query={route.param}><SearchRankingCard /></SearchPage>}
-        {page === "pages" && <PagesPage />}
+        {page === "pages" && <CountedPages key={route.param} only={route.param} />}
         {page === "page" && <PageViewPage slug={route.param} quote={route.quote ?? null} />}
         {page === "entity" && <EntityPage slug={route.param} />}
         {page === "graph" && <GraphPage slug={route.param} />}

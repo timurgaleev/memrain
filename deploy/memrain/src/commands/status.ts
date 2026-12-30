@@ -7,8 +7,8 @@
  * `doctor` it makes no pass/fail judgement and, without `--quiescent`, sets no
  * exit code; it just reports the numbers. Reuses the same primitives `doctor` and `cache` use.
  *
- * `stats.pages` (every pages row), `oauth_self_issued` and `oauth_clients_live`
- * are what a deploy checks before it opens ingress: an empty corpus, or the
+ * `stats.pages` (every pages row), `stats.live_pages` (without the deleted ones),
+ * `oauth_self_issued` and `oauth_clients_live` are what a deploy checks before it opens ingress: an empty corpus, or the
  * OAuth provider off while live clients exist, after an upgrade means the
  * wrong data dir or a recreated config.
  *
@@ -147,7 +147,7 @@ export async function runStatus(opts: StatusCmdOptions = {}): Promise<number> {
     // Sequential: the engine may be a single PGLite connection that serializes
     // queries anyway, these are cheap reads, and cacheStats needs the clock
     // first (data dependency).
-    const stats = { ...(await storage.stats()), pages: await storage.pageCount() };
+    const stats = { ...(await storage.stats()), pages: await storage.pageCount(), live_pages: await storage.livePageCount() };
     const oauthClientsLive = await storage.liveOauthClientCount();
     const health = opts.fast ? null : await brainHealthMetrics(engine);
     const clock = await currentDocumentClock(engine);

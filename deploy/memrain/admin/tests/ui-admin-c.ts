@@ -58,6 +58,49 @@ export async function adminCChecks(check: Check, shots: string, settings: Settin
     await page.getByRole("dialog", { name: "Create a key" }).getByLabel("Name").waitFor();
   }, { before: () => automation.reset(scenario()) });
 
+  await check("Apps: a key is renamed under Manage, and the list and the finder know its new name", "app#agents", async (page) => {
+    const keys = [app("7", "laptop", { auth_type: "api_key", grant_types: null })];
+    const posts: unknown[] = [];
+    await answers(page, { "/admin/api/agents": { body: { sources: [], agents: keys } } });
+    await page.route("**/admin/api/api-keys/rename", async (r) => {
+      const body = r.request().postDataJSON() as { name: string; label: string };
+      posts.push(body);
+      Object.assign(keys[0]!, { display_name: body.label });
+      await r.fulfill({ json: { ok: true, ...body } });
+    });
+    await page.getByRole("button", { name: "Manage laptop" }).click();
+    await page.getByRole("button", { name: "Rename", exact: true }).click();
+    const dialog = page.getByRole("dialog", { name: "Rename laptop" });
+    await dialog.getByLabel("Name").fill("Claude Code, office Mac");
+    await dialog.getByRole("button", { name: "Save" }).click();
+    await page.getByRole("rowheader", { name: "Claude Code, office Mac" }).waitFor();
+    assert.deepEqual(posts, [{ name: "laptop", label: "Claude Code, office Mac" }]);
+    await both(page, "apps-renamed");
+  }, { before: () => automation.reset(scenario()) });
+
+  await check("Home says how much there is, and each number opens the list behind it", "app#overview", async (page) => {
+    const holds = page.locator("section.panel").filter({ has: page.getByRole("heading", { name: /^What Memrain holds for you/ }) });
+    await holds.getByText("36,141 pages in all.").waitFor();
+    assert.deepEqual(await holds.getByRole("link").evaluateAll((all) => all.map((a) => [a.getAttribute("href"), a.textContent])), [
+      ["#pages/connector-file", "24,352Files"], ["#pages/connector-mail", "7,395Emails"], ["#pages/connector-meeting", "88Calendar and meetings"],
+      ["#pages", "0Chats"], ["#pages", "4,306Notes and the rest"], ["#entity", "12,757Facts"],
+    ]);
+    await both(page, "home");
+    await holds.getByRole("link", { name: "Emails" }).click();
+    const type = page.locator(".filter-bar select").first();
+    await type.locator("option", { hasText: "Emails (7,395)" }).waitFor({ state: "attached" });
+    assert.equal(await type.inputValue(), "connector-mail");
+    await page.evaluate(() => { window.location.hash = "pages/connector-file"; });
+    await page.waitForFunction(() => document.querySelector<HTMLSelectElement>(".filter-bar select")?.value === "connector-file");
+  }, { before: () => automation.reset(scenario()) });
+
+  await check("Facts: the finder names whom the facts are about, with how many", "app#entity", async (page) => {
+    await page.getByLabel("Find a person, company, project or topic").fill("cora");
+    await page.clock.runFor(400);
+    await page.getByRole("main").getByRole("link", { name: /Cora lind/i }).waitFor();
+    await page.getByText("3 facts", { exact: false }).waitFor();
+  }, { before: () => automation.reset(scenario()) });
+
   await check("Spend: limits, total, apps and what it went on, and no list of people", "app#spend", async (page) => {
     await answers(page, { "/admin/api/spend/report": { body: REPORT }, "/admin/api/agents/spend": { body: { agents: [] } } });
     await page.getByRole("cell", { name: "Claude Haiku 5.5", exact: true }).waitFor();

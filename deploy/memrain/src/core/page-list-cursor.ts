@@ -30,3 +30,20 @@ export function decodePageListCursor(cursor: string, context: string, timestamp:
   } else if (r.key !== null) throw invalid();
   return { slug: r.slug, key: r.key as string | null };
 }
+
+/** A place in a list ordered by time, then by numeric id. */
+export interface RowPosition { id: number; at: string }
+
+/** `list` names the list, so the cursor of another one is refused. */
+export const encodeRowCursor = (list: string, last: RowPosition): string => encodePageListCursor(list, { slug: String(last.id), key: last.at });
+
+/** The row a page starts after: undefined for the first page, null for a cursor this list did not hand out. */
+export function decodeRowCursor(list: string, raw: string | null): RowPosition | undefined | null {
+  if (raw === null) return undefined;
+  try {
+    const at = decodePageListCursor(raw, list, true);
+    return /^\d{1,15}$/.test(at.slug) ? { id: Number(at.slug), at: at.key! } : null;
+  } catch {
+    return null;
+  }
+}

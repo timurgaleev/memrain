@@ -238,6 +238,25 @@ else
   die "pages < pre (exit $ec)"; cat "$WS/out.log"
 fi
 
+# Deleted pages cleared at start lower the count of all rows, not of live ones.
+ws_new; touch "$S/pre_running"
+printf '{"ok":true,"oauth_self_issued":true,"oauth_clients_live":0,"stats":{"pages":100,"live_pages":90}}\n' > "$S/pre_status.json"
+status_json 93 true 0
+if run_deploy && ! stopped && ! no_ingress; then
+  pass "deleted pages cleared at start: the deploy goes on"
+else
+  die "cleared deleted pages"; cat "$WS/out.log"
+fi
+ws_new; touch "$S/pre_running"
+printf '{"ok":true,"oauth_self_issued":true,"oauth_clients_live":0,"stats":{"pages":100,"live_pages":90}}\n' > "$S/pre_status.json"
+status_json 89 true 0
+ec=0; run_deploy || ec=$?
+if [ "$ec" -eq 1 ] && stopped && grep -q 'fewer than the 90' "$WS/out.log"; then
+  pass "fewer pages than were live: stop"
+else
+  die "fewer than live (exit $ec)"; cat "$WS/out.log"
+fi
+
 # A running image older than `status --fast` is pre-read with plain `status`.
 ws_new; touch "$S/pre_running" "$S/no_fast"; status_json 100 true 0 pre_status.json; status_json 100 true 0
 if run_deploy && ! stopped && ! no_ingress && calls | grep -q 'cli.ts status$'; then

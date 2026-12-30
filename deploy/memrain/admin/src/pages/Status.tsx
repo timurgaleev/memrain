@@ -5,6 +5,7 @@ import type { AsyncState } from "../hooks.ts";
 import { Tile } from "../components/Tile.tsx";
 import { appIdEnd, fmtAgo, fmtInt, fmtUsd } from "../lib/format.ts";
 import { advancedHref } from "../lib/features.ts";
+import { modelName } from "../lib/model-name.ts";
 import { workName } from "../lib/work-names.ts";
 import { capUse } from "../admin-types.ts";
 import type {
@@ -199,7 +200,7 @@ export function StatusPage() {
               {trends.data && <><Sparkline values={last7(trends.data.spend.map((r) => r.usd))} tone={2} /><span className="tile-sub spark-caption">7-day trend</span></>}
               <dl className="kv">
                 <dt>Last 7 days</dt><dd>{spend7.data ? fmtUsd(spend7.data.total_usd) : "…"}</dd>
-                <dt>Top model (7 days)</dt><dd className="mono ellipsis" title={topModel?.key ?? undefined}>{topModel ? topModel.key ?? "unknown" : "none"}</dd>
+                <dt>Top model (7 days)</dt><dd className="ellipsis" title={topModel?.key ?? undefined}>{topModel ? (topModel.key ? modelName(topModel.key) : "unknown") : "none"}</dd>
                 <dt>Closest to its limit today</dt>
                 <dd>{capRows[0] ? `${capRows[0].row.client_name ?? capRows[0].row.client_id} ${Math.round(capRows[0].use * 100)}%` : "no app has a limit"}</dd>
               </dl>
@@ -352,7 +353,7 @@ function TrendCharts({ trends, now }: { trends: AsyncState<AdminTimeseries>; now
               yFormat={fmtUsdFine}
               series={d.spend_models.map((m, i) => ({
                 key: m.key,
-                label: m.label,
+                label: modelName(m.label),
                 values: d.spend.map((r) => r.by_model[m.key] ?? 0),
                 tone: i + 1,
               }))}

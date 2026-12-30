@@ -11,6 +11,9 @@
  * EVERY route gates on `requireAdmin` itself — the public bearer guard exempts
  * `/admin*`, so there is no ambient protection here.
  */
+import { countPagesByType } from "../core/pages.ts";
+import { eligibleFactSql, factSubjects } from "../core/bounded-read.ts";
+import { KEY_SHOWN_SQL, keyLabel, keyLabelSql, renameKey } from "../core/key-name.ts";
 import { buildValueCard } from "../core/actions/value-card.ts";
 import { callerIsOwner, readBrainAccess, type BrainAccess } from "../core/caller-access.ts";
 import { effectiveReadSourceIds, effectiveTakesHolders } from "../core/auth-info.ts";
@@ -310,6 +313,8 @@ export interface PatAgentRow {
   auth_type: "api_key";
   id: string;
   name: string;
+  /** What its person called it (migration 276); null shows `name`. */
+  display_name: string | null;
   grant_types: null;
   /** Space-separated, like an OAuth client's scope. Empty when the token holds none. */
   scope: string;
@@ -635,6 +640,7 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
       const keys = await engine.query<{
         id: number | string;
         name: string;
+        display_name: string | null;
         status: string;
         created_at: string;
         last_used_at: string | null;
@@ -647,7 +653,7 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
         budget_usd_per_day: unknown;
         grant_revision: number;
       }>(
-        `SELECT id, name,
+        `SELECT id, name, display_name,
                 CASE WHEN revoked_at IS NOT NULL THEN 'revoked' ELSE 'active' END AS status,
                 created_at::text AS created_at, last_used_at::text AS last_used_at,
                 permissions, scopes, member_id, profile, tool_surface, min_trust, budget_usd_per_day,
@@ -671,6 +677,7 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
             auth_type: "api_key",
             id: String(k.id),
             name: k.name,
+            display_name: k.display_name,
             grant_types: null,
             scope: grant.scopes.join(" "),
             token_ttl: null,
@@ -719,11 +726,13 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
   // POST /admin/api/api-keys — mint a personal access token (= `auth create`).
   // The plaintext token is returned ONCE; only the SHA-256 hash persists. The
   // default permissions block matches the CLI: takes_holders ['world'] keeps
-  // private takes hidden until the operator widens the allow-list. Optional
+  // private takes hidden until the operator widens the allow-list. `label` is
+  // the name people see; `name`, what the log and the spend are booked under,
+  // is made from it when it is not given. Optional
   // `source` (write source), `read` (extra read sources) and `scopes` (read
   // and/or write) are validated exactly as `auth create` validates them.
   if (p === "/admin/api/api-keys" && req.method === "POST") {
-    let body: { name?: unknown; source?: unknown; read?: unknown; scopes?: unknown; reads?: unknown };
+    let body: { name?: unknown; label?: unknown; source?: unknown; read?: unknown; scopes?: unknown; reads?: unknown };
     try {
       body = (await req.json()) as typeof body;
     } catch {
@@ -736,7 +745,9 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
     } catch (e) {
       return badRequest(e instanceof Error ? e.message : "invalid reads");
     }
-    const name = typeof body.name === "string" ? body.name.trim() : "";
+    const label = body.label === undefined ? null : keyLabel(body.label);
+    if (body.label !== undefined && label === null) return badRequest("label must be 1 to 100 characters");
+    let name = typeof body.name === "string" ? body.name.trim() : label ?? "";
     if (!name) return badRequest("name required");
     const nameConflict = patNameSpendConflict(name);
     if (nameConflict !== null) return badRequest(nameConflict);
@@ -767,13 +778,15 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
       throw e;
     }
     try {
-      const dup = await engine.query<{ id: number }>(
-        "SELECT id FROM access_tokens WHERE name = $1 AND revoked_at IS NULL",
-        [name],
+      const taken = await engine.query<{ shown: string }>(
+        `SELECT ${KEY_SHOWN_SQL} AS shown FROM access_tokens WHERE revoked_at IS NULL AND (name = $1 OR ${KEY_SHOWN_SQL} = $2)`,
+        [name, label],
       );
-      if (dup.rows.length > 0) {
-        return badRequest(`an active token named "${name}" already exists — revoke it first`);
+      if (taken.rows.some((k) => k.shown === (label ?? name)) || (taken.rows.length > 0 && body.name !== undefined)) {
+        return badRequest(`an active token named "${label ?? name}" already exists — revoke it first`);
       }
+      // A key renamed since still holds this name in the log.
+      if (taken.rows.length > 0) name = `${name}-${randomBytes(3).toString("hex")}`;
       const token = "memrain_" + randomBytes(32).toString("hex");
       // JSONB params are JS objects, never pre-stringified (double-encode bug class).
       // The key and its collections scope land together (in legacy mode the scope records nothing).
@@ -782,8 +795,8 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
         const inserted = await tx.query<{ id: number | string }>(
           // A re-minted name keeps its predecessor's daily cap (spend is booked
           // under the name).
-          `INSERT INTO access_tokens (name, token_hash, scopes, permissions, budget_usd_per_day)
-           VALUES ($1, $2, $3::text[], $4::jsonb,
+          `INSERT INTO access_tokens (name, token_hash, scopes, permissions, display_name, budget_usd_per_day)
+           VALUES ($1, $2, $3::text[], $4::jsonb, $5,
                    (SELECT p.budget_usd_per_day FROM access_tokens p
                    WHERE p.name = $1 ORDER BY p.id DESC LIMIT 1)) RETURNING id`,
           [
@@ -794,6 +807,7 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
               takes_holders: ["world"],
               ...(grant.sourceGrant !== undefined ? { source_id: grant.sourceGrant } : {}),
             },
+            label,
           ],
         );
         const scope = grant.sourceGrant === undefined
@@ -805,6 +819,7 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
         ok: true,
         id: String(inserted.rows[0]?.id ?? ""),
         name,
+        ...(label === null ? {} : { label }),
         token,
         scopes: grant.scopes,
         ...(grant.sourceGrant !== undefined ? { source_id: grant.sourceGrant } : {}),
@@ -838,6 +853,27 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
       return Response.json({ ok: true, revoked: true, name: body.name });
     } catch (e) {
       return serverError("api-keys-revoke", e);
+    }
+  }
+
+  // POST /admin/api/api-keys/rename — the name shown for a key; `name` still identifies it.
+  if (p === "/admin/api/api-keys/rename" && req.method === "POST") {
+    let body: { name?: unknown; label?: unknown } | null;
+    try {
+      body = (await req.json()) as typeof body;
+    } catch {
+      return badRequest("invalid JSON body");
+    }
+    if (typeof body?.name !== "string" || body.name.length === 0) return badRequest("name required");
+    const label = keyLabel(body.label);
+    if (label === null) return badRequest("label must be 1 to 100 characters");
+    try {
+      if (!(await renameKey(engine, body.name, label))) {
+        return Response.json({ error: `no active token named "${body.name}"` }, { status: 404 });
+      }
+      return Response.json({ ok: true, name: body.name, label });
+    } catch (e) {
+      return serverError("api-keys-rename", e);
     }
   }
 
@@ -1392,7 +1428,13 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
       const filters: unknown[] = [];
       const clauses: string[] = [];
       const agent = url.searchParams.get("agent");
-      if (agent) { filters.push(agent); clauses.push(`agent_name = $${filters.length}`); }
+      // The names people gave, by the logged one: an app signed in with OAuth is logged by its client id, a key by its first name.
+      const appNames = `(SELECT client_id AS logged, client_name AS name FROM oauth_clients
+        UNION ALL SELECT DISTINCT n.name, ${keyLabelSql("n.name")} FROM access_tokens n WHERE n.display_name IS NOT NULL)`;
+      if (agent) {
+        filters.push(agent);
+        clauses.push(`(agent_name = $${filters.length} OR agent_name IN (SELECT a.logged FROM ${appNames} a WHERE lower(a.name) = lower($${filters.length})))`);
+      }
       const operation = url.searchParams.get("operation");
       if (operation) { filters.push(operation); clauses.push(`operation = $${filters.length}`); }
       const status = url.searchParams.get("status");
@@ -1417,6 +1459,7 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
         // `params` is stored already-redacted (param-redaction.ts), so shipping
         // it lets the operator see WHAT a misbehaving agent called.
         `SELECT id, token_name, agent_name, operation, latency_ms, status, ${paramsSql},
+                (SELECT a.name FROM ${appNames} a WHERE a.logged = mcp_request_log.agent_name LIMIT 1) AS app_name,
                 created_at::text AS created_at
            FROM mcp_request_log ${where}
           ORDER BY created_at DESC, id DESC
@@ -1557,6 +1600,37 @@ export async function handleAdminApi(req: Request, url: URL, deps: AdminApiDeps)
         graphHubs(engine, { limit: raw === null ? 20 : Number(raw), ...(access.isolation ? { closedSources: access.isolation.closed } : {}) })));
     } catch (e) {
       return serverError("graph-hubs", e);
+    }
+  }
+
+  // GET /admin/api/numbers — pages of each type as the page list shows them, and the facts in force, for Home.
+  if (p === "/admin/api/numbers" && req.method === "GET") {
+    try {
+      const access = await chatOwnerAccess(engine, OPERATOR_CHAT_OWNER);
+      const sources = access.readSources;
+      return Response.json(await runWithIsolation(access.isolation, access.folder, async () => {
+        const types = await countPagesByType(deps.storage, sources === undefined ? {} : { sourceIds: sources });
+        const facts = await engine.query<{ n: number }>(
+          // scope: upstream the owner's own read set and isolation; undefined is the whole brain
+          `SELECT count(*)::int AS n FROM entity_facts f WHERE ${eligibleFactSql("f", false)} AND ($1::text[] IS NULL OR f.source_id = ANY($1::text[]))`,
+          [sources ?? null],
+        );
+        return { types, total: types.reduce((sum, t) => sum + t.pages, 0), facts: facts.rows[0]!.n };
+      }));
+    } catch (e) {
+      return serverError("numbers", e);
+    }
+  }
+
+  // GET /admin/api/subjects?q= — what the facts are about, for the finder on Facts.
+  if (p === "/admin/api/subjects" && req.method === "GET") {
+    try {
+      const access = await chatOwnerAccess(engine, OPERATOR_CHAT_OWNER);
+      return Response.json({ subjects: await runWithIsolation(access.isolation, access.folder, () => factSubjects(engine, {
+        words: (url.searchParams.get("q") ?? "").slice(0, 200), limit: 20, remote: false, sourceIds: access.readSources,
+      })) });
+    } catch (e) {
+      return serverError("subjects", e);
     }
   }
 

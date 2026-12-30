@@ -48,6 +48,32 @@ keep their names.
 
 ## [Unreleased]
 
+## [0.57.0] — 2026-12-30
+
+### Added
+
+- **You name your keys.** Under Apps, a new key gets the name you type, such as "Claude Code, laptop", and **Rename** under **Manage** changes it later. The key keeps working. Every list, log and chart shows the new name.
+- **Home says how much Memrain holds for you**: files, emails, calendar and meetings, chats, notes and facts. Each number opens the list behind it.
+- **Pages** lets you choose a type from a list with the number of pages of each.
+- **Facts** finds people and topics that have facts but no page yet, with how many facts each has.
+
+### Changed
+
+- Held facts and notes on To review can be searched and are shown a page at a time, so an old one can always be reached.
+- Problems and Labelling show the whole list, a page at a time, with the real total.
+- Timeline shows up to 1,000 events instead of 20, the last 7 days newest first, has a search field, and says so when there are more. Apps that call `chronicle_since` or `chronicle_on_this_day` with a higher `limit` get what they ask for.
+- A page shows up to 200 of its versions instead of 10, and Facts about a person or topic up to 200 facts instead of 50.
+- File types, spaces, accounts, apps and AI models are shown by plain names instead of internal ones.
+- Lists that refresh themselves keep every row that was opened with Show more.
+
+### Fixed
+
+- The graph says so again when a page has more than the 60 links it draws.
+- An update no longer stops, with the server left off, because pages deleted over 30 days ago were cleared as it started. The check now compares live pages.
+- The numbers on Home, the list of facts and the graph's most connected pages no longer read every page's text from the database.
+- A list that could not load its next page stopped without a word. It now says so and offers **Try again**.
+- The page list and the graph's most connected pages open several times faster on a large brain.
+
 ## [0.56.1] — 2026-12-30
 
 ### Fixed

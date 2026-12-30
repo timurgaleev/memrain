@@ -2,7 +2,8 @@ import { normalizeToolResponse, ToolError } from "./lib/tool-result.ts";
 import { expectOk, passkeyFetch, ApiError } from "./lib/passkey-fetch.ts";
 import type { ClientGrant, GrantSource } from "./components/ClientGrant.tsx";
 import type { SetAsideKind, SetAsidePage } from "./lib/set-aside.ts";
-import type { DigestAdvice, DigestDestinations, DigestItem, DigestWanted } from "./admin-types.ts";
+import type { DigestAdvice, DigestDestinations, DigestItem, DigestWanted, EvalCandidateList, NotificationList } from "./admin-types.ts";
+import type { Numbers } from "./lib/page-types.ts";
 import { adminSession } from "./lib/return-to.ts";
 
 const BASE = "";
@@ -64,9 +65,11 @@ export const api = {
   agents: (grants = true) => apiFetch(grants ? "/admin/api/agents" : "/admin/api/agents?grants=0"),
   // Minting and re-pointing credentials need a passkey step-up: these keep the
   // typed reauth_required code so callers can wrap them in withReauth.
-  mintApiKey: (name: string, scopes: string[]) => sessionCall<unknown>("/admin/api/api-keys", post({ name, scopes })),
+  /** `label`: the name the person typed; the server makes the name in the log from it. */
+  mintApiKey: (label: string, scopes: string[]) => sessionCall<unknown>("/admin/api/api-keys", post({ label, scopes })),
   revokeApiKey: (name: string) =>
     apiFetch("/admin/api/api-keys/revoke", { method: "POST", body: JSON.stringify({ name }) }),
+  renameApiKey: (name: string, label: string) => sessionCall<unknown>("/admin/api/api-keys/rename", post({ name, label })),
   registerClient: (payload: Record<string, unknown>) => sessionCall<unknown>("/admin/api/register-client", post(payload)),
   updateClientTtl: (client_id: string, token_ttl: number | null) =>
     sessionCall<unknown>("/admin/api/update-client-ttl", post({ client_id, token_ttl })),
@@ -95,6 +98,8 @@ export const api = {
   stats: () => apiFetch("/admin/api/stats"),
   healthIndicators: () => apiFetch("/admin/api/health-indicators"),
   valueCard: () => apiFetch("/admin/api/value"),
+  /** How many pages of each type and how many facts there are. */
+  numbers: (signal?: AbortSignal): Promise<Numbers> => apiFetch("/admin/api/numbers", signal ? { signal } : undefined),
   spendReport: (days: number) => apiFetch(`/admin/api/spend/report?days=${days}`),
   /** The current UTC month so far. */
   spendMonth: () => apiFetch("/admin/api/spend/report?month=1"),
@@ -105,9 +110,12 @@ export const api = {
   calibrationProfile: () => apiFetch("/admin/api/calibration/profile"),
   timeseries: (days: number, signal?: AbortSignal) => apiFetch(`/admin/api/timeseries?days=${days}`, signal ? { signal } : undefined),
   graphHubs: (limit = 20, signal?: AbortSignal) => apiFetch(`/admin/api/graph/hubs?limit=${limit}`, signal ? { signal } : undefined),
+  /** What the facts are about, by name. */
+  factSubjects: (q: string, signal?: AbortSignal): Promise<Array<{ slug: string; facts: number }>> =>
+    apiFetch(`/admin/api/subjects?${new URLSearchParams({ q })}`, signal ? { signal } : undefined).then((r: { subjects: Array<{ slug: string; facts: number }> }) => r.subjects),
   onboarding: (signal?: AbortSignal) => apiFetch("/admin/api/onboarding", signal ? { signal } : undefined),
-  notifications: (all: boolean, signal?: AbortSignal) =>
-    apiFetch(all ? "/admin/api/notifications?all=1" : "/admin/api/notifications", signal ? { signal } : undefined),
+  notifications: (all: boolean, page: { limit: number; cursor: string | null }, signal: AbortSignal | null): Promise<NotificationList> =>
+    apiFetch(`/admin/api/notifications?${all ? "all=1&" : ""}limit=${page.limit}${page.cursor === null ? "" : `&cursor=${encodeURIComponent(page.cursor)}`}`, signal ? { signal } : undefined),
   /** One page of what Memrain set aside or the owner closed from Telegram (http/set-aside.ts). */
   setAside: (kind: SetAsideKind, cursor: string | null): Promise<SetAsidePage> =>
     apiFetch(`/admin/api/loops/set-aside?kind=${kind}${cursor === null ? "" : `&cursor=${encodeURIComponent(cursor)}`}`),
@@ -139,7 +147,8 @@ export const api = {
   digestItem: (ref: string): Promise<{ item: DigestItem }> => apiFetch(`/admin/api/digest/item/${encodeURIComponent(ref)}`),
   actOnDigestItem: (ref: string, action: "done" | "not_needed" | "later" | "reopen", days?: number): Promise<{ item: DigestItem; result: string }> =>
     apiFetch(`/admin/api/digest/item/${encodeURIComponent(ref)}`, { method: "POST", body: JSON.stringify({ action, days }) }),
-  evalCandidates: (signal?: AbortSignal) => apiFetch("/admin/api/eval/candidates", signal ? { signal } : undefined),
+  evalCandidates: (page: { limit: number; cursor: string | null }, signal: AbortSignal | null): Promise<EvalCandidateList> =>
+    apiFetch(`/admin/api/eval/candidates?limit=${page.limit}${page.cursor === null ? "" : `&cursor=${encodeURIComponent(page.cursor)}`}`, signal ? { signal } : undefined),
   evalPreview: (target: { candidate_id: number } | { query: string }) =>
     apiFetch("/admin/api/eval/preview", { method: "POST", body: JSON.stringify(target) }),
   evalLabel: (payload: Record<string, unknown>) =>

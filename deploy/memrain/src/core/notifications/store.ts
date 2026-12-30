@@ -21,6 +21,7 @@
  */
 import type { Engine } from "../engine/interface.ts";
 import { endingAccess } from "../connectors/account-status.ts";
+import type { RowPosition } from "../page-list-cursor.ts";
 import { HEALTH_KINDS, healthKindsOff, healthProblems, type HealthOptions } from "./health.ts";
 
 export const NOTIFICATION_KINDS = [
@@ -89,7 +90,8 @@ export const REOPEN_WITHIN_MS = 3_600_000;
 const DEFAULT_RETENTION_DAYS = 30;
 const LOCK_KEY = "memrain:notifications";
 const DEFAULT_LIST_LIMIT = 200;
-const MAX_LIST_LIMIT = 500;
+// One more than a page of the admin list, which reads a row ahead to know whether another page follows.
+const MAX_LIST_LIMIT = 501;
 
 /** Where the admin SPA shows one notification. */
 export function notificationLink(id: number): string {
@@ -416,6 +418,16 @@ const ROW_COLS = `id, source_id, kind, ref, created_at::text AS created_at, reop
 export interface ListOptions {
   includeResolved?: boolean;
   limit?: number;
+  /** Only those after this one in the list's order: the page after it. */
+  after?: RowPosition;
+}
+
+/** How many `listNotifications` has over all its pages. */
+export async function countNotifications(engine: Engine, includeResolved: boolean): Promise<number> {
+  // scope: operator-only the admin list counts every source's notifications
+  const r = await engine.query<{ n: number }>(
+    `SELECT count(*)::int AS n FROM notifications WHERE $1::boolean OR resolved_at IS NULL`, [includeResolved]);
+  return Number(r.rows[0]?.n ?? 0);
 }
 
 /** Newest first; open ones only unless `includeResolved`. Each carries its current incident's deliveries. */
@@ -424,9 +436,10 @@ export async function listNotifications(engine: Engine, opts: ListOptions = {}):
   // scope: operator-only the admin list shows every source's notifications
   const r = await engine.query<RawRow>(
     `SELECT ${ROW_COLS} FROM notifications
-      WHERE $1::boolean OR resolved_at IS NULL
+      WHERE ($1::boolean OR resolved_at IS NULL)
+        AND ($3::timestamptz IS NULL OR (created_at, id) < ($3::timestamptz, $4::bigint))
       ORDER BY created_at DESC, id DESC LIMIT $2`,
-    [opts.includeResolved === true, limit],
+    [opts.includeResolved === true, limit, opts.after?.at ?? null, opts.after?.id ?? null],
   );
   const ids = r.rows.map(row => Number(row.id));
   const byId = new Map<number, DeliveryRow[]>();

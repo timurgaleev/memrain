@@ -85,7 +85,7 @@ async function liveCredentials(engine: Pick<Engine, "query">): Promise<LiveCrede
   const r = await engine.query<{ kind: ScopedCredentialKind; id: string; name: string; member_id: string | null; scoped: boolean }>(
     // scope: operator-only every live credential's name and member for the admin panel, never a token value or hash
     `WITH live AS (SELECT id FROM members WHERE status = 'enabled')
-     SELECT 'token' AS kind, t.name AS id, t.name AS name, t.member_id,
+     SELECT 'token' AS kind, t.name AS id, COALESCE(max(t.display_name), t.name) AS name, t.member_id,
             bool_and(COALESCE(NULLIF(t.permissions->>'source_id', ''), '[]') <> '[]') AS scoped
        FROM access_tokens t
       WHERE t.revoked_at IS NULL AND (t.member_id IS NULL OR t.member_id IN (SELECT id FROM live)) GROUP BY t.name, t.member_id

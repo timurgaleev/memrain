@@ -20,6 +20,7 @@ import { KeepSettings } from "../components/KeepSettings.tsx";
 import { PrivateSendersCard } from "../components/PrivateSendersCard.tsx";
 import { PublicationsCard } from "./ConnectionPublications.tsx";
 import { parseHash } from "../lib/route.ts";
+import { LoadMore } from "../components/LoadMore.tsx";
 
 type Flash = { ok: boolean; message: string };
 
@@ -221,11 +222,7 @@ export function ConnectionsPage() {
                         </table>
                       </div>
                     )}
-                    {accounts.hasMore && (
-                      <button className="btn btn-secondary btn-sm" disabled={accounts.loadingMore} onClick={accounts.loadMore}>
-                        {accounts.loadingMore ? "Loading…" : "Load more"}
-                      </button>
-                    )}
+                    <LoadMore list={accounts} />
                   </section>
                 ) : r.providers.length === 0 ? (
                   <section className="panel">

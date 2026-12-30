@@ -2,10 +2,12 @@ import { useState } from "react";
 import { tool } from "../api.ts";
 import { useDebounced, useNow, usePagedList } from "../hooks.ts";
 import { Section } from "../components/Tile.tsx";
-import { fmtAgo } from "../lib/format.ts";
+import { fmtAgo, fmtInt } from "../lib/format.ts";
+import { typeName, typeNames, type Numbers } from "../lib/page-types.ts";
 import { parsePageList } from "../lib/tool-result.ts";
 import { buildHash } from "../lib/route.ts";
 import { PageIntro } from "../components/PageIntro.tsx";
+import { LoadMore } from "../components/LoadMore.tsx";
 
 const SORTS = [
   { v: "updated_desc", label: "Recently updated" },
@@ -21,9 +23,10 @@ const SINCE = [
   { v: "30", label: "Last 30 days" },
 ] as const;
 
-export function PagesPage() {
+/** `numbers`: how many pages of each type the person reads, to choose the type from; null while they are read. `only`: the type to start with. */
+export function PagesPage({ numbers, only }: { numbers?: Numbers | null; only?: string | null }) {
   const now = useNow(30_000);
-  const [type, setType] = useState("");
+  const [type, setType] = useState(only ?? "");
   const [tag, setTag] = useState("");
   const [sort, setSort] = useState<(typeof SORTS)[number]["v"]>("updated_desc");
   const [since, setSince] = useState<(typeof SINCE)[number]["v"]>("");
@@ -51,7 +54,13 @@ export function PagesPage() {
       <div className="filter-bar filter-wrap">
         <label className="field">
           <span>Type</span>
-          <input value={type} onChange={(e) => setType(e.target.value)} placeholder="any" maxLength={64} />
+          {numbers === null ? <select disabled aria-busy="true"><option>Counting…</option></select> : numbers ? (
+            <select value={type} onChange={(e) => setType(e.target.value)}>
+              <option value="">All ({fmtInt(numbers.total)})</option>
+              {type !== "" && !numbers.types.some((t) => t.type === type) && <option value={type}>{typeNames(type)} (0)</option>}
+              {numbers.types.flatMap((t) => (t.type ? [<option key={t.type} value={t.type}>{typeNames(t.type)} ({fmtInt(t.pages)})</option>] : []))}
+            </select>
+          ) : <input value={type} onChange={(e) => setType(e.target.value)} placeholder="any" maxLength={64} />}
         </label>
         <label className="field">
           <span>Tag</span>
@@ -86,18 +95,14 @@ export function PagesPage() {
                           {r.title && <span className="mono muted cell-sub">{r.slug}</span>}
                         </a>
                       </th>
-                      <td data-label="Type">{r.type ?? "—"}</td>
+                      <td data-label="Type"><span title={r.type ?? undefined}>{typeName(r.type)}</span></td>
                       <td data-label="Updated" className="muted" title={r.updated_at ?? undefined}>{fmtAgo(r.updated_at, now)}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
-            {list.hasMore && (
-              <button className="btn btn-secondary btn-sm mt-2" disabled={list.loadingMore} onClick={list.loadMore}>
-                {list.loadingMore ? "Loading…" : "Load more"}
-              </button>
-            )}
+            <LoadMore list={list} />
           </>
         )}
       </Section>

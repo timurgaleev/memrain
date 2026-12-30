@@ -16,7 +16,7 @@ import { OPERATOR_CHAT_OWNER } from "../core/chat/store.ts";
 import type { Engine } from "../core/engine/interface.ts";
 import type { Storage } from "../core/storage.ts";
 import { decideWriteGateHold, listWriteGateHolds, type WriteGateDecisionStatus } from "../core/write-gate-holds.ts";
-import { dropRowHold, listRowHolds, releaseRowHold, type RowHoldDecisionStatus } from "../core/write-gate-row-holds.ts";
+import { countRowHolds, dropRowHold, listRowHolds, releaseRowHold, type RowHoldDecisionStatus } from "../core/write-gate-row-holds.ts";
 import { dismissEdgeContradiction, edgeContradictionsEnabled, listEdgeContradictions } from "../core/synthesis/edge-contradictions.ts";
 import { decidePeopleCandidate, peopleCandidatesPage, peopleSynthBlocked, peopleSynthEnabled, type PersonDecisionStatus } from "../core/synthesis/people.ts";
 import { decideTrustProposal, listTrustProposals, type TrustDecisionStatus } from "../core/trust-proposals.ts";
@@ -84,10 +84,23 @@ export async function handleAdminApprovals(req: Request, url: URL, storage: Stor
   if (p === "/admin/api/write-gate/rows" && req.method === "GET") {
     const status = url.searchParams.get("status") ?? "held";
     if (status !== "held" && status !== "all") return json({ error: "status must be held or all" }, 400);
+    const query = url.searchParams.get("q")?.trim().slice(0, 200) ?? "";
+    const limit = Number(url.searchParams.get("limit") ?? REVIEW_LIMIT);
+    if (!Number.isInteger(limit) || limit < 1 || limit > 500) return json({ error: "limit must be a whole number from 1 to 500" }, 400);
+    const cursor = url.searchParams.get("cursor");
+    if (cursor !== null && !/^\d{1,15}$/.test(cursor)) return json({ error: "invalid cursor" }, 400);
     const closed = await panelClosedSources(engine);
+    // A search could guess at the text withheld below, so it leaves those rows out.
+    const only = { status, ...(query === "" ? {} : { query, exceptSources: [...closed] }) } as const;
+    const rows = await listRowHolds(engine, { ...only, limit: limit + 1, ...(cursor === null ? {} : { before: Number(cursor) }) });
+    const holds = rows.slice(0, limit);
     // A member's own share request is shown whole: the member asked the owner to read it.
-    return json({ holds: (await listRowHolds(engine, { status })).map((h) =>
-      closed.has(h.source_id) && !h.families.includes(MEMBER_SHARE_FAMILY) ? { ...h, payload: {}, withheld: "member_personal_source" } : h) });
+    return json({
+      holds: holds.map((h) =>
+        closed.has(h.source_id) && !h.families.includes(MEMBER_SHARE_FAMILY) ? { ...h, payload: {}, withheld: "member_personal_source" } : h),
+      total: await countRowHolds(engine, only),
+      next_cursor: rows.length > limit ? String(holds.at(-1)!.id) : null,
+    });
   }
   if (p === "/admin/api/trust/proposals" && req.method === "GET") {
     const status = url.searchParams.get("status") ?? "pending";

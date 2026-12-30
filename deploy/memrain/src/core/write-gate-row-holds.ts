@@ -18,6 +18,7 @@
 import { createHash } from "node:crypto";
 import type { Engine } from "./engine/interface.ts";
 import { logIngest } from "./ingest-log.ts";
+import { escapeLike } from "./links.ts";
 import { wellFormForText } from "./well-form.ts";
 import { gateBaseView, type GateField } from "./write-gate.ts";
 import { flagGatedRow, type GatedRowTable } from "./write-gate-rows.ts";
@@ -212,19 +213,44 @@ export interface ListRowHoldsOptions {
   status?: RowHoldStatus | "all";
   kind?: RowHoldKind;
   limit?: number;
+  /** Only holds of other sources than these. */
+  exceptSources?: readonly string[];
+  /** Only holds older than this one: the page after it. */
+  before?: number;
+  /** Only holds whose fact, slug, source or writer contains this text. */
+  query?: string;
 }
 
-/** Operator-only listing across every source, newest first. */
-export async function listRowHolds(engine: Engine, opts: ListRowHoldsOptions = {}): Promise<RowHold[]> {
+function holdConditions(opts: ListRowHoldsOptions): { where: string; params: unknown[] } {
   const where: string[] = [];
   const params: unknown[] = [];
   const status = opts.status ?? "held";
   if (status !== "all") { params.push(status); where.push(`status = $${params.length}`); }
   if (opts.kind) { params.push(opts.kind); where.push(`kind = $${params.length}`); }
+  if (opts.exceptSources?.length) { params.push([...opts.exceptSources]); where.push(`NOT (source_id = ANY($${params.length}::text[]))`); }
+  if (opts.before !== undefined) { params.push(opts.before); where.push(`id < $${params.length}`); }
+  if (opts.query) {
+    params.push(`%${escapeLike(opts.query.toLowerCase())}%`);
+    where.push(`lower(concat_ws(' ', slug, source_id, payload->>'fact', payload->>'claim_text', payload->>'event', payload->>'detail', payload->>'context', payload->>'written_by_principal')) LIKE $${params.length}`);
+  }
+  return { where: where.length ? `WHERE ${where.join(" AND ")}` : "", params };
+}
+
+/** How many holds a list with these options has over all its pages. */
+export async function countRowHolds(engine: Engine, opts: Omit<ListRowHoldsOptions, "limit" | "before"> = {}): Promise<number> {
+  const { where, params } = holdConditions(opts);
+  // scope: operator-only a count of the operator's review queue
+  const r = await engine.query<{ n: number }>(`SELECT count(*)::int AS n FROM write_gate_row_holds ${where}`, params);
+  return Number(r.rows[0]?.n ?? 0);
+}
+
+/** Operator-only listing across every source, newest first. */
+export async function listRowHolds(engine: Engine, opts: ListRowHoldsOptions = {}): Promise<RowHold[]> {
+  const { where, params } = holdConditions(opts);
   const limit = Math.max(1, Math.min(opts.limit ?? 200, 1000));
   // scope: operator-only the row hold queue is reviewed by the operator
   const r = await engine.query<Omit<RowHold, "ref">>(
-    `${HOLD_SELECT} ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY id DESC LIMIT ${limit}`, params);
+    `${HOLD_SELECT} ${where} ORDER BY id DESC LIMIT ${limit}`, params);
   return r.rows.map(toHold);
 }
 

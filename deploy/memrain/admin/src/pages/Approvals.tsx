@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { automationApi } from "../api-automation.ts";
-import { useAsync, useNow } from "../hooks.ts";
+import { useAsync, useDebounced, useNow, usePagedList } from "../hooks.ts";
 import { DecisionQueue } from "../components/DecisionQueue.tsx";
 import { PageIntro } from "../components/PageIntro.tsx";
 import { Tabs } from "../components/Tabs.tsx";
@@ -12,7 +12,7 @@ import {
   type TrustProposal, type WriteGateHold, type WriteGateRowHold,
 } from "../lib/automation.ts";
 import { FEATURE_TEXT } from "../lib/feature-text.ts";
-import { DocumentText, ItemHead, KIND_LABEL, plainName, proposalName, rowName, RowText, TrustText } from "../components/ReviewCards.tsx";
+import { documentDecided, DocumentText, ItemHead, KIND_LABEL, plainName, proposalName, rowDecided, rowName, RowText, trustDecided, TrustText } from "../components/ReviewCards.tsx";
 import { LinksQueue, PeopleQueue } from "./ApprovalsReview.tsx";
 
 const VIEWS = ["open", "all"] as const;
@@ -21,18 +21,6 @@ const TABS = ["Waiting for you", FEATURE_TEXT["people-pages"].name, FEATURE_TEXT
 // Features links to the tab that holds what it found: #approvals/people, #approvals/links.
 const TAB_PARAMS = [null, "people", "links"];
 const tabFromHash = () => Math.max(0, TAB_PARAMS.indexOf(parseHash(window.location.hash).param));
-
-const DECIDED: Record<NonNullable<WriteGateHold["decision"]>, string> = {
-  approved: "Approved",
-  rejected: "Rejected",
-  superseded: "Replaced by a newer version",
-};
-
-const TRUST_DECIDED: Record<Exclude<TrustProposal["status"], "pending">, string> = {
-  accepted: "Accepted",
-  rejected: "Rejected",
-  stale: "Out of date: a fact changed since",
-};
 
 /** Who decided and when, for a line under a decided item. */
 const by = (d: { decided_by: string | null; decided_at: string | null }, now: number) =>
@@ -80,8 +68,12 @@ export function ApprovalsPage() {
 function WaitingQueues({ view }: { view: (typeof VIEWS)[number] }) {
   const now = useNow(30_000);
   const holds = useAsync<{ holds: WriteGateHold[] }>(() => automationApi.holds(view), [view], { intervalMs: 60_000 });
-  const rows = useAsync<{ holds: WriteGateRowHold[] }>(
-    () => automationApi.rowHolds(view === "open" ? "held" : "all"), [view], { intervalMs: 60_000 });
+  const [search, setSearch] = useState("");
+  const q = useDebounced(search.trim(), 300);
+  const rows = usePagedList<WriteGateRowHold, number>(async (cursor, limit) => {
+    const r = await automationApi.rowHolds(view === "open" ? "held" : "all", { q, limit, cursor });
+    return { items: r.holds, next: r.next_cursor, meta: r.total };
+  }, [view, q], { intervalMs: 60_000 });
   const proposals = useAsync<{ proposals: TrustProposal[] }>(
     () => automationApi.trustProposals(view === "open" ? "pending" : "all"), [view], { intervalMs: 60_000 });
 
@@ -113,7 +105,7 @@ function WaitingQueues({ view }: { view: (typeof VIEWS)[number] }) {
         waiting={(h) => h.decision === null && h.current}
         safe={{ label: "Keep it out", aria: (h) => `Keep out ${h.target_ref}`, send: decideHold("reject") }}
         other={{ label: "Save anyway", aria: (h) => `Save anyway ${h.target_ref}`, send: decideHold("approve") }}
-        decided={(h) => `${h.decision ? DECIDED[h.decision] : "The document changed since it was held"}${by(h, now)}`}
+        decided={(h) => `${documentDecided(h)}${by(h, now)}`}
       >
         {(h) => (
           <>
@@ -128,14 +120,15 @@ function WaitingQueues({ view }: { view: (typeof VIEWS)[number] }) {
         title="Held facts and notes"
         noun="facts and notes"
         state={rows}
-        items={rows.data?.holds ?? []}
+        items={rows.data?.items ?? []}
+        paged={{ list: rows, search, onSearch: setSearch, order: "Newest first.", tall: true }}
         empty={view === "open" ? "Nothing is waiting. A fact, opinion or timeline entry appears here when its text looks like instructions to an AI." : "No fact or note has been held yet."}
         name={rowName}
         searchText={rowSearch}
         waiting={(h) => h.status === "held"}
         safe={{ label: "Keep it out", aria: (h) => `Keep out held ${KIND_LABEL[h.kind]} ${h.id}`, send: decideRow("drop") }}
         other={{ label: "Save anyway", aria: (h) => `Save anyway held ${KIND_LABEL[h.kind]} ${h.id}`, send: decideRow("release") }}
-        decided={(h) => `${h.status === "released" ? "Saved" : "Kept out"}${by(h, now)}`}
+        decided={(h) => `${rowDecided(h)}${by(h, now)}`}
       >
         {(h) => (
           <>
@@ -165,7 +158,7 @@ function WaitingQueues({ view }: { view: (typeof VIEWS)[number] }) {
         waiting={(p) => p.status === "pending"}
         safe={{ label: "Keep the current fact", aria: (p) => `Keep the current fact, trust proposal ${p.id}`, send: decideProposal("reject") }}
         other={{ label: "Accept the change", aria: (p) => `Accept the change, trust proposal ${p.id}`, send: decideProposal("accept") }}
-        decided={(p) => `${p.status === "pending" ? "" : TRUST_DECIDED[p.status]}${by(p, now)}`}
+        decided={(p) => `${trustDecided(p)}${by(p, now)}`}
       >
         {(p) => (
           <>

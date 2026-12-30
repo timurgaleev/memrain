@@ -77,9 +77,10 @@ describe("memrain status", () => {
     } finally {
       console.log = orig;
     }
-    const parsed = JSON.parse(lines.join("\n")) as { stats: { pages: number }; health: unknown; oauth_self_issued?: unknown };
+    const parsed = JSON.parse(lines.join("\n")) as { stats: { pages: number; live_pages: number }; health: unknown; oauth_self_issued?: unknown };
     expect(parsed.health).toBeNull();
     expect(parsed.stats.pages).toBe(0);
+    expect(parsed.stats.live_pages).toBe(0);
     expect("oauth_self_issued" in parsed).toBe(true);
   });
 });

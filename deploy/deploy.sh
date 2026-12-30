@@ -248,10 +248,13 @@ fi
 # present an empty corpus). The larger one wins. Read only once the ingress is
 # down, so no write from outside can land after it. A PGLite data dir is locked
 # by the running server, so `status` cannot open it next to serve: no pre-read.
+# The floor is the live pages: the app clears long-deleted ones when it starts,
+# which lowers the count of all rows it is compared with, never below the live
+# ones. An image older than `live_pages` only reports all rows.
 PRE_PAGES=""
 if [ "$(docker inspect "$CONTAINER" --format '{{.State.Running}}' 2>/dev/null || true)" = "true" ] \
    && [ "$(app_db || true)" != "pglite" ]; then
-  if ! PRE_PAGES="$(app_status | jq -er '.stats.pages')" \
+  if ! PRE_PAGES="$(app_status | jq -er '.stats.live_pages // .stats.pages')" \
      || ! [[ "$PRE_PAGES" =~ ^[0-9]+$ ]]; then
     echo "FAIL: ${CONTAINER} is running but its page count cannot be read (or the read took over ${STATUS_TIMEOUT}s)" >&2
     echo "      stop it and re-run with DEPLOY_MIN_PAGES=<last known page count>" >&2
@@ -321,6 +324,7 @@ else
     gate_fail "the brain has 0 pages (DEPLOY_ALLOW_EMPTY=1 to accept)"
   fi
   if [ -n "$FLOOR" ] && [ "$PAGES" -lt "$FLOOR" ]; then
+    echo "NOTE: pages deleted over 30 days ago are cleared at start; if only those are missing, run this again" >&2
     gate_fail "the brain has ${PAGES} pages, fewer than the ${FLOOR} before this deploy"
   fi
   # OAuth clients exist but the server does not issue tokens: a recreated

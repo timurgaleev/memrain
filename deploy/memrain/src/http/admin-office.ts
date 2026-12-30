@@ -80,8 +80,8 @@ export async function officeSnapshot(engine: Engine): Promise<OfficeSnapshot> {
         GROUP BY c.client_id, c.client_name, c.created_at
         ORDER BY max(t.created_at) DESC NULLS LAST, c.created_at DESC LIMIT 500`,
     ),
-    engine.query<{ name: string; last_seen: string | null }>(
-      `SELECT name, max(last_used_at)::text AS last_seen
+    engine.query<{ name: string; label: string; last_seen: string | null }>(
+      `SELECT name, COALESCE(max(display_name), name) AS label, max(last_used_at)::text AS last_seen
          FROM access_tokens WHERE revoked_at IS NULL
         GROUP BY name ORDER BY max(last_used_at) DESC NULLS LAST, name LIMIT 500`,
     ),
@@ -116,7 +116,7 @@ export async function officeSnapshot(engine: Engine): Promise<OfficeSnapshot> {
   };
   for (const c of oauth.rows) add({ id: c.client_id, display_name: displayName(c.client_name), last_seen: c.last_seen });
   add({ id: "public", display_name: "Shared key", last_seen: null });
-  for (const t of pats.rows) add({ id: t.name, display_name: displayName(t.name), last_seen: t.last_seen });
+  for (const t of pats.rows) add({ id: t.name, display_name: displayName(t.label), last_seen: t.last_seen });
   return { workers, clients: [...byId.values()] };
 }
 

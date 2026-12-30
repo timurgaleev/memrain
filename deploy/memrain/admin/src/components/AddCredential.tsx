@@ -196,13 +196,13 @@ export function CreateKeyDialog({ onClose, onDone }: { onClose: () => void; onDo
   const [access, setAccess] = useState<Access>("save");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [minted, setMinted] = useState<{ name: string; token: string } | null>(null);
+  const [minted, setMinted] = useState<{ label: string; token: string } | null>(null);
 
   const submit = async () => {
     setBusy(true);
     setError("");
     try {
-      setMinted((await withReauth(() => api.mintApiKey(name.trim(), access === "save" ? ["read", "write"] : ["read"]))) as { name: string; token: string });
+      setMinted((await withReauth(() => api.mintApiKey(name.trim(), access === "save" ? ["read", "write"] : ["read"]))) as { label: string; token: string });
       onDone();
     } catch (e) {
       setError(errorSentence(e));
@@ -213,11 +213,11 @@ export function CreateKeyDialog({ onClose, onDone }: { onClose: () => void; onDo
 
   if (minted) {
     return (
-      <Dialog title={`The key ${minted.name} is ready`} onClose={onClose} wide keepOpen>
+      <Dialog title={`The key ${minted.label} is ready`} onClose={onClose} wide keepOpen>
         <p className="dialog-text">Copy it before you click Done. It is shown only now.</p>
         <div className="field-label">Key</div>
         <CopyField label="Key" value={minted.token} />
-        <AppSetup cred={{ kind: "token", name: minted.name, token: minted.token }} />
+        <AppSetup cred={{ kind: "token", name: minted.label, token: minted.token }} />
         <div className="dialog-actions"><button type="button" className="btn btn-primary" onClick={onClose}>Done</button></div>
       </Dialog>
     );
@@ -228,7 +228,7 @@ export function CreateKeyDialog({ onClose, onDone }: { onClose: () => void; onDo
         <p className="dialog-text">For a tool that takes a key instead of a sign-in, such as Cursor or a script.</p>
         <div className="field field-wide mb-3">
           <label className="field-label" htmlFor={id}>Name</label>
-          <input id={id} value={name} autoComplete="off" onChange={(e) => setName(e.target.value)} placeholder="For example: laptop" />
+          <input id={id} value={name} maxLength={100} autoComplete="off" onChange={(e) => setName(e.target.value)} placeholder="For example: laptop" />
         </div>
         <Choices legend="What may it do?" value={access} options={ACCESS} onChange={setAccess} />
         {error && <p className="error-text dialog-error" role="alert">{error}</p>}

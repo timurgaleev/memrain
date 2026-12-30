@@ -1387,9 +1387,21 @@ export async function listPagesPage(storage: Storage, opts: ListPagesOptions & {
   }) };
 }
 
-async function queryPageList(
-  storage: Storage, opts: ListPagesOptions, limit: number, position?: PageListPosition,
-): Promise<Array<PageRow | PageMetadata>> {
+/** How many pages of each type the list would show the reader, the largest first. */
+export async function countPagesByType(
+  storage: Storage, opts: Pick<ListPagesOptions, "excludeDiary" | "sourceIds">,
+): Promise<Array<{ type: string | null; pages: number }>> {
+  const { where, lineage, params } = pageListFilter(opts);
+  const r = await storage.engine().query<{ type: string | null; pages: number }>(
+    // scope: upstream opts.sourceIds and the caller's isolation, as the page list
+    `SELECT type, count(*)::int AS pages FROM pages WHERE ${where.join(" AND ")}${lineage} GROUP BY type ORDER BY 2 DESC, 1`,
+    params,
+  );
+  return r.rows;
+}
+
+/** The filters of the page list; `lineage` closes the pages the reader may not see. */
+function pageListFilter(opts: ListPagesOptions): { where: string[]; lineage: string; params: unknown[] } {
   const params: unknown[] = [];
   const where: string[] = [];
   if (opts.includeDeleted !== true) where.push("deleted_at IS NULL");
@@ -1421,6 +1433,15 @@ async function queryPageList(
     params.push([...opts.sourceIds]);
     where.push(`source_id = ANY($${params.length}::text[])`);
   }
+  const lineage = `${opts.excludeDiary ? ` AND ${ownerOnlyLineageSql("page", "pages.slug")}` : ""}${andMemberLineage("page", "pages.slug")}`;
+  return { where, lineage, params };
+}
+
+async function queryPageList(
+  storage: Storage, opts: ListPagesOptions, limit: number, position?: PageListPosition,
+): Promise<Array<PageRow | PageMetadata>> {
+  // Closed pages go before the limit: the cursor names the last row and may not name one of them.
+  const { where, lineage, params } = pageListFilter(opts);
   const order =
     PAGE_SORT_SQL[opts.sort ?? "updated_desc"] ?? PAGE_SORT_SQL.updated_desc;
   if (position) {
@@ -1434,8 +1455,6 @@ async function queryPageList(
       where.push(`(${column} ${direction} ${key} OR (${column} = ${key} AND slug COLLATE "C" > ${slug} COLLATE "C"))`);
     }
   }
-  // Closed pages go before the limit: the cursor names the last row and may not name one of them.
-  const lineage = `${opts.excludeDiary ? ` AND ${ownerOnlyLineageSql("page", "pages.slug")}` : ""}${andMemberLineage("page", "pages.slug")}`;
   params.push(limit);
   const sql = `
     SELECT slug, type, title,${opts.includeBody === false ? "" : " compiled_truth, markdown_body,"}
