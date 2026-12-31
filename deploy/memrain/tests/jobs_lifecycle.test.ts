@@ -271,7 +271,8 @@ function wellFormedJobCases(engine: () => Engine, tag: string): void {
     const id = fresh();
     try {
       await q.enqueue({ kind: id, id });
-      const claimed = await q.claim({ kinds: [id] });
+      // Postgres stamps microseconds, a Date holds milliseconds: a claim in the same millisecond is early.
+      const claimed = await q.claim({ kinds: [id], now: new Date(Date.now() + 1000) });
       const gen = claimed!.claimGeneration;
       expect(await q.updateProgress(id, gen, { note: "a\u0000b", bad: "x\uD800y" })).toBe(true);
       const done = await q.complete(id, gen, { note: "c\u0000d" });
