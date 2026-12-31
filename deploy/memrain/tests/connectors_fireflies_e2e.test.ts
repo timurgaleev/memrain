@@ -8,7 +8,7 @@
  * meeting, and is the owner's to decide about if somebody else did; a refused key parks the account as needs_reconnect with its cursor
  * kept. No request leaves the process.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import { collect } from "./helpers/collections.ts";
 import { randomBytes } from "node:crypto";
 import { storageEngines } from "./helpers/storage-engines.ts";
@@ -35,6 +35,9 @@ import type { FetchFn } from "../src/core/connectors/client.ts";
 import type { Engine } from "../src/core/engine/interface.ts";
 import type { Storage } from "../src/core/storage.ts";
 import { deterministicEmbed } from "./det-embed.ts";
+
+// Whole syncs with hundreds of requests: a slow runner needs more than bun's 5 seconds for one.
+setDefaultTimeout(20_000);
 
 const kek = kekFromBytes(randomBytes(32));
 const SOURCE = "meet";
@@ -882,7 +885,7 @@ for (const { name, open } of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_UR
     expect(run.error).toContain("listing_unbounded");
     expect(fake.requests.filter(r => r.operation === "FirefliesTranscripts")).toHaveLength(400);
     expect(parseTranscriptsCursor(await readCursor(e, account.id, STREAM_TRANSCRIPTS)).since).toBeNull();
-  }, 20_000);
+  });
 
   // Value: protects=an arrival during the walk is still listed in the same run, and the window closes only
   // after a pass adds nothing; fails_when=the walk is a single pass or closes on an unstable pass;

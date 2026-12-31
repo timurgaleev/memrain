@@ -196,18 +196,15 @@ for (const engine of storageEngines(process.env.MEMRAIN_TEST_POSTGRES_URL)) {
     });
 
     it("keeps the previous code graph when the reviewed input cannot parse completely", async () => {
-      const path = join(root, "broken.ts");
-      await indexCodeDocument(storage, { sourcePath: path, text: "export function valid() { return 1; }" });
-      await storage.engine().exec("UPDATE documents SET chunker_version = 0");
-      writeFileSync(path, "export function broken( { return ???;");
       const options: RechunkOptions = { source: "code", codePaths: [root], maxCostUsd: 1 };
-      const ids = async () => (await storage.engine().query<{ id: string; source_path: string }>("SELECT id, source_path FROM documents ORDER BY id")).rows;
-      // Ids are hashes of the path: add good files until one is planned after the broken one.
-      for (let i = 0; (await ids()).at(-1)!.source_path === path; i++) {
-        const good = join(root, `good-${i}.ts`);
-        writeFileSync(good, "export function good() { return 2; }\n");
-        await indexCodeDocument(storage, { sourcePath: good, text: "export function good() { return 1; }" });
+      for (const name of ["one.ts", "two.ts"]) {
+        await indexCodeDocument(storage, { sourcePath: join(root, name), text: "export function valid() { return 1; }" });
       }
+      // Ids are hashes of the path and the plan goes by id: the file planned first is the broken one.
+      const { rows } = await storage.engine().query<{ source_path: string }>("SELECT source_path FROM documents ORDER BY id");
+      const [path, good] = rows.map((r) => r.source_path) as [string, string];
+      writeFileSync(path, "export function broken( { return ???;");
+      writeFileSync(good, "export function good() { return 2; }\n");
       await storage.engine().exec("UPDATE documents SET chunker_version = 0");
       const plan = await buildRechunkPlan(storage, options);
       const broken = plan.targets.find((t) => t.source_path === path)!.document_id;
