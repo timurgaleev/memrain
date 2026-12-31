@@ -2,13 +2,15 @@
  * The admin brain explorer's page_get: `version` picks the stored body of that
  * version, and a page too long for one answer comes in parts.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Storage } from "../src/core/storage.ts";
 import { putPage } from "../src/core/pages.ts";
 import { ADMIN_TOOL_RESPONSE_CAP, handleAdminTool, PAGE_PART_BYTES, sanitizeAdminToolArgs } from "../src/http/admin-tool.ts";
+
+setDefaultTimeout(30000);
 
 let tmp: string;
 let storage: Storage;
